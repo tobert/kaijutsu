@@ -19,8 +19,8 @@ use serde::Serialize;
 use crate::audio::{encode_audio_frame, encode_error_frame};
 use crate::identity::generate_ed25519_keypair;
 use crate::media::{
-    encode_media_bytes_frame, encode_media_error_frame, measure_abc_systems,
-    render_abc_system_png, render_abc_to_png, render_svg_to_png,
+    encode_media_bytes_frame, encode_media_error_frame, measure_abc_systems_for_voice,
+    render_abc_system_png_for_voice, render_abc_to_png, render_svg_to_png,
 };
 use crate::notify::parse_notify_payload;
 use crate::session::{MobileAskAction, MobileConnectConfig, MobileSession};
@@ -466,6 +466,37 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadAudioCl
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadMidiClip(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    context_id: JString,
+    midi_bytes: jbyteArray,
+    duration_ms: jlong,
+    summary_prompt: JString,
+    trigger_turn: jboolean,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let ctx = read_str(env, context_id)?;
+        let prompt = read_str(env, summary_prompt)?;
+        let prompt_opt = (!prompt.trim().is_empty()).then_some(prompt);
+        let jarr = unsafe { jni::objects::JByteArray::from_raw(midi_bytes) };
+        let bytes = env
+            .convert_byte_array(&jarr)
+            .map_err(|e| format!("failed to read MIDI byte array: {e}"))?;
+        let _ = jarr.into_raw();
+        let session = session_arc(handle)?;
+        session.upload_midi_clip(
+            &ctx,
+            &bytes,
+            duration_ms.max(0) as u64,
+            prompt_opt.as_deref(),
+            trigger_turn != 0,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderSvgPng(
     mut env: JNIEnv,
     _class: JClass,
@@ -510,12 +541,15 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_measureAbcSys
     abc_source: JString,
     target_width_px: jint,
     staff_scale_pct: jint,
+    voice_filter: JString,
 ) -> jstring {
     catch_reply(&mut env, |env| {
         let src = read_str(env, abc_source)?;
+        let voice = read_str(env, voice_filter)?;
+        let voice_opt = (!voice.trim().is_empty()).then_some(voice);
         let width = target_width_px.max(320) as u32;
         let scale = staff_scale_pct.clamp(70, 160) as u32;
-        measure_abc_systems(&src, width, scale)
+        measure_abc_systems_for_voice(&src, width, scale, voice_opt.as_deref())
     })
 }
 
@@ -527,13 +561,16 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderAbcSyst
     system_index: jint,
     target_width_px: jint,
     staff_scale_pct: jint,
+    voice_filter: JString,
 ) -> jbyteArray {
     let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
         let src = read_str(&mut env, abc_source)?;
+        let voice = read_str(&mut env, voice_filter)?;
+        let voice_opt = (!voice.trim().is_empty()).then_some(voice);
         let idx = system_index.max(0) as usize;
         let width = target_width_px.max(320) as u32;
         let scale = staff_scale_pct.clamp(70, 160) as u32;
-        render_abc_system_png(&src, idx, width, scale)
+        render_abc_system_png_for_voice(&src, idx, width, scale, voice_opt.as_deref())
     })) {
         Ok(r) => r,
         Err(_) => Err("native panic in renderAbcSystemPng".into()),

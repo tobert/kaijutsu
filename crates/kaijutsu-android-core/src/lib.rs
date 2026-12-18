@@ -31,9 +31,10 @@ pub use audio::{
 pub use draft::{DraftPhase, LocalDraft};
 pub use identity::{KeypairMaterial, fingerprint_from_openssh_private, generate_ed25519_keypair};
 pub use media::{
-    AbcLayoutManifest, AbcSystemMeta, MEDIA_FRAME_AUDIO, MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR,
-    encode_media_audio_frame, encode_media_bytes_frame, encode_media_error_frame,
-    engrave_abc_to_svg, last_abc_engrave_ms, measure_abc_systems, render_abc_system_png,
+    AbcLayoutManifest, AbcSystemMeta, AbcVoiceMeta, MEDIA_FRAME_AUDIO, MEDIA_FRAME_BYTES,
+    MEDIA_FRAME_ERROR, encode_media_audio_frame, encode_media_bytes_frame,
+    encode_media_error_frame, engrave_abc_to_svg, last_abc_engrave_ms, measure_abc_systems,
+    measure_abc_systems_for_voice, render_abc_system_png, render_abc_system_png_for_voice,
     render_abc_to_png, render_svg_to_png,
 };
 pub use notify::{NOTIFY_PAYLOAD_VERSION, NotifyPayload, NotifyPriority, parse_notify_payload};

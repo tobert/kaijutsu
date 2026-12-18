@@ -917,14 +917,29 @@ impl MobileAudioController {
     /// with `0o600` permissions. Caller MUST remove the staging file after
     /// `kj cas put` completes or fails.
     pub async fn stage_wav_to_tmp(&self, wav_bytes: &[u8]) -> Result<(String, ContentHash), String> {
-        if wav_bytes.is_empty() || wav_bytes.len() > MAX_CLIP_UPLOAD_BYTES {
+        self.stage_bytes_to_tmp(wav_bytes, "wav").await
+    }
+
+    /// Stage bounded clip bytes (`wav` or `mid`) to `/tmp/kaijutsu-mobile-<uuid>.<ext>`
+    /// over SFTP with `0o600` permissions.
+    pub async fn stage_bytes_to_tmp(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<(String, ContentHash), String> {
+        if bytes.is_empty() || bytes.len() > MAX_CLIP_UPLOAD_BYTES {
             return Err(format!(
-                "audio clip must be 1..={MAX_CLIP_UPLOAD_BYTES} bytes (got {})",
-                wav_bytes.len()
+                "clip upload must be 1..={MAX_CLIP_UPLOAD_BYTES} bytes (got {})",
+                bytes.len()
             ));
         }
-        let hash = ContentHash::from_data(wav_bytes);
-        let staging_path = format!("/tmp/kaijutsu-mobile-{}.wav", Uuid::now_v7());
+        let safe_ext = match ext {
+            "wav" => "wav",
+            "mid" => "mid",
+            other => return Err(format!("unsupported clip staging extension '{other}'")),
+        };
+        let hash = ContentHash::from_data(bytes);
+        let staging_path = format!("/tmp/kaijutsu-mobile-{}.{safe_ext}", Uuid::now_v7());
         let ssh_config = self.ssh_config.clone();
 
         tokio::time::timeout(SFTP_UPLOAD_TIMEOUT, async {
@@ -946,7 +961,7 @@ impl MobileAudioController {
                 )
                 .await
                 .map_err(|e| format!("SFTP open {staging_path} failed: {e}"))?;
-            for chunk in wav_bytes.chunks(SFTP_UPLOAD_CHUNK_BYTES) {
+            for chunk in bytes.chunks(SFTP_UPLOAD_CHUNK_BYTES) {
                 file.write_all(chunk)
                     .await
                     .map_err(|e| format!("SFTP write failed: {e}"))?;
@@ -963,14 +978,16 @@ impl MobileAudioController {
             Ok::<(), String>(())
         })
         .await
-        .map_err(|_| format!("audio clip upload timed out after {SFTP_UPLOAD_TIMEOUT:?}"))??;
+        .map_err(|_| format!("clip upload timed out after {SFTP_UPLOAD_TIMEOUT:?}"))??;
 
         Ok((staging_path, hash))
     }
 
-    /// Best-effort removal of a staged `/tmp/kaijutsu-mobile-*.wav` file over SFTP.
+    /// Best-effort removal of a staged `/tmp/kaijutsu-mobile-*.{wav,mid}` file over SFTP.
     pub async fn remove_tmp_file(&self, staging_path: &str) {
-        if !staging_path.starts_with("/tmp/kaijutsu-mobile-") || !staging_path.ends_with(".wav") {
+        if !staging_path.starts_with("/tmp/kaijutsu-mobile-")
+            || (!staging_path.ends_with(".wav") && !staging_path.ends_with(".mid"))
+        {
             return;
         }
         let ssh_config = self.ssh_config.clone();
@@ -1082,6 +1099,8 @@ pub fn is_audio_magic(bytes: &[u8]) -> Option<&'static str> {
         Some("audio/flac")
     } else if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
         Some("audio/mpeg")
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"MThd" {
+        Some("audio/midi")
     } else {
         None
     }

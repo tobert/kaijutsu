@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -82,6 +83,7 @@ import dev.kaijutsu.android.core.MobileSpan
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.ReadingPositionMath
 import dev.kaijutsu.android.core.RotatedSuccessor
+import dev.kaijutsu.android.midi.MidiMonitorState
 import dev.kaijutsu.android.speech.ClipCaptureState
 import dev.kaijutsu.android.speech.PlaybackProgress
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -113,6 +115,7 @@ fun ChatScreen(
     clipDestinationLabel: String = "",
     clipPreviewProgress: PlaybackProgress? = null,
     clipMediaVolumeWarning: String? = null,
+    midiState: MidiMonitorState = MidiMonitorState(),
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -132,6 +135,10 @@ fun ChatScreen(
     onDiscardClip: () -> Unit = {},
     onSaveClipOnly: () -> Unit = {},
     onSendClip: () -> Unit = {},
+    onCaptureMidiWindow: (Int) -> Unit = {},
+    onDiscardMidiClip: () -> Unit = {},
+    onSaveMidiClipOnly: () -> Unit = {},
+    onSendMidiClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -559,6 +566,44 @@ fun ChatScreen(
                         )
                     },
                 )
+            }
+
+            // Explicit USB MIDI rolling-buffer strip (shown when a MIDI clip is captured).
+            if (midiState.stagedClip != null) {
+                MidiClipStrip(
+                    midiState = midiState,
+                    destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
+                    hasCaption = draftText.isNotBlank(),
+                    onResliceWindow = onCaptureMidiWindow,
+                    onDiscard = onDiscardMidiClip,
+                    onSaveOnly = onSaveMidiClipOnly,
+                    onSend = onSendMidiClip,
+                )
+            } else if (midiState.connectedDeviceName != null) {
+                // Subtle USB MIDI pill only when a keyboard (e.g. RD-2000) is plugged in.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AssistChip(
+                        onClick = { onCaptureMidiWindow(30) },
+                        enabled = midiState.bufferedNoteCount > 0,
+                        leadingIcon = {
+                            Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = {
+                            val notePart = midiState.lastNoteName?.let { " · $it" } ?: ""
+                            val susPart = if (midiState.sustainDown) " · Sus" else ""
+                            val countPart = if (midiState.bufferedNoteCount > 0) " (${midiState.bufferedNoteCount}n · Capture 30s)" else " · ready"
+                            Text(
+                                text = "${midiState.connectedDeviceName}$notePart$susPart$countPart",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
             }
 
             // Explicit Record Clip strip (live meter or spectral timeline + preview/save/send).

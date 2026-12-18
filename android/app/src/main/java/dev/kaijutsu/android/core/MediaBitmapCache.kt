@@ -142,14 +142,16 @@ class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
         abcSource: String,
         targetWidthPx: Int,
         staffScalePct: Int,
+        voiceFilter: String? = null,
     ): Result<AbcLayoutManifest> {
         if (!NativeBridge.isLoaded) {
             return Result.failure(IllegalStateException("native core not loaded"))
         }
         val bucketWidth = bucketWidth(targetWidthPx)
         val clampedScale = staffScalePct.coerceIn(70, 160)
+        val filter = voiceFilter?.trim().orEmpty()
         return withContext(Dispatchers.IO) {
-            val raw = NativeBridge.measureAbcSystems(abcSource, bucketWidth, clampedScale)
+            val raw = NativeBridge.measureAbcSystems(abcSource, bucketWidth, clampedScale, filter)
             val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("invalid manifest reply"))
             if (root["ok"]?.jsonPrimitive?.content == "true") {
@@ -171,17 +173,19 @@ class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
         systemIndex: Int,
         targetWidthPx: Int,
         staffScalePct: Int,
+        voiceFilter: String? = null,
     ): Result<Bitmap> {
         val bucketWidth = bucketWidth(targetWidthPx)
         val clampedScale = staffScalePct.coerceIn(70, 160)
-        val key = "abc-sys:${sha1Hex(abcSource)}:$systemIndex@${bucketWidth}x$clampedScale"
+        val filter = voiceFilter?.trim().orEmpty()
+        val key = "abc-sys:${sha1Hex(abcSource)}:$filter:$systemIndex@${bucketWidth}x$clampedScale"
         cache.get(key)?.let { return Result.success(it) }
         if (!NativeBridge.isLoaded) {
             return Result.failure(IllegalStateException("native core not loaded"))
         }
         return withContext(Dispatchers.IO) {
             cache.get(key)?.let { return@withContext Result.success(it) }
-            val rawFrame = NativeBridge.renderAbcSystemPng(abcSource, systemIndex, bucketWidth, clampedScale)
+            val rawFrame = NativeBridge.renderAbcSystemPng(abcSource, systemIndex, bucketWidth, clampedScale, filter)
             when (val parsed = MediaFrameParser.parse(rawFrame)) {
                 is MediaFrame.Error -> Result.failure(IllegalStateException(parsed.message))
                 is MediaFrame.Audio -> Result.failure(AudioMediaRedirectException(parsed.mime))

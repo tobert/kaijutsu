@@ -565,6 +565,128 @@ impl MobileSession {
         })
     }
 
+    /// Explicitly upload a locally captured Standard MIDI File (`.mid`, `MThd`)
+    /// into kernel CAS and attach it as a `(Role::Asset, BlockKind::Text,
+    /// ContentType::Media)` block in the active context.
+    ///
+    /// When `trigger_turn` is `true` (**Send**), submits `summary_prompt` (e.g.
+    /// optional user caption + readable MIDI note/sustain summary) with
+    /// `input_source = "android-midi"`. When `false` (**Save**), saves to kernel
+    /// CAS + context log without starting a model turn.
+    pub fn upload_midi_clip(
+        &self,
+        context_id_str: &str,
+        midi_bytes: &[u8],
+        duration_ms: u64,
+        summary_prompt: Option<&str>,
+        trigger_turn: bool,
+    ) -> Result<UploadedAudioClip, String> {
+        if midi_bytes.len() < 14 || &midi_bytes[0..4] != b"MThd" {
+            return Err("payload is not a valid Standard MIDI File (missing MThd header)".into());
+        }
+        if midi_bytes.len() > 1024 * 1024 {
+            return Err(format!("MIDI clip too large ({} bytes)", midi_bytes.len()));
+        }
+        let context_id = parse_context_id(context_id_str)?;
+
+        let contexts = self.rt.block_on(self.actor.list_contexts()).ok();
+        if let Some(ref ctxs) = contexts
+            && let Some((succ_id, succ_label)) = detect_rotation(ctxs, context_id)
+        {
+            let target = succ_label
+                .or_else(|| succ_id.map(|id| id.short()))
+                .unwrap_or_else(|| "successor".into());
+            return Err(format!(
+                "context rotated → {target}; switch to the live context before sending MIDI"
+            ));
+        }
+        let cas_exec_context_id = contexts
+            .as_ref()
+            .and_then(|ctxs| ctxs.iter().find(|c| c.is_root_console && !c.archived))
+            .map(|c| c.id)
+            .unwrap_or(context_id);
+        let principal_id = self
+            .ensure_principal()
+            .ok_or_else(|| "authenticated principal unknown".to_string())?;
+
+        // 1. Stage bounded SMF bytes to `/tmp/kaijutsu-mobile-<uuid>.mid` over SFTP.
+        let audio = self.audio.clone();
+        let (staging_path, expected_hash) = self
+            .rt
+            .block_on(async move { audio.stage_bytes_to_tmp(midi_bytes, "mid").await })?;
+
+        // 2. Ingest into kernel CAS, ALWAYS removing `/tmp` immediately afterwards.
+        let cas_res = self.rt.block_on(self.actor.execute_kj(
+            cas_exec_context_id,
+            vec!["cas".into(), "put".into(), staging_path.clone()],
+        ));
+        let audio_cleanup = self.audio.clone();
+        let cleanup_path = staging_path.clone();
+        self.rt
+            .block_on(async move { audio_cleanup.remove_tmp_file(&cleanup_path).await });
+
+        let cas_out = cas_res.map_err(|e| format!("kj cas put transport failed: {e}"))?;
+        if cas_out.exit_code != 0 {
+            let msg = if !cas_out.stderr.trim().is_empty() {
+                cas_out.stderr.trim().to_string()
+            } else {
+                cas_out.stdout.trim().to_string()
+            };
+            return Err(format!("kj cas put failed: {msg}"));
+        }
+        let server_hash_str = cas_out.stdout.trim().to_ascii_lowercase();
+        let expected_str = expected_hash.to_string();
+        if server_hash_str != expected_str {
+            return Err(format!(
+                "CAS hash mismatch after MIDI upload (expected {expected_str}, server returned {server_hash_str})"
+            ));
+        }
+
+        // 3. Cache locally so transcript projection recognizes the hash cleanly.
+        let _ = self.audio.cache_local_blob(midi_bytes, "audio/midi");
+
+        // 4. Author `(Role::Asset, BlockKind::Text, ContentType::Media)` via RPC.
+        let mut req = kaijutsu_client::AuthorBlock::text(
+            context_id,
+            principal_id,
+            Role::Asset,
+            expected_str.clone(),
+        );
+        req.content_type = Some("audio/midi".to_string());
+        let asset_block_id = self
+            .rt
+            .block_on(self.actor.author_block(req))
+            .map_err(|e| format!("authorBlock MIDI asset failed: {e}"))?
+            .to_key();
+
+        // 5. Optionally submit the user prompt + readable note summary (`Send`).
+        let send_outcome = if trigger_turn {
+            let prompt_text = summary_prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let secs = (duration_ms as f64) / 1000.0;
+                    format!("[MIDI clip · {secs:.1}s]")
+                });
+            Some(self.send_message_with_source(
+                context_id_str,
+                &prompt_text,
+                Some("android-midi"),
+            ))
+        } else {
+            None
+        };
+
+        Ok(UploadedAudioClip {
+            hash: expected_str,
+            asset_block_id,
+            duration_ms,
+            bytes: midi_bytes.len(),
+            send_outcome,
+        })
+    }
+
     /// Resume a suspended actor (or cancel cooldown) when Android foregrounds.
     pub fn resume(&self) -> Result<(), String> {
         self.rt

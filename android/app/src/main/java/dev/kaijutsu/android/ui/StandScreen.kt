@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.HeadsetOff
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Stop
@@ -58,6 +59,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -112,6 +115,7 @@ import dev.kaijutsu.android.core.ReadingPositionMath
 import dev.kaijutsu.android.core.StandChartItem
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
+import dev.kaijutsu.android.midi.MidiMonitorState
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
 import dev.kaijutsu.android.speech.ClipCaptureState
 import dev.kaijutsu.android.speech.PlaybackProgress
@@ -150,6 +154,7 @@ fun StandScreen(
     clipDestinationLabel: String = "",
     clipPreviewProgress: PlaybackProgress? = null,
     clipMediaVolumeWarning: String? = null,
+    midiState: MidiMonitorState = MidiMonitorState(),
     speakerEnabled: Boolean,
     audioMonitorEnabled: Boolean,
     isSpeaking: Boolean,
@@ -184,6 +189,10 @@ fun StandScreen(
     onDiscardClip: () -> Unit = {},
     onSaveClipOnly: () -> Unit = {},
     onSendClip: () -> Unit = {},
+    onCaptureMidiWindow: (Int) -> Unit = {},
+    onDiscardMidiClip: () -> Unit = {},
+    onSaveMidiClipOnly: () -> Unit = {},
+    onSendMidiClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onToggleSpeaker: () -> Unit,
@@ -193,8 +202,8 @@ fun StandScreen(
     onPlayAudioClip: (MobileAudioRef) -> Unit,
     onAllowAskOnce: (String) -> Unit,
     onDenyAsk: (String, String?) -> Unit,
-    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest>,
-    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+    onMeasureAbcSystems: suspend (String, Int, Int, String?) -> Result<AbcLayoutManifest>,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int, String?) -> Result<Bitmap>,
     onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
     onDraftInputActiveChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -216,6 +225,9 @@ fun StandScreen(
     }
     var pinnedKey by remember(contextId, initialPinnedKey) {
         mutableStateOf(initialPinnedKey ?: initialStandState.pinnedChartKey)
+    }
+    var selectedVoiceId by remember(contextId) {
+        mutableStateOf(initialStandState.selectedVoiceId)
     }
     var dismissedPendingKey by remember(contextId) { mutableStateOf<String?>(null) }
     // Default to 1-tap / Bluetooth-pedal Page Turn mode per Amy's stand ergonomics.
@@ -249,15 +261,17 @@ fun StandScreen(
         }
     }
 
-    // Persist Stand reading state (pinned chart, page, page-turn mode, sub-mode)
-    // whenever it changes so returning to Stand or reopening offline keeps the exact page.
+    // Persist Stand reading state (pinned chart, part/voice filter, page,
+    // page-turn mode, sub-mode) so returning to Stand or reopening offline keeps
+    // each stand locked to its exact trombone/instrument part and page.
     val latestSaveStandState by rememberUpdatedState(onStandStateChange)
-    LaunchedEffect(contextId, pinnedKey, currentPage, pageTurnMode, subMode) {
+    LaunchedEffect(contextId, pinnedKey, selectedVoiceId, currentPage, pageTurnMode, subMode) {
         val ctxId = contextId ?: return@LaunchedEffect
         latestSaveStandState(
             ctxId,
             StandReadingState(
                 pinnedChartKey = pinnedKey,
+                selectedVoiceId = selectedVoiceId,
                 currentPage = currentPage,
                 pageTurnMode = pageTurnMode,
                 subMode = if (subMode == StandSubMode.Watch) "watch" else "music",
@@ -343,6 +357,7 @@ fun StandScreen(
                         MusicStandCanvas(
                             selection = selection,
                             pinnedKey = pinnedKey,
+                            selectedVoiceId = selectedVoiceId,
                             staffScalePct = staffScalePct,
                             pageTurnMode = pageTurnMode,
                             currentPage = currentPage,
@@ -358,6 +373,10 @@ fun StandScreen(
                             onSelectChart = { item ->
                                 pinnedKey = item.key
                                 dismissedPendingKey = null
+                            },
+                            onSelectVoice = { voiceId ->
+                                selectedVoiceId = voiceId
+                                currentPage = 0
                             },
                             onTogglePin = {
                                 pinnedKey = if (pinnedKey != null) null else selection.active?.key
@@ -416,6 +435,22 @@ fun StandScreen(
                             .fillMaxHeight(),
                     )
                 }
+            }
+
+            // 1b. CONDITIONAL USB MIDI ROLLING-BUFFER STRIP (only when a MIDI clip is captured)
+            if (midiState.stagedClip != null) {
+                Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    MidiClipStrip(
+                        midiState = midiState,
+                        destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
+                        hasCaption = draftText.isNotBlank(),
+                        onResliceWindow = onCaptureMidiWindow,
+                        onDiscard = onDiscardMidiClip,
+                        onSaveOnly = onSaveMidiClipOnly,
+                        onSend = onSendMidiClip,
+                    )
+                }
+                HorizontalDivider()
             }
 
             // 2. CONDITIONAL RECORD CLIP PREVIEW STRIP (only while recording/staged/uploading)
@@ -639,6 +674,25 @@ fun StandScreen(
                         }
                     }
 
+                    // USB MIDI capture pill (only visible when a class-compliant keyboard like RD-2000 is plugged in)
+                    if (midiState.connectedDeviceName != null) {
+                        AssistChip(
+                            onClick = { onCaptureMidiWindow(30) },
+                            enabled = midiState.bufferedNoteCount > 0,
+                            leadingIcon = {
+                                Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = {
+                                val notePart = midiState.lastNoteName?.let { " $it" } ?: ""
+                                val countPart = if (midiState.bufferedNoteCount > 0) " · ${midiState.bufferedNoteCount}n" else ""
+                                Text(
+                                    text = "MIDI$notePart$countPart",
+                                    maxLines = 1,
+                                )
+                            },
+                        )
+                    }
+
                     // Audio Monitor toggle
                     FilterChip(
                         selected = audioMonitorEnabled,
@@ -794,19 +848,21 @@ private fun BeatSyncPill(
 private fun MusicStandCanvas(
     selection: dev.kaijutsu.android.core.StandChartSelection,
     pinnedKey: String?,
+    selectedVoiceId: String?,
     staffScalePct: Int,
     pageTurnMode: Boolean,
     currentPage: Int,
     onPageCountChanged: (Int) -> Unit,
     onPageChange: (Int) -> Unit,
     onSelectChart: (StandChartItem) -> Unit,
+    onSelectVoice: (String?) -> Unit,
     onTogglePin: () -> Unit,
     onFollowPending: (StandChartItem) -> Unit,
     onDismissPending: (StandChartItem) -> Unit,
     onScaleChange: (Int) -> Unit,
     onTogglePageMode: () -> Unit,
-    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest>,
-    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+    onMeasureAbcSystems: suspend (String, Int, Int, String?) -> Result<AbcLayoutManifest>,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int, String?) -> Result<Bitmap>,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -987,12 +1043,16 @@ private fun MusicStandCanvas(
                 val widthPx = with(density) { maxWidth.toPx().toInt().coerceIn(480, 2240) }
                 val heightPx = with(density) { (maxHeight - 36.dp).toPx().toInt().coerceAtLeast(240) }
                 val source = active.visual.source
-                var manifest by remember(source, widthPx, staffScalePct) { mutableStateOf<AbcLayoutManifest?>(null) }
-                var error by remember(source, widthPx, staffScalePct) { mutableStateOf<String?>(null) }
+                var manifest by remember(source, widthPx, staffScalePct, selectedVoiceId) {
+                    mutableStateOf<AbcLayoutManifest?>(null)
+                }
+                var error by remember(source, widthPx, staffScalePct, selectedVoiceId) {
+                    mutableStateOf<String?>(null)
+                }
 
-                LaunchedEffect(source, widthPx, staffScalePct) {
+                LaunchedEffect(source, widthPx, staffScalePct, selectedVoiceId) {
                     error = null
-                    onMeasureAbcSystems(source, widthPx, staffScalePct)
+                    onMeasureAbcSystems(source, widthPx, staffScalePct, selectedVoiceId)
                         .onSuccess { m -> manifest = m }
                         .onFailure { e -> error = e.message ?: "ABC layout failed" }
                 }
@@ -1025,12 +1085,12 @@ private fun MusicStandCanvas(
                         }
 
                         Column(modifier = Modifier.fillMaxSize()) {
-                            // Subtle score title + page counter row
+                            // Subtle score title + multi-voice Part picker + page counter row
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(bottom = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
@@ -1042,6 +1102,53 @@ private fun MusicStandCanvas(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
+                                if (m.voices.size >= 2) {
+                                    var partMenuOpen by remember { mutableStateOf(false) }
+                                    val activeVoiceMeta = m.activeVoice?.let { id ->
+                                        m.voices.firstOrNull { it.id.equals(id, ignoreCase = true) }
+                                    }
+                                    Box {
+                                        Surface(
+                                            onClick = { partMenuOpen = true },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (activeVoiceMeta != null) StandInk else StandPaperBar,
+                                        ) {
+                                            Text(
+                                                text = if (activeVoiceMeta != null) {
+                                                    "Part: ${activeVoiceMeta.label}"
+                                                } else {
+                                                    "Part: Full Score (${m.voices.size})"
+                                                },
+                                                color = if (activeVoiceMeta != null) Color.White else StandInk,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = partMenuOpen,
+                                            onDismissRequest = { partMenuOpen = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Full Score (All ${m.voices.size} parts)") },
+                                                onClick = {
+                                                    partMenuOpen = false
+                                                    onSelectVoice(null)
+                                                },
+                                            )
+                                            m.voices.forEach { voice ->
+                                                DropdownMenuItem(
+                                                    text = { Text("${voice.label} (V:${voice.id})") },
+                                                    onClick = {
+                                                        partMenuOpen = false
+                                                        onSelectVoice(voice.id)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 if (pageTurnMode && pages.isNotEmpty()) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         IconButton(
@@ -1082,6 +1189,7 @@ private fun MusicStandCanvas(
                                                 systemIndex = sysIdx,
                                                 widthPx = widthPx,
                                                 staffScalePct = staffScalePct,
+                                                voiceFilter = selectedVoiceId,
                                                 onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
                                             )
                                         }
@@ -1125,6 +1233,7 @@ private fun MusicStandCanvas(
                                             systemIndex = sys.index,
                                             widthPx = widthPx,
                                             staffScalePct = staffScalePct,
+                                            voiceFilter = selectedVoiceId,
                                             onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
                                         )
                                     }
@@ -1144,11 +1253,14 @@ private fun EngravedSystemImage(
     systemIndex: Int,
     widthPx: Int,
     staffScalePct: Int,
-    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+    voiceFilter: String?,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int, String?) -> Result<Bitmap>,
 ) {
-    var bmp by remember(abcSource, systemIndex, widthPx, staffScalePct) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(abcSource, systemIndex, widthPx, staffScalePct) {
-        onLoadAbcSystemBitmap(abcSource, systemIndex, widthPx, staffScalePct)
+    var bmp by remember(abcSource, systemIndex, widthPx, staffScalePct, voiceFilter) {
+        mutableStateOf<Bitmap?>(null)
+    }
+    LaunchedEffect(abcSource, systemIndex, widthPx, staffScalePct, voiceFilter) {
+        onLoadAbcSystemBitmap(abcSource, systemIndex, widthPx, staffScalePct, voiceFilter)
             .onSuccess { bmp = it }
     }
     if (bmp != null) {
@@ -1589,8 +1701,8 @@ private fun StandScreenTabletPreview() {
             onPlayAudioClip = {},
             onAllowAskOnce = {},
             onDenyAsk = { _, _ -> },
-            onMeasureAbcSystems = { _, _, _ -> Result.failure(IllegalStateException("preview")) },
-            onLoadAbcSystemBitmap = { _, _, _, _ -> Result.failure(IllegalStateException("preview")) },
+            onMeasureAbcSystems = { _, _, _, _ -> Result.failure(IllegalStateException("preview")) },
+            onLoadAbcSystemBitmap = { _, _, _, _, _ -> Result.failure(IllegalStateException("preview")) },
             onLoadVisualBitmap = { _, _ -> Result.failure(IllegalStateException("preview")) },
         )
     }

@@ -59,6 +59,7 @@ import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.TailscaleStatus
+import dev.kaijutsu.android.midi.MidiMonitorState
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
 import dev.kaijutsu.android.speech.ClipCaptureState
 import dev.kaijutsu.android.speech.PlaybackProgress
@@ -106,6 +107,7 @@ fun KaijutsuApp(
     clipDestinationLabel: String = "",
     clipPreviewProgress: PlaybackProgress? = null,
     clipMediaVolumeWarning: String? = null,
+    midiState: MidiMonitorState = MidiMonitorState(),
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -140,6 +142,10 @@ fun KaijutsuApp(
     onDiscardClip: () -> Unit = {},
     onSaveClipOnly: () -> Unit = {},
     onSendClip: () -> Unit = {},
+    onCaptureMidiWindow: (Int) -> Unit = {},
+    onDiscardMidiClip: () -> Unit = {},
+    onSaveMidiClipOnly: () -> Unit = {},
+    onSendMidiClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -153,10 +159,10 @@ fun KaijutsuApp(
     onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap> = { _, _ ->
         Result.failure(IllegalStateException("media loader unavailable"))
     },
-    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest> = { _, _, _ ->
+    onMeasureAbcSystems: suspend (String, Int, Int, String?) -> Result<AbcLayoutManifest> = { _, _, _, _ ->
         Result.failure(IllegalStateException("measure unavailable"))
     },
-    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap> = { _, _, _, _ ->
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int, String?) -> Result<Bitmap> = { _, _, _, _, _ ->
         Result.failure(IllegalStateException("system render unavailable"))
     },
     onOpenChartInStand: (String) -> Unit = {},
@@ -342,6 +348,7 @@ fun KaijutsuApp(
                         clipDestinationLabel = clipDestinationLabel,
                         clipPreviewProgress = clipPreviewProgress,
                         clipMediaVolumeWarning = clipMediaVolumeWarning,
+                        midiState = midiState,
                         speakerEnabled = speakerEnabled,
                         audioMonitorEnabled = audioMonitorEnabled,
                         isSpeaking = isSpeaking,
@@ -375,6 +382,10 @@ fun KaijutsuApp(
                         onDiscardClip = onDiscardClip,
                         onSaveClipOnly = onSaveClipOnly,
                         onSendClip = onSendClip,
+                        onCaptureMidiWindow = onCaptureMidiWindow,
+                        onDiscardMidiClip = onDiscardMidiClip,
+                        onSaveMidiClipOnly = onSaveMidiClipOnly,
+                        onSendMidiClip = onSendMidiClip,
                         onDiscardDraft = onDiscardDraft,
                         onSendDraft = onSendDraft,
                         onToggleSpeaker = onToggleSpeaker,
@@ -417,6 +428,7 @@ fun KaijutsuApp(
                             clipDestinationLabel = clipDestinationLabel,
                             clipPreviewProgress = clipPreviewProgress,
                             clipMediaVolumeWarning = clipMediaVolumeWarning,
+                            midiState = midiState,
                             detectedRotation = detectedRotation,
                             speakerEnabled = speakerEnabled,
                             isSpeaking = isSpeaking || isAudioPlaying,
@@ -436,6 +448,10 @@ fun KaijutsuApp(
                             onDiscardClip = onDiscardClip,
                             onSaveClipOnly = onSaveClipOnly,
                             onSendClip = onSendClip,
+                            onCaptureMidiWindow = onCaptureMidiWindow,
+                            onDiscardMidiClip = onDiscardMidiClip,
+                            onSaveMidiClipOnly = onSaveMidiClipOnly,
+                            onSendMidiClip = onSendMidiClip,
                             onDiscardDraft = onDiscardDraft,
                             onSendDraft = onSendDraft,
                             onReconcilePending = onReconcilePending,
@@ -469,6 +485,7 @@ fun KaijutsuApp(
                         clipDestinationLabel = clipDestinationLabel,
                         clipPreviewProgress = clipPreviewProgress,
                         clipMediaVolumeWarning = clipMediaVolumeWarning,
+                        midiState = midiState,
                         detectedRotation = detectedRotation,
                         speakerEnabled = speakerEnabled,
                         isSpeaking = isSpeaking || isAudioPlaying,
@@ -488,6 +505,10 @@ fun KaijutsuApp(
                         onDiscardClip = onDiscardClip,
                         onSaveClipOnly = onSaveClipOnly,
                         onSendClip = onSendClip,
+                        onCaptureMidiWindow = onCaptureMidiWindow,
+                        onDiscardMidiClip = onDiscardMidiClip,
+                        onSaveMidiClipOnly = onSaveMidiClipOnly,
+                        onSendMidiClip = onSendMidiClip,
                         onDiscardDraft = onDiscardDraft,
                         onSendDraft = onSendDraft,
                         onReconcilePending = onReconcilePending,

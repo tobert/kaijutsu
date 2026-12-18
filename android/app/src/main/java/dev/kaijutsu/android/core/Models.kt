@@ -37,11 +37,19 @@ data class AbcSystemMeta(
 )
 
 @Serializable
+data class AbcVoiceMeta(
+    val id: String,
+    val label: String,
+)
+
+@Serializable
 data class AbcLayoutManifest(
     val title: String,
     @SerialName("tune_count") val tuneCount: Int = 1,
     @SerialName("system_count") val systemCount: Int = 0,
     val systems: List<AbcSystemMeta> = emptyList(),
+    val voices: List<AbcVoiceMeta> = emptyList(),
+    @SerialName("active_voice") val activeVoice: String? = null,
 )
 
 @Serializable

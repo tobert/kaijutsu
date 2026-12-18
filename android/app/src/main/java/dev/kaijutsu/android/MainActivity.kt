@@ -59,6 +59,7 @@ import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
+import dev.kaijutsu.android.midi.UsbMidiInputManager
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
 import dev.kaijutsu.android.notify.LedgerAlertNotifier
 import dev.kaijutsu.android.speech.AudioClipRecorder
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var ledgerAlertNotifier: LedgerAlertNotifier
     private lateinit var speechPlayer: SpeechPlayer
     private lateinit var audioMonitorPlayer: AudioMonitorPlayer
+    private lateinit var usbMidiManager: UsbMidiInputManager
     private val audioClipRecorder = AudioClipRecorder()
     private val mediaBitmapCache = MediaBitmapCache()
     private var speechEngine: OnDeviceSpeechEngine? = null
@@ -252,6 +254,7 @@ class MainActivity : ComponentActivity() {
 
         speechPlayer = SpeechPlayer(this).apply { init() }
         audioMonitorPlayer = AudioMonitorPlayer(this).apply { init() }
+        usbMidiManager = UsbMidiInputManager(this).apply { start() }
         ledgerAlertNotifier = LedgerAlertNotifier(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             speechEngine = MlKitGenAiSpeechEngine(this)
@@ -347,6 +350,7 @@ class MainActivity : ComponentActivity() {
             val playbackProgress by audioMonitorPlayer.playbackProgress.collectAsState()
             val hardwareMetrics by audioMonitorPlayer.hardwareMetrics.collectAsState()
             val clipState by audioClipRecorder.state.collectAsState()
+            val midiState by usbMidiManager.state.collectAsState()
             val activeCtxInfo = contexts.firstOrNull { it.contextId == activeContextId }
             val clipDestinationLabel = buildString {
                 append(activeContextLabel.ifBlank { activeCtxInfo?.label.orEmpty() })
@@ -411,6 +415,7 @@ class MainActivity : ComponentActivity() {
                     clipDestinationLabel = clipDestinationLabel,
                     clipPreviewProgress = playbackProgress,
                     clipMediaVolumeWarning = clipMediaVolumeWarning,
+                    midiState = midiState,
                     detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
@@ -469,6 +474,14 @@ class MainActivity : ComponentActivity() {
                     },
                     onSaveClipOnly = { uploadStagedAudioClip(triggerTurn = false) },
                     onSendClip = { uploadStagedAudioClip(triggerTurn = true) },
+                    onCaptureMidiWindow = { windowSec ->
+                        if (usbMidiManager.captureLastSeconds(windowSec) == null) {
+                            Toast.makeText(this@MainActivity, "No MIDI notes in the last ${windowSec}s", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onDiscardMidiClip = { usbMidiManager.discardStagedClip() },
+                    onSaveMidiClipOnly = { uploadStagedMidiClip(triggerTurn = false) },
+                    onSendMidiClip = { uploadStagedMidiClip(triggerTurn = true) },
                     onDiscardDraft = {
                         listenJob?.cancel()
                         listenJob = null
@@ -517,11 +530,11 @@ class MainActivity : ComponentActivity() {
                     onLoadVisualBitmap = { visual, widthPx ->
                         mediaBitmapCache.loadVisual(visual, widthPx) { sessionHandle.get() }
                     },
-                    onMeasureAbcSystems = { src, widthPx, scale ->
-                        mediaBitmapCache.measureAbcSystems(src, widthPx, scale)
+                    onMeasureAbcSystems = { src, widthPx, scale, voice ->
+                        mediaBitmapCache.measureAbcSystems(src, widthPx, scale, voice)
                     },
-                    onLoadAbcSystemBitmap = { src, idx, widthPx, scale ->
-                        mediaBitmapCache.loadAbcSystemBitmap(src, idx, widthPx, scale)
+                    onLoadAbcSystemBitmap = { src, idx, widthPx, scale, voice ->
+                        mediaBitmapCache.loadAbcSystemBitmap(src, idx, widthPx, scale, voice)
                     },
                     onOpenChartInStand = { chartKey ->
                         standPinnedChartKey = chartKey
@@ -630,6 +643,7 @@ class MainActivity : ComponentActivity() {
         audioPollJob?.cancel()
         listenJob?.cancel()
         audioClipRecorder.shutdown()
+        usbMidiManager.shutdown()
         speechEngine?.close()
         speechPlayer.shutdown()
         audioMonitorPlayer.shutdown()
@@ -911,6 +925,70 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(
                     this@MainActivity,
                     "Clip upload error: ${t.message ?: "unknown"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private fun uploadStagedMidiClip(triggerTurn: Boolean) {
+        val clip = usbMidiManager.state.value.stagedClip ?: return
+        val ctx = activeContextId
+        val handle = sessionHandle.get()
+        if (ctx.isNullOrBlank() || handle == 0L || !NativeBridge.isLoaded) {
+            Toast.makeText(this, "Connect to a server before uploading MIDI", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val userNote = if (triggerTurn) draftText.trim() else ""
+        val combinedPrompt = if (triggerTurn) {
+            if (userNote.isNotEmpty()) "$userNote\n\n${clip.summaryPrompt}" else clip.summaryPrompt
+        } else {
+            ""
+        }
+        usbMidiManager.markUploading(if (triggerTurn) "Sending MIDI clip" else "Saving MIDI clip")
+        lifecycleScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.uploadMidiClip(
+                        handle = handle,
+                        contextId = ctx,
+                        midiBytes = clip.smfBytes,
+                        durationMs = clip.durationMs,
+                        summaryPrompt = combinedPrompt,
+                        triggerTurn = triggerTurn,
+                    )
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    usbMidiManager.discardStagedClip()
+                    if (triggerTurn && userNote.isNotEmpty() && activeContextId == ctx && draftText.trim() == userNote) {
+                        draftText = ""
+                        partialText = ""
+                        draftWasDictated = false
+                        draftsByContext.remove(ctx)
+                        dictatedByContext.remove(ctx)
+                        draftPhase = DraftPhaseUi.Idle
+                    }
+                    refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
+                    val toastMsg = if (triggerTurn) {
+                        "Sent MIDI clip (${clip.noteCount} notes)"
+                    } else {
+                        "Saved MIDI clip (${clip.noteCount} notes) to ${activeContextLabel.ifBlank { "context" }}"
+                    }
+                    Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
+                } else {
+                    usbMidiManager.clearUploading()
+                    val err = root?.get("error")?.jsonPrimitive?.content ?: "upload failed"
+                    Toast.makeText(this@MainActivity, "MIDI upload failed: $err", Toast.LENGTH_LONG).show()
+                }
+            } catch (ce: CancellationException) {
+                usbMidiManager.clearUploading()
+                throw ce
+            } catch (t: Throwable) {
+                usbMidiManager.clearUploading()
+                Toast.makeText(
+                    this@MainActivity,
+                    "MIDI upload error: ${t.message ?: "unknown"}",
                     Toast.LENGTH_LONG,
                 ).show()
             }

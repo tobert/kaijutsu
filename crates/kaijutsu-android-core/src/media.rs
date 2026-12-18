@@ -54,6 +54,14 @@ pub struct AbcSystemMeta {
     pub tune_index: usize,
 }
 
+/// One selectable musical voice/part extracted from a multi-voice ABC score
+/// (e.g. `V:1 name="Trombone 1"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbcVoiceMeta {
+    pub id: String,
+    pub label: String,
+}
+
 /// Layout manifest for per-system ABC rendering & whole-system page turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbcLayoutManifest {
@@ -61,6 +69,12 @@ pub struct AbcLayoutManifest {
     pub tune_count: usize,
     pub system_count: usize,
     pub systems: Vec<AbcSystemMeta>,
+    /// Available voices in the score (empty or length 1 for single-voice scores).
+    #[serde(default)]
+    pub voices: Vec<AbcVoiceMeta>,
+    /// Active voice ID when filtered to one part; `None` for full score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_voice: Option<String>,
 }
 
 struct CachedSystemSvg {
@@ -78,22 +92,112 @@ const LAYOUT_CACHE_CAP: usize = 8;
 static ABC_LAYOUT_CACHE: LazyLock<Mutex<VecDeque<(u64, Arc<CachedAbcLayout>)>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(LAYOUT_CACHE_CAP)));
 
-fn layout_cache_key(abc_source: &str, target_width_px: u32, staff_scale_pct: u32) -> u64 {
+fn layout_cache_key(
+    abc_source: &str,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+    voice_filter: Option<&str>,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     abc_source.hash(&mut h);
     target_width_px.hash(&mut h);
     staff_scale_pct.hash(&mut h);
+    voice_filter.unwrap_or("").hash(&mut h);
     h.finish()
+}
+
+fn extract_tune_voices(tune: &kaijutsu_abc::Tune) -> Vec<AbcVoiceMeta> {
+    let mut out = Vec::new();
+    for (idx, v) in tune.voices.iter().enumerate() {
+        let id = v
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| (idx + 1).to_string());
+        let header_name = tune
+            .header
+            .voice_defs
+            .iter()
+            .find(|vd| vd.id.eq_ignore_ascii_case(&id))
+            .and_then(|vd| vd.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = v
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(header_name)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Voice {id}"));
+        if !out.iter().any(|existing: &AbcVoiceMeta| existing.id.eq_ignore_ascii_case(&id)) {
+            out.push(AbcVoiceMeta { id, label });
+        }
+    }
+    out
+}
+
+fn filter_tune_to_voice(
+    tune: &kaijutsu_abc::Tune,
+    voice_filter: Option<&str>,
+) -> (kaijutsu_abc::Tune, Option<String>) {
+    let Some(req) = voice_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (tune.clone(), None);
+    };
+    let matched = tune.voices.iter().enumerate().find(|(idx, v)| {
+        let vid = v
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| (idx + 1).to_string());
+        if vid.eq_ignore_ascii_case(req) {
+            return true;
+        }
+        if v.name
+            .as_deref()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(req))
+        {
+            return true;
+        }
+        tune.header
+            .voice_defs
+            .iter()
+            .find(|vd| vd.id.eq_ignore_ascii_case(&vid))
+            .and_then(|vd| vd.name.as_deref())
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(req))
+    });
+    let Some((idx, voice)) = matched else {
+        // Requested voice not in this score (e.g. switched to a single-voice chart):
+        // fall back cleanly to the full score rather than rendering blank.
+        return (tune.clone(), None);
+    };
+    let resolved_id = voice
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| (idx + 1).to_string());
+    let mut filtered = tune.clone();
+    // Keep `header.voice_defs` intact so clef=bass / transpose= attributes stay honored.
+    filtered.voices = vec![voice.clone()];
+    (filtered, Some(resolved_id))
 }
 
 fn get_or_build_abc_layout(
     abc_source: &str,
     target_width_px: u32,
     staff_scale_pct: u32,
+    voice_filter: Option<&str>,
 ) -> Result<Arc<CachedAbcLayout>, String> {
     let width_clamped = target_width_px.clamp(320, MAX_RASTER_WIDTH);
     let scale_clamped = staff_scale_pct.clamp(70, 160);
-    let key = layout_cache_key(abc_source, width_clamped, scale_clamped);
+    let norm_filter = voice_filter.map(str::trim).filter(|s| !s.is_empty());
+    let key = layout_cache_key(abc_source, width_clamped, scale_clamped, norm_filter);
     {
         let cache = ABC_LAYOUT_CACHE.lock();
         if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
@@ -111,6 +215,12 @@ fn get_or_build_abc_layout(
             .unwrap_or_else(|| "no ABC tune found".into());
         return Err(reason);
     }
+
+    let voices = parsed
+        .value
+        .first()
+        .map(extract_tune_voices)
+        .unwrap_or_default();
 
     let title = parsed
         .value
@@ -138,8 +248,13 @@ fn get_or_build_abc_layout(
     };
 
     let mut systems = Vec::new();
+    let mut active_voice: Option<String> = None;
     for (tune_index, tune) in parsed.value.iter().enumerate() {
-        for elems in engrave_systems(tune, &opts, svg_width) {
+        let (engraved_tune, matched_voice) = filter_tune_to_voice(tune, norm_filter);
+        if tune_index == 0 {
+            active_voice = matched_voice;
+        }
+        for elems in engrave_systems(&engraved_tune, &opts, svg_width) {
             if elems.is_empty() {
                 continue;
             }
@@ -173,6 +288,8 @@ fn get_or_build_abc_layout(
         tune_count: parsed.value.len(),
         system_count: systems.len(),
         systems: systems.iter().map(|s| s.meta.clone()).collect(),
+        voices,
+        active_voice,
     };
     let built = Arc::new(CachedAbcLayout { manifest, systems });
     LAST_ABC_ENGRAVE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -191,7 +308,17 @@ pub fn measure_abc_systems(
     target_width_px: u32,
     staff_scale_pct: u32,
 ) -> Result<AbcLayoutManifest, String> {
-    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct)?;
+    measure_abc_systems_for_voice(abc_source, target_width_px, staff_scale_pct, None)
+}
+
+/// Measure per-system ABC layout optionally filtered to a single `V:` part.
+pub fn measure_abc_systems_for_voice(
+    abc_source: &str,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+    voice_filter: Option<&str>,
+) -> Result<AbcLayoutManifest, String> {
+    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct, voice_filter)?;
     Ok(layout.manifest.clone())
 }
 
@@ -202,8 +329,19 @@ pub fn render_abc_system_png(
     target_width_px: u32,
     staff_scale_pct: u32,
 ) -> Result<Vec<u8>, String> {
+    render_abc_system_png_for_voice(abc_source, system_index, target_width_px, staff_scale_pct, None)
+}
+
+/// Render one engraved ABC staff system optionally filtered to a single `V:` part.
+pub fn render_abc_system_png_for_voice(
+    abc_source: &str,
+    system_index: usize,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+    voice_filter: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let started = Instant::now();
-    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct)?;
+    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct, voice_filter)?;
     let sys = layout
         .systems
         .get(system_index)
@@ -456,5 +594,44 @@ K:F#m
         let err = encode_media_error_frame("missing");
         assert_eq!(err[0], MEDIA_FRAME_ERROR);
         assert_eq!(&err[1..], b"missing");
+    }
+
+    #[test]
+    fn multi_voice_abc_extracts_parts_and_filters_each_trombone_independently() {
+        let duet = "\
+X:1
+T:Trombone Duet
+M:4/4
+L:1/4
+V:1 name=\"Trombone 1\" clef=bass
+V:2 name=\"Trombone 2\" clef=bass
+K:Bb
+[V:1] B,2 D2 | F2 B2 | A2 G2 | F4 |
+[V:2] B,,2 F,2 | D,2 B,,2 | C,2 E,2 | F,4 |
+";
+        let full = measure_abc_systems_for_voice(duet, 960, 105, None).expect("measure full");
+        assert_eq!(full.voices.len(), 2);
+        assert_eq!(full.voices[0].id, "1");
+        assert_eq!(full.voices[0].label, "Trombone 1");
+        assert_eq!(full.voices[1].id, "2");
+        assert_eq!(full.voices[1].label, "Trombone 2");
+        assert_eq!(full.active_voice, None);
+
+        let part1 = measure_abc_systems_for_voice(duet, 960, 105, Some("1")).expect("measure part 1");
+        assert_eq!(part1.active_voice.as_deref(), Some("1"));
+        assert!(part1.system_count >= 1);
+        assert!(
+            part1.systems[0].height < full.systems[0].height,
+            "single trombone part ({}px) should be shorter vertically than 2-staff score ({}px)",
+            part1.systems[0].height,
+            full.systems[0].height
+        );
+
+        let png2 = render_abc_system_png_for_voice(duet, 0, 960, 105, Some("2")).expect("render part 2");
+        assert_eq!(&png2[0..8], b"\x89PNG\r\n\x1a\n");
+
+        // Unknown voice gracefully falls back to full score without erroring.
+        let fallback = measure_abc_systems_for_voice(duet, 960, 105, Some("Tuba")).expect("fallback");
+        assert_eq!(fallback.active_voice, None);
     }
 }

@@ -51,10 +51,29 @@ object NativeBridge {
         caption: String,
         triggerTurn: Boolean,
     ): String
+    external fun uploadMidiClip(
+        handle: Long,
+        contextId: String,
+        midiBytes: ByteArray,
+        durationMs: Long,
+        summaryPrompt: String,
+        triggerTurn: Boolean,
+    ): String
     external fun renderSvgPng(svg: String, maxWidthPx: Int, lightPaperBg: Boolean): ByteArray
     external fun renderAbcPng(abcSource: String, targetWidthPx: Int): ByteArray
-    external fun measureAbcSystems(abcSource: String, targetWidthPx: Int, staffScalePct: Int): String
-    external fun renderAbcSystemPng(abcSource: String, systemIndex: Int, targetWidthPx: Int, staffScalePct: Int): ByteArray
+    external fun measureAbcSystems(
+        abcSource: String,
+        targetWidthPx: Int,
+        staffScalePct: Int,
+        voiceFilter: String,
+    ): String
+    external fun renderAbcSystemPng(
+        abcSource: String,
+        systemIndex: Int,
+        targetWidthPx: Int,
+        staffScalePct: Int,
+        voiceFilter: String,
+    ): ByteArray
     external fun beatState(handle: Long): String
     external fun updateAudioTelemetry(
         handle: Long,

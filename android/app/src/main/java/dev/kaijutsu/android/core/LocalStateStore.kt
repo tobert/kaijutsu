@@ -27,6 +27,7 @@ data class ChatScrollAnchor(
 @Serializable
 data class StandReadingState(
     val pinnedChartKey: String? = null,
+    val selectedVoiceId: String? = null,
     val currentPage: Int = 0,
     val pageTurnMode: Boolean = true,
     val subMode: String = "music",
