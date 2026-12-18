@@ -2444,6 +2444,12 @@ mod tests {
 
         let spans = Spans::default();
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
+        // While tracing knows one dispatcher it reads a callsite's interest
+        // from the registering thread's default alone, so a callsite another
+        // test registered first stays disabled here. A second dispatcher ends
+        // that mode, and the rebuild counts this one.
+        let _every_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::callsite::rebuild_interest_cache();
         let d = test_dispatcher().await;
         let requester = kaijutsu_types::PrincipalId::new();
         let actor = kaijutsu_types::PrincipalId::new();
