@@ -1550,6 +1550,89 @@ impl KernelHandle {
         })
     }
 
+    /// The owner's console assist state. On demand only: this is never part
+    /// of connecting, subscribing or reconnecting, because a kernel without
+    /// the method answers `Unimplemented`, which a retrying path would loop on.
+    #[tracing::instrument(skip(self), name = "rpc_client.console_assist_status")]
+    pub async fn console_assist_status(
+        &self,
+        console: kaijutsu_types::ContextId,
+    ) -> Result<crate::console_assist::AssistState, crate::console_assist::AssistCallError> {
+        use crate::console_assist as assist;
+        let mut request = self.kernel.console_assist_status_request();
+        request.get().set_console_ctx(console.as_bytes());
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await.map_err(assist::send_error)?;
+        response
+            .get()
+            .and_then(|r| r.get_state())
+            .map_err(RpcError::from)
+            .and_then(assist::read_state)
+            .map_err(assist::decode_error)
+    }
+
+    /// Start one assisted turn with `text`. See [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self, text), name = "rpc_client.console_assist_submit")]
+    pub async fn console_assist_submit(
+        &self,
+        console: kaijutsu_types::ContextId,
+        text: &str,
+    ) -> Result<crate::console_assist::Answer<crate::console_assist::Submitted>, crate::console_assist::AssistCallError> {
+        use crate::console_assist as assist;
+        let mut request = self.kernel.console_assist_submit_request();
+        request.get().set_console_ctx(console.as_bytes());
+        request.get().set_text(text);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await.map_err(assist::send_error)?;
+        response
+            .get()
+            .and_then(|r| r.get_result())
+            .map_err(RpcError::from)
+            .and_then(assist::read_submit)
+            .map_err(assist::decode_error)
+    }
+
+    /// Allow or deny the proposal `ask_id`. See [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self), name = "rpc_client.console_assist_decide")]
+    pub async fn console_assist_decide(
+        &self,
+        ask_id: &str,
+        allow: bool,
+    ) -> Result<crate::console_assist::Answer<crate::console_assist::Decided>, crate::console_assist::AssistCallError> {
+        use crate::console_assist as assist;
+        let mut request = self.kernel.console_assist_decide_request();
+        request.get().set_ask_id(ask_id);
+        request.get().set_allow(allow);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await.map_err(assist::send_error)?;
+        response
+            .get()
+            .and_then(|r| r.get_result())
+            .map_err(RpcError::from)
+            .and_then(assist::read_decide)
+            .map_err(assist::decode_error)
+    }
+
+    /// Stop the assist and abandon its undecided proposals. See
+    /// [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self), name = "rpc_client.console_assist_stop")]
+    pub async fn console_assist_stop(
+        &self,
+        console: kaijutsu_types::ContextId,
+    ) -> Result<crate::console_assist::Answer<crate::console_assist::Stopped>, crate::console_assist::AssistCallError> {
+        use crate::console_assist as assist;
+        let mut request = self.kernel.console_assist_stop_request();
+        request.get().set_console_ctx(console.as_bytes());
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await.map_err(assist::send_error)?;
+        response
+            .get()
+            .and_then(|r| r.get_result())
+            .map_err(RpcError::from)
+            .and_then(assist::read_stop)
+            .map_err(assist::decode_error)
+    }
+
     /// One ask's full record, or `None` when no such ask exists.
     #[tracing::instrument(skip(self), name = "rpc_client.get_ask")]
     pub async fn get_ask(&self, request_id: &str) -> Result<Option<kaijutsu_types::AskDetail>, RpcError> {
@@ -4624,6 +4707,72 @@ mod tests {
             .get_root_as_reader::<crate::kaijutsu_capnp::shell_value::Reader>()
             .expect("read back shell_value");
         read_shell_value(reader).expect("decode shell_value")
+    }
+
+    /// A kernel that implements no method, as a kernel from before console
+    /// assist: every call answers `Unimplemented`.
+    struct EmptyKernel;
+
+    impl crate::kaijutsu_capnp::kernel::Server for EmptyKernel {}
+
+    fn run_local<F: std::future::Future<Output = ()>>(f: F) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, f);
+    }
+
+    #[test]
+    fn a_kernel_without_console_assist_is_unavailable_old_kernel() {
+        use crate::console_assist::{AssistCallError, Unavailable};
+        run_local(async {
+            let kernel = KernelHandle { kernel: capnp_rpc::new_client(EmptyKernel) };
+            let console = kaijutsu_types::ContextId::new();
+            let old = |what: &str, error: AssistCallError| {
+                assert!(
+                    matches!(error, AssistCallError::Unavailable(Unavailable::OldKernel)),
+                    "{what}: expected Unavailable(OldKernel), got {error:?}"
+                );
+            };
+            old("status", kernel.console_assist_status(console).await.unwrap_err());
+            old("submit", kernel.console_assist_submit(console, "hi").await.unwrap_err());
+            old("decide", kernel.console_assist_decide("ask", true).await.unwrap_err());
+            old("stop", kernel.console_assist_stop(console).await.unwrap_err());
+        });
+    }
+
+    #[test]
+    fn an_undecodable_assist_answer_is_unavailable_unknown_not_a_transport_error() {
+        use crate::console_assist::{AssistCallError, Unavailable};
+        use crate::kaijutsu_capnp::{console_assist_state, kernel};
+        // A newer kernel's state names a union variant this client lacks. The
+        // state is written valid, then its discriminant (the u16 at byte 2 of
+        // the data section, after the 8-byte segment table and the 8-byte
+        // root pointer) is overwritten with an ordinal beyond the schema.
+        let mut message = MessageBuilder::new_default();
+        message.init_root::<console_assist_state::Builder>().set_idle("model");
+        let mut bytes = capnp::serialize::write_message_to_words(&message);
+        bytes[18..20].copy_from_slice(&99u16.to_le_bytes());
+        struct FutureKernel(Vec<u8>);
+        impl kernel::Server for FutureKernel {
+            fn console_assist_status(
+                self: std::rc::Rc<Self>,
+                _: kernel::ConsoleAssistStatusParams,
+                mut results: kernel::ConsoleAssistStatusResults,
+            ) -> impl std::future::Future<Output = Result<(), capnp::Error>> + 'static {
+                let message = capnp::serialize::read_message_from_flat_slice(
+                    &mut &self.0[..],
+                    capnp::message::ReaderOptions::new(),
+                )
+                .unwrap();
+                let state = message.get_root::<console_assist_state::Reader>().unwrap();
+                results.get().set_state(state).unwrap();
+                std::future::ready(Ok(()))
+            }
+        }
+        run_local(async {
+            let kernel = KernelHandle { kernel: capnp_rpc::new_client(FutureKernel(bytes)) };
+            let error = kernel.console_assist_status(kaijutsu_types::ContextId::new()).await.unwrap_err();
+            assert!(matches!(error, AssistCallError::Unavailable(Unavailable::Unknown)), "got {error:?}");
+        });
     }
 
     #[test]

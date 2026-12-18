@@ -243,6 +243,9 @@ impl Drop for SharedKernelState {
 /// Server-wide state. Shared via Arc across all SSH connections.
 pub struct ServerRegistry {
     pub kernel: SharedKernel,
+    /// The keyring the server authenticates against. Console assist reads a
+    /// key's role from it on every call.
+    pub auth_db: Arc<parking_lot::Mutex<crate::auth_db::AuthDb>>,
 }
 
 /// Spawn the server-lifetime editor reconciler.
@@ -384,6 +387,13 @@ type PeerAttachments = (Arc<Kernel>, Vec<(String, u64)>);
 
 pub struct ConnectionState {
     pub principal: PrincipalId,
+    /// Fingerprint of the SSH key this connection authenticated with. `None`
+    /// on a path with no key (tests, ephemeral wiring), which no role check
+    /// ever accepts.
+    pub key_fingerprint: Option<String>,
+    /// The keyring `key_fingerprint` is read against at the time of a console
+    /// assist call. `None` fails closed.
+    pub keyring: Option<Arc<parking_lot::Mutex<crate::auth_db::AuthDb>>>,
     pub session_id: SessionId,
     /// Global session map for context tracking.
     pub session_contexts: kaijutsu_kernel::runtime::context_engine::SessionContextMap,
@@ -424,10 +434,13 @@ pub struct ConnectionState {
 impl ConnectionState {
     pub fn new(
         principal: PrincipalId,
+        key_fingerprint: Option<String>,
         session_contexts: kaijutsu_kernel::runtime::context_engine::SessionContextMap,
     ) -> Self {
         Self {
             principal,
+            key_fingerprint,
+            keyring: None,
             session_id: SessionId::new(),
             session_contexts,
             command_history: Vec::new(),
@@ -4369,6 +4382,155 @@ impl kernel::Server for KernelImpl {
             }
             .instrument(span),
         )
+    }
+
+    // --- Console assist ---
+    //
+    // Each call passes `console_assist_wire`'s gate first: the connection's
+    // key must be a `user` key in auth.db now, and its principal must own
+    // the console. A refusal there makes no kernel call.
+
+    fn console_assist_status(
+        self: Rc<Self>,
+        params: kernel::ConsoleAssistStatusParams,
+        mut results: kernel::ConsoleAssistStatusResults,
+    ) -> Promise<(), capnp::Error> {
+        use crate::console_assist_wire as wire;
+        let p = pry!(params.get());
+        let _span = extract_rpc_trace(p.get_trace(), "console_assist_status").entered();
+        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
+            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let kernel = &self.kernel.kernel;
+        let gated = wire::gate_console(&self.connection.borrow(), kernel, console);
+        let out = results.get().init_state();
+        match gated {
+            Err(refusal) => wire::set_state_refused(out, refusal),
+            Ok((owner, _)) => match kaijutsu_kernel::runtime::console_assist::status(kernel, owner, console) {
+                Ok(state) => wire::set_state(out, &state),
+                Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStatus: {error}"))),
+            },
+        }
+        Promise::ok(())
+    }
+
+    fn console_assist_submit(
+        self: Rc<Self>,
+        params: kernel::ConsoleAssistSubmitParams,
+        mut results: kernel::ConsoleAssistSubmitResults,
+    ) -> Promise<(), capnp::Error> {
+        use crate::console_assist_wire as wire;
+        use kaijutsu_kernel::runtime::console_assist::{self as assist, AssistState};
+        let p = pry!(params.get());
+        let _span = extract_rpc_trace(p.get_trace(), "console_assist_submit").entered();
+        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
+            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let text = pry!(pry!(p.get_text()).to_str()).to_owned();
+        let kernel = self.kernel.kernel.clone();
+        let (owner, origin) = match wire::gate_console(&self.connection.borrow(), &kernel, console) {
+            Ok(gated) => gated,
+            Err(refusal) => {
+                wire::set_submit_refused(results.get().init_result(), refusal);
+                return Promise::ok(());
+            }
+        };
+        // Submit never makes the assist child or picks its model: with none
+        // configured it refuses, and whoever sets the assist up supplies one.
+        let state = match assist::status(&kernel, owner, console) {
+            Ok(state) => state,
+            Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistSubmit: {error}"))),
+        };
+        let refusal = match state {
+            AssistState::NotConfigured => Some(crate::kaijutsu_capnp::ConsoleAssistRefusal::NotConfigured),
+            AssistState::NoModel => Some(crate::kaijutsu_capnp::ConsoleAssistRefusal::NoModel),
+            AssistState::Responding { .. } => Some(crate::kaijutsu_capnp::ConsoleAssistRefusal::Busy),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            wire::set_submit_refused(results.get().init_result(), refusal);
+            return Promise::ok(());
+        }
+        let span = tracing::info_span!("rpc", method = "console_assist_submit");
+        Promise::from_future(
+            async move {
+                let receipt = assist::submit(&kernel, origin, console, &text)
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("consoleAssistSubmit: {e}")))?;
+                wire::set_submitted(results.get().init_result(), receipt.assist_ctx, receipt.epoch);
+                Ok(())
+            }
+            .instrument(span),
+        )
+    }
+
+    fn console_assist_decide(
+        self: Rc<Self>,
+        params: kernel::ConsoleAssistDecideParams,
+        mut results: kernel::ConsoleAssistDecideResults,
+    ) -> Promise<(), capnp::Error> {
+        use crate::console_assist_wire as wire;
+        let p = pry!(params.get());
+        let _span = extract_rpc_trace(p.get_trace(), "console_assist_decide").entered();
+        let ask_id = pry!(pry!(p.get_ask_id()).to_str()).to_owned();
+        let allow = p.get_allow();
+        let kernel = self.kernel.kernel.clone();
+        let origin = match wire::gate_proposal(&self.connection.borrow(), &kernel, &ask_id) {
+            Ok(origin) => origin,
+            Err(refusal) => {
+                wire::set_decide_refused(results.get().init_result(), refusal);
+                return Promise::ok(());
+            }
+        };
+        let span = tracing::info_span!("rpc", method = "console_assist_decide");
+        Promise::from_future(
+            async move {
+                match kaijutsu_kernel::runtime::console_assist::decide(&kernel, origin, &ask_id, allow).await {
+                    Ok(receipt) => wire::set_decided(results.get().init_result(), &receipt),
+                    Err(error) => match wire::decide_refusal(error) {
+                        Ok(refusal) => wire::set_decide_refused(results.get().init_result(), refusal),
+                        Err(fault) => return Err(capnp::Error::failed(format!("consoleAssistDecide: {fault}"))),
+                    },
+                }
+                Ok(())
+            }
+            .instrument(span),
+        )
+    }
+
+    fn console_assist_stop(
+        self: Rc<Self>,
+        params: kernel::ConsoleAssistStopParams,
+        mut results: kernel::ConsoleAssistStopResults,
+    ) -> Promise<(), capnp::Error> {
+        use crate::console_assist_wire as wire;
+        use kaijutsu_kernel::runtime::console_assist::{self as assist, AssistState};
+        let p = pry!(params.get());
+        let _span = extract_rpc_trace(p.get_trace(), "console_assist_stop").entered();
+        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
+            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let kernel = &self.kernel.kernel;
+        let (owner, origin) = match wire::gate_console(&self.connection.borrow(), kernel, console) {
+            Ok(gated) => gated,
+            Err(refusal) => {
+                wire::set_stop_refused(results.get().init_result(), refusal);
+                return Promise::ok(());
+            }
+        };
+        match assist::status(kernel, owner, console) {
+            Ok(AssistState::NotConfigured) => {
+                wire::set_stop_refused(
+                    results.get().init_result(),
+                    crate::kaijutsu_capnp::ConsoleAssistRefusal::NotConfigured,
+                );
+                return Promise::ok(());
+            }
+            Ok(_) => {}
+            Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStop: {error}"))),
+        }
+        match assist::stop(kernel, origin, console) {
+            Ok(receipt) => wire::set_stopped(results.get().init_result(), &receipt),
+            Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStop: {error}"))),
+        }
+        Promise::ok(())
     }
 
     // --- Timeline Navigation ---
@@ -8969,7 +9131,7 @@ mod connection_state_tests {
 
     #[test]
     fn dropping_streaming_preparation_cancels_work_and_releases_its_slot() {
-        let connection = Rc::new(RefCell::new(ConnectionState::new(test_principal(), session_context_map())));
+        let connection = Rc::new(RefCell::new(ConnectionState::new(test_principal(), None, session_context_map())));
         let pending = StreamingRegistration::new(connection.clone()).unwrap();
         let cancel = pending.cancel.clone();
         let first_id = pending.exec_id;
@@ -8983,7 +9145,7 @@ mod connection_state_tests {
 
     #[test]
     fn drop_cancels_registered_streaming_executions() {
-        let mut state = ConnectionState::new(test_principal(), session_context_map());
+        let mut state = ConnectionState::new(test_principal(), None, session_context_map());
         let cancel = state.register_execution(1);
         drop(state);
         assert!(cancel.is_cancelled(), "connection teardown must stop its execution");
@@ -8992,7 +9154,7 @@ mod connection_state_tests {
     #[test]
     fn drop_cancels_conn_cancel_token() {
         let session_contexts = session_context_map();
-        let state = ConnectionState::new(test_principal(), session_contexts);
+        let state = ConnectionState::new(test_principal(), None, session_contexts);
         let token = state.cancel_token();
         assert!(!token.is_cancelled(), "fresh token must not be cancelled");
         drop(state);
@@ -9007,7 +9169,7 @@ mod connection_state_tests {
     fn drop_removes_session_contexts_entry() {
         let session_contexts = session_context_map();
         let ctx_id = kaijutsu_types::ContextId::new();
-        let state = ConnectionState::new(test_principal(), session_contexts.clone());
+        let state = ConnectionState::new(test_principal(), None, session_contexts.clone());
         let session_id = state.session_id;
         // Simulate join_context inserting an active context for this session.
         session_contexts.insert(session_id, ctx_id);
@@ -9027,7 +9189,7 @@ mod connection_state_tests {
         };
 
         let store = Arc::new(MidiPresenceStore::new());
-        let mut state = ConnectionState::new(test_principal(), session_context_map());
+        let mut state = ConnectionState::new(test_principal(), None, session_context_map());
         state.attach_midi_presence(store.clone());
         let session_id = state.session_id;
 
@@ -9072,7 +9234,7 @@ mod connection_state_tests {
         };
 
         let store = Arc::new(MidiPresenceStore::new());
-        let state = ConnectionState::new(test_principal(), session_context_map());
+        let state = ConnectionState::new(test_principal(), None, session_context_map());
         let session_id = state.session_id;
         store
             .record(MidiPresenceRecord::from_sink(
@@ -9091,7 +9253,7 @@ mod connection_state_tests {
     #[test]
     fn cancel_token_is_shared_with_clones() {
         let session_contexts = session_context_map();
-        let state = ConnectionState::new(test_principal(), session_contexts);
+        let state = ConnectionState::new(test_principal(), None, session_contexts);
         let a = state.cancel_token();
         let b = state.cancel_token();
         drop(state);
@@ -9837,7 +9999,7 @@ mod semantic_search_tests {
                 &[],
             ).await.unwrap();
             let connection = Rc::new(RefCell::new(ConnectionState::new(
-                PrincipalId::system(), shared.session_contexts.clone(),
+                PrincipalId::system(), None, shared.session_contexts.clone(),
             )));
             let client: kernel::Client = capnp_rpc::new_client(KernelImpl::new(shared, connection));
             let mut request = client.search_similar_request();
@@ -9885,6 +10047,7 @@ mod get_config_tests {
             .unwrap();
             let connection = Rc::new(RefCell::new(ConnectionState::new(
                 PrincipalId::system(),
+                None,
                 shared.session_contexts.clone(),
             )));
             let client: kernel::Client = capnp_rpc::new_client(KernelImpl::new(shared, connection));

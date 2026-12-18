@@ -191,3 +191,44 @@ fn no_bootstrap_yet_fails_loudly_not_silently() {
         "should explain that the server has never bootstrapped this HOME: {stderr}"
     );
 }
+
+/// The role a key was given, as `list-keys` prints it beside its fingerprint.
+fn listed_role(fx: &Fixture, fingerprint: &str) -> String {
+    let out = fx.run(&["list-keys"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = stdout.lines().find(|line| line.contains(fingerprint)).unwrap_or_else(|| panic!("no line for {fingerprint}: {stdout}"));
+    line.split_whitespace().nth(2).expect("a role column").to_string()
+}
+
+/// `add-key --role` classifies the key as it binds it; without the flag a
+/// key is unknown; `set-key-role` changes a bound key offline; a rebind
+/// resets the role; and a role outside the set is refused by the parser.
+#[test]
+fn add_key_role_and_set_key_role_classify_a_key_offline() {
+    let fx = Fixture::new("hajime");
+    let (user_path, user_fp) = fx.write_pubkey("user-key");
+    let (plain_path, plain_fp) = fx.write_pubkey("plain-key");
+
+    let out = fx.run(&["add-key", user_path.to_str().unwrap(), "--as", "hajime", "--role", "user"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = fx.run(&["add-key", plain_path.to_str().unwrap(), "--as", "hajime"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &user_fp), "user");
+    assert_eq!(listed_role(&fx, &plain_fp), "unknown");
+
+    let out = fx.run(&["set-key-role", &plain_fp, "specialized-mcp"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &plain_fp), "specialized_mcp");
+    assert_eq!(listed_role(&fx, &user_fp), "user", "set-key-role changed another key");
+
+    let out = fx.run(&["add-key", user_path.to_str().unwrap(), "--as", "hajime", "--rebind"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &user_fp), "unknown", "a rebind must reset the role");
+
+    let out = fx.run(&["set-key-role", "SHA256:nobody", "user"]);
+    assert!(!out.status.success(), "set-key-role on an unbound fingerprint must fail");
+    let out = fx.run(&["set-key-role", &plain_fp, "admin"]);
+    assert!(!out.status.success(), "an unknown role must be refused");
+    assert_eq!(listed_role(&fx, &plain_fp), "specialized_mcp");
+}
