@@ -49,6 +49,13 @@ impl Rig {
         d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
         d.kernel().register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
             .await.unwrap();
+        // The test rc tree drops kohai's host-exec grant; the reviewed
+        // template is the shipped one, so the tree gets the shipped body back.
+        // Host execution itself stays off in this kernel.
+        crate::kj::test_helpers::install_rc_script_file(
+            &d, "/config/rc/kohai/create/S10-binding.kai",
+            crate::seed_scripts::seed_body("/config/rc/kohai/create/S10-binding.kai").unwrap(),
+        ).await;
         Self { d, owner, console }
     }
 
@@ -554,7 +561,12 @@ async fn propose_leaves_a_pending_ask_and_ends_the_turn() {
 
     let proposal = pending_only(&rig);
     assert_eq!((proposal.op.as_str(), proposal.epoch), (OP_CREATE_COLLABORATOR, 2));
-    assert_eq!(proposal.payload, r#"{"label":"scribe","template":"kohai-tester"}"#);
+    let pinned: CollaboratorPayload = serde_json::from_str(&proposal.payload).unwrap();
+    let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
+    assert_eq!((pinned.label.as_str(), pinned.template.as_str(), pinned.rc_dir.as_str()), ("scribe", "kohai-tester", "kohai"));
+    assert_eq!(pinned.principal_id, template.principal_id, "the kernel pinned the principal the name resolved to");
+    assert_eq!(pinned.scripts, shipped_create_pin("kohai"), "the kernel pinned the create scripts that would run");
+    assert_eq!(pinned.scripts.len(), TEST_REVIEWED_RC_DIRS[0].create_scripts.len());
     assert_eq!(proposal.digest, crate::kernel_db::payload_digest(&proposal.payload));
     assert_eq!(proposal.run_state, crate::kernel_db::ProposalRunState::Waiting);
     assert_eq!(rig.status(&proposal.request_id), approval_ledger::types::ApprovalStatus::Pending);
@@ -672,7 +684,7 @@ fn tool_call_ctx(ctx: ContextId, actor: PrincipalId, turn: Option<kaijutsu_types
 }
 
 async fn call_propose(rig: &Rig, call: &crate::mcp::CallContext, input: serde_json::Value) -> Result<crate::mcp::KernelToolResult, crate::mcp::McpError> {
-    let server = BuiltinConsoleServer::new(rig.d.kernel_db().clone());
+    let server = BuiltinConsoleServer::new(rig.d.kernel_db().clone(), rig.kernel().vfs().clone());
     server.call_tool(
         crate::mcp::KernelCallParams { instance: server.instance_id().clone(), tool: s("propose"), arguments: input },
         call, tokio_util::sync::CancellationToken::new(),
@@ -698,7 +710,7 @@ async fn propose_refuses_what_it_should_and_creates_no_ask() {
         ("a second op", serde_json::json!({"op": {"type": "archive_context", "label": "x"}}), "unknown variant"),
         ("a root template", propose_input("x", "amy"), "root"),
         ("an internal template", propose_input("x", &internal), "no character"),
-        ("a beat-arming template", propose_input("x", "band-template"), "arm the beat"),
+        ("an unreviewed template", propose_input("x", "band-template"), "not been reviewed"),
         ("a retired template", propose_input("x", "old-template"), "retired"),
         ("a missing template", propose_input("x", "nobody"), "no character"),
         ("a label with a colon", propose_input("a:b", "kohai-tester"), "':'"),
@@ -931,14 +943,20 @@ async fn stop_and_decide_have_one_winner() {
     let rig = Arc::new(Rig::new(vec![]).await);
     let child = rig.child();
     let (mut decide_won, mut stop_won) = (0, 0);
+    let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
+    let scripts = reviewed_create_pin(rig.kernel().vfs(), "kohai").await.unwrap();
     for round in 0..50 {
         let label = format!("racer-{round}");
+        let payload = CollaboratorPayload {
+            label: label.clone(), template: s("kohai-tester"), principal_id: template.principal_id,
+            rc_dir: s("kohai"), scripts: scripts.clone(),
+        };
         let request = {
             let db = rig.d.kernel_db().lock();
             db.bump_assist_epoch(child).unwrap();
             db.create_console_proposal(
                 child, OP_CREATE_COLLABORATOR,
-                &serde_json::json!({"label": label, "template": "kohai-tester"}), "race",
+                &serde_json::to_value(&payload).unwrap(), "race",
             ).unwrap()
         };
         let decider = {
@@ -968,35 +986,45 @@ async fn stop_and_decide_have_one_winner() {
     eprintln!("decide won {decide_won}, stop won {stop_won}");
 }
 
-/// Falsified by a new shipped create script that attaches to the beat and is
-/// not in [`BEAT_ARMING_RC_DIRS`]: an rc directory whose `create/` scripts
-/// run `kj transport attach` or `arm` must be denied, or named as attaching
-/// only on a rotation.
+/// Falsified by a new, renamed or removed shipped create script in an
+/// allowlisted rc directory: the reviewed names must be exactly the shipped
+/// ones, so a script nobody reviewed cannot ride in under a reviewed
+/// directory. Also falsified by a reviewed directory that arms the beat.
 #[test]
-fn shipped_create_scripts_that_arm_the_beat_are_denied() {
+fn shipped_create_scripts_match_the_reviewed_names() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/defaults/rc");
-    let mut arming = std::collections::BTreeSet::new();
-    for dir in std::fs::read_dir(&root).unwrap().map(|e| e.unwrap()) {
-        let create = dir.path().join("create");
-        let Ok(scripts) = std::fs::read_dir(&create) else { continue };
-        for script in scripts.map(|e| e.unwrap()).filter(|e| e.path().extension().is_some_and(|x| x == "kai")) {
-            let text = std::fs::read_to_string(script.path()).unwrap();
-            let runs = text.lines().filter(|l| !l.trim_start().starts_with('#'))
-                .any(|l| l.contains("kj transport attach") || l.contains("kj transport arm"));
-            if runs {
-                arming.insert(dir.file_name().to_string_lossy().into_owned());
+    for list in [REVIEWED_COLLABORATOR_RC_DIRS, TEST_REVIEWED_RC_DIRS] {
+        for reviewed in list {
+            let create = root.join(reviewed.rc_dir).join("create");
+            let mut shipped: Vec<String> = std::fs::read_dir(&create).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".kai")).collect();
+            shipped.sort();
+            let mut names: Vec<String> = reviewed.create_scripts.iter().map(|s| s.to_string()).collect();
+            names.sort();
+            assert_eq!(shipped, names, "{}/create changed: review the new or renamed script, then update the list", reviewed.rc_dir);
+            assert_eq!(
+                shipped_create_pin(reviewed.rc_dir).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), names,
+                "the embedded seed lists other create scripts than the tree",
+            );
+            for name in &shipped {
+                let text = std::fs::read_to_string(create.join(name)).unwrap();
+                let runs = text.lines().filter(|l| !l.trim_start().starts_with('#'))
+                    .any(|l| l.contains("kj transport attach") || l.contains("kj transport arm"));
+                assert!(!runs, "{}/create/{name} arms the beat", reviewed.rc_dir);
             }
         }
     }
-    assert!(arming.contains("musician"), "the scan finds the known arming script: {arming:?}");
-    for dir in &arming {
-        assert!(
-            BEAT_ARMING_RC_DIRS.contains(&dir.as_str()) || BEAT_ROTATION_ONLY_RC_DIRS.contains(&dir.as_str()),
-            "{dir}/create arms the beat but is not denied",
-        );
-    }
-    for dir in BEAT_ARMING_RC_DIRS {
-        assert!(arming.contains(*dir), "{dir} is denied but no longer arms the beat; drop it from the list");
+}
+
+/// The production list names no directory until its scripts are reviewed as
+/// inert. `kohai` waits on `S50-council-seats.kai` (`kj council build`
+/// spawns council server prepares); when that is reviewed, or a collaborator
+/// bundle without it ships, list the directory and replace this test with one
+/// that pins its reviewed names.
+#[test]
+fn no_rc_directory_is_reviewed_for_collaborators_in_production_yet() {
+    for dir in ["kohai", "companion", "musician", "assistant", "coder", "banto", "person"] {
+        assert!(reviewed_in(REVIEWED_COLLABORATOR_RC_DIRS, dir).is_none(), "{dir} is on the production allowlist");
     }
 }
 
@@ -1056,4 +1084,189 @@ async fn a_real_rotation_of_the_assist_child_is_refused_and_writes_nothing() {
     let receipt = submit(rig.kernel(), rig.origin(), rig.console, "still works").await.unwrap();
     rig.settle(child).await;
     assert_eq!(receipt.assist_ctx, child);
+}
+
+// ---- the reviewed-template allowlist, the pin and the re-verify ----
+
+const MARKER: &str = "MARKER-RAN";
+const MARKER_LINE: &str = "kj block create --role system --kind notification --content \"MARKER-RAN\"\n";
+
+impl Rig {
+    async fn write_rc(&self, path: &str, body: &str) {
+        crate::kj::test_helpers::install_rc_script_file(&self.d, path, body).await;
+    }
+
+    async fn append_rc(&self, path: &str, tail: &str) {
+        use crate::vfs::VfsOps;
+        let mut body = self.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap();
+        body.extend_from_slice(tail.as_bytes());
+        self.kernel().vfs().write_all(std::path::Path::new(path), &body).await.unwrap();
+    }
+
+    /// Whether any context holds the marker block, or any rc run recorded a
+    /// marker script: either means a create script of the marker's ran.
+    fn marker_ran(&self) -> bool {
+        let contexts: Vec<ContextId> = self.d.kernel_db().lock().list_all_contexts().unwrap().into_iter().map(|c| c.context_id).collect();
+        contexts.into_iter().any(|ctx| {
+            self.kernel().blocks().block_snapshots(ctx).map(|blocks| blocks.iter().any(|b| b.content.contains(MARKER))).unwrap_or(false)
+        })
+    }
+
+    /// Propose `scribe` from `kohai-tester` through a scripted turn and
+    /// return the pending proposal.
+    async fn propose_scribe(&self) -> crate::kernel_db::ConsoleProposal {
+        self.ask("make me a scribe").await;
+        pending_only(self)
+    }
+
+    /// An allow that must be refused as stale, with nothing made and nothing run.
+    async fn assert_stale(&self, proposal: &crate::kernel_db::ConsoleProposal, why: &str) {
+        let child = self.child();
+        let before = self.mark(child);
+        let receipt = decide(self.kernel(), self.origin(), &proposal.request_id, true).await.unwrap();
+        assert!(receipt.allowed && receipt.stale_template && receipt.created.is_none(), "{receipt:?}");
+        assert_eq!(receipt.run_state, crate::kernel_db::ProposalRunState::Failed);
+        assert!(receipt.message.contains("its template is stale") && receipt.message.contains(why), "{}", receipt.message);
+        assert!(receipt.create_scripts.is_empty(), "a create script ran: {:?}", receipt.create_scripts);
+        let stored = self.d.kernel_db().lock().console_proposal(&proposal.request_id).unwrap().unwrap();
+        assert_eq!(stored.run_state, crate::kernel_db::ProposalRunState::Failed);
+        assert!(stored.result.unwrap().contains("stale"), "the reason is recorded");
+        assert!(self.labeled("scribe").is_none(), "a context was made");
+        assert_eq!(self.mark(child).contexts, before.contexts);
+        assert!(!self.marker_ran(), "the marker script ran");
+        let notice = self.texts(child).pop().unwrap();
+        assert!(notice.3.contains("stale"), "the owner sees it: {}", notice.3);
+    }
+}
+
+#[tokio::test]
+async fn propose_refuses_a_template_that_is_not_on_the_reviewed_list() {
+    let rig = Rig::new(vec![]).await;
+    let child = rig.child();
+    // A custom rc directory whose create script would run the marker.
+    rig.write_rc("/config/rc/custom/create/S10-marker.kai", &format!("set -e\n{MARKER_LINE}")).await;
+    let names: Vec<String> = ["companion", "musician", "assistant", "custom"].into_iter()
+        .map(|dir| crate::kj::test_helpers::rc_dir_performer(&rig.d.kernel_db().lock(), dir)).collect();
+    let actor = rig.actor();
+    let turn = Some(kaijutsu_types::TurnId::new());
+    for name in &names {
+        let result = call_propose(&rig, &tool_call_ctx(child, actor, turn), propose_input("x", name)).await.unwrap();
+        assert!(result.is_error, "{name}: accepted");
+        assert!(format!("{:?}", result.content).contains("not been reviewed"), "{name}: {:?}", result.content);
+        assert!(rig.proposals().is_empty(), "{name}: left an ask");
+    }
+    assert!(rig.labeled("x").is_none());
+    assert!(!rig.marker_ran());
+}
+
+#[tokio::test]
+async fn an_edited_create_script_after_the_proposal_is_refused_as_stale() {
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
+    let proposal = rig.propose_scribe().await;
+    rig.append_rc("/config/rc/kohai/create/S00-stance.kai", MARKER_LINE).await;
+    rig.assert_stale(&proposal, "S00-stance.kai").await;
+}
+
+#[tokio::test]
+async fn an_added_create_script_after_the_proposal_is_refused_as_stale() {
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
+    let proposal = rig.propose_scribe().await;
+    rig.write_rc("/config/rc/kohai/create/S99-marker.kai", &format!("set -e\n{MARKER_LINE}")).await;
+    rig.assert_stale(&proposal, "not the reviewed shipped ones").await;
+}
+
+#[tokio::test]
+async fn a_removed_create_script_after_the_proposal_is_refused_as_stale() {
+    use crate::vfs::VfsOps;
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
+    let proposal = rig.propose_scribe().await;
+    rig.kernel().vfs().unlink(std::path::Path::new("/config/rc/kohai/create/S45-shell-guard.kai")).await.unwrap();
+    rig.assert_stale(&proposal, "S45-shell-guard.kai").await;
+}
+
+#[tokio::test]
+async fn a_name_that_resolves_to_another_character_is_refused_as_stale() {
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
+    let proposal = rig.propose_scribe().await;
+    {
+        // Another character takes the name, with the same reviewed rc directory.
+        let db = rig.d.kernel_db().lock();
+        let old = db.get_character_by_name("kohai-tester").unwrap().unwrap();
+        db.conn_for_ledger().execute("UPDATE characters SET name = 'kohai-tester-old' WHERE name = 'kohai-tester'", []).unwrap();
+        db.insert_character(&CharacterRow { principal_id: PrincipalId::new(), name: s("kohai-tester"), ..old }).unwrap();
+    }
+    rig.assert_stale(&proposal, "different character").await;
+}
+
+#[tokio::test]
+async fn a_retired_template_and_a_moved_rc_directory_are_refused_as_stale() {
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester"), propose_reply("scribe", "kohai-tester")]).await;
+    let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap().principal_id;
+    let proposal = rig.propose_scribe().await;
+    rig.d.kernel_db().lock().retire_character(template, 1).unwrap();
+    rig.assert_stale(&proposal, "retired").await;
+
+    let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
+    let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap().principal_id;
+    let proposal = rig.propose_scribe().await;
+    rig.d.kernel_db().lock().set_character_rc_dir(template, Some("companion")).unwrap();
+    rig.assert_stale(&proposal, "not been reviewed").await;
+}
+
+#[tokio::test]
+async fn a_host_local_create_script_present_at_proposal_time_is_refused_at_propose() {
+    // An added script, then a local edit under a reviewed name.
+    for (path, body) in [
+        ("/config/rc/kohai/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}")),
+        ("/config/rc/kohai/create/S00-stance.kai", format!("set -e\n{MARKER_LINE}")),
+    ] {
+        let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester"), text_reply("NEVER-CONSUMED")]).await;
+        rig.write_rc(path, &body).await;
+        let before = rig.mark(rig.child());
+        rig.ask("make me a scribe").await;
+        assert!(rig.proposals().is_empty(), "{path}: a proposal was recorded");
+        let results = rig.results(rig.child());
+        assert!(results.iter().any(|(_, text)| text.contains("not the reviewed shipped ones")), "{path}: {results:?}");
+        assert_eq!(rig.mark(rig.child()).contexts, before.contexts);
+        assert!(!rig.marker_ran(), "{path}: the marker ran");
+    }
+}
+
+/// The backstop: a script changed between the decision's own read and the
+/// lifecycle's load is refused by the lifecycle itself, which has loaded the
+/// bytes it would run. The context row is committed by then; no script ran.
+#[tokio::test]
+async fn the_create_lifecycle_runs_no_script_that_differs_from_the_reviewed_pin() {
+    let rig = Rig::new(vec![]).await;
+    let vfs = rig.kernel().vfs();
+    let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
+    let pin = crate::rc::create_script_pin(vfs, "kohai").await.unwrap();
+    let expected = crate::rc::ExpectedCreate { performer: template.principal_id, rc_dir: s("kohai"), scripts: pin };
+    rig.append_rc("/config/rc/kohai/create/S00-stance.kai", MARKER_LINE).await;
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.owner, Some(rig.console), SessionId::new()));
+    let result = rig.d.context_create_expecting(
+        Some("scribe"), None, None, "kohai-tester", false, crate::kj::context::ContextConfigArgs::default(), None, &caller, Some(&expected),
+    ).await;
+    let KjResult::Err(error) = result else { panic!("an edited script ran under a stale pin") };
+    assert!(error.contains(crate::rc::STALE_TEMPLATE) && error.contains("no create script ran"), "{error}");
+    assert!(!rig.marker_ran(), "the marker ran");
+    let created = rig.labeled("scribe").expect("the row is committed before the lifecycle loads");
+    let blocks = rig.texts(created.context_id);
+    assert!(blocks.iter().all(|b| b.1 == BlockKind::Error), "only the refusal is written, no create script's blocks: {blocks:?}");
+}
+
+/// The character check inside the create refuses before any write.
+#[tokio::test]
+async fn context_create_with_a_stale_performer_writes_nothing() {
+    let rig = Rig::new(vec![]).await;
+    let pin = crate::rc::create_script_pin(rig.kernel().vfs(), "kohai").await.unwrap();
+    let expected = crate::rc::ExpectedCreate { performer: PrincipalId::new(), rc_dir: s("kohai"), scripts: pin };
+    let before = rig.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.owner, Some(rig.console), SessionId::new()));
+    let result = rig.d.context_create_expecting(
+        Some("scribe"), None, None, "kohai-tester", false, crate::kj::context::ContextConfigArgs::default(), None, &caller, Some(&expected),
+    ).await;
+    let KjResult::Err(error) = result else { panic!("a stale performer was accepted") };
+    assert!(error.contains(crate::rc::STALE_TEMPLATE), "{error}");
+    assert_eq!(rig.d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
 }

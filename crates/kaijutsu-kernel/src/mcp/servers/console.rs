@@ -51,40 +51,64 @@ pub struct BuiltinConsoleServer {
     instance_id: InstanceId,
     notif_tx: broadcast::Sender<ServerNotification>,
     kernel_db: std::sync::Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
+    /// Where the template's create scripts are read from, the tree the rc
+    /// lifecycle reads.
+    vfs: std::sync::Arc<crate::vfs::MountTable>,
 }
 
 impl BuiltinConsoleServer {
     pub const INSTANCE: &'static str = crate::runtime::console_assist::ASSIST_INSTANCE;
 
-    pub fn new(kernel_db: std::sync::Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>) -> Self {
+    pub fn new(
+        kernel_db: std::sync::Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
+        vfs: std::sync::Arc<crate::vfs::MountTable>,
+    ) -> Self {
         let (notif_tx, _) = broadcast::channel(1);
-        Self { instance_id: InstanceId::new(Self::INSTANCE), notif_tx, kernel_db }
+        Self { instance_id: InstanceId::new(Self::INSTANCE), notif_tx, kernel_db, vfs }
     }
 
-    /// Record the proposal, or say why not. The database lock is held from
-    /// the checks through the insert, so two calls in one batch cannot both
-    /// pass the one-per-turn check.
-    fn propose(&self, ctx: &CallContext, params: ProposeParams) -> Result<String, String> {
+    /// Record the proposal, or say why not. The template is checked and its
+    /// create scripts pinned first, without the database lock, because the
+    /// scripts are read through the VFS. The lock is then held from the
+    /// assist checks through the insert, so two calls in one batch cannot both
+    /// pass the one-per-turn check, and the template must still be the
+    /// character that was pinned.
+    async fn propose(&self, ctx: &CallContext, params: ProposeParams) -> Result<String, String> {
         let context = ctx.require_context().map_err(|e| e.to_string())?;
         if ctx.inv.turn.is_none() {
             return Err("propose works only inside a console assist turn".into());
         }
-        let db = self.kernel_db.lock();
         let not_assist = || format!("{context} is not a console assist context; propose is not available here");
-        let row = db.console_assist_for_context(context).map_err(|e| e.to_string())?.ok_or_else(not_assist)?;
-        let performer = db.get_context(context).map_err(|e| e.to_string())?.and_then(|c| c.performer);
-        if performer != Some(row.actor) || ctx.inv.actor_id != row.actor {
-            return Err(not_assist());
+        let ProposeOp::CreateCollaborator { label, template } = params.op;
+        {
+            let db = self.kernel_db.lock();
+            let row = db.console_assist_for_context(context).map_err(|e| e.to_string())?.ok_or_else(not_assist)?;
+            let performer = db.get_context(context).map_err(|e| e.to_string())?.and_then(|c| c.performer);
+            if performer != Some(row.actor) || ctx.inv.actor_id != row.actor {
+                return Err(not_assist());
+            }
+            if row.stopped_at.is_some() {
+                return Err("the assist is stopped; nothing was proposed".into());
+            }
         }
+        let pinned = crate::runtime::console_assist::pin_collaborator(&self.vfs, &self.kernel_db, &label, &template).await?;
+        let db = self.kernel_db.lock();
+        // The assist may have stopped or proposed while the scripts were read.
+        let row = db.console_assist_for_context(context).map_err(|e| e.to_string())?.ok_or_else(not_assist)?;
         if row.stopped_at.is_some() {
             return Err("the assist is stopped; nothing was proposed".into());
         }
-        let ProposeOp::CreateCollaborator { label, template } = params.op;
         if !db.console_proposals_for_epoch(context, row.epoch).map_err(|e| e.to_string())?.is_empty() {
             return Err("this turn already made a proposal; it ends after one".into());
         }
-        crate::runtime::console_assist::check_collaborator(&db, &label, &template)?;
-        let payload = serde_json::json!({ "label": label, "template": template });
+        // The label and the template are rechecked under this lock, so what is
+        // stored is what the owner is shown.
+        crate::runtime::console_assist::check_label(&db, &label)?;
+        let now = crate::runtime::console_assist::resolve_template(&db, &template)?;
+        if now.principal_id != pinned.principal_id || now.rc_dir != pinned.rc_dir {
+            return Err(format!("character '{template}' changed while it was checked; propose again"));
+        }
+        let payload = serde_json::to_value(&pinned).map_err(|e| e.to_string())?;
         // Built from the checked values above and fixed words, never from
         // anything else the model wrote.
         let description = format!(
@@ -128,7 +152,7 @@ impl McpServerLike for BuiltinConsoleServer {
             return Err(McpError::ToolNotFound { instance: self.instance_id.clone(), tool: params.tool });
         }
         let parsed: ProposeParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
-        Ok(match self.propose(ctx, parsed) {
+        Ok(match self.propose(ctx, parsed).await {
             Ok(text) => KernelToolResult::text(text),
             Err(refusal) => KernelToolResult::error_text(format!("propose: {refusal}")),
         })

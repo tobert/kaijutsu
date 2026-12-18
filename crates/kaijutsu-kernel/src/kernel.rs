@@ -837,7 +837,7 @@ impl Kernel {
 
         // Opt-in: `*` does not cover `builtin.console`.
         self.broker
-            .register_silently(Arc::new(BuiltinConsoleServer::new(kernel_db.clone())), InstancePolicy::for_kernel(self))
+            .register_silently(Arc::new(BuiltinConsoleServer::new(kernel_db.clone(), self.vfs.clone())), InstancePolicy::for_kernel(self))
             .await?;
 
         // Weak<Broker> avoids Arc cycles (broker owns instances).

@@ -31,22 +31,91 @@ pub const PROPOSE_TOOL: &str = "propose";
 /// The proposal operation that makes a collaborator context.
 pub const OP_CREATE_COLLABORATOR: &str = "create_collaborator";
 
-/// rc directories whose `create/` scripts arm or attach to the beat, so a
-/// context made from them starts taking tick turns without anyone starting
-/// them. A collaborator must not be one: it would turn a proposal the owner
-/// approves as "make a context" into a standing source of model spend.
+/// One rc directory whose `create/` scripts were reviewed as inert, with
+/// exactly the script names the review covered.
 ///
-/// Found by reading `assets/defaults/rc/*/create/` for `kj transport
-/// attach|arm`: `musician/create/S20-arm.kai` attaches every new context to
-/// a track unconditionally. `companion/create/S60-attach.kai` also attaches,
-/// but only when `ROTATED_FROM` is set, which a fresh create never sets, so
-/// companion is not listed. `shipped_create_scripts_that_arm_the_beat_are_denied`
-/// rereads the shipped scripts so a new arming script fails that test.
-pub const BEAT_ARMING_RC_DIRS: &[&str] = &["musician"];
+/// Inert means a context made from them gets no turn and no prompt, attaches
+/// to no beat or transport, drives or pings nothing, runs no network or exec,
+/// and gains no grant beyond its shipped binding script. A directory is
+/// listed only after someone read every script in its `create/` bucket,
+/// following each link into `lib/`, and every script passed.
+///
+/// The names alone do not carry the review: the content must also be the
+/// shipped content ([`reviewed_create_pin`]), since reseed keeps a host's
+/// local edits.
+pub struct ReviewedTemplate {
+    pub rc_dir: &'static str,
+    pub create_scripts: &'static [&'static str],
+}
 
-/// Create scripts that attach to the beat only on a rotation, so a fresh
-/// create from them is inert. Named so the shipped-script test knows them.
-pub const BEAT_ROTATION_ONLY_RC_DIRS: &[&str] = &["companion"];
+/// The rc directories a collaborator may be made from. Everything else is
+/// refused, whatever it is called and however it is reached: a character with
+/// another rc directory, a retired or renamed template, a directory with a
+/// script nobody reviewed.
+///
+/// `kohai` is not here yet. Its `create/S50-council-seats.kai` runs
+/// `kj council build`, which for a performer whose layers enable a council
+/// plans seats and spawns a background build that prepares council servers
+/// (`council::sync::build_context_seats`). That is network and model-server
+/// work started by a create, so it is not inert. Listing kohai needs either
+/// that script reviewed against the configured councils, or a create bundle
+/// for collaborators that leaves it out.
+///
+/// `shipped_create_scripts_match_the_reviewed_names` rereads the shipped
+/// scripts so a new or renamed script fails until someone reviews it.
+pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[];
+
+/// Mechanism fixtures: kohai with every shipped create script, S50 included,
+/// so the tests exercise the allowlist, pin and re-verify paths against a
+/// real shipped bucket. Never compiled into a release build.
+#[cfg(test)]
+pub(crate) const TEST_REVIEWED_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
+    rc_dir: "kohai",
+    create_scripts: &[
+        "S00-stance.kai", "S05-env.kai", "S10-binding.kai", "S11-person-input.kai", "S16-handoff.kai",
+        "S18-arrival.kai", "S20-cache.kai", "S25-datetime.kai", "S30-build-cache.kai", "S35-orient.kai",
+        "S36-house-rules.kai", "S45-shell-guard.kai", "S46-commit-guard.kai", "S50-council-seats.kai",
+    ],
+}];
+
+/// The reviewed script names for `rc_dir` in `list`.
+fn reviewed_in(list: &[ReviewedTemplate], rc_dir: &str) -> Option<&'static [&'static str]> {
+    list.iter().find(|t| t.rc_dir == rc_dir).map(|t| t.create_scripts)
+}
+
+fn reviewed_names(rc_dir: &str) -> Option<&'static [&'static str]> {
+    let found = reviewed_in(REVIEWED_COLLABORATOR_RC_DIRS, rc_dir);
+    #[cfg(test)]
+    let found = found.or_else(|| reviewed_in(TEST_REVIEWED_RC_DIRS, rc_dir));
+    found
+}
+
+/// The embedded shipped bodies of `rc_dir`'s create scripts as
+/// `(file name, sha256)` in run order. A composed seed (a file whose body is
+/// the path of another seed) counts as that seed's body, as it does on disk
+/// where it is a link.
+fn shipped_create_pin(rc_dir: &str) -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let seeds = crate::seed_scripts::seed_files();
+    let known: std::collections::HashSet<String> = seeds.iter().map(|(path, _)| path.clone()).collect();
+    let prefix = format!("{}/", kaijutsu_types::paths::rc_dir(rc_dir, crate::rc::VERB_CREATE));
+    let mut pin: Vec<(String, String)> = seeds.iter()
+        .filter(|(path, _)| path.strip_prefix(&prefix).is_some_and(|name| name.ends_with(".kai") && !name.contains('/')))
+        .map(|(path, body)| {
+            let mut at = path.clone();
+            let mut body: &str = body;
+            // A link chain is short; the bound keeps a cyclic seed from looping.
+            for _ in 0..4 {
+                let Some(target) = crate::seed_scripts::seed_link_target(&at, body, &known) else { break };
+                at = crate::seed_scripts::canonical_link_target(&at, &target);
+                body = crate::seed_scripts::seed_body(&at).unwrap_or("");
+            }
+            (path[prefix.len()..].to_string(), format!("{:x}", Sha256::digest(body.as_bytes())))
+        })
+        .collect();
+    pin.sort();
+    pin
+}
 
 /// Proof that `owner` took a deliberate action in their own console. The RPC
 /// layer will mint it after checking that the caller holds a User-role key;
@@ -333,9 +402,9 @@ const MAX_LABEL: usize = 48;
 /// `label` must pass the context label rule, name no live context, and use
 /// only ASCII letters, digits, `-`, `_` and `.`, so it cannot carry
 /// instructions to the owner. `template` must name a live, non-root,
-/// non-internal character whose rc directory does not arm the beat
-/// ([`BEAT_ARMING_RC_DIRS`]).
-pub(crate) fn check_collaborator(db: &KernelDb, label: &str, template: &str) -> Result<(), String> {
+/// non-internal character whose rc directory is on
+/// [`REVIEWED_COLLABORATOR_RC_DIRS`].
+pub(crate) fn check_label(db: &KernelDb, label: &str) -> Result<(), String> {
     crate::kernel_db::validate_label(label).map_err(|e| e.to_string())?;
     if label.len() > MAX_LABEL || !label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return Err(format!(
@@ -345,6 +414,19 @@ pub(crate) fn check_collaborator(db: &KernelDb, label: &str, template: &str) -> 
     if db.find_context_by_label(label).map_err(|e| e.to_string())?.is_some() {
         return Err(format!("a live context is already labeled '{label}'"));
     }
+    Ok(())
+}
+
+/// What the kernel resolved a template name to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedTemplate {
+    pub principal_id: PrincipalId,
+    pub rc_dir: String,
+}
+
+/// The character `template` names now, if it may be a collaborator's
+/// template.
+pub(crate) fn resolve_template(db: &KernelDb, template: &str) -> Result<ResolvedTemplate, String> {
     let sheet = db.get_character_by_name(template).map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no character named '{template}'"))?;
     if sheet.retired_at.is_some() {
@@ -357,13 +439,82 @@ pub(crate) fn check_collaborator(db: &KernelDb, label: &str, template: &str) -> 
         return Err(format!("character '{template}' is not selectable"));
     }
     let rc_dir = crate::rc::performer_rc_dir(&sheet).map_err(|e| e.to_string())?;
-    if BEAT_ARMING_RC_DIRS.contains(&rc_dir.as_str()) {
+    if reviewed_names(&rc_dir).is_none() {
         return Err(format!(
-            "character '{template}' runs the '{rc_dir}' rc directory, whose create scripts arm the beat; \
-             a collaborator is made inert and cannot be one"
+            "character '{template}' runs the '{rc_dir}' rc directory, whose create scripts have not been \
+             reviewed as inert; a collaborator can be made only from a reviewed template"
         ));
     }
-    Ok(())
+    Ok(ResolvedTemplate { principal_id: sheet.principal_id, rc_dir })
+}
+
+/// `(file name, sha256)` of `rc_dir`'s create scripts as they are on disk
+/// now, once they are exactly the reviewed ones: the reviewed names, with the
+/// shipped content. A script added, removed or edited on the host, under a
+/// reviewed name or not, is refused here.
+pub(crate) async fn reviewed_create_pin(vfs: &crate::vfs::MountTable, rc_dir: &str) -> Result<Vec<(String, String)>, String> {
+    let reviewed = reviewed_names(rc_dir).ok_or_else(|| format!("rc directory '{rc_dir}' is not a reviewed template"))?;
+    let on_disk = crate::rc::create_script_pin(vfs, rc_dir).await?;
+    let shipped = shipped_create_pin(rc_dir);
+    let mut expected: Vec<(String, String)> = Vec::new();
+    for name in reviewed {
+        let pinned = shipped.iter().find(|(shipped_name, _)| shipped_name == name)
+            .ok_or_else(|| format!("reviewed script {rc_dir}/create/{name} has no shipped seed"))?;
+        expected.push(pinned.clone());
+    }
+    expected.sort();
+    if on_disk != expected {
+        let differs = |a: &[(String, String)], b: &[(String, String)]| {
+            a.iter().filter(|x| !b.contains(x)).map(|(name, _)| name.clone()).collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut names: Vec<String> = differs(&on_disk, &expected).union(&differs(&expected, &on_disk)).cloned().collect();
+        names.sort();
+        return Err(format!(
+            "the create scripts of '{rc_dir}' on this host are not the reviewed shipped ones ({}); \
+             a collaborator can be made only from a reviewed template",
+            names.join(", ")
+        ));
+    }
+    Ok(on_disk)
+}
+
+/// What a proposal pins about its template, resolved by the kernel from the
+/// name the model gave: the character's principal, its rc directory and the
+/// create scripts that would run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CollaboratorPayload {
+    pub label: String,
+    pub template: String,
+    pub principal_id: PrincipalId,
+    pub rc_dir: String,
+    /// `(script file name, sha256 of content)` in run order.
+    pub scripts: Vec<(String, String)>,
+}
+
+/// Check and pin a collaborator proposal. The lock on `db` is never held
+/// across the script read; the template is resolved again afterward and must
+/// be the same character.
+pub(crate) async fn pin_collaborator(
+    vfs: &crate::vfs::MountTable, db: &parking_lot::Mutex<KernelDb>, label: &str, template: &str,
+) -> Result<CollaboratorPayload, String> {
+    let resolved = {
+        let db = db.lock();
+        check_label(&db, label)?;
+        resolve_template(&db, template)?
+    };
+    let scripts = reviewed_create_pin(vfs, &resolved.rc_dir).await?;
+    let again = {
+        let db = db.lock();
+        check_label(&db, label)?;
+        resolve_template(&db, template)?
+    };
+    if again != resolved {
+        return Err(format!("character '{template}' changed while it was checked; propose again"));
+    }
+    Ok(CollaboratorPayload {
+        label: label.to_string(), template: template.to_string(),
+        principal_id: resolved.principal_id, rc_dir: resolved.rc_dir, scripts,
+    })
 }
 
 /// A person's decision on a proposal, finished.
@@ -382,6 +533,9 @@ pub struct DecideReceipt {
     /// Where the proposal's run ended: `done` or `failed` after an allow;
     /// `waiting` after a deny.
     pub run_state: ProposalRunState,
+    /// The allow was refused because the template no longer is what the
+    /// proposal pinned or what was reviewed; nothing ran.
+    pub stale_template: bool,
     /// What the visible result block says.
     pub message: String,
     /// The result block in the assist context.
@@ -447,21 +601,29 @@ pub async fn decide(
         let notice = write_notice(&message);
         return Ok(DecideReceipt {
             request_id: request_id.to_string(), allowed: false, created: None, lifecycle: None, create_scripts: Vec::new(),
-            run_state: ProposalRunState::Waiting, message, notice,
+            run_state: ProposalRunState::Waiting, stale_template: false, message, notice,
         });
     };
     // The decision is committed and the proposal is `running`; from here
     // every path records how the run ended.
     let ran = match decided.op.as_str() {
         OP_CREATE_COLLABORATOR => create_collaborator(kernel, owner, assist.console_ctx, &payload).await,
-        other => Err(format!("unknown proposal operation '{other}'")),
+        other => Err(CollaboratorError::Failed(format!("unknown proposal operation '{other}'"))),
     };
+    let mut stale_template = false;
     let (outcome, run_state, created, lifecycle, message) = match ran {
         Ok((context, lifecycle, report)) => (
             ProposalOutcome::Done, ProposalRunState::Done, Some(context), lifecycle,
             format!("Proposal {request_id} was allowed. {report}"),
         ),
-        Err(error) => (
+        Err(CollaboratorError::StaleTemplate(why)) => {
+            stale_template = true;
+            (
+                ProposalOutcome::Failed, ProposalRunState::Failed, None, None,
+                format!("Proposal {request_id} was allowed, but its template is stale: {why}"),
+            )
+        }
+        Err(CollaboratorError::Failed(error)) => (
             ProposalOutcome::Failed, ProposalRunState::Failed, None, None,
             format!("Proposal {request_id} was allowed, but it failed: {error}"),
         ),
@@ -474,7 +636,7 @@ pub async fn decide(
             .map_err(|e| DecideError::Fault(format!("{message} (could not read its create lifecycle: {e})")))?,
         None => Vec::new(),
     };
-    Ok(DecideReceipt { request_id: request_id.to_string(), allowed: true, created, lifecycle, create_scripts, run_state, message, notice })
+    Ok(DecideReceipt { request_id: request_id.to_string(), allowed: true, created, lifecycle, create_scripts, run_state, stale_template, message, notice })
 }
 
 /// The scripts `context`'s newest create lifecycle ran.
@@ -491,24 +653,63 @@ fn create_scripts_run(db: &KernelDb, context: ContextId) -> Result<Vec<String>, 
     Ok(scripts.into_iter().map(|script| script.path).collect())
 }
 
+/// Why an allowed collaborator was not made.
+enum CollaboratorError {
+    /// The template is not what the proposal pinned or what was reviewed.
+    StaleTemplate(String),
+    Failed(String),
+}
+
+impl From<String> for CollaboratorError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Make the proposed collaborator through `kj context create`, as the owner
 /// at their console: the new context is performed by the template, answers to
-/// the console, gets no prompt and no turn. The checks that made the proposal
-/// run again here, because the world may have changed since.
+/// the console, gets no prompt and no turn.
+///
+/// The proposal pinned the template's character, rc directory and create
+/// scripts. They are checked again here, and again inside the create:
+///
+/// 1. The dispatcher is fetched first, the one await before the checks.
+/// 2. The name must still resolve to the pinned principal and rc directory,
+///    which must still be reviewed.
+/// 3. The create scripts are read (an await) and must equal the pin and the
+///    reviewed shipped scripts.
+/// 4. `context_create_expecting` refuses before any write if the character
+///    changed since step 2's read, and the rc lifecycle compares the scripts
+///    it loaded with the pin before it runs the first. The context row is
+///    committed by then and several awaits sit between step 3 and the
+///    lifecycle's load, so a script changed in that gap is refused by the
+///    lifecycle, leaving a committed context that ran no script.
 async fn create_collaborator(
     kernel: &Kernel, owner: PrincipalId, console: ContextId, payload: &str,
-) -> Result<(ContextId, Option<serde_json::Value>, String), String> {
-    #[derive(serde::Deserialize)]
-    struct Stored {
-        label: String,
-        template: String,
+) -> Result<(ContextId, Option<serde_json::Value>, String), CollaboratorError> {
+    let pinned: CollaboratorPayload = serde_json::from_str(payload).map_err(|e| format!("stored payload: {e}"))?;
+    let dispatcher = kernel.broker().kj_dispatcher().await.ok_or_else(|| "the kj dispatcher is not registered".to_string())?;
+    let stale = CollaboratorError::StaleTemplate;
+    {
+        let db = kernel.kernel_db().lock();
+        check_label(&db, &pinned.label)?;
+        let now = resolve_template(&db, &pinned.template).map_err(stale)?;
+        if now.principal_id != pinned.principal_id {
+            return Err(stale(format!("'{}' now names a different character", pinned.template)));
+        }
+        if now.rc_dir != pinned.rc_dir {
+            return Err(stale(format!("its rc directory changed from '{}' to '{}'", pinned.rc_dir, now.rc_dir)));
+        }
     }
-    let Stored { label, template } = serde_json::from_str(payload).map_err(|e| format!("stored payload: {e}"))?;
-    check_collaborator(&kernel.kernel_db().lock(), &label, &template)?;
-    let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("the kj dispatcher is not registered")?;
+    let scripts = reviewed_create_pin(kernel.vfs(), &pinned.rc_dir).await.map_err(stale)?;
+    if scripts != pinned.scripts {
+        return Err(stale("its create scripts changed since the proposal".to_string()));
+    }
+    let expected = crate::rc::ExpectedCreate { performer: pinned.principal_id, rc_dir: pinned.rc_dir.clone(), scripts };
     let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(owner, Some(console), SessionId::new()));
-    match dispatcher.context_create(
-        Some(&label), None, None, &template, false, crate::kj::context::ContextConfigArgs::default(), None, &caller,
+    match dispatcher.context_create_expecting(
+        Some(&pinned.label), None, None, &pinned.template, false, crate::kj::context::ContextConfigArgs::default(),
+        None, &caller, Some(&expected),
     ).await {
         crate::kj::KjResult::Ok { message, data, .. } => {
             let data = data.unwrap_or_default();
@@ -517,8 +718,9 @@ async fn create_collaborator(
                 .ok_or_else(|| format!("kj context create returned no context id: {message}"))?;
             Ok((id, data.get("create_lifecycle").filter(|v| !v.is_null()).cloned(), message))
         }
-        crate::kj::KjResult::Err(error) => Err(error),
-        other => Err(format!("unexpected result: {other:?}")),
+        crate::kj::KjResult::Err(error) if error.contains(crate::rc::STALE_TEMPLATE) => Err(stale(error)),
+        crate::kj::KjResult::Err(error) => Err(CollaboratorError::Failed(error)),
+        other => Err(CollaboratorError::Failed(format!("unexpected result: {other:?}"))),
     }
 }
 
