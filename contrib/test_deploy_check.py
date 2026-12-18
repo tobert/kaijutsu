@@ -146,6 +146,37 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         check.verify(self.stage, self.pin, 'after')
         self.assertTrue(json.loads((self.stage / 'system-status').read_text())['quiesced'])
 
+    def test_a_wire_change_probes_each_kernel_with_its_own_client(self):
+        # Across a wire version change each client binds only to its own kernel.
+        fake = self.stage / 'fake-kjc'
+        (self.stage / 'kjc').rename(fake)
+        restarted = self.stage / 'new-kernel'
+        for name, binds in (('kjc', '&&'), ('kjc.previous', '||')):
+            client = self.stage / name
+            client.write_text(f"#!/bin/sh\n[ -e '{restarted}' ] {binds} exec '{fake}' \"$@\"\n"
+                              "echo 'wire version mismatch' >&2\nexit 1\n")
+            client.chmod(0o755)
+        with self.assertRaises(check.subprocess.CalledProcessError):
+            self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
+        pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc, '--previous-kjc')
+        self.assertIn('kjc.previous', json.loads((self.stage / 'deployment.json').read_text())['files'])
+        self.cli('hold', pin)
+        self.cli('before', pin)
+        previous = self.stage / 'kjc.previous'
+        script = previous.read_bytes()
+        previous.write_bytes(script + b'\n')
+        with self.assertRaisesRegex(RuntimeError, 'kjc.previous changed'):
+            self.cli('before', pin)
+        previous.write_bytes(script)
+        self.image.return_value = None
+        self.cli('seal', pin, self.backup)
+        restarted.touch()
+        self.image.return_value = self.server
+        (self.rc / 'new').write_text('new\n')
+        self.cli('after', pin)
+        self.cli('release', pin)
+        self.assertFalse(json.loads((self.stage / 'system-status').read_text())['quiesced'])
+
     def test_races_during_acquire_or_release_leave_other_holds_alone(self):
         pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
         race = self.stage / 'race'

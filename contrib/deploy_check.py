@@ -86,18 +86,24 @@ def rc_changes(server, rc):
     return result
 
 
-def kj(stage, context, *args):
-    return json.loads(output(stage / 'kjc', '--context', context, 'kj', '--json', *args))
+def kj(stage, context, *args, client='kjc'):
+    return json.loads(output(stage / client, '--context', context, 'kj', '--json', *args))
 
 
-def probe(stage, context, console, hold):
+# Across a wire version change the candidate kjc cannot bind to the running
+# kernel. The operator then stages kjc.previous, built from the running
+# revision, and the checks before the restart probe with it.
+PREVIOUS_CLIENT = 'kjc.previous'
+
+
+def probe(stage, context, console, hold, client='kjc'):
     require(re.fullmatch('[A-Za-z0-9_.-]+', console), 'unsupported console label')
-    info = kj(stage, context, 'context', 'info', console)
+    info = kj(stage, context, 'context', 'info', console, client=client)
     require(info['label'] == console and info['context_id'] and info['performer'], 'console identity missing')
-    rows = kj(stage, context, 'system', 'ps')
+    rows = kj(stage, context, 'system', 'ps', client=client)
     require(len(rows) == 1 and rows[0]['kind'] == 'operation' and rows[0]['context'] == context
             and rows[0]['command'] == 'kj "system" "ps"', 'unexpected operation, inspect kj system ps')
-    status = kj(stage, context, 'system', 'status')
+    status = kj(stage, context, 'system', 'status', client=client)
     require(status['quiesced'] is (hold is not None) and status['quiesce_reason'] == hold
             and (hold is None or status.get('quiesced_by_caller') is True),
             'unexpected hold, inspect kj system status')
@@ -105,11 +111,12 @@ def probe(stage, context, console, hold):
     return {key: info[key] for key in ('label', 'context_id', 'performer')}
 
 
-def prepare(stage, data, rc, context, console, clients, migrate_as=None):
+def prepare(stage, data, rc, context, console, clients, migrate_as=None, previous_kjc=False):
     revision = (stage / 'COMMIT').read_text().strip()
     require(re.fullmatch('[0-9a-f]{40}', revision), 'COMMIT must name the full Git revision')
     files = {}
-    for name in ['COMMIT', 'kaijutsu-server', 'kjc', *clients]:
+    before = PREVIOUS_CLIENT if previous_kjc else 'kjc'
+    for name in ['COMMIT', 'kaijutsu-server', 'kjc', *([PREVIOUS_CLIENT] if previous_kjc else []), *clients]:
         path = stage / name
         require(name == path.name and path.is_file() and not path.is_symlink(), f'bad staged file {name}')
         require(name == 'COMMIT' or os.access(path, os.X_OK), f'{name} must be executable')
@@ -118,7 +125,7 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None):
     require(image, 'service is not running')
     record = dict(revision=revision, files=files, previous=digest(image), data=str(data.resolve()), rc_root=str(rc.resolve()),
                   schemas=schemas(data), rc=rc_changes(stage / 'kaijutsu-server', rc),
-                  context=context, console=probe(stage, context, console, None),
+                  context=context, console=probe(stage, context, console, None, before), before_client=before,
                   hold='deploy-' + secrets.token_hex(16))
     if migrate_as:
         record.update(migrate_as=migrate_as, schemas_after=migrated_schemas(stage, data, migrate_as, record['schemas']))
@@ -224,14 +231,15 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
     require(rc_changes(stage / 'kaijutsu-server', Path(record['rc_root'])) == expected_rc,
             'unexpected rc differences, check the reseed report')
     hold = record['hold']
-    console = probe(stage, record['context'], record['console']['label'], None if phase == 'hold' else hold)
+    client = 'kjc' if candidate else record.get('before_client', 'kjc')
+    console = probe(stage, record['context'], record['console']['label'], None if phase == 'hold' else hold, client)
     require(console == record['console'], 'console identity changed')
     require(image == running_image(), 'service restarted during verification')
     if phase in ('hold', 'release'):
         acquire = phase == 'hold'
         args = ('quiesce', '--if-running', '--reason', hold) if acquire else ('resume', '--if-reason', hold)
         try:
-            result = kj(stage, record['context'], 'system', *args)
+            result = kj(stage, record['context'], 'system', *args, client=client)
         except (subprocess.SubprocessError, ValueError) as error:
             raise RuntimeError(f'{phase} failed or outcome unknown, inspect kj system status before retrying') from error
         require(result['quiesced'] is acquire and result['was_quiesced'] is not acquire,
@@ -248,6 +256,9 @@ def main():
     stage.add_argument('--context', required=True, help='existing context label for kjc')
     stage.add_argument('--console', default='console', help='console label to verify')
     stage.add_argument('--client', action='append', default=[], help='additional staged executable, repeatable')
+    stage.add_argument('--previous-kjc', action='store_true',
+                       help=f'the candidate changes the wire version: stage {PREVIOUS_CLIENT}, a kjc that binds to '
+                            'the running kernel; prepare, hold and before probe with it, after and release with kjc')
     stage.add_argument('--migrate-as', metavar='ROOT',
                        help='root character for migrating a copy of the databases with the candidate; '
                             'after and release then expect the migrated schema')
@@ -263,7 +274,8 @@ def main():
             check.add_argument('installed', type=Path, help='server executable configured in the service unit')
     args = parser.parse_args()
     if args.phase == 'prepare':
-        print(prepare(args.stage, args.data, args.rc, args.context, args.console, args.client, args.migrate_as))
+        print(prepare(args.stage, args.data, args.rc, args.context, args.console, args.client, args.migrate_as,
+                      args.previous_kjc))
     else:
         result = verify(args.stage, args.pin, args.phase, getattr(args, 'backup', None),
                         getattr(args, 'backup_pin', None), getattr(args, 'installed', None))

@@ -33,7 +33,12 @@ Set `CARGO_TARGET_DIR` to the isolated target before copying. Replace
 `probe` with a dedicated existing context allowed to run the inspections.
 Pass the actual data and rc directories and the label of the console to
 verify (`--console`, default `console`). Add `--client 'kaijutsu-tui'` for
-each additional staged executable to pin. Review `deployment.json`, including
+each additional staged executable to pin. A candidate that changes the wire
+version cannot bind to the running kernel, and an older client cannot bind
+to the candidate. Stage `kjc.previous`, the client built from the running
+revision, and pass `--previous-kjc`: `prepare`, `hold` and `before` probe
+with it, and `after` and `release` probe with the candidate `kjc`. Both
+are pinned. Review `deployment.json`, including
 the running image, client hashes and rc differences. Record the printed
 SHA-256 outside the stage as `pin`. Keep the entire stage for recovery.
 
