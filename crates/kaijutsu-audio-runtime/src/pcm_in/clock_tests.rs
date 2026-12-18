@@ -1,20 +1,21 @@
 //! Synthetic-time evidence for the PCM input clock. Nothing here opens a
 //! device or sleeps: a modeled ALSA capture stream on cpal 0.17.1's hardware
-//! or fallback timestamp path feeds `capture_local_time` and
-//! `PcmHistoryStore`.
+//! or fallback timestamp path feeds `StampMapper` and `PcmHistoryStore`.
 //!
 //! True time is CLOCK_MONOTONIC, the clock behind `std::time::Instant`.
 //! `device_ppm > 0` means the device sample clock runs fast against it.
-//! `raw_ppm > 0` means CLOCK_MONOTONIC_RAW, the clock cpal stamps with when
-//! the driver accepts it, runs fast against it (NTP is slowing MONOTONIC).
+//! `raw_ppm > 0` means CLOCK_MONOTONIC_RAW runs fast against it (NTP is
+//! slowing MONOTONIC). Hardware stamps are on RAW (cpal's first choice) or
+//! MONOTONIC (the driver refused RAW); receipt latency after the status read
+//! is controlled separately from both.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
 
-use super::capture_local_time;
-use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore};
+use super::{StampMapper, MAX_CAPTURE_DELAY};
+use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore, PcmStampClock, PcmStampState};
 
 const ADDRESS: &str = "pcm:clock";
 const NS: f64 = 1e9;
@@ -36,6 +37,32 @@ const KEEP_SECONDS: f64 = 2.0;
 /// Local epoch of `base`; block stamps are this plus the observed offset,
 /// as pcm_in derives them from its origin.
 const EPOCH_BASE_NS: u64 = 1_000_000_000_000;
+
+/// Phase 3's observation, kept as the reference: receipt minus cpal's
+/// callback-to-capture delay.
+fn receipt_minus_delay(timestamp: cpal::InputStreamTimestamp, receipt: Instant) -> Option<Instant> {
+    let delay = timestamp.callback.duration_since(&timestamp.capture)?;
+    if delay > MAX_CAPTURE_DELAY {
+        return None;
+    }
+    receipt.checked_sub(delay)
+}
+
+/// The clock ALSA stamps the hardware path with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamps {
+    Raw,
+    Monotonic,
+}
+
+/// What the harness feeds the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observe {
+    /// Option C: `StampMapper`.
+    Mapper,
+    /// Phase 3 (`51385007d`): receipt minus delay.
+    Phase3,
+}
 
 fn hours(h: u64) -> Duration {
     Duration::from_secs(h * 3600)
@@ -70,11 +97,23 @@ enum StepKind {
     JitterBurst { blocks: u32, max: Duration },
     /// Every later receipt is this much later.
     LatencyRise(Duration),
+    /// cpal re-prepared the stream: the trigger stamp moves to now, so
+    /// `callback` restarts near zero. True timing is unchanged.
+    Retrigger,
+    /// A silent forward step, then this many dropped blocks on the next.
+    ForwardThenDropped(Duration, u64),
+    /// One block's stamps read this much later than the truth (a bogus
+    /// `htstamp` for one period).
+    ForwardStampOutlier(Duration),
+    /// Receipt latency grows by `per_second` each second for `seconds`,
+    /// then holds: a floor that moves too slowly to be a step.
+    LatencyRamp { per_second: Duration, seconds: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Scenario {
     rate: u32,
+    channels: u16,
     period: u64,
     device_ppm: f64,
     raw_ppm: f64,
@@ -87,6 +126,8 @@ struct Scenario {
     /// cpal's fallback path: stamps are `Instant` time since stream creation,
     /// taken after `readi`.
     fallback: bool,
+    stamps: Stamps,
+    observe: Observe,
     /// Owner worker drain delay after the callback (it sleeps 5 ms).
     drain: Duration,
     retention: Duration,
@@ -100,6 +141,7 @@ impl Scenario {
     fn new(device_ppm: f64, raw_ppm: f64, duration: Duration) -> Self {
         Self {
             rate: 48_000,
+            channels: 1,
             period: 1024,
             device_ppm,
             raw_ppm,
@@ -107,6 +149,8 @@ impl Scenario {
             max_wake: Duration::from_millis(2),
             max_receipt_latency: Duration::from_micros(500),
             fallback: false,
+            stamps: Stamps::Raw,
+            observe: Observe::Mapper,
             drain: Duration::from_millis(5),
             retention: RETENTION,
             map_check_every: 60.0,
@@ -150,6 +194,29 @@ impl Scenario {
 
     fn with_retention(mut self, retention: Duration) -> Self {
         self.retention = retention;
+        self
+    }
+
+    fn stamped_on(mut self, stamps: Stamps) -> Self {
+        self.stamps = stamps;
+        self
+    }
+
+    fn observed_by(mut self, observe: Observe) -> Self {
+        self.observe = observe;
+        self
+    }
+
+    /// The bluebox as seen through ALSA's plug layer: 44.1 kHz stereo,
+    /// 221-frame periods in a 442-frame buffer, USB pointer moves of 1 ms.
+    /// The buffer is 10 ms, so wakeup plus receipt stays under one period.
+    fn bluebox(mut self) -> Self {
+        self.rate = 44_100;
+        self.channels = 2;
+        self.period = 221;
+        self.pointer_granularity = 44;
+        self.max_wake = Duration::from_millis(2);
+        self.max_receipt_latency = Duration::from_micros(500);
         self
     }
 
@@ -197,6 +264,7 @@ struct Report {
     blocks: u64,
     gaps: u64,
     lost: u64,
+    lost_frames: u64,
     first_gap_s: Option<f64>,
     future_rejections: u64,
     first_future_s: Option<f64>,
@@ -229,6 +297,15 @@ struct Report {
     end_drift_ppm: Option<f64>,
     end_source_error: Option<String>,
     step: Option<StepOutcome>,
+    commit_errors: Vec<f64>,
+    /// The mapper's stamp clock at the end and when it first left
+    /// `Ambiguous`.
+    stamp_clock: PcmStampClock,
+    first_decision: Option<(f64, PcmStampClock)>,
+    /// Largest |mapped − receipt minus delay| from `compare_from_s` on.
+    max_vs_phase3_ns: f64,
+    compare_from_s: f64,
+    unverified_seen: bool,
 }
 
 fn signed_ns(a: Instant, b: Instant) -> f64 {
@@ -259,6 +336,7 @@ fn stream_instant(ns: i64) -> cpal::StreamInstant {
 fn simulate(scenario: Scenario) -> Report {
     let Scenario {
         rate,
+        channels,
         period,
         device_ppm,
         raw_ppm,
@@ -266,6 +344,8 @@ fn simulate(scenario: Scenario) -> Report {
         max_wake,
         max_receipt_latency,
         fallback,
+        stamps,
+        observe,
         drain,
         retention,
         map_check_every,
@@ -274,7 +354,7 @@ fn simulate(scenario: Scenario) -> Report {
     } = scenario;
     let format = PcmFormat {
         sample_rate: rate,
-        channels: 1,
+        channels,
         sample_format: PcmSampleFormat::I16,
     };
     let base = Instant::now();
@@ -294,8 +374,10 @@ fn simulate(scenario: Scenario) -> Report {
     let generation = store.watch_started(ADDRESS, format, base).unwrap();
     let mut report = Report {
         commit_bound_ns: scenario.commit_bound_ns(),
+        compare_from_s: 30.0,
         ..Report::default()
     };
+    let mut mapper = StampMapper::new(base);
     let mut device_frame = 0u64;
     let mut app_frame = 0u64;
     let mut true_offset_ns = 0.0f64;
@@ -314,10 +396,12 @@ fn simulate(scenario: Scenario) -> Report {
     let mut offsets: Vec<(u64, f64)> = vec![(0, 0.0)];
     let mut late_receipts = 0u32;
     let mut late_by_ns = 0.0f64;
-    let mut then_backward: Option<Duration> = None;
+    let mut then: Option<StepKind> = None;
     let mut burst_left = 0u32;
     let mut burst_max = Duration::ZERO;
     let mut latency_rise_ns = 0.0f64;
+    let mut ramp: Option<(f64, f64, f64)> = None;
+    let mut outlier_ns = 0.0f64;
     let mut prev_receipt = 0.0f64;
     let mut checked_to = 0u64;
     let mut confirm_at_ns: Option<f64> = None;
@@ -358,18 +442,35 @@ fn simulate(scenario: Scenario) -> Report {
                 StepKind::StallThenBackward(stall, back) => {
                     late_receipts = 1;
                     late_by_ns = stall.as_nanos() as f64;
-                    then_backward = Some(back);
+                    then = Some(StepKind::Backward(back));
+                }
+                StepKind::Retrigger => {
+                    // The new trigger lands one period before this status read.
+                    let status_estimate = t0 + elapsed_ns + period as f64 / rate_dev * NS;
+                    let stamp_now = match stamps {
+                        Stamps::Raw => raw_of(status_estimate) - trigger_raw,
+                        Stamps::Monotonic => status_estimate - t0,
+                    };
+                    stamp_offset_ns = -(stamp_now - period as f64 / f64::from(rate) * NS);
+                }
+                StepKind::ForwardThenDropped(d, blocks) => {
+                    true_offset_ns += d.as_nanos() as f64;
+                    then = Some(StepKind::DroppedBlocks(blocks));
                 }
                 StepKind::JitterBurst { blocks, max } => {
                     burst_left = blocks;
                     burst_max = max;
                 }
                 StepKind::LatencyRise(d) => latency_rise_ns = d.as_nanos() as f64,
+                StepKind::ForwardStampOutlier(d) => outlier_ns = d.as_nanos() as f64,
+                StepKind::LatencyRamp { per_second, seconds } => {
+                    ramp = Some((elapsed_ns, per_second.as_nanos() as f64, elapsed_ns + seconds as f64 * NS));
+                }
             }
             offsets.push((app_frame, true_offset_ns));
             elapsed_ns = device_frame as f64 / rate_dev * NS + true_offset_ns;
-            // A chained backward step lands on the next block.
-            pending_step = then_backward.take().map(|back| (Duration::ZERO, StepKind::Backward(back)));
+            // A chained step lands on the next block.
+            pending_step = then.take().map(|kind| (Duration::ZERO, kind));
             is_step = true;
             confirm_at_ns = Some(elapsed_ns + 100e6);
         }
@@ -377,7 +478,8 @@ fn simulate(scenario: Scenario) -> Report {
         let end_true = t0 + (device_frame + period) as f64 / rate_dev * NS + true_offset_ns;
         // One callback thread: the next status read follows the last receipt.
         let status_true = (end_true + jitter(max_wake)).max(prev_receipt);
-        let mut readi_done = status_true + jitter(max_receipt_latency) + latency_rise_ns;
+        let ramp_ns = ramp.map_or(0.0, |(from, per_second, until)| (elapsed_ns.min(until) - from) / NS * per_second);
+        let mut readi_done = status_true + jitter(max_receipt_latency) + latency_rise_ns + ramp_ns;
         if late_receipts > 0 {
             late_receipts -= 1;
             readi_done += late_by_ns;
@@ -394,12 +496,12 @@ fn simulate(scenario: Scenario) -> Report {
         // Hardware: callback = htstamp - trigger_htstamp, from the status read.
         // Fallback: callback = Instant::now() - creation, after readi.
         // Both: capture = callback - delay.
-        let callback_ns = if fallback {
-            readi_done - creation + stamp_offset_ns
-        } else {
-            raw_of(status_true) + stamp_offset_ns - trigger_raw
+        let callback_ns = match (fallback, stamps) {
+            (true, _) => readi_done - creation + stamp_offset_ns,
+            (false, Stamps::Raw) => raw_of(status_true) + stamp_offset_ns - trigger_raw,
+            (false, Stamps::Monotonic) => status_true + stamp_offset_ns - t0,
         };
-        let callback = stream_instant(callback_ns.round() as i64);
+        let callback = stream_instant((callback_ns + std::mem::take(&mut outlier_ns)).round() as i64);
         let delay = frames_to_duration(delay_frames, rate) + Duration::from_nanos(extra_delay_ns as u64);
         let capture = if inverted {
             callback.add(Duration::from_millis(1)).unwrap()
@@ -410,8 +512,28 @@ fn simulate(scenario: Scenario) -> Report {
         let receipt = at(base, readi_done);
         wall_now = receipt + drain;
         let sim_s = elapsed_ns / NS;
-        let Some(observed) = capture_local_time(timestamp, receipt) else {
+        let phase3 = receipt_minus_delay(timestamp, receipt);
+        let mapped = match observe {
+            Observe::Mapper => mapper.map(timestamp, receipt, Some(raw_of(readi_done).round() as i64)),
+            Observe::Phase3 => phase3,
+        };
+        if observe == Observe::Mapper {
+            let clock = mapper.clock();
+            store.note_stamp_state(ADDRESS, mapper.state());
+            report.unverified_seen |= mapper.state().unverified;
+            report.stamp_clock = clock;
+            if clock != PcmStampClock::Ambiguous && report.first_decision.is_none() {
+                report.first_decision = Some((elapsed_ns / NS, clock));
+            }
+        }
+        if let (Some(mapped), Some(phase3)) = (mapped, phase3)
+            && elapsed_ns / NS >= report.compare_from_s
+        {
+            report.max_vs_phase3_ns = report.max_vs_phase3_ns.max(signed_ns(mapped, phase3).abs());
+        }
+        let Some(observed) = mapped else {
             // pcm_in counts the block as a queue drop; the drainer marks it.
+            // `detected()` is then true by construction: assert the drop.
             report.capture_time_drops += 1;
             let gaps_before = if is_step { store.inventory(wall_now)[0].gaps } else { 0 };
             store.mark_loss_with_frames(ADDRESS, wall_now, period);
@@ -419,7 +541,7 @@ fn simulate(scenario: Scenario) -> Report {
                 report.step = Some(StepOutcome {
                     at_s: sim_s,
                     start_frame: app_frame,
-                    result: Err("capture_local_time refused the block".into()),
+                    result: Err("the mapper refused the block".into()),
                     gaps_before,
                     gaps_after: store.inventory(wall_now)[0].gaps,
                     head_after: store.head(ADDRESS).map(|head| head.frame),
@@ -447,7 +569,7 @@ fn simulate(scenario: Scenario) -> Report {
             app_frame,
             epoch_ns,
             observed,
-            PcmSamples::I16(vec![0; period as usize]),
+            PcmSamples::I16(vec![0; period as usize * usize::from(channels)]),
             wall_now,
         );
         report.blocks += 1;
@@ -515,6 +637,7 @@ fn simulate(scenario: Scenario) -> Report {
     let status = store.inventory(wall_now).remove(0);
     report.gaps = status.gaps;
     report.lost = status.lost;
+    report.lost_frames = status.lost_frames;
     report.end_drift_ppm = status.drift_ppm;
     report.end_source_error = status.error.clone();
     if let Some(head) = store.head(ADDRESS) {
@@ -550,6 +673,7 @@ fn check_commits(
         if let Some(mapped) = store.capture_time_at_frame(ADDRESS, frame) {
             let error_ns = signed_ns(mapped, true_capture(base, t0, rate_dev, offsets, frame));
             report.commit_checks += 1;
+            report.commit_errors.push(error_ns.abs());
             if error_ns.abs() > report.max_commit_error_ns.abs() {
                 report.max_commit_error_ns = error_ns;
                 report.max_commit_error_at_s = sim_s;
@@ -754,7 +878,12 @@ fn commit_violations(r: &Report) -> Vec<String> {
 
 /// p99 and worst absolute frame-map error, ns.
 fn map_p99_and_worst(r: &Report) -> (f64, f64) {
-    let mut errors = r.map_errors.clone();
+    p99_and_worst(&r.map_errors)
+}
+
+/// p99 and worst of absolute errors, ns.
+fn p99_and_worst(errors: &[f64]) -> (f64, f64) {
+    let mut errors = errors.to_vec();
     errors.sort_by(f64::total_cmp);
     let worst = errors.last().copied().unwrap_or(0.0);
     let p99 = errors
@@ -859,14 +988,14 @@ fn raw_slow_100ppm_capture_time_stays_bounded_and_head_keepable_for_four_hours()
 const DRIFTS: [(f64, f64); 5] = [(0.0, 0.0), (100.0, 0.0), (-100.0, 0.0), (0.0, 100.0), (0.0, -100.0)];
 
 fn assert_step_detected(kind: StepKind) {
-    assert_step_detected_with(kind, false, hours(1));
+    assert_step_detected_with(kind, false, hours(1), Stamps::Raw);
 }
 
-fn assert_step_detected_with(kind: StepKind, small_periods: bool, drift: Duration) {
+fn assert_step_detected_with(kind: StepKind, small_periods: bool, drift: Duration, stamps: Stamps) {
     let mut missed = Vec::new();
     let mut seen = Vec::new();
     for (device_ppm, raw_ppm) in DRIFTS {
-        let mut scenario = Scenario::new(device_ppm, raw_ppm, drift).with_step(drift, kind);
+        let mut scenario = Scenario::new(device_ppm, raw_ppm, drift).with_step(drift, kind).stamped_on(stamps);
         if small_periods {
             scenario = scenario.small_periods();
         }
@@ -875,7 +1004,7 @@ fn assert_step_detected_with(kind: StepKind, small_periods: bool, drift: Duratio
         let report = simulate(scenario);
         let step = report.step.as_ref().expect("step was injected");
         let line = format!(
-            "period {}, device {device_ppm:+} ppm, RAW {raw_ppm:+} ppm: step at {:.3} s -> {:?}, gaps {} -> {} -> {:?}, joined without gap {}, head after step {:?} (step frame {})",
+            "period {}, {stamps:?} stamps, device {device_ppm:+} ppm, RAW {raw_ppm:+} ppm: step at {:.3} s -> {:?}, gaps {} -> {} -> {:?}, joined without gap {}, head after step {:?} (step frame {})",
             scenario.period, step.at_s, step.result, step.gaps_before, step.gaps_after, step.gaps_after_confirm,
             step.joined_without_gap, step.head_after, step.start_frame
         );
@@ -969,36 +1098,23 @@ fn capture_after_callback_is_counted_as_loss() {
     }
 }
 
-/// Only `callback - capture` is read from cpal's clock, so a step in its
-/// absolute stamps (true timing unchanged) is not a discontinuity.
-#[test]
-fn a_stamp_clock_glitch_does_not_move_capture_time() {
-    for scenario in [
-        Scenario::new(0.0, 0.0, hours(1) + Duration::from_secs(1)),
-        Scenario::new(0.0, 0.0, hours(1) + Duration::from_secs(1)).on_fallback_path(),
-    ] {
-        assert_clean(
-            scenario.with_step(hours(1), StepKind::StampGlitch(STEP)),
-            &[coverage_violations, capture_bound_violations, head_violations],
-        );
-    }
-}
-
 // Rate model: a lower-envelope affine fit per watch, bounded to +-200 ppm.
 // A late block is quarantined until the next block resolves it.
 
+/// The mapper does not see receipt latency, so a stalled receipt is on
+/// time: committed at once, with no hold and no gap.
 #[test]
 fn an_isolated_receipt_stall_resolves_without_a_gap() {
     // 30 ms is longer than one 21.3 ms period.
     for stall in [Duration::from_millis(10), Duration::from_millis(30)] {
         let scenario = Scenario::new(0.0, 0.0, Duration::from_secs(61))
             .with_step(Duration::from_secs(60), StepKind::Stall(stall));
-        assert_clean(scenario, &[coverage_violations, map_violations]);
+        assert_clean(scenario, &[coverage_violations, map_violations, commit_violations]);
         let report = simulate(scenario);
         let step = report.step.as_ref().unwrap();
         assert!(
-            step.head_after.is_some_and(|head| head <= step.start_frame),
-            "a {stall:?} stalled block must be withheld until resolved: {step:?}"
+            step.head_after.is_some_and(|head| head > step.start_frame),
+            "a {stall:?} stalled receipt must not be withheld: {step:?}"
         );
     }
 }
@@ -1138,7 +1254,7 @@ fn a_true_backward_step_right_after_a_delayed_receipt_is_caught() {
 #[test]
 fn step_negatives_hold_at_64_frames() {
     for kind in [StepKind::DroppedBlocks(1), StepKind::SilentForward(STEP), StepKind::Backward(STEP)] {
-        assert_step_detected_with(kind, true, Duration::from_secs(30));
+        assert_step_detected_with(kind, true, Duration::from_secs(30), Stamps::Raw);
     }
 }
 
@@ -1166,63 +1282,6 @@ fn every_committed_block_is_timed_within_the_bound_across_gaps() {
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
-}
-
-/// A latency rise below T that stays is indistinguishable from a silent
-/// forward step of the same size below T: no gap, and the model drifts
-/// toward the raised latency, so mapped time is late by up to the rise. At
-/// 64 frames the mean latency must stay under one period (1.33 ms) or the
-/// callback falls behind until the stream would overrun.
-#[test]
-fn a_sustained_latency_rise_below_t_shifts_time_by_at_most_the_rise() {
-    for (scenario, rise_ms) in [
-        (Scenario::new(0.0, 0.0, Duration::from_secs(400)), 3.0),
-        (
-            Scenario::new(0.0, 0.0, Duration::from_secs(400))
-                .small_periods()
-                .with_receipt_latency(Duration::from_millis(1)),
-            0.5,
-        ),
-    ] {
-        let scenario = scenario
-            .with_step(Duration::from_secs(60), StepKind::LatencyRise(Duration::from_secs_f64(rise_ms / 1e3)));
-        let report = simulate(scenario);
-        assert!(coverage_violations(&report).is_empty(), "{:?}", coverage_violations(&report));
-        let limit = report.commit_bound_ns + rise_ms * 1e6;
-        assert!(
-            report.max_commit_error_ns.abs() <= limit,
-            "period {}: committed time off by {} with a {rise_ms} ms rise",
-            scenario.period,
-            ms(report.max_commit_error_ns)
-        );
-    }
-}
-
-/// Receipts late by more than T for longer than the confirmation window
-/// look exactly like a true forward step: a gap, then a timeline late by
-/// the latency. This is the observation model's limit, and the mistiming is
-/// bounded by the latency. When latency drops back by more than T the
-/// early blocks are a backward jump and the late stretch is isolated by a
-/// second gap (1024 frames, 10 ms). When it drops back by less than T plus
-/// jitter it merges into later coverage (64 frames, 6 ms).
-#[test]
-fn late_receipts_past_the_confirmation_window_are_taken_for_a_step() {
-    for (scenario, late_ms, count, isolated) in [
-        (Scenario::new(0.0, 0.0, Duration::from_secs(70)), 10u64, 4u32, true),
-        (Scenario::new(0.0, 0.0, Duration::from_secs(70)).small_periods(), 6, 60, false),
-    ] {
-        let scenario = scenario
-            .with_step(Duration::from_secs(60), StepKind::Stalls(count, Duration::from_millis(late_ms)));
-        let report = simulate(scenario);
-        let gaps = if isolated { 2 } else { 1 };
-        assert!(report.gaps >= gaps, "period {}: {report:#?}", scenario.period);
-        assert!(
-            report.max_commit_error_ns.abs() <= report.commit_bound_ns + late_ms as f64 * 1e6,
-            "period {}: mistiming beyond the latency: {}",
-            scenario.period,
-            ms(report.max_commit_error_ns)
-        );
-    }
 }
 
 #[test]
@@ -1257,4 +1316,549 @@ fn window_mapping_error_p99_and_worst_stay_bounded() {
         }
     }
     assert!(!failed, "{}", out.join("\n"));
+}
+
+// Option C: each block's capture instant comes from cpal's hardware stamp,
+// mapped onto MONOTONIC through the trigger instant and paired RAW and
+// MONOTONIC reads, so receipt latency after the status read does not enter.
+
+fn ms_pair((p99, worst): (f64, f64)) -> String {
+    format!("p99 {} worst {}", ms(p99), ms(worst))
+}
+
+/// A sustained latency rise, below or above T, moves no committed time and
+/// opens no gap. At 64 frames mean latency must stay under one period
+/// (1.33 ms) or the modeled callback falls behind until it would overrun.
+#[test]
+fn a_sustained_latency_rise_does_not_move_capture_time() {
+    let mut failed = Vec::new();
+    for (scenario, rise_ms) in [
+        (Scenario::new(0.0, 0.0, Duration::from_secs(400)), 3.0),
+        (Scenario::new(0.0, 0.0, Duration::from_secs(400)), 8.0),
+        (Scenario::new(0.0, 20.0, Duration::from_secs(400)), 8.0),
+        (Scenario::new(0.0, -20.0, Duration::from_secs(400)).stamped_on(Stamps::Monotonic), 8.0),
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(400))
+                .small_periods()
+                .with_receipt_latency(Duration::from_millis(1)),
+            0.5,
+        ),
+    ] {
+        let scenario = scenario
+            .with_step(Duration::from_secs(60), StepKind::LatencyRise(Duration::from_secs_f64(rise_ms / 1e3)));
+        let report = simulate(scenario);
+        let violations: Vec<String> =
+            [coverage_violations(&report), commit_violations(&report)].into_iter().flatten().collect();
+        if !violations.is_empty() {
+            failed.push(format!(
+                "period {}, RAW {:+} ppm, {:?} stamps, {rise_ms} ms rise: {}; commit {}",
+                scenario.period,
+                scenario.raw_ppm,
+                scenario.stamps,
+                violations.join("; "),
+                ms_pair(p99_and_worst(&report.commit_errors))
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Receipts late by more than T for longer than the 50 ms window, which
+/// then drop back: phase 3 took them for a step and committed them
+/// mistimed. The mapper keeps every block on time.
+#[test]
+fn late_receipts_held_past_the_window_then_dropping_back_commit_nothing_mistimed() {
+    let mut failed = Vec::new();
+    for (scenario, late_ms, count) in [
+        (Scenario::new(0.0, 0.0, Duration::from_secs(70)), 10u64, 4u32),
+        (Scenario::new(0.0, 0.0, Duration::from_secs(70)).small_periods(), 6, 60),
+        (Scenario::new(0.0, 0.0, Duration::from_secs(70)).bluebox(), 10, 20),
+    ] {
+        let scenario = scenario
+            .with_step(Duration::from_secs(60), StepKind::Stalls(count, Duration::from_millis(late_ms)));
+        let report = simulate(scenario);
+        let violations: Vec<String> =
+            [coverage_violations(&report), commit_violations(&report)].into_iter().flatten().collect();
+        if !violations.is_empty() {
+            failed.push(format!(
+                "period {}, {count} x {late_ms} ms: {}; commit {}",
+                scenario.period,
+                violations.join("; "),
+                ms_pair(p99_and_worst(&report.commit_errors))
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// RAW slewing against MONOTONIC maps exactly whichever clock the stamps
+/// are on, and the stamp clock is inferred correctly and quickly.
+#[test]
+fn raw_slew_maps_exactly_and_the_stamp_clock_is_inferred() {
+    let mut failed = Vec::new();
+    let mut seen = Vec::new();
+    for stamps in [Stamps::Raw, Stamps::Monotonic] {
+        for raw_ppm in [20.0, -20.0, 100.0, -100.0] {
+            let scenario = Scenario::new(0.0, raw_ppm, Duration::from_secs(600))
+                .stamped_on(stamps)
+                .with_retention(Duration::from_secs(60))
+                .with_map_checks_every(30.0);
+            let report = simulate(scenario);
+            let expected = match stamps {
+                Stamps::Raw => PcmStampClock::MonotonicRaw,
+                Stamps::Monotonic => PcmStampClock::MonotonicOrFallback,
+            };
+            // Before the clock is decided the mapping may be off by the
+            // slew times the decision time; afterwards only pointer
+            // granularity (1 ms) and the smallest receipt latency remain.
+            let decide_by = if raw_ppm.abs() >= 100.0 { 5.0 } else { 20.0 };
+            let line = format!(
+                "{stamps:?} stamps, RAW {raw_ppm:+} ppm: decided {:?}, end {:?}, capture worst {}, commit {}, map {}",
+                report.first_decision,
+                report.stamp_clock,
+                ms(report.max_error_ns),
+                ms_pair(p99_and_worst(&report.commit_errors)),
+                ms_pair(map_p99_and_worst(&report))
+            );
+            let mut bad: Vec<String> =
+                [coverage_violations(&report), map_violations(&report), commit_violations(&report)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            if report.max_error_ns.abs() > 1.3e6 {
+                bad.push("capture error beyond pointer granularity + 0.3 ms".into());
+            }
+            if !report.first_decision.is_some_and(|(at_s, clock)| clock == expected && at_s <= decide_by) {
+                bad.push(format!("first decision not {expected:?} by {decide_by} s"));
+            }
+            if report.stamp_clock != expected {
+                bad.push(format!("ended as {:?}", report.stamp_clock));
+            }
+            if !bad.is_empty() {
+                failed.push(format!("{line}: {}", bad.join("; ")));
+            }
+            seen.push(line);
+        }
+    }
+    // A latency step before the slew singles a clock out is common to both
+    // envelopes and is taken out; it neither blocks nor misleads inference.
+    for (stamps, raw_ppm) in [(Stamps::Raw, 20.0), (Stamps::Monotonic, -20.0), (Stamps::Monotonic, 20.0)] {
+        let report = simulate(
+            Scenario::new(0.0, raw_ppm, Duration::from_secs(120))
+                .stamped_on(stamps)
+                .with_step(Duration::from_secs(3), StepKind::LatencyRise(Duration::from_millis(8))),
+        );
+        let expected = if stamps == Stamps::Raw { PcmStampClock::MonotonicRaw } else { PcmStampClock::MonotonicOrFallback };
+        let mut bad: Vec<String> = [coverage_violations(&report), commit_violations(&report)].into_iter().flatten().collect();
+        if report.stamp_clock != expected || !report.first_decision.is_some_and(|(_, clock)| clock == expected) {
+            bad.push(format!("decided {:?}, ended {:?}", report.first_decision, report.stamp_clock));
+        }
+        if !bad.is_empty() {
+            failed.push(format!("{stamps:?} stamps, RAW {raw_ppm:+} ppm, 8 ms step at 3 s: {}", bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}\nall:\n{}", failed.join("\n"), seen.join("\n"));
+}
+
+/// With no slew both clocks' offsets are equally stable: reported
+/// ambiguous, and the candidates agree, so timing stays verified.
+#[test]
+fn both_stamp_clocks_stable_is_reported_ambiguous() {
+    let mut failed = Vec::new();
+    for scenario in [
+        Scenario::new(0.0, 0.0, Duration::from_secs(300)),
+        Scenario::new(0.0, 0.0, Duration::from_secs(300)).stamped_on(Stamps::Monotonic),
+        Scenario::new(0.0, 0.0, Duration::from_secs(120)).small_periods(),
+        Scenario::new(0.0, 0.0, Duration::from_secs(300))
+            .with_step(Duration::from_secs(60), StepKind::LatencyRise(Duration::from_millis(8))),
+    ] {
+        let report = simulate(scenario);
+        let mut bad = Vec::new();
+        if report.first_decision.is_some() || report.stamp_clock != PcmStampClock::Ambiguous {
+            bad.push(format!("guessed {:?}, ended {:?}", report.first_decision, report.stamp_clock));
+        }
+        if report.unverified_seen {
+            bad.push("unverified although the candidates agree".into());
+        }
+        bad.extend(coverage_violations(&report));
+        bad.extend(commit_violations(&report));
+        if !bad.is_empty() {
+            failed.push(format!("period {}, {:?} stamps, {:?}: {}", scenario.period, scenario.stamps, scenario.step, bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let mut store = PcmHistoryStore::default();
+    let format = PcmFormat { sample_rate: 48_000, channels: 1, sample_format: PcmSampleFormat::I16 };
+    let now = Instant::now();
+    store.watch_started(ADDRESS, format, now).unwrap();
+    let json = store.inventory_json(now);
+    assert_eq!(json["sources"][0]["stamp_clock"], "ambiguous", "{json}");
+    store.note_stamp_state(ADDRESS, PcmStampState { clock: PcmStampClock::MonotonicOrFallback, unverified: false });
+    let json = store.inventory_json(now);
+    assert_eq!(json["sources"][0]["stamp_clock"], "monotonic_or_fallback", "{json}");
+}
+
+/// A latency floor ramping at half the slew, against it, moves both
+/// clocks' envelopes equally: neither is stable. The clock is reported
+/// ambiguous, and once the candidates disagree past 1 ms keep refuses with
+/// the reason rather than export a guess.
+#[test]
+fn neither_stamp_clock_stable_is_reported_ambiguous_and_refuses_keep() {
+    let mut failed = Vec::new();
+    for (scenario, label) in [
+        // RAW fast: MONOTONIC's envelope falls 20 us/s; latency rises 10,
+        // so the candidates part at 10 us/s, past 1 ms after 100 s.
+        (Scenario::new(0.0, 20.0, Duration::from_secs(160)), "RAW stamps, RAW +20 ppm"),
+        (Scenario::new(0.0, -20.0, Duration::from_secs(160)).stamped_on(Stamps::Monotonic), "MONOTONIC stamps, RAW -20 ppm"),
+    ] {
+        let scenario = scenario.with_step(
+            Duration::from_secs(2),
+            StepKind::LatencyRamp { per_second: Duration::from_micros(10), seconds: 200 },
+        );
+        let report = simulate(scenario);
+        let mut bad = Vec::new();
+        if report.first_decision.is_some() || report.stamp_clock != PcmStampClock::Ambiguous {
+            bad.push(format!("guessed {:?}, ended {:?}", report.first_decision, report.stamp_clock));
+        }
+        if report.gaps > 0 {
+            bad.push(format!("gaps {}", report.gaps));
+        }
+        if !matches!(&report.keep_tail, Some(Err(error)) if error.contains("ambiguous")) {
+            bad.push(format!("keep not refused as ambiguous: {:?}", report.keep_tail));
+        }
+        if !report.end_source_error.as_deref().is_some_and(|error| error.contains("ambiguous")) {
+            bad.push(format!("inventory error {:?}", report.end_source_error));
+        }
+        if !bad.is_empty() {
+            failed.push(format!("{label}: {}", bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// cpal's fallback stamps wakeup time on MONOTONIC, so the mapper gives
+/// back receipt minus delay, phase 3's observation, and it can never claim
+/// the hardware RAW path.
+#[test]
+fn the_fallback_path_keeps_receipt_minus_delay_and_is_labelled() {
+    let mut failed = Vec::new();
+    for raw_ppm in [0.0, 100.0, -100.0] {
+        let report = simulate(Scenario::new(0.0, raw_ppm, Duration::from_secs(120)).on_fallback_path());
+        let expected =
+            if raw_ppm == 0.0 { PcmStampClock::Ambiguous } else { PcmStampClock::MonotonicOrFallback };
+        let mut bad = Vec::new();
+        if report.max_vs_phase3_ns > 2_000.0 {
+            bad.push(format!("differs from receipt minus delay by {}", ms(report.max_vs_phase3_ns)));
+        }
+        if report.stamp_clock != expected {
+            bad.push(format!("reported {:?}, expected {expected:?}", report.stamp_clock));
+        }
+        if report.first_decision.is_some_and(|(_, clock)| clock == PcmStampClock::MonotonicRaw) {
+            bad.push(format!("claimed the RAW hardware path: {:?}", report.first_decision));
+        }
+        bad.extend(coverage_violations(&report));
+        if !bad.is_empty() {
+            failed.push(format!("RAW {raw_ppm:+} ppm: {}", bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn step_negatives_hold_on_monotonic_stamps_at_64_and_1024_frames() {
+    for kind in [StepKind::DroppedBlocks(1), StepKind::SilentForward(STEP), StepKind::Backward(STEP)] {
+        assert_step_detected_with(kind, true, Duration::from_secs(30), Stamps::Monotonic);
+        assert_step_detected_with(kind, false, Duration::from_secs(120), Stamps::Monotonic);
+    }
+}
+
+/// The mapper reads cpal's absolute stamps, so a step in them is now a
+/// timing step: never absorbed silently. A re-trigger (cpal re-prepares
+/// the stream after an xrun) restarts `callback` and is counted as loss;
+/// the timeline after it is exact again.
+#[test]
+fn stamp_glitches_and_retriggers_are_never_absorbed_silently() {
+    let mut failed = Vec::new();
+    for base in [
+        Scenario::new(0.0, 0.0, Duration::from_secs(90)),
+        Scenario::new(0.0, 100.0, Duration::from_secs(90)),
+        Scenario::new(0.0, 100.0, Duration::from_secs(90)).stamped_on(Stamps::Monotonic),
+        Scenario::new(0.0, 100.0, Duration::from_secs(90)).on_fallback_path(),
+        Scenario::new(0.0, 0.0, Duration::from_secs(90)).small_periods(),
+    ] {
+        let label = format!("period {}, RAW {:+} ppm, {:?}, fallback {}", base.period, base.raw_ppm, base.stamps, base.fallback);
+        let report = simulate(base.with_step(Duration::from_secs(60), StepKind::Retrigger));
+        let step = report.step.as_ref().unwrap();
+        if !step.detected() || report.capture_time_drops != 1 {
+            failed.push(format!("{label}: re-trigger not counted as loss at its block: {step:?}, drops {}", report.capture_time_drops));
+        }
+        for violation in commit_violations(&report) {
+            failed.push(format!("{label}: after re-trigger: {violation}"));
+        }
+        let report = simulate(base.with_step(Duration::from_secs(60), StepKind::StampGlitch(STEP)));
+        if !report.step.as_ref().unwrap().detected() {
+            failed.push(format!("{label}: a 10 ms backward stamp glitch was absorbed: {:?}", report.step));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A held run must never be joined across known loss: a frame jump or an
+/// explicit loss inside the run drops it, and no keep spans the loss.
+#[test]
+fn known_loss_inside_a_held_run_is_never_bridged() {
+    let mut failed = Vec::new();
+    for small in [false, true] {
+        for stamps in [Stamps::Raw, Stamps::Monotonic] {
+            let mut scenario = Scenario::new(0.0, 20.0, Duration::from_secs(40))
+                .stamped_on(stamps)
+                .with_step(Duration::from_secs(30), StepKind::ForwardThenDropped(STEP, 2));
+            if small {
+                scenario = scenario.small_periods();
+            }
+            scenario.duration = Duration::from_secs(30) + Duration::from_secs_f64(scenario.keep_seconds() / 2.0);
+            let report = simulate(scenario);
+            let step = report.step.as_ref().unwrap();
+            let label = format!("period {}, {stamps:?}", scenario.period);
+            if !step.detected_after_quarantine() {
+                failed.push(format!("{label}: not a gap: {step:?}"));
+            }
+            if report.keep_tail.as_ref().is_some_and(|kept| kept.is_ok()) {
+                failed.push(format!("{label}: a keep across the loss was accepted"));
+            }
+            if report.lost_frames < 2 * scenario.period {
+                failed.push(format!("{label}: lost frames {} under the dropped blocks", report.lost_frames));
+            }
+            for violation in commit_violations(&report) {
+                failed.push(format!("{label}: {violation}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The bluebox through the plug layer: 44.1 kHz stereo, 221-frame periods
+/// in a 442-frame buffer, with wakeup and receipt jitter.
+#[test]
+fn bluebox_44k1_221_frame_stereo_runs_clean() {
+    let mut failed = Vec::new();
+    let mut seen = Vec::new();
+    for device_ppm in [0.0, 100.0, -100.0] {
+        let scenario = Scenario::new(device_ppm, 20.0, Duration::from_secs(300))
+            .bluebox()
+            .with_retention(Duration::from_secs(10))
+            .with_map_checks_every(10.0);
+        let report = simulate(scenario);
+        let line = format!(
+            "device {device_ppm:+} ppm: {} blocks, gaps {}, capture worst {}, commit {}, map {}, clock {:?}",
+            report.blocks,
+            report.gaps,
+            ms(report.max_error_ns),
+            ms_pair(p99_and_worst(&report.commit_errors)),
+            ms_pair(map_p99_and_worst(&report)),
+            report.stamp_clock
+        );
+        let mut bad: Vec<String> = [
+            coverage_violations(&report),
+            capture_bound_violations(&report),
+            map_violations(&report),
+            commit_violations(&report),
+            head_violations(&report),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if report.stamp_clock != PcmStampClock::MonotonicRaw {
+            bad.push(format!("stamp clock {:?}", report.stamp_clock));
+        }
+        if !bad.is_empty() {
+            failed.push(format!("{line}: {}", bad.join("; ")));
+        }
+        seen.push(line);
+    }
+    assert!(failed.is_empty(), "{}\nall:\n{}", failed.join("\n"), seen.join("\n"));
+}
+
+/// Side-by-side evidence against phase 3 (`51385007d`), which this harness
+/// reproduces by feeding the store receipt minus delay. Run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "comparison probe; prints a table"]
+fn probe_compare_option_c_with_phase3() {
+    let mut out = Vec::new();
+    let row = |label: &str, scenario: Scenario, out: &mut Vec<String>| {
+        for observe in [Observe::Phase3, Observe::Mapper] {
+            let report = simulate(scenario.observed_by(observe));
+            let (p99, worst) = p99_and_worst(&report.commit_errors);
+            let detected = report.step.as_ref().map(|step| step.detected());
+            out.push(format!(
+                "{label:<52} {observe:<7?} gaps {:>4} lost {:>3} step detected {:<11} commit p99 {:>9} worst {:>9}",
+                report.gaps,
+                report.lost,
+                format!("{detected:?}"),
+                ms(p99),
+                ms(worst)
+            ));
+        }
+    };
+    for (latency, name) in [(Duration::from_micros(200), "quiet 0-0.2 ms"), (Duration::from_millis(2), "0-2 ms")] {
+        for step_ms in [2u64, 3, 4] {
+            let scenario = Scenario::new(0.0, 0.0, Duration::from_secs(60))
+                .small_periods()
+                .with_receipt_latency(latency)
+                .with_step(Duration::from_secs(30), StepKind::Backward(Duration::from_millis(step_ms)));
+            row(&format!("64 fr, {name}, {step_ms} ms backward"), scenario, &mut out);
+        }
+    }
+    for (scenario, label) in [
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(70))
+                .with_step(Duration::from_secs(60), StepKind::Stalls(4, Duration::from_millis(10))),
+            "1024 fr, 4 x 10 ms late, drop back",
+        ),
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(70))
+                .small_periods()
+                .with_step(Duration::from_secs(60), StepKind::Stalls(60, Duration::from_millis(6))),
+            "64 fr, 60 x 6 ms late, drop back",
+        ),
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(70))
+                .bluebox()
+                .with_step(Duration::from_secs(60), StepKind::Stalls(20, Duration::from_millis(10))),
+            "bluebox 221 fr, 20 x 10 ms late, drop back",
+        ),
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(400))
+                .with_step(Duration::from_secs(60), StepKind::LatencyRise(Duration::from_millis(3))),
+            "1024 fr, sustained 3 ms rise",
+        ),
+        (
+            Scenario::new(0.0, 0.0, Duration::from_secs(400))
+                .with_step(Duration::from_secs(60), StepKind::LatencyRise(Duration::from_millis(8))),
+            "1024 fr, sustained 8 ms rise",
+        ),
+        (Scenario::new(0.0, 0.0, SMALL_RUN).small_periods(), "64 fr, 0-2 ms jitter only"),
+    ] {
+        row(label, scenario, &mut out);
+    }
+    for (label, scenario) in [
+        ("1024 fr", Scenario::new(0.0, 0.0, Duration::from_secs(120))),
+        ("64 fr", Scenario::new(0.0, 0.0, Duration::from_secs(60)).small_periods()),
+        ("bluebox", Scenario::new(0.0, 0.0, Duration::from_secs(120)).bluebox()),
+        ("1024 fr fallback", Scenario::new(0.0, 0.0, Duration::from_secs(120)).on_fallback_path()),
+    ] {
+        for stamps in [Stamps::Raw, Stamps::Monotonic] {
+            if scenario.fallback && stamps == Stamps::Monotonic {
+                continue;
+            }
+            for raw_ppm in [0.0, 5.0, -5.0, 20.0, -20.0, 100.0, -100.0] {
+                let report = simulate(Scenario { raw_ppm, ..scenario }.stamped_on(stamps));
+                out.push(format!(
+                    "inference {label:<16} {stamps:<9?} RAW {raw_ppm:+6} ppm: first {:?}, end {:?}, capture worst {}, commit {}",
+                    report.first_decision.map(|(at_s, clock)| (format!("{at_s:.1} s"), clock)),
+                    report.stamp_clock,
+                    ms(report.max_error_ns),
+                    ms_pair(p99_and_worst(&report.commit_errors))
+                ));
+            }
+        }
+    }
+    println!("{}", out.join("\n"));
+}
+
+/// Store ingest cost with 60 s retained, the `PcmRing` linear-chunk backlog
+/// item. Run in release: `cargo test --release -- --ignored --nocapture
+/// probe_ingest_cost`. Fills 60 s, then times the next 60 s of blocks.
+#[test]
+#[ignore = "cost probe; run in release"]
+fn probe_ingest_cost_with_60_s_retained() {
+    for (rate, channels, period) in [(48_000u32, 1u16, 64u64), (44_100, 2, 221), (48_000, 1, 1024)] {
+        let format = PcmFormat { sample_rate: rate, channels, sample_format: PcmSampleFormat::I16 };
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits {
+            retention: Duration::from_secs(60),
+            ..PcmHistoryLimits::default()
+        })
+        .unwrap();
+        let base = Instant::now();
+        store.watch_started(ADDRESS, format, base).unwrap();
+        let blocks_per_minute = 60 * u64::from(rate) / period;
+        let mut times = Vec::with_capacity(blocks_per_minute as usize);
+        for index in 0..2 * blocks_per_minute {
+            let frame = index * period;
+            let at = base + Duration::from_secs(1) + frames_to_duration(frame, rate);
+            let samples = PcmSamples::I16(vec![0; (period * u64::from(channels)) as usize]);
+            let started = std::time::Instant::now();
+            store
+                .ingest_block_at(ADDRESS, frame, EPOCH_BASE_NS + frame, at, samples, at + Duration::from_millis(5))
+                .unwrap();
+            if index >= blocks_per_minute {
+                times.push(started.elapsed().as_nanos() as f64);
+            }
+        }
+        let total: f64 = times.iter().sum();
+        let (p99, worst) = p99_and_worst(&times);
+        let status = store.inventory(base + Duration::from_secs(121)).remove(0);
+        println!(
+            "{rate} Hz x{channels}, {period} frames: {} pushes per 60 s, mean {:.1} us, p99 {:.1} us, worst {:.1} us, total {:.3} s CPU per 60 s of input ({:.2}% of one core); retained {:.1} s, {} bytes",
+            times.len(),
+            total / times.len() as f64 / 1e3,
+            p99 / 1e3,
+            worst / 1e3,
+            total / 1e9,
+            total / 1e9 / 60.0 * 100.0,
+            status.covered_seconds,
+            status.retained_bytes
+        );
+    }
+}
+
+/// One block with a bogus late `htstamp` must not move the trigger
+/// estimate, or every later block would be mapped early by it. When the
+/// outlier exceeds a period (64 frames) the next block's `callback` reads
+/// as moving backward, a re-trigger: one block of loss, then exact again.
+#[test]
+fn a_one_block_stamp_outlier_does_not_move_the_timeline() {
+    let mut failed = Vec::new();
+    for scenario in [
+        Scenario::new(0.0, 0.0, Duration::from_secs(360)),
+        Scenario::new(0.0, 20.0, Duration::from_secs(360)).stamped_on(Stamps::Monotonic),
+        Scenario::new(0.0, 0.0, Duration::from_secs(120)).small_periods(),
+    ] {
+        for outlier_ms in [3, 10] {
+            let report = simulate(
+                scenario.with_step(Duration::from_secs(60), StepKind::ForwardStampOutlier(Duration::from_millis(outlier_ms))),
+            );
+            let mut bad = commit_violations(&report);
+            if scenario.period == 64 {
+                if report.capture_time_drops != 1 || report.gaps != 1 {
+                    bad.push(format!("expected one re-trigger loss: drops {}, gaps {}", report.capture_time_drops, report.gaps));
+                }
+            } else {
+                bad.extend(coverage_violations(&report));
+            }
+            if !bad.is_empty() {
+                failed.push(format!("period {}, {:?} stamps, {outlier_ms} ms: {}", scenario.period, scenario.stamps, bad.join("; ")));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Once a latency ramp that kept the clock ambiguous stops, the slew
+/// singles out MONOTONIC. The candidates then disagree by over 1 ms, so
+/// switching the mapping is a discontinuity: a gap, never a silent step,
+/// and the timeline after it is exact.
+#[test]
+fn switching_clocks_while_candidates_disagree_is_a_gap() {
+    let scenario = Scenario::new(0.0, -20.0, Duration::from_secs(400))
+        .stamped_on(Stamps::Monotonic)
+        .with_step(Duration::from_secs(2), StepKind::LatencyRamp { per_second: Duration::from_micros(10), seconds: 140 });
+    let report = simulate(scenario);
+    assert_eq!(report.stamp_clock, PcmStampClock::MonotonicOrFallback, "{:?}", report.first_decision);
+    assert!(report.first_decision.is_some_and(|(at_s, _)| at_s > 140.0), "{:?}", report.first_decision);
+    assert!(report.gaps >= 1, "the switch must be a gap: gaps {}", report.gaps);
+    assert_eq!(report.capture_time_drops, 1, "{report:#?}");
+    assert!(matches!(report.keep_tail, Some(Ok(()))), "{:?}", report.keep_tail);
+    assert!(report.end_source_error.is_none(), "{:?}", report.end_source_error);
 }

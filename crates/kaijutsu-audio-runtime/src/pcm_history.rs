@@ -31,6 +31,7 @@ const CLAMP_EVIDENCE_BUCKETS: u32 = 10;
 /// blocks): an on-time block inside it makes them stalls, a run that
 /// outlasts it is a step.
 const STEP_CONFIRM_SECONDS: f64 = 0.05;
+const STAMP_UNVERIFIED_ERROR: &str = "PCM stamp clock is ambiguous and its MONOTONIC_RAW and MONOTONIC mappings disagree by over 1 ms; capture timing unverified";
 const DRIFT_BOUND_ERROR: &str =
     "PCM device rate is outside the ±200 ppm fit bound; capture timing unverified";
 
@@ -240,6 +241,34 @@ pub struct PcmHead {
     pub frame: u64,
 }
 
+/// The clock cpal's stream stamps were inferred to be on. On the hardware
+/// path ALSA stamps with MONOTONIC_RAW, or MONOTONIC if the driver refused
+/// it; cpal's fallback path stamps wakeup time on MONOTONIC and cannot be
+/// told apart from MONOTONIC hardware stamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcmStampClock {
+    /// Neither clock is singled out: they have not diverged (no slew), or
+    /// both stamps' envelopes moved. Fallback is not excluded.
+    #[default]
+    Ambiguous,
+    /// Hardware stamps on MONOTONIC_RAW: capture time excludes receipt
+    /// latency.
+    MonotonicRaw,
+    /// MONOTONIC stamps: hardware (receipt latency excluded) or cpal's
+    /// wakeup fallback (receipt latency included, as receipt minus delay).
+    MonotonicOrFallback,
+}
+
+/// The capture side's stamp-clock inference for a source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcmStampState {
+    pub clock: PcmStampClock,
+    /// Ambiguous, and the candidate mappings disagree beyond the 1 ms map
+    /// bound: keep refuses.
+    pub unverified: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PcmSourceStatus {
     pub kind: &'static str,
@@ -259,6 +288,7 @@ pub struct PcmSourceStatus {
     pub gaps: u64,
     pub drift_ppm: Option<f64>,
     pub drift_clamped: bool,
+    pub stamp_clock: PcmStampClock,
     pub error: Option<String>,
 }
 
@@ -289,6 +319,7 @@ struct PcmSource {
     /// A fit has saturated the drift bound in this generation; re-anchors
     /// restart the fit but do not clear it.
     drift_clamped: bool,
+    stamp: PcmStampState,
     lost: u64,
     error: Option<String>,
 }
@@ -365,6 +396,7 @@ impl PcmHistoryStore {
                 last_observed: now,
                 last_end_at: None,
                 drift_clamped: false,
+                stamp: PcmStampState::default(),
                 lost: 0,
                 error: None,
             },
@@ -381,6 +413,7 @@ impl PcmHistoryStore {
             source.head = None;
             source.head_epoch_ns = None;
             source.clock = None;
+            source.stamp = PcmStampState::default();
             source.last_observed = now;
             source.error = error;
         }
@@ -400,6 +433,13 @@ impl PcmHistoryStore {
 
     pub fn mark_loss(&mut self, address: &str, now: Instant) {
         self.mark_loss_with_frames(address, now, 0);
+    }
+
+    /// Record the capture side's current inference of cpal's stamp clock.
+    pub(crate) fn note_stamp_state(&mut self, address: &str, stamp: PcmStampState) {
+        if let Some(source) = self.sources.get_mut(address) {
+            source.stamp = stamp;
+        }
     }
 
     pub fn head(&self, address: &str) -> Option<PcmHead> {
@@ -616,6 +656,9 @@ impl PcmHistoryStore {
         if source.drift_clamped {
             return Err(DRIFT_BOUND_ERROR.into());
         }
+        if source.stamp.unverified {
+            return Err(STAMP_UNVERIFIED_ERROR.into());
+        }
         let head = source
             .head
             .ok_or("PCM input has not reported a complete read head")?;
@@ -725,7 +768,11 @@ impl PcmHistoryStore {
                         .as_ref()
                         .map(|clock| clock.drift_ppb() as f64 / 1e3),
                     drift_clamped: source.drift_clamped,
-                    error: source.error.clone(),
+                    stamp_clock: source.stamp.clock,
+                    error: source
+                        .error
+                        .clone()
+                        .or_else(|| source.stamp.unverified.then(|| STAMP_UNVERIFIED_ERROR.to_string())),
                 }
             })
             .collect()
@@ -1401,6 +1448,34 @@ mod tests {
             .unwrap();
         let status = store.inventory(observed)[0].clone();
         assert_eq!(status.lost_frames, 120, "frames 16000..16120 are missing: {status:?}");
+    }
+
+    #[test]
+    fn known_loss_inside_a_held_run_is_never_bridged() {
+        // Explicit loss mid-run, then a block back on the old timeline: the
+        // held blocks must not resolve as stalls across the loss.
+        let (mut store, generation, base) = two_seconds_on_time("pcm:bridge-loss");
+        ingest_at(&mut store, "pcm:bridge-loss", base, 200, 8).unwrap();
+        ingest_at(&mut store, "pcm:bridge-loss", base, 201, 8).unwrap();
+        store.mark_loss_with_frames("pcm:bridge-loss", base, 0);
+        ingest_at(&mut store, "pcm:bridge-loss", base, 202, 0).unwrap();
+        let head = store.head("pcm:bridge-loss").unwrap();
+        assert_eq!(head.frame, 16_240);
+        let status = store.inventory(head.at)[0].clone();
+        assert_eq!(status.lost_frames, 160, "both held blocks are lost: {status:?}");
+        assert!(store.keep("pcm:bridge-loss", generation, 0.02, head.at).is_err(), "a keep reached across the loss");
+        assert!(store.capture_time_at_frame("pcm:bridge-loss", 16_000).is_none());
+
+        // A frame jump mid-run: the run ends unresolved, never joined.
+        let (mut store, generation, base) = two_seconds_on_time("pcm:bridge-jump");
+        ingest_at(&mut store, "pcm:bridge-jump", base, 200, 8).unwrap();
+        ingest_at(&mut store, "pcm:bridge-jump", base, 201, 8).unwrap();
+        ingest_at(&mut store, "pcm:bridge-jump", base, 203, 0).unwrap();
+        let head = store.head("pcm:bridge-jump").unwrap();
+        assert_eq!(head.frame, 16_320);
+        let status = store.inventory(head.at)[0].clone();
+        assert_eq!(status.lost_frames, 240, "held blocks and the jumped block are lost: {status:?}");
+        assert!(store.keep("pcm:bridge-jump", generation, 0.02, head.at).is_err());
     }
 
     #[test]

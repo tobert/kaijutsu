@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
 use kaijutsu_client::KernelClockHandle;
 
-use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore};
+use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore, PcmStampClock, PcmStampState};
 
 /// One queued callback block. 16 slots of 64 KiB bound capture RAM to 1 MiB
 /// per input before the history budget; a larger or late block is dropped and
@@ -33,6 +33,7 @@ pub(crate) struct PcmBlockMeta {
     pub start_frame: u64,
     pub observed_at: Instant,
     pub epoch_ns: u64,
+    pub stamp: PcmStampState,
     pub dropped_blocks_before: u64,
     pub dropped_frames_before: u64,
 }
@@ -193,6 +194,7 @@ impl PcmCaptureProducer {
         start_frame: u64,
         observed_at: Instant,
         epoch_ns: u64,
+        stamp: PcmStampState,
         bytes: &[u8],
     ) -> bool {
         let frame_bytes = self.inner.format.frame_bytes();
@@ -222,6 +224,7 @@ impl PcmCaptureProducer {
                 start_frame,
                 observed_at,
                 epoch_ns,
+                stamp,
                 dropped_blocks_before,
                 dropped_frames_before,
             });
@@ -296,6 +299,30 @@ fn decode_samples(format: PcmFormat, bytes: &[u8]) -> Result<PcmSamples, String>
     }
 }
 
+fn log_stamp_state(address: &str, stamp: PcmStampState) {
+    if stamp.unverified {
+        tracing::warn!(
+            source = %address,
+            "PCM stamp clock is ambiguous and its MONOTONIC_RAW and MONOTONIC mappings disagree by over 1 ms; capture timing unverified, keep refused"
+        );
+        return;
+    }
+    match stamp.clock {
+        PcmStampClock::MonotonicRaw => tracing::info!(
+            source = %address,
+            "PCM stamps are on MONOTONIC_RAW: hardware path, capture time excludes receipt latency"
+        ),
+        PcmStampClock::MonotonicOrFallback => tracing::warn!(
+            source = %address,
+            "PCM stamps are on MONOTONIC: hardware path, or cpal's wakeup fallback whose capture time includes receipt latency; the two cannot be told apart"
+        ),
+        PcmStampClock::Ambiguous => tracing::warn!(
+            source = %address,
+            "PCM stamp clock is ambiguous (MONOTONIC_RAW and MONOTONIC not separable); mapping stays on the last clock singled out, else MONOTONIC_RAW; cpal's wakeup fallback not excluded"
+        ),
+    }
+}
+
 /// Drains a capture queue into the history store without holding any lock
 /// during device callback work. One drainer belongs to one watched source.
 pub(crate) struct QueueDrainer {
@@ -303,6 +330,7 @@ pub(crate) struct QueueDrainer {
     format: PcmFormat,
     last_dropped_blocks: u64,
     last_dropped_frames: u64,
+    stamp: Option<PcmStampState>,
 }
 
 impl QueueDrainer {
@@ -312,6 +340,7 @@ impl QueueDrainer {
             format,
             last_dropped_blocks: 0,
             last_dropped_frames: 0,
+            stamp: None,
         }
     }
 
@@ -354,6 +383,11 @@ impl QueueDrainer {
                         );
                         last_blocks = meta.dropped_blocks_before;
                         last_frames = meta.dropped_frames_before;
+                    }
+                    if self.stamp != Some(meta.stamp) {
+                        self.stamp = Some(meta.stamp);
+                        store.note_stamp_state(&self.address, meta.stamp);
+                        log_stamp_state(&self.address, meta.stamp);
                     }
                     if let Err(error) = store.ingest_block(
                         &self.address,
@@ -511,21 +545,236 @@ fn open_named_input(name: &str) -> Result<OpenedInput, String> {
     })
 }
 
-/// Local monotonic capture time of a callback's first frame: receipt minus
-/// the callback-to-capture delay cpal reports. That delay is the only value
-/// taken from cpal's clock (MONOTONIC_RAW on the hardware path, `Instant` on
-/// the fallback path), and it is short, so no other clock's rate accumulates
-/// into `Instant` time. Wakeup delay before cpal's status read is inside the
-/// delay; time from the status read to `receipt` is observation error.
-/// Returns `None`, which the caller counts as loss, when capture is after
-/// callback, the delay exceeds `MAX_CAPTURE_DELAY`, or the result would
-/// precede the local clock's origin.
-fn capture_local_time(timestamp: cpal::InputStreamTimestamp, receipt: Instant) -> Option<Instant> {
-    let delay = timestamp.callback.duration_since(&timestamp.capture)?;
-    if delay > MAX_CAPTURE_DELAY {
+/// One clock's level range must exceed twice the other's plus this before
+/// cpal's stamps are taken to be on the steadier one.
+const STAMP_CLOCK_MARGIN_NS: i64 = 100_000;
+/// A per-second floor change this large on both clocks is a latency step
+/// common to both, not slew (500 ppm at most under NTP), and is taken out of
+/// the levels.
+const LATENCY_STEP_NS: i64 = 250_000;
+/// While the clock is ambiguous, candidate mappings further apart than this
+/// leave capture timing unverified.
+const STAMP_DISAGREEMENT_BOUND_NS: u64 = 1_000_000;
+const BUCKET_NS: i64 = 1_000_000_000;
+
+/// Lower envelope of `receipt − callback` read on one clock. On the clock
+/// cpal stamps with, each value is the trigger instant plus that block's
+/// status-to-receipt latency, which is never negative: the minimum is the
+/// trigger estimate, and per-second floors stay level apart from latency
+/// steps. On the other clock the floors also drift at the slew between the
+/// two. The trigger estimate takes the minimum over pairs of consecutive
+/// blocks, so one bogus stamp cannot move it.
+#[derive(Clone, Copy, Debug)]
+struct Envelope {
+    trigger: i64,
+    last: i64,
+    floor: i64,
+    last_floor: Option<i64>,
+    /// Latency steps taken out of the floors so far.
+    steps: i64,
+    /// Lowest and highest step-free floor, not counting the stream's first
+    /// (partial) second.
+    levels: Option<(i64, i64)>,
+}
+
+impl Envelope {
+    fn new(value: i64) -> Self {
+        Self { trigger: value, last: value, floor: value, last_floor: None, steps: 0, levels: None }
+    }
+
+    fn observe(&mut self, value: i64) {
+        self.trigger = self.trigger.min(value.max(self.last));
+        self.last = value;
+        self.floor = self.floor.min(value);
+    }
+
+    /// The closing second's floor change.
+    fn change(&self) -> Option<i64> {
+        self.last_floor.map(|last| self.floor - last)
+    }
+
+    fn close_bucket(&mut self, counted: bool, step: bool, next: i64) {
+        if step {
+            self.steps += self.change().unwrap_or(0);
+        }
+        if counted {
+            let level = self.floor - self.steps;
+            self.levels = Some(self.levels.map_or((level, level), |(low, high)| (low.min(level), high.max(level))));
+        }
+        self.last_floor = Some(self.floor);
+        self.floor = next;
+    }
+
+    fn range(&self) -> Option<i64> {
+        self.levels.map(|(low, high)| high - low)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamStamps {
+    raw: Envelope,
+    mono: Envelope,
+    bucket: i64,
+    buckets: u32,
+    last_callback_ns: i64,
+}
+
+/// Recovers each block's capture instant on `Instant` (CLOCK_MONOTONIC)
+/// from cpal's stamps. cpal reports `callback = htstamp − trigger` and
+/// `capture = callback − delay` on its timestamp clock, which is
+/// MONOTONIC_RAW or MONOTONIC (cpal does not say) on the hardware path and
+/// wakeup time on MONOTONIC on the fallback path. The status read precedes
+/// receipt, so `receipt − callback` read on the stamp clock bounds the
+/// trigger from above; its minimum is the trigger estimate, and capture is
+/// that plus `capture`, whatever the receipt latency. RAW capture instants
+/// move to MONOTONIC by the paired reads at receipt. The stamp clock is
+/// inferred from which clock's envelope stays level; until one is singled
+/// out the mapping uses RAW, which agrees with MONOTONIC to within the
+/// margin. Runs in the device callback: no allocation, locks or syscalls.
+pub(crate) struct StampMapper {
+    origin: Instant,
+    stream: Option<StreamStamps>,
+    clock: PcmStampClock,
+    /// The clock the mapping runs on: the last one singled out, else RAW.
+    mapped_on_mono: bool,
+    /// Distance between the RAW and MONOTONIC candidate mappings at the
+    /// last block.
+    disagreement_ns: u64,
+}
+
+impl StampMapper {
+    pub(crate) fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            stream: None,
+            clock: PcmStampClock::Ambiguous,
+            mapped_on_mono: false,
+            disagreement_ns: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clock(&self) -> PcmStampClock {
+        self.clock
+    }
+
+    /// The inferred stamp clock, and whether timing is unverified: the
+    /// clock is ambiguous and its candidate mappings disagree by more than
+    /// `STAMP_DISAGREEMENT_BOUND_NS`.
+    pub(crate) fn state(&self) -> PcmStampState {
+        PcmStampState {
+            clock: self.clock,
+            unverified: self.clock == PcmStampClock::Ambiguous
+                && self.disagreement_ns > STAMP_DISAGREEMENT_BOUND_NS,
+        }
+    }
+
+    /// The block's capture instant, or `None` (counted as loss) when capture
+    /// is after callback, the delay exceeds `MAX_CAPTURE_DELAY`, the stamps
+    /// are unrepresentable, `callback` moved backward (cpal re-triggered the
+    /// stream, so frames were lost and the trigger estimate restarts), or
+    /// the mapping moves to the other clock while the two disagree by more
+    /// than `STAMP_DISAGREEMENT_BOUND_NS`.
+    /// `receipt_raw_ns` is CLOCK_MONOTONIC_RAW read just before `receipt`.
+    pub(crate) fn map(
+        &mut self,
+        timestamp: cpal::InputStreamTimestamp,
+        receipt: Instant,
+        receipt_raw_ns: Option<i64>,
+    ) -> Option<Instant> {
+        let delay = timestamp.callback.duration_since(&timestamp.capture)?;
+        if delay > MAX_CAPTURE_DELAY {
+            return None;
+        }
+        let since_zero = timestamp.callback.duration_since(&cpal::StreamInstant::new(0, 0))?;
+        let callback_ns = i64::try_from(since_zero.as_nanos()).ok()?;
+        let mono_ns = i64::try_from(receipt.checked_duration_since(self.origin)?.as_nanos()).ok()?;
+        let raw_ns = receipt_raw_ns.unwrap_or(mono_ns);
+        let raw = raw_ns.checked_sub(callback_ns)?;
+        let mono = mono_ns - callback_ns;
+        let bucket = mono_ns / BUCKET_NS;
+        let was_on_mono = self.mapped_on_mono;
+        let stream = match &mut self.stream {
+            Some(stream) if callback_ns >= stream.last_callback_ns => {
+                stream.last_callback_ns = callback_ns;
+                if bucket != stream.bucket {
+                    let counted = stream.buckets > 0;
+                    let step = matches!(
+                        (stream.raw.change(), stream.mono.change()),
+                        (Some(raw), Some(mono)) if raw.abs().min(mono.abs()) > LATENCY_STEP_NS
+                    );
+                    stream.raw.close_bucket(counted, step, raw);
+                    stream.mono.close_bucket(counted, step, mono);
+                    stream.bucket = bucket;
+                    stream.buckets += 1;
+                    if let (Some(raw_range), Some(mono_range)) = (stream.raw.range(), stream.mono.range()) {
+                        self.clock = if mono_range > 2 * raw_range + STAMP_CLOCK_MARGIN_NS {
+                            PcmStampClock::MonotonicRaw
+                        } else if raw_range > 2 * mono_range + STAMP_CLOCK_MARGIN_NS {
+                            PcmStampClock::MonotonicOrFallback
+                        } else {
+                            PcmStampClock::Ambiguous
+                        };
+                        match self.clock {
+                            PcmStampClock::MonotonicRaw => self.mapped_on_mono = false,
+                            PcmStampClock::MonotonicOrFallback => self.mapped_on_mono = true,
+                            PcmStampClock::Ambiguous => {}
+                        }
+                    }
+                }
+                stream.raw.observe(raw);
+                stream.mono.observe(mono);
+                stream
+            }
+            restarted => {
+                let fresh = restarted.is_none();
+                *restarted = Some(StreamStamps {
+                    raw: Envelope::new(raw),
+                    mono: Envelope::new(mono),
+                    bucket,
+                    buckets: 0,
+                    last_callback_ns: callback_ns,
+                });
+                if !fresh {
+                    return None;
+                }
+                restarted.as_mut()?
+            }
+        };
+        let capture_ns = callback_ns - i64::try_from(delay.as_nanos()).ok()?;
+        let on_raw = stream.raw.trigger + capture_ns + (mono_ns - raw_ns);
+        let on_mono = stream.mono.trigger + capture_ns;
+        self.disagreement_ns = on_raw.abs_diff(on_mono);
+        if self.mapped_on_mono != was_on_mono && self.disagreement_ns > STAMP_DISAGREEMENT_BOUND_NS {
+            return None;
+        }
+        let at_ns = if self.mapped_on_mono { on_mono } else { on_raw };
+        if at_ns >= 0 {
+            self.origin.checked_add(Duration::from_nanos(at_ns as u64))
+        } else {
+            self.origin.checked_sub(Duration::from_nanos(at_ns.unsigned_abs()))
+        }
+    }
+}
+
+/// CLOCK_MONOTONIC_RAW in nanoseconds. Like `Instant::now()` this relies on
+/// the libc serving it from the vDSO, with no allocation or syscall.
+#[cfg(target_os = "linux")]
+#[allow(clippy::useless_conversion)] // `time_t` is 32-bit on some targets
+fn monotonic_raw_ns() -> Option<i64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // Safety: `ts` is a valid out-pointer for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) } != 0 {
         return None;
     }
-    receipt.checked_sub(delay)
+    i64::from(ts.tv_sec)
+        .checked_mul(1_000_000_000)?
+        .checked_add(i64::from(ts.tv_nsec))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_raw_ns() -> Option<i64> {
+    None
 }
 
 pub(crate) struct PcmInputHandle {
@@ -611,6 +860,7 @@ pub(crate) fn spawn_music_input(
             );
             let local_origin = Instant::now();
             let epoch_origin_ns = clock.now_ns();
+            let mut stamps = StampMapper::new(local_origin);
             // The callback holds only copy state and the preallocated queue;
             // locks, allocations, formatting and I/O stay on this worker.
             let mut callback_producer = producer;
@@ -620,7 +870,11 @@ pub(crate) fn spawn_music_input(
                 let bytes = data.bytes();
                 let frame_bytes = callback_format.frame_bytes();
                 let frames = (bytes.len() / frame_bytes) as u64;
-                let Some(observed_at) = capture_local_time(info.timestamp(), Instant::now()) else {
+                // RAW first: a preemption between the reads can only make
+                // this block's mapped time late, which the store holds.
+                let receipt_raw_ns = monotonic_raw_ns();
+                let receipt = Instant::now();
+                let Some(observed_at) = stamps.map(info.timestamp(), receipt, receipt_raw_ns) else {
                     callback_producer.record_drop(frames);
                     frame_cursor = frame_cursor.saturating_add(frames);
                     return;
@@ -631,6 +885,7 @@ pub(crate) fn spawn_music_input(
                     frame_cursor,
                     observed_at,
                     epoch_ns,
+                    stamps.state(),
                     bytes,
                 );
                 frame_cursor = frame_cursor.saturating_add(frames);
@@ -707,6 +962,8 @@ mod clock_tests;
 mod tests {
     use super::*;
 
+    const AMB: PcmStampState = PcmStampState { clock: PcmStampClock::Ambiguous, unverified: false };
+
     fn f32_format(rate: u32) -> PcmFormat {
         PcmFormat {
             sample_rate: rate,
@@ -776,7 +1033,7 @@ mod tests {
             );
             let epoch_ns = 1_700_000_000_000_000_000u64
                 + (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64;
-            assert!(producer.push_block(frame, observed, epoch_ns, &f32_bytes(&samples)));
+            assert!(producer.push_block(frame, observed, epoch_ns, AMB, &f32_bytes(&samples)));
             frame += frames as u64;
             if frame.is_multiple_of(3200) {
                 drainer.drain(&mut consumer, &mut store, observed);
@@ -813,9 +1070,9 @@ mod tests {
         let mut drainer = QueueDrainer::new("pcm:test".into(), format);
         let block = f32_bytes(&vec![0.25f32; 100]);
         for index in 0..QUEUE_SLOTS {
-            assert!(producer.push_block(index as u64 * 100, base, 1_000 + index as u64, &block));
+            assert!(producer.push_block(index as u64 * 100, base, 1_000 + index as u64, AMB, &block));
         }
-        assert!(!producer.push_block(QUEUE_SLOTS as u64 * 100, base, 9_999, &block));
+        assert!(!producer.push_block(QUEUE_SLOTS as u64 * 100, base, 9_999, AMB, &block));
         assert_eq!(consumer.dropped_snapshot(), (1, 100));
         let dropped_at = base + Duration::from_millis(10);
         drainer.drain(&mut consumer, &mut store, dropped_at);
@@ -826,7 +1083,7 @@ mod tests {
         assert!(status.lost_frames >= 100);
         // A post-loss block advances the live head; the crossing window fails.
         let after = QUEUE_SLOTS as u64 * 100 + 100;
-        assert!(producer.push_block(after, dropped_at, 2_000, &block));
+        assert!(producer.push_block(after, dropped_at, 2_000, AMB, &block));
         drainer.drain(&mut consumer, &mut store, dropped_at);
         let error = store
             .keep("pcm:test", generation, 0.2, dropped_at)
@@ -835,9 +1092,9 @@ mod tests {
 
         // Oversized and misaligned blocks are dropped, never allocated.
         let huge = vec![0u8; SLOT_BYTES + 4];
-        assert!(!producer.push_block(after + 100, dropped_at, 3_000, &huge));
+        assert!(!producer.push_block(after + 100, dropped_at, 3_000, AMB, &huge));
         let odd = vec![0u8; 3];
-        assert!(!producer.push_block(after + 100, dropped_at, 3_000, &odd));
+        assert!(!producer.push_block(after + 100, dropped_at, 3_000, AMB, &odd));
         assert!(consumer.dropped_snapshot().0 >= 3);
 
         assert!(!consumer.has_error());
@@ -861,10 +1118,10 @@ mod tests {
             let observed = base + Duration::from_nanos(
                 (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64
             );
-            assert!(producer.push_block(frame, observed, 1_000 + frame, &block));
+            assert!(producer.push_block(frame, observed, 1_000 + frame, AMB, &block));
             frame += block_frames as u64;
         }
-        assert!(!producer.push_block(frame, base + Duration::from_secs(2), 9_999, &block));
+        assert!(!producer.push_block(frame, base + Duration::from_secs(2), 9_999, AMB, &block));
         drainer.drain(&mut consumer, &mut store, base + Duration::from_secs(2));
         let status = store.inventory(base + Duration::from_secs(2))[0].clone();
         assert!(status.lost_frames >= block_frames as u64, "lost frames must be visible: {status:?}");
@@ -894,10 +1151,10 @@ mod tests {
                 let observed = base + Duration::from_nanos(
                     (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64
                 );
-                assert!(producer.push_block(frame, observed, 1_000 + frame, &block));
+                assert!(producer.push_block(frame, observed, 1_000 + frame, AMB, &block));
                 frame += block_frames as u64;
             }
-            assert!(!producer.push_block(frame, base + Duration::from_secs(2), 9_999, &block));
+            assert!(!producer.push_block(frame, base + Duration::from_secs(2), 9_999, AMB, &block));
         });
         // The race drain must not apply a tail drop while refilled blocks are
         // still queued; the next drain consumes them, then applies the drop.
@@ -916,7 +1173,7 @@ mod tests {
         let observed_after = now + Duration::from_nanos(
             (block_frames as u128 * 1_000_000_000 / u128::from(rate)) as u64
         );
-        assert!(producer.push_block(after, observed_after, 2_000, &block));
+        assert!(producer.push_block(after, observed_after, 2_000, AMB, &block));
         drainer.drain(&mut consumer, &mut store, observed_after);
         let head = store.head("pcm:race").expect("post-loss block advances the head");
         assert_eq!(head.frame, after + block_frames as u64);
@@ -925,47 +1182,83 @@ mod tests {
         assert_eq!(status.gaps, 1);
     }
 
+    fn stamp(callback_ms: i64, capture_ms: i64) -> cpal::InputStreamTimestamp {
+        let at = |ms: i64| cpal::StreamInstant::new(ms.div_euclid(1_000), (ms.rem_euclid(1_000) * 1_000_000) as u32);
+        cpal::InputStreamTimestamp { callback: at(callback_ms), capture: at(capture_ms) }
+    }
+
     #[test]
-    fn capture_time_uses_device_capture_and_known_callback_latency() {
-        let receipt = Instant::now();
-        let first = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(10, 500_000_000),
-            capture: cpal::StreamInstant::new(10, 480_000_000),
-        };
-        let first_local = capture_local_time(first, receipt).unwrap();
-        assert_eq!(receipt.saturating_duration_since(first_local), Duration::from_millis(20));
-        // A late wakeup shows up as a longer reported delay (more frames
-        // pending at the status read), so it does not move capture time.
-        let second = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(10, 540_000_000),
-            capture: cpal::StreamInstant::new(10, 500_000_000),
-        };
-        let second_receipt = receipt + Duration::from_millis(40);
-        let second_local = capture_local_time(second, second_receipt).unwrap();
-        assert_eq!(second_local.saturating_duration_since(first_local), Duration::from_millis(20));
-        // cpal's stamp origin is irrelevant: only callback - capture is used.
-        let rebased = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(900, 40_000_000),
-            capture: cpal::StreamInstant::new(900, 0),
-        };
-        assert_eq!(capture_local_time(rebased, second_receipt), Some(second_local));
-        let inverted = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(10, 470_000_000),
-            capture: cpal::StreamInstant::new(10, 500_000_000),
-        };
-        assert!(capture_local_time(inverted, receipt).is_none());
-        let before_origin = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(i64::MAX / 2, 0),
-            capture: cpal::StreamInstant::new(0, 0),
-        };
-        assert!(capture_local_time(before_origin, receipt).is_none());
-        // A delay longer than a stale head is a bogus stamp, not an
-        // observation, even when the subtraction is representable.
-        let implausible = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(12, 0),
-            capture: cpal::StreamInstant::new(10, 500_000_000),
-        };
-        assert!(capture_local_time(implausible, receipt + Duration::from_secs(5)).is_none());
+    fn stamp_mapper_takes_capture_from_the_stamp_not_the_receipt() {
+        // Trigger at origin + 1 s; RAW is MONOTONIC plus a constant.
+        let origin = Instant::now();
+        let trigger = origin + Duration::from_secs(1);
+        let raw = |at: Instant| Some(7_000_000_000 + at.duration_since(origin).as_nanos() as i64);
+        let mut mapper = StampMapper::new(origin);
+        let receipt = trigger + Duration::from_millis(10_500) + Duration::from_micros(200);
+        let first = mapper.map(stamp(10_500, 10_480), receipt, raw(receipt)).unwrap();
+        assert_eq!(first, trigger + Duration::from_millis(10_480) + Duration::from_micros(200));
+        // 3 ms of receipt latency after the status read does not move it.
+        let receipt = trigger + Duration::from_millis(10_540 + 3);
+        let second = mapper.map(stamp(10_540, 10_520), receipt, raw(receipt)).unwrap();
+        assert_eq!(second.duration_since(first), Duration::from_millis(40));
+        // Two consecutive blocks received with less latency than any before
+        // lower the trigger estimate; one alone does not.
+        let receipt = trigger + Duration::from_millis(10_580);
+        let third = mapper.map(stamp(10_580, 10_560), receipt, raw(receipt)).unwrap();
+        assert_eq!(third, trigger + Duration::from_millis(10_560) + Duration::from_micros(200));
+        let receipt = trigger + Duration::from_millis(10_600);
+        let fourth = mapper.map(stamp(10_600, 10_580), receipt, raw(receipt)).unwrap();
+        assert_eq!(fourth, trigger + Duration::from_millis(10_580));
+        assert_eq!(mapper.clock(), PcmStampClock::Ambiguous);
+        // Inverted and implausible delays are loss.
+        assert!(mapper.map(stamp(10_620, 10_640), receipt, raw(receipt)).is_none());
+        assert!(mapper.map(stamp(12_000, 10_500), receipt, raw(receipt)).is_none());
+        // `callback` moving backward means cpal re-triggered the stream:
+        // loss, and the estimate restarts from the new trigger.
+        let retrigger = trigger + Duration::from_millis(20_000);
+        let receipt = retrigger + Duration::from_millis(21);
+        assert!(mapper.map(stamp(21, 1), receipt, raw(receipt)).is_none());
+        let receipt = retrigger + Duration::from_millis(42);
+        let after = mapper.map(stamp(42, 22), receipt, raw(receipt)).unwrap();
+        assert_eq!(after, retrigger + Duration::from_millis(22));
+        // Without a RAW reading the mapping runs on MONOTONIC alone.
+        let mut mono_only = StampMapper::new(origin);
+        let receipt = trigger + Duration::from_millis(10_500);
+        assert_eq!(mono_only.map(stamp(10_500, 10_480), receipt, None), Some(trigger + Duration::from_millis(10_480)));
+    }
+
+    #[test]
+    fn the_drainer_carries_stamp_state_to_inventory_and_keep() {
+        let format = f32_format(8_000);
+        let (mut producer, mut consumer, _error) = split(format);
+        let base = Instant::now() - Duration::from_secs(5);
+        let mut store = PcmHistoryStore::default();
+        let generation = store.watch_started("pcm:stamp", format, base).unwrap();
+        let mut drainer = QueueDrainer::new("pcm:stamp".into(), format);
+        let block = f32_bytes(&vec![0.0f32; 800]);
+        let raw = PcmStampState { clock: PcmStampClock::MonotonicRaw, unverified: false };
+        for index in 0..10u64 {
+            let at = base + Duration::from_millis(100 * index);
+            assert!(producer.push_block(index * 800, at, 1_000 + index, raw, &block));
+        }
+        drainer.drain(&mut consumer, &mut store, base + Duration::from_secs(1));
+        let head = store.head("pcm:stamp").unwrap();
+        assert_eq!(store.inventory(head.at)[0].stamp_clock, PcmStampClock::MonotonicRaw);
+        assert!(store.keep("pcm:stamp", generation, 0.5, head.at).is_ok());
+        let unverified = PcmStampState { clock: PcmStampClock::Ambiguous, unverified: true };
+        assert!(producer.push_block(8_000, base + Duration::from_secs(1), 2_000, unverified, &block));
+        drainer.drain(&mut consumer, &mut store, base + Duration::from_secs(1));
+        let head = store.head("pcm:stamp").unwrap();
+        let status = store.inventory(head.at)[0].clone();
+        assert_eq!(status.stamp_clock, PcmStampClock::Ambiguous);
+        assert!(status.error.as_deref().is_some_and(|error| error.contains("ambiguous")), "{status:?}");
+        let refused = store.keep("pcm:stamp", generation, 0.5, head.at).unwrap_err();
+        assert!(refused.contains("ambiguous"), "{refused}");
+        // A stopped watch does not keep reporting the stream's stamp state.
+        store.watch_stopped("pcm:stamp", head.at, None);
+        let status = store.inventory(head.at)[0].clone();
+        assert_eq!(status.stamp_clock, PcmStampClock::Ambiguous);
+        assert!(status.error.is_none(), "{status:?}");
     }
 
     #[test]
@@ -978,7 +1271,7 @@ mod tests {
         store.watch_started("pcm:wrap", format, base).unwrap();
         let mut drainer = QueueDrainer::new("pcm:wrap".into(), format);
         let block = f32_bytes(&vec![0.25f32; 800]);
-        assert!(producer.push_block(0, base, 1_000, &block));
+        assert!(producer.push_block(0, base, 1_000, AMB, &block));
         drainer.drain(&mut consumer, &mut store, base);
         assert_eq!(store.head("pcm:wrap").unwrap().frame, 800);
 
@@ -986,7 +1279,7 @@ mod tests {
         producer.seed_dropped_for_test((1 << 24) - 1, 100);
         drainer.last_dropped_blocks = (1 << 24) - 1;
         drainer.last_dropped_frames = 100;
-        assert!(!producer.push_block(800, base, 2_000, &[]));
+        assert!(!producer.push_block(800, base, 2_000, AMB, &[]));
         assert_eq!(consumer.dropped_snapshot(), (1 << 24, 100));
         drainer.drain(&mut consumer, &mut store, base);
         assert!(store.head("pcm:wrap").is_none());
@@ -996,13 +1289,13 @@ mod tests {
 
         // Restore a valid head, then wrap at u64::MAX with a nonzero-frame drop.
         // Frame 800 was captured when the first block ended.
-        assert!(producer.push_block(800, base + Duration::from_millis(100), 3_000, &block));
+        assert!(producer.push_block(800, base + Duration::from_millis(100), 3_000, AMB, &block));
         drainer.drain(&mut consumer, &mut store, base);
         assert_eq!(store.head("pcm:wrap").unwrap().frame, 1_600);
         producer.seed_dropped_for_test(u64::MAX, 5_000);
         drainer.last_dropped_blocks = u64::MAX;
         drainer.last_dropped_frames = 5_000;
-        assert!(!producer.push_block(0, base, 4_000, &[]));
+        assert!(!producer.push_block(0, base, 4_000, AMB, &[]));
         producer.record_drop(600);
         assert_eq!(consumer.dropped_snapshot(), (1, 5_600));
         drainer.drain(&mut consumer, &mut store, base);

@@ -70,10 +70,30 @@ fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
 counts overflow; the owner worker holds locks, decodes samples, updates bounded
 history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO.
 
-Each block's capture time is its receipt `Instant` minus the
-callback-to-capture delay cpal reports. That delay is the only value taken
-from cpal's clock, which is MONOTONIC_RAW on the hardware path. A delay that
-is inverted or over 1 s counts as loss. The history is frame-oriented. Per
+Each block's capture time comes from cpal's stamp, not its receipt. cpal
+reports `callback = htstamp − trigger` and `capture = callback − delay` on
+its timestamp clock: MONOTONIC_RAW, or MONOTONIC if the driver refused RAW
+(cpal does not say which), or wakeup time on MONOTONIC on cpal's fallback
+path. The callback reads RAW, then `Instant`; `receipt − callback` on the
+stamp clock is the trigger plus status-to-receipt latency, so its minimum
+(over pairs of consecutive blocks, so one bogus stamp cannot move it) is the
+trigger estimate, and capture is that plus `capture`, moved to
+MONOTONIC by the paired reads. Receipt latency after cpal's status read
+therefore does not move capture time. The stamp clock is the one whose
+per-second floors of `receipt − callback` stay level (common latency steps
+over 0.25 ms taken out); inventory reports it as `stamp_clock`:
+`monotonic_raw` (hardware path), `monotonic_or_fallback` (hardware stamps
+on MONOTONIC, or the fallback, whose capture time still includes receipt
+latency; the two cannot be told apart), or `ambiguous` (no slew separates
+the clocks, or both moved). The mapping runs on the last clock singled
+out, else RAW; if the clock is ambiguous and the two candidate mappings
+disagree by over 1 ms, timing is unverified and keep refuses with that
+reason, and switching the mapping to the other clock while they disagree
+that much is a gap.
+`callback` moving backward means cpal re-triggered the stream and counts as
+loss. A delay that is inverted or over 1 s counts as loss. A backward step
+of cpal's absolute stamps shorter than a period is now a timing step: a gap
+if over 5 ms, absorbed below. The history is frame-oriented. Per
 watch, a clock model fits the device rate against the local clock (each
 second's earliest observation, ±200 ppm bound) and maps frames to time.
 Against that model:
