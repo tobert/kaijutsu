@@ -79,6 +79,47 @@ class InstallerTests(unittest.TestCase):
             run.assert_any_call(["systemctl", "--user", "restart", installer.UNIT])
             ready.assert_called_once()
 
+    def run_main(self, extra):
+        """Run main() with all side effects mocked; return (unit text, exit code)."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "build/kaijutsu-audiod"
+            binary.parent.mkdir()
+            binary.write_text("test binary")
+            binary.chmod(0o755)
+            public = root / "test.pub"
+            public.write_text("ssh-ed25519 test")
+            argv = ["install-audiod.py", "--host", "zorak", "--enrolled", "--binary", str(binary)] + extra
+            code = None
+            with patch.object(installer.sys, "argv", argv), \
+                 patch.object(installer.Path, "home", return_value=root), \
+                 patch.dict(installer.os.environ, {"XDG_CONFIG_HOME": str(root / "config")}), \
+                 patch.object(installer, "ensure_key", return_value=public), \
+                 patch.object(installer, "wait_started"), \
+                 patch.object(installer, "run"), \
+                 patch("builtins.print"), \
+                 patch("sys.stderr"):
+                try:
+                    installer.main()
+                except SystemExit as exit:
+                    code = exit.code
+            unit = root / "config/systemd/user" / installer.UNIT
+            return (unit.read_text() if unit.exists() else None), code
+
+    def test_music_input_is_repeatable_and_quoted(self):
+        ids = ["alsa:plughw:CARD=6,DEV=0", "Mic A"]
+        unit, code = self.run_main(["--no-midi", "--music-input", ids[0], "--music-input", ids[1]])
+        self.assertIsNone(code)
+        self.assertIn('"--music-input" "alsa:plughw:CARD=6,DEV=0" "--music-input" "Mic A"', unit)
+
+    def test_pcm_input_only_daemon_needs_a_music_input(self):
+        unit, code = self.run_main(["--no-audio", "--no-midi", "--music-input", "alsa:x"])
+        self.assertIsNone(code)
+        self.assertIn('"--no-audio" "--no-midi" "--music-input" "alsa:x"', unit)
+        unit, code = self.run_main(["--no-audio", "--no-midi"])
+        self.assertEqual(code, 2)
+        self.assertIsNone(unit)
+
 
 if __name__ == "__main__":
     unittest.main()

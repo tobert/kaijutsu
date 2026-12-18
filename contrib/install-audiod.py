@@ -99,8 +99,11 @@ def main():
                         help="already-built binary (default: target/release/kaijutsu-audiod)")
     parser.add_argument("--key", type=Path, help="private key path (default: ~/.ssh/kaijutsu-audio-<hostname>)")
     parser.add_argument("--enrolled", action="store_true", help="skip enrollment pause; key must already be enrolled")
-    parser.add_argument("--no-audio", action="store_true", help="MIDI only")
-    parser.add_argument("--no-midi", action="store_true", help="PCM only")
+    parser.add_argument("--no-audio", action="store_true", help="MIDI and --music-input only")
+    parser.add_argument("--no-midi", action="store_true", help="PCM output and --music-input only")
+    parser.add_argument("--music-input", action="append", default=[], metavar="DEVICE",
+                        help="PCM input to watch, exact cpal id or name; repeat for several "
+                             "(list with kaijutsu-audiod --list-music-inputs)")
     parser.add_argument("--output", help="exact PCM output device name")
     parser.add_argument("--context", help="existing capture context id or label")
     parser.add_argument("--rt-priority", type=int, default=20, help="best-effort RT priority, 0–99 (default: 20)")
@@ -109,8 +112,9 @@ def main():
         parser.error("run on Linux as the intended service user, not with sudo")
     if not 1 <= args.port <= 65535 or not 0 <= args.rt_priority <= 99:
         parser.error("port must be 1–65535 and RT priority must be 0–99")
-    if (args.no_audio and (args.no_midi or args.output)) or (args.no_midi and args.context):
-        parser.error("enable at least one backend; --output needs audio and --context needs MIDI")
+    if (args.no_audio and args.no_midi and not args.music_input) or (args.no_audio and args.output) \
+            or (args.no_midi and args.context):
+        parser.error("enable at least one backend or --music-input; --output needs audio and --context needs MIDI")
     binary = args.binary.expanduser().resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"binary unavailable: {binary}; build with cargo build --release -p kaijutsu-audio-runtime --bin kaijutsu-audiod")
@@ -132,6 +136,8 @@ def main():
     for name in ("output", "context"):
         if getattr(args, name):
             command.extend(["--" + name, getattr(args, name)])
+    for device in args.music_input:
+        command.extend(["--music-input", device])
     body = unit_text(command)
     public = ensure_key(key, args.identity)
     print(f"\nPublic key ({public}):\n{public.read_text()}")
