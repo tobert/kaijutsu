@@ -15,7 +15,7 @@ pub const PCM_WAV_MIME: &str = "audio/wav";
 /// Trailing RIFF chunk ID carrying the JSON keep manifest.
 pub const PCM_MANIFEST_CHUNK: [u8; 4] = *b"KJPC";
 /// Manifest record version written and accepted by this build.
-pub const PCM_MANIFEST_VERSION: u32 = 1;
+pub const PCM_MANIFEST_VERSION: u32 = 2;
 /// Manifest chunk budget reserved when reporting supported durations.
 pub const MAX_PCM_MANIFEST_BYTES: usize = 4096;
 pub const PCM_MIN_RATE: u32 = 8_000;
@@ -87,12 +87,41 @@ pub struct PcmAnchor {
     pub epoch_ns: u64,
 }
 
-/// Maps sample frames to kernel wallclock nanoseconds at the nominal rate. The
-/// integer formula is floor-rounded; a round trip may differ by one nanosecond.
+/// Largest device drift a time map accepts: 1000 ppm, far outside any
+/// crystal, so a larger value is a wrong nominal rate rather than drift.
+pub const PCM_MAX_DRIFT_PPB: i64 = 1_000_000;
+
+/// Maps sample frames to kernel wallclock nanoseconds at the measured rate,
+/// `sample_rate × (1 + drift_ppb·1e-9)`. The integer formula is
+/// floor-rounded; a round trip may differ by one nanosecond.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PcmTimeMapFields")]
 pub struct PcmTimeMap {
     pub sample_rate: u32,
     pub anchor: PcmAnchor,
+    /// Measured device rate error against the capturing host's clock, in
+    /// parts per billion; positive means the device runs fast. Manifest
+    /// version 1 maps carry none and read as nominal.
+    #[serde(default)]
+    pub drift_ppb: i64,
+}
+
+/// Unchecked wire form; deserializing validates through [`PcmTimeMap::new`].
+#[derive(Deserialize)]
+struct PcmTimeMapFields {
+    sample_rate: u32,
+    anchor: PcmAnchor,
+    #[serde(default)]
+    drift_ppb: i64,
+}
+
+impl TryFrom<PcmTimeMapFields> for PcmTimeMap {
+    type Error = PcmError;
+
+    fn try_from(fields: PcmTimeMapFields) -> Result<Self, PcmError> {
+        PcmTimeMap::new(fields.sample_rate, fields.anchor.frame, fields.anchor.epoch_ns)?
+            .with_drift_ppb(fields.drift_ppb)
+    }
 }
 
 impl PcmTimeMap {
@@ -105,18 +134,39 @@ impl PcmTimeMap {
         Ok(Self {
             sample_rate,
             anchor: PcmAnchor { frame, epoch_ns },
+            drift_ppb: 0,
         })
     }
 
+    pub fn with_drift_ppb(mut self, drift_ppb: i64) -> Result<Self, PcmError> {
+        if drift_ppb.abs() > PCM_MAX_DRIFT_PPB {
+            return Err(PcmError::InvalidFormat(format!(
+                "PCM drift {drift_ppb} ppb is outside ±{PCM_MAX_DRIFT_PPB} ppb"
+            )));
+        }
+        self.drift_ppb = drift_ppb;
+        Ok(self)
+    }
+
+    /// Measured frames per second times 1e9.
+    fn rate_nano_hz(&self) -> u128 {
+        u128::from(self.sample_rate) * (1_000_000_000i64 + self.drift_ppb) as u128
+    }
+
     pub fn epoch_ns_at_frame(&self, frame: u64) -> u64 {
+        let scale = 1_000_000_000_000_000_000u128;
         if frame >= self.anchor.frame {
             let delta = u128::from(frame - self.anchor.frame);
-            let ns = delta * 1_000_000_000 / u128::from(self.sample_rate);
-            self.anchor.epoch_ns.saturating_add(ns as u64)
+            let ns = delta * scale / self.rate_nano_hz();
+            self.anchor
+                .epoch_ns
+                .saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
         } else {
             let delta = u128::from(self.anchor.frame - frame);
-            let ns = delta * 1_000_000_000 / u128::from(self.sample_rate);
-            self.anchor.epoch_ns.saturating_sub(ns as u64)
+            let ns = delta * scale / self.rate_nano_hz();
+            self.anchor
+                .epoch_ns
+                .saturating_sub(u64::try_from(ns).unwrap_or(u64::MAX))
         }
     }
 
@@ -127,7 +177,7 @@ impl PcmTimeMap {
             return None;
         }
         let delta_ns = u128::from(epoch_ns - self.anchor.epoch_ns);
-        let frames = delta_ns * u128::from(self.sample_rate) / 1_000_000_000;
+        let frames = delta_ns * self.rate_nano_hz() / 1_000_000_000_000_000_000;
         Some(self.anchor.frame.saturating_add(frames as u64))
     }
 
@@ -138,6 +188,7 @@ impl PcmTimeMap {
                 frame,
                 epoch_ns: self.epoch_ns_at_frame(frame),
             },
+            drift_ppb: self.drift_ppb,
         }
     }
 }
@@ -450,6 +501,7 @@ impl Segment {
         PcmTimeMap {
             sample_rate,
             anchor: self.anchor,
+            drift_ppb: 0,
         }
     }
 }
@@ -1182,6 +1234,44 @@ mod tests {
         assert_eq!(rebased.anchor.frame, 48_000);
         assert_eq!(rebased.anchor.epoch_ns, 2_000_000_000);
         assert_eq!(rebased.epoch_ns_at_frame(96_000), 3_000_000_000);
+    }
+
+    #[test]
+    fn time_map_applies_a_measured_device_drift() {
+        // A device 100 ppm fast delivers 48 000 frames in 1 s / 1.0001.
+        let map = PcmTimeMap::new(48_000, 0, 1_000_000_000)
+            .unwrap()
+            .with_drift_ppb(100_000)
+            .unwrap();
+        assert_eq!(map.epoch_ns_at_frame(48_000), 1_000_000_000 + 999_900_009);
+        assert_eq!(map.epoch_ns_at_frame(4_800_000), 1_000_000_000 + 99_990_000_999);
+        assert_eq!(map.frame_at_epoch_ns(1_000_000_000 + 999_900_010), Some(48_000));
+        let rebased = map.rebase(48_000);
+        assert_eq!(rebased.drift_ppb, 100_000);
+        assert_eq!(rebased.epoch_ns_at_frame(0), 1_000_000_000);
+        let slow = PcmTimeMap::new(48_000, 48_000, 2_000_000_000)
+            .unwrap()
+            .with_drift_ppb(-100_000)
+            .unwrap();
+        assert_eq!(slow.epoch_ns_at_frame(0), 2_000_000_000 - 1_000_100_010);
+        assert!(PcmTimeMap::new(48_000, 0, 0).unwrap().with_drift_ppb(2_000_000).is_err());
+        // Version 1 manifests carry no drift and read as nominal.
+        let old: PcmTimeMap = serde_json::from_str(
+            r#"{"sample_rate":48000,"anchor":{"frame":0,"epoch_ns":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.drift_ppb, 0);
+        // A drift no crystal has is refused on the way in, not divided by.
+        for bad in [-1_000_000_000i64, 2_000_000] {
+            let json = format!(
+                r#"{{"sample_rate":48000,"anchor":{{"frame":0,"epoch_ns":0}},"drift_ppb":{bad}}}"#
+            );
+            assert!(serde_json::from_str::<PcmTimeMap>(&json).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<PcmTimeMap>(
+            r#"{"sample_rate":4,"anchor":{"frame":0,"epoch_ns":0}}"#
+        )
+        .is_err());
     }
 
     #[test]

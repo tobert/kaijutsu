@@ -48,7 +48,8 @@ retention/byte budgets and per-source `format`, `generation`,
 upload JSON (`application/vnd.kaijutsu.midi-history+json`). PCM keeps would
 upload an original-rate, original-channel/sample-format WAV (`audio/wav`) with
 a trailing `KJPC` JSON manifest chunk carrying window frames, start/end epoch,
-time map, clock snapshot and loss counters; 16 MiB is the whole artifact limit,
+time map (manifest version 2 adds the fitted `drift_ppb`), clock snapshot and
+loss counters; 16 MiB is the whole artifact limit,
 so a format that cannot fit the requested duration is refused with its
 supported maximum rather than truncated. PCM publication is held closed
 (`keep_available: false`) until keep authorization is enforced at every
@@ -67,11 +68,27 @@ uses the device's default input config only when its sample format is `i16` or
 `f32` and its rate/channels fit 8 kHz–192 kHz / 1–8 channels; anything else
 fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
 counts overflow; the owner worker holds locks, decodes samples, updates bounded
-history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO. The
-history is frame-oriented: a monotonic frame counter plus capture-time origin
-checks reject backward movement, single jumps, cumulative skew, future
-timestamps and stale/future heads (validated before any cross-source pruning);
-retained bytes charge the allocated
+history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO.
+
+Each block's capture time is its receipt `Instant` minus the
+callback-to-capture delay cpal reports. That delay is the only value taken
+from cpal's clock, which is MONOTONIC_RAW on the hardware path. A delay that
+is inverted or over 1 s counts as loss. The history is frame-oriented. Per
+watch, a clock model fits the device rate against the local clock (each
+second's earliest observation, ±200 ppm bound) and maps frames to time.
+Against that model:
+- A block more than 5 ms early is a backward jump and invalidates coverage.
+- A block more than 5 ms late is withheld from coverage, keep and the fit
+  until the next block arrives. If the next block agrees with the model, the
+  late block was a stall and becomes valid. If the next block is late too, a
+  gap is placed before the first late block. Otherwise the late block counts
+  as lost.
+- Frame jumps, queue loss, future timestamps and stale/future heads stay
+  immediate (validated before any cross-source pruning).
+- A fitted rate outside the bound is reported (`drift_clamped`, `error`) and
+  refuses keep.
+
+Inventory reports `drift_ppm`. Retained bytes charge the allocated
 capacities of both the segment and chunk deques independently (including spare
 slots) plus sample capacities. Windows re-anchor to the current kernel clock
 model at keep time using the same `ClockSnapshot` offset recorded in the

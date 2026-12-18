@@ -13,8 +13,186 @@ use serde::Serialize;
 use uuid::Uuid;
 
 const STALE_HEAD: Duration = Duration::from_secs(1);
+/// Largest residual between a block's observed capture time and the clock
+/// model before the block is a discontinuity (early) or suspect (late).
 const MAX_CAPTURE_TIME_SKEW: Duration = Duration::from_millis(5);
 const MAX_FUTURE_SKEW: Duration = Duration::from_millis(50);
+/// Fit bound on device rate error against the local clock: device and host
+/// crystals each within `kaijutsu_audio::DRIFT_PPM` (100 ppm).
+const MAX_DRIFT_PPM: f64 = 200.0;
+/// Each bucket contributes its earliest observation to the fit.
+const FIT_BUCKET_SECONDS: f64 = 1.0;
+/// Exponential memory of the fit; crystal drift changes far more slowly.
+const FIT_MEMORY_SECONDS: f64 = 300.0;
+/// Buckets before a fitted rate outside the bound is reported, so startup
+/// noise on a two-point slope is not.
+const CLAMP_EVIDENCE_BUCKETS: u32 = 10;
+const DRIFT_BOUND_ERROR: &str =
+    "PCM device rate is outside the ±200 ppm fit bound; capture timing unverified";
+
+/// Frame-to-local-time model for one stretch of contiguous coverage:
+/// `at(frame) = anchor_at + x + y(x)`, with `x` the nominal seconds since
+/// the anchor frame and `y` a line fitted to the lower envelope of observed
+/// minus nominal time. Observations are late by receipt latency and pointer
+/// granularity but never early, so each bucket's earliest one is kept and
+/// the line is a weighted least-squares fit through those minima.
+#[derive(Clone, Debug)]
+struct CaptureClock {
+    rate: f64,
+    anchor_frame: u64,
+    anchor_at: Instant,
+    bucket: u64,
+    bucket_min: (f64, f64),
+    buckets: u32,
+    /// Weighted sums in `u = x - origin_x` (seconds) and `y` (ns).
+    origin_x: f64,
+    s0: f64,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    /// Fitted line: `y = offset + slope·(x - origin_x)`, ns and ns/s.
+    offset: f64,
+    slope: f64,
+    clamped: bool,
+}
+
+impl CaptureClock {
+    fn new(rate: u32, anchor_frame: u64, anchor_at: Instant) -> Self {
+        Self {
+            rate: f64::from(rate),
+            anchor_frame,
+            anchor_at,
+            bucket: 0,
+            bucket_min: (0.0, 0.0),
+            buckets: 0,
+            origin_x: 0.0,
+            s0: 0.0,
+            sx: 0.0,
+            sy: 0.0,
+            sxx: 0.0,
+            sxy: 0.0,
+            offset: 0.0,
+            slope: 0.0,
+            clamped: false,
+        }
+    }
+
+    fn x(&self, frame: u64) -> Option<f64> {
+        let delta = frame.checked_sub(self.anchor_frame)?;
+        Some(delta as f64 / self.rate)
+    }
+
+    fn y_observed(&self, x: f64, observed_at: Instant) -> f64 {
+        signed_ns(observed_at, self.anchor_at) - x * 1e9
+    }
+
+    fn y_model(&self, x: f64) -> f64 {
+        if self.buckets == 0 {
+            // Until a bucket closes: nominal rate under the earliest so far.
+            return self.bucket_min.1;
+        }
+        self.offset + self.slope * (x - self.origin_x)
+    }
+
+    /// Observed minus modeled capture time, ns; positive is late.
+    fn residual_ns(&self, frame: u64, observed_at: Instant) -> Option<f64> {
+        let x = self.x(frame)?;
+        Some(self.y_observed(x, observed_at) - self.y_model(x))
+    }
+
+    fn at(&self, frame: u64) -> Option<Instant> {
+        let x = self.x(frame)?;
+        offset_instant(self.anchor_at, x * 1e9 + self.y_model(x))
+    }
+
+    fn admit(&mut self, frame: u64, observed_at: Instant) {
+        let Some(x) = self.x(frame) else {
+            return;
+        };
+        let y = self.y_observed(x, observed_at);
+        let bucket = (x / FIT_BUCKET_SECONDS) as u64;
+        if bucket == self.bucket {
+            if y < self.bucket_min.1 {
+                self.bucket_min = (x, y);
+            }
+            return;
+        }
+        let (bx, by) = self.bucket_min;
+        self.fold(bx, by);
+        self.bucket = bucket;
+        self.bucket_min = (x, y);
+    }
+
+    fn fold(&mut self, x: f64, y: f64) {
+        // Move the origin to `x`, decay, then add the point at u = 0.
+        let shift = x - self.origin_x;
+        self.sxx += shift * shift * self.s0 - 2.0 * shift * self.sx;
+        self.sxy -= shift * self.sy;
+        self.sx -= shift * self.s0;
+        self.origin_x = x;
+        let decay = (-shift / FIT_MEMORY_SECONDS).exp();
+        for sum in [&mut self.s0, &mut self.sx, &mut self.sy, &mut self.sxx, &mut self.sxy] {
+            *sum *= decay;
+        }
+        self.s0 += 1.0;
+        self.sy += y;
+        self.buckets += 1;
+        let spread = self.s0 * self.sxx - self.sx * self.sx;
+        let fitted = if self.buckets >= 2 && spread > 1e-9 {
+            (self.s0 * self.sxy - self.sx * self.sy) / spread
+        } else {
+            0.0
+        };
+        let bound = MAX_DRIFT_PPM * 1e3;
+        self.slope = fitted.clamp(-bound, bound);
+        self.clamped = self.buckets >= CLAMP_EVIDENCE_BUCKETS && fitted.abs() > bound;
+        self.offset = (self.sy - self.slope * self.sx) / self.s0;
+    }
+
+    /// Device rate error against the local clock, ppb; positive is fast.
+    fn drift_ppb(&self) -> i64 {
+        let stretch = 1.0 + self.slope * 1e-9;
+        ((1.0 / stretch - 1.0) * 1e9).round() as i64
+    }
+}
+
+fn signed_ns(a: Instant, b: Instant) -> f64 {
+    if a >= b {
+        (a - b).as_nanos() as f64
+    } else {
+        -((b - a).as_nanos() as f64)
+    }
+}
+
+fn offset_instant(at: Instant, ns: f64) -> Option<Instant> {
+    if ns >= 0.0 {
+        at.checked_add(Duration::from_nanos(ns.round() as u64))
+    } else {
+        at.checked_sub(Duration::from_nanos((-ns).round() as u64))
+    }
+}
+
+/// How a committed block relates to the clock model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// Start a new model at this block.
+    Anchor,
+    /// Within tolerance: feed the fit.
+    Admit,
+    /// A resolved stall: valid coverage, but its observation is known late.
+    Skip,
+}
+
+/// A late block withheld from coverage, keep and the fit until the next
+/// block says whether it was a stall or the start of a step.
+#[derive(Debug)]
+struct Suspect {
+    start_frame: u64,
+    epoch_ns: u64,
+    observed_at: Instant,
+    samples: PcmSamples,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PcmHistoryLimits {
@@ -61,6 +239,8 @@ pub struct PcmSourceStatus {
     pub lost: u64,
     pub lost_frames: u64,
     pub gaps: u64,
+    pub drift_ppm: Option<f64>,
+    pub drift_clamped: bool,
     pub error: Option<String>,
 }
 
@@ -70,6 +250,7 @@ pub struct PcmSnapshot {
     pub window: PcmWindow,
     pub stream_gaps: u64,
     pub stream_lost_frames: u64,
+    pub drift_ppb: i64,
 }
 
 struct PcmSource {
@@ -79,7 +260,9 @@ struct PcmSource {
     listening: bool,
     ring: PcmRing,
     head: Option<PcmHead>,
-    capture_origin: Option<(u64, Instant)>,
+    head_epoch_ns: Option<u64>,
+    clock: Option<CaptureClock>,
+    suspect: Option<Suspect>,
     last_observed: Instant,
     lost: u64,
     error: Option<String>,
@@ -151,7 +334,9 @@ impl PcmHistoryStore {
                 listening: true,
                 ring,
                 head: None,
-                capture_origin: None,
+                head_epoch_ns: None,
+                clock: None,
+                suspect: None,
                 last_observed: now,
                 lost: 0,
                 error: None,
@@ -163,8 +348,12 @@ impl PcmHistoryStore {
     pub fn watch_stopped(&mut self, address: &str, now: Instant, error: Option<String>) {
         if let Some(source) = self.sources.get_mut(address) {
             source.listening = false;
+            if source.drop_suspect() {
+                source.lost = source.lost.saturating_add(1);
+            }
             source.head = None;
-            source.capture_origin = None;
+            source.head_epoch_ns = None;
+            source.clock = None;
             source.last_observed = now;
             source.error = error;
         }
@@ -176,9 +365,8 @@ impl PcmHistoryStore {
     /// frame count at the queue boundary, visible even before a later block.
     pub fn mark_loss_with_frames(&mut self, address: &str, _now: Instant, lost_frames: u64) {
         if let Some(source) = self.sources.get_mut(address) {
-            source.lost = source.lost.saturating_add(1);
-            source.head = None;
-            source.capture_origin = None;
+            source.drop_suspect();
+            source.invalidate();
             source.ring.mark_gap_with_frames(lost_frames);
         }
     }
@@ -224,9 +412,8 @@ impl PcmHistoryStore {
         // not evict unrelated sources' valid coverage.
         if observed_at > wall_now + MAX_FUTURE_SKEW {
             if let Some(source) = self.sources.get_mut(address) {
-                source.lost = source.lost.saturating_add(1);
-                source.head = None;
-                source.capture_origin = None;
+                source.drop_suspect();
+                source.invalidate();
                 source.ring.mark_gap();
             }
             return Err("PCM capture time is in the future; coverage invalidated".into());
@@ -246,8 +433,8 @@ impl PcmHistoryStore {
             return Err("PCM history source is not listening".into());
         }
         if observed_at < source.last_observed {
-            source.lost = source.lost.saturating_add(1);
-            source.head = None;
+            source.drop_suspect();
+            source.invalidate();
             source.ring.mark_gap();
             return Err("PCM observation time moved backward; coverage invalidated".into());
         }
@@ -256,9 +443,8 @@ impl PcmHistoryStore {
             || samples.is_empty()
             || !samples.len().is_multiple_of(channels)
         {
-            source.lost = source.lost.saturating_add(1);
-            source.head = None;
-            source.capture_origin = None;
+            source.drop_suspect();
+            source.invalidate();
             source.ring.mark_gap();
             return Err("PCM block samples do not match the watched format; coverage invalidated".into());
         }
@@ -268,69 +454,99 @@ impl PcmHistoryStore {
             .min(self.limits.source_bytes)
             .min(self.limits.node_bytes.saturating_sub(other_bytes));
         if samples.byte_len() + PcmRing::segment_overhead() > allowed {
-            source.lost = source.lost.saturating_add(1);
-            source.head = None;
+            source.drop_suspect();
+            source.invalidate();
             source.ring.mark_gap();
             return Err("PCM history byte limit exceeded; coverage invalidated".into());
         }
-        let frames = (samples.len() / channels) as u64;
-        let frame_gap = source
-            .head
-            .is_some_and(|head| start_frame > head.frame);
-        let mut time_discontinuity = false;
-        if let Some((origin_frame, origin_at)) = source.capture_origin
-            && start_frame >= origin_frame
+        let skew = MAX_CAPTURE_TIME_SKEW.as_nanos() as f64;
+        let mut reanchor = false;
+        let mut suspect_error = None;
+        // This block resolves a withheld one: on the old timeline it was a
+        // stall and becomes valid; late by the same step it starts a new
+        // timeline after a gap; anything else leaves its timing unverified,
+        // so it is dropped as lost frames.
+        if let Some(suspect) = source.suspect.take() {
+            let suspect_end = suspect.start_frame + suspect.samples.len() as u64 / channels as u64;
+            let residual = source
+                .clock
+                .as_ref()
+                .and_then(|clock| clock.residual_ns(start_frame, observed_at))
+                .filter(|_| start_frame == suspect_end);
+            let committed = match residual {
+                Some(residual) if residual.abs() <= skew => source.commit(suspect, allowed, Fit::Skip),
+                Some(residual) if residual > skew => {
+                    source.lost = source.lost.saturating_add(1);
+                    source.ring.mark_gap();
+                    source.commit(suspect, allowed, Fit::Anchor)
+                }
+                Some(_) => {
+                    // Early against the old timeline: a backward jump.
+                    source.suspect = Some(suspect);
+                    source.drop_suspect();
+                    source.invalidate();
+                    return Err("PCM capture time moved backward relative to sample position; coverage invalidated".into());
+                }
+                None => {
+                    source.suspect = Some(suspect);
+                    source.drop_suspect();
+                    source.lost = source.lost.saturating_add(1);
+                    reanchor = true;
+                    Ok(())
+                }
+            };
+            // A withheld block that no longer fits is lost; this one still
+            // anchors fresh coverage.
+            if let Err(error) = committed {
+                suspect_error = Some(error);
+                reanchor = true;
+            }
+        }
+        let frame_gap = source.head.is_some_and(|head| start_frame > head.frame);
+        let reanchor = reanchor || frame_gap || source.head.is_none() || source.clock.is_none();
+        if !reanchor
+            && let Some(residual) = source
+                .clock
+                .as_ref()
+                .and_then(|clock| clock.residual_ns(start_frame, observed_at))
         {
-            let delta_frames = start_frame - origin_frame;
-            let delta_ns = (u128::from(delta_frames) * 1_000_000_000)
-                / u128::from(source.format.sample_rate);
-            let expected = origin_at
-                .checked_add(Duration::from_nanos(delta_ns as u64))
-                .unwrap_or(origin_at);
-            if expected.saturating_duration_since(observed_at) > MAX_CAPTURE_TIME_SKEW {
-                source.lost = source.lost.saturating_add(1);
-                source.head = None;
-                source.capture_origin = None;
+            if residual < -skew {
+                source.invalidate();
                 source.ring.mark_gap();
                 return Err("PCM capture time moved backward relative to sample position; coverage invalidated".into());
             }
-            if observed_at.saturating_duration_since(expected) > MAX_CAPTURE_TIME_SKEW {
-                time_discontinuity = true;
+            if residual > skew {
+                source.suspect = Some(Suspect {
+                    start_frame,
+                    epoch_ns,
+                    observed_at,
+                    samples,
+                });
+                return Ok(());
             }
         }
-        if time_discontinuity {
-            source.lost = source.lost.saturating_add(1);
-            source.capture_origin = None;
-            source.ring.mark_gap();
+        source.commit(
+            Suspect {
+                start_frame,
+                epoch_ns,
+                observed_at,
+                samples,
+            },
+            allowed,
+            if reanchor { Fit::Anchor } else { Fit::Admit },
+        )?;
+        suspect_error.map_or(Ok(()), Err)
+    }
+
+    /// The clock model's local capture time of `frame` in current coverage.
+    #[cfg(test)]
+    pub(crate) fn capture_time_at_frame(&self, address: &str, frame: u64) -> Option<Instant> {
+        let source = self.sources.get(address)?;
+        let head = source.head?;
+        if frame > head.frame {
+            return None;
         }
-        let push = match &samples {
-            PcmSamples::I16(data) => source.ring.push_i16_bounded(start_frame, epoch_ns, data, allowed),
-            PcmSamples::F32(data) => source.ring.push_f32_bounded(start_frame, epoch_ns, data, allowed),
-        };
-        if let Err(error) = push {
-            source.lost = source.lost.saturating_add(1);
-            source.head = None;
-            source.ring.mark_gap();
-            if matches!(error, PcmError::FormatMismatch | PcmError::InvalidBuffer(_)) {
-                source.error = Some(error.to_string());
-            }
-            return Err(format!("PCM block rejected: {error}; coverage invalidated"));
-        }
-        let duration_ns = (u128::from(frames) * 1_000_000_000)
-            / u128::from(source.format.sample_rate);
-        let end_at = observed_at
-            .checked_add(Duration::from_nanos(duration_ns as u64))
-            .unwrap_or(observed_at);
-        source.last_observed = observed_at;
-        source.head = Some(PcmHead {
-            at: end_at,
-            frame: start_frame + frames,
-        });
-        if source.capture_origin.is_none() || time_discontinuity || frame_gap {
-            source.capture_origin = Some((start_frame, observed_at));
-        }
-        source.error = None;
-        Ok(())
+        source.clock.as_ref()?.at(frame)
     }
 
     pub fn head_is_stale(&self, address: &str, now: Instant) -> bool {
@@ -369,6 +585,9 @@ impl PcmHistoryStore {
         }
         if !source.listening {
             return Err("PCM history source stopped; relative live windows are unavailable".into());
+        }
+        if source.clock.as_ref().is_some_and(|clock| clock.clamped) {
+            return Err(DRIFT_BOUND_ERROR.into());
         }
         let head = source
             .head
@@ -412,7 +631,7 @@ impl PcmHistoryStore {
         let start_frame = end_frame
             .checked_sub(frames)
             .ok_or("PCM window starts before the captured stream")?;
-        let window = source
+        let mut window = source
             .ring
             .read_frames(start_frame, end_frame, self.limits.artifact_bytes)
             .map_err(|error| match error {
@@ -424,10 +643,20 @@ impl PcmHistoryStore {
                 ),
                 other => other.to_string(),
             })?;
+        // Map the window from the head back at the fitted rate; the ring's
+        // own map runs at the nominal rate from its segment's first block.
+        let drift_ppb = source.clock.as_ref().map_or(0, CaptureClock::drift_ppb);
+        if let Some(head_epoch_ns) = source.head_epoch_ns {
+            window.time_map = kaijutsu_audio::PcmTimeMap::new(source.format.sample_rate, end_frame, head_epoch_ns)
+                .and_then(|map| map.with_drift_ppb(drift_ppb))
+                .map_err(|error| error.to_string())?
+                .rebase(start_frame);
+        }
         Ok(PcmSnapshot {
             window,
             stream_gaps: source.ring.gaps(),
             stream_lost_frames: source.ring.lost_frames(),
+            drift_ppb,
         })
     }
 
@@ -438,8 +667,7 @@ impl PcmHistoryStore {
             .map(|source| {
                 let head = source.head;
                 let head_frame = head.map_or(source.ring.head_frame(), |head| head.frame);
-                let head_epoch_ns = head
-                    .and_then(|head| source.ring.epoch_ns_at_frame(head.frame));
+                let head_epoch_ns = head.and(source.head_epoch_ns);
                 let max_keep_seconds = max_keep_seconds(
                     source.format,
                     self.limits.retention.as_secs().min(u64::from(u32::MAX)) as u32,
@@ -465,6 +693,11 @@ impl PcmHistoryStore {
                     lost: source.lost,
                     lost_frames: source.ring.lost_frames(),
                     gaps: source.ring.gaps(),
+                    drift_ppm: source
+                        .clock
+                        .as_ref()
+                        .map(|clock| clock.drift_ppb() as f64 / 1e3),
+                    drift_clamped: source.clock.as_ref().is_some_and(|clock| clock.clamped),
                     error: source.error.clone(),
                 }
             })
@@ -511,9 +744,10 @@ impl PcmHistoryStore {
             }
             if let Some(head) = source.head {
                 let kept = head.at.saturating_duration_since(cutoff_time);
-                let keep_frames = (kept.as_nanos()
-                    * u128::from(source.format.sample_rate)
-                    / 1_000_000_000) as u64;
+                let keep_frames = u64::try_from(
+                    kept.as_nanos() * u128::from(source.format.sample_rate) / 1_000_000_000,
+                )
+                .unwrap_or(u64::MAX);
                 let cutoff_frame = head.frame.saturating_sub(keep_frames);
                 source.ring.trim_before_frame(cutoff_frame);
             }
@@ -521,6 +755,80 @@ impl PcmHistoryStore {
         self.sources.retain(|_, source| {
             source.listening || now.saturating_duration_since(source.last_observed) <= retention
         });
+    }
+}
+
+impl PcmSource {
+    /// Drop the read head and clock model; the next block re-anchors.
+    fn invalidate(&mut self) {
+        self.lost = self.lost.saturating_add(1);
+        self.head = None;
+        self.head_epoch_ns = None;
+        self.clock = None;
+    }
+
+    /// An unresolved withheld block has unverified timing: count its frames
+    /// lost. Returns whether there was one.
+    fn drop_suspect(&mut self) -> bool {
+        let Some(suspect) = self.suspect.take() else {
+            return false;
+        };
+        let channels = u64::from(self.format.channels);
+        self.ring
+            .mark_gap_with_frames(suspect.samples.len() as u64 / channels);
+        true
+    }
+
+    /// Append a block to coverage and advance the head on the clock model.
+    fn commit(&mut self, block: Suspect, allowed: usize, fit: Fit) -> Result<(), String> {
+        let Suspect {
+            start_frame,
+            epoch_ns,
+            observed_at,
+            samples,
+        } = block;
+        let channels = usize::from(self.format.channels);
+        let frames = (samples.len() / channels) as u64;
+        let push = match &samples {
+            PcmSamples::I16(data) => self.ring.push_i16_bounded(start_frame, epoch_ns, data, allowed),
+            PcmSamples::F32(data) => self.ring.push_f32_bounded(start_frame, epoch_ns, data, allowed),
+        };
+        if let Err(error) = push {
+            self.invalidate();
+            self.ring.mark_gap();
+            if matches!(error, PcmError::FormatMismatch | PcmError::InvalidBuffer(_)) {
+                self.error = Some(error.to_string());
+            }
+            return Err(format!("PCM block rejected: {error}; coverage invalidated"));
+        }
+        let clock = match (&mut self.clock, fit) {
+            (Some(clock), Fit::Admit) => {
+                clock.admit(start_frame, observed_at);
+                clock
+            }
+            (Some(clock), Fit::Skip) => clock,
+            _ => self
+                .clock
+                .insert(CaptureClock::new(self.format.sample_rate, start_frame, observed_at)),
+        };
+        let end_frame = start_frame + frames;
+        let end_at = clock
+            .at(end_frame)
+            .ok_or("PCM capture time is outside the local clock range; coverage invalidated")?;
+        let clamped = clock.clamped;
+        self.head = Some(PcmHead {
+            at: end_at,
+            frame: end_frame,
+        });
+        let since_observed = signed_ns(end_at, observed_at);
+        self.head_epoch_ns = Some(if since_observed >= 0.0 {
+            epoch_ns.saturating_add(since_observed as u64)
+        } else {
+            epoch_ns.saturating_sub((-since_observed) as u64)
+        });
+        self.last_observed = observed_at;
+        self.error = clamped.then(|| DRIFT_BOUND_ERROR.to_string());
+        Ok(())
     }
 }
 
@@ -790,14 +1098,28 @@ mod tests {
                 PcmSamples::F32(vec![0.0; 4000]),
             )
             .unwrap();
+        // A late block is withheld until the next block confirms the jump.
+        assert_eq!(store.head("pcm:jump").unwrap().frame, 4000);
+        store
+            .ingest_block(
+                "pcm:jump",
+                8000,
+                11_500_000_000,
+                base + Duration::from_millis(10_500),
+                PcmSamples::F32(vec![0.0; 4000]),
+            )
+            .unwrap();
         let head = store.head("pcm:jump").unwrap();
-        assert_eq!(head.frame, 8000);
+        assert_eq!(head.frame, 12000);
         let status = store.inventory(base + Duration::from_secs(10))[0].clone();
         assert!(status.gaps >= 1, "time jump must be recorded as a gap: {status:?}");
         let error = store
-            .keep("pcm:jump", generation, 1.0, head.at)
+            .keep("pcm:jump", generation, 1.5, head.at)
             .unwrap_err();
         assert!(error.contains("gap") || error.contains("incomplete coverage"), "{error}");
+        // The gap sits before the first late block.
+        let after = store.keep("pcm:jump", generation, 1.0, head.at).unwrap();
+        assert_eq!(after.window.start_frame, 4000);
     }
 
     #[test]
@@ -838,6 +1160,127 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("future"), "{error}");
         assert!(store.head("pcm:skew").is_none());
+    }
+
+    const BLOCK: usize = 80;
+
+    /// Block `index` of 10 ms at 8 kHz, observed `late` after its true time
+    /// (negative is early) and received 20 ms after that.
+    fn ingest_at(
+        store: &mut PcmHistoryStore,
+        address: &str,
+        base: Instant,
+        index: u64,
+        late_ms: i64,
+    ) -> Result<(), String> {
+        let frame = index * BLOCK as u64;
+        let truth = base + Duration::from_millis(1_000 + index * 10);
+        let observed = if late_ms >= 0 {
+            truth + Duration::from_millis(late_ms as u64)
+        } else {
+            truth - Duration::from_millis(late_ms.unsigned_abs())
+        };
+        store.ingest_block_at(
+            address,
+            frame,
+            1_000_000_000 + index * 10_000_000,
+            observed,
+            PcmSamples::F32(vec![0.0; BLOCK]),
+            observed + Duration::from_millis(20),
+        )
+    }
+
+    fn two_seconds_on_time(address: &str) -> (PcmHistoryStore, Uuid, Instant) {
+        let base = Instant::now();
+        let mut store = PcmHistoryStore::default();
+        let generation = store.watch_started(address, format(8_000), base).unwrap();
+        for index in 0..200 {
+            ingest_at(&mut store, address, base, index, 0).unwrap();
+        }
+        (store, generation, base)
+    }
+
+    #[test]
+    fn a_late_block_is_withheld_from_an_immediate_keep_until_resolved() {
+        let (mut store, generation, base) = two_seconds_on_time("pcm:late");
+        ingest_at(&mut store, "pcm:late", base, 200, 8).unwrap();
+        let head = store.head("pcm:late").unwrap();
+        assert_eq!(head.frame, 16_000, "the suspect block must not advance the head");
+        let snapshot = store.keep("pcm:late", generation, 0.5, head.at).unwrap();
+        assert_eq!(snapshot.window.end_frame, 16_000, "an immediate keep must end before the suspect");
+        assert_eq!(store.inventory(head.at)[0].gaps, 0);
+
+        // The next block agrees with the old timeline: the stall resolves and
+        // the withheld block becomes valid coverage.
+        ingest_at(&mut store, "pcm:late", base, 201, 0).unwrap();
+        let head = store.head("pcm:late").unwrap();
+        assert_eq!(head.frame, 16_160);
+        let snapshot = store.keep("pcm:late", generation, 1.0, head.at).unwrap();
+        assert!(snapshot.window.start_frame < 16_000);
+        assert_eq!(store.inventory(head.at)[0].gaps, 0);
+    }
+
+    #[test]
+    fn a_sustained_step_gaps_at_the_first_suspect_block() {
+        let (mut store, generation, base) = two_seconds_on_time("pcm:step");
+        ingest_at(&mut store, "pcm:step", base, 200, 8).unwrap();
+        assert_eq!(store.head("pcm:step").unwrap().frame, 16_000);
+        ingest_at(&mut store, "pcm:step", base, 201, 8).unwrap();
+        let head = store.head("pcm:step").unwrap();
+        assert_eq!(head.frame, 16_160, "both blocks are kept on the new timeline");
+        assert_eq!(store.inventory(head.at)[0].gaps, 1);
+        let after = store.keep("pcm:step", generation, 0.02, head.at).unwrap();
+        assert_eq!(after.window.start_frame, 16_000, "the gap sits before the first suspect block");
+        let crossing = store.keep("pcm:step", generation, 0.03, head.at).unwrap_err();
+        assert!(crossing.contains("gap"), "{crossing}");
+    }
+
+    #[test]
+    fn frame_gaps_early_blocks_loss_and_restarts_stay_immediate() {
+        // An early block is a backward jump: refused at once.
+        let (mut store, _, base) = two_seconds_on_time("pcm:early");
+        let error = ingest_at(&mut store, "pcm:early", base, 200, -8).unwrap_err();
+        assert!(error.contains("moved backward"), "{error}");
+        assert!(store.head("pcm:early").is_none());
+        assert_eq!(store.inventory(base)[0].gaps, 1);
+
+        // A frame jump is a gap at that block.
+        let (mut store, _, base) = two_seconds_on_time("pcm:jump");
+        ingest_at(&mut store, "pcm:jump", base, 201, 0).unwrap();
+        assert_eq!(store.head("pcm:jump").unwrap().frame, 16_160);
+        assert_eq!(store.inventory(base)[0].gaps, 1);
+
+        // An early block while another is quarantined is still a backward
+        // jump, not a new anchor.
+        let (mut store, _, base) = two_seconds_on_time("pcm:early-suspect");
+        ingest_at(&mut store, "pcm:early-suspect", base, 200, 8).unwrap();
+        let error = ingest_at(&mut store, "pcm:early-suspect", base, 201, -8).unwrap_err();
+        assert!(error.contains("moved backward"), "{error}");
+        assert!(store.head("pcm:early-suspect").is_none());
+        let status = store.inventory(base)[0].clone();
+        assert_eq!(status.lost_frames, 80, "the withheld block is counted lost: {status:?}");
+
+        // Explicit loss while a block is quarantined: the head is dropped
+        // and the suspect never joins the earlier coverage.
+        let (mut store, generation, base) = two_seconds_on_time("pcm:loss");
+        ingest_at(&mut store, "pcm:loss", base, 200, 8).unwrap();
+        store.mark_loss_with_frames("pcm:loss", base, 80);
+        assert!(store.head("pcm:loss").is_none());
+        ingest_at(&mut store, "pcm:loss", base, 202, 8).unwrap();
+        let head = store.head("pcm:loss").unwrap();
+        assert!(store.keep("pcm:loss", generation, 0.05, head.at).is_err());
+
+        // A restart discards a quarantined block with its generation.
+        let (mut store, old, base) = two_seconds_on_time("pcm:restart");
+        ingest_at(&mut store, "pcm:restart", base, 200, 8).unwrap();
+        store.watch_stopped("pcm:restart", base, None);
+        let stopped = store.inventory(base)[0].clone();
+        assert_eq!(stopped.lost_frames, 80, "{stopped:?}");
+        assert_eq!(stopped.lost, 1, "{stopped:?}");
+        let new = store.watch_started("pcm:restart", format(8_000), base).unwrap();
+        assert_ne!(new, old);
+        assert!(store.head("pcm:restart").is_none());
+        assert_eq!(store.inventory(base)[0].retained_frames, 0);
     }
 
     #[test]

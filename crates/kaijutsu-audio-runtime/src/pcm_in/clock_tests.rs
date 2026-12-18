@@ -26,10 +26,16 @@ const CAPTURE_ERROR_BOUND: Duration = Duration::from_millis(2);
 const KEEP_FUTURE_HEAD: Duration = Duration::from_millis(50);
 /// A silent loss or timestamp step that must stay a discontinuity.
 const STEP: Duration = Duration::from_millis(10);
+/// Largest error of the store's frame-to-time map against truth, anywhere in
+/// the retained window, and of a keep window's start.
+const MAP_ERROR_BOUND: Duration = Duration::from_millis(1);
 /// Retention is short so a multi-hour run stays cheap in debug builds; the
 /// clock checks do not depend on it.
 const RETENTION: Duration = Duration::from_secs(4);
 const KEEP_SECONDS: f64 = 2.0;
+/// Local epoch of `base`; block stamps are this plus the observed offset,
+/// as pcm_in derives them from its origin.
+const EPOCH_BASE_NS: u64 = 1_000_000_000_000;
 
 fn hours(h: u64) -> Duration {
     Duration::from_secs(h * 3600)
@@ -51,6 +57,11 @@ enum StepKind {
     BogusDelay(Duration),
     /// One block reports capture after its callback.
     InvertedDelay,
+    /// One block's receipt is this late (preempted between cpal's status
+    /// read and receipt); true timing is unchanged.
+    Stall(Duration),
+    /// Two consecutive blocks' receipts are this late.
+    DoubleStall(Duration),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +81,7 @@ struct Scenario {
     fallback: bool,
     /// Owner worker drain delay after the callback (it sleeps 5 ms).
     drain: Duration,
+    retention: Duration,
     duration: Duration,
     step: Option<(Duration, StepKind)>,
 }
@@ -86,6 +98,7 @@ impl Scenario {
             max_receipt_latency: Duration::from_micros(500),
             fallback: false,
             drain: Duration::from_millis(5),
+            retention: RETENTION,
             duration,
             step: None,
         }
@@ -93,6 +106,11 @@ impl Scenario {
 
     fn with_receipt_latency(mut self, latency: Duration) -> Self {
         self.max_receipt_latency = latency;
+        self
+    }
+
+    fn with_retention(mut self, retention: Duration) -> Self {
+        self.retention = retention;
         self
     }
 
@@ -110,14 +128,26 @@ impl Scenario {
 #[derive(Debug)]
 struct StepOutcome {
     at_s: f64,
+    start_frame: u64,
     result: Result<(), String>,
     gaps_before: u64,
     gaps_after: u64,
+    /// Read head right after the step block.
+    head_after: Option<u64>,
+    /// Gaps right after the following block.
+    gaps_after_next: Option<u64>,
 }
 
 impl StepOutcome {
     fn detected(&self) -> bool {
         self.result.is_err() || self.gaps_after > self.gaps_before
+    }
+
+    /// Detected by the next block, with the step block withheld from valid
+    /// coverage until then.
+    fn detected_after_quarantine(&self) -> bool {
+        self.head_after.is_none_or(|head| head <= self.start_frame)
+            && self.gaps_after_next.is_some_and(|gaps| gaps > self.gaps_before)
     }
 }
 
@@ -143,6 +173,14 @@ struct Report {
     end_head_age_ns: Option<f64>,
     keep_tail: Option<Result<(), String>>,
     window_start_error_ns: Option<f64>,
+    max_map_error_ns: f64,
+    max_map_error_at_s: f64,
+    map_checks: u64,
+    keep_failures: u64,
+    first_keep_failure: Option<(f64, String)>,
+    clamped_at_s: Option<f64>,
+    end_drift_ppm: Option<f64>,
+    end_source_error: Option<String>,
     step: Option<StepOutcome>,
 }
 
@@ -182,6 +220,7 @@ fn simulate(scenario: Scenario) -> Report {
         max_receipt_latency,
         fallback,
         drain,
+        retention,
         duration,
         step,
     } = scenario;
@@ -200,7 +239,7 @@ fn simulate(scenario: Scenario) -> Report {
     // The fallback origin: `Instant::now()` when cpal built the stream.
     let creation = t0 - 0.25 * NS;
     let mut store = PcmHistoryStore::new(PcmHistoryLimits {
-        retention: RETENTION,
+        retention,
         ..PcmHistoryLimits::default()
     })
     .unwrap();
@@ -220,6 +259,12 @@ fn simulate(scenario: Scenario) -> Report {
     };
     let mut next_check_s = 1.0f64;
     let mut wall_now = base;
+    // (first app frame, true-time offset) for frame-to-truth lookups.
+    let mut offsets: Vec<(u64, f64)> = vec![(0, 0.0)];
+    let mut late_receipts = 0u32;
+    let mut late_by_ns = 0.0f64;
+    let mut await_next = false;
+    let mut next_map_check_s = 60.0f64;
     loop {
         let mut elapsed_ns = device_frame as f64 / rate_dev * NS + true_offset_ns;
         if elapsed_ns > duration.as_nanos() as f64 {
@@ -241,7 +286,16 @@ fn simulate(scenario: Scenario) -> Report {
                 StepKind::StampGlitch(d) => stamp_offset_ns -= d.as_nanos() as f64,
                 StepKind::BogusDelay(d) => extra_delay_ns = d.as_nanos() as f64,
                 StepKind::InvertedDelay => inverted = true,
+                StepKind::Stall(d) => {
+                    late_receipts = 1;
+                    late_by_ns = d.as_nanos() as f64;
+                }
+                StepKind::DoubleStall(d) => {
+                    late_receipts = 2;
+                    late_by_ns = d.as_nanos() as f64;
+                }
             }
+            offsets.push((app_frame, true_offset_ns));
             elapsed_ns = device_frame as f64 / rate_dev * NS + true_offset_ns;
             pending_step = None;
             is_step = true;
@@ -249,7 +303,11 @@ fn simulate(scenario: Scenario) -> Report {
         let start_true = t0 + elapsed_ns;
         let end_true = t0 + (device_frame + period) as f64 / rate_dev * NS + true_offset_ns;
         let status_true = end_true + jitter(max_wake);
-        let readi_done = status_true + jitter(max_receipt_latency);
+        let mut readi_done = status_true + jitter(max_receipt_latency);
+        if late_receipts > 0 {
+            late_receipts -= 1;
+            readi_done += late_by_ns;
+        }
         // The pointer read at status time, quantized like a coarse driver.
         let captured = ((status_true - t0 - true_offset_ns) / NS * rate_dev).floor() as u64;
         let hw_ptr = (captured / pointer_granularity * pointer_granularity).max(device_frame + period);
@@ -281,10 +339,14 @@ fn simulate(scenario: Scenario) -> Report {
             if is_step {
                 report.step = Some(StepOutcome {
                     at_s: sim_s,
+                    start_frame: app_frame,
                     result: Err("capture_local_time refused the block".into()),
                     gaps_before,
                     gaps_after: store.inventory(wall_now)[0].gaps,
+                    head_after: store.head(ADDRESS).map(|head| head.frame),
+                    gaps_after_next: None,
                 });
+                await_next = true;
             }
             device_frame += period;
             app_frame += period;
@@ -300,7 +362,7 @@ fn simulate(scenario: Scenario) -> Report {
         }
         report.end_error_ns = error_ns;
         let gaps_before = if is_step { store.inventory(wall_now)[0].gaps } else { 0 };
-        let epoch_ns = 1_000_000_000_000 + observed.saturating_duration_since(base).as_nanos() as u64;
+        let epoch_ns = EPOCH_BASE_NS + observed.saturating_duration_since(base).as_nanos() as u64;
         let result = store.ingest_block_at(
             ADDRESS,
             app_frame,
@@ -322,13 +384,27 @@ fn simulate(scenario: Scenario) -> Report {
                 report.first_other.get_or_insert((sim_s, error.clone()));
             }
         }
+        if await_next && !is_step {
+            await_next = false;
+            if let Some(step) = report.step.as_mut() {
+                step.gaps_after_next = Some(store.inventory(wall_now)[0].gaps);
+            }
+        }
         if is_step {
             report.step = Some(StepOutcome {
                 at_s: sim_s,
+                start_frame: app_frame,
                 result: result.clone(),
                 gaps_before,
                 gaps_after: store.inventory(wall_now)[0].gaps,
+                head_after: store.head(ADDRESS).map(|head| head.frame),
+                gaps_after_next: None,
             });
+            await_next = true;
+        }
+        if sim_s >= next_map_check_s {
+            next_map_check_s += 60.0;
+            check_map(&mut store, base, t0, rate, rate_dev, &offsets, generation, sim_s, &mut report);
         }
         if sim_s >= next_check_s {
             next_check_s += 1.0;
@@ -343,25 +419,99 @@ fn simulate(scenario: Scenario) -> Report {
             if store.head(ADDRESS).is_some_and(|head| head.at > wall_now + KEEP_FUTURE_HEAD) {
                 report.first_head_future_s.get_or_insert(sim_s);
             }
+            if status.drift_clamped {
+                report.clamped_at_s.get_or_insert(sim_s);
+            }
         }
         device_frame += period;
         app_frame += period;
     }
+    check_map(&mut store, base, t0, rate, rate_dev, &offsets, generation, duration.as_secs_f64(), &mut report);
     let status = store.inventory(wall_now).remove(0);
     report.gaps = status.gaps;
     report.lost = status.lost;
+    report.end_drift_ppm = status.drift_ppm;
+    report.end_source_error = status.error.clone();
     if let Some(head) = store.head(ADDRESS) {
         report.end_head_age_ns = Some(signed_ns(wall_now, head.at));
         let kept = store.keep(ADDRESS, generation, KEEP_SECONDS, head.at);
-        if let (Ok(snapshot), None) = (&kept, step) {
-            let window = &snapshot.window;
-            let computed = head.at - Duration::from_nanos(window.frames() * 1_000_000_000 / u64::from(rate));
-            let true_start = at(base, t0 + window.start_frame as f64 / rate_dev * NS);
-            report.window_start_error_ns = Some(signed_ns(computed, true_start));
+        if let Ok(snapshot) = &kept {
+            let truth = true_epoch(base, t0, rate_dev, &offsets, snapshot.window.start_frame);
+            report.window_start_error_ns = Some(snapshot.window.start_epoch_ns() as f64 - truth);
         }
         report.keep_tail = Some(kept.map(|_| ()));
     }
     report
+}
+
+fn true_capture(base: Instant, t0: f64, rate_dev: f64, offsets: &[(u64, f64)], frame: u64) -> Instant {
+    let offset = offsets
+        .iter()
+        .rev()
+        .find(|(from, _)| frame >= *from)
+        .map_or(0.0, |(_, offset)| *offset);
+    at(base, t0 + frame as f64 / rate_dev * NS + offset)
+}
+
+/// True local epoch of `frame`, in the stamps' domain.
+fn true_epoch(base: Instant, t0: f64, rate_dev: f64, offsets: &[(u64, f64)], frame: u64) -> f64 {
+    EPOCH_BASE_NS as f64 + signed_ns(true_capture(base, t0, rate_dev, offsets, frame), base)
+}
+
+/// Compare the store's frame-to-time map with truth at each retained second
+/// of the current coverage, the inventory's head epoch, and the exported
+/// time map of a keep covering it all.
+#[allow(clippy::too_many_arguments)]
+fn check_map(
+    store: &mut PcmHistoryStore,
+    base: Instant,
+    t0: f64,
+    rate: u32,
+    rate_dev: f64,
+    offsets: &[(u64, f64)],
+    generation: uuid::Uuid,
+    sim_s: f64,
+    report: &mut Report,
+) {
+    let Some(head) = store.head(ADDRESS) else {
+        return;
+    };
+    let record = |error_ns: f64, report: &mut Report| {
+        report.map_checks += 1;
+        if error_ns.abs() > report.max_map_error_ns.abs() {
+            report.max_map_error_ns = error_ns;
+            report.max_map_error_at_s = sim_s;
+        }
+    };
+    let status = store.inventory(head.at).remove(0);
+    let covered_seconds = status.covered_seconds;
+    if let Some(head_epoch_ns) = status.head_epoch_ns {
+        record(head_epoch_ns as f64 - true_epoch(base, t0, rate_dev, offsets, head.frame), report);
+    }
+    let covered = (covered_seconds * f64::from(rate)).round() as u64;
+    let mut frame = head.frame.saturating_sub(covered);
+    while frame <= head.frame {
+        if let Some(mapped) = store.capture_time_at_frame(ADDRESS, frame) {
+            record(signed_ns(mapped, true_capture(base, t0, rate_dev, offsets, frame)), report);
+        }
+        frame += u64::from(rate);
+    }
+    let seconds = covered_seconds.floor();
+    if seconds < 1.0 {
+        return;
+    }
+    match store.keep(ADDRESS, generation, seconds, head.at) {
+        Ok(snapshot) => {
+            let map = snapshot.window.time_map;
+            for frame in [snapshot.window.start_frame, snapshot.window.end_frame] {
+                record(map.epoch_ns_at_frame(frame) as f64 - true_epoch(base, t0, rate_dev, offsets, frame), report);
+            }
+        }
+        Err(error) => {
+            report.keep_failures += 1;
+            report.first_keep_failure.get_or_insert((sim_s, error));
+        }
+    }
 }
 
 fn ms(ns: f64) -> String {
@@ -395,6 +545,9 @@ fn coverage_violations(r: &Report) -> Vec<String> {
     }
     if r.capture_time_drops > 0 {
         out.push(format!("{} blocks dropped by capture_local_time", r.capture_time_drops));
+    }
+    if let Some((at_s, error)) = &r.first_keep_failure {
+        out.push(format!("{} keeps of covered history refused, first at {at_s:.1} s: {error}", r.keep_failures));
     }
     match &r.keep_tail {
         Some(Ok(())) => {}
@@ -442,9 +595,36 @@ fn head_violations(r: &Report) -> Vec<String> {
     out
 }
 
+/// The frame-to-time map stays within `MAP_ERROR_BOUND` of truth.
+fn map_violations(r: &Report) -> Vec<String> {
+    let mut out = Vec::new();
+    if r.map_checks == 0 {
+        out.push("map never checked".into());
+    }
+    if r.max_map_error_ns.abs() > MAP_ERROR_BOUND.as_nanos() as f64 {
+        out.push(format!(
+            "frame-to-time map error {} at {:.1} s exceeds {MAP_ERROR_BOUND:?}",
+            ms(r.max_map_error_ns),
+            r.max_map_error_at_s
+        ));
+    }
+    out
+}
+
+/// The fitted rate stays inside the bound.
+fn clamp_violations(r: &Report) -> Vec<String> {
+    match r.clamped_at_s {
+        Some(at_s) => vec![format!("rate fit clamped at {at_s:.1} s: {:?}", r.end_source_error)],
+        None => Vec::new(),
+    }
+}
+
 fn assert_clean(scenario: Scenario, checks: &[fn(&Report) -> Vec<String>]) {
     let report = simulate(scenario);
-    let violations: Vec<String> = checks.iter().flat_map(|check| check(&report)).collect();
+    let mut violations: Vec<String> = checks.iter().flat_map(|check| check(&report)).collect();
+    if report.blocks == 0 {
+        violations.push("no block reached the store".into());
+    }
     let mut summary = String::new();
     let _ = write!(
         summary,
@@ -467,22 +647,22 @@ fn assert_clean(scenario: Scenario, checks: &[fn(&Report) -> Vec<String>]) {
 
 #[test]
 fn device_slow_20ppm_against_host_keeps_coverage_for_an_hour() {
-    assert_clean(Scenario::new(-20.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations]);
+    assert_clean(Scenario::new(-20.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations, map_violations]);
 }
 
 #[test]
 fn device_fast_20ppm_against_host_keeps_coverage_for_an_hour() {
-    assert_clean(Scenario::new(20.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations]);
+    assert_clean(Scenario::new(20.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations, map_violations]);
 }
 
 #[test]
 fn device_slow_100ppm_against_host_keeps_coverage_for_an_hour() {
-    assert_clean(Scenario::new(-100.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations]);
+    assert_clean(Scenario::new(-100.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations, map_violations]);
 }
 
 #[test]
 fn device_fast_100ppm_against_host_keeps_coverage_for_an_hour() {
-    assert_clean(Scenario::new(100.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations]);
+    assert_clean(Scenario::new(100.0, 0.0, hours(1)), &[coverage_violations, capture_bound_violations, map_violations]);
 }
 
 /// Control: exact clocks with wakeup jitter and pointer granularity must run
@@ -535,10 +715,16 @@ fn assert_step_detected(kind: StepKind) {
         let report = simulate(scenario);
         let step = report.step.as_ref().expect("step was injected");
         let line = format!(
-            "device {device_ppm:+} ppm, RAW {raw_ppm:+} ppm: step at {:.1} s -> {:?}, gaps {} -> {}",
-            step.at_s, step.result, step.gaps_before, step.gaps_after
+            "device {device_ppm:+} ppm, RAW {raw_ppm:+} ppm: step at {:.1} s -> {:?}, gaps {} -> {} -> {:?}, head after step {:?} (step frame {})",
+            step.at_s, step.result, step.gaps_before, step.gaps_after, step.gaps_after_next, step.head_after, step.start_frame
         );
-        if !step.detected() {
+        // A late block is quarantined until the next one confirms the step;
+        // frame jumps and early blocks are immediate.
+        let detected = match kind {
+            StepKind::SilentForward(_) => step.detected_after_quarantine(),
+            _ => step.detected(),
+        };
+        if !detected {
             missed.push(line.clone());
         }
         if report.keep_tail.as_ref().is_some_and(|kept| kept.is_ok()) {
@@ -630,6 +816,74 @@ fn a_stamp_clock_glitch_does_not_move_capture_time() {
         assert_clean(
             scenario.with_step(hours(1), StepKind::StampGlitch(STEP)),
             &[coverage_violations, capture_bound_violations, head_violations],
+        );
+    }
+}
+
+// Rate model: a lower-envelope affine fit per watch, bounded to +-200 ppm.
+// A late block is quarantined until the next block resolves it.
+
+#[test]
+fn an_isolated_receipt_stall_resolves_without_a_gap() {
+    // 30 ms is longer than one 21.3 ms period.
+    for stall in [Duration::from_millis(10), Duration::from_millis(30)] {
+        let scenario = Scenario::new(0.0, 0.0, Duration::from_secs(61))
+            .with_step(Duration::from_secs(60), StepKind::Stall(stall));
+        assert_clean(scenario, &[coverage_violations, map_violations]);
+        let report = simulate(scenario);
+        let step = report.step.as_ref().unwrap();
+        assert!(
+            step.head_after.is_some_and(|head| head <= step.start_frame),
+            "a {stall:?} stalled block must be withheld until resolved: {step:?}"
+        );
+    }
+}
+
+/// The model cannot tell two consecutive late receipts from a sustained
+/// step. It fails safe: a gap, never false continuity.
+#[test]
+fn consecutive_late_receipts_are_treated_as_a_step() {
+    let report = simulate(
+        Scenario::new(0.0, 0.0, Duration::from_secs(70))
+            .with_step(Duration::from_secs(60), StepKind::DoubleStall(Duration::from_millis(10))),
+    );
+    assert!(report.gaps >= 1, "{report:#?}");
+    assert!(matches!(report.keep_tail, Some(Ok(()))), "coverage recovers: {report:#?}");
+    assert!(map_violations(&report).is_empty(), "{:?}", map_violations(&report));
+}
+
+#[test]
+fn device_drift_just_inside_the_fit_bound_runs_clean() {
+    for ppm in [190.0, -190.0] {
+        assert_clean(
+            Scenario::new(ppm, 0.0, hours(1)),
+            &[coverage_violations, capture_bound_violations, map_violations, clamp_violations],
+        );
+    }
+}
+
+#[test]
+fn device_drift_just_outside_the_fit_bound_is_flagged_and_refused() {
+    for ppm in [210.0, -210.0] {
+        let report = simulate(Scenario::new(ppm, 0.0, Duration::from_secs(600)));
+        assert!(report.clamped_at_s.is_some(), "{ppm} ppm must saturate the fit: {report:#?}");
+        assert!(
+            report.end_source_error.as_deref().is_some_and(|error| error.contains("200 ppm")),
+            "{ppm} ppm must be reported: {report:#?}"
+        );
+        assert!(
+            matches!(&report.keep_tail, Some(Err(error)) if error.contains("200 ppm")),
+            "{ppm} ppm must refuse keep rather than export unverified timing: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn retained_window_time_map_error_is_bounded() {
+    for ppm in [0.0, 100.0, -100.0, 190.0, -190.0] {
+        assert_clean(
+            Scenario::new(ppm, 0.0, Duration::from_secs(600)).with_retention(Duration::from_secs(60)),
+            &[coverage_violations, map_violations],
         );
     }
 }
