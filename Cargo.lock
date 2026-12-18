@@ -6707,6 +6707,9 @@ name = "kaijutsu-android-core"
 version = "0.1.0"
 dependencies = [
  "jni 0.21.1",
+ "kaijutsu-abc",
+ "kaijutsu-audio",
+ "kaijutsu-cas",
  "kaijutsu-client",
  "kaijutsu-kernel",
  "kaijutsu-present",
@@ -6714,13 +6717,17 @@ dependencies = [
  "kaijutsu-types",
  "parking_lot",
  "rand 0.10.4",
+ "resvg",
  "russh",
  "serde",
  "serde_json",
+ "symphonia 0.5.5",
  "tempfile",
  "thiserror 2.0.21",
+ "tiny-skia 0.12.0",
  "tokio",
  "tracing",
+ "usvg 0.47.0",
  "uuid",
 ]
 

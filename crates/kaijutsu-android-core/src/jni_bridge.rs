@@ -12,11 +12,15 @@ use std::sync::{Arc, LazyLock};
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use crate::audio::{encode_audio_frame, encode_error_frame};
 use crate::identity::generate_ed25519_keypair;
+use crate::media::{
+    encode_media_bytes_frame, encode_media_error_frame, render_abc_to_png, render_svg_to_png,
+};
 use crate::notify::parse_notify_payload;
 use crate::session::{MobileAskAction, MobileConnectConfig, MobileSession};
 
@@ -319,4 +323,152 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_decideAsk(
         let session = session_arc(handle)?;
         session.decide_ask(&req_id, action, reason_opt)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_setAudioMonitorEnabled(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    enabled: jboolean,
+) -> jstring {
+    catch_reply(&mut env, |_| {
+        let session = session_arc(handle)?;
+        session.set_audio_monitor_enabled(enabled != 0);
+        Ok(session.audio_monitor_status())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_audioMonitorStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    catch_reply(&mut env, |_| {
+        let session = session_arc(handle)?;
+        Ok(session.audio_monitor_status())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_pollAudioEvent(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    timeout_ms: jlong,
+) -> jbyteArray {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(session) = session_arc(handle) else {
+            return None;
+        };
+        session
+            .poll_audio_event(timeout_ms.max(0) as u64)
+            .map(|ev| encode_audio_frame(&ev))
+    }));
+    match res {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map(|arr| arr.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_fetchCasAudio(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    hash: JString,
+    label: JString,
+) -> jbyteArray {
+    let bytes = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let h = read_str(&mut env, hash)?;
+        let lbl = read_str(&mut env, label)?;
+        let lbl_opt = (!lbl.trim().is_empty()).then_some(lbl);
+        let session = session_arc(handle)?;
+        let ev = session.fetch_cas_audio(&h, lbl_opt.as_deref())?;
+        Ok(encode_audio_frame(&ev))
+    })) {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(e)) => encode_error_frame(&e),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            encode_error_frame(&format!("native panic: {msg}"))
+        }
+    };
+    env.byte_array_from_slice(&bytes)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn reply_media_bytes(env: &mut JNIEnv, res: Result<Vec<u8>, String>) -> jbyteArray {
+    let frame = match res {
+        Ok(bytes) => encode_media_bytes_frame(&bytes),
+        Err(err) => encode_media_error_frame(&err),
+    };
+    env.byte_array_from_slice(&frame)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_fetchCasMedia(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    hash: JString,
+) -> jbyteArray {
+    let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let h = read_str(&mut env, hash)?;
+        let session = session_arc(handle)?;
+        session.fetch_cas_bytes(&h)
+    })) {
+        Ok(r) => r,
+        Err(_) => Err("native panic in fetchCasMedia".into()),
+    };
+    reply_media_bytes(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderSvgPng(
+    mut env: JNIEnv,
+    _class: JClass,
+    svg: JString,
+    max_width_px: jint,
+    light_paper_bg: jboolean,
+) -> jbyteArray {
+    let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let raw = read_str(&mut env, svg)?;
+        let width = max_width_px.max(120) as u32;
+        let bg = (light_paper_bg != 0).then_some([0xFA, 0xF8, 0xF4, 0xFF]);
+        render_svg_to_png(&raw, width, bg)
+    })) {
+        Ok(r) => r,
+        Err(_) => Err("native panic in renderSvgPng".into()),
+    };
+    reply_media_bytes(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderAbcPng(
+    mut env: JNIEnv,
+    _class: JClass,
+    abc_source: JString,
+    target_width_px: jint,
+) -> jbyteArray {
+    let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let src = read_str(&mut env, abc_source)?;
+        let width = target_width_px.max(320) as u32;
+        render_abc_to_png(&src, width)
+    })) {
+        Ok(r) => r,
+        Err(_) => Err("native panic in renderAbcPng".into()),
+    };
+    reply_media_bytes(&mut env, res)
 }

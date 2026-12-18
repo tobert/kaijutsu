@@ -39,4 +39,11 @@ object NativeBridge {
     external fun interruptTurn(handle: Long, contextId: String, immediate: Boolean): String
     external fun listAsks(handle: Long, includeHistory: Boolean): String
     external fun decideAsk(handle: Long, requestId: String, actionJson: String, reason: String): String
+    external fun setAudioMonitorEnabled(handle: Long, enabled: Boolean): String
+    external fun audioMonitorStatus(handle: Long): String
+    external fun pollAudioEvent(handle: Long, timeoutMs: Long): ByteArray?
+    external fun fetchCasAudio(handle: Long, hash: String, label: String): ByteArray
+    external fun fetchCasMedia(handle: Long, hash: String): ByteArray
+    external fun renderSvgPng(svg: String, maxWidthPx: Int, lightPaperBg: Boolean): ByteArray
+    external fun renderAbcPng(abcSource: String, targetWidthPx: Int): ByteArray
 }

@@ -1,5 +1,6 @@
 package dev.kaijutsu.android.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -21,13 +22,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
@@ -63,8 +68,10 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileSpan
+import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 
 /**
@@ -89,6 +96,7 @@ fun ChatScreen(
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
+    loadingAudioHash: String? = null,
     showContextSwitcher: Boolean = true,
     immersiveReading: Boolean = false,
     onExitImmersive: () -> Unit = {},
@@ -105,9 +113,23 @@ fun ChatScreen(
     onDismissRotatedNotice: () -> Unit = {},
     onToggleSpeaker: () -> Unit,
     onStopSpeaking: () -> Unit,
+    onPlayAudioClip: (MobileAudioRef) -> Unit = {},
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap> = { _, _ ->
+        Result.failure(IllegalStateException("media loader unavailable"))
+    },
     onInterruptModelTurn: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var fullscreenVisual by remember { mutableStateOf<MobileVisual?>(null) }
+
+    fullscreenVisual?.let { visual ->
+        FullscreenMediaDialog(
+            visual = visual,
+            onLoadBitmap = onLoadVisualBitmap,
+            onDismiss = { fullscreenVisual = null },
+        )
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
         // Destination & identity header ("Who can hear me?") — hidden during full-screen reading.
         if (!immersiveReading) {
@@ -213,7 +235,11 @@ fun ChatScreen(
                     items(blocks, key = { it.id }) { block ->
                         TranscriptBlockCard(
                             block = block,
+                            loadingAudioHash = loadingAudioHash,
                             onToggleFold = { onToggleBlockFold(block.id) },
+                            onPlayAudioClip = onPlayAudioClip,
+                            onLoadVisualBitmap = onLoadVisualBitmap,
+                            onOpenFullscreenVisual = { fullscreenVisual = it },
                         )
                     }
                 }
@@ -507,18 +533,31 @@ fun ChatScreen(
 @Composable
 private fun TranscriptBlockCard(
     block: MobileBlock,
+    loadingAudioHash: String?,
     onToggleFold: () -> Unit,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
+    onOpenFullscreenVisual: (MobileVisual) -> Unit,
 ) {
     if (block.collapsed && block.canFold) {
-        AssistChip(
-            onClick = onToggleFold,
-            label = {
-                Text(
-                    text = block.foldSummary ?: "${block.kind} (tap to expand)",
-                    style = MaterialTheme.typography.labelMedium,
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            AssistChip(
+                onClick = onToggleFold,
+                label = {
+                    Text(
+                        text = block.foldSummary ?: "${block.kind} (tap to expand)",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                },
+            )
+            if (block.audioClips.isNotEmpty()) {
+                AudioClipChipRow(
+                    clips = block.audioClips,
+                    loadingAudioHash = loadingAudioHash,
+                    onPlayAudioClip = onPlayAudioClip,
                 )
-            },
-        )
+            }
+        }
         return
     }
 
@@ -560,28 +599,93 @@ private fun TranscriptBlockCard(
                 }
             }
             Spacer(Modifier.height(4.dp))
-            if (block.spans.isNotEmpty()) {
-                val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
-                val headingColor = MaterialTheme.colorScheme.primary
-                val codeColor = MaterialTheme.colorScheme.tertiary
-                val annotated = remember(block.spans, codeBg, headingColor, codeColor) {
-                    buildMarkdownAnnotatedString(block.spans, codeBg, headingColor, codeColor)
-                }
-                Text(
-                    text = annotated,
-                    style = MaterialTheme.typography.bodyLarge,
+            val trimmedBody = block.text.trim()
+            val suppressRawText = block.visuals.isNotEmpty() && (
+                (block.visuals.any { it.kind == "cas_image" } && trimmedBody.length == 32) ||
+                    (block.visuals.any { it.kind == "svg" } && trimmedBody.startsWith("<svg") && trimmedBody.endsWith("</svg>")) ||
+                    (block.visuals.size == 1 && block.visuals[0].kind == "abc_score" && block.visuals[0].source?.trim() == trimmedBody)
                 )
-            } else {
-                Text(
-                    text = block.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") {
-                        FontFamily.Monospace
-                    } else {
-                        FontFamily.Default
-                    },
+
+            if (!suppressRawText) {
+                if (block.spans.isNotEmpty()) {
+                    val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
+                    val headingColor = MaterialTheme.colorScheme.primary
+                    val codeColor = MaterialTheme.colorScheme.tertiary
+                    val annotated = remember(block.spans, codeBg, headingColor, codeColor) {
+                        buildMarkdownAnnotatedString(block.spans, codeBg, headingColor, codeColor)
+                    }
+                    Text(
+                        text = annotated,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                } else {
+                    Text(
+                        text = block.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") {
+                            FontFamily.Monospace
+                        } else {
+                            FontFamily.Default
+                        },
+                    )
+                }
+            }
+            if (block.visuals.isNotEmpty()) {
+                if (!suppressRawText) {
+                    Spacer(Modifier.height(8.dp))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    block.visuals.forEach { visual ->
+                        InlineVisualCard(
+                            visual = visual,
+                            onLoadBitmap = onLoadVisualBitmap,
+                            onOpenFullscreen = onOpenFullscreenVisual,
+                        )
+                    }
+                }
+            }
+            if (block.audioClips.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                AudioClipChipRow(
+                    clips = block.audioClips,
+                    loadingAudioHash = loadingAudioHash,
+                    onPlayAudioClip = onPlayAudioClip,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun AudioClipChipRow(
+    clips: List<MobileAudioRef>,
+    loadingAudioHash: String?,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        clips.forEach { clip ->
+            val loading = loadingAudioHash == clip.hash
+            AssistChip(
+                onClick = { onPlayAudioClip(clip) },
+                enabled = !loading,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                label = {
+                    Text(
+                        text = if (loading) "Loading…" else clip.label,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+            )
         }
     }
 }

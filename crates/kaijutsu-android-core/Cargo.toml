@@ -18,17 +18,24 @@ default = []
 jni = ["dep:jni"]
 
 [dependencies]
+kaijutsu-abc.workspace = true
+kaijutsu-audio.workspace = true
+kaijutsu-cas.workspace = true
 kaijutsu-client.workspace = true
 kaijutsu-present = { path = "../kaijutsu-present", default-features = false }
 kaijutsu-types.workspace = true
 
 russh.workspace = true
 rand.workspace = true
+resvg = "0.47"
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "ogg", "vorbis"] }
+tiny-skia = "0.12"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+usvg = "0.47"
 uuid.workspace = true
 parking_lot.workspace = true
 

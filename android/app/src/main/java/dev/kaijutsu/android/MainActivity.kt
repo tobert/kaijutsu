@@ -25,16 +25,21 @@ import androidx.lifecycle.lifecycleScope
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.kaijutsu.android.core.AudioFrame
+import dev.kaijutsu.android.core.AudioFrameParser
 import dev.kaijutsu.android.core.ContextRotation
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.KeypairMaterial
 import dev.kaijutsu.android.core.KeystoreVault
+import dev.kaijutsu.android.core.MediaBitmapCache
 import dev.kaijutsu.android.core.MobileAskRow
+import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileConnectConfig
 import dev.kaijutsu.android.core.MobileContextSummary
 import dev.kaijutsu.android.core.MobileTranscriptSnapshot
+import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.NativeBridge
 import dev.kaijutsu.android.core.PairUriParser
 import dev.kaijutsu.android.core.RotatedSuccessor
@@ -43,6 +48,7 @@ import dev.kaijutsu.android.core.ServerProfileStore
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
+import dev.kaijutsu.android.speech.AudioMonitorPlayer
 import dev.kaijutsu.android.speech.MlKitGenAiSpeechEngine
 import dev.kaijutsu.android.speech.OnDeviceSpeechEngine
 import dev.kaijutsu.android.speech.SpeechEvent
@@ -81,9 +87,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var vault: KeystoreVault
     private lateinit var profileStore: ServerProfileStore
     private lateinit var speechPlayer: SpeechPlayer
+    private lateinit var audioMonitorPlayer: AudioMonitorPlayer
+    private val mediaBitmapCache = MediaBitmapCache()
     private var speechEngine: OnDeviceSpeechEngine? = null
     private var listenJob: Job? = null
     private var pollJob: Job? = null
+    private var audioPollJob: Job? = null
 
     private val sessionHandle = AtomicLong(0L)
     private val sessionMutex = Mutex()
@@ -119,6 +128,8 @@ class MainActivity : ComponentActivity() {
     private var partialText by mutableStateOf("")
     private var draftPhase by mutableStateOf<DraftPhaseUi>(DraftPhaseUi.Idle)
     private var speakerEnabled by mutableStateOf(false)
+    private var audioMonitorEnabled by mutableStateOf(false)
+    private var loadingAudioHash by mutableStateOf<String?>(null)
     private var publicKeyOpenssh by mutableStateOf<String?>(null)
     private var fingerprint by mutableStateOf<String?>(null)
     private var nextCaptureId by mutableLongStateOf(1L)
@@ -157,6 +168,7 @@ class MainActivity : ComponentActivity() {
             // Invariant: mic always closes on backgrounding, preserving any partial draft visibly.
             closeMicPreservingDraft()
             speechPlayer.stopImmediately()
+            audioMonitorPlayer.stopImmediately()
             if (NativeBridge.isLoaded) {
                 lifecycleScope.launch(Dispatchers.IO) {
                     sessionMutex.withLock {
@@ -194,6 +206,7 @@ class MainActivity : ComponentActivity() {
         fingerprint = vault.fingerprint()
 
         speechPlayer = SpeechPlayer(this).apply { init() }
+        audioMonitorPlayer = AudioMonitorPlayer(this).apply { init() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             speechEngine = MlKitGenAiSpeechEngine(this)
         }
@@ -243,6 +256,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val isSpeaking by speechPlayer.isSpeaking.collectAsState()
+            val isAudioPlaying by audioMonitorPlayer.isPlaying.collectAsState()
 
             KaijutsuTheme {
                 KaijutsuApp(
@@ -279,6 +293,9 @@ class MainActivity : ComponentActivity() {
                     detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
+                    audioMonitorEnabled = audioMonitorEnabled,
+                    isAudioPlaying = isAudioPlaying,
+                    loadingAudioHash = loadingAudioHash,
                     publicKeyOpenssh = publicKeyOpenssh,
                     fingerprint = fingerprint,
                     unifiedPushEndpoint = pushPrefs.getString(KaijutsuPushReceiver.KEY_ENDPOINT, null),
@@ -346,7 +363,15 @@ class MainActivity : ComponentActivity() {
                         speakerEnabled = !speakerEnabled
                         if (!speakerEnabled) speechPlayer.stopImmediately()
                     },
-                    onStopSpeaking = { speechPlayer.stopImmediately() },
+                    onStopSpeaking = {
+                        speechPlayer.stopImmediately()
+                        audioMonitorPlayer.stopImmediately()
+                    },
+                    onToggleAudioMonitor = ::toggleAudioMonitor,
+                    onPlayAudioClip = ::playCasAudioClip,
+                    onLoadVisualBitmap = { visual, widthPx ->
+                        mediaBitmapCache.loadVisual(visual, widthPx) { sessionHandle.get() }
+                    },
                     onInterruptModelTurn = {
                         val ctx = activeContextId ?: return@KaijutsuApp
                         val handle = sessionHandle.get()
@@ -408,9 +433,12 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         isForegrounded.set(false)
         pollJob?.cancel()
+        audioPollJob?.cancel()
         listenJob?.cancel()
         speechEngine?.close()
         speechPlayer.shutdown()
+        audioMonitorPlayer.shutdown()
+        mediaBitmapCache.clear()
         ProcessLifecycleOwner.get().lifecycle.removeObserver(appLifecycleObserver)
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         runCatching { cm.unregisterNetworkCallback(networkCallback) }
@@ -594,6 +622,7 @@ class MainActivity : ComponentActivity() {
         }
         // Invariant: stop speaker playback BEFORE opening the mic.
         speechPlayer.stopImmediately()
+        audioMonitorPlayer.stopImmediately()
         val previousJob = listenJob
 
         val capId = nextCaptureId
@@ -725,9 +754,12 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             sessionMutex.withLock {
-                // Stop previous poll loop before replacing session handle.
+                // Stop previous poll loops before replacing session handle.
                 pollJob?.cancelAndJoin()
                 pollJob = null
+                audioPollJob?.cancelAndJoin()
+                audioPollJob = null
+                audioMonitorPlayer.stopImmediately()
 
                 val cfg = MobileConnectConfig(
                     host = host,
@@ -735,6 +767,7 @@ class MainActivity : ComponentActivity() {
                     username = username,
                     privateKeyOpenssh = pem,
                     knownHostsPath = vault.knownHostsPath,
+                    casCacheDir = cacheDir.resolve("cas").absolutePath,
                     pinnedFingerprint = pinnedFingerprint,
                 )
                 val prevHandle = sessionHandle.getAndSet(0L)
@@ -746,8 +779,14 @@ class MainActivity : ComponentActivity() {
                 if (root?.get("ok")?.jsonPrimitive?.content == "true") {
                     val newHandle = root["data"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
                     sessionHandle.set(newHandle)
+                    if (audioMonitorEnabled) {
+                        withContext(Dispatchers.IO) {
+                            NativeBridge.setAudioMonitorEnabled(newHandle, true)
+                        }
+                    }
                     connectionSummary = "Connecting to $host:$port…"
                     startLivePollLoop(host, port)
+                    startAudioPollLoop(newHandle)
                 } else {
                     connectionSummary = "Connect failed: ${root?.get("error")?.jsonPrimitive?.content ?: "invalid native reply"}"
                 }
@@ -1088,6 +1127,74 @@ class MainActivity : ComponentActivity() {
                 NativeBridge.decideAsk(handle, requestId, actionJson, reason)
             }
             refreshAsksSuspend(handle, false)
+        }
+    }
+
+    private fun toggleAudioMonitor() {
+        val next = !audioMonitorEnabled
+        audioMonitorEnabled = next
+        if (!next) {
+            audioMonitorPlayer.stopImmediately()
+        }
+        val handle = sessionHandle.get()
+        if (handle != 0L && NativeBridge.isLoaded) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                NativeBridge.setAudioMonitorEnabled(handle, next)
+            }
+        }
+    }
+
+    private fun startAudioPollLoop(handle: Long) {
+        audioPollJob?.cancel()
+        audioPollJob = lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive && sessionHandle.get() == handle) {
+                val frameBytes = NativeBridge.pollAudioEvent(handle, 400L) ?: continue
+                when (val frame = AudioFrameParser.parse(frameBytes)) {
+                    is AudioFrame.PlayPcm -> {
+                        if (isForegrounded.get()) {
+                            audioMonitorPlayer.enqueue(frame)
+                        }
+                    }
+                    AudioFrame.Flush -> audioMonitorPlayer.flush()
+                    is AudioFrame.Error -> {
+                        // Surface only on explicit taps; monitor errors stay non-intrusive.
+                    }
+                }
+            }
+        }
+    }
+
+    private fun playCasAudioClip(ref: MobileAudioRef) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) {
+            Toast.makeText(this, "Connect to a server first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        loadingAudioHash = ref.hash
+        lifecycleScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    NativeBridge.fetchCasAudio(handle, ref.hash, ref.label)
+                }
+                when (val frame = AudioFrameParser.parse(bytes)) {
+                    is AudioFrame.PlayPcm -> {
+                        speechPlayer.stopImmediately()
+                        audioMonitorPlayer.enqueue(frame)
+                    }
+                    is AudioFrame.Error -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Audio failed: ${frame.message}",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    AudioFrame.Flush -> audioMonitorPlayer.flush()
+                }
+            } finally {
+                if (loadingAudioHash == ref.hash) {
+                    loadingAudioHash = null
+                }
+            }
         }
     }
 }

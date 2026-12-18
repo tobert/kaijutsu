@@ -1,5 +1,6 @@
 package dev.kaijutsu.android.ui
 
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -13,12 +14,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.HeadsetOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -41,8 +46,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAskRow
+import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.TailscaleStatus
@@ -84,6 +91,9 @@ fun KaijutsuApp(
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
+    audioMonitorEnabled: Boolean = false,
+    isAudioPlaying: Boolean = false,
+    loadingAudioHash: String? = null,
     publicKeyOpenssh: String?,
     fingerprint: String?,
     unifiedPushEndpoint: String?,
@@ -103,6 +113,11 @@ fun KaijutsuApp(
     onDismissRotatedNotice: () -> Unit = {},
     onToggleSpeaker: () -> Unit,
     onStopSpeaking: () -> Unit,
+    onToggleAudioMonitor: () -> Unit = {},
+    onPlayAudioClip: (MobileAudioRef) -> Unit = {},
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap> = { _, _ ->
+        Result.failure(IllegalStateException("media loader unavailable"))
+    },
     onInterruptModelTurn: () -> Unit,
     onSelectContext: (MobileContextSummary) -> Unit,
     onRefreshContexts: () -> Unit,
@@ -157,6 +172,33 @@ fun KaijutsuApp(
                     TopAppBar(
                         title = { Text("Kaijutsu") },
                         actions = {
+                            FilterChip(
+                                selected = audioMonitorEnabled,
+                                onClick = onToggleAudioMonitor,
+                                label = {
+                                    Text(
+                                        text = when {
+                                            isAudioPlaying -> "Audio · live"
+                                            audioMonitorEnabled -> "Audio: on"
+                                            else -> "Audio: off"
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (audioMonitorEnabled || isAudioPlaying) {
+                                            Icons.Default.Headphones
+                                        } else {
+                                            Icons.Default.HeadsetOff
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                modifier = Modifier.padding(end = 4.dp),
+                            )
                             IconButton(onClick = { onShowPairingSheetChange(true) }) {
                                 Icon(Icons.Default.Settings, contentDescription = "Pairing and connection")
                             }
@@ -241,7 +283,8 @@ fun KaijutsuApp(
                             draftPhase = draftPhase,
                             detectedRotation = detectedRotation,
                             speakerEnabled = speakerEnabled,
-                            isSpeaking = isSpeaking,
+                            isSpeaking = isSpeaking || isAudioPlaying,
+                            loadingAudioHash = loadingAudioHash,
                             showContextSwitcher = false,
                             immersiveReading = false,
                             onExitImmersive = { immersiveReading = false },
@@ -258,6 +301,8 @@ fun KaijutsuApp(
                             onDismissRotatedNotice = onDismissRotatedNotice,
                             onToggleSpeaker = onToggleSpeaker,
                             onStopSpeaking = onStopSpeaking,
+                            onPlayAudioClip = onPlayAudioClip,
+                            onLoadVisualBitmap = onLoadVisualBitmap,
                             onInterruptModelTurn = onInterruptModelTurn,
                             modifier = Modifier
                                 .weight(1f)
@@ -275,7 +320,8 @@ fun KaijutsuApp(
                         draftPhase = draftPhase,
                         detectedRotation = detectedRotation,
                         speakerEnabled = speakerEnabled,
-                        isSpeaking = isSpeaking,
+                        isSpeaking = isSpeaking || isAudioPlaying,
+                        loadingAudioHash = loadingAudioHash,
                         showContextSwitcher = !isExpandedTablet,
                         immersiveReading = hideChrome,
                         onExitImmersive = { immersiveReading = false },
@@ -292,6 +338,8 @@ fun KaijutsuApp(
                         onDismissRotatedNotice = onDismissRotatedNotice,
                         onToggleSpeaker = onToggleSpeaker,
                         onStopSpeaking = onStopSpeaking,
+                        onPlayAudioClip = onPlayAudioClip,
+                        onLoadVisualBitmap = onLoadVisualBitmap,
                         onInterruptModelTurn = onInterruptModelTurn,
                         modifier = Modifier.weight(1f),
                     )

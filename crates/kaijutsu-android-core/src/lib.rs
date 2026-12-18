@@ -11,20 +11,32 @@
 //! - Fresh-only public assistant reply tracking for opt-in TTS
 //! - Content-free UnifiedPush (`ntfy`) payload parsing
 
+pub mod audio;
 pub mod draft;
 pub mod identity;
 #[cfg(feature = "jni")]
 pub mod jni_bridge;
+pub mod media;
 pub mod notify;
 pub mod projection;
 pub mod session;
 
+pub use audio::{
+    AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM, MobileAudioStatus,
+    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE, decode_audio_frame, decode_audio_to_pcm16,
+    encode_audio_frame, encode_error_frame,
+};
 pub use draft::{DraftPhase, LocalDraft};
 pub use identity::{KeypairMaterial, fingerprint_from_openssh_private, generate_ed25519_keypair};
+pub use media::{
+    MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR, encode_media_bytes_frame, encode_media_error_frame,
+    engrave_abc_to_svg, render_abc_to_png, render_svg_to_png,
+};
 pub use notify::{NOTIFY_PAYLOAD_VERSION, NotifyPayload, NotifyPriority, parse_notify_payload};
 pub use projection::{
-    FreshReplyTracker, MobileAskDetail, MobileAskOffer, MobileAskRow, MobileBlock,
-    MobileBlockTone, MobileContextSummary, MobileTranscriptProjector, is_public_assistant_block,
+    FreshReplyTracker, MobileAskDetail, MobileAskOffer, MobileAskRow, MobileAudioRef, MobileBlock,
+    MobileBlockTone, MobileContextSummary, MobileTranscriptProjector, MobileVisual,
+    extract_audio_refs, extract_visuals, is_public_assistant_block,
 };
 pub use session::{
     FreshReply, MobileAskAction, MobileConnectConfig, MobileConnectionState, MobileKjResult,

@@ -17,9 +17,36 @@ data class MobileConnectConfig(
     val username: String,
     @SerialName("private_key_openssh") val privateKeyOpenssh: String,
     @SerialName("known_hosts_path") val knownHostsPath: String? = null,
+    @SerialName("cas_cache_dir") val casCacheDir: String? = null,
     @SerialName("pinned_fingerprint") val pinnedFingerprint: String? = null,
     val insecure: Boolean = false,
 )
+
+@Serializable
+data class MobileAudioRef(
+    val hash: String,
+    val label: String,
+)
+
+@Serializable
+data class MobileVisual(
+    val kind: String,
+    val hash: String? = null,
+    val svg: String? = null,
+    val source: String? = null,
+    val title: String? = null,
+    val summary: String? = null,
+    val label: String? = null,
+    @SerialName("tune_count") val tuneCount: Int = 1,
+) {
+    val displayTitle: String
+        get() = summary ?: title ?: label ?: when (kind) {
+            "cas_image" -> "Image"
+            "svg" -> "SVG"
+            "abc_score" -> "Score"
+            else -> "Media"
+        }
+}
 
 @Serializable
 data class MobileSpan(
@@ -45,6 +72,8 @@ data class MobileBlock(
     @SerialName("fold_summary") val foldSummary: String? = null,
     val text: String,
     val spans: List<MobileSpan> = emptyList(),
+    @SerialName("audio_clips") val audioClips: List<MobileAudioRef> = emptyList(),
+    val visuals: List<MobileVisual> = emptyList(),
     @SerialName("input_source") val inputSource: String? = null,
     @SerialName("is_public_assistant_reply") val isPublicAssistantReply: Boolean = false,
     @SerialName("created_at_ms") val createdAtMs: Long = 0,

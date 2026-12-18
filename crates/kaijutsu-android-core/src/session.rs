@@ -21,6 +21,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::audio::{
+    AudioOutputEvent, MobileAudioController, MobileAudioStatus, spawn_monitor_loop,
+};
 use crate::projection::{
     FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
     MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
@@ -41,6 +44,9 @@ pub struct MobileConnectConfig {
     pub private_key_openssh: String,
     /// Optional app-private `known_hosts` path for TOFU verification.
     pub known_hosts_path: Option<String>,
+    /// Optional app-private directory for caching CAS media blobs (e.g. `cacheDir/cas`).
+    #[serde(default)]
+    pub cas_cache_dir: Option<String>,
     /// Optional pinned server `SHA256:...` fingerprint (takes precedence over
     /// `known_hosts_path` when set).
     pub pinned_fingerprint: Option<String>,
@@ -213,6 +219,15 @@ pub struct MobileSession {
     rt: tokio::runtime::Runtime,
     actor: ActorHandle,
     inner: Arc<Mutex<SessionInner>>,
+    audio: Arc<MobileAudioController>,
+    audio_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MobileSession {
+    fn drop(&mut self) {
+        self.audio.shutdown();
+        self.audio_task.abort();
+    }
 }
 
 impl MobileSession {
@@ -226,12 +241,23 @@ impl MobileSession {
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
         let instance = format!("android-{}", Uuid::now_v7());
-        let actor = spawn_actor_thread(ssh_config, None, instance, false)
+        let actor = spawn_actor_thread(ssh_config.clone(), None, instance, false)
             .map_err(|e| format!("failed to spawn rpc actor thread: {e}"))?;
+        let cas_cache_dir = config
+            .cas_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kaijutsu-android-cas"));
+        let audio = MobileAudioController::new(ssh_config, cas_cache_dir);
+        let audio_task = spawn_monitor_loop(rt.handle(), actor.clone(), audio.clone());
         Ok(Self {
             rt,
             actor,
             inner: Arc::new(Mutex::new(SessionInner::default())),
+            audio,
+            audio_task,
         })
     }
 
@@ -301,9 +327,50 @@ impl MobileSession {
 
     /// Park the SSH connection cleanly when Android backgrounds the app.
     pub fn suspend(&self) -> Result<(), String> {
+        self.audio.push_flush();
         self.rt
             .block_on(self.actor.suspend())
             .map_err(|e| e.to_string())
+    }
+
+    /// Arm or disarm live kernel audio cue monitoring (defaults to off).
+    pub fn set_audio_monitor_enabled(&self, enabled: bool) {
+        self.audio.set_enabled(enabled);
+    }
+
+    /// Snapshot live audio monitor state & counters.
+    pub fn audio_monitor_status(&self) -> MobileAudioStatus {
+        self.audio.status()
+    }
+
+    /// Wait up to `timeout_ms` for the next decoded audio event (`PlayPcm` or `Flush`).
+    pub fn poll_audio_event(&self, timeout_ms: u64) -> Option<AudioOutputEvent> {
+        self.audio.poll_event(timeout_ms)
+    }
+
+    /// Fetch and decode a CAS audio clip on demand (works even when live monitor is off).
+    pub fn fetch_cas_audio(
+        &self,
+        hash: &str,
+        label: Option<&str>,
+    ) -> Result<AudioOutputEvent, String> {
+        let audio = self.audio.clone();
+        let hash = hash.to_string();
+        let label = label.map(ToString::to_string);
+        self.rt
+            .block_on(async move { audio.fetch_cas_audio(&hash, label.as_deref()).await })
+    }
+
+    /// Fetch raw CAS bytes (e.g. PNG/JPEG/WebP image blobs) using the shared
+    /// lazy SFTP `CasResolver` and app-private cache.
+    pub fn fetch_cas_bytes(&self, hash_str: &str) -> Result<Vec<u8>, String> {
+        let hash: kaijutsu_cas::ContentHash = hash_str
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid CAS hash '{hash_str}': {e}"))?;
+        let audio = self.audio.clone();
+        self.rt
+            .block_on(async move { audio.resolve_cas_bytes(&hash).await })
     }
 
     /// Resume a suspended actor (or cancel cooldown) when Android foregrounds.

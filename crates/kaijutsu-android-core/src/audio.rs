@@ -1,0 +1,934 @@
+//! Pocket audio cue monitor & CAS clip decoder for Android.
+//!
+//! Subscribes to the kernel's `RenderCue` feed on the existing `ActorHandle`
+//! (no `attachAudioNode` or `audio/<host>` identity required — passive listener
+//! only), resolves CAS audio blobs lazily over SFTP into app-private storage,
+//! enforces `docs/time.md` staleness/flush contracts, and decodes WAV/OGG media
+//! into normalized 48 kHz stereo `i16` PCM frames for Android's `AudioTrack`.
+
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use kaijutsu_audio::{
+    CLIP_MIME, Clip, CuePayload, PREPARE_MIME, REF_STALE_MAX, RENDER_FLUSH_MIME, RenderCue,
+    StampAge, stamp_age,
+};
+use kaijutsu_cas::{CasConfig, ContentHash, FileStore};
+use kaijutsu_client::{
+    ActorHandle, CasResolver, ServerEvent, SftpClient, SftpError, SshConfig,
+};
+use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+
+/// Normalized output sample rate delivered to Android's `AudioTrack`.
+pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
+/// Normalized output channel count (stereo interleaved `i16` little-endian).
+pub const OUTPUT_CHANNELS: u16 = 2;
+
+/// Binary frame tag for an error reply over `jbyteArray`.
+pub const FRAME_ERROR: u8 = 0;
+/// Binary frame tag for [`AudioOutputEvent::PlayPcm`].
+pub const FRAME_PLAY_PCM: u8 = 1;
+/// Binary frame tag for [`AudioOutputEvent::Flush`].
+pub const FRAME_FLUSH: u8 = 2;
+
+/// Max lateness past a backdated deadline before a stamped CAS cue drops loud.
+/// Matches `kaijutsu_audio_runtime::audio_sched::GRACE`.
+pub const GRACE: Duration = Duration::from_millis(100);
+
+/// Per-object SFTP fetch timeout (recovers dead idle sockets after network changes).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard upper bound on decoded clip duration (prevents OOM on malformed blobs).
+const MAX_DECODED_SECONDS: usize = 180;
+
+/// Max queued audio output events waiting for Android to drain.
+const MAX_QUEUED_EVENTS: usize = 16;
+
+/// Decoded 48 kHz stereo `i16` little-endian PCM clip ready for Android `AudioTrack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm16_le: Vec<u8>,
+}
+
+/// Event emitted from Rust to Android's `AudioMonitorPlayer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioOutputEvent {
+    PlayPcm {
+        delay_ms: u64,
+        sample_rate: u32,
+        channels: u16,
+        label: String,
+        pcm16_le: Vec<u8>,
+    },
+    Flush,
+}
+
+/// Serializable monitor status snapshot for Android UI / diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAudioStatus {
+    pub enabled: bool,
+    pub cues_played: u64,
+    pub cues_dropped_late: u64,
+    pub last_label: Option<String>,
+    pub last_error: Option<String>,
+}
+
+// ── Binary framing across JNI (`jbyteArray`) ─────────────────────────────
+
+/// Encode an error string for JNI `jbyteArray` entrypoints (`tag = 0`).
+pub fn encode_error_frame(msg: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + msg.len());
+    out.push(FRAME_ERROR);
+    out.extend_from_slice(msg.as_bytes());
+    out
+}
+
+/// Encode an [`AudioOutputEvent`] into a compact big-endian header + raw PCM
+/// payload suitable for direct JNI `jbyteArray` transfer (no base64/JSON).
+///
+/// Layout:
+/// - `Flush`: `[2]`
+/// - `PlayPcm`:
+///   - `[0]`: `1`
+///   - `[1..9]`: `delay_ms` (`u64` BE)
+///   - `[9..13]`: `sample_rate` (`u32` BE)
+///   - `[13..15]`: `channels` (`u16` BE)
+///   - `[15..17]`: `label_len` (`u16` BE)
+///   - `[17..17+label_len]`: UTF-8 label bytes
+///   - `[17+label_len..]`: little-endian signed 16-bit interleaved PCM samples
+pub fn encode_audio_frame(event: &AudioOutputEvent) -> Vec<u8> {
+    match event {
+        AudioOutputEvent::Flush => vec![FRAME_FLUSH],
+        AudioOutputEvent::PlayPcm {
+            delay_ms,
+            sample_rate,
+            channels,
+            label,
+            pcm16_le,
+        } => {
+            let label_bytes = label.as_bytes();
+            let label_len = label_bytes.len().min(u16::MAX as usize);
+            let mut out = Vec::with_capacity(17 + label_len + pcm16_le.len());
+            out.push(FRAME_PLAY_PCM);
+            out.extend_from_slice(&delay_ms.to_be_bytes());
+            out.extend_from_slice(&sample_rate.to_be_bytes());
+            out.extend_from_slice(&channels.to_be_bytes());
+            out.extend_from_slice(&(label_len as u16).to_be_bytes());
+            out.extend_from_slice(&label_bytes[..label_len]);
+            out.extend_from_slice(pcm16_le);
+            out
+        }
+    }
+}
+
+/// Inverse of [`encode_audio_frame`], used in tests to verify wire framing.
+pub fn decode_audio_frame(frame: &[u8]) -> Result<AudioOutputEvent, String> {
+    let Some(&tag) = frame.first() else {
+        return Err("empty audio frame".into());
+    };
+    match tag {
+        FRAME_FLUSH => Ok(AudioOutputEvent::Flush),
+        FRAME_PLAY_PCM => {
+            if frame.len() < 17 {
+                return Err(format!("truncated PlayPcm header ({} bytes)", frame.len()));
+            }
+            let delay_ms = u64::from_be_bytes(frame[1..9].try_into().unwrap());
+            let sample_rate = u32::from_be_bytes(frame[9..13].try_into().unwrap());
+            let channels = u16::from_be_bytes(frame[13..15].try_into().unwrap());
+            let label_len = u16::from_be_bytes(frame[15..17].try_into().unwrap()) as usize;
+            if frame.len() < 17 + label_len {
+                return Err("truncated PlayPcm label".into());
+            }
+            let label = String::from_utf8(frame[17..17 + label_len].to_vec())
+                .map_err(|e| format!("invalid UTF-8 audio label: {e}"))?;
+            let pcm16_le = frame[17 + label_len..].to_vec();
+            Ok(AudioOutputEvent::PlayPcm {
+                delay_ms,
+                sample_rate,
+                channels,
+                label,
+                pcm16_le,
+            })
+        }
+        other => Err(format!("unknown audio frame tag {other}")),
+    }
+}
+
+// ── Deadline / staleness math (matches `kaijutsu-audio-runtime::audio_sched`) ──
+
+/// Re-anchor `lead` against how old a stamped cue is on receipt.
+/// Returns `None` if the cue is already stale beyond [`REF_STALE_MAX`].
+pub fn backdated_lead(lead: Duration, epoch_ns: u64, now_epoch_ns: u64) -> Option<Duration> {
+    let StampAge::Age(age) = stamp_age(epoch_ns, now_epoch_ns) else {
+        return Some(lead);
+    };
+    let deficit = age.saturating_sub(lead);
+    if deficit > REF_STALE_MAX {
+        return None;
+    }
+    Some(lead.saturating_sub(age))
+}
+
+/// Anchor [`backdated_lead`] into the local monotonic `Instant` domain.
+pub fn effective_deadline(
+    now: Instant,
+    lead: Duration,
+    epoch_ns: u64,
+    now_epoch_ns: u64,
+) -> Option<Instant> {
+    backdated_lead(lead, epoch_ns, now_epoch_ns).map(|d| now + d)
+}
+
+/// Stamped (`epoch_ns != 0`) CAS cues drop past `deadline + GRACE`; unstamped
+/// cues (`kj play`) always fire.
+pub fn should_fire_at(deadline: Instant, stamped: bool, now: Instant) -> bool {
+    if !stamped {
+        return true;
+    }
+    now.saturating_duration_since(deadline) <= GRACE
+}
+
+fn db_to_linear(gain_db: f64) -> f32 {
+    10f64.powf(gain_db / 20.0) as f32
+}
+
+// ── Pure-Rust WAV/OGG decoder -> 48 kHz stereo i16 LE ────────────────────
+
+/// Decode audio bytes (`audio/wav`, `audio/ogg`, etc.) into normalized 48 kHz
+/// stereo 16-bit signed little-endian PCM, applying optional trim and gain.
+pub fn decode_audio_to_pcm16(
+    bytes: &[u8],
+    mime: &str,
+    src_offset: Option<Duration>,
+    src_len: Option<Duration>,
+    gain_db: f64,
+) -> Result<DecodedAudio, String> {
+    if bytes.is_empty() {
+        return Err("empty audio payload".into());
+    }
+
+    let mut hint = Hint::new();
+    match mime.to_ascii_lowercase().as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" => {
+            hint.with_extension("wav");
+        }
+        "audio/ogg" | "audio/vorbis" | "application/ogg" => {
+            hint.with_extension("ogg");
+        }
+        _ => {
+            if !mime.is_empty() {
+                hint.mime_type(mime);
+            }
+        }
+    }
+
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("audio probe failed ({mime}): {e}"))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| format!("no audio track in {mime} payload"))?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let src_rate = codec_params.sample_rate.unwrap_or(OUTPUT_SAMPLE_RATE);
+    if src_rate == 0 {
+        return Err("audio track has 0 Hz sample rate".into());
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("audio decoder init failed ({mime}): {e}"))?;
+
+    let max_src_frames = MAX_DECODED_SECONDS.saturating_mul(src_rate as usize);
+    let mut stereo_src: Vec<(f32, f32)> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => return Err(format!("audio demux error: {e}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("audio decode error: {e}")),
+        };
+
+        let spec = *decoded.spec();
+        let ch = spec.channels.count();
+        if ch == 0 {
+            continue;
+        }
+        let frames = decoded.frames();
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.capacity() < frames * ch {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let samples = buf.samples();
+        let remaining = max_src_frames.saturating_sub(stereo_src.len());
+        let take_frames = frames.min(remaining);
+        stereo_src.reserve(take_frames);
+        for f in 0..take_frames {
+            let base = f * ch;
+            let left = samples[base];
+            let right = if ch > 1 { samples[base + 1] } else { left };
+            stereo_src.push((left, right));
+        }
+        if stereo_src.len() >= max_src_frames {
+            break;
+        }
+    }
+
+    if stereo_src.is_empty() {
+        return Err("decoded audio contained 0 samples".into());
+    }
+
+    // Apply clip source trim (`src_offset` + `src_len`) in source frames.
+    let start_frame = src_offset
+        .map(|d| (d.as_secs_f64() * src_rate as f64).round() as usize)
+        .unwrap_or(0)
+        .min(stereo_src.len());
+    let end_frame = src_len
+        .map(|d| {
+            start_frame
+                .saturating_add((d.as_secs_f64() * src_rate as f64).round() as usize)
+                .min(stereo_src.len())
+        })
+        .unwrap_or(stereo_src.len());
+    let trimmed = &stereo_src[start_frame..end_frame];
+    if trimmed.is_empty() {
+        return Err("audio clip trim range produced 0 samples".into());
+    }
+
+    // Linear resample to OUTPUT_SAMPLE_RATE (48 kHz) stereo and apply gain.
+    let gain = if gain_db.abs() > 1e-6 {
+        db_to_linear(gain_db)
+    } else {
+        1.0
+    };
+
+    let out_frames = if src_rate == OUTPUT_SAMPLE_RATE {
+        trimmed.len()
+    } else {
+        ((trimmed.len() as f64 * OUTPUT_SAMPLE_RATE as f64) / src_rate as f64).ceil() as usize
+    };
+    let mut pcm16_le = Vec::with_capacity(out_frames * 4);
+    let ratio = src_rate as f64 / OUTPUT_SAMPLE_RATE as f64;
+
+    for i in 0..out_frames {
+        let (l, r) = if src_rate == OUTPUT_SAMPLE_RATE {
+            trimmed[i]
+        } else {
+            let pos = i as f64 * ratio;
+            let idx = (pos.floor() as usize).min(trimmed.len() - 1);
+            let next = (idx + 1).min(trimmed.len() - 1);
+            let frac = (pos - idx as f64) as f32;
+            let (l0, r0) = trimmed[idx];
+            let (l1, r1) = trimmed[next];
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        };
+        let l_i16 = ((l * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let r_i16 = ((r * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        pcm16_le.extend_from_slice(&l_i16.to_le_bytes());
+        pcm16_le.extend_from_slice(&r_i16.to_le_bytes());
+    }
+
+    Ok(DecodedAudio {
+        sample_rate: OUTPUT_SAMPLE_RATE,
+        channels: OUTPUT_CHANNELS,
+        pcm16_le,
+    })
+}
+
+// ── Shared CAS resolver + MobileAudioController ──────────────────────────
+
+struct AudioQueueState {
+    queue: VecDeque<AudioOutputEvent>,
+    closed: bool,
+    last_label: Option<String>,
+    last_error: Option<String>,
+}
+
+/// Shared audio monitor controller owned by [`crate::session::MobileSession`].
+pub struct MobileAudioController {
+    enabled: AtomicBool,
+    cues_played: AtomicU64,
+    cues_dropped_late: AtomicU64,
+    state: Mutex<AudioQueueState>,
+    condvar: Condvar,
+    ssh_config: SshConfig,
+    cas_cache_dir: PathBuf,
+    resolver: Arc<AsyncMutex<Option<Arc<CasResolver<SftpClient>>>>>,
+}
+
+impl MobileAudioController {
+    pub fn new(ssh_config: SshConfig, cas_cache_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: AtomicBool::new(false),
+            cues_played: AtomicU64::new(0),
+            cues_dropped_late: AtomicU64::new(0),
+            state: Mutex::new(AudioQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+                last_label: None,
+                last_error: None,
+            }),
+            condvar: Condvar::new(),
+            ssh_config,
+            cas_cache_dir,
+            resolver: Arc::new(AsyncMutex::new(None)),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Arm or disarm live kernel cue monitoring. Disarming flushes any pending
+    /// monitor audio immediately.
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if prev && !enabled {
+            self.push_flush();
+        }
+    }
+
+    pub fn status(&self) -> MobileAudioStatus {
+        let st = self.state.lock();
+        MobileAudioStatus {
+            enabled: self.is_enabled(),
+            cues_played: self.cues_played.load(Ordering::Relaxed),
+            cues_dropped_late: self.cues_dropped_late.load(Ordering::Relaxed),
+            last_label: st.last_label.clone(),
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    /// Enqueue a `Flush` event, discarding any older unplayed `PlayPcm` entries.
+    pub fn push_flush(&self) {
+        let mut st = self.state.lock();
+        if st.closed {
+            return;
+        }
+        st.queue.clear();
+        st.queue.push_back(AudioOutputEvent::Flush);
+        self.condvar.notify_one();
+    }
+
+    /// Enqueue a decoded `PlayPcm` event for Android to play.
+    pub fn push_play(&self, delay_ms: u64, label: String, decoded: DecodedAudio) {
+        let mut st = self.state.lock();
+        if st.closed {
+            return;
+        }
+        while st.queue.len() >= MAX_QUEUED_EVENTS {
+            st.queue.pop_front();
+        }
+        st.last_label = Some(label.clone());
+        st.last_error = None;
+        self.cues_played.fetch_add(1, Ordering::Relaxed);
+        st.queue.push_back(AudioOutputEvent::PlayPcm {
+            delay_ms,
+            sample_rate: decoded.sample_rate,
+            channels: decoded.channels,
+            label,
+            pcm16_le: decoded.pcm16_le,
+        });
+        self.condvar.notify_one();
+    }
+
+    pub fn record_error(&self, err: String) {
+        self.state.lock().last_error = Some(err);
+    }
+
+    pub fn record_dropped_late(&self) {
+        self.cues_dropped_late.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Block up to `timeout_ms` waiting for the next audio event.
+    /// Returns `None` on timeout or after shutdown.
+    pub fn poll_event(&self, timeout_ms: u64) -> Option<AudioOutputEvent> {
+        let mut st = self.state.lock();
+        if let Some(ev) = st.queue.pop_front() {
+            return Some(ev);
+        }
+        if st.closed || timeout_ms == 0 {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Some(ev) = st.queue.pop_front() {
+                return Some(ev);
+            }
+            if st.closed {
+                return None;
+            }
+            if self.condvar.wait_until(&mut st, deadline).timed_out() {
+                return st.queue.pop_front();
+            }
+        }
+    }
+
+    /// Wake any blocked poller and close the queue on session teardown.
+    pub fn shutdown(&self) {
+        self.enabled.store(false, Ordering::Release);
+        let mut st = self.state.lock();
+        st.closed = true;
+        st.queue.clear();
+        self.condvar.notify_all();
+    }
+
+    /// Drop any cached SFTP transport so the next resolve dials fresh (called on
+    /// network handoff / reconnect).
+    pub async fn reset_sftp_transport(&self) {
+        let mut guard = self.resolver.lock().await;
+        *guard = None;
+    }
+
+    /// Resolve a CAS hash from app-private cache or over SFTP (single-flight +
+    /// single redial on stale transport).
+    pub async fn resolve_cas_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, String> {
+        let mut redialed = false;
+        loop {
+            let resolver = self
+                .get_or_connect_resolver()
+                .await
+                .map_err(|e| format!("CAS SFTP connect failed: {e}"))?;
+            let started = Instant::now();
+            let outcome = match tokio::time::timeout(FETCH_TIMEOUT, resolver.resolve(hash)).await {
+                Ok(inner) => inner,
+                Err(_) => Err(SftpError::Protocol(format!(
+                    "CAS resolve timed out after {FETCH_TIMEOUT:?}"
+                ))),
+            };
+            match outcome {
+                Ok((bytes, source)) => {
+                    info!(
+                        "android CAS resolved ({}) {} bytes in {}ms",
+                        source.label(),
+                        bytes.len(),
+                        started.elapsed().as_millis()
+                    );
+                    return Ok(bytes);
+                }
+                Err(e) => {
+                    let transport = matches!(e, SftpError::Ssh(_) | SftpError::Protocol(_));
+                    if transport {
+                        let mut guard = self.resolver.lock().await;
+                        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &resolver)) {
+                            *guard = None;
+                        }
+                    }
+                    if transport && !redialed {
+                        redialed = true;
+                        info!("android SFTP transport stale; redialing");
+                        continue;
+                    }
+                    return Err(e.to_string());
+                }
+            }
+        }
+    }
+
+    async fn get_or_connect_resolver(&self) -> Result<Arc<CasResolver<SftpClient>>, SftpError> {
+        let mut guard = self.resolver.lock().await;
+        if guard.is_none() {
+            let _ = std::fs::create_dir_all(&self.cas_cache_dir);
+            let sftp = SftpClient::connect(self.ssh_config.clone()).await?;
+            let store = FileStore::new(CasConfig {
+                base_path: self.cas_cache_dir.clone(),
+                store_metadata: false,
+                read_only: false,
+            });
+            *guard = Some(Arc::new(CasResolver::new(store, sftp)));
+        }
+        Ok(guard.as_ref().expect("resolver initialized").clone())
+    }
+
+    /// Explicitly fetch and decode a CAS audio object for tap-to-play in chat.
+    /// Works regardless of whether live cue monitoring is armed.
+    pub async fn fetch_cas_audio(&self, hash_str: &str, label: Option<&str>) -> Result<AudioOutputEvent, String> {
+        let hash: ContentHash = hash_str
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid CAS hash '{hash_str}': {e}"))?;
+        let bytes = self.resolve_cas_bytes(&hash).await?;
+        let mime = sniff_audio_mime(&bytes).to_string();
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_audio_to_pcm16(&bytes, &mime, None, None, 0.0)
+        })
+        .await
+        .map_err(|e| format!("audio decode task panicked: {e}"))??;
+        let display = label
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| hash_str.chars().take(8).collect());
+        Ok(AudioOutputEvent::PlayPcm {
+            delay_ms: 0,
+            sample_rate: decoded.sample_rate,
+            channels: decoded.channels,
+            label: display,
+            pcm16_le: decoded.pcm16_le,
+        })
+    }
+}
+
+/// Detect WAV/OGG MIME from magic bytes for untyped CAS hash fetches.
+pub fn sniff_audio_mime(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        "audio/ogg"
+    } else {
+        "audio/wav"
+    }
+}
+
+/// Spawn the background render-cue listener task on the session's Tokio runtime.
+pub fn spawn_monitor_loop(
+    rt: &tokio::runtime::Handle,
+    actor: ActorHandle,
+    controller: Arc<MobileAudioController>,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn(async move {
+        let mut events = actor.subscribe_events();
+        let clock = actor.clock_handle();
+        loop {
+            match events.recv().await {
+                Ok(ServerEvent::RenderCue { cue, .. }) => {
+                    if !controller.is_enabled() {
+                        continue;
+                    }
+                    handle_render_cue(cue, clock.now_ns(), controller.clone());
+                }
+                Ok(ServerEvent::Reconnected) => {
+                    let ctrl = controller.clone();
+                    tokio::spawn(async move {
+                        ctrl.reset_sftp_transport().await;
+                    });
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!("android audio monitor lagged by {skipped} events");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn handle_render_cue(
+    cue: RenderCue,
+    now_epoch_ns: u64,
+    controller: Arc<MobileAudioController>,
+) {
+    let now = Instant::now();
+
+    if cue.mime == RENDER_FLUSH_MIME {
+        controller.push_flush();
+        return;
+    }
+
+    if cue.mime == PREPARE_MIME {
+        if let CuePayload::Cas(hash) = cue.payload {
+            tokio::spawn(async move {
+                if let Err(e) = controller.resolve_cas_bytes(&hash).await {
+                    warn!("android prepare warm failed ({hash}): {e}");
+                }
+            });
+        }
+        return;
+    }
+
+    if cue.mime == CLIP_MIME {
+        let stamped = cue.epoch_ns != 0;
+        let Some(deadline) = effective_deadline(now, cue.lead, cue.epoch_ns, now_epoch_ns) else {
+            controller.record_dropped_late();
+            return;
+        };
+        tokio::spawn(async move {
+            resolve_and_play_clip(cue.payload, deadline, stamped, controller).await;
+        });
+        return;
+    }
+
+    if !cue.mime.starts_with("audio/") {
+        return;
+    }
+
+    let stamped = cue.epoch_ns != 0;
+    let play_now_fast = cue.lead.is_zero() && !stamped;
+    let deadline = if play_now_fast {
+        now
+    } else {
+        match effective_deadline(now, cue.lead, cue.epoch_ns, now_epoch_ns) {
+            Some(d) => d,
+            None => {
+                controller.record_dropped_late();
+                return;
+            }
+        }
+    };
+
+    tokio::spawn(async move {
+        let (bytes, label) = match cue.payload {
+            CuePayload::Inline(b) => (b, cue.mime.clone()),
+            CuePayload::Cas(hash) => match controller.resolve_cas_bytes(&hash).await {
+                Ok(b) => (b, format!("cas:{}", &hash.to_string()[..8])),
+                Err(e) => {
+                    controller.record_error(format!("CAS audio fetch failed: {e}"));
+                    warn!("android CAS audio cue fetch failed ({hash}): {e}");
+                    return;
+                }
+            },
+        };
+        if !controller.is_enabled() {
+            return;
+        }
+        if !should_fire_at(deadline, stamped, Instant::now()) {
+            controller.record_dropped_late();
+            return;
+        }
+        let mime = cue.mime;
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_audio_to_pcm16(&bytes, &mime, None, None, 0.0)
+        })
+        .await;
+        match decoded {
+            Ok(Ok(pcm)) => {
+                if !controller.is_enabled() {
+                    return;
+                }
+                let now_after = Instant::now();
+                if !should_fire_at(deadline, stamped, now_after) {
+                    controller.record_dropped_late();
+                    return;
+                }
+                let delay_ms = deadline.saturating_duration_since(now_after).as_millis() as u64;
+                controller.push_play(delay_ms, label, pcm);
+            }
+            Ok(Err(e)) => {
+                controller.record_error(e.clone());
+                warn!("android audio cue decode failed: {e}");
+            }
+            Err(e) => {
+                controller.record_error(format!("decode panicked: {e}"));
+            }
+        }
+    });
+}
+
+async fn resolve_and_play_clip(
+    payload: CuePayload,
+    deadline: Instant,
+    stamped: bool,
+    controller: Arc<MobileAudioController>,
+) {
+    let json_bytes = match payload {
+        CuePayload::Inline(b) => b,
+        CuePayload::Cas(hash) => match controller.resolve_cas_bytes(&hash).await {
+            Ok(b) => b,
+            Err(e) => {
+                controller.record_error(format!("clip record fetch failed: {e}"));
+                return;
+            }
+        },
+    };
+    let Ok(json_str) = std::str::from_utf8(&json_bytes) else {
+        controller.record_error("clip record was not UTF-8".into());
+        return;
+    };
+    let clip = match Clip::parse(json_str) {
+        Ok(c) => c,
+        Err(e) => {
+            controller.record_error(format!("invalid clip record: {e}"));
+            return;
+        }
+    };
+    let bytes = match controller.resolve_cas_bytes(&clip.media).await {
+        Ok(b) => b,
+        Err(e) => {
+            controller.record_error(format!("clip media fetch failed: {e}"));
+            return;
+        }
+    };
+    if !controller.is_enabled() {
+        return;
+    }
+    if !should_fire_at(deadline, stamped, Instant::now()) {
+        controller.record_dropped_late();
+        return;
+    }
+    let src_offset = (clip.src_offset_ms != 0).then(|| Duration::from_millis(clip.src_offset_ms));
+    let src_len = clip.src_len_ms.map(Duration::from_millis);
+    let gain_db = clip.gain_db;
+    let mime = clip.mime;
+    let label = format!("clip:{}", &clip.media.to_string()[..8]);
+
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_audio_to_pcm16(&bytes, &mime, src_offset, src_len, gain_db)
+    })
+    .await;
+    match decoded {
+        Ok(Ok(pcm)) => {
+            if !controller.is_enabled() {
+                return;
+            }
+            let now_after = Instant::now();
+            if !should_fire_at(deadline, stamped, now_after) {
+                controller.record_dropped_late();
+                return;
+            }
+            let delay_ms = deadline.saturating_duration_since(now_after).as_millis() as u64;
+            controller.push_play(delay_ms, label, pcm);
+        }
+        Ok(Err(e)) => {
+            controller.record_error(e.clone());
+            warn!("android clip decode failed: {e}");
+        }
+        Err(e) => {
+            controller.record_error(format!("clip decode panicked: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Synthesize a valid mono 16-bit PCM WAV file for testing.
+    pub(crate) fn synth_mono_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+        out.extend_from_slice(&1u16.to_le_bytes()); // 1 channel
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        out.extend_from_slice(&2u16.to_le_bytes()); // block align
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_16khz_mono_wav_to_48khz_stereo_with_trim_and_gain() {
+        // 1600 samples at 16 kHz = 100 ms of steady half-scale signal.
+        let samples = vec![16384i16; 1600];
+        let wav = synth_mono_wav(16_000, &samples);
+
+        let full = decode_audio_to_pcm16(&wav, "audio/wav", None, None, 0.0).expect("decode full");
+        assert_eq!(full.sample_rate, OUTPUT_SAMPLE_RATE);
+        assert_eq!(full.channels, 2);
+        // 100 ms @ 48 kHz = 4800 frames * 4 bytes/frame = 19200 bytes.
+        assert_eq!(full.pcm16_le.len(), 4800 * 4);
+        let first_l = i16::from_le_bytes([full.pcm16_le[0], full.pcm16_le[1]]);
+        let first_r = i16::from_le_bytes([full.pcm16_le[2], full.pcm16_le[3]]);
+        assert_eq!(first_l, first_r);
+        assert!((first_l - 16384).abs() <= 4, "expected ~16384, got {first_l}");
+
+        // Trim to 50 ms and apply -6 dB gain (~half amplitude).
+        let trimmed = decode_audio_to_pcm16(
+            &wav,
+            "audio/wav",
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_millis(50)),
+            -6.0206,
+        )
+        .expect("decode trimmed");
+        assert_eq!(trimmed.pcm16_le.len(), 2400 * 4);
+        let att_l = i16::from_le_bytes([trimmed.pcm16_le[0], trimmed.pcm16_le[1]]);
+        assert!((att_l - 8192).abs() <= 20, "expected ~8192 at -6 dB, got {att_l}");
+    }
+
+    #[test]
+    fn binary_frame_roundtrips_play_and_flush() {
+        let play = AudioOutputEvent::PlayPcm {
+            delay_ms: 42,
+            sample_rate: 48_000,
+            channels: 2,
+            label: "clip:abcdef12".into(),
+            pcm16_le: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let encoded = encode_audio_frame(&play);
+        assert_eq!(decode_audio_frame(&encoded).unwrap(), play);
+
+        let flush_bytes = encode_audio_frame(&AudioOutputEvent::Flush);
+        assert_eq!(flush_bytes, vec![FRAME_FLUSH]);
+        assert_eq!(
+            decode_audio_frame(&flush_bytes).unwrap(),
+            AudioOutputEvent::Flush
+        );
+    }
+
+    #[test]
+    fn stale_stamped_cue_is_rejected_and_unstamped_passes() {
+        let now_ns = 10_000_000_000u64;
+        // Unstamped cue honors lead verbatim.
+        assert_eq!(
+            backdated_lead(Duration::from_millis(250), 0, now_ns),
+            Some(Duration::from_millis(250))
+        );
+        // Slightly aged cue subtracts age from lead.
+        assert_eq!(
+            backdated_lead(Duration::from_millis(250), now_ns - 100_000_000, now_ns),
+            Some(Duration::from_millis(150))
+        );
+        // Cue aged way past REF_STALE_MAX drops loudly.
+        let way_old = now_ns.saturating_sub((REF_STALE_MAX + Duration::from_secs(1)).as_nanos() as u64);
+        assert_eq!(backdated_lead(Duration::from_millis(50), way_old, now_ns), None);
+
+        let now = Instant::now();
+        assert!(should_fire_at(now - Duration::from_millis(50), true, now));
+        assert!(!should_fire_at(now - Duration::from_millis(250), true, now));
+        // Unstamped always fires.
+        assert!(should_fire_at(now - Duration::from_secs(5), false, now));
+    }
+}

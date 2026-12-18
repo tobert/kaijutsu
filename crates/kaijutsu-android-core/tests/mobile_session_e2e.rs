@@ -2,10 +2,36 @@
 //! `kaijutsu-server` over real SSH + Cap'n Proto RPC.
 
 use kaijutsu_android_core::{
-    MobileConnectConfig, MobileConnectionState, MobileSession, generate_ed25519_keypair,
+    AudioOutputEvent, MobileConnectConfig, MobileConnectionState, MobileSession, OUTPUT_CHANNELS,
+    OUTPUT_SAMPLE_RATE, generate_ed25519_keypair,
 };
+use kaijutsu_audio::{CuePayload, RENDER_FLUSH_MIME, RenderCue};
+use kaijutsu_cas::ContentStore;
+use kaijutsu_kernel::BlockFlow;
 use kaijutsu_server::{AuthDb, SshServer, SshServerConfig};
 use russh::keys::PublicKey;
+
+fn synth_mono_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
 
 /// Stand up an ephemeral kernel with a freshly generated phone keypair
 /// registered in `auth.db`, then verify:
@@ -72,6 +98,7 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
         username: "amy".into(),
         private_key_openssh: phone_kp.private_key_openssh,
         known_hosts_path: Some(known_hosts_path.display().to_string()),
+        cas_cache_dir: Some(temp.path().join("cas-cache").display().to_string()),
         pinned_fingerprint: None,
         insecure: false,
     })
@@ -127,4 +154,171 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
         matches!(resumed, MobileConnectionState::Connected { .. }),
         "expected Connected after resume, got {resumed:?}"
     );
+}
+
+#[test]
+fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let auth_path = temp.path().join("auth.db");
+    let known_hosts_path = temp.path().join("app-private/known_hosts");
+    let cas_cache_dir = temp.path().join("app-private/cas");
+
+    let phone_kp = generate_ed25519_keypair("pixel11-audio-test").expect("generate keypair");
+    let phone_pub = PublicKey::from_openssh(&phone_kp.public_key_openssh).expect("parse pubkey");
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let auth_path_srv = auth_path.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
+            let amy_id = kaijutsu_kernel::KernelDb::open(&db_path)
+                .unwrap()
+                .get_character_by_name("amy")
+                .unwrap()
+                .expect("amy root character")
+                .principal_id;
+
+            let auth = AuthDb::open(&auth_path_srv).unwrap();
+            auth.add_key(amy_id, &phone_pub, Some("pixel11-audio-test"))
+                .unwrap();
+            drop(auth);
+            config.auth_db_path = Some(auth_path_srv);
+
+            let (k_tx, k_rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_local(async move {
+                let _ = SshServer::new(config)
+                    .run_on_listener_with_kernel_sink(listener, k_tx)
+                    .await;
+            });
+            let kernel = k_rx.await.unwrap();
+            ready_tx.send((addr, kernel)).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+
+    let (addr, kernel) = ready_rx.recv().expect("server addr + kernel");
+    let session = MobileSession::connect(MobileConnectConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: "amy".into(),
+        private_key_openssh: phone_kp.private_key_openssh,
+        known_hosts_path: Some(known_hosts_path.display().to_string()),
+        cas_cache_dir: Some(cas_cache_dir.display().to_string()),
+        pinned_fingerprint: None,
+        insecure: false,
+    })
+    .expect("spawn MobileSession");
+
+    let state = session.wait_connected(10_000).expect("connect");
+    assert!(matches!(state, MobileConnectionState::Connected { .. }));
+
+    let contexts = session.list_contexts().expect("list_contexts");
+    let root_id = kaijutsu_types::ContextId::parse(&contexts[0].context_id).unwrap();
+
+    // 1. Store a 16 kHz mono WAV clip (50 ms = 800 samples) in kernel CAS.
+    let wav = synth_mono_wav(16_000, &vec![12_000i16; 800]);
+    let cas_hash = kernel.kernel.cas().store(&wav, "audio/wav").expect("store wav in CAS");
+
+    // 2. While monitor is OFF (default), RenderCues are ignored.
+    assert!(!session.audio_monitor_status().enabled);
+    kernel.kernel.block_flows().publish(BlockFlow::RenderCue {
+        context_id: root_id,
+        cue: RenderCue::now_inline("audio/wav", wav.clone()),
+    });
+    assert!(
+        session.poll_audio_event(250).is_none(),
+        "disabled audio monitor must not emit cues"
+    );
+
+    // 3. Explicit tap-to-play CAS fetch works even while live monitor is OFF!
+    let fetched = session
+        .fetch_cas_audio(&cas_hash.to_string(), Some("Audio · 0.05 s"))
+        .expect("fetch_cas_audio over SFTP");
+    match fetched {
+        AudioOutputEvent::PlayPcm {
+            delay_ms,
+            sample_rate,
+            channels,
+            label,
+            pcm16_le,
+        } => {
+            assert_eq!(delay_ms, 0);
+            assert_eq!(sample_rate, OUTPUT_SAMPLE_RATE);
+            assert_eq!(channels, OUTPUT_CHANNELS);
+            assert_eq!(label, "Audio · 0.05 s");
+            assert_eq!(pcm16_le.len(), 2400 * 4);
+        }
+        other => panic!("expected PlayPcm from fetch_cas_audio, got {other:?}"),
+    }
+
+    // 4. Arm live monitor -> inline WAV cue, CAS WAV cue, and Flush all arrive.
+    session.set_audio_monitor_enabled(true);
+    kernel.kernel.block_flows().publish(BlockFlow::RenderCue {
+        context_id: root_id,
+        cue: RenderCue::now_inline("audio/wav", wav.clone()),
+    });
+    match session.poll_audio_event(3_000) {
+        Some(AudioOutputEvent::PlayPcm {
+            sample_rate,
+            channels,
+            pcm16_le,
+            ..
+        }) => {
+            assert_eq!(sample_rate, OUTPUT_SAMPLE_RATE);
+            assert_eq!(channels, OUTPUT_CHANNELS);
+            assert_eq!(pcm16_le.len(), 2400 * 4);
+        }
+        other => panic!("expected inline PlayPcm cue, got {other:?}"),
+    }
+
+    kernel.kernel.block_flows().publish(BlockFlow::RenderCue {
+        context_id: root_id,
+        cue: RenderCue {
+            mime: "audio/wav".into(),
+            payload: CuePayload::Cas(cas_hash),
+            lead: std::time::Duration::ZERO,
+            epoch_ns: 0,
+            onset_beat: None,
+        },
+    });
+    match session.poll_audio_event(3_000) {
+        Some(AudioOutputEvent::PlayPcm { pcm16_le, .. }) => {
+            assert_eq!(pcm16_le.len(), 2400 * 4);
+        }
+        other => panic!("expected CAS PlayPcm cue, got {other:?}"),
+    }
+
+    kernel.kernel.block_flows().publish(BlockFlow::RenderCue {
+        context_id: root_id,
+        cue: RenderCue::now_inline(RENDER_FLUSH_MIME, Vec::new()),
+    });
+    assert_eq!(
+        session.poll_audio_event(3_000),
+        Some(AudioOutputEvent::Flush),
+        "RENDER_FLUSH_MIME must emit Flush"
+    );
+
+    // 5. Raw CAS media fetch works over the same shared SFTP resolver (e.g. PNG image).
+    let png = kaijutsu_android_core::render_abc_to_png(
+        "X:1\nT:E2E\nM:4/4\nK:C\nCDEF GABC|\n",
+        640,
+    )
+    .expect("engrave PNG");
+    let img_hash = kernel
+        .kernel
+        .cas()
+        .store(&png, "image/png")
+        .expect("store png in CAS");
+    let fetched_png = session
+        .fetch_cas_bytes(&img_hash.to_string())
+        .expect("fetch_cas_bytes png");
+    assert_eq!(fetched_png, png);
 }
