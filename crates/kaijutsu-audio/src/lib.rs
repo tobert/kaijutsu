@@ -11,7 +11,7 @@ pub mod capture;
 pub use capture::{
     keep_at_ingest, CaptureBatch, CaptureError, CaptureEvent, CaptureLimits, CaptureRing,
     CaptureWindow, HistoryError, Tracker,
-    MIDI_CAPTURE_MIME, MIDI_CAPTURE_VERSION,
+    MIDI_CAPTURE_MIME, MIDI_CAPTURE_VERSION, MIDI_HISTORY_MIME,
 };
 
 pub mod clock;
@@ -26,6 +26,15 @@ pub use clockin::{ClockEstimate, ClockEstimator, ClockEvent, PULSES_PER_BEAT};
 pub mod midi_control;
 pub use midi_control::{
     MidiControl, MidiControlError, MidiControlEvent, MIDI_CONTROL_MIME, MIDI_CONTROL_VERSION,
+};
+
+pub mod pcm;
+pub use pcm::{
+    PcmAnchor, PcmError, PcmFormat, PcmRing, PcmSampleFormat, PcmSamples, PcmTimeMap,
+    PcmWindow, ParsedPcmWav, encode_pcm_wav, max_frames_for_artifact, max_keep_seconds,
+    parse_pcm_wav, wav_header_bytes, wav_total_bytes, MAX_PCM_MANIFEST_BYTES,
+    PCM_MANIFEST_CHUNK, PCM_MANIFEST_VERSION, PCM_MAX_CHANNELS, PCM_MAX_RATE,
+    PCM_MIN_RATE, PCM_WAV_MIME,
 };
 
 pub mod timebase;

@@ -14,9 +14,21 @@ use super::{KjCaller, KjDispatcher, KjResult};
 const MAX_ACTIVE: usize = 8;
 const MAX_JOBS: usize = 32;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_CANCEL_POLLS: usize = 20;
+const ALLOWED_MIMES: [&str; 2] = [
+    kaijutsu_audio::MIDI_HISTORY_MIME,
+    kaijutsu_audio::PCM_WAV_MIME,
+];
 
 #[derive(Default)]
 pub(super) struct KeepJobs(Mutex<BTreeMap<Uuid, Arc<Job>>>);
+
+#[derive(Default)]
+struct CancelPollerState {
+    active: bool,
+    pending: bool,
+}
 
 struct Job {
     id: Uuid,
@@ -30,6 +42,7 @@ struct Job {
     retired_paths: Mutex<Vec<PathBuf>>,
     state: Mutex<State>,
     operation: tokio::sync::Mutex<()>,
+    cancel_poller: Mutex<CancelPollerState>,
 }
 
 struct State {
@@ -37,6 +50,8 @@ struct State {
     bytes: u64,
     hash: Option<String>,
     error: Option<String>,
+    mime: Option<&'static str>,
+    protocol_error: bool,
 }
 
 fn terminal(phase: &str) -> bool { matches!(phase, "complete" | "cancelled") }
@@ -45,11 +60,17 @@ impl Job {
     fn view(&self) -> Value {
         let state = self.state.lock();
         json!({"id": self.id, "node": self.node, "instance": self.instance,
-            "state": state.phase, "bytes": state.bytes, "hash": state.hash,
+            "state": state.phase, "bytes": state.bytes, "hash": state.hash, "mime": state.mime,
             "error": state.error, "protection": if state.hash.is_some() { "kernel-cas" } else if state.phase == "reserving" { "unconfirmed" } else if state.phase == "cancelled" { "none" } else { "daemon-ram" }})
     }
 
     fn error(&self, error: String) { self.state.lock().error = Some(error); }
+
+    fn protocol_error(&self, error: String) {
+        let mut state = self.state.lock();
+        state.error = Some(error);
+        state.protocol_error = true;
+    }
 }
 
 impl KeepJobs {
@@ -94,17 +115,42 @@ async fn invoke(kernel: &Kernel, node: &str, instance: &str, action: &str, param
     let request = AudioRequest { action: action.into(), params: serde_json::to_vec(&params).map_err(|e| e.to_string())?, reply };
     let response = tokio::time::timeout(kaijutsu_types::timeout::audio_node::KERNEL_WAIT, async {
         sender.send(request).await.map_err(|_| "audio peer disconnected".to_string())?;
-        receiver.await.map_err(|_| "audio peer dropped reply".to_string())?.map_err(|e| e.to_string())
+        receiver.await.map_err(|_| "audio peer dropped reply".to_string())
     }).await.map_err(|_| "audio peer timed out; keep acknowledgement may be pending".to_string())??;
-    serde_json::from_slice(&response).map_err(|e| format!("invalid audio peer reply: {e}"))
+    let bytes = response.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid audio peer reply: {e}"))
 }
 
-fn validate_reply(value: &Value, id: Uuid) -> Result<u64, String> {
+
+/// Production jobs are MIDI while PCM publication is held closed. The expected
+/// MIME comes from the server-owned job state, never from the peer reply.
+fn expected_mime(job: &Job) -> Result<&'static str, String> {
+    match job.state.lock().mime {
+        Some(mime) if mime == kaijutsu_audio::MIDI_HISTORY_MIME => Ok(mime),
+        _ => Err("audio keep has no server-owned MIDI MIME type".into()),
+    }
+}
+
+/// Legacy wire5 daemons omit `mime`; accept that omission. Any explicit field
+/// must match the server-owned expected MIME, and malformed fields are refused.
+fn validate_mime(value: &Value, expected: &str) -> Result<(), String> {
+    match value.get("mime") {
+        None => Ok(()),
+        Some(Value::String(mime)) if mime == expected => Ok(()),
+        Some(Value::String(mime)) => Err(format!(
+            "audio keep MIME '{mime}' does not match expected '{expected}'"
+        )),
+        Some(_) => Err("audio keep reply has a malformed MIME type".into()),
+    }
+}
+
+fn validate_reply(value: &Value, id: Uuid, expected_mime: &str) -> Result<u64, String> {
     if value.get("id").and_then(Value::as_str) != Some(id.to_string().as_str()) {
         return Err("audio peer replied with a different keep id".into());
     }
     let bytes = value.get("bytes").and_then(Value::as_u64).ok_or("audio keep reply has no byte count")?;
     if bytes > MAX_BYTES { return Err(format!("audio keep exceeds {MAX_BYTES} encoded bytes")); }
+    validate_mime(value, expected_mime)?;
     Ok(bytes)
 }
 
@@ -149,6 +195,12 @@ impl KjDispatcher {
     }
 
     pub(super) async fn audio_keep(&self, node: String, source: String, generation: Uuid, seconds: u32, caller: &KjCaller) -> KjResult {
+        // PCM publication is held closed until keep authorization is enforced
+        // at every peer entry. Refuse at kernel entry before selecting a peer
+        // or allocating staging, so old/custom peers and job slots stay clean.
+        if source.starts_with("pcm:") {
+            return KjResult::Err("PCM keep export is disabled pending verified peer authorization".into());
+        }
         let mut owners = vec![caller.inv.actor_id];
         if caller.inv.principal_id != caller.inv.actor_id { owners.push(caller.inv.principal_id); }
         let prepared = async {
@@ -156,20 +208,32 @@ impl KjDispatcher {
             let id = Uuid::new_v4();
             let path = new_staging(self.kernel()).await?;
             let job = Arc::new(Job { id, node, instance, owners, path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()), state: Mutex::new(State {
-                phase: "reserving", bytes: 0, hash: None, error: None,
-            }), operation: tokio::sync::Mutex::new(()) });
+                phase: "reserving", bytes: 0, hash: None, error: None, mime: Some(kaijutsu_audio::MIDI_HISTORY_MIME), protocol_error: false,
+            }), operation: tokio::sync::Mutex::new(()), cancel_poller: Mutex::new(CancelPollerState::default()) });
             if let Err(e) = self.audio_keeps.insert(job.clone()) { cleanup(&job.path.lock())?; return Err(e); }
             Ok(job)
         }.await;
         let job = match prepared { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let params = json!({"id":job.id,"source":source,"generation":generation,"seconds":seconds,"upload_path":*job.path.lock()});
         let acknowledgement = invoke(self.kernel(), &job.node, &job.instance, "keep", params).await;
-        match acknowledgement.and_then(|value| {
-            let bytes = validate_reply(&value, job.id)?;
-            if value["state"] != "uploading" { return Err(format!("keep was not acknowledged: {value}")); }
-            Ok(bytes)
-        }) {
-            Ok(bytes) => { let mut state = job.state.lock(); state.phase = "uploading"; state.bytes = bytes; }
+        // A peer error string can be an application refusal or a transport /
+        // timeout / decode failure on the RPC bridge. Preserve the reserved
+        // staging path and job for reconciliation; only a later status query
+        // or explicit cancellation may retire it.
+        match acknowledgement {
+            Ok(value) => match expected_mime(&job)
+                .and_then(|expected| validate_reply(&value, job.id, expected))
+            {
+                Ok(bytes) if value["state"] == "uploading" => {
+                    let mut state = job.state.lock();
+                    state.phase = "uploading";
+                    state.bytes = bytes;
+                }
+                Ok(_) => job.protocol_error(format!("keep was not acknowledged: {value}")),
+                Err(e) => job.protocol_error(e),
+            },
+            // Transport/peer errors remain ambiguous: preserve staging for
+            // status reconciliation or explicit cancellation.
             Err(e) => job.error(e),
         }
         let kernel = self.kernel().clone();
@@ -184,6 +248,9 @@ impl KjDispatcher {
     pub(super) async fn audio_keep_retry(&self, id: Uuid, caller: &KjCaller) -> KjResult {
         let job = match self.audio_keeps.get(id, caller.inv.actor_id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let _operation = job.operation.lock().await;
+        if job.state.lock().protocol_error {
+            return KjResult::Err("audio keep reply failed MIME/protocol validation; retry refused".into());
+        }
         if job.state.lock().phase != "failed" { return KjResult::Err("only a failed upload can be retried; inspect keep-status first".into()); }
         if let Err(e) = cleanup_job(&job) { return KjResult::Err(e); }
         job.retired_paths.lock().clear();
@@ -194,11 +261,15 @@ impl KjDispatcher {
         let previous = std::mem::replace(&mut *job.path.lock(), path.clone());
         job.retired_paths.lock().push(previous);
         job.state.lock().phase = "reserving";
+        let expected = expected_mime(&job);
         match invoke(self.kernel(), &job.node, &job.instance, "keep_retry", json!({"id":id,"upload_path":path})).await {
-            Ok(value) => match validate_reply(&value, id) {
-                Ok(bytes) if value["state"] == "uploading" => { let mut state = job.state.lock(); state.phase = "uploading"; state.bytes = bytes; state.error = None; }
-                Ok(_) => job.error("daemon did not acknowledge retry".into()),
-                Err(e) => job.error(e),
+            Ok(value) => match expected.and_then(|expected| validate_reply(&value, id, expected)) {
+                Ok(bytes) if value["state"] == "uploading" => {
+                    let mut state = job.state.lock();
+                    state.phase = "uploading"; state.bytes = bytes; state.error = None;
+                }
+                Ok(_) => job.protocol_error("daemon did not acknowledge retry".into()),
+                Err(e) => job.protocol_error(e),
             },
             Err(e) => job.error(e),
         }
@@ -209,14 +280,36 @@ impl KjDispatcher {
         let job = match self.audio_keeps.get(id, caller.inv.actor_id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let _operation = job.operation.lock().await;
         if terminal(job.state.lock().phase) { return result(job.view()); }
+        let expected = expected_mime(&job);
         match invoke(self.kernel(), &job.node, &job.instance, "keep_cancel", json!({"id":id})).await {
-            Ok(value) if value["id"].as_str() == Some(id.to_string().as_str()) => {
-                if value["state"] == "cancelling" { job.state.lock().phase = "cancelling"; return result(job.view()); }
-                if value["state"] != "cancelled" { job.error("daemon did not acknowledge cancellation".into()); return result(job.view()); }
-                if let Err(e) = cleanup_job(&job) { job.error(e); return result(job.view()); }
-                let mut state = job.state.lock(); state.phase = "cancelled"; state.error = None;
+            Ok(value) => {
+                if value["id"].as_str() != Some(id.to_string().as_str()) {
+                    job.error("audio cancel replied with a different keep id".into());
+                    return result(job.view());
+                }
+                if let Err(error) = expected.and_then(|expected| validate_mime(&value, expected)) {
+                    job.error(error);
+                    return result(job.view());
+                }
+                match value["state"].as_str() {
+                    Some("cancelling") => {
+                        job.state.lock().phase = "cancelling";
+                        request_cancel_reconciler(self.kernel().clone(), job.clone());
+                        return result(job.view());
+                    }
+                    Some("cancelled") => {
+                        if let Err(e) = cleanup_job(&job) { job.error(e); return result(job.view()); }
+                        let mut state = job.state.lock();
+                        state.phase = "cancelled";
+                        state.hash = None;
+                        state.error = None;
+                    }
+                    _ => {
+                        job.error("daemon did not acknowledge cancellation".into());
+                        return result(job.view());
+                    }
+                }
             }
-            Ok(_) => job.error("audio cancel replied with a different keep id".into()),
             Err(e) => job.error(e),
         }
         result(job.view())
@@ -236,24 +329,127 @@ fn cleanup_job(job: &Job) -> Result<(), String> {
     Ok(())
 }
 
+/// Poll only for cancellation settlement and staging cleanup. Never accepts
+/// CAS publication or invokes keep_release/keep_retry. Matching id and
+/// server-owned MIME are required; unexpected or ambiguous replies preserve
+/// quarantine instead of deleting staging.
+async fn reconcile_cancel_once(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<bool, String> {
+    let status = invoke(kernel, &job.node, &job.instance, "keep_status", json!({"id":job.id})).await?;
+    if status.get("id").and_then(Value::as_str) != Some(job.id.to_string().as_str()) {
+        return Err("audio keep status replied with a different keep id during cancellation".into());
+    }
+    let expected = expected_mime(job)?;
+    validate_mime(&status, expected)?;
+    match status["state"].as_str() {
+        Some("cancelling") => Ok(false),
+        Some("cancelled") => {
+            cleanup_job(job)?;
+            let mut state = job.state.lock();
+            state.phase = "cancelled";
+            state.hash = None;
+            state.error = None;
+            Ok(true)
+        }
+        Some(other) => Err(format!(
+            "unexpected audio keep status '{other}' during cancellation; staging retained"
+        )),
+        None => Err("audio keep status has no state during cancellation".into()),
+    }
+}
+
+async fn run_cancel_reconciler(kernel: &Arc<Kernel>, job: &Arc<Job>) {
+    for _ in 0..MAX_CANCEL_POLLS {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+        let _operation = job.operation.lock().await;
+        if terminal(job.state.lock().phase) { return; }
+        if job.state.lock().phase != "cancelling" {
+            job.error("cancel reconciliation stopped: job left cancelling state".into());
+            return;
+        }
+        match reconcile_cancel_once(kernel, job).await {
+            Ok(true) => return,
+            Ok(false) => continue,
+            Err(error) => {
+                job.error(error);
+                return;
+            }
+        }
+    }
+    let _operation = job.operation.lock().await;
+    if !terminal(job.state.lock().phase) {
+        job.error("cancel reconciliation timed out; staging and job quarantined".into());
+    }
+}
+
+/// Explicit owner cancellation requests one cleanup poller. A duplicate request
+/// while one is active records `pending`; the exiting poller hands off exactly
+/// once via the same mutex, so no re-arm is lost and the normal worker can
+/// never respawn it.
+fn request_cancel_reconciler(kernel: Arc<Kernel>, job: Arc<Job>) {
+    let start = {
+        let mut poller = job.cancel_poller.lock();
+        if poller.active {
+            poller.pending = true;
+            false
+        } else {
+            poller.active = true;
+            true
+        }
+    };
+    if start {
+        spawn_cancel_poller(kernel, job);
+    }
+}
+
+fn spawn_cancel_poller(kernel: Arc<Kernel>, job: Arc<Job>) {
+    tokio::spawn(async move {
+        run_cancel_reconciler(&kernel, &job).await;
+        let respawn = {
+            let mut poller = job.cancel_poller.lock();
+            let pending = std::mem::take(&mut poller.pending);
+            let respawn = pending && !terminal(job.state.lock().phase);
+            if !respawn {
+                poller.active = false;
+            }
+            respawn
+        };
+        if respawn {
+            spawn_cancel_poller(kernel, job);
+        }
+    });
+}
+
 async fn run_job(kernel: Arc<Kernel>, job: Arc<Job>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let _operation = job.operation.lock().await;
-        if terminal(job.state.lock().phase) { return; }
+        let phase = job.state.lock().phase;
+        if terminal(phase) || job.state.lock().protocol_error || phase == "cancelling" { return; }
         if let Err(e) = advance(&kernel, &job).await { job.error(e); }
     }
 }
 
 async fn advance(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<(), String> {
     if terminal(job.state.lock().phase) { return Ok(()); }
+    if job.state.lock().phase == "cancelling" { return Ok(()); }
+    if job.state.lock().protocol_error {
+        return Err("audio keep reply failed MIME/protocol validation; publication refused".into());
+    }
     if job.state.lock().hash.is_none() {
         let status = invoke(kernel, &job.node, &job.instance, "keep_status", json!({"id":job.id})).await?;
-        let bytes = validate_reply(&status, job.id)?;
+        let expected = expected_mime(job)?;
+        let bytes = validate_reply(&status, job.id, expected).map_err(|error| {
+            job.protocol_error(error.clone());
+            error
+        })?;
         let upload_path = reported_path(job, &status)?;
         match status["state"].as_str() {
-            Some("cancelling") => { job.state.lock().phase = "cancelling"; return Ok(()); }
-            Some("cancelled") => { cleanup_job(job)?; let mut state = job.state.lock(); state.phase = "cancelled"; state.error = None; return Ok(()); }
+            Some("cancelling") => {
+                job.state.lock().phase = "cancelling";
+                request_cancel_reconciler(kernel.clone(), job.clone());
+                return Ok(());
+            }
+            Some("cancelled") => { cleanup_job(job)?; let mut state = job.state.lock(); state.phase = "cancelled"; state.hash = None; state.error = None; return Ok(()); }
             Some("preparing") => { job.state.lock().phase = "reserving"; return Ok(()); }
             Some("uploading") => { let mut state = job.state.lock(); state.phase = "uploading"; state.bytes = bytes; state.error = None; return Ok(()); }
             Some("failed") => { job.state.lock().phase = "failed"; return Err(status["error"].as_str().unwrap_or("daemon upload failed; material remains protected").into()); }
@@ -265,7 +461,8 @@ async fn advance(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<(), String> {
         let cas = kernel.cas().clone();
         let path = upload_path;
         job.state.lock().phase = "accepting";
-        let hash = tokio::task::spawn_blocking(move || accept_file(&cas, &path, bytes, &expected)).await.map_err(|e| e.to_string())??;
+        let mime = expected_mime(job)?;
+        let hash = tokio::task::spawn_blocking(move || accept_file(&cas, &path, bytes, &expected, mime)).await.map_err(|e| e.to_string())??;
         let mut state = job.state.lock(); state.hash = Some(hash); state.bytes = bytes; state.phase = "releasing"; state.error = None;
     }
     let hash = job.state.lock().hash.clone().expect("accepted hash");
@@ -277,12 +474,16 @@ async fn advance(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<(), String> {
     Ok(())
 }
 
-fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected: &str) -> Result<String, String> {
+fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected: &str, mime: &str) -> Result<String, String> {
+    use kaijutsu_cas::ContentStore;
     use std::io::Read;
+    if !ALLOWED_MIMES.contains(&mime) { return Err(format!("audio upload MIME '{mime}' is not allowed")); }
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.file_type().is_file() || metadata.len() != bytes || bytes > MAX_BYTES { return Err("audio upload is not a regular file with the reported bounded length".into()); }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut writer = cas.create_streaming_writer("application/vnd.kaijutsu.midi-history+json").map_err(|e| e.to_string())?;
+    // Read the bounded upload once, verify its length and hash, and only then
+    // place the verified bytes in CAS. A mismatch never publishes an object.
+    let mut data = Vec::with_capacity(bytes as usize);
     let mut buffer = [0u8; 65536];
     let mut count = 0u64;
     loop {
@@ -290,12 +491,14 @@ fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected:
         if n == 0 { break; }
         count += n as u64;
         if count > bytes { return Err("audio upload changed length during acceptance".into()); }
-        writer.write(&buffer[..n]).map_err(|e| e.to_string())?;
+        data.extend_from_slice(&buffer[..n]);
     }
     if count != bytes { return Err("audio upload is incomplete".into()); }
-    let sealed = writer.finalize().map_err(|e| e.to_string())?;
-    if sealed.content_hash.as_str() != expected { return Err("audio upload hash mismatch; protected take was not released".into()); }
-    Ok(sealed.content_hash.to_string())
+    let actual = kaijutsu_cas::ContentHash::from_data(&data);
+    if actual.as_str() != expected { return Err("audio upload hash mismatch; protected take was not released".into()); }
+    let stored = cas.store(&data, mime).map_err(|e| e.to_string())?;
+    if stored.as_str() != expected { return Err("audio upload hash changed during acceptance".into()); }
+    Ok(stored.to_string())
 }
 
 #[cfg(test)]
@@ -340,7 +543,7 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
         for action in ["switch_context", "open_editor", "keep ", "KEEP", "", "shell"] {
-            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err();
+            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err().to_string();
             assert!(err.contains("not an audio node action"), "{action:?}: {err}");
         }
         assert!(receiver.try_recv().is_err(), "a refused action must not reach the daemon");
@@ -352,13 +555,13 @@ mod tests {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/other", "tok", Some(sender));
-        let err = invoke(d.kernel(), "audio/test", "tok", "inventory", json!({})).await.unwrap_err();
+        let err = invoke(d.kernel(), "audio/test", "tok", "inventory", json!({})).await.unwrap_err().to_string();
         assert!(err.contains("disconnected"), "a token of another node: {err}");
 
         // Attached by a principal that is not a character: refused at send.
         let (sender, mut stranger_rx) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         d.kernel().audio_nodes().write().attach("audio/test", "stranger", kaijutsu_types::PrincipalId::new(), sender).unwrap();
-        let err = invoke(d.kernel(), "audio/test", "stranger", "inventory", json!({})).await.unwrap_err();
+        let err = invoke(d.kernel(), "audio/test", "stranger", "inventory", json!({})).await.unwrap_err().to_string();
         assert!(err.contains("live character"), "{err}");
         assert!(receiver.try_recv().is_err() && stranger_rx.try_recv().is_err(), "nothing was sent");
     }
@@ -374,7 +577,7 @@ mod tests {
         let principal = d.kernel().kernel_db().lock().get_character_by_name("audio/test").unwrap().unwrap().principal_id;
         assert!(d.kernel().kernel_db().lock().retire_character(principal, 1).unwrap());
         for action in ["inventory", "keep", "keep_status", "keep_release"] {
-            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err();
+            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err().to_string();
             assert!(err.contains("live character"), "{action}: {err}");
         }
         assert!(receiver.try_recv().is_err(), "a retired node must receive nothing");
@@ -392,7 +595,7 @@ mod tests {
         let (new_tx, mut new_rx) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         d.kernel().attach_audio_node("audio/test", "new", principal, new_tx).unwrap();
 
-        let err = invoke(d.kernel(), "audio/test", "old", "keep_status", json!({})).await.unwrap_err();
+        let err = invoke(d.kernel(), "audio/test", "old", "keep_status", json!({})).await.unwrap_err().to_string();
         assert!(err.contains("disconnected"), "{err}");
         assert!(old_rx.try_recv().is_err() && new_rx.try_recv().is_err(), "nothing was sent");
         assert_eq!(select_instance(d.kernel(), "audio/test").await.unwrap(), "new");
@@ -426,7 +629,7 @@ mod tests {
         std::fs::write(&path, b"take").unwrap();
         let hash = kaijutsu_cas::ContentHash::from_data(b"take");
         let job = Arc::new(Job { id:Uuid::new_v4(), node:"audio/test".into(), instance:"one".into(), owners:Vec::new(), path:Mutex::new(path.clone()), retired_paths:Mutex::new(Vec::new()),
-            state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
+            state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None,mime:Some(kaijutsu_audio::MIDI_HISTORY_MIME),protocol_error:false }),operation:tokio::sync::Mutex::new(()),cancel_poller:Mutex::new(CancelPollerState::default()) });
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
         let cas = d.kernel().cas().clone();
@@ -435,7 +638,7 @@ mod tests {
         let daemon = tokio::spawn(async move {
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_status");
-            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"uploaded","bytes":4,"hash":expected,"upload_path":path})).unwrap())).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"uploaded","bytes":4,"mime":kaijutsu_audio::MIDI_HISTORY_MIME,"hash":expected,"upload_path":path})).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_release");
             assert!(cas.exists(&expected), "CAS must contain verified material before release");
@@ -459,7 +662,7 @@ mod tests {
         let path = dir.join("capture.json");
         std::fs::write(&path, b"part").unwrap();
         let job = Arc::new(Job { id:Uuid::new_v4(),node:"audio/test".into(),instance:"one".into(),owners:vec![owner],path:Mutex::new(path.clone()),retired_paths:Mutex::new(Vec::new()),
-            state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
+            state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None,mime:Some(kaijutsu_audio::MIDI_HISTORY_MIME),protocol_error:false }),operation:tokio::sync::Mutex::new(()),cancel_poller:Mutex::new(CancelPollerState::default()) });
         d.audio_keeps.insert(job.clone()).unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
@@ -469,15 +672,22 @@ mod tests {
             for (action, state) in [("keep_cancel","cancelling"),("keep_status","cancelled")] {
                 let request = receiver.recv().await.unwrap();
                 assert_eq!(request.action, action);
-                request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":state,"bytes":4,"upload_path":remote_path})).unwrap())).unwrap();
+                request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":state,"bytes":4,"mime":kaijutsu_audio::MIDI_HISTORY_MIME,"upload_path":remote_path})).unwrap())).unwrap();
             }
         });
         assert!(d.audio_keep_cancel(id, &caller_as(owner, owner)).await.is_ok());
         assert!(path.exists(), "writer has not acknowledged cancellation yet");
-        advance(d.kernel(), &job).await.unwrap();
-        daemon.await.unwrap();
-        assert_eq!(job.state.lock().phase,"cancelled");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(job.state.lock().phase, "cancelled", "cancellation must apply terminal state");
         assert!(!path.exists());
+        daemon.await.unwrap();
     }
 
     #[test]
@@ -494,27 +704,37 @@ mod tests {
 
     #[test]
     fn streaming_accept_checks_length_and_hash() {
+        use kaijutsu_cas::ContentStore;
         let dir = tempfile::tempdir().unwrap();
         let cas = kaijutsu_cas::FileStore::at_path(dir.path().join("cas"));
         let path = dir.path().join("take.json");
         std::fs::write(&path, b"take").unwrap();
         let hash = kaijutsu_cas::ContentHash::from_data(b"take").to_string();
-        assert!(accept_file(&cas, &path, 3, &hash).is_err());
-        assert!(accept_file(&cas, &path, 4, &kaijutsu_cas::ContentHash::from_data(b"wrong").to_string()).is_err());
-        assert_eq!(accept_file(&cas, &path, 4, &hash).unwrap(), hash);
+        let actual = kaijutsu_cas::ContentHash::from_data(b"take");
+        assert!(accept_file(&cas, &path, 3, &hash, kaijutsu_audio::MIDI_HISTORY_MIME).is_err());
+        assert!(accept_file(&cas, &path, 4, &kaijutsu_cas::ContentHash::from_data(b"wrong").to_string(), kaijutsu_audio::MIDI_HISTORY_MIME).is_err());
+        assert!(!cas.exists(&actual), "hash mismatch must not publish the rejected object");
+        assert_eq!(accept_file(&cas, &path, 4, &hash, kaijutsu_audio::MIDI_HISTORY_MIME).unwrap(), hash);
         #[cfg(unix)] {
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(accept_file(&cas, &link, 4, &hash).is_err());
+            assert!(accept_file(&cas, &link, 4, &hash, kaijutsu_audio::MIDI_HISTORY_MIME).is_err());
         }
     }
 
     #[test]
-    fn replies_must_match_id_and_bound_bytes() {
+    fn replies_must_match_id_bytes_and_server_owned_midi_mime() {
         let id = Uuid::new_v4();
-        assert!(validate_reply(&json!({"id":Uuid::new_v4(),"bytes":1}), id).is_err());
-        assert!(validate_reply(&json!({"id":id,"bytes":MAX_BYTES+1}), id).is_err());
-        assert_eq!(validate_reply(&json!({"id":id,"bytes":3}), id).unwrap(), 3);
+        let midi = kaijutsu_audio::MIDI_HISTORY_MIME;
+        assert!(validate_reply(&json!({"id":Uuid::new_v4(),"bytes":1,"mime":midi}), id, midi).is_err());
+        assert!(validate_reply(&json!({"id":id,"bytes":MAX_BYTES+1,"mime":midi}), id, midi).is_err());
+        // Legacy d898 wire5 daemon omits mime: accepted as server-owned MIDI.
+        assert_eq!(validate_reply(&json!({"id":id,"bytes":3}), id, midi).unwrap(), 3);
+        assert_eq!(validate_reply(&json!({"id":id,"bytes":3,"mime":midi}), id, midi).unwrap(), 3);
+        assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":kaijutsu_audio::PCM_WAV_MIME}), id, midi).is_err());
+        assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":"text/html"}), id, midi).is_err());
+        assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":7}), id, midi).is_err());
+        assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":null}), id, midi).is_err());
     }
 
     #[test]
@@ -522,7 +742,7 @@ mod tests {
         let jobs = KeepJobs::default();
         for index in 0..=MAX_ACTIVE {
             let job = Arc::new(Job { id: Uuid::new_v4(), node: "audio/test".into(), instance: "test".into(), owners: Vec::new(), path: Mutex::new(PathBuf::new()), retired_paths: Mutex::new(Vec::new()),
-                state: Mutex::new(State { phase: "uploading", bytes:0,hash:None,error:None }), operation: tokio::sync::Mutex::new(()) });
+                state: Mutex::new(State { phase: "uploading", bytes:0,hash:None,error:None,mime:Some(kaijutsu_audio::MIDI_HISTORY_MIME),protocol_error:false }), operation: tokio::sync::Mutex::new(()), cancel_poller: Mutex::new(CancelPollerState::default()) });
             assert!(reported_path(&job, &json!({"upload_path":"/etc/passwd"})).is_err());
             assert_eq!(jobs.insert(job).is_ok(), index < MAX_ACTIVE);
         }
@@ -552,8 +772,8 @@ mod tests {
         std::fs::write(&path, b"part").unwrap();
         Arc::new(Job { id: Uuid::new_v4(), node: "audio/test".into(), instance: "one".into(), owners,
             path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()),
-            state: Mutex::new(State { phase: "failed", bytes: 4, hash: None, error: Some("upload failed".into()) }),
-            operation: tokio::sync::Mutex::new(()) })
+            state: Mutex::new(State { phase: "failed", bytes: 4, hash: None, error: Some("upload failed".into()), mime: Some(kaijutsu_audio::MIDI_HISTORY_MIME), protocol_error:false }),
+            operation: tokio::sync::Mutex::new(()), cancel_poller: Mutex::new(CancelPollerState::default()) })
     }
 
     /// Only the job's own actor or requester reads or controls it. Anyone
@@ -627,7 +847,7 @@ mod tests {
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep");
             let params: Value = serde_json::from_slice(&request.params).unwrap();
-            request.reply.send(Ok(serde_json::to_vec(&json!({"id":params["id"],"state":"uploading","bytes":0})).unwrap())).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":params["id"],"state":"uploading","bytes":0,"mime":kaijutsu_audio::MIDI_HISTORY_MIME})).unwrap())).unwrap();
             receiver
         });
         let (person, model, sibling) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
@@ -644,5 +864,834 @@ mod tests {
         assert!(!d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(sibling, person)).await.is_ok());
         assert!(d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(person, person)).await.is_ok());
         cleanup_job(&job).unwrap();
+    }
+
+    #[test]
+    fn accept_file_rejects_unlisted_mime() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = kaijutsu_cas::FileStore::at_path(dir.path().join("cas"));
+        let path = dir.path().join("take.wav");
+        std::fs::write(&path, b"take").unwrap();
+        let hash = kaijutsu_cas::ContentHash::from_data(b"take").to_string();
+        let error = accept_file(&cas, &path, 4, &hash, "text/html").unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn pcm_keep_is_rejected_at_kernel_entry_before_jobs_or_peer_call() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        for _ in 0..(MAX_ACTIVE * 2) {
+            let refused = d.audio_keep("audio/test".into(), "pcm:mic".into(), Uuid::new_v4(), 1, &caller).await;
+            assert!(!refused.is_ok(), "PCM keep must be refused while held: {refused:?}");
+            assert!(refused.message().contains("disabled"), "{}", refused.message());
+        }
+        assert!(receiver.try_recv().is_err(), "held PCM keep must not invoke even an old/custom peer");
+        assert!(d.audio_keeps.0.lock().is_empty(), "rejected PCM keeps must not occupy job slots");
+    }
+
+    #[tokio::test]
+    async fn ack_errors_preserve_ambiguous_staging_for_lost_reply_and_refusal() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            request.reply.send(Err("keep refused for test".into())).unwrap();
+            // A dropped reply / transport timeout reaches the kernel through
+            // the same reply error channel as an explicit refusal.
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            drop(request);
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let refused = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!refused.is_ok(), "explicit refusal must fail: {refused:?}");
+        assert!(refused.message().contains("no confirmed protection acknowledgement"), "{}", refused.message());
+        let lost = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!lost.is_ok(), "lost acknowledgement must fail: {lost:?}");
+        assert!(lost.message().contains("no confirmed protection acknowledgement"), "{}", lost.message());
+        daemon.await.unwrap();
+        let jobs = d.audio_keeps.0.lock();
+        assert_eq!(jobs.len(), 2);
+        for job in jobs.values() {
+            let view = job.view();
+            assert_eq!(view["state"], "reserving");
+            assert_eq!(view["protection"], "unconfirmed");
+            assert!(view["error"].as_str().is_some_and(|error| !error.is_empty()));
+            let path = job.path.lock().clone();
+            assert!(path.parent().expect("staging parent").is_dir(), "ambiguous staging must be preserved: {}", path.display());
+            cleanup(&path).unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn legacy_midi_ack_retry_and_status_without_mime_publish_and_release() {
+        use kaijutsu_cas::ContentStore;
+        let payload = b"{\"v\":1,\"kind\":\"midi-history\"}".to_vec();
+        let hash = kaijutsu_cas::ContentHash::from_data(&payload);
+
+        // Legacy wire5 MIDI keep: ack and uploaded status omit `mime`.
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon_payload = payload.clone();
+        let daemon_hash = hash.to_string();
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            let id = params["id"].as_str().unwrap().to_string();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploading", "bytes": daemon_payload.len(),
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_status");
+            std::fs::write(&upload_path, &daemon_payload).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploaded", "bytes": daemon_payload.len(),
+                "hash": daemon_hash, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_release");
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id": id, "state": "released"})).unwrap())).unwrap();
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        if !kept.is_ok() {
+            daemon.abort();
+            let jobs = d.audio_keeps.0.lock();
+            for job in jobs.values() { let _ = cleanup(&job.path.lock()); }
+            panic!("legacy MIME-less ack must be accepted: {kept:?}");
+        }
+        let id: Uuid = match &kept { KjResult::Ok { data: Some(view), .. } => view["id"].as_str().unwrap().parse().unwrap(), _ => unreachable!() };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = d.audio_keep_status(id, &caller);
+            let value: Value = serde_json::from_str(status.message()).unwrap();
+            if value["state"] == "complete" { break; }
+            assert!(std::time::Instant::now() < deadline, "legacy keep did not complete: {value}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        daemon.await.unwrap();
+        assert!(d.kernel().cas().exists(&hash));
+        assert_eq!(d.kernel().cas().inspect(&hash).unwrap().unwrap().mime_type, kaijutsu_audio::MIDI_HISTORY_MIME);
+        assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
+
+        // Legacy wire5 retry with MIME-less retry ack and MIME-less uploaded status.
+        let root = tempfile::tempdir().unwrap();
+        let job = failed_job(vec![person], root.path());
+        let id = job.id;
+        d.audio_keeps.insert(job.clone()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon_payload = payload.clone();
+        let daemon_hash = hash.to_string();
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_retry");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": params["id"], "state": "uploading", "bytes": daemon_payload.len(),
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_status");
+            std::fs::write(&upload_path, &daemon_payload).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": params["id"], "state": "uploaded", "bytes": daemon_payload.len(),
+                "hash": daemon_hash, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_release");
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id": params["id"], "state": "released"})).unwrap())).unwrap();
+        });
+        let retried = d.audio_keep_retry(id, &caller).await;
+        if !retried.is_ok() || serde_json::from_str::<Value>(retried.message()).unwrap()["state"] != "uploading" {
+            daemon.abort();
+            let _ = cleanup_job(&job);
+            panic!("legacy MIME-less retry must reach uploading: {retried:?}");
+        }
+        advance(d.kernel(), &job).await.unwrap();
+        daemon.await.unwrap();
+        assert_eq!(job.state.lock().phase, "complete");
+        assert_eq!(job.state.lock().error, None);
+        assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn explicit_wav_or_malformed_mime_is_refused_before_publication() {
+        use kaijutsu_cas::ContentStore;
+        for mime in [json!("audio/wav"), json!(7), json!("text/html"), json!({"bad": true})] {
+            let d = crate::kj::test_helpers::test_dispatcher().await;
+            d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+            attach_node(&d, "audio/test", "one", Some(sender));
+            let mime_for_daemon = mime.clone();
+            let daemon = tokio::spawn(async move {
+                let request = receiver.recv().await.unwrap();
+                assert_eq!(request.action, "keep");
+                let params: Value = serde_json::from_slice(&request.params).unwrap();
+                let upload_path = params["upload_path"].as_str().unwrap().to_string();
+                std::fs::write(&upload_path, b"take").unwrap();
+                request.reply.send(Ok(serde_json::to_vec(&json!({
+                    "id": params["id"], "state": "uploading", "bytes": 4,
+                    "mime": mime_for_daemon, "upload_path": upload_path,
+                })).unwrap())).unwrap();
+                let _ = receiver.recv().await;
+            });
+            let person = PrincipalId::new();
+            let caller = caller_as(person, person);
+            let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+            assert!(!kept.is_ok(), "mime {mime} must be refused: {kept:?}");
+            let jobs = d.audio_keeps.0.lock();
+            assert_eq!(jobs.len(), 1);
+            let job = jobs.values().next().cloned().unwrap();
+            assert_eq!(job.state.lock().phase, "reserving");
+            assert_eq!(job.state.lock().hash, None);
+            assert!(job.state.lock().error.as_deref().is_some_and(|error| error.contains("MIME")));
+            assert!(job.state.lock().protocol_error);
+            assert!(job.path.lock().parent().unwrap().is_dir(), "ambiguous staging must be preserved");
+            assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+            // Even if a later status omits MIME, the poisoned job cannot publish.
+            drop(jobs);
+            assert!(advance(d.kernel(), &job).await.is_err());
+            assert_eq!(job.state.lock().hash, None);
+            assert_ne!(job.state.lock().phase, "complete");
+            assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+            let path = job.path.lock().clone();
+            cleanup(&path).unwrap();
+            daemon.abort();
+            let _ = daemon.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn contradictory_status_or_retry_mime_is_refused_without_cas_publication() {
+        use kaijutsu_cas::ContentStore;
+        let payload = b"{\"v\":1}".to_vec();
+        let hash = kaijutsu_cas::ContentHash::from_data(&payload);
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon_payload = payload.clone();
+        let daemon_hash = hash.to_string();
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            let id = params["id"].as_str().unwrap().to_string();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploading", "bytes": daemon_payload.len(),
+                "mime": kaijutsu_audio::MIDI_HISTORY_MIME, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_status");
+            std::fs::write(&upload_path, &daemon_payload).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploaded", "bytes": daemon_payload.len(),
+                "hash": daemon_hash, "mime": kaijutsu_audio::PCM_WAV_MIME,
+                "upload_path": upload_path,
+            })).unwrap())).unwrap();
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(kept.is_ok(), "{kept:?}");
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        advance(d.kernel(), &job).await.unwrap_err();
+        assert!(job.state.lock().protocol_error);
+        assert_eq!(job.state.lock().hash, None);
+        assert_ne!(job.state.lock().phase, "complete");
+        assert!(!d.kernel().cas().exists(&hash), "contradictory status MIME must not publish");
+        assert!(advance(d.kernel(), &job).await.is_err());
+        assert!(!d.kernel().cas().exists(&hash));
+        assert!(job.path.lock().parent().unwrap().is_dir(), "ambiguous staging must be preserved");
+        daemon.await.unwrap();
+        cleanup_job(&job).unwrap();
+
+        // Retry ack with explicit WAV on a MIDI job.
+        let root = tempfile::tempdir().unwrap();
+        let job = failed_job(vec![person], root.path());
+        let id = job.id;
+        d.audio_keeps.insert(job.clone()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_retry");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            std::fs::write(&upload_path, b"take").unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": params["id"], "state": "uploading", "bytes": 4,
+                "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+        });
+        let retried = d.audio_keep_retry(id, &caller).await;
+        let view: Value = serde_json::from_str(retried.message()).unwrap();
+        assert_ne!(view["state"], "uploading");
+        assert!(view["error"].as_str().is_some_and(|error| error.contains("MIME")));
+        assert!(job.state.lock().protocol_error);
+        assert_eq!(job.state.lock().hash, None);
+        assert!(job.path.lock().parent().unwrap().is_dir(), "ambiguous staging must be preserved");
+        assert!(advance(d.kernel(), &job).await.is_err());
+        daemon.await.unwrap();
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+        assert!(job.path.lock().parent().unwrap().is_dir());
+        cleanup_job(&job).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_reconciles_after_protocol_error_and_cleans_staging_and_slot() {
+        use kaijutsu_cas::ContentStore;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_daemon = seen.clone();
+        let daemon = tokio::spawn(async move {
+            let mut upload_path = String::new();
+            while let Some(request) = receiver.recv().await {
+                seen_daemon.lock().push(request.action.clone());
+                match request.action.as_str() {
+                    "keep" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        upload_path = params["upload_path"].as_str().unwrap().to_string();
+                        std::fs::write(&upload_path, b"take").unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "uploading", "bytes": 4,
+                            "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_cancel" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_status" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "cancelled", "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    other => panic!("unexpected action during cancellation: {other}"),
+                }
+            }
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!kept.is_ok(), "bad MIME ack must be refused: {kept:?}");
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        assert!(job.state.lock().protocol_error);
+        let path = job.path.lock().clone();
+        assert!(path.parent().unwrap().is_dir(), "staged material must exist before cancel");
+        let cancelled = d.audio_keep_cancel(job.id, &caller).await;
+        assert!(cancelled.is_ok(), "{cancelled:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (phase, error) = {
+            let state = job.state.lock();
+            (state.phase, state.error.clone())
+        };
+        if phase != "cancelled" {
+            daemon.abort();
+            let _ = daemon.await;
+            let _ = cleanup_job(&job);
+            panic!(
+                "cancellation did not reconcile; state={phase} error={error:?} staging_exists={}",
+                path.parent().unwrap().exists()
+            );
+        }
+        assert!(!path.parent().unwrap().exists(), "staging must be removed after cancelled");
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+        assert_eq!(job.state.lock().hash, None);
+        assert_eq!(
+            d.audio_keeps.0.lock().values()
+                .filter(|job| !terminal(job.state.lock().phase))
+                .count(),
+            0
+        );
+        let retry = d.audio_keep_retry(job.id, &caller).await;
+        assert!(!retry.is_ok(), "a cancelled job is not retryable: {retry:?}");
+        daemon.abort();
+        let _ = daemon.await;
+        let actions = seen.lock().clone();
+        assert_eq!(actions.iter().filter(|action| *action == "keep").count(), 1);
+        assert_eq!(actions.iter().filter(|action| *action == "keep_cancel").count(), 1);
+        assert!(actions.iter().any(|action| action == "keep_status"));
+        assert!(!actions.iter().any(|action| action == "keep_release" || action == "keep_retry"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_unexpected_cancel_status_quarantines_without_cleanup() {
+        use kaijutsu_cas::ContentStore;
+        enum StatusReply {
+            Json(&'static str, bool),
+            Drop,
+        }
+        for (case, reply, expected_error) in [
+            ("unexpected uploaded", StatusReply::Json("uploaded", true), "unexpected audio keep status"),
+            ("mismatched id", StatusReply::Json("cancelled", false), "different keep id"),
+            ("ambiguous reply", StatusReply::Drop, "dropped reply"),
+        ] {
+            let d = crate::kj::test_helpers::test_dispatcher().await;
+            d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+            attach_node(&d, "audio/test", "one", Some(sender));
+            let daemon = tokio::spawn(async move {
+                let mut upload_path = String::new();
+                while let Some(request) = receiver.recv().await {
+                    match request.action.as_str() {
+                        "keep" => {
+                            let params: Value = serde_json::from_slice(&request.params).unwrap();
+                            upload_path = params["upload_path"].as_str().unwrap().to_string();
+                            std::fs::write(&upload_path, b"take").unwrap();
+                            request.reply.send(Ok(serde_json::to_vec(&json!({
+                                "id": params["id"], "state": "uploading", "bytes": 4,
+                                "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+                            })).unwrap())).unwrap();
+                        }
+                        "keep_cancel" => {
+                            let params: Value = serde_json::from_slice(&request.params).unwrap();
+                            request.reply.send(Ok(serde_json::to_vec(&json!({
+                                "id": params["id"], "state": "cancelling", "bytes": 4,
+                                "upload_path": upload_path,
+                            })).unwrap())).unwrap();
+                        }
+                        "keep_status" => {
+                            let params: Value = serde_json::from_slice(&request.params).unwrap();
+                            match &reply {
+                                StatusReply::Drop => drop(request),
+                                StatusReply::Json(state, id_matches) => {
+                                    let id = if *id_matches {
+                                        params["id"].as_str().unwrap().to_string()
+                                    } else {
+                                        Uuid::new_v4().to_string()
+                                    };
+                                    request.reply.send(Ok(serde_json::to_vec(&json!({
+                                        "id": id, "state": state, "bytes": 4,
+                                        "upload_path": upload_path,
+                                    })).unwrap())).unwrap();
+                                }
+                            }
+                        }
+                        "keep_release" | "keep_retry" => panic!("unexpected {case} daemon action"),
+                        _ => {}
+                    }
+                }
+            });
+            let person = PrincipalId::new();
+            let caller = caller_as(person, person);
+            let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+            assert!(!kept.is_ok(), "{case}: bad ack must fail: {kept:?}");
+            let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+            let path = job.path.lock().clone();
+            let cancelled = d.audio_keep_cancel(job.id, &caller).await;
+            assert!(cancelled.is_ok(), "{case}: {cancelled:?}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                let error = job.state.lock().error.clone();
+                if error.as_deref().is_some_and(|error| error.contains(expected_error)) {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    daemon.abort();
+                    let _ = cleanup_job(&job);
+                    panic!("{case}: expected error containing {expected_error:?}, got {error:?}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let (phase, hash) = {
+                let state = job.state.lock();
+                (state.phase, state.hash.clone())
+            };
+            assert_eq!(phase, "cancelling", "{case}: quarantined job stays nonterminal");
+            assert_eq!(hash, None, "{case}: no publication");
+            assert!(path.parent().unwrap().is_dir(), "{case}: staging retained for quarantine");
+            assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+            assert_eq!(
+                d.audio_keeps.0.lock().values()
+                    .filter(|job| !terminal(job.state.lock().phase))
+                    .count(),
+                1,
+                "{case}: quarantined job keeps its active slot"
+            );
+            daemon.abort();
+            let _ = daemon.await;
+            cleanup_job(&job).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_rearms_after_failed_attempt_and_cleans_without_third_cancel() {
+        use kaijutsu_cas::ContentStore;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let actions_daemon = actions.clone();
+        let daemon = tokio::spawn(async move {
+            let mut upload_path = String::new();
+            let mut status_calls = 0usize;
+            while let Some(request) = receiver.recv().await {
+                actions_daemon.lock().push(request.action.clone());
+                match request.action.as_str() {
+                    "keep" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        upload_path = params["upload_path"].as_str().unwrap().to_string();
+                        std::fs::write(&upload_path, b"take").unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "uploading", "bytes": 4,
+                            "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_cancel" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_status" => {
+                        status_calls += 1;
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        if status_calls == 1 {
+                            drop(request);
+                        } else {
+                            request.reply.send(Ok(serde_json::to_vec(&json!({
+                                "id": params["id"], "state": "cancelled", "bytes": 4,
+                                "upload_path": upload_path,
+                            })).unwrap())).unwrap();
+                        }
+                    }
+                    other => panic!("unexpected action: {other}"),
+                }
+            }
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!kept.is_ok());
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        let path = job.path.lock().clone();
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let (error, active) = {
+                let state = job.state.lock();
+                let active = job.cancel_poller.lock().active;
+                (state.error.clone(), active)
+            };
+            if error.as_deref().is_some_and(|error| error.contains("dropped reply")) && !active {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("first cancel attempt did not fail and clear poller: error={error:?} active={active}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(path.parent().unwrap().is_dir(), "failed poller must quarantine staging");
+        assert_eq!(job.state.lock().phase, "cancelling");
+        // A stranger cannot re-arm or clean the job.
+        let stranger = PrincipalId::new();
+        assert!(!d.audio_keep_cancel(job.id, &caller_as(stranger, stranger)).await.is_ok());
+        assert!(path.parent().unwrap().is_dir());
+        // A fresh authorized owner cancel re-arms and cleans without a third cancel.
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(job.state.lock().phase, "cancelled");
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(
+            d.audio_keeps.0.lock().values().filter(|job| !terminal(job.state.lock().phase)).count(),
+            0
+        );
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+        assert!(!job.cancel_poller.lock().active);
+        daemon.abort();
+        let _ = daemon.await;
+        let seen = actions.lock().clone();
+        assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 2);
+        assert_eq!(seen.iter().filter(|action| *action == "keep_status").count(), 2);
+        assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_cancel_keeps_one_active_poller() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(16);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let actions_daemon = actions.clone();
+        let daemon = tokio::spawn(async move {
+            let mut upload_path = String::new();
+            let mut status_calls = 0usize;
+            while let Some(request) = receiver.recv().await {
+                actions_daemon.lock().push(request.action.clone());
+                match request.action.as_str() {
+                    "keep" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        upload_path = params["upload_path"].as_str().unwrap().to_string();
+                        std::fs::write(&upload_path, b"take").unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "uploading", "bytes": 4,
+                            "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_cancel" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_status" => {
+                        status_calls += 1;
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        let state = if status_calls == 1 { "cancelling" } else { "cancelled" };
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": state, "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    other => panic!("unexpected action: {other}"),
+                }
+            }
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!kept.is_ok());
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        // Duplicate explicit cancel while the poller is active.
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(job.state.lock().phase, "cancelled");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        daemon.abort();
+        let _ = daemon.await;
+        let seen = actions.lock().clone();
+        assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 2);
+        assert_eq!(seen.iter().filter(|action| *action == "keep_status").count(), 2, "duplicate cancel must not spawn a second poller");
+        assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
+        assert!(!job.cancel_poller.lock().active);
+    }
+
+    #[tokio::test]
+    async fn cancel_polling_is_bounded_and_rearms_after_timeout() {
+        use kaijutsu_cas::ContentStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(64);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let finish = Arc::new(AtomicBool::new(false));
+        let finish_daemon = finish.clone();
+        let statuses = Arc::new(Mutex::new(0usize));
+        let statuses_daemon = statuses.clone();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let actions_daemon = actions.clone();
+        let daemon = tokio::spawn(async move {
+            let mut upload_path = String::new();
+            while let Some(request) = receiver.recv().await {
+                actions_daemon.lock().push(request.action.clone());
+                match request.action.as_str() {
+                    "keep" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        upload_path = params["upload_path"].as_str().unwrap().to_string();
+                        std::fs::write(&upload_path, b"take").unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "uploading", "bytes": 4,
+                            "mime": kaijutsu_audio::PCM_WAV_MIME, "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_cancel" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_status" => {
+                        *statuses_daemon.lock() += 1;
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        let state = if finish_daemon.load(Ordering::SeqCst) { "cancelled" } else { "cancelling" };
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": state, "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    other => panic!("unexpected action: {other}"),
+                }
+            }
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(!kept.is_ok());
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        let path = job.path.lock().clone();
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let (error, active) = {
+                let state = job.state.lock();
+                let active = job.cancel_poller.lock().active;
+                (state.error.clone(), active)
+            };
+            if error.as_deref().is_some_and(|error| error.contains("timed out")) && !active {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("bounded cancel polling did not stop: error={error:?} active={active}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(*statuses.lock(), MAX_CANCEL_POLLS, "poll count must be bounded");
+        assert_eq!(job.state.lock().phase, "cancelling");
+        assert!(path.parent().unwrap().is_dir(), "timeout quarantine keeps staging");
+        assert_eq!(
+            d.audio_keeps.0.lock().values().filter(|job| !terminal(job.state.lock().phase)).count(),
+            1
+        );
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+        finish.store(true, Ordering::SeqCst);
+        assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(job.state.lock().phase, "cancelled");
+        assert!(!path.parent().unwrap().exists());
+        assert!(!job.cancel_poller.lock().active);
+        daemon.abort();
+        let _ = daemon.await;
+        let seen = actions.lock().clone();
+        assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 2);
+        assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
+    }
+
+    #[tokio::test]
+    async fn dropped_cancel_ack_then_cancelling_status_schedules_cleanup() {
+        use kaijutsu_cas::ContentStore;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(16);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let actions_daemon = actions.clone();
+        let daemon = tokio::spawn(async move {
+            let mut upload_path = String::new();
+            let mut status_calls = 0usize;
+            while let Some(request) = receiver.recv().await {
+                actions_daemon.lock().push(request.action.clone());
+                match request.action.as_str() {
+                    "keep" => {
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        upload_path = params["upload_path"].as_str().unwrap().to_string();
+                        std::fs::write(&upload_path, b"take").unwrap();
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": "uploading", "bytes": 4,
+                            "mime": kaijutsu_audio::MIDI_HISTORY_MIME, "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    "keep_cancel" => drop(request),
+                    "keep_status" => {
+                        status_calls += 1;
+                        let params: Value = serde_json::from_slice(&request.params).unwrap();
+                        let state = if status_calls == 1 { "cancelling" } else { "cancelled" };
+                        request.reply.send(Ok(serde_json::to_vec(&json!({
+                            "id": params["id"], "state": state, "bytes": 4,
+                            "upload_path": upload_path,
+                        })).unwrap())).unwrap();
+                    }
+                    other => panic!("unexpected action {other}"),
+                }
+            }
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(kept.is_ok(), "{kept:?}");
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        let path = job.path.lock().clone();
+        assert!(path.parent().unwrap().is_dir());
+        let cancelled = d.audio_keep_cancel(job.id, &caller).await;
+        assert!(cancelled.is_ok(), "{cancelled:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let phase = job.state.lock().phase;
+            if phase == "cancelled" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (phase, error) = {
+            let state = job.state.lock();
+            (state.phase, state.error.clone())
+        };
+        if phase != "cancelled" {
+            daemon.abort();
+            let _ = daemon.await;
+            let staging = path.parent().unwrap().exists();
+            let _ = cleanup_job(&job);
+            panic!("cancel cleanup did not run after validated cancelling status: phase={phase} error={error:?} staging_exists={staging}");
+        }
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(job.state.lock().hash, None);
+        assert_eq!(
+            d.audio_keeps.0.lock().values().filter(|job| !terminal(job.state.lock().phase)).count(),
+            0
+        );
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
+        daemon.abort();
+        let _ = daemon.await;
+        let seen = actions.lock().clone();
+        assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 1);
+        assert!(seen.iter().filter(|action| *action == "keep_status").count() >= 2);
+        assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
     }
 }

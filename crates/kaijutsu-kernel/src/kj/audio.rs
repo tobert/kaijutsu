@@ -29,7 +29,7 @@ use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
 #[derive(Parser, Debug)]
 #[command(
     name = "audio",
-    about = "Inspect audio nodes, keep retained MIDI, and analyze audio",
+    about = "Inspect audio nodes, keep retained MIDI or PCM, and analyze audio",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -41,12 +41,19 @@ pub(crate) struct AudioArgs {
 #[derive(Subcommand, Debug)]
 enum AudioCommand {
     /// Read a connected audio node's device inventory and retained coverage.
+    /// PCM sources appear under `pcm.sources` with format, generation and
+    /// supported duration; no input is opened by default.
     Devices {
         /// Connected audio node, audio/<host>, such as audio/moltar.
         #[arg(long)]
         node: String,
     },
-    /// Protect recent MIDI in daemon RAM, then upload it to kernel CAS.
+    /// Protect recent MIDI or PCM in daemon RAM, then upload it to kernel CAS.
+    /// MIDI uploads a JSON history artifact; a `pcm:` source would upload an
+    /// original-rate `audio/wav` artifact with a manifest chunk, but PCM
+    /// publication is held closed pending verified peer authorization and is
+    /// refused rather than staged. PCM windows longer than the format allows
+    /// in 16 MiB are refused, not truncated.
     Keep {
         /// Connected audio node, audio/<host>, such as audio/moltar.
         #[arg(long)]
@@ -58,6 +65,7 @@ enum AudioCommand {
         #[arg(long)]
         generation: uuid::Uuid,
         /// Seconds preceding the current head (1–60); incomplete coverage is refused.
+        /// For PCM, inventory reports the format's supported maximum.
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=60))]
         seconds: u32,
     },
@@ -1048,6 +1056,35 @@ mod tests {
              gate: {}",
             result.message()
         );
+    }
+
+    #[tokio::test]
+    async fn audio_keep_is_house_gated_even_on_direct_dispatch() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
+        let d = test_dispatcher().await;
+        let principal = kaijutsu_types::PrincipalId::new();
+        let worker_ctx = register_context(&d, Some("pcm-worker"), None, principal);
+        d.kernel_db().lock().upsert_context_binding(worker_ctx, &ContextToolBinding::new()).unwrap();
+        let worker = caller_with_context(worker_ctx);
+        let argv: Vec<String> = [
+            "audio", "keep", "--node", "audio/test", "--source", "24:0",
+            "--generation", "00000000-0000-0000-0000-000000000001", "--seconds", "1",
+        ].iter().map(|s| s.to_string()).collect();
+        let refused = d.dispatch(&argv, &worker).await;
+        assert!(refused.message().contains("not part of this context's work"), "{refused:?}");
+        let devices = d.dispatch(&["audio".into(), "devices".into(), "--node".into(), "audio/test".into()], &worker).await;
+        assert!(devices.message().contains("not part of this context's work"), "{devices:?}");
+
+        let house_ctx = register_context(&d, Some("pcm-house"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::House);
+        d.kernel_db().lock().upsert_context_binding(house_ctx, &binding).unwrap();
+        let house = caller_with_context(house_ctx);
+        let reached = d.dispatch(&argv, &house).await;
+        assert!(!reached.is_ok(), "no audio peer is connected: {reached:?}");
+        assert!(reached.message().contains("connected instances"), "{reached:?}");
+        assert!(!reached.message().contains("not part of this context's work"), "{reached:?}");
     }
 
     // ── render ──────────────────────────────────────────────────────────────

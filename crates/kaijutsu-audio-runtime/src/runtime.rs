@@ -17,6 +17,7 @@ use crate::midi_in::EarEvent;
 use crate::observer::{Observation, Observer};
 use crate::patch_graph::PatchGraphReader;
 use crate::midi_match::{DeviceMatch, match_ports, parse_profile};
+use crate::pcm_history::PcmHistoryStore;
 use crate::midi_presence::{MidiPortTopology, BACKEND, DEVICES_DIR, MAX_PROFILES, routes_from_match, diff_presence, sink_host};
 
 #[derive(Clone, Debug)]
@@ -29,6 +30,8 @@ pub struct Options {
     pub config_client: Option<String>,
     /// Peer nick (e.g. `"audio/moltar"`) sent in `reportAudioInventory`; empty disables reporting.
     pub node: String,
+    /// Explicitly named local PCM inputs. Empty means no input is opened.
+    pub music_inputs: Vec<String>,
 }
 
 impl Default for Options {
@@ -40,6 +43,7 @@ impl Default for Options {
             rt_priority: 0,
             config_client: None,
             node: String::new(),
+            music_inputs: Vec::new(),
         }
     }
 }
@@ -50,6 +54,7 @@ pub struct Engine {
     join: Option<std::thread::JoinHandle<Result<(), String>>>,
     pub pulses: crossbeam_channel::Receiver<crate::dj::DjPulse>,
     pub(crate) observation: Option<Arc<std::sync::Mutex<Observation>>>,
+    pub(crate) pcm: Arc<std::sync::Mutex<PcmHistoryStore>>,
     /// Node model of the kernel's clock for stamps and reports outside the runtime thread.
     pub(crate) clock: kaijutsu_client::KernelClockHandle,
 }
@@ -58,8 +63,8 @@ impl Engine {
     /// Start local I/O. With no context, capture and external clock reports
     /// are disabled; playback and device presence remain active.
     pub fn start(actor: ActorHandle, ssh: SshConfig, context: Option<ContextId>, options: Options) -> Result<Self, String> {
-        if !options.audio && !options.midi {
-            return Err("enable audio or MIDI".into());
+        if !options.audio && !options.midi && options.music_inputs.is_empty() {
+            return Err("enable audio, MIDI, or an explicit --music-input".into());
         }
         if options.output.is_some() && !options.audio {
             return Err("an output device requires audio playback".into());
@@ -72,9 +77,19 @@ impl Engine {
         // Taken before `actor` moves into the runtime thread; clones share
         // one model, so this reads whatever the pinger has learned.
         let clock = actor.clock_handle();
+        let pcm = Arc::new(std::sync::Mutex::new(PcmHistoryStore::default()));
+        let worker_pcm = pcm.clone();
         let join = std::thread::Builder::new().name("kaijutsu-audio-node".into()).spawn(move || {
             let result = (|| {
                 let _ownership = Ownership::acquire(&lock_path())?;
+                let mut pcm_inputs = Vec::new();
+                for name in &options.music_inputs {
+                    pcm_inputs.push(crate::pcm_in::spawn_music_input(
+                        name.clone(),
+                        actor.clock_handle(),
+                        worker_pcm.clone(),
+                    )?);
+                }
                 let mut dj = DjHandle::start(&options)?;
                 let ear = if options.midi { Some(Observer::start(crate::midi_in::spawn_capture_thread(options.rt_priority, actor.clock_handle())?, context.is_some())?) } else { None };
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -83,6 +98,9 @@ impl Engine {
                 let _ = ready_tx.send(Ok((dj.pulse_rx.clone(), ear.as_ref().map(|ear| ear.shared.clone()))));
                 let result = rt.block_on(serve(&actor, context, ear, &mut dj, stop_rx, &options));
                 actor.midi_exchange().clear();
+                for input in &mut pcm_inputs {
+                    input.shutdown();
+                }
                 let stopped = dj.shutdown();
                 result.and(stopped)
             })();
@@ -93,7 +111,7 @@ impl Engine {
             result
         }).map_err(|e| e.to_string())?;
         let (pulses, observation) = ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { stop, join: Some(join), pulses, observation, clock })
+        Ok(Self { stop, join: Some(join), pulses, observation, pcm, clock })
     }
 
     pub fn is_finished(&self) -> bool {

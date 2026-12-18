@@ -7,7 +7,7 @@ use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Debug, Parser)]
-#[command(name = "kaijutsu-audiod", version, about = "Play kernel cues and report local MIDI over SSH")]
+#[command(name = "kaijutsu-audiod", version, about = "Play kernel cues, report local MIDI, and optionally retain named PCM inputs over SSH")]
 struct Cli {
     /// Kernel SSH host.
     #[arg(long, default_value = "localhost")]
@@ -40,6 +40,16 @@ struct Cli {
     /// List local PCM output names and exit without connecting.
     #[arg(long)]
     list_outputs: bool,
+    /// Explicitly open a named local PCM input for bounded RAM capture.
+    /// No default input is opened. Retains at most 60 s / 16 MiB per source
+    /// in daemon RAM. PCM publication is held closed pending verified peer
+    /// authorization; no automatic uploads or disk recording. Repeat to watch
+    /// multiple exact device names/ids.
+    #[arg(long = "music-input", value_name = "DEVICE")]
+    music_input: Vec<String>,
+    /// List local PCM input ids and names and exit without opening capture.
+    #[arg(long)]
+    list_music_inputs: bool,
     /// Request Linux SCHED_RR priority for timing threads (1–99).
     /// Zero keeps the inherited policy. Permission failure warns and continues.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=99))]
@@ -57,6 +67,10 @@ fn main() -> Result<()> {
         .init();
     if cli.list_outputs {
         for name in kaijutsu_audio_runtime::output_names().map_err(anyhow::Error::msg)? { println!("{name}"); }
+        return Ok(());
+    }
+    if cli.list_music_inputs {
+        for name in kaijutsu_audio_runtime::list_music_inputs().map_err(anyhow::Error::msg)? { println!("{name}"); }
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -77,8 +91,11 @@ async fn run(cli: Cli) -> Result<()> {
         rt_priority: cli.rt_priority,
         config_client: None,
         node: node.clone(),
+        music_inputs: cli.music_input,
     };
-    if !options.audio && !options.midi { bail!("enable audio or MIDI"); }
+    if !options.audio && !options.midi && options.music_inputs.is_empty() {
+        bail!("enable audio, MIDI, or an explicit --music-input");
+    }
     if cli.context.is_some() && !options.midi { bail!("MIDI capture requires a Linux MIDI backend"); }
     let ssh = SshConfig {
         host: cli.host,
@@ -140,6 +157,7 @@ async fn run(cli: Cli) -> Result<()> {
                         serde_json::to_vec(&serde_json::json!({
                             "audio": options.audio, "midi": options.midi,
                             "output": options.output, "context": context.map(|id| id.to_string()),
+                            "music_inputs": options.music_inputs,
                             "rt_priority_requested": options.rt_priority,
                             "clock": clock.snapshot(),
                         })).map_err(|e| e.to_string())
@@ -184,5 +202,19 @@ mod tests {
         assert!(Cli::try_parse_from(["kaijutsu-audiod", "--no-audio", "--output", "speakers"]).is_err());
         assert!(Cli::try_parse_from(["kaijutsu-audiod", "--no-midi", "--context", "ear"]).is_err());
         assert!(Cli::try_parse_from(["kaijutsu-audiod", "--rt-priority", "100"]).is_err());
+    }
+
+    #[test]
+    fn music_input_is_explicit_and_repeatable() {
+        let defaults = Cli::try_parse_from(["kaijutsu-audiod"]).unwrap();
+        assert!(defaults.music_input.is_empty());
+        assert!(!defaults.list_music_inputs);
+        let cli = Cli::try_parse_from([
+            "kaijutsu-audiod", "--no-audio", "--no-midi",
+            "--music-input", "Mic A", "--music-input", "alsa:foo",
+            "--list-music-inputs",
+        ]).unwrap();
+        assert_eq!(cli.music_input, vec!["Mic A".to_string(), "alsa:foo".to_string()]);
+        assert!(cli.list_music_inputs);
     }
 }

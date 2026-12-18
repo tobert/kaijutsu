@@ -1044,3 +1044,47 @@ and requester that started it (Astra's rule). The retired methods raised
 WIRE_VERSION to 5, so every client moves with the kernel. Two DeepSeek
 reviews through kaibo scoped the editor feed and reads to typists,
 reserved `audio/` nicks and made the attach one critical section.
+
+## PCM keep and opt-in music input (December 16)
+
+`kaijutsu-audio` now carries a frame-oriented bounded PCM ring with kernel
+time/sample mapping and an original-rate WAV encoder with a trailing manifest
+chunk. `kaijutsu-audiod` retains bounded PCM history under the same
+generation/coverage contract as MIDI and reuses the existing keep handshake:
+reserve RAM, snapshot a half-open frame window at a sampled head, upload on an
+ordinary worker, and let the kernel verify length/hash/MIME before CAS
+acceptance and release. MIDI keep behavior and artifact shape stay unchanged;
+PCM source addresses begin `pcm:` and the WAV MIME is `audio/wav`. Requests
+longer than the format supports in 16 MiB are refused with the supported
+maximum.
+
+Review held PCM publication closed by default: the generic authenticated peer
+invoke path still bypasses CLI house/shell gates. Kernel `kj audio keep` now
+rejects `pcm:` at entry before peer selection, staging or a job slot, and daemon
+`keep`/`keep_retry` refuse before reserving or staging for old/custom peers;
+inventory advertises `keep_available: false`. Because real RPC collapses
+timeout/decode/transport failures and daemon error strings into the same
+InvokeResponse error, keep cleanup cannot treat that error as an unambiguous
+refusal: ambiguous staging/jobs stay for reconciliation, preserving MIDI
+recovery; repeated held PCM keeps are refused before allocation. While PCM is
+held, kernel keep jobs expect server-owned MIDI MIME: legacy wire5 daemons that
+omit the field work, while explicit WAV, malformed or contradictory MIME at ack,
+retry or status poisons the job and blocks CAS publication while preserving
+staging; cancellation keeps a bounded cleanup-only reconciler alive after the
+normal worker exits, cleaning staging and active slots on a validated
+`cancelling`→`cancelled` status and quarantining ambiguous/unexpected replies;
+the poller clears its active guard on failure so a fresh authorized cancel
+re-arms, duplicate cancels share one poller with a mutex-guarded pending
+handoff, and the normal worker never respawns it. Review also
+fixed capture-time origin checks for cumulative skew/future/stale heads
+(validating future timestamps before cross-source pruning), queue
+loss ordering with one full-width seqlock drop snapshot (including near-wrap
+and zero-frame regression) and an empty/refill race barrier, callback-capture delay correction, late-clock re-anchoring with the
+manifest's exact ClockSnapshot offset, exact segment/chunk deque capacity
+accounting after grow/trim, single-producer/single-consumer queue wrappers,
+encoding after releasing the history lock, pre-CAS hash verification, and exact
+fake-producer sample comparison through prepare and CAS publication.
+
+PCM capture is opt-in by exact input name or id (`--music-input`); no default
+input is opened and no automatic upload occurs. Offline tests cover the fixes;
+physical input and deployment remain unverified.

@@ -14,10 +14,13 @@ mod capture_export;
 mod takes;
 pub mod history;
 mod observer;
+pub mod pcm_history;
+mod pcm_in;
 
 pub use runtime::{Engine, Options};
 pub use takes::CaptureControl;
 pub use audio_sched::output_names;
+pub use pcm_in::list_music_inputs;
 
 #[cfg(test)]
 mod tests {
@@ -26,5 +29,6 @@ mod tests {
         let options = super::Options::default();
         assert!(options.audio);
         assert_eq!(options.rt_priority, 0);
+        assert!(options.music_inputs.is_empty());
     }
 }

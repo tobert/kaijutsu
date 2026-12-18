@@ -32,3 +32,67 @@ Kaijutsu keeps kernel coordination, model execution, and hardware timing separat
 
 - **Real-time bounds:** Audio synthesis and low-latency MIDI run with dedicated CPU affinity and bounded callback work.
 - **Async producers:** Neural audio and speech models stay off the real-time audio callback thread. They run as async producers behind `hyoushigi` anticipation, using lead-time estimates and CAS caching to meet hardware DAC deadlines.
+
+## Retained MIDI and PCM keep
+
+`kaijutsu-audiod` can retain a bounded rolling history per input and publish a
+requested window to kernel CAS on explicit `kj audio keep` only. No input is
+opened by default, no automatic upload or disk recording happens, and keep is a
+`write` house verb governed by the caller's existing `house` grant and shell
+gate. Workers without `house` are refused even on direct dispatch.
+
+`kj audio devices --node '<node>'` reports MIDI `sources` and a `pcm` object
+with `state`, `export_scope`, `keep_available`, supported formats,
+retention/byte budgets and per-source `format`, `generation`,
+`covered_seconds`, `max_keep_seconds`, loss counters and errors. MIDI keeps
+upload JSON (`application/vnd.kaijutsu.midi-history+json`). PCM keeps would
+upload an original-rate, original-channel/sample-format WAV (`audio/wav`) with
+a trailing `KJPC` JSON manifest chunk carrying window frames, start/end epoch,
+time map, clock snapshot and loss counters; 16 MiB is the whole artifact limit,
+so a format that cannot fit the requested duration is refused with its
+supported maximum rather than truncated. PCM publication is held closed
+(`keep_available: false`) until keep authorization is enforced at every
+authenticated peer entry. Kernel `kj audio keep` rejects `pcm:` at entry
+before selecting a peer, creating staging, or consuming a job slot, and the
+daemon also refuses `keep`/`keep_retry` before reserving or staging for
+old/custom peers. Peer acknowledgement errors remain ambiguous: lost replies,
+transport/decode failures and refusal strings all preserve the reserved
+staging/job for status reconciliation or explicit cancellation, preserving
+existing MIDI recovery behavior.
+
+PCM inputs are opt-in with `--music-input '<exact name or id>'` (repeatable;
+`--list-music-inputs` lists candidates). Selection is exact, ambiguous or
+missing names fail, and the default input device is never used. The daemon
+uses the device's default input config only when its sample format is `i16` or
+`f32` and its rate/channels fit 8 kHz–192 kHz / 1–8 channels; anything else
+fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
+counts overflow; the owner worker holds locks, decodes samples, updates bounded
+history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO. The
+history is frame-oriented: a monotonic frame counter plus capture-time origin
+checks reject backward movement, single jumps, cumulative skew, future
+timestamps and stale/future heads (validated before any cross-source pruning);
+retained bytes charge the allocated
+capacities of both the segment and chunk deques independently (including spare
+slots) plus sample capacities. Windows re-anchor to the current kernel clock
+model at keep time using the same `ClockSnapshot` offset recorded in the
+manifest (with uncertainty), so a late clock-offset sample updates the exported
+mapping instead of freezing startup offset. Queue loss counters use a
+full-width seqlock snapshot (no packed-field saturation; single-writer stores,
+bounded callback); markers apply before the next surviving block, tail loss
+only applies when the queue is still empty after a refill/overflow race,
+invalidates the head even for zero-frame drops or wrapping counters, and
+reports known lost frames without double-counting. Gaps, queue
+overflow, stale heads and changed generations invalidate coverage and are
+refused. Staging uses the existing private
+`/tmp/kaijutsu-audio-<uuid>/capture.json` path. While PCM is held, production
+keep jobs have the server-owned MIDI MIME; legacy daemons that omit `mime` are
+accepted, while explicit WAV, malformed or contradictory MIME on ack, retry or
+status is refused and blocks publication, preserving staging for reconciliation.
+A blocked or cancelled job keeps a cleanup-only cancel reconciler alive (bounded
+status polls with matching id and MIME validation) so `cancelling` → `cancelled`
+removes staging and frees the active slot without CAS publication, release or
+retry; ambiguous or unexpected replies quarantine staging and the slot instead
+of deleting it. A failed or timed-out reconciler clears its active guard so a
+fresh authorized owner cancel can re-arm it; duplicate cancels share one active
+poller via an explicit-request handoff, and the normal worker never respawns
+it automatically. The kernel verifies length and hash before placing bytes in CAS.

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -9,6 +10,7 @@ use uuid::Uuid;
 const MAX_TAKES: usize = 8;
 const MAX_RECORDS: usize = 32;
 const MAX_TAKE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FUTURE_HEAD: Duration = Duration::from_millis(50);
 const MAX_POOL_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub(crate) struct TakeStatus {
     pub error: Option<String>,
     pub protection: &'static str,
     pub upload_path: String,
+    pub mime: &'static str,
 }
 
 struct Take {
@@ -60,8 +63,9 @@ impl Pool {
             self.takes.remove(&old);
         }
         let (cancel, _) = watch::channel(false);
+        let mime = mime_for_source(&request.source);
         self.takes.insert(request.id, Take {
-            status: TakeStatus { id: request.id, state: "preparing", bytes: 0, hash: None, error: None, protection: "ram", upload_path: request.upload_path.clone() },
+            status: TakeStatus { id: request.id, state: "preparing", bytes: 0, hash: None, error: None, protection: "ram", upload_path: request.upload_path.clone(), mime },
             request, payload: None, charge: MAX_TAKE_BYTES, cancel,
         });
         Ok(true)
@@ -79,20 +83,41 @@ impl Pool {
     }
 }
 
+fn mime_for_source(source: &str) -> &'static str {
+    if source.starts_with("pcm:") {
+        kaijutsu_audio::PCM_WAV_MIME
+    } else {
+        kaijutsu_audio::MIDI_HISTORY_MIME
+    }
+}
+
 #[derive(Clone)]
 pub struct CaptureControl {
     observation: Option<Arc<Mutex<crate::observer::Observation>>>,
+    pcm: Arc<Mutex<crate::pcm_history::PcmHistoryStore>>,
     ssh: kaijutsu_client::SshConfig,
     pool: Arc<Mutex<Pool>>,
     node: String,
     instance: String,
     /// Read at keep time so the artifact carries the clock offset its window stamps used.
     clock: kaijutsu_client::KernelClockHandle,
+    /// PCM publication is held closed until keep authorization is enforced at
+    /// every authenticated peer entry. No public option enables it yet.
+    pcm_keep_enabled: bool,
 }
 
 impl CaptureControl {
     pub fn new(engine: &crate::Engine, ssh: kaijutsu_client::SshConfig, node: String, instance: String) -> Self {
-        Self { observation: engine.observation.clone(), ssh, pool: Arc::new(Mutex::new(Pool::default())), node, instance, clock: engine.clock.clone() }
+        Self {
+            observation: engine.observation.clone(),
+            pcm: engine.pcm.clone(),
+            ssh,
+            pool: Arc::new(Mutex::new(Pool::default())),
+            node,
+            instance,
+            clock: engine.clock.clone(),
+            pcm_keep_enabled: false,
+        }
     }
 
     pub fn shutdown(&self) {
@@ -106,6 +131,13 @@ impl CaptureControl {
                     Some(observation) => observation.lock().expect("MIDI observation lock poisoned").inventory(),
                     None => serde_json::json!({"backend":"alsa","state":"disabled","ports":[],"sources":[]}),
                 };
+                let mut pcm = self
+                    .pcm
+                    .lock()
+                    .expect("PCM observation lock poisoned")
+                    .inventory_json(std::time::Instant::now());
+                pcm["keep_available"] = self.pcm_keep_enabled.into();
+                inventory["pcm"] = pcm;
                 inventory["node"] = self.node.clone().into();
                 inventory["instance"] = self.instance.clone().into();
                 inventory
@@ -127,6 +159,9 @@ impl CaptureControl {
                         let take = pool.takes.get_mut(&id).ok_or("unknown keep id; RAM takes do not survive daemon restart")?;
                         if take.status.state != "failed" { return Err("only a failed upload can be retried".into()); }
                         if path == take.request.upload_path { return Err("retry requires a fresh staging path".into()); }
+                        if take.request.source.starts_with("pcm:") && !self.pcm_keep_enabled {
+                            return Err("PCM keep export is disabled pending verified peer authorization".into());
+                        }
                         take.request.upload_path = path.to_string();
                         take.status.upload_path = path.to_string();
                         take.cancel = watch::channel(false).0;
@@ -169,7 +204,13 @@ impl CaptureControl {
     }
 
     async fn keep(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
-        if self.observation.is_none() { return Err("MIDI is disabled".into()); }
+        if request.source.starts_with("pcm:") {
+            if !self.pcm_keep_enabled {
+                return Err("PCM keep export is disabled pending verified peer authorization".into());
+            }
+        } else if self.observation.is_none() {
+            return Err("MIDI is disabled".into());
+        }
         let inserted = self.pool.lock().expect("take pool lock poisoned").reserve(request.clone())?;
         if !inserted {
             return serde_json::to_value(&self.pool.lock().expect("take pool lock poisoned").takes[&request.id].status)
@@ -184,31 +225,13 @@ impl CaptureControl {
     }
 
     async fn prepare(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
-        let observation = self.observation.clone().ok_or("MIDI is disabled")?;
-        let selection = request.clone();
-        let node = self.node.clone();
-        let instance = self.instance.clone();
-        let clock = self.clock.snapshot();
-        let result = tokio::task::spawn_blocking(move || {
-            let (window, epoch) = {
-                let mut observation = observation.lock().expect("MIDI observation lock poisoned");
-                let (head, epoch) = observation.head.ok_or("MIDI input has not reported a complete read head")?;
-                if head.elapsed() > std::time::Duration::from_secs(1) { return Err("MIDI read head is stale; input may not be keeping up".into()); }
-                let window = observation.history.keep(&selection.source, selection.generation, selection.seconds as f64, head)?;
-                (window, epoch)
-            };
-            #[derive(Serialize)]
-            struct Artifact {
-                v: u32, kind: &'static str, request_id: Uuid, node: String, instance: String,
-                window_end_ns: u64, window_start_ns: u64, clock: kaijutsu_audio::ClockSnapshot,
-                window: crate::history::HistoryWindow,
-            }
-            let artifact = Artifact { v: 1, kind: "midi-history", request_id: selection.id, node, instance,
-                window_end_ns: epoch, window_start_ns: epoch.saturating_sub(selection.seconds as u64 * 1_000_000_000), clock, window };
-            let mut writer = LimitedWriter(Vec::new());
-            serde_json::to_writer(&mut writer, &artifact).map_err(|e| e.to_string())?;
-            Ok::<Arc<[u8]>, String>(writer.0.into())
-        }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")));
+        let result = if request.source.starts_with("pcm:") {
+            self.prepare_pcm(&request).await
+        } else if self.observation.is_none() {
+            Err("MIDI is disabled".into())
+        } else {
+            self.prepare_midi(&request).await
+        };
         let payload = match result {
             Ok(payload) => payload,
             Err(error) => {
@@ -229,6 +252,72 @@ impl CaptureControl {
         self.start_upload(request.id)?;
         serde_json::to_value(&self.pool.lock().expect("take pool lock poisoned").takes[&request.id].status)
             .map_err(|e| e.to_string())
+    }
+
+    async fn prepare_midi(&self, selection: &KeepRequest) -> Result<Arc<[u8]>, String> {
+        let observation = self.observation.clone().ok_or("MIDI is disabled")?;
+        let selection = selection.clone();
+        let node = self.node.clone();
+        let instance = self.instance.clone();
+        let clock = self.clock.snapshot();
+        tokio::task::spawn_blocking(move || {
+            let (window, epoch) = {
+                let mut observation = observation.lock().expect("MIDI observation lock poisoned");
+                let (head, epoch) = observation.head.ok_or("MIDI input has not reported a complete read head")?;
+                if head.elapsed() > std::time::Duration::from_secs(1) { return Err("MIDI read head is stale; input may not be keeping up".into()); }
+                let window = observation.history.keep(&selection.source, selection.generation, selection.seconds as f64, head)?;
+                (window, epoch)
+            };
+            #[derive(Serialize)]
+            struct Artifact {
+                v: u32, kind: &'static str, request_id: Uuid, node: String, instance: String,
+                window_end_ns: u64, window_start_ns: u64, clock: kaijutsu_audio::ClockSnapshot,
+                window: crate::history::HistoryWindow,
+            }
+            let artifact = Artifact { v: 1, kind: "midi-history", request_id: selection.id, node, instance,
+                window_end_ns: epoch, window_start_ns: epoch.saturating_sub(selection.seconds as u64 * 1_000_000_000), clock, window };
+            let mut writer = LimitedWriter(Vec::new());
+            serde_json::to_writer(&mut writer, &artifact).map_err(|e| e.to_string())?;
+            Ok::<Arc<[u8]>, String>(writer.0.into())
+        }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
+    }
+
+    async fn prepare_pcm(&self, selection: &KeepRequest) -> Result<Arc<[u8]>, String> {
+        let pcm = self.pcm.clone();
+        let selection = selection.clone();
+        let node = self.node.clone();
+        let instance = self.instance.clone();
+        let clock = self.clock.clone();
+        tokio::task::spawn_blocking(move || {
+            let captured_at = std::time::Instant::now();
+            let local_epoch = kaijutsu_client::local_epoch_ns();
+            let clock_snapshot = clock.snapshot();
+            let kernel_now_ns = kernel_now_from_snapshot(local_epoch, &clock_snapshot);
+            // Snapshot and copy the bounded window under the history lock, then
+            // release it before remapping and encoding so other inputs/queues
+            // keep draining.
+            let (mut snapshot, head_at) = {
+                let mut store = pcm.lock().expect("PCM observation lock poisoned");
+                let head = store
+                    .head(&selection.source)
+                    .ok_or("PCM input has not reported a complete read head")?;
+                if head.at > captured_at + MAX_FUTURE_HEAD {
+                    return Err("PCM read head is in the future; input timestamps are invalid".into());
+                }
+                if store.head_is_stale(&selection.source, captured_at) {
+                    return Err("PCM read head is stale; input may not be keeping up".into());
+                }
+                let snapshot = store.keep(
+                    &selection.source,
+                    selection.generation,
+                    f64::from(selection.seconds),
+                    head.at,
+                )?;
+                (snapshot, head.at)
+            };
+            remap_window_to_kernel_time(&mut snapshot.window, head_at, captured_at, kernel_now_ns);
+            encode_pcm_artifact(&selection, &node, &instance, clock_snapshot, &snapshot).map(Into::into)
+        }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
     }
 
     fn start_upload(&self, id: Uuid) -> Result<(), String> {
@@ -262,6 +351,102 @@ impl CaptureControl {
         });
         Ok(())
     }
+}
+
+/// Convert a local wallclock timestamp using the same ClockSnapshot recorded
+/// in the manifest, so the snapshot offset and window epoch cannot diverge if
+/// a ping sample lands between separate clock handle reads.
+fn kernel_now_from_snapshot(local_epoch_ns: u64, snapshot: &kaijutsu_audio::ClockSnapshot) -> u64 {
+    match snapshot.offset_ns {
+        Some(offset) => local_epoch_ns.saturating_add_signed(offset),
+        None => local_epoch_ns,
+    }
+}
+
+/// Re-anchor the frame window to kernel time using local monotonic capture
+/// truth and the current kernel clock model at keep time. A late clock-offset
+/// sample therefore updates the exported mapping and uncertainty together.
+fn remap_window_to_kernel_time(
+    window: &mut kaijutsu_audio::PcmWindow,
+    head_at: std::time::Instant,
+    captured_at: std::time::Instant,
+    kernel_now_ns: u64,
+) {
+    let elapsed_ns = captured_at
+        .saturating_duration_since(head_at)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64;
+    let head_kernel_ns = kernel_now_ns.saturating_sub(elapsed_ns);
+    let length_ns = (u128::from(window.frames()) * 1_000_000_000
+        / u128::from(window.format.sample_rate)) as u64;
+    let start_kernel_ns = head_kernel_ns.saturating_sub(length_ns);
+    if let Ok(map) = kaijutsu_audio::PcmTimeMap::new(
+        window.format.sample_rate,
+        window.start_frame,
+        start_kernel_ns,
+    ) {
+        window.time_map = map;
+    }
+}
+
+fn encode_pcm_artifact(
+    selection: &KeepRequest,
+    node: &str,
+    instance: &str,
+    clock: kaijutsu_audio::ClockSnapshot,
+    snapshot: &crate::pcm_history::PcmSnapshot,
+) -> Result<Vec<u8>, String> {
+    let window = &snapshot.window;
+    #[derive(Serialize)]
+    struct PcmArtifact<'a> {
+        v: u32,
+        kind: &'static str,
+        mime: &'static str,
+        request_id: Uuid,
+        node: &'a str,
+        instance: &'a str,
+        source: &'a str,
+        generation: Uuid,
+        format: kaijutsu_audio::PcmFormat,
+        requested_seconds: u32,
+        window_start_frame: u64,
+        window_end_frame: u64,
+        frames: u64,
+        window_start_ns: u64,
+        window_end_ns: u64,
+        anchor_epoch_ns: u64,
+        time_map: kaijutsu_audio::PcmTimeMap,
+        clock: kaijutsu_audio::ClockSnapshot,
+        gaps: Vec<serde_json::Value>,
+        stream_gaps: u64,
+        stream_lost_frames: u64,
+    }
+    let artifact = PcmArtifact {
+        v: kaijutsu_audio::PCM_MANIFEST_VERSION,
+        kind: "pcm-wav",
+        mime: kaijutsu_audio::PCM_WAV_MIME,
+        request_id: selection.id,
+        node,
+        instance,
+        source: &selection.source,
+        generation: selection.generation,
+        format: window.format,
+        requested_seconds: selection.seconds,
+        window_start_frame: window.start_frame,
+        window_end_frame: window.end_frame,
+        frames: window.frames(),
+        window_start_ns: window.start_epoch_ns(),
+        window_end_ns: window.end_epoch_ns(),
+        anchor_epoch_ns: window.time_map.anchor.epoch_ns,
+        time_map: window.time_map,
+        clock,
+        gaps: Vec::new(),
+        stream_gaps: snapshot.stream_gaps,
+        stream_lost_frames: snapshot.stream_lost_frames,
+    };
+    let manifest = serde_json::to_vec(&artifact).map_err(|e| e.to_string())?;
+    kaijutsu_audio::encode_pcm_wav(window, &manifest, MAX_TAKE_BYTES as u64)
+        .map_err(|e| e.to_string())
 }
 
 fn validate_request(request: &KeepRequest) -> Result<(), String> {
@@ -329,7 +514,16 @@ mod tests {
     }
 
     fn controller() -> CaptureControl {
-        CaptureControl { observation: None, ssh: kaijutsu_client::SshConfig::default(), clock: kaijutsu_client::KernelClockHandle::new(), pool: Arc::new(Mutex::new(Pool::default())), node:"audio/test".into(), instance:"test".into() }
+        CaptureControl {
+            observation: None,
+            pcm: Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default())),
+            ssh: kaijutsu_client::SshConfig::default(),
+            pool: Arc::new(Mutex::new(Pool::default())),
+            node: "audio/test".into(),
+            instance: "test".into(),
+            clock: kaijutsu_client::KernelClockHandle::new(),
+            pcm_keep_enabled: false,
+        }
     }
 
     #[tokio::test]
@@ -400,4 +594,481 @@ mod tests {
             }
         }).await.unwrap();
     }
+
+    #[test]
+    fn keep_mime_follows_explicit_source_namespace() {
+        assert_eq!(mime_for_source("24:0"), kaijutsu_audio::MIDI_HISTORY_MIME);
+        assert_eq!(mime_for_source("pcm:mic"), kaijutsu_audio::PCM_WAV_MIME);
+    }
+
+    #[tokio::test]
+    async fn inventory_always_reports_pcm_scope_without_opening_inputs() {
+        let control = controller();
+        let value: serde_json::Value = serde_json::from_slice(
+            &control.handle("inventory", b"{}").await.unwrap()
+        ).unwrap();
+        assert_eq!(value["state"], "disabled");
+        assert_eq!(value["pcm"]["state"], "disabled");
+        assert_eq!(value["pcm"]["mime"], "audio/wav");
+        assert_eq!(value["pcm"]["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(value["pcm"]["keep_available"], false);
+        assert!(value["pcm"]["export_scope"].as_str().unwrap().contains("explicit kj audio keep only"));
+    }
+
+    #[tokio::test]
+    async fn non_pcm_refusals_on_midi_disabled_controller_do_not_strand_budget() {
+        let control = controller();
+        for _ in 0..2 {
+            let request = KeepRequest {
+                id: Uuid::new_v4(),
+                source: "24:0".into(),
+                generation: Uuid::new_v4(),
+                seconds: 1,
+                upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            };
+            let params = serde_json::to_vec(&serde_json::json!({
+                "id": request.id,
+                "source": request.source,
+                "generation": request.generation,
+                "seconds": request.seconds,
+                "upload_path": request.upload_path,
+            })).unwrap();
+            let error = control.handle("keep", &params).await.unwrap_err();
+            assert!(error.contains("MIDI is disabled"), "{error}");
+        }
+        assert!(control.pool.lock().unwrap().takes.is_empty(), "refusals must not retain charged reservations");
+        let pcm_request = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:mic".into(),
+            generation: Uuid::new_v4(),
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        assert!(
+            control.pool.lock().unwrap().reserve(pcm_request).unwrap(),
+            "valid PCM admission must not be blocked by MIDI refusals"
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_keep_and_retry_fail_closed_by_default() {
+        let control = controller();
+        let request = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:mic".into(),
+            generation: Uuid::new_v4(),
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let params = serde_json::to_vec(&serde_json::json!({
+            "id": request.id,
+            "source": request.source,
+            "generation": request.generation,
+            "seconds": request.seconds,
+            "upload_path": request.upload_path,
+        })).unwrap();
+        let error = control.handle("keep", &params).await.unwrap_err();
+        assert!(error.to_lowercase().contains("disabled"), "{error}");
+        assert!(control.pool.lock().unwrap().takes.is_empty());
+
+        let retry_request = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:retry".into(),
+            generation: Uuid::new_v4(),
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        control.pool.lock().unwrap().reserve(retry_request.clone()).unwrap();
+        control
+            .pool
+            .lock()
+            .unwrap()
+            .takes
+            .get_mut(&retry_request.id)
+            .unwrap()
+            .status
+            .state = "failed";
+        let fresh_path = format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4());
+        let retry_params = serde_json::to_vec(&serde_json::json!({
+            "id": retry_request.id,
+            "upload_path": fresh_path,
+        })).unwrap();
+        let error = control.handle("keep_retry", &retry_params).await.unwrap_err();
+        assert!(error.to_lowercase().contains("disabled"), "{error}");
+        assert_eq!(
+            control.pool.lock().unwrap().takes[&retry_request.id].request.upload_path,
+            retry_request.upload_path
+        );
+    }
+
+    #[tokio::test]
+    async fn pcm_keep_without_a_head_fails_explicitly_without_stranding_budget() {
+        let mut control = controller();
+        control.pcm_keep_enabled = true;
+        let request = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:mic".into(),
+            generation: Uuid::new_v4(),
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let params = serde_json::to_vec(&serde_json::json!({
+            "id": request.id,
+            "source": request.source,
+            "generation": request.generation,
+            "seconds": request.seconds,
+            "upload_path": request.upload_path,
+        })).unwrap();
+        let error = control.handle("keep", &params).await.unwrap_err();
+        assert!(error.contains("read head"), "{error}");
+        assert!(control.pool.lock().unwrap().takes.is_empty());
+    }
+
+    #[test]
+    fn pcm_artifact_is_original_rate_wav_with_manifest_and_no_base64() {
+        use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples, PcmTimeMap, PcmWindow};
+        let format = PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            sample_format: PcmSampleFormat::F32,
+        };
+        let window = PcmWindow {
+            format,
+            start_frame: 96_000,
+            end_frame: 96_000 + 480,
+            time_map: PcmTimeMap::new(48_000, 96_000, 10_000_000_000).unwrap(),
+            samples: PcmSamples::F32((0..960).map(|i| i as f32 / 1000.0).collect()),
+        };
+        let snapshot = crate::pcm_history::PcmSnapshot {
+            window,
+            stream_gaps: 0,
+            stream_lost_frames: 0,
+        };
+        let selection = request();
+        let pcm_selection = KeepRequest {
+            source: "pcm:mic".into(),
+            seconds: 1,
+            ..selection
+        };
+        let wav = encode_pcm_artifact(
+            &pcm_selection,
+            "audio/test",
+            "instance-1",
+            kaijutsu_audio::ClockSnapshot {
+                offset_ns: None,
+                uncertainty_ns: None,
+                samples: 0,
+                dialed_in: false,
+                sampled_at_epoch_ns: 0,
+            },
+            &snapshot,
+        ).unwrap();
+        let parsed = kaijutsu_audio::parse_pcm_wav(&wav).unwrap();
+        assert_eq!(parsed.format, format);
+        assert_eq!(parsed.frames, 480);
+        assert_eq!(parsed.data.len(), 480 * 8);
+        let manifest: serde_json::Value = serde_json::from_slice(&parsed.manifest.unwrap()).unwrap();
+        assert_eq!(manifest["v"], 1);
+        assert_eq!(manifest["kind"], "pcm-wav");
+        assert_eq!(manifest["mime"], "audio/wav");
+        assert_eq!(manifest["request_id"], pcm_selection.id.to_string());
+        assert_eq!(manifest["source"], "pcm:mic");
+        assert_eq!(manifest["format"]["sample_rate"], 48_000);
+        assert_eq!(manifest["window_start_frame"], 96_000);
+        assert_eq!(manifest["window_end_frame"], 96_480);
+        assert_eq!(manifest["window_start_ns"], 10_000_000_000u64);
+        assert_eq!(manifest["window_end_ns"], 10_010_000_000u64);
+        assert_eq!(manifest["anchor_epoch_ns"], 10_000_000_000u64);
+        assert_eq!(manifest["time_map"]["anchor"]["frame"], 96_000);
+        assert_eq!(manifest["gaps"].as_array().unwrap().len(), 0);
+        assert_eq!(manifest["clock"]["dialed_in"], false);
+    }
+    #[test]
+    fn fake_input_prepare_preserves_exact_stereo_samples_and_offsets() {
+        use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore};
+        use crate::pcm_in::{PcmCaptureQueue, QueueDrainer};
+        use kaijutsu_audio::{parse_pcm_wav, PcmFormat, PcmSampleFormat, PcmSamples};
+        let rate = 48_000u32;
+        let format = PcmFormat { sample_rate: rate, channels: 2, sample_format: PcmSampleFormat::F32 };
+        let frame_bytes = format.frame_bytes();
+        let base = std::time::Instant::now() - std::time::Duration::from_millis(12_500);
+        let parts = PcmCaptureQueue::split(format).unwrap();
+        let mut producer = parts.producer;
+        let mut consumer = parts.consumer;
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits {
+            source_bytes: 10 * rate as usize * frame_bytes + 4096,
+            ..PcmHistoryLimits::default()
+        }).unwrap();
+        let generation = store.watch_started("pcm:fake", format, base).unwrap();
+        let mut drainer = QueueDrainer::new("pcm:fake".into(), format);
+        let total_frames = 12u64 * u64::from(rate);
+        let block_frames = 960usize;
+        let sample_value = |frame: u64, channel: usize| -> f32 {
+            let base = ((frame % 1000) as f32 - 500.0) / 1000.0;
+            if channel == 0 { base } else { -base - 0.01 }
+        };
+        let mut frame = 0u64;
+        while frame < total_frames {
+            let frames = block_frames.min((total_frames - frame) as usize);
+            let mut samples = vec![0.0f32; frames * 2];
+            for local in 0..frames {
+                let absolute = frame + local as u64;
+                samples[local * 2] = sample_value(absolute, 0);
+                samples[local * 2 + 1] = sample_value(absolute, 1);
+            }
+            // Distinct impulse markers at alternating channels on half-second beats.
+            for beat in 0..24u64 {
+                let onset = beat * u64::from(rate) / 2;
+                if onset >= frame && onset < frame + frames as u64 {
+                    let channel = if beat % 2 == 0 { 0 } else { 1 };
+                    samples[((onset - frame) as usize) * 2 + channel] = 0.8;
+                }
+            }
+            let raw: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            let observed = base + std::time::Duration::from_nanos(
+                (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64
+            );
+            let epoch_ns = 1_700_000_000_000_000_000u64
+                + (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64;
+            assert!(producer.push_block(frame, observed, epoch_ns, &raw));
+            frame += frames as u64;
+            if frame.is_multiple_of(4800) {
+                drainer.drain(&mut consumer, &mut store, observed);
+            }
+        }
+        drainer.drain(&mut consumer, &mut store, base + std::time::Duration::from_secs(12));
+        let head = store.head("pcm:fake").unwrap();
+        assert_eq!(head.frame, total_frames);
+        let status = store.inventory(head.at).remove(0);
+        assert!(status.retained_frames >= 8 * u64::from(rate));
+        assert!(status.retained_bytes <= store.limits().source_bytes);
+
+        let selection = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:fake".into(),
+            generation,
+            seconds: 8,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let store_arc = Arc::new(Mutex::new(store));
+        let mut control = controller();
+        control.pcm = store_arc;
+        control.pcm_keep_enabled = true;
+        let wav = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(control.prepare_pcm(&selection))
+            .unwrap();
+        let parsed = parse_pcm_wav(&wav).unwrap();
+        assert_eq!(parsed.format, format);
+        assert_eq!(parsed.frames, 8 * u64::from(rate));
+        assert_eq!(parsed.data.len(), 8 * rate as usize * frame_bytes);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(parsed.manifest.as_ref().unwrap()).unwrap();
+        let start = head.frame - 8 * u64::from(rate);
+        assert_eq!(manifest["window_start_frame"], start);
+        assert_eq!(manifest["window_end_frame"], head.frame);
+        assert_eq!(manifest["frames"], 8 * u64::from(rate));
+        assert_eq!(manifest["anchor_epoch_ns"], manifest["window_start_ns"]);
+        let start_ns = manifest["window_start_ns"].as_u64().unwrap();
+        let end_ns = manifest["window_end_ns"].as_u64().unwrap();
+        assert!(end_ns.saturating_sub(start_ns).abs_diff(8_000_000_000) <= 1);
+        // Compare every exported sample byte against the deterministic source
+        // sequence for the exact half-open window.
+        let mut expected = Vec::with_capacity(parsed.data.len());
+        for absolute in start..head.frame {
+            expected.extend_from_slice(&sample_value(absolute, 0).to_le_bytes());
+            expected.extend_from_slice(&sample_value(absolute, 1).to_le_bytes());
+        }
+        // Overlay the same impulse markers on the expected byte buffer.
+        for beat in 8..24u64 {
+            let onset = beat * u64::from(rate) / 2;
+            if onset < start || onset >= head.frame {
+                continue;
+            }
+            let relative = (onset - start) as usize;
+            let byte = relative * frame_bytes;
+            let channel = if beat % 2 == 0 { 0 } else { 1 };
+            expected[byte + channel * 4..byte + channel * 4 + 4]
+                .copy_from_slice(&0.8f32.to_le_bytes());
+        }
+        assert_eq!(parsed.data, expected, "full WAV payload must match source samples exactly");
+        // Inject loss after the head: a gap inside the 8 s window is refused.
+        {
+            let mut store = control.pcm.lock().unwrap();
+            store.mark_loss("pcm:fake", head.at + std::time::Duration::from_millis(10));
+            let gap_start = head.frame + 100;
+            let gap_observed = head.at + std::time::Duration::from_millis(100);
+            store.ingest_block(
+                "pcm:fake",
+                gap_start,
+                1_700_000_000_000_000_000 + 13_000_000_000,
+                gap_observed,
+                PcmSamples::F32(vec![0.0; 960 * 2]),
+            ).unwrap();
+            let gap_head = store.head("pcm:fake").unwrap();
+            let error = store.keep("pcm:fake", generation, 8.0, gap_head.at).unwrap_err();
+            assert!(error.contains("gap") || error.contains("incomplete coverage"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pcm_head_is_refused_before_snapshotting() {
+        use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
+        let format = PcmFormat { sample_rate: 8_000, channels: 1, sample_format: PcmSampleFormat::F32 };
+        let now = std::time::Instant::now();
+        let store = Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default()));
+        let generation = store
+            .lock()
+            .unwrap()
+            .watch_started("pcm:stale", format, now - std::time::Duration::from_secs(5))
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .ingest_block(
+                "pcm:stale",
+                0,
+                1_000,
+                now - std::time::Duration::from_secs(4),
+                PcmSamples::F32(vec![0.0; 8_000]),
+            )
+            .unwrap();
+        let mut control = controller();
+        control.pcm = store;
+        control.pcm_keep_enabled = true;
+        let selection = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:stale".into(),
+            generation,
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let error = control.prepare_pcm(&selection).await.unwrap_err();
+        assert!(error.contains("stale"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn late_positive_clock_offset_updates_pcm_epoch_mapping_and_uncertainty() {
+        use kaijutsu_audio::{parse_pcm_wav, ClockSample, PcmFormat, PcmSampleFormat, PcmSamples};
+        let format = PcmFormat { sample_rate: 48_000, channels: 1, sample_format: PcmSampleFormat::F32 };
+        let base = std::time::Instant::now();
+        let observed = base - std::time::Duration::from_secs(2);
+        let started = base - std::time::Duration::from_secs(3);
+        let old_epoch_ns = kaijutsu_client::local_epoch_ns().saturating_sub(2_000_000_000);
+        let store = Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default()));
+        let generation = store
+            .lock()
+            .unwrap()
+            .watch_started("pcm:clock", format, started)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .ingest_block(
+                "pcm:clock",
+                0,
+                old_epoch_ns,
+                observed,
+                PcmSamples::F32(vec![0.1; 96_000]),
+            )
+            .unwrap();
+        let clock = kaijutsu_client::KernelClockHandle::new();
+        let sent = std::time::Instant::now();
+        let sent_epoch_ns = kaijutsu_client::local_epoch_ns();
+        let received = sent + std::time::Duration::from_millis(2);
+        let received_epoch_ns = sent_epoch_ns + 2_000_000;
+        let kernel_epoch_ns = sent_epoch_ns + 1_000_000 + 5_000_000_000;
+        assert!(clock.observe(ClockSample {
+            sent,
+            sent_epoch_ns,
+            kernel_epoch_ns,
+            received,
+            received_epoch_ns,
+        }));
+        let snapshot = clock.snapshot();
+        assert_eq!(snapshot.offset_ns, Some(5_000_000_000));
+        assert!(!snapshot.dialed_in);
+        assert!(snapshot.uncertainty_ns.is_some());
+        let mut control = controller();
+        control.pcm = store;
+        control.clock = clock;
+        control.pcm_keep_enabled = true;
+        let selection = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:clock".into(),
+            generation,
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let wav = control.prepare_pcm(&selection).await.unwrap();
+        let parsed = parse_pcm_wav(&wav).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(parsed.manifest.as_ref().unwrap()).unwrap();
+        let start_ns = manifest["window_start_ns"].as_u64().unwrap();
+        let end_ns = manifest["window_end_ns"].as_u64().unwrap();
+        let expected_start = control.clock.now_ns().saturating_sub(1_000_000_000);
+        assert!(
+            start_ns.abs_diff(expected_start) < 200_000_000,
+            "late +offset should map the window in kernel time: got {start_ns}, expected ~{expected_start}"
+        );
+        let old_window_start = old_epoch_ns + 1_000_000_000;
+        assert!(start_ns.saturating_sub(old_window_start) > 3_500_000_000);
+        assert!(end_ns.saturating_sub(start_ns).abs_diff(1_000_000_000) <= 1);
+        assert_eq!(manifest["anchor_epoch_ns"], start_ns);
+        assert_eq!(manifest["clock"]["offset_ns"], 5_000_000_000i64);
+        assert_eq!(manifest["clock"]["dialed_in"], false);
+        assert!(manifest["clock"]["uncertainty_ns"].as_u64().is_some());
+    }
+    #[test]
+    fn kernel_epoch_uses_the_same_clock_snapshot_offset() {
+        let snapshot = kaijutsu_audio::ClockSnapshot {
+            offset_ns: Some(5_000_000_000),
+            uncertainty_ns: Some(1_000_000),
+            samples: 3,
+            dialed_in: false,
+            sampled_at_epoch_ns: 1,
+        };
+        assert_eq!(kernel_now_from_snapshot(1_700_000_000_000_000_000, &snapshot), 1_700_000_005_000_000_000);
+        let identity = kaijutsu_audio::ClockSnapshot { offset_ns: None, ..snapshot };
+        assert_eq!(kernel_now_from_snapshot(1_700_000_000_000_000_000, &identity), 1_700_000_000_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn future_pcm_head_is_refused_before_snapshot() {
+        use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
+        let format = PcmFormat { sample_rate: 8_000, channels: 1, sample_format: PcmSampleFormat::F32 };
+        let now = std::time::Instant::now();
+        let store = Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default()));
+        let generation = store
+            .lock()
+            .unwrap()
+            .watch_started("pcm:future", format, now - std::time::Duration::from_secs(1))
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .ingest_block(
+                "pcm:future",
+                0,
+                1_000,
+                now + std::time::Duration::from_millis(40),
+                PcmSamples::F32(vec![0.0; 1_600]),
+            )
+            .unwrap();
+        let mut control = controller();
+        control.pcm = store;
+        control.pcm_keep_enabled = true;
+        let selection = KeepRequest {
+            id: Uuid::new_v4(),
+            source: "pcm:future".into(),
+            generation,
+            seconds: 1,
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+        };
+        let error = control.prepare_pcm(&selection).await.unwrap_err();
+        assert!(error.contains("future"), "{error}");
+    }
+
 }

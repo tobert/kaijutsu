@@ -81,7 +81,7 @@ price           what a model's tokens and a provider-billed call cost
 transport       a track's beat clock and tempo
 play            play a sample now, or place it on a track
 midi            MIDI device profiles; send raw MIDI to a device
-audio           audio node devices, kept MIDI, and beat detection
+audio           audio node devices, kept MIDI or PCM, and beat detection
 ```
 
 ### Kernel administration

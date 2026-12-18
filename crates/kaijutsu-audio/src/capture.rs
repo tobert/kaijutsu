@@ -14,6 +14,9 @@ use std::ops::Range;
 /// it, a model can read it raw.
 pub const MIDI_CAPTURE_MIME: &str = "application/vnd.kaijutsu.midi-capture+json";
 
+/// MIME of a retained MIDI history keep artifact (JSON with window metadata).
+pub const MIDI_HISTORY_MIME: &str = "application/vnd.kaijutsu.midi-history+json";
+
 /// The batch record version this build writes and accepts (per-record,
 /// OTIO-style, same policy as [`crate::CLIP_VERSION`]). Breaking field
 /// changes bump it; compatible growth goes in [`CaptureBatch::ext`].
