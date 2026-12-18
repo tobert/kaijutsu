@@ -20,13 +20,20 @@ pub const SYNTHETIC_IDENTITY: &str = "SHA256:synthetic-console-key";
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct KeyBinding { pub fingerprint: String, pub principal: String, pub role: KeyRole }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Character { pub name: String, pub principal: String, pub root: bool, pub retired: bool, pub seat: bool }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Backend { pub name: String, pub kind: String, pub model: String, pub credential: Option<String> }
-#[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct Facts { pub characters: Vec<Character>, pub keys: Vec<KeyBinding>, pub backends: Vec<Backend>, pub found_credentials: Vec<String> }
+/// Explicit mock provenance for resuming a split root/user-key binding: it must
+/// name the same root, principal, and dedicated user key.
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct PendingSetup { pub root: String, pub principal: String, pub key_fingerprint: String }
+/// The setup target an action belongs to. Any host-pin, identity, or root change
+/// makes earlier selected actions stale.
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct SetupTarget { pub root: String, pub host_pin: String, pub identity: String }
+#[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct Facts { pub characters: Vec<Character>, pub keys: Vec<KeyBinding>, pub backends: Vec<Backend>, pub found_credentials: Vec<String>, pub pending_setup: Option<PendingSetup> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Step { Pin, Identity, Root, Model, Roster }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum StepState { Pending, Complete, NoModel, Blocked }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocker {
     PinMismatch { recorded: String, observed: String }, IdentityMismatch { recorded: String, offered: String },
-    Observation(String), AnotherRoot(String), Retired(String), KeyBoundElsewhere(String), CredentialMissing(String), ExistingBackendDiffers(String),
+    Observation(String), AnotherRoot(String), Retired(String), NameCollision(String), KeyBoundElsewhere(String),
+    MissingPendingSetup(String), CredentialMissing(String), ExistingBackendDiffers(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum ModelStatus { NoModel, Selected { spec: BackendSpec, found: bool, configured: bool } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Readiness { NeedsSetup, ReadyNoModel, Ready }
@@ -42,7 +49,7 @@ pub enum ActionKind {
     PinHost { pin: String }, RecordIdentity { fingerprint: String }, EnsureRoot { name: String, key_fingerprint: String },
     ConfigureBackend { spec: BackendSpec }, EnsureMinimumRoster { console: String },
 }
-#[derive(Clone, Debug, PartialEq, Eq)] pub struct Action { pub id: String, pub kind: ActionKind, pub requires_review: bool, pub preview: Vec<String> }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct Action { pub id: String, pub kind: ActionKind, pub target: SetupTarget, pub requires_review: bool, pub preview: Vec<String> }
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum Refusal { PinMismatch { recorded: String, observed: String }, IdentityMismatch { recorded: String, offered: String }, Blocked(Vec<Blocker>) }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Plan { pub status: Status, pub actions: Vec<Action>, pub refusal: Option<Refusal> }
 
@@ -55,8 +62,16 @@ fn valid_name(v: &str) -> bool {
 fn backend_matches(row: &Backend, spec: &BackendSpec) -> bool {
     row.name == spec.name && row.kind == spec.kind && row.model == spec.model && row.credential == spec.credential
 }
-fn action(id: String, kind: ActionKind, preview: Vec<String>) -> Action {
-    Action { id, kind, requires_review: true, preview }
+fn key_owner(facts: &Facts, binding: &KeyBinding) -> String {
+    facts.characters.iter().find(|c| c.principal == binding.principal).map(|c| c.name.clone()).unwrap_or_else(|| binding.principal.clone())
+}
+fn request_target(request: &Request) -> Option<SetupTarget> {
+    let host_pin = request.observed_host_pin.as_ref().filter(|pin| valid_fp(pin))?;
+    let identity = request.identity.as_ref().filter(|id| valid_fp(&id.fingerprint))?;
+    Some(SetupTarget { root: request.root.clone(), host_pin: host_pin.clone(), identity: identity.fingerprint.clone() })
+}
+fn action(id: String, kind: ActionKind, target: &SetupTarget, preview: Vec<String>) -> Action {
+    Action { id, kind, target: target.clone(), requires_review: true, preview }
 }
 
 /// Inspect pure facts. Never writes, probes the network, or reads secrets.
@@ -96,15 +111,26 @@ pub fn inspect(profile: &Profile, request: &Request, facts: &Facts) -> Status {
         let target = facts.characters.iter().find(|c| c.name == request.root);
         let binding = facts.keys.iter().find(|k| &k.fingerprint == key_fp);
         if !others.is_empty() { blockers.push(Blocker::AnotherRoot(others.join(", "))); root_state = StepState::Blocked; }
-        else if target.is_some_and(|c| c.retired) { blockers.push(Blocker::Retired(request.root.clone())); root_state = StepState::Blocked; }
-        else if let Some(b) = binding {
-            let eligible = target.is_some_and(|c| c.principal == b.principal && b.role == KeyRole::User);
-            if !eligible {
-                let owner = facts.characters.iter().find(|c| c.principal == b.principal).map(|c| c.name.clone()).unwrap_or_else(|| b.principal.clone());
-                blockers.push(Blocker::KeyBoundElsewhere(owner)); root_state = StepState::Blocked;
-            } else if target.is_some_and(|c| c.root) {
-                root_state = StepState::Complete; root = Some((request.root.clone(), key_fp.clone()));
+        else if let Some(target) = target {
+            if target.retired {
+                blockers.push(Blocker::Retired(request.root.clone())); root_state = StepState::Blocked;
+            } else if !target.root {
+                blockers.push(Blocker::NameCollision(request.root.clone())); root_state = StepState::Blocked;
+            } else if let Some(b) = binding {
+                if b.principal == target.principal && b.role == KeyRole::User {
+                    root_state = StepState::Complete; root = Some((request.root.clone(), key_fp.clone()));
+                } else {
+                    blockers.push(Blocker::KeyBoundElsewhere(key_owner(facts, b))); root_state = StepState::Blocked;
+                }
+            } else {
+                let provenance = facts.pending_setup.as_ref().is_some_and(|p| {
+                    p.root == request.root && p.principal == target.principal && &p.key_fingerprint == key_fp
+                });
+                if provenance { root_state = StepState::Pending; }
+                else { blockers.push(Blocker::MissingPendingSetup(request.root.clone())); root_state = StepState::Blocked; }
             }
+        } else if let Some(b) = binding {
+            blockers.push(Blocker::KeyBoundElsewhere(key_owner(facts, b))); root_state = StepState::Blocked;
         }
     }
     if !facts.keys.iter().any(|k| k.role == KeyRole::SpecializedMcp) {
@@ -162,30 +188,33 @@ pub fn plan(profile: &Profile, request: &Request, facts: &Facts) -> Plan {
             Some(Refusal::IdentityMismatch { recorded: recorded.clone(), offered: offered.clone() })
         } else { Some(Refusal::Blocked(status.blockers.clone())) };
     if refusal.is_some() { return Plan { status, actions: Vec::new(), refusal }; }
+    let target = request_target(request).expect("validated setup target");
     let mut actions = Vec::new();
     if status.host_pin.is_none() {
         let pin = request.observed_host_pin.clone().expect("validated observation");
-        actions.push(action("pin-host".into(), ActionKind::PinHost { pin: pin.clone() },
-            vec![format!("record host pin {pin} in the local profile (public fingerprint only)")]));
+        actions.push(action("pin-host".into(), ActionKind::PinHost { pin: pin.clone() }, &target,
+            vec![format!("pin host key {pin} in the local profile (public fingerprint only)")]));
     }
     if status.identity.is_none() {
         let fp = request.identity.as_ref().expect("validated identity").fingerprint.clone();
-        actions.push(action(format!("record-identity:{fp}"), ActionKind::RecordIdentity { fingerprint: fp.clone() },
-            vec![format!("record dedicated public identity {fp} in the local profile")]));
+        actions.push(action(format!("record-identity:{fp}"), ActionKind::RecordIdentity { fingerprint: fp.clone() }, &target,
+            vec![format!("record dedicated public key {fp} in the local profile")]));
     }
     if status.root.is_none() {
         let key = status.identity.clone().or_else(|| request.identity.as_ref().map(|i| i.fingerprint.clone())).expect("validated identity");
-        actions.push(action(format!("ensure-root:{}", request.root), ActionKind::EnsureRoot { name: request.root.clone(), key_fingerprint: key.clone() },
-            vec![format!("init --as {} --key <public key {key}>", request.root)]));
+        actions.push(action(format!("ensure-root:{}", request.root), ActionKind::EnsureRoot { name: request.root.clone(), key_fingerprint: key.clone() }, &target,
+            vec![format!("ensure '{}' is the root console with dedicated user key {key}", request.root)]));
     }
     if let ModelStatus::Selected { spec, configured: false, .. } = &status.model {
-        let mut set = format!("kj backend set {} --kind {}", spec.name, spec.kind);
-        match &spec.credential { Some(r) => set.push_str(&format!(" --api-key-ref {r}")), None => set.push_str(" --key-optional") }
-        actions.push(action(format!("configure-backend:{}", spec.name), ActionKind::ConfigureBackend { spec: spec.clone() },
-            vec![set, format!("kj backend model set {} {}", spec.name, spec.model)]));
+        let credential = match &spec.credential {
+            Some(reference) => format!("using credential reference {reference}"),
+            None => "with no credential (keyless)".into(),
+        };
+        actions.push(action(format!("configure-backend:{}", spec.name), ActionKind::ConfigureBackend { spec: spec.clone() }, &target,
+            vec![format!("configure backend '{}' ({}) with model '{}' {credential}", spec.name, spec.kind, spec.model)]));
     }
     if status.roster.is_none() {
-        actions.push(action(format!("roster-minimum:{}", request.root), ActionKind::EnsureMinimumRoster { console: request.root.clone() },
+        actions.push(action(format!("roster-minimum:{}", request.root), ActionKind::EnsureMinimumRoster { console: request.root.clone() }, &target,
             vec![format!("ensure minimum roster: console '{}' only; existing characters stay", request.root)]));
     }
     Plan { status, actions, refusal: None }
@@ -219,22 +248,35 @@ impl MockState {
     }
     fn ensure_root(&mut self, name: &str, key_fp: &str) -> Result<bool, String> {
         self.require_lock()?;
+        if self.profile.host_pin.is_none() { return Err("host pin must be recorded before root".into()); }
+        if self.profile.identity.as_ref().map(|i| i.fingerprint.as_str()) != Some(key_fp) {
+            return Err("dedicated identity must match the root key".into());
+        }
         if let Some(other) = self.facts.characters.iter().find(|c| c.root && !c.retired && c.name != name) {
             return Err(format!("another live root exists: {}", other.name));
         }
         let target = self.facts.characters.iter().position(|c| c.name == name);
-        if target.is_some_and(|i| self.facts.characters[i].retired) { return Err(format!("character '{name}' is retired")); }
         let binding = self.facts.keys.iter().position(|k| k.fingerprint == key_fp);
-        if let Some(i) = binding {
-            let eligible = target.is_some_and(|t| self.facts.characters[t].principal == self.facts.keys[i].principal && self.facts.keys[i].role == KeyRole::User);
-            if !eligible { return Err("key is bound elsewhere or not user-eligible; not relinking".into()); }
+        if let Some(i) = target {
+            if self.facts.characters[i].retired { return Err(format!("character '{name}' is retired")); }
+            if !self.facts.characters[i].root { return Err("non-root character name collision; refusing to promote".into()); }
+            let principal = self.facts.characters[i].principal.clone();
+            if let Some(b) = binding {
+                let eligible = self.facts.keys[b].principal == principal && self.facts.keys[b].role == KeyRole::User;
+                if !eligible { return Err("key is bound elsewhere or not user-eligible; not relinking".into()); }
+                return Ok(false);
+            }
+            let provenance = self.facts.pending_setup.as_ref().is_some_and(|p| {
+                p.root == name && p.principal == principal && p.key_fingerprint == key_fp
+            });
+            if !provenance { return Err("missing pending setup provenance for split root/key resume".into()); }
+            self.facts.keys.push(KeyBinding { fingerprint: key_fp.into(), principal, role: KeyRole::User });
+            self.mutations.push(format!("ensure_root:{name}")); return Ok(true);
         }
-        if target.is_some_and(|i| self.facts.characters[i].root) && binding.is_some() { return Ok(false); }
-        let principal = match target {
-            Some(i) => { self.facts.characters[i].root = true; self.facts.characters[i].principal.clone() }
-            None => { let p = format!("principal:{name}"); self.facts.characters.push(Character { name: name.into(), principal: p.clone(), root: true, retired: false, seat: false }); p }
-        };
-        if binding.is_none() { self.facts.keys.push(KeyBinding { fingerprint: key_fp.into(), principal, role: KeyRole::User }); }
+        if binding.is_some() { return Err("key is bound elsewhere; not relinking".into()); }
+        let principal = format!("principal:{name}");
+        self.facts.characters.push(Character { name: name.into(), principal: principal.clone(), root: true, retired: false, seat: false });
+        self.facts.keys.push(KeyBinding { fingerprint: key_fp.into(), principal, role: KeyRole::User });
         self.mutations.push(format!("ensure_root:{name}")); Ok(true)
     }
     fn configure_backend(&mut self, spec: &BackendSpec) -> Result<bool, String> {
@@ -255,7 +297,10 @@ impl MockState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ApplyOutcome { Applied, AlreadySatisfied }
-#[derive(Clone, Debug, PartialEq, Eq)] pub enum ApplyError { Refused(Refusal), StaleAction(String), Backend(String), NotVerified(Status) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    Refused(Refusal), StaleAction(String), Prerequisite { action_id: String, needed: String }, Backend(String), NotVerified(Status),
+}
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct ApplyReport { pub action_id: String, pub outcome: ApplyOutcome, pub status: Status }
 
 fn satisfied(status: &Status, kind: &ActionKind) -> bool {
@@ -273,6 +318,8 @@ fn satisfied(status: &Status, kind: &ActionKind) -> bool {
 pub fn apply_selected(state: &mut MockState, request: &Request, action: &Action) -> Result<ApplyReport, ApplyError> {
     if !action.requires_review { return Err(ApplyError::StaleAction(action.id.clone())); }
     if let Some(refusal) = plan(&state.profile, request, &state.facts).refusal { return Err(ApplyError::Refused(refusal)); }
+    let current_target = request_target(request).expect("validated setup target");
+    if action.target != current_target { return Err(ApplyError::StaleAction(action.id.clone())); }
     state.lock().map_err(ApplyError::Backend)?;
     let result = (|| {
         let fresh = plan(&state.profile, request, &state.facts);
@@ -280,6 +327,10 @@ pub fn apply_selected(state: &mut MockState, request: &Request, action: &Action)
         if !fresh.actions.iter().any(|planned| planned == action) {
             if satisfied(&fresh.status, &action.kind) { return Ok(ApplyReport { action_id: action.id.clone(), outcome: ApplyOutcome::AlreadySatisfied, status: fresh.status }); }
             return Err(ApplyError::StaleAction(action.id.clone()));
+        }
+        let first = fresh.actions.first().expect("action present in fresh plan");
+        if first != action {
+            return Err(ApplyError::Prerequisite { action_id: action.id.clone(), needed: first.id.clone() });
         }
         let applied = match &action.kind {
             ActionKind::PinHost { pin } => state.set_host_pin(pin),
@@ -376,6 +427,7 @@ mod tests {
         assert!(initial.actions.iter().all(|a| a.requires_review));
         for line in initial.actions.iter().flat_map(|a| &a.preview) {
             assert!(!line.contains("PRIVATE"));
+            assert!(!line.starts_with("kj ") && !line.starts_with("init "), "factual preview, not shell-like: {line}");
             for shipped in ["senpai", "kohai", "banto", "judge"] { assert!(!line.contains(shipped), "no shipped roster: {line}"); }
         }
         (0..3).for_each(|_| { apply_next(&mut state, &request).unwrap(); });
@@ -401,7 +453,8 @@ mod tests {
         let request = fixture::request_scripted();
         let initial = plan(&state.profile, &request, &state.facts);
         let configure = initial.actions.iter().find(|a| matches!(a.kind, ActionKind::ConfigureBackend { .. })).unwrap();
-        assert_eq!(configure.preview, ["kj backend set scripted --kind mock --key-optional", "kj backend model set scripted scripted-test"]);
+        assert!(!configure.preview.iter().any(|line| line.starts_with("kj ") || line.starts_with("init ")), "factual preview, not shell-like");
+        assert_eq!(configure.preview, ["configure backend 'scripted' (mock) with model 'scripted-test' with no credential (keyless)"]);
         let rendered = format!("{:?} {:?}", initial.status, initial.actions);
         assert!(!rendered.contains(secret) && !rendered.contains("fake-secret.txt"));
         let status = apply_all(&mut state, &request);
@@ -463,6 +516,7 @@ mod tests {
                 KeyBinding { fingerprint: "SHA256:separate-mcp-key".into(), principal: "principal:console".into(), role: KeyRole::SpecializedMcp },
                 KeyBinding { fingerprint: "SHA256:legacy-unknown-key".into(), principal: "principal:console".into(), role: KeyRole::Unknown },
             ],
+            pending_setup: Some(PendingSetup { root: "console".into(), principal: "principal:console".into(), key_fingerprint: SYNTHETIC_IDENTITY.into() }),
             ..Facts::default()
         };
         let mut state = MockState {
@@ -492,5 +546,60 @@ mod tests {
         assert!(matches!(apply_selected(&mut unknown, &request, &fixture::plan_no_model().actions[0]).unwrap_err(), ApplyError::Refused(_)));
         assert_eq!(unknown.facts, before_unknown);
         assert!(unknown.mutations.is_empty());
+    }
+
+    #[test]
+    fn root_requires_prerequisites_and_refuses_collisions_or_unproven_binding() {
+        // No root before pin and identity.
+        let mut state = MockState::default();
+        let request = fixture::request_no_model();
+        let initial = plan(&state.profile, &request, &state.facts);
+        let root_action = initial.actions.iter().find(|a| matches!(a.kind, ActionKind::EnsureRoot { .. })).unwrap().clone();
+        let result = apply_selected(&mut state, &request, &root_action);
+        assert!(result.is_err(), "root action must require pin and identity first");
+        assert!(state.facts.characters.is_empty() || state.facts.keys.is_empty());
+
+        // Non-root name collision must refuse, never promote.
+        let mut collision = MockState {
+            profile: Profile { host_pin: Some(SYNTHETIC_HOST_PIN.into()), identity: Some(DedicatedIdentity { fingerprint: SYNTHETIC_IDENTITY.into() }) },
+            facts: Facts {
+                characters: vec![Character { name: "console".into(), principal: "principal:existing".into(), root: false, retired: false, seat: false }],
+                ..Facts::default()
+            },
+            ..MockState::default()
+        };
+        let planned = plan(&collision.profile, &request, &collision.facts);
+        assert!(planned.actions.is_empty(), "non-root console collision must refuse, not promote");
+        assert!(apply_selected(&mut collision, &request, &fixture::plan_no_model().actions[2]).is_err());
+        assert!(collision.mutations.is_empty() && !collision.facts.characters[0].root);
+
+        // Existing root without explicit pending provenance must refuse a fresh key binding.
+        let mut unproven = MockState {
+            profile: Profile { host_pin: Some(SYNTHETIC_HOST_PIN.into()), identity: Some(DedicatedIdentity { fingerprint: SYNTHETIC_IDENTITY.into() }) },
+            facts: Facts {
+                characters: vec![Character { name: "console".into(), principal: "principal:console".into(), root: true, retired: false, seat: false }],
+                ..Facts::default()
+            },
+            ..MockState::default()
+        };
+        let planned = plan(&unproven.profile, &request, &unproven.facts);
+        assert!(planned.actions.is_empty(), "existing root needs matching pending setup provenance");
+        assert!(apply_selected(&mut unproven, &request, &fixture::plan_no_model().actions[2]).is_err());
+        assert!(unproven.mutations.is_empty());
+        unproven.facts.pending_setup = Some(PendingSetup { root: "console".into(), principal: "principal:console".into(), key_fingerprint: "SHA256:other-key".into() });
+        assert!(plan(&unproven.profile, &request, &unproven.facts).actions.is_empty(), "provenance must match the user key");
+        unproven.facts.pending_setup = Some(PendingSetup { root: "console".into(), principal: "principal:other".into(), key_fingerprint: SYNTHETIC_IDENTITY.into() });
+        assert!(plan(&unproven.profile, &request, &unproven.facts).actions.is_empty(), "provenance must match the principal");
+
+        // Profile and host observation changing together still makes old actions stale.
+        let mut changed = MockState::default();
+        let request_a = fixture::request_no_model();
+        let initial_a = plan(&changed.profile, &request_a, &changed.facts);
+        let old_root = initial_a.actions.iter().find(|a| matches!(a.kind, ActionKind::EnsureRoot { .. })).unwrap().clone();
+        changed.profile = Profile { host_pin: Some("SHA256:new-host-pin".into()), identity: Some(DedicatedIdentity { fingerprint: SYNTHETIC_IDENTITY.into() }) };
+        let request_b = Request { observed_host_pin: Some("SHA256:new-host-pin".into()), ..fixture::request_no_model() };
+        let stale = apply_selected(&mut changed, &request_b, &old_root);
+        assert!(stale.is_err(), "changed host/identity setup target must stale old actions");
+        assert!(changed.mutations.is_empty());
     }
 }
