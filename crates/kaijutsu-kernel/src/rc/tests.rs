@@ -4111,6 +4111,322 @@ esac
         );
     }
 
+    /// Discovery and admin parsing keep the legacy `SXX-name.{kai,md}` grammar:
+    /// one to three digits after an uppercase `S`, lowercase names, and only
+    /// `kai` or `md`. Both pieces must accept the same path shapes so `kj rc`
+    /// still names what discovery runs.
+    #[test]
+    fn rc_compat_legacy_filename_grammar() {
+        for name in ["S0-noop.kai", "S00-stance.kai", "S100-many.kai", "S05-also_ok.kai"] {
+            assert!(crate::rc::is_rc_script_filename(name), "{name}");
+            let path = format!("/config/rc/console/create/{name}");
+            let parts = crate::rc::parse_rc_path(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(parts.extension, "kai");
+        }
+        assert!(!crate::rc::is_rc_script_filename("S00-stance.md"));
+        for name in [
+            "S-foo.kai",
+            "S1234-foo.kai",
+            "s00-foo.kai",
+            "S00-Foo.kai",
+            "S00-.kai",
+            "S00-foo.txt",
+            "create/S00-foo.kai",
+            "00-foo.kai",
+        ] {
+            assert!(!crate::rc::is_rc_script_filename(name), "{name} must not be executable");
+        }
+        for path in [
+            "/config/rc/console/create/S0-noop.md",
+            "/config/rc/console/create/S100-many.kai",
+            "/config/rc/console/submit/S05-note.md",
+        ] {
+            let parts = crate::rc::parse_rc_path(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(parts.extension, if path.ends_with(".md") { "md" } else { "kai" });
+        }
+        for path in [
+            "/config/rc/Console/create/S00-foo.kai",
+            "/config/rc/console/spawn/S00-foo.kai",
+            "/config/rc/console/create/S00-Foo.kai",
+            "/config/rc/console/create/00-foo.kai",
+        ] {
+            assert!(crate::rc::parse_rc_path(path).is_err(), "{path} must be rejected");
+        }
+    }
+
+    /// The `create` preflight counts any file or symlink ending in `.kai` as a
+    /// candidate, even an invalid name or dangling link that discovery will
+    /// later fail loudly; companion data, `.keep` markers, and absent
+    /// directories do not count as candidates.
+    #[tokio::test]
+    async fn rc_compat_create_preflight_counts_kai_entries_only() {
+        use crate::vfs::VfsOps;
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        assert!(!crate::rc::create_bucket_has_candidates(&d, "compat-candidates").await.unwrap());
+        install_rc_script_file(&d, "/config/rc/compat-candidates/create/README.md", "data").await;
+        install_rc_script_file(&d, "/config/rc/compat-candidates/create/S00-data.md", "data").await;
+        install_rc_script_file(&d, "/config/rc/compat-candidates/create/S00-off.kai.keep", "").await;
+        assert!(
+            !crate::rc::create_bucket_has_candidates(&d, "compat-candidates").await.unwrap(),
+            "data and .keep entries alone are not candidates"
+        );
+        d.kernel()
+            .vfs()
+            .symlink(
+                std::path::Path::new("/config/rc/compat-candidates/create/S00-dangling.kai"),
+                std::path::Path::new("../../lib/create/missing.kai"),
+            )
+            .await
+            .expect("create dangling rc symlink");
+        assert!(
+            crate::rc::create_bucket_has_candidates(&d, "compat-candidates").await.unwrap(),
+            "a dangling .kai link is a candidate so discovery reports it"
+        );
+        install_rc_script_file(&d, "/config/rc/compat-candidates/create/S10-real.kai", "true").await;
+        assert!(crate::rc::create_bucket_has_candidates(&d, "compat-candidates").await.unwrap());
+    }
+
+    /// Legacy discovery stays lexical for mixed-width `S` sort keys: adding a
+    /// shorter or longer key does not renumber the ones around it. In lexical
+    /// order `S1-one` sits between `S00-first` and `S10-ten`, and `S100-hundred`
+    /// sorts before `S20-last`; numeric sorting would move both.
+    #[tokio::test]
+    async fn rc_compat_discovery_keeps_legacy_lexical_order_for_mixed_width_sort_keys() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        for name in ["S20-last", "S100-hundred", "S10-ten", "S1-one", "S00-first"] {
+            install_rc_script_file(
+                &d,
+                &format!("/config/rc/compat-order/create/{name}.kai"),
+                &format!(
+                    "kj block create --role system --kind text --content-type text/markdown --content 'order-{name}'"
+                ),
+            )
+            .await;
+        }
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-order").as_str(), "--name", "compat-order-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-order-ctx");
+
+        let authored: Vec<String> = block_contents_in(&d, new_id)
+            .into_iter()
+            .filter(|c| c.starts_with("order-"))
+            .collect();
+        assert_eq!(
+            authored,
+            [
+                "order-S00-first",
+                "order-S1-one",
+                "order-S10-ten",
+                "order-S100-hundred",
+                "order-S20-last",
+            ],
+            "legacy lexical order must not change for mixed-width S keys"
+        );
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.script_count, Some(5));
+        let scripts = {
+            let db = d.kernel_db().lock();
+            approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).unwrap()
+        };
+        assert_eq!(
+            scripts.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/config/rc/compat-order/create/S00-first.kai",
+                "/config/rc/compat-order/create/S1-one.kai",
+                "/config/rc/compat-order/create/S10-ten.kai",
+                "/config/rc/compat-order/create/S100-hundred.kai",
+                "/config/rc/compat-order/create/S20-last.kai",
+            ],
+            "run rows must follow the same legacy lexical order"
+        );
+    }
+
+    /// Legacy discovery keeps treating different `S` padding and repeated
+    /// names at different sort keys as distinct executable entries. The
+    /// filenames are the identity; these four steps run in lexical order.
+    #[tokio::test]
+    async fn rc_compat_discovery_accepts_padded_keys_and_repeated_names() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        for (file, marker) in [
+            ("S20-repeat.kai", "repeat-twenty"),
+            ("S00-stance.kai", "pad-two"),
+            ("S0-stance.kai", "pad-one"),
+            ("S10-repeat.kai", "repeat-ten"),
+        ] {
+            install_rc_script_file(
+                &d,
+                &format!("/config/rc/compat-repeat/create/{file}"),
+                &format!(
+                    "kj block create --role system --kind text --content-type text/markdown --content '{marker}'"
+                ),
+            )
+            .await;
+        }
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-repeat").as_str(), "--name", "compat-repeat-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-repeat-ctx");
+        let authored: Vec<String> = block_contents_in(&d, new_id)
+            .into_iter()
+            .filter(|c| ["pad-one", "pad-two", "repeat-ten", "repeat-twenty"].contains(&c.as_str()))
+            .collect();
+        assert_eq!(
+            authored,
+            ["pad-one", "pad-two", "repeat-ten", "repeat-twenty"],
+            "S padding and repeated names remain distinct steps in lexical order"
+        );
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.script_count, Some(4));
+    }
+
+    /// Init.d composition orders by the entry name, not the link target's
+    /// name: a `S05-*.kai` link to `lib/create/S99-shared.kai` runs in the
+    /// S05 slot and records the link path. Companion `.md` data and a
+    /// `.kai.keep` marker beside a script are discovery-inert.
+    #[tokio::test]
+    async fn rc_compat_discovery_uses_entry_name_for_links_and_ignores_keep_and_data() {
+        use crate::vfs::VfsOps;
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        install_rc_script_file(
+            &d,
+            "/config/rc/lib/create/S99-shared.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'marker-linked'",
+        ).await;
+        let vfs = d.kernel().vfs();
+        vfs.symlink(
+            std::path::Path::new("/config/rc/compat-links/create/S05-linked.kai"),
+            std::path::Path::new("../../lib/create/S99-shared.kai"),
+        ).await.expect("create rc symlink");
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-links/create/S10-local.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'marker-local'",
+        ).await;
+        install_rc_script_file(&d, "/config/rc/compat-links/create/S10-local.kai.keep", "").await;
+        install_rc_script_file(&d, "/config/rc/compat-links/create/S10-local.md", "companion data").await;
+
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-links").as_str(), "--name", "compat-links-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-links-ctx");
+        let authored: Vec<String> = block_contents_in(&d, new_id)
+            .into_iter()
+            .filter(|c| c.starts_with("marker-"))
+            .collect();
+        assert_eq!(
+            authored,
+            ["marker-linked", "marker-local"],
+            "link entry name orders the shared body, and data/.keep files do not execute"
+        );
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.script_count, Some(2), ".md and .keep entries are not scripts");
+        let scripts = {
+            let db = d.kernel_db().lock();
+            approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).unwrap()
+        };
+        assert_eq!(
+            scripts.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/config/rc/compat-links/create/S05-linked.kai",
+                "/config/rc/compat-links/create/S10-local.kai",
+            ],
+            "the link path is the recorded source identity"
+        );
+    }
+
+    /// A local override at a shipped slot keeps that slot's order and runs
+    /// once. Replacing the composed link with a regular file and placing a
+    /// `.keep` marker beside it is discovery-inert: the same-sort-key sibling
+    /// still runs after it, and the shipped body does not also run.
+    #[tokio::test]
+    async fn rc_compat_local_override_keeps_its_slot_and_runs_once() {
+        use crate::vfs::VfsOps;
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        install_rc_script_file(
+            &d,
+            "/config/rc/lib/create/S10-shared.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'override-shipped'",
+        ).await;
+        let vfs = d.kernel().vfs();
+        let override_path = "/config/rc/compat-override/create/S10-binding.kai";
+        vfs.symlink(
+            std::path::Path::new(override_path),
+            std::path::Path::new("../../lib/create/S10-shared.kai"),
+        ).await.expect("create rc symlink");
+        vfs.unlink(std::path::Path::new(override_path)).await.expect("unlink composed link");
+        install_rc_script_file(
+            &d,
+            override_path,
+            "kj block create --role system --kind text --content-type text/markdown --content 'override-local'",
+        ).await;
+        install_rc_script_file(&d, &format!("{override_path}.keep"), "").await;
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-override/create/S00-first.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'override-first'",
+        ).await;
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-override/create/S10-zeta.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'override-after'",
+        ).await;
+
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-override").as_str(), "--name", "compat-override-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-override-ctx");
+        let authored: Vec<String> = block_contents_in(&d, new_id)
+            .into_iter()
+            .filter(|c| c.starts_with("override-"))
+            .collect();
+        assert_eq!(
+            authored,
+            ["override-first", "override-local", "override-after"],
+            "local override keeps its slot, replaces the shipped body, and runs once"
+        );
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.script_count, Some(3), "the kept override is one script");
+        let scripts = {
+            let db = d.kernel_db().lock();
+            approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).unwrap()
+        };
+        assert_eq!(
+            scripts.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/config/rc/compat-override/create/S00-first.kai",
+                "/config/rc/compat-override/create/S10-binding.kai",
+                "/config/rc/compat-override/create/S10-zeta.kai",
+            ],
+            "the override keeps the S10-binding slot before its S10-zeta sibling"
+        );
+    }
+
     /// Source identity is the link path: an init.d-style symlink is recorded,
     /// and named in failure blocks, by the path the rc directory lists, not by
     /// the file it resolves to.
