@@ -1,0 +1,4 @@
+# Claude Code sessions attach client-driven: the client runs inference and
+# the kernel runs no turns in them (docs/rc.md, "Client-driven sessions").
+[sessions]
+placement = "client"

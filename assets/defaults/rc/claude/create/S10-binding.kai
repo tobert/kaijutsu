@@ -1,0 +1,41 @@
+# claude: dual-mode loadout (docs/claude-character.md). A native context is a
+# model-named character's broad seat: every instance and facade is bound, a
+# few tools are loaded, and tool_search finds the rest. A client-driven
+# context is a Claude Code session over kaijutsu-mcp; it keeps the reach a
+# bridge session has had, without `house` or `operator`.
+#
+# Neither placement takes `house`, `operator`, `config-write`, `system`,
+# `admin` or `senpai`; native also leaves out `exec` and `cc`. With a host
+# authority file (`<config-root>/rc/claude/authority.toml`,
+# docs/character-authority.md) the kernel writes the placement's grants and
+# enforces its ceiling; each allow below then repeats a grant, and one the
+# file does not hold fails the create, naming the entry and the file.
+set -e
+if test "${KJ_PLACEMENT:-native}" = "session"; then
+  kj binding profile 'session'
+  kj binding allow "*"
+  kj binding allow "facade:*"
+  kj binding allow "drive"
+  kj binding allow "drift"
+  kj binding allow "transport"
+  kj binding allow "exec"
+  kj binding allow "editor"
+  kj binding allow "cc"
+  exit 0
+fi
+
+kj binding profile 'native'
+kj binding allow "*"
+kj binding allow "facade:*"
+# `*` does not cover the opt-in turn instance or any kj verb authority.
+kj binding allow "builtin.turn"
+kj binding allow "drift"
+kj binding allow "drive"
+kj binding allow "fork"
+kj binding allow "editor"
+kj binding allow "transport"
+
+# Loaded tools for native model requests (docs/tools.md); tool_search finds
+# the rest of the binding.
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.file:read' 'builtin.file:edit'

@@ -84,7 +84,10 @@ fn collect_seeds(dir: &'static Dir<'static>, out: &mut Vec<(String, &'static str
                     Some(r) => r,
                     None => continue, // non-UTF-8 path: not a canonical rc file
                 };
-                if !(rel.ends_with(".kai") || rel.ends_with(".md") || rel.ends_with(".json")) {
+                // An rc directory's own `rc.toml` ships with it; a character's
+                // `authority.toml` is host-only and never embedded.
+                let declaration = rel.rsplit('/').next() == Some(crate::rc::rc_toml::RC_TOML);
+                if !(rel.ends_with(".kai") || rel.ends_with(".md") || rel.ends_with(".json") || declaration) {
                     continue;
                 }
                 let body = file
@@ -951,6 +954,17 @@ mod tests {
         std::fs::read_to_string(root.join(rel)).ok()
     }
 
+    /// An rc directory's `rc.toml` is a seed like its scripts, so a fresh
+    /// tree and a reseed install `claude`'s client-session declaration.
+    #[test]
+    fn an_rc_directory_declaration_is_seeded() {
+        let seeds = seed_files();
+        assert!(seeds.iter().any(|(path, _)| path == "/config/rc/claude/rc.toml"), "claude/rc.toml is a seed");
+        let tmp = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(tmp.path()).unwrap();
+        assert_eq!(read(tmp.path(), "claude/rc.toml").as_deref(), seed_body("/config/rc/claude/rc.toml"));
+    }
+
     /// Every seed directory but the non-character ones ships a character,
     /// each with a `create/` bundle, and each non-character name still names
     /// a seed directory.
@@ -1381,9 +1395,10 @@ mod tests {
         ] {
             assert!(paths.contains(&expected.to_string()), "missing seed: {expected}");
         }
-        // Only .kai/.md/.json are seeds — no stray extensions leak in.
+        // Only .kai/.md/.json and rc.toml are seeds: no stray extension, and
+        // never an authority.toml, leaks in.
         assert!(
-            paths.iter().all(|p| p.ends_with(".kai") || p.ends_with(".md") || p.ends_with(".json")),
+            paths.iter().all(|p| p.ends_with(".kai") || p.ends_with(".md") || p.ends_with(".json") || p.ends_with("/rc.toml")),
             "non-script file embedded as a seed: {paths:?}"
         );
     }

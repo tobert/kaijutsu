@@ -1,30 +1,30 @@
 # The `claude` character
 
-Status: the kernel placement mechanism is built (persisted client
-placement, `rc.toml` declaration, turn, ping, rotate, and fork refusals,
-`kj binding profile`). The authority model below, `rc/claude/`,
-`character.toml`, and bootstrap are not built; authority is being redesigned
-to live on the character with kernel enforcement, which may replace the
-rc-scripted grants, `kj binding profile`, and the `rc.toml` declaration.
+Status: built. `assets/defaults/rc/claude/` ships the stance, both
+loadouts and `rc.toml`; `crates/kaijutsu-kernel/tests/claude_character.rs`
+covers them. `character.toml` is not built. Converting an installation is the
+operator steps under "Activation order".
 
 `claude` is one non-root identity with two performance environments:
 
 - **Bridged.** A Claude Code session connects through `kaijutsu-mcp` with its
   own key. The client is the model. The kernel records, routes, and gates;
   it runs no inference in these contexts.
-- **Native.** A context inside the kernel, performed by `claude` with an
-  explicitly chosen economical model and a scoped tool loadout.
+- **Native.** A context inside the kernel, performed by `claude` on a Claude
+  model the operator chooses (Opus or Fable on zorak). It should feel like
+  Claude in Claude Code: the stance carries that voice and working norms, and
+  the loadout is a model-named character's broad seat: every instance and
+  facade bound, a few tools loaded, `tool_search` for the rest.
 
 The character names who acts. The context's persisted placement decides where
 inference runs. The rc loadout and gate layers decide what the context may do.
 
 ## Status
 
-The kernel change below is built: persisted placement, the turn-start refusal,
-the ping outcome, and the rotation refusal, each with tests. Grants come from
-the character's `authority.toml` (`docs/character-authority.md`). Not yet
-shipped: `assets/defaults/rc/claude/`, `character.toml` model selection, and
-the per-installation activation steps.
+Persisted placement, the turn-start refusal, the ping outcome, the rotation
+refusal and the shipped rc directory are built and tested. Grants come from
+the character's `authority.toml` (`docs/character-authority.md`). Not built:
+`character.toml` model selection.
 
 ## Scope: opt-in per rc directory
 
@@ -94,27 +94,33 @@ version = 1
 grants = ["*", "facade:*", "drive", "drift", "transport", "exec", "editor", "cc"]
 
 [native]   # kernel-run contexts
-grants = ["facade:shell", "builtin.file", "drift", "editor"]
-optional = ["exec"]   # the console turns it on for one context
+grants = ["*", "facade:*", "builtin.turn", "drift", "drive", "fork", "editor", "transport"]
+optional = ["exec", "house"]   # the console turns one on for one context
 ```
 
 - **Client:** no `fork` (`kj fork` refuses a client-driven context, and a
   subagent attaches through the session instead), no `house`, no `operator`,
   no config-write, no system.
-- **Native:** no `cc`, no `house`, no `operator`. `exec` is off until the
-  console enables it for one context; it is never inherited from a bridged
-  session, and an activated optional grant does not follow a fork.
+- **Native:** every instance and facade, the turn tools, and `transport`, so
+  it can join a track. No `cc`, no `operator`. `exec` and `house` are off
+  until the console enables one for one context (`kj binding allow 'house'
+  '<ctx>'` before music, for `kj play`, `kj audio` and `kj midi`); neither is
+  inherited from a bridged session, and an activated optional grant does not
+  follow a fork.
 - **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
   "ask"` instead of `"allow"`.
 
 ## The shipped rc directory: `assets/defaults/rc/claude/`
 
-- `create/S00-stance.md`: native stance. Session-placed contexts skip it; an
-  outside agent has its own system prompt.
-- `create/S10-binding.kai`: requests the profile matching its placement.
+It follows `rc/gemini/` script for script.
+
+- `create/S00-stance.md`: native stance, written by Claude in its own voice.
+  Session-placed contexts skip it; Claude Code has its own system prompt.
+- `create/S05-env.md`: runtime mechanics, including tool search and music.
+- `create/S10-binding.kai`: requests the profile matching its placement and
+  binds the loadouts above.
 - `S45-shell-guard` and `S50-council-seats`, as the seed tests require.
 - `rc.toml`: `[sessions] placement = "client"`.
-- `character.toml`: `model = "none"`.
 - No keys, host names, paths, or credentials in any seed file.
 
 ## Model choice

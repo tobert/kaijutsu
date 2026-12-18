@@ -1,0 +1,26 @@
+# claude: report how an autonomous native turn ended to .senpai, and wake a
+# model senpai if idle without failing when .senpai is a human console or
+# client-driven context.
+set -e
+label="$(kj context info --json | jq -r '.label')"
+case "$KJ_DONE_STATUS" in
+  "done") said="finished" ;;
+  "blocked") said="is blocked" ;;
+  "gave_up") said="gave up" ;;
+  "refused") said="refused the task" ;;
+  "ended") said="ended its turn without calling done" ;;
+  "failed") said="failed to run" ;;
+  "declined") said="was declined by the provider" ;;
+  *) said="ended its turn ($KJ_DONE_STATUS)" ;;
+esac
+if test "$KJ_DONE_STATUS" = "declined"; then
+  kj drift push .senpai "claude '$label' $said.
+The request got no reply. '$label' stays paused until its reviewer answers the refusal ask or a person prompts it."
+else
+  kj drift push .senpai "claude '$label' $said.
+$KJ_DONE_FEEDBACK
+'$label' is still live. Continue with: `kj drive '$label' --prompt '<what next>'`"
+fi
+# A human console or client-placed senpai refuses drive; keep the durable
+# drift report without turning the done lifecycle into an error block.
+kj drive .senpai --if-idle || true
