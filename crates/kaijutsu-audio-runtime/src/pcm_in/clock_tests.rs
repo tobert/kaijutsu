@@ -1,6 +1,7 @@
 //! Synthetic-time evidence for the PCM input clock. Nothing here opens a
 //! device or sleeps: a modeled ALSA capture stream on cpal 0.17.1's hardware
-//! timestamp path feeds `capture_local_time` and `PcmHistoryStore`.
+//! or fallback timestamp path feeds `capture_local_time` and
+//! `PcmHistoryStore`.
 //!
 //! True time is CLOCK_MONOTONIC, the clock behind `std::time::Instant`.
 //! `device_ppm > 0` means the device sample clock runs fast against it.
@@ -19,7 +20,7 @@ const ADDRESS: &str = "pcm:clock";
 const NS: f64 = 1e9;
 /// Largest error a block's computed capture time may have against its true
 /// capture time at any stream age: the modeled 1 ms pointer granularity plus
-/// 1 ms.
+/// up to 1 ms from status read to receipt.
 const CAPTURE_ERROR_BOUND: Duration = Duration::from_millis(2);
 /// Mirrors `takes::MAX_FUTURE_HEAD`.
 const KEEP_FUTURE_HEAD: Duration = Duration::from_millis(50);
@@ -41,8 +42,15 @@ enum StepKind {
     /// Device audio lost without the frame counter knowing: later frames were
     /// captured this much later than the counter implies.
     SilentForward(Duration),
-    /// The capture timestamp steps backward while frames stay contiguous.
+    /// Frames stay contiguous but later ones were captured this much earlier
+    /// than the counter implies (the device delivered extra frames).
     Backward(Duration),
+    /// cpal's absolute stamp clock steps while true timing is unchanged.
+    StampGlitch(Duration),
+    /// One block reports this much more delay than it has.
+    BogusDelay(Duration),
+    /// One block reports capture after its callback.
+    InvertedDelay,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +63,11 @@ struct Scenario {
     pointer_granularity: u64,
     /// Bound of deterministic callback wakeup delay after a period completes.
     max_wake: Duration,
+    /// Bound of deterministic latency from the status read to receipt.
+    max_receipt_latency: Duration,
+    /// cpal's fallback path: stamps are `Instant` time since stream creation,
+    /// taken after `readi`.
+    fallback: bool,
     /// Owner worker drain delay after the callback (it sleeps 5 ms).
     drain: Duration,
     duration: Duration,
@@ -70,10 +83,22 @@ impl Scenario {
             raw_ppm,
             pointer_granularity: 48,
             max_wake: Duration::from_millis(2),
+            max_receipt_latency: Duration::from_micros(500),
+            fallback: false,
             drain: Duration::from_millis(5),
             duration,
             step: None,
         }
+    }
+
+    fn with_receipt_latency(mut self, latency: Duration) -> Self {
+        self.max_receipt_latency = latency;
+        self
+    }
+
+    fn on_fallback_path(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     fn with_step(mut self, at: Duration, kind: StepKind) -> Self {
@@ -154,6 +179,8 @@ fn simulate(scenario: Scenario) -> Report {
         raw_ppm,
         pointer_granularity,
         max_wake,
+        max_receipt_latency,
+        fallback,
         drain,
         duration,
         step,
@@ -170,6 +197,8 @@ fn simulate(scenario: Scenario) -> Report {
     let raw_of = |mono_ns: f64| 7.0 * NS + mono_ns * raw_scale;
     let t0 = NS;
     let trigger_raw = raw_of(t0);
+    // The fallback origin: `Instant::now()` when cpal built the stream.
+    let creation = t0 - 0.25 * NS;
     let mut store = PcmHistoryStore::new(PcmHistoryLimits {
         retention: RETENTION,
         ..PcmHistoryLimits::default()
@@ -177,13 +206,18 @@ fn simulate(scenario: Scenario) -> Report {
     .unwrap();
     let generation = store.watch_started(ADDRESS, format, base).unwrap();
     let mut report = Report::default();
-    let mut anchor = None;
     let mut device_frame = 0u64;
     let mut app_frame = 0u64;
     let mut true_offset_ns = 0.0f64;
     let mut stamp_offset_ns = 0.0f64;
     let mut pending_step = step;
     let mut lcg = 0x2545_f491_4f6c_dd1du64;
+    let mut jitter = |bound: Duration| {
+        lcg = lcg
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((lcg >> 33) % (bound.as_nanos() as u64 + 1)) as f64
+    };
     let mut next_check_s = 1.0f64;
     let mut wall_now = base;
     loop {
@@ -192,6 +226,8 @@ fn simulate(scenario: Scenario) -> Report {
             break;
         }
         let mut is_step = false;
+        let mut extra_delay_ns = 0.0f64;
+        let mut inverted = false;
         if let Some((step_at, kind)) = pending_step
             && elapsed_ns >= step_at.as_nanos() as f64
         {
@@ -201,7 +237,10 @@ fn simulate(scenario: Scenario) -> Report {
                     app_frame += blocks * period;
                 }
                 StepKind::SilentForward(d) => true_offset_ns += d.as_nanos() as f64,
-                StepKind::Backward(d) => stamp_offset_ns -= d.as_nanos() as f64,
+                StepKind::Backward(d) => true_offset_ns -= d.as_nanos() as f64,
+                StepKind::StampGlitch(d) => stamp_offset_ns -= d.as_nanos() as f64,
+                StepKind::BogusDelay(d) => extra_delay_ns = d.as_nanos() as f64,
+                StepKind::InvertedDelay => inverted = true,
             }
             elapsed_ns = device_frame as f64 / rate_dev * NS + true_offset_ns;
             pending_step = None;
@@ -209,25 +248,44 @@ fn simulate(scenario: Scenario) -> Report {
         }
         let start_true = t0 + elapsed_ns;
         let end_true = t0 + (device_frame + period) as f64 / rate_dev * NS + true_offset_ns;
-        lcg = lcg
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let wake_ns = ((lcg >> 33) % (max_wake.as_nanos() as u64 + 1)) as f64;
-        let status_true = end_true + wake_ns;
+        let status_true = end_true + jitter(max_wake);
+        let readi_done = status_true + jitter(max_receipt_latency);
         // The pointer read at status time, quantized like a coarse driver.
         let captured = ((status_true - t0 - true_offset_ns) / NS * rate_dev).floor() as u64;
         let hw_ptr = (captured / pointer_granularity * pointer_granularity).max(device_frame + period);
         let delay_frames = hw_ptr - device_frame;
-        // cpal: callback = htstamp - trigger_htstamp; capture = callback - delay.
-        let callback_ns = (raw_of(status_true) + stamp_offset_ns - trigger_raw).round() as i64;
-        let callback = stream_instant(callback_ns);
-        let capture = callback.sub(frames_to_duration(delay_frames, rate)).unwrap();
+        // Hardware: callback = htstamp - trigger_htstamp, from the status read.
+        // Fallback: callback = Instant::now() - creation, after readi.
+        // Both: capture = callback - delay.
+        let callback_ns = if fallback {
+            readi_done - creation + stamp_offset_ns
+        } else {
+            raw_of(status_true) + stamp_offset_ns - trigger_raw
+        };
+        let callback = stream_instant(callback_ns.round() as i64);
+        let delay = frames_to_duration(delay_frames, rate) + Duration::from_nanos(extra_delay_ns as u64);
+        let capture = if inverted {
+            callback.add(Duration::from_millis(1)).unwrap()
+        } else {
+            callback.sub(delay).unwrap()
+        };
         let timestamp = cpal::InputStreamTimestamp { callback, capture };
-        let receipt = at(base, status_true);
+        let receipt = at(base, readi_done);
         wall_now = receipt + drain;
         let sim_s = elapsed_ns / NS;
-        let Some(observed) = capture_local_time(timestamp, &mut anchor, || receipt) else {
+        let Some(observed) = capture_local_time(timestamp, receipt) else {
+            // pcm_in counts the block as a queue drop; the drainer marks it.
             report.capture_time_drops += 1;
+            let gaps_before = if is_step { store.inventory(wall_now)[0].gaps } else { 0 };
+            store.mark_loss_with_frames(ADDRESS, wall_now, period);
+            if is_step {
+                report.step = Some(StepOutcome {
+                    at_s: sim_s,
+                    result: Err("capture_local_time refused the block".into()),
+                    gaps_before,
+                    gaps_after: store.inventory(wall_now)[0].gaps,
+                });
+            }
             device_frame += period;
             app_frame += period;
             continue;
@@ -504,4 +562,74 @@ fn silent_forward_step_after_an_hour_of_drift_stays_a_gap() {
 #[test]
 fn backward_step_after_an_hour_of_drift_stays_a_gap() {
     assert_step_detected(StepKind::Backward(STEP));
+}
+
+// Observation: each block is its receipt minus cpal's callback-to-capture
+// delay, so no cross-clock anchor outlives a callback.
+
+#[test]
+fn receipt_jitter_up_to_1ms_stays_within_the_capture_bound_for_four_hours() {
+    assert_clean(
+        Scenario::new(0.0, 20.0, hours(4)).with_receipt_latency(Duration::from_millis(1)),
+        &[capture_bound_violations, head_violations],
+    );
+}
+
+#[test]
+fn fallback_path_stays_within_the_capture_bound_for_four_hours() {
+    assert_clean(
+        Scenario::new(0.0, 100.0, hours(4)).on_fallback_path(),
+        &[capture_bound_violations, head_violations],
+    );
+}
+
+fn assert_detected_at_step(scenario: Scenario) {
+    let report = simulate(scenario);
+    let step = report.step.as_ref().expect("step was injected");
+    assert!(
+        step.detected(),
+        "{:?} on {} path not detected at its block: {step:?}",
+        scenario.step,
+        if scenario.fallback { "fallback" } else { "hardware" }
+    );
+}
+
+#[test]
+fn an_inflated_delay_fails_loudly_at_its_block() {
+    for scenario in [
+        Scenario::new(0.0, 0.0, Duration::from_secs(60)),
+        Scenario::new(0.0, 0.0, Duration::from_secs(60)).on_fallback_path(),
+    ] {
+        assert_detected_at_step(
+            scenario.with_step(Duration::from_secs(30), StepKind::BogusDelay(Duration::from_millis(50))),
+        );
+    }
+}
+
+#[test]
+fn capture_after_callback_is_counted_as_loss() {
+    for scenario in [
+        Scenario::new(0.0, 0.0, Duration::from_secs(60)),
+        Scenario::new(0.0, 0.0, Duration::from_secs(60)).on_fallback_path(),
+    ] {
+        let scenario = scenario.with_step(Duration::from_secs(30), StepKind::InvertedDelay);
+        assert_detected_at_step(scenario);
+        let report = simulate(scenario);
+        assert_eq!(report.capture_time_drops, 1, "{report:#?}");
+    }
+}
+
+/// Only `callback - capture` is read from cpal's clock, so a step in its
+/// absolute stamps (true timing unchanged) is not a discontinuity.
+#[test]
+fn a_stamp_clock_glitch_does_not_move_capture_time() {
+    for scenario in [
+        Scenario::new(0.0, 0.0, hours(1) + Duration::from_secs(1)),
+        Scenario::new(0.0, 0.0, hours(1) + Duration::from_secs(1)).on_fallback_path(),
+    ] {
+        assert_clean(
+            scenario.with_step(hours(1), StepKind::StampGlitch(STEP)),
+            &[coverage_violations, capture_bound_violations, head_violations],
+        );
+    }
 }

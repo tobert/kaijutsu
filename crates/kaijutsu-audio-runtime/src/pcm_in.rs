@@ -22,6 +22,9 @@ use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore};
 /// counted as loss rather than growing memory or blocking the callback.
 pub(crate) const QUEUE_SLOTS: usize = 16;
 pub(crate) const SLOT_BYTES: usize = 64 * 1024;
+/// A reported callback-to-capture delay above this is a bogus stamp: a
+/// block that old would already be a stale head.
+const MAX_CAPTURE_DELAY: Duration = Duration::from_secs(1);
 
 
 #[derive(Clone, Copy, Debug)]
@@ -508,32 +511,21 @@ fn open_named_input(name: &str) -> Result<OpenedInput, String> {
     })
 }
 
-/// Convert a CPAL input timestamp to the local monotonic capture time. The
-/// first callback anchors the stream once: receipt time minus the reported
-/// callback-to-capture delay. Later callbacks advance from the device capture
-/// timestamp delta, so callback wakeup jitter does not become sample timing.
-/// Returns `None` if the capture timestamp moved backward.
-fn capture_local_time(
-    timestamp: cpal::InputStreamTimestamp,
-    anchor: &mut Option<(cpal::StreamInstant, Instant)>,
-    receipt_now: impl FnOnce() -> Instant,
-) -> Option<Instant> {
-    let capture = timestamp.capture;
-    match anchor {
-        Some((capture_anchor, local_anchor)) => capture
-            .duration_since(capture_anchor)
-            .map(|delta| *local_anchor + delta),
-        None => {
-            let receipt = receipt_now();
-            let delay = timestamp
-                .callback
-                .duration_since(&capture)
-                .unwrap_or(Duration::ZERO);
-            let local_capture = receipt.checked_sub(delay).unwrap_or(receipt);
-            *anchor = Some((capture, local_capture));
-            Some(local_capture)
-        }
+/// Local monotonic capture time of a callback's first frame: receipt minus
+/// the callback-to-capture delay cpal reports. That delay is the only value
+/// taken from cpal's clock (MONOTONIC_RAW on the hardware path, `Instant` on
+/// the fallback path), and it is short, so no other clock's rate accumulates
+/// into `Instant` time. Wakeup delay before cpal's status read is inside the
+/// delay; time from the status read to `receipt` is observation error.
+/// Returns `None`, which the caller counts as loss, when capture is after
+/// callback, the delay exceeds `MAX_CAPTURE_DELAY`, or the result would
+/// precede the local clock's origin.
+fn capture_local_time(timestamp: cpal::InputStreamTimestamp, receipt: Instant) -> Option<Instant> {
+    let delay = timestamp.callback.duration_since(&timestamp.capture)?;
+    if delay > MAX_CAPTURE_DELAY {
+        return None;
     }
+    receipt.checked_sub(delay)
 }
 
 pub(crate) struct PcmInputHandle {
@@ -624,16 +616,11 @@ pub(crate) fn spawn_music_input(
             let mut callback_producer = producer;
             let callback_format = format;
             let mut frame_cursor = 0u64;
-            let mut time_anchor: Option<(cpal::StreamInstant, Instant)> = None;
             let data_callback = move |data: &cpal::Data, info: &cpal::InputCallbackInfo| {
                 let bytes = data.bytes();
                 let frame_bytes = callback_format.frame_bytes();
                 let frames = (bytes.len() / frame_bytes) as u64;
-                let Some(observed_at) = capture_local_time(
-                    info.timestamp(),
-                    &mut time_anchor,
-                    Instant::now,
-                ) else {
+                let Some(observed_at) = capture_local_time(info.timestamp(), Instant::now()) else {
                     callback_producer.record_drop(frames);
                     frame_cursor = frame_cursor.saturating_add(frames);
                     return;
@@ -941,25 +928,44 @@ mod tests {
     #[test]
     fn capture_time_uses_device_capture_and_known_callback_latency() {
         let receipt = Instant::now();
-        let mut anchor = None;
         let first = cpal::InputStreamTimestamp {
             callback: cpal::StreamInstant::new(10, 500_000_000),
             capture: cpal::StreamInstant::new(10, 480_000_000),
         };
-        let first_local = capture_local_time(first, &mut anchor, || receipt).unwrap();
+        let first_local = capture_local_time(first, receipt).unwrap();
         assert_eq!(receipt.saturating_duration_since(first_local), Duration::from_millis(20));
+        // A late wakeup shows up as a longer reported delay (more frames
+        // pending at the status read), so it does not move capture time.
         let second = cpal::InputStreamTimestamp {
-            // Callback wakeup jitter (40ms after receipt) must not move capture time.
             callback: cpal::StreamInstant::new(10, 540_000_000),
             capture: cpal::StreamInstant::new(10, 500_000_000),
         };
-        let second_local = capture_local_time(second, &mut anchor, || receipt).unwrap();
+        let second_receipt = receipt + Duration::from_millis(40);
+        let second_local = capture_local_time(second, second_receipt).unwrap();
         assert_eq!(second_local.saturating_duration_since(first_local), Duration::from_millis(20));
-        let backward = cpal::InputStreamTimestamp {
-            callback: cpal::StreamInstant::new(10, 500_000_000),
-            capture: cpal::StreamInstant::new(10, 470_000_000),
+        // cpal's stamp origin is irrelevant: only callback - capture is used.
+        let rebased = cpal::InputStreamTimestamp {
+            callback: cpal::StreamInstant::new(900, 40_000_000),
+            capture: cpal::StreamInstant::new(900, 0),
         };
-        assert!(capture_local_time(backward, &mut anchor, || receipt).is_none());
+        assert_eq!(capture_local_time(rebased, second_receipt), Some(second_local));
+        let inverted = cpal::InputStreamTimestamp {
+            callback: cpal::StreamInstant::new(10, 470_000_000),
+            capture: cpal::StreamInstant::new(10, 500_000_000),
+        };
+        assert!(capture_local_time(inverted, receipt).is_none());
+        let before_origin = cpal::InputStreamTimestamp {
+            callback: cpal::StreamInstant::new(i64::MAX / 2, 0),
+            capture: cpal::StreamInstant::new(0, 0),
+        };
+        assert!(capture_local_time(before_origin, receipt).is_none());
+        // A delay longer than a stale head is a bogus stamp, not an
+        // observation, even when the subtraction is representable.
+        let implausible = cpal::InputStreamTimestamp {
+            callback: cpal::StreamInstant::new(12, 0),
+            capture: cpal::StreamInstant::new(10, 500_000_000),
+        };
+        assert!(capture_local_time(implausible, receipt + Duration::from_secs(5)).is_none());
     }
 
     #[test]
