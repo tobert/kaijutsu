@@ -1,16 +1,15 @@
-//! Minimal data contracts between the TUI console views, local bootstrap, and
-//! authenticated kernel console-assist state.
+//! Minimal data contracts between the TUI console views, local bootstrap (C2),
+//! and authenticated kernel console-assist state (Lane A Revision 3).
 //!
-//! Aligned with Lane A Revision 3 (`consoleAssistStatus`, `consoleAssistSubmit`,
-//! `consoleAssistDecide`, `consoleAssistStop`) while staying independent as pure
-//! local types and an adapter trait until live wire/bootstrap adapters are agreed.
+//! Kept independent as pure local types and an adapter trait until live wire
+//! and bootstrap adapters are agreed.
 
 use kaijutsu_types::ContextId;
 
 /// The six shared console lifecycle states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsolePhase {
-    /// Pre-connection local setup and entry surface.
+    /// Pre-connection local setup, step review, and entry surface.
     LocalWelcome,
     /// Connected to a kernel console without active model assistance.
     ConnectedUnassisted,
@@ -24,11 +23,188 @@ pub enum ConsolePhase {
     Stopped,
 }
 
-/// Summary read by the library entry seam before opening the screen.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WelcomeStatusSummary {
-    pub has_verified_identity: bool,
-    pub ambiguous_identity: bool,
+/// Per-key role per Lane A and C2 (`User | SpecializedMcp | Unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyRole {
+    User,
+    SpecializedMcp,
+    #[default]
+    Unknown,
+}
+
+impl KeyRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::User => "User",
+            Self::SpecializedMcp => "SpecializedMcp",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// C2 local bootstrap steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapStep {
+    Pin,
+    Identity,
+    Root,
+    Model,
+    Roster,
+}
+
+impl BootstrapStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pin => "Pin",
+            Self::Identity => "Identity",
+            Self::Root => "Root",
+            Self::Model => "Model",
+            Self::Roster => "Roster",
+        }
+    }
+}
+
+/// Per-step status reported by C2 bootstrap inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapStepState {
+    Pending,
+    Complete,
+    NoModel,
+    Blocked(String),
+}
+
+impl BootstrapStepState {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Complete => "Complete",
+            Self::NoModel => "NoModel",
+            Self::Blocked(_) => "Blocked",
+        }
+    }
+}
+
+/// Concrete local bootstrap actions proposed by C2 for per-step review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapAction {
+    PinHost,
+    RecordIdentity,
+    EnsureRoot,
+    ConfigureBackend,
+    EnsureMinimumRoster,
+}
+
+impl BootstrapAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PinHost => "PinHost",
+            Self::RecordIdentity => "RecordIdentity",
+            Self::EnsureRoot => "EnsureRoot",
+            Self::ConfigureBackend => "ConfigureBackend",
+            Self::EnsureMinimumRoster => "EnsureMinimumRoster",
+        }
+    }
+}
+
+/// Overall local bootstrap readiness reported by C2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapReadiness {
+    NeedsSetup,
+    ReadyNoModel,
+    Ready,
+}
+
+impl BootstrapReadiness {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::NeedsSetup => "NEEDS SETUP",
+            Self::ReadyNoModel => "READY (NO MODEL)",
+            Self::Ready => "READY",
+        }
+    }
+}
+
+/// C2 local bootstrap status snapshot (pure offline facts, no secret bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapStatus {
+    /// Monotonic local state revision used to detect and reject stale step applies.
+    pub plan_revision: u64,
+    pub host_pin: Option<String>,
+    pub identity_fingerprint: Option<String>,
+    pub identity_principal: Option<String>,
+    pub identity_role: KeyRole,
+    pub root: Option<String>,
+    pub roster: Option<String>,
+    /// `None` represents explicit no-model state.
+    pub model: Option<String>,
+    pub steps: Vec<(BootstrapStep, BootstrapStepState)>,
+    pub blockers: Vec<String>,
+    pub readiness: BootstrapReadiness,
+}
+
+/// One local setup step proposed by C2 for explicit offline review.
+///
+/// Strictly distinct from authenticated kernel [`OneShotProposal`] approvals:
+/// reviewing and applying local setup steps stays in [`ConsolePhase::LocalWelcome`]
+/// and never invents kernel authentication or model assistance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSetupStepProposal {
+    pub plan_revision: u64,
+    pub step: BootstrapStep,
+    pub action: BootstrapAction,
+    pub target: String,
+    pub proposed_effect: String,
+    pub step_index: usize,
+    pub total_steps: usize,
+}
+
+/// Planned sequence of local setup steps returned by C2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSetupPlan {
+    pub plan_revision: u64,
+    pub status: BootstrapStatus,
+    pub steps: Vec<LocalSetupStepProposal>,
+}
+
+/// Typed error from planning or applying a local setup step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupStepError {
+    /// Local bootstrap state changed underneath the reviewed plan.
+    Stale {
+        expected_revision: u64,
+        actual_revision: u64,
+        reason: String,
+    },
+    /// Step cannot proceed due to an explicit local blocker.
+    Blocked(String),
+    Other(String),
+}
+
+impl std::fmt::Display for SetupStepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale {
+                expected_revision,
+                actual_revision,
+                reason,
+            } => write!(
+                f,
+                "stale local setup plan (reviewed r{expected_revision}, current r{actual_revision}): {reason}"
+            ),
+            Self::Blocked(msg) => write!(f, "local setup step blocked: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Outcome of affirmatively applying one local setup step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupStepApplied {
+    pub applied_action: BootstrapAction,
+    pub summary: String,
+    pub updated_status: BootstrapStatus,
+    pub updated_welcome: WelcomeSnapshot,
+    pub next_step: Option<LocalSetupStepProposal>,
 }
 
 /// Local home / bootstrap state reported before connecting.
@@ -68,7 +244,7 @@ impl WelcomeAction {
 
     pub fn short_hint(self) -> &'static str {
         match self {
-            Self::StartHere => "create local identity, pin kernel, open console",
+            Self::StartHere => "review local setup steps or open console",
             Self::Connect => "connect to an existing kernel host",
             Self::Resume => "reopen saved local console state",
         }
@@ -130,8 +306,7 @@ pub enum KernelPinStatus {
 /// Carries only non-secret references or labels — never API keys or tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelOption {
-    /// Detected credential reference (for example, an environment variable or
-    /// local auth profile name, never the secret itself).
+    /// Detected credential reference (never the secret itself).
     DetectedProviderRef {
         id: String,
         label: String,
@@ -171,6 +346,8 @@ pub struct WelcomeSnapshot {
     pub kernel_pin: KernelPinStatus,
     pub models: Vec<ModelOption>,
     pub warnings: Vec<String>,
+    /// Optional C2 local bootstrap status enabling the per-step offline review channel.
+    pub bootstrap: Option<BootstrapStatus>,
 }
 
 /// Explicit choice submitted from the local welcome surface.
@@ -256,12 +433,10 @@ impl GuidanceReason {
 ///
 /// Only the authenticated kernel answer from `consoleAssistStatus` can supply
 /// [`AssistCapability::Ready`]; never infer support from wire version, labels,
-/// context names, or model text.
+/// context names, local bootstrap steps, or model text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistCapability {
     Ready {
-        /// Welcoming stance display label (still the person's console, not a
-        /// separate identity).
         stance_label: String,
         provider: String,
         model: String,
@@ -286,9 +461,7 @@ impl AssistCapability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalOp {
     CreateCollaborator {
-        /// Slug label of the ordinary collaborator context to create.
         label: String,
-        /// Existing non-root character template name.
         template: String,
     },
 }
@@ -322,10 +495,7 @@ pub struct OneShotProposal {
     pub ask_id: String,
     pub epoch: u64,
     pub op: ProposalOp,
-    /// Kernel-built summary of the exact effect (for example,
-    /// `"creates context rust-collab performed by coder, senpai: your console, no turn"`).
     pub effect: String,
-    /// Kernel-built undo hint.
     pub undo_hint: String,
 }
 
@@ -337,9 +507,6 @@ pub enum OneShotVerdict {
 }
 
 /// Outcome of an allowed one-shot operation (`result { askId, outcome, detail }`).
-///
-/// An operation already started before Stop is not rolled back and reports
-/// `Done`, `Failed`, or `Unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Done,
@@ -368,11 +535,8 @@ pub struct StoppedReceipt {
 /// Typed refusal returned by `consoleAssistDecide`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecideError {
-    /// Ask was already decided, abandoned by Stop, or belongs to a stale epoch.
     Stale { ask_id: String, reason: String },
-    /// Connection key is not a `User`-role console key.
     NotUserKey { key_role: String },
-    /// Other kernel/transport refusal.
     Other(String),
 }
 
@@ -391,9 +555,6 @@ impl std::fmt::Display for DecideError {
 }
 
 /// Visible result of a decided or stopped console action.
-///
-/// Remains visible in idle until the next explicit human submit; nothing
-/// auto-continues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
     Result {
@@ -412,7 +573,7 @@ pub enum ActionOutcome {
 }
 
 /// Explicit invitation to leave the console and enter a collaborator's
-/// ordinary context. Accepting requires an explicit person action.
+/// ordinary context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffInvite {
     pub context_id: ContextId,
@@ -439,10 +600,7 @@ pub struct AuthenticatedConsoleState {
 /// Outcome of submitting a choice from the local welcome surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WelcomeResult {
-    /// Connected to the console (either assisted or unassisted per kernel state).
     Connected(AuthenticatedConsoleState),
-    /// Stay on local welcome with updated guidance (for example, pin mismatch or
-    /// ambiguous identity).
     StayLocal {
         reason: GuidanceReason,
         updated: WelcomeSnapshot,
@@ -458,9 +616,6 @@ pub struct ShellSessionState {
 }
 
 /// Ordinary (non-console) context reached after an explicit handoff.
-///
-/// Once switched, console-specific assist chrome disappears and the regular
-/// context behaves unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegularContextView {
     pub context_id: ContextId,
@@ -473,38 +628,42 @@ pub struct RegularContextView {
 /// Kernel-originated events folded into [`crate::console::ConsoleSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleEvent {
-    /// Authoritative console state refresh from `consoleAssistStatus`.
     KernelState(AuthenticatedConsoleState),
-    /// Display-only assistant conversation text. Shown separately from the
-    /// review pane; never changes phase, approves an action, executes shell,
-    /// or switches contexts.
     AssistantText(String),
-    /// Kernel opened a typed one-shot proposal for review.
     ProposalRaised(OneShotProposal),
-    /// Kernel settled a proposal and returned the console to idle (`result`).
     ActionSettled(ActionOutcome),
-    /// Kernel finished a text-only assisted turn and returned to idle.
     TurnCompleted,
-    /// Kernel confirmed stop (`StoppedReceipt`) and cleared pending continuation.
     TurnStopped(ActionOutcome),
-    /// Kernel surfaced a newly created collaborator context for explicit handoff.
     HandoffOffered(HandoffInvite),
 }
 
-/// Seam implemented by the deterministic test fixture today and by the
-/// kernel/bootstrap integration adapter once A and C settle their interfaces.
+/// Seam implemented by offline fixtures today and by live adapters once agreed.
 pub trait ConsoleAdapter {
     fn welcome_snapshot(&self) -> WelcomeSnapshot;
 
     fn apply_welcome(&mut self, request: WelcomeRequest) -> WelcomeResult;
 
-    /// Distinct assisted submit (`consoleAssistSubmit(consoleCtx, text)`).
-    /// Never falls back to `submitInput` / shell execution.
+    /// Plan per-step offline C2 local setup actions without applying anything.
+    fn plan_local_setup(&mut self, _request: &WelcomeRequest) -> Result<LocalSetupPlan, SetupStepError> {
+        Err(SetupStepError::Other(
+            "local setup step planning is not configured on this adapter".to_string(),
+        ))
+    }
+
+    /// Affirmatively apply one reviewed C2 local setup step against `plan_revision`.
+    /// Must fail with [`SetupStepError::Stale`] if local state changed underneath.
+    fn apply_local_setup_step(
+        &mut self,
+        _plan_revision: u64,
+        _action: BootstrapAction,
+    ) -> Result<SetupStepApplied, SetupStepError> {
+        Err(SetupStepError::Other(
+            "local setup step apply is not configured on this adapter".to_string(),
+        ))
+    }
+
     fn submit_assisted(&mut self, text: &str) -> Result<Vec<ConsoleEvent>, GuidanceReason>;
 
-    /// Dedicated one-shot decision (`consoleAssistDecide(askId, allow | deny)`).
-    /// Validates `epoch` and pending status; stale or abandoned asks return
-    /// [`DecideError::Stale`].
     fn decide_one_shot(
         &mut self,
         ask_id: &str,
@@ -512,19 +671,13 @@ pub trait ConsoleAdapter {
         verdict: OneShotVerdict,
     ) -> Result<Vec<ConsoleEvent>, DecideError>;
 
-    /// Explicit stop (`consoleAssistStop(consoleCtx)`).
     fn stop_assisted(&mut self) -> Result<Vec<ConsoleEvent>, String>;
 
-    /// Open the explicit `Ctrl+Z` human shell (requires an active kernel
-    /// connection; works with no model and during a hold).
     fn open_human_shell(&mut self) -> Result<ShellSessionState, String>;
 
-    /// Execute one explicit human shell command inside the `Ctrl+Z` surface.
     fn run_human_shell(&mut self, command: &str) -> Result<ShellSessionState, String>;
 
-    /// Close the `Ctrl+Z` human shell and return to the console.
     fn close_human_shell(&mut self);
 
-    /// Explicitly switch out of the console into a regular context.
     fn enter_regular_context(&mut self, context_id: ContextId) -> Result<RegularContextView, String>;
 }

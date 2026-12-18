@@ -43,6 +43,9 @@ pub fn render_session<A: ConsoleAdapter>(
     }
     let lines = match &session.surface {
         ActiveSurface::Welcome => render_welcome(session, area.width, area.height, palette),
+        ActiveSurface::LocalSetupReview(review) => {
+            render_local_setup_review(session, review, area.width, area.height, palette)
+        }
         ActiveSurface::Console | ActiveSurface::HumanShell(_) => {
             render_console(session, area.width, area.height, palette)
         }
@@ -94,16 +97,33 @@ pub fn render_welcome<A: ConsoleAdapter>(
     let compact = h <= 18 || w <= 68;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
 
-    let home_badge = match &session.welcome.home_state {
-        HomeBootstrapState::Empty => "FRESH HOME",
-        HomeBootstrapState::Resumable { .. } => "SAVED STATE",
-        HomeBootstrapState::Incomplete { .. } => "INCOMPLETE SETUP",
-        HomeBootstrapState::AmbiguousIdentity { .. } => "AMBIGUOUS IDENTITY",
+    let home_badge = if let Some(bs) = &session.welcome.bootstrap {
+        bs.readiness.badge()
+    } else {
+        match &session.welcome.home_state {
+            HomeBootstrapState::Empty => "FRESH HOME",
+            HomeBootstrapState::Resumable { .. } => "SAVED STATE",
+            HomeBootstrapState::Incomplete { .. } => "INCOMPLETE SETUP",
+            HomeBootstrapState::AmbiguousIdentity { .. } => "AMBIGUOUS IDENTITY",
+        }
     };
     lines.push(Line::from(Span::styled(
         ellipsize(&format!("KAIJUTSU · LOCAL WELCOME  [{home_badge}]"), w),
         palette.status_active(),
     )));
+
+    if let Some(bs) = &session.welcome.bootstrap {
+        let steps_summary = bs
+            .steps
+            .iter()
+            .map(|(step, st)| format!("{}:{}", step.label(), st.badge()))
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(Line::from(Span::styled(
+            ellipsize(&format!("  Steps (r{}): {steps_summary}", bs.plan_revision), w),
+            palette.divider(),
+        )));
+    }
 
     if !compact {
         lines.push(Line::from(Span::styled(
@@ -292,6 +312,139 @@ pub fn render_welcome<A: ConsoleAdapter>(
         "Tab section  j/k choose  Enter confirm  q quit"
     } else {
         "Tab switch section  j/k choose  1/2/3 action  Enter confirm  q quit"
+    };
+    lines.push(Line::from(Span::styled(
+        ellipsize(footer, w),
+        palette.status_bar(),
+    )));
+    lines
+}
+
+/// Render the offline C2 local setup step-review channel.
+///
+/// Visually and structurally distinct from authenticated kernel assist
+/// one-shot proposals: stays in `LocalWelcome`, never shows `[a] allow once`,
+/// and requires explicit affirmative selection per step with no Enter
+/// carry-through.
+fn render_local_setup_review<A: ConsoleAdapter>(
+    session: &ConsoleSession<A>,
+    review: &super::state::LocalSetupReviewState,
+    width: u16,
+    height: u16,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    use super::state::StepReviewChoice;
+
+    let w = usize::from(width.max(1));
+    let h = usize::from(height.max(1));
+    let compact = h <= 16 || w <= 64;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+
+    lines.push(Line::from(Span::styled(
+        ellipsize(
+            &format!(
+                "LOCAL SETUP STEP {}/{} (OFFLINE · r{} · NOT KERNEL ASSIST)",
+                review.current.step_index,
+                review.current.total_steps,
+                review.current.plan_revision
+            ),
+            w,
+        ),
+        palette.status_active(),
+    )));
+
+    let steps_line = review
+        .status
+        .steps
+        .iter()
+        .map(|(step, st)| format!("{}:{}", step.label(), st.badge()))
+        .collect::<Vec<_>>()
+        .join("  ");
+    lines.push(Line::from(Span::styled(
+        ellipsize(&format!("  Status [{}]: {steps_line}", review.status.readiness.badge()), w),
+        palette.divider(),
+    )));
+
+    if let Some(last) = &review.last_applied_summary {
+        lines.push(Line::from(Span::styled(
+            ellipsize(&format!("  Previous step: {}", terminal_safe(last)), w),
+            palette.divider(),
+        )));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        ellipsize(
+            &format!(
+                "  Action: {} ({})",
+                review.current.action.label(),
+                review.current.step.label()
+            ),
+            w,
+        ),
+        palette.status().add_modifier(Modifier::BOLD),
+    )));
+    lines.extend(wrap_prefixed(
+        "  Target: ",
+        &review.current.target,
+        w,
+        palette.status(),
+    ));
+    lines.extend(wrap_prefixed(
+        "  Effect: ",
+        &review.current.proposed_effect,
+        w,
+        palette.status(),
+    ));
+
+    lines.push(Line::default());
+    let choice_line = if !review.armed {
+        "  arming… queued Enter/keys ignored; review target & effect first".to_string()
+    } else {
+        match review.choice {
+            StepReviewChoice::Unselected => {
+                if compact {
+                    "  [Cancel/Back (Esc/b)]   [Apply step (Tab/Right)]".to_string()
+                } else {
+                    "  [ Cancel / Back (Esc/b) ]   [ Apply step (press Tab/Right to select) ]".to_string()
+                }
+            }
+            StepReviewChoice::CancelBack => {
+                "  [> Cancel / Back (Enter) <]   [ Apply step ]".to_string()
+            }
+            StepReviewChoice::ApplyStep => {
+                "  [ Cancel / Back ]   [> APPLY STEP (Enter) <]".to_string()
+            }
+        }
+    };
+    let choice_style = match review.choice {
+        StepReviewChoice::ApplyStep if review.armed => palette.warning().add_modifier(Modifier::BOLD),
+        _ => palette.status(),
+    };
+    lines.push(Line::from(Span::styled(ellipsize(&choice_line, w), choice_style)));
+
+    let footer_rows = if session.notice.is_some() { 2 } else { 1 };
+    let body_cap = h.saturating_sub(footer_rows);
+    lines.truncate(body_cap);
+    while lines.len() < body_cap {
+        lines.push(Line::default());
+    }
+
+    if let Some(notice) = &session.notice {
+        let style = if notice.is_warning {
+            palette.warning()
+        } else {
+            palette.status()
+        };
+        lines.push(Line::from(Span::styled(
+            ellipsize(&terminal_safe(&notice.text), w),
+            style,
+        )));
+    }
+    let footer = if compact {
+        "Tab/Right select Apply  Enter confirm  Esc/b back"
+    } else {
+        "Tab/Right select Apply step  Left/Esc/b cancel/back  Enter confirm selection  Ctrl-Z (needs connection)"
     };
     lines.push(Line::from(Span::styled(
         ellipsize(footer, w),

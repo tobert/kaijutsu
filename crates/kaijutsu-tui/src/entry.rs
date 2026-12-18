@@ -2,39 +2,109 @@
 //! binary or a linked all-in-one `kaijutsu` launcher.
 //!
 //! Two entry modes keep existing scripts working while preventing legacy
-//! auto-dial on the new console entry path:
+//! auto-dial, ambient keys, or insecure connects on the new console path:
 //! - [`TuiEntryMode::LegacyDirect`]: preserves `kaijutsu-tui`'s historical
 //!   behavior of dialing `host:port` (default `localhost:2222`) immediately.
-//! - [`TuiEntryMode::ConsoleEntry`]: opens the local welcome surface when no
-//!   explicit connection target is verified, rather than dialing `localhost:2222`
-//!   behind the person's back.
+//! - [`TuiEntryMode::ConsoleEntry`]: opens the local welcome surface (with
+//!   either `Welcome` or `Connect` target-selection intent) and never dials
+//!   implicitly. Connecting on this path requires an explicit
+//!   [`VerifiedConsoleTarget`] bound to a pinned host fingerprint, explicit key,
+//!   and explicit owner, with `insecure` forbidden and no auto-create.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use kaijutsu_client::{HostKeyPolicy, KeyArgs, SshConfig};
 
 use crate::bridge::KernelBridge;
-use crate::console::{ConsoleAdapter, ConsoleSession, WelcomeStatusSummary};
+use crate::console::{ConsoleAdapter, ConsoleSession};
 
 /// How the TUI was invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TuiEntryMode {
     /// Standalone `kaijutsu-tui` invocation: dials the target host immediately.
     LegacyDirect,
-    /// Linked `kaijutsu` console entry: opens local welcome unless an explicit
-    /// verified target is passed.
+    /// Linked `kaijutsu` console entry: opens local welcome or target selection,
+    /// never auto-dialing `localhost:2222`, never using ambient keys, and never
+    /// allowing `--insecure`.
     #[default]
     ConsoleEntry,
 }
 
-/// Pure launch options shared between the standalone binary and a linked
+/// Linked entry intent for [`TuiEntryMode::ConsoleEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConsoleEntryIntent {
+    /// Default local welcome surface (Start here / Connect / Resume).
+    #[default]
+    Welcome,
+    /// Explicit Connect target-selection view (no implicit dial).
+    Connect {
+        prefill_host: Option<String>,
+        port: u16,
+    },
+}
+
+/// Explicit verified connection target for the new console path.
+///
+/// Bound to a pinned host fingerprint, an explicit non-ambient key, and an
+/// explicit owner principal/name. Never allows `insecure` host-key bypass and
+/// never auto-creates contexts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedConsoleTarget {
+    pub host: String,
+    pub port: u16,
+    /// Pinned SSH host-key fingerprint (non-empty).
+    pub pinned_host_fingerprint: String,
+    /// Explicit key path or fingerprint (no ambient ssh-agent fallback).
+    pub explicit_key: ExplicitKeyRef,
+    /// Explicit owner name/principal bound to the target.
+    pub owner: String,
+}
+
+/// Explicit key reference with no ambient fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitKeyRef {
+    File(PathBuf),
+    Fingerprint(String),
+}
+
+impl VerifiedConsoleTarget {
+    /// Validate that every required binding is present and non-empty.
+    pub fn validate(&self) -> Result<()> {
+        if self.host.trim().is_empty() {
+            bail!("verified console target requires a non-empty host");
+        }
+        if self.pinned_host_fingerprint.trim().is_empty() {
+            bail!("verified console target requires a pinned host fingerprint");
+        }
+        match &self.explicit_key {
+            ExplicitKeyRef::File(path) if path.as_os_str().is_empty() => {
+                bail!("verified console target requires a non-empty explicit key path");
+            }
+            ExplicitKeyRef::Fingerprint(fp) if fp.trim().is_empty() => {
+                bail!("verified console target requires a non-empty explicit key fingerprint");
+            }
+            _ => {}
+        }
+        if self.owner.trim().is_empty() {
+            bail!("verified console target requires an explicit owner");
+        }
+        Ok(())
+    }
+}
+
+/// Plain launch options shared between the standalone binary and a linked
 /// launcher crate.
 #[derive(Debug, Clone)]
 pub struct TuiLaunchOptions {
     pub mode: TuiEntryMode,
-    /// Explicit host. `None` under [`TuiEntryMode::ConsoleEntry`] opens local
-    /// welcome instead of dialing `localhost`.
+    /// Intent for [`TuiEntryMode::ConsoleEntry`] (`Welcome` vs `Connect`).
+    pub intent: ConsoleEntryIntent,
+    /// Explicit verified target bound to pin, key, and owner (optional; never
+    /// fabricated from defaults).
+    pub verified_target: Option<VerifiedConsoleTarget>,
+    /// Legacy direct-dial fields (honored only under [`TuiEntryMode::LegacyDirect`]).
     pub host: Option<String>,
     pub port: u16,
     pub user: Option<String>,
@@ -53,6 +123,8 @@ impl Default for TuiLaunchOptions {
     fn default() -> Self {
         Self {
             mode: TuiEntryMode::ConsoleEntry,
+            intent: ConsoleEntryIntent::Welcome,
+            verified_target: None,
             host: None,
             port: 2222,
             user: None,
@@ -75,44 +147,42 @@ impl Default for TuiLaunchOptions {
 /// Where the TUI starts before touching the network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitialSurface {
-    /// Dial the kernel immediately and attach to a context.
-    ConnectNow { host: String, port: u16 },
+    /// Legacy direct dial (`kaijutsu-tui` binary only).
+    LegacyConnectNow { host: String, port: u16 },
+    /// Verified console connect (requires explicit pin, key, owner, non-insecure,
+    /// and no auto-create).
+    VerifiedConsoleConnect(VerifiedConsoleTarget),
     /// Render the local welcome/setup surface with no automatic network dial.
-    LocalWelcome { prefill_host: Option<String>, port: u16 },
+    LocalWelcome { intent: ConsoleEntryIntent },
 }
 
-/// Decide whether launching with `opts` opens local welcome or dials directly.
+/// Decide whether launching with `opts` opens local welcome or connects.
 ///
-/// Under [`TuiEntryMode::ConsoleEntry`], an empty or incomplete local setup
-/// never auto-dials `localhost:2222`: the person chooses Start here, Connect,
-/// or Resume from the local welcome surface first.
-pub fn resolve_initial_surface(
-    opts: &TuiLaunchOptions,
-    status: &WelcomeStatusSummary,
-) -> InitialSurface {
+/// Under [`TuiEntryMode::ConsoleEntry`]:
+/// - `insecure == true` is rejected (holds at `LocalWelcome`).
+/// - `Connect` intent opens target selection on `LocalWelcome` with no implicit dial.
+/// - Only an explicit, valid [`VerifiedConsoleTarget`] (bound to pinned host
+///   fingerprint, explicit key, and explicit owner) with `Welcome` intent and
+///   `!insecure` can proceed to [`InitialSurface::VerifiedConsoleConnect`].
+pub fn resolve_initial_surface(opts: &TuiLaunchOptions) -> InitialSurface {
     match opts.mode {
-        TuiEntryMode::LegacyDirect => InitialSurface::ConnectNow {
+        TuiEntryMode::LegacyDirect => InitialSurface::LegacyConnectNow {
             host: opts.host.clone().unwrap_or_else(|| "localhost".to_string()),
             port: opts.port,
         },
         TuiEntryMode::ConsoleEntry => {
-            if let Some(host) = opts.host.as_deref().filter(|h| !h.trim().is_empty()) {
-                if status.has_verified_identity && !status.ambiguous_identity {
-                    InitialSurface::ConnectNow {
-                        host: host.to_string(),
-                        port: opts.port,
-                    }
-                } else {
-                    InitialSurface::LocalWelcome {
-                        prefill_host: Some(host.to_string()),
-                        port: opts.port,
-                    }
-                }
-            } else {
-                InitialSurface::LocalWelcome {
-                    prefill_host: None,
-                    port: opts.port,
-                }
+            if opts.insecure || matches!(opts.intent, ConsoleEntryIntent::Connect { .. }) {
+                return InitialSurface::LocalWelcome {
+                    intent: opts.intent.clone(),
+                };
+            }
+            if let Some(target) = opts.verified_target.as_ref()
+                && target.validate().is_ok()
+            {
+                return InitialSurface::VerifiedConsoleConnect(target.clone());
+            }
+            InitialSurface::LocalWelcome {
+                intent: opts.intent.clone(),
             }
         }
     }
@@ -128,9 +198,16 @@ pub fn open_console_session<A: ConsoleAdapter>(adapter: A) -> ConsoleSession<A> 
 
 /// Connect directly over SSH and run the live TUI event loop.
 ///
-/// Used by `kaijutsu-tui` (`LegacyDirect`) and by linked launchers once a
-/// connection target and identity are resolved.
+/// **LegacyDirect only.** Rejects [`TuiEntryMode::ConsoleEntry`] before any
+/// network or key I/O so the new console path can never inherit localhost
+/// defaults, ambient keys, `from_insecure`, or `open_last_or_root` auto-create.
 pub async fn run_direct(opts: TuiLaunchOptions) -> Result<()> {
+    if opts.mode != TuiEntryMode::LegacyDirect {
+        bail!(
+            "run_direct is restricted to LegacyDirect; ConsoleEntry requires verified local welcome/bootstrap handling before any I/O"
+        );
+    }
+
     let host = opts.host.unwrap_or_else(|| "localhost".to_string());
     let config = SshConfig {
         host,
@@ -170,49 +247,100 @@ pub async fn run_direct(opts: TuiLaunchOptions) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn valid_target() -> VerifiedConsoleTarget {
+        VerifiedConsoleTarget {
+            host: "127.0.0.1".to_string(),
+            port: 2222,
+            pinned_host_fingerprint: "SHA256:localpin01".to_string(),
+            explicit_key: ExplicitKeyRef::File(PathBuf::from("/work/home/id_ed25519")),
+            owner: "person".to_string(),
+        }
+    }
+
     #[test]
-    fn console_entry_never_auto_dials_without_explicit_host() {
-        let opts = TuiLaunchOptions::default();
-        let ready = WelcomeStatusSummary {
-            has_verified_identity: true,
-            ambiguous_identity: false,
-        };
+    fn console_entry_never_auto_dials_without_verified_target() {
+        let mut opts = TuiLaunchOptions::default();
+        opts.host = Some("zorak.example".to_string());
         assert_eq!(
-            resolve_initial_surface(&opts, &ready),
+            resolve_initial_surface(&opts),
             InitialSurface::LocalWelcome {
-                prefill_host: None,
-                port: 2222,
+                intent: ConsoleEntryIntent::Welcome,
             }
         );
     }
 
     #[test]
-    fn console_entry_holds_at_welcome_when_identity_is_missing_or_ambiguous() {
+    fn console_entry_connect_intent_opens_target_selection_with_no_implicit_dial() {
         let mut opts = TuiLaunchOptions::default();
-        opts.host = Some("zorak.example".to_string());
-
-        let missing = WelcomeStatusSummary {
-            has_verified_identity: false,
-            ambiguous_identity: false,
+        opts.intent = ConsoleEntryIntent::Connect {
+            prefill_host: Some("zorak.example".to_string()),
+            port: 2222,
         };
+        opts.verified_target = Some(valid_target());
         assert_eq!(
-            resolve_initial_surface(&opts, &missing),
+            resolve_initial_surface(&opts),
             InitialSurface::LocalWelcome {
-                prefill_host: Some("zorak.example".to_string()),
-                port: 2222,
+                intent: ConsoleEntryIntent::Connect {
+                    prefill_host: Some("zorak.example".to_string()),
+                    port: 2222,
+                },
             }
         );
+    }
 
-        let ambiguous = WelcomeStatusSummary {
-            has_verified_identity: true,
-            ambiguous_identity: true,
-        };
-        assert_eq!(
-            resolve_initial_surface(&opts, &ambiguous),
-            InitialSurface::LocalWelcome {
-                prefill_host: Some("zorak.example".to_string()),
-                port: 2222,
-            }
+    #[test]
+    fn console_entry_requires_pin_explicit_key_owner_and_forbids_insecure() {
+        let mut opts = TuiLaunchOptions::default();
+        opts.verified_target = Some(valid_target());
+        assert!(matches!(
+            resolve_initial_surface(&opts),
+            InitialSurface::VerifiedConsoleConnect(_)
+        ));
+
+        // Insecure is rejected even with a verified target.
+        opts.insecure = true;
+        assert!(matches!(
+            resolve_initial_surface(&opts),
+            InitialSurface::LocalWelcome { .. }
+        ));
+        opts.insecure = false;
+
+        // Missing pin, explicit key, or owner stays on LocalWelcome.
+        let mut missing_pin = valid_target();
+        missing_pin.pinned_host_fingerprint.clear();
+        opts.verified_target = Some(missing_pin);
+        assert!(matches!(
+            resolve_initial_surface(&opts),
+            InitialSurface::LocalWelcome { .. }
+        ));
+
+        let mut missing_owner = valid_target();
+        missing_owner.owner.clear();
+        opts.verified_target = Some(missing_owner);
+        assert!(matches!(
+            resolve_initial_surface(&opts),
+            InitialSurface::LocalWelcome { .. }
+        ));
+
+        let mut missing_key = valid_target();
+        missing_key.explicit_key = ExplicitKeyRef::Fingerprint(String::new());
+        opts.verified_target = Some(missing_key);
+        assert!(matches!(
+            resolve_initial_surface(&opts),
+            InitialSurface::LocalWelcome { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_direct_rejects_console_entry_before_any_io() {
+        let opts = TuiLaunchOptions::default();
+        assert_eq!(opts.mode, TuiEntryMode::ConsoleEntry);
+        let err = run_direct(opts)
+            .await
+            .expect_err("ConsoleEntry must be rejected by run_direct before any I/O");
+        assert!(
+            err.to_string().contains("LegacyDirect"),
+            "unexpected error: {err}"
         );
     }
 
@@ -220,10 +348,9 @@ mod tests {
     fn legacy_direct_keeps_localhost_default() {
         let mut opts = TuiLaunchOptions::default();
         opts.mode = TuiEntryMode::LegacyDirect;
-        let empty = WelcomeStatusSummary::default();
         assert_eq!(
-            resolve_initial_surface(&opts, &empty),
-            InitialSurface::ConnectNow {
+            resolve_initial_surface(&opts),
+            InitialSurface::LegacyConnectNow {
                 host: "localhost".to_string(),
                 port: 2222,
             }

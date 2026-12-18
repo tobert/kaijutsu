@@ -8,10 +8,12 @@ use std::collections::HashSet;
 use kaijutsu_types::ContextId;
 
 use super::contract::{
-    ActionOutcome, AssistCapability, AuthenticatedConsoleState, ConsoleAdapter, ConsoleEvent,
-    ConsolePhase, DecideError, GuidanceReason, HandoffInvite, HomeBootstrapState, IdentityOption,
-    KernelPinStatus, KeyGuidance, ModelOption, OneShotProposal, OneShotVerdict, ProposalOp,
-    RegularContextView, RunOutcome, ShellSessionState, StoppedReceipt, WelcomeAction,
+    ActionOutcome, AssistCapability, AuthenticatedConsoleState, BootstrapAction,
+    BootstrapReadiness, BootstrapStatus, BootstrapStep, BootstrapStepState, ConsoleAdapter,
+    ConsoleEvent, ConsolePhase, DecideError, GuidanceReason, HandoffInvite, HomeBootstrapState,
+    IdentityOption, KernelPinStatus, KeyGuidance, KeyRole, LocalSetupPlan, LocalSetupStepProposal,
+    ModelOption, OneShotProposal, OneShotVerdict, ProposalOp, RegularContextView, RunOutcome,
+    SetupStepApplied, SetupStepError, ShellSessionState, StoppedReceipt, WelcomeAction,
     WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
 
@@ -20,6 +22,9 @@ use super::contract::{
 pub enum FixtureScenario {
     /// Empty temporary home, no existing SSH identity, scripted test model.
     FirstRehearsal,
+    /// Offline C2 per-step local setup rehearsal through resumable `ReadyNoModel`
+    /// state without inventing kernel trust.
+    LocalStepRehearsal,
     /// Saved local state ready to resume on restart.
     ResumableRestart,
     /// Connected kernel lacks `consoleAssistStatus` (wire-5 unimplemented -> fail closed).
@@ -47,6 +52,8 @@ pub struct ScriptedConsoleFixture {
     pub assisted_submits: Vec<String>,
     pub decisions: Vec<(String, u64, OneShotVerdict)>,
     pub refused_stale_decisions: Vec<String>,
+    pub applied_setup_actions: Vec<BootstrapAction>,
+    pub refused_stale_setup_revisions: Vec<u64>,
     pub stop_count: usize,
     pub collaborator_created: bool,
     pub collaborator_id: ContextId,
@@ -57,10 +64,32 @@ pub struct ScriptedConsoleFixture {
     decided_asks: HashSet<String>,
     connected_state: Option<AuthenticatedConsoleState>,
     shell_state: ShellSessionState,
+    /// Synthetic C2 local bootstrap state used by [`FixtureScenario::LocalStepRehearsal`].
+    bootstrap: Option<BootstrapStatus>,
+    planned_model_choice: ModelOption,
 }
 
 impl ScriptedConsoleFixture {
     pub fn new(scenario: FixtureScenario) -> Self {
+        let bootstrap = (scenario == FixtureScenario::LocalStepRehearsal).then(|| BootstrapStatus {
+            plan_revision: 1,
+            host_pin: None,
+            identity_fingerprint: None,
+            identity_principal: None,
+            identity_role: KeyRole::Unknown,
+            root: None,
+            roster: None,
+            model: None,
+            steps: vec![
+                (BootstrapStep::Pin, BootstrapStepState::Pending),
+                (BootstrapStep::Identity, BootstrapStepState::Pending),
+                (BootstrapStep::Root, BootstrapStepState::Pending),
+                (BootstrapStep::Model, BootstrapStepState::Pending),
+                (BootstrapStep::Roster, BootstrapStepState::Pending),
+            ],
+            blockers: Vec::new(),
+            readiness: BootstrapReadiness::NeedsSetup,
+        });
         Self {
             scenario,
             calls: Vec::new(),
@@ -68,6 +97,8 @@ impl ScriptedConsoleFixture {
             assisted_submits: Vec::new(),
             decisions: Vec::new(),
             refused_stale_decisions: Vec::new(),
+            applied_setup_actions: Vec::new(),
+            refused_stale_setup_revisions: Vec::new(),
             stop_count: 0,
             collaborator_created: false,
             collaborator_id: ContextId::new(),
@@ -82,7 +113,85 @@ impl ScriptedConsoleFixture {
                 last_exit_code: 0,
                 lines: vec!["kaish human shell ready (Ctrl-D or fg to return)".to_string()],
             },
+            bootstrap,
+            planned_model_choice: ModelOption::NoModel,
         }
+    }
+
+    /// Simulate an external local-state mutation (e.g. another process edited
+    /// local bootstrap files) to test stale-plan rejection in step review.
+    pub fn bump_local_bootstrap_revision(&mut self, note: &str) {
+        if let Some(bs) = self.bootstrap.as_mut() {
+            bs.plan_revision += 1;
+            self.calls.push(format!("external_bootstrap_change:r{}:{note}", bs.plan_revision));
+        }
+    }
+
+    pub fn bootstrap_status(&self) -> Option<&BootstrapStatus> {
+        self.bootstrap.as_ref()
+    }
+
+    fn pending_setup_steps(&self, bs: &BootstrapStatus) -> Vec<LocalSetupStepProposal> {
+        let mut raw: Vec<(BootstrapStep, BootstrapAction, String, String)> = Vec::new();
+        for (step, state) in &bs.steps {
+            if !matches!(state, BootstrapStepState::Pending) {
+                continue;
+            }
+            let entry = match step {
+                BootstrapStep::Pin => (
+                    *step,
+                    BootstrapAction::PinHost,
+                    "127.0.0.1:2222 (known_hosts)".to_string(),
+                    "Pin local kernel host fingerprint SHA256:localpin01 in isolated local home (loopback only).".to_string(),
+                ),
+                BootstrapStep::Identity => (
+                    *step,
+                    BootstrapAction::RecordIdentity,
+                    "~/.local/share/kaijutsu/id_ed25519 (role: User)".to_string(),
+                    "Create dedicated local User-role SSH key SHA256:userkey001 (separate from MCP keys; no private material shown).".to_string(),
+                ),
+                BootstrapStep::Root => (
+                    *step,
+                    BootstrapAction::EnsureRoot,
+                    "root console (owner: person)".to_string(),
+                    "Ensure local root console metadata for owner 'person' with no model assigned to root.".to_string(),
+                ),
+                BootstrapStep::Model => match &self.planned_model_choice {
+                    ModelOption::NoModel => (
+                        *step,
+                        BootstrapAction::ConfigureBackend,
+                        "backend: none (NoModel)".to_string(),
+                        "Record explicit no-model local preference (keep setup view and Ctrl-Z shell usable; no provider calls).".to_string(),
+                    ),
+                    other => (
+                        *step,
+                        BootstrapAction::ConfigureBackend,
+                        format!("backend ref: {}", other.display_label()),
+                        format!("Record selected non-secret model reference '{}' (credentials stay out of chat).", other.display_label()),
+                    ),
+                },
+                BootstrapStep::Roster => (
+                    *step,
+                    BootstrapAction::EnsureMinimumRoster,
+                    "minimum local roster (console only)".to_string(),
+                    "Verify minimum local roster entry (root console only; no extra background actors).".to_string(),
+                ),
+            };
+            raw.push(entry);
+        }
+        let total = raw.len();
+        raw.into_iter()
+            .enumerate()
+            .map(|(idx, (step, action, target, proposed_effect))| LocalSetupStepProposal {
+                plan_revision: bs.plan_revision,
+                step,
+                action,
+                target,
+                proposed_effect,
+                step_index: idx + 1,
+                total_steps: total,
+            })
+            .collect()
     }
 
     fn next_proposal(&mut self) -> OneShotProposal {
@@ -148,6 +257,49 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
         ];
 
         match self.scenario {
+            FixtureScenario::LocalStepRehearsal => {
+                let bs = self.bootstrap.clone().expect("local step rehearsal bootstrap");
+                let ready = bs.readiness != BootstrapReadiness::NeedsSetup;
+                let home_state = if ready {
+                    HomeBootstrapState::Resumable {
+                        saved_label: "local-console".to_string(),
+                        last_context_label: "console".to_string(),
+                    }
+                } else {
+                    HomeBootstrapState::Empty
+                };
+                let kernel_pin = match &bs.host_pin {
+                    Some(fp) => KernelPinStatus::Pinned {
+                        host: "127.0.0.1:2222".to_string(),
+                        fingerprint_short: fp.clone(),
+                    },
+                    None => KernelPinStatus::UnpinnedLocal,
+                };
+                WelcomeSnapshot {
+                    home_state,
+                    default_action: if ready {
+                        WelcomeAction::Resume
+                    } else {
+                        WelcomeAction::StartHere
+                    },
+                    can_resume: ready,
+                    connect_host: "127.0.0.1".to_string(),
+                    connect_port: 2222,
+                    identities: default_identities,
+                    key_guidance: KeyGuidance::default(),
+                    kernel_pin,
+                    models: vec![
+                        ModelOption::NoModel,
+                        ModelOption::DetectedProviderRef {
+                            id: "scripted-test".to_string(),
+                            label: "Scripted test model".to_string(),
+                            reference: "fixture:scripted/annai-test".to_string(),
+                        },
+                    ],
+                    warnings: bs.blockers.clone(),
+                    bootstrap: Some(bs),
+                }
+            }
             FixtureScenario::FirstRehearsal | FixtureScenario::LongEffectProposal => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Empty,
                 default_action: WelcomeAction::StartHere,
@@ -159,6 +311,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 kernel_pin: KernelPinStatus::UnpinnedLocal,
                 models: default_models,
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::ResumableRestart => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Resumable {
@@ -177,6 +330,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 },
                 models: default_models,
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::OldKernel => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Resumable {
@@ -197,6 +351,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 warnings: vec![
                     "Target kernel may not implement consoleAssistStatus; assisted mode will stay off.".to_string(),
                 ],
+                bootstrap: None,
             },
             FixtureScenario::NotUserKey => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Resumable {
@@ -215,6 +370,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 },
                 models: default_models,
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::NotConfigured => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Resumable {
@@ -233,6 +389,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 },
                 models: default_models,
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::UnsupportedBackend => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Empty,
@@ -251,6 +408,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                     ModelOption::NoModel,
                 ],
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::NoModel => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Empty,
@@ -263,6 +421,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 kernel_pin: KernelPinStatus::UnpinnedLocal,
                 models: vec![ModelOption::NoModel],
                 warnings: Vec::new(),
+                bootstrap: None,
             },
             FixtureScenario::AmbiguousIdentity => WelcomeSnapshot {
                 home_state: HomeBootstrapState::AmbiguousIdentity {
@@ -282,8 +441,110 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 warnings: vec![
                     "Multiple SSH identities detected; select a dedicated local key or explicit public identity.".to_string(),
                 ],
+                bootstrap: None,
             },
         }
+    }
+
+    fn plan_local_setup(&mut self, request: &WelcomeRequest) -> Result<LocalSetupPlan, SetupStepError> {
+        self.calls.push(format!("plan_local_setup:{:?}", request.action));
+        self.planned_model_choice = request.model.clone();
+        let Some(bs) = self.bootstrap.clone() else {
+            return Err(SetupStepError::Other(
+                "no local C2 bootstrap status on this fixture".to_string(),
+            ));
+        };
+        let steps = self.pending_setup_steps(&bs);
+        Ok(LocalSetupPlan {
+            plan_revision: bs.plan_revision,
+            status: bs,
+            steps,
+        })
+    }
+
+    fn apply_local_setup_step(
+        &mut self,
+        plan_revision: u64,
+        action: BootstrapAction,
+    ) -> Result<SetupStepApplied, SetupStepError> {
+        self.calls.push(format!("apply_setup_step:r{plan_revision}:{action:?}"));
+        let Some(bs) = self.bootstrap.as_mut() else {
+            return Err(SetupStepError::Other(
+                "no local C2 bootstrap status on this fixture".to_string(),
+            ));
+        };
+        if bs.plan_revision != plan_revision {
+            let actual = bs.plan_revision;
+            self.refused_stale_setup_revisions.push(plan_revision);
+            return Err(SetupStepError::Stale {
+                expected_revision: plan_revision,
+                actual_revision: actual,
+                reason: "local bootstrap state changed since plan was reviewed".to_string(),
+            });
+        }
+
+        let summary = match action {
+            BootstrapAction::PinHost => {
+                bs.host_pin = Some("SHA256:localpin01".to_string());
+                set_step_state(&mut bs.steps, BootstrapStep::Pin, BootstrapStepState::Complete);
+                "Pinned loopback kernel host fingerprint SHA256:localpin01.".to_string()
+            }
+            BootstrapAction::RecordIdentity => {
+                bs.identity_fingerprint = Some("SHA256:userkey001".to_string());
+                bs.identity_principal = Some("person".to_string());
+                bs.identity_role = KeyRole::User;
+                set_step_state(&mut bs.steps, BootstrapStep::Identity, BootstrapStepState::Complete);
+                "Recorded dedicated local User-role identity SHA256:userkey001.".to_string()
+            }
+            BootstrapAction::EnsureRoot => {
+                bs.root = Some("console".to_string());
+                set_step_state(&mut bs.steps, BootstrapStep::Root, BootstrapStepState::Complete);
+                "Ensured root console record for owner 'person' (no model on root).".to_string()
+            }
+            BootstrapAction::ConfigureBackend => match &self.planned_model_choice {
+                ModelOption::NoModel => {
+                    bs.model = None;
+                    set_step_state(&mut bs.steps, BootstrapStep::Model, BootstrapStepState::NoModel);
+                    "Recorded explicit no-model configuration.".to_string()
+                }
+                other => {
+                    bs.model = Some(other.display_label());
+                    set_step_state(&mut bs.steps, BootstrapStep::Model, BootstrapStepState::Complete);
+                    format!("Recorded model reference '{}'.", other.display_label())
+                }
+            },
+            BootstrapAction::EnsureMinimumRoster => {
+                bs.roster = Some("console".to_string());
+                set_step_state(&mut bs.steps, BootstrapStep::Roster, BootstrapStepState::Complete);
+                "Verified minimum local roster (root console only).".to_string()
+            }
+        };
+
+        self.applied_setup_actions.push(action);
+        bs.plan_revision += 1;
+
+        let all_done = bs
+            .steps
+            .iter()
+            .all(|(_, st)| matches!(st, BootstrapStepState::Complete | BootstrapStepState::NoModel));
+        if all_done {
+            bs.readiness = if bs.model.is_none() {
+                BootstrapReadiness::ReadyNoModel
+            } else {
+                BootstrapReadiness::Ready
+            };
+        }
+
+        let updated_status = bs.clone();
+        let next_step = self.pending_setup_steps(&updated_status).into_iter().next();
+        let updated_welcome = self.welcome_snapshot();
+        Ok(SetupStepApplied {
+            applied_action: action,
+            summary,
+            updated_status,
+            updated_welcome,
+            next_step,
+        })
     }
 
     fn apply_welcome(&mut self, request: WelcomeRequest) -> WelcomeResult {
@@ -298,6 +559,41 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 },
                 updated: self.welcome_snapshot(),
             };
+        }
+
+        if self.scenario == FixtureScenario::LocalStepRehearsal {
+            let bs = self.bootstrap.as_ref().expect("bootstrap");
+            if bs.readiness == BootstrapReadiness::NeedsSetup {
+                return WelcomeResult::StayLocal {
+                    reason: GuidanceReason::NotConnected,
+                    updated: self.welcome_snapshot(),
+                };
+            }
+            // Resuming a local no-model home connects unassisted — NEVER invents
+            // authenticated model assistance!
+            let state = AuthenticatedConsoleState {
+                console_label: "console".to_string(),
+                person_name: "person".to_string(),
+                kernel_pin: KernelPinStatus::Pinned {
+                    host: format!("{}:{}", request.host, request.port),
+                    fingerprint_short: bs
+                        .host_pin
+                        .clone()
+                        .unwrap_or_else(|| "SHA256:localpin01".to_string()),
+                },
+                capability: AssistCapability::Unavailable(GuidanceReason::MissingModel),
+                phase: ConsolePhase::ConnectedUnassisted,
+                epoch: self.epoch,
+                pending_proposal: None,
+                last_outcome: None,
+                handoff: None,
+                greeting: Some(
+                    "Resumed local console (unassisted: no model configured). Press Ctrl-Z for explicit human shell."
+                        .to_string(),
+                ),
+            };
+            self.connected_state = Some(state.clone());
+            return WelcomeResult::Connected(state);
         }
 
         let pin = KernelPinStatus::Pinned {
@@ -572,5 +868,18 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 "Context 'rust-collab' (performer: coder) — ordinary context.".to_string(),
             ],
         })
+    }
+}
+
+fn set_step_state(
+    steps: &mut [(BootstrapStep, BootstrapStepState)],
+    target: BootstrapStep,
+    new_state: BootstrapStepState,
+) {
+    for (step, state) in steps.iter_mut() {
+        if *step == target {
+            *state = new_state;
+            return;
+        }
     }
 }

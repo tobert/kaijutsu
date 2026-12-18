@@ -10,9 +10,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::terminal_safe::terminal_safe;
 
 use super::contract::{
-    ActionOutcome, AssistCapability, AuthenticatedConsoleState, ConsoleAdapter, ConsoleEvent,
-    ConsolePhase, DecideError, GuidanceReason, HandoffInvite, IdentityOption, KernelPinStatus,
-    ModelOption, OneShotProposal, OneShotVerdict, RegularContextView, ShellSessionState,
+    ActionOutcome, AssistCapability, AuthenticatedConsoleState, BootstrapReadiness,
+    BootstrapStatus, ConsoleAdapter, ConsoleEvent, ConsolePhase, DecideError, GuidanceReason,
+    HandoffInvite, IdentityOption, KernelPinStatus, LocalSetupStepProposal, ModelOption,
+    OneShotProposal, OneShotVerdict, RegularContextView, SetupStepError, ShellSessionState,
     WelcomeAction, WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
 
@@ -47,10 +48,38 @@ impl WelcomeFocus {
     }
 }
 
+/// Explicit choice focus on one offline local setup step review.
+///
+/// Every newly presented step starts [`StepReviewChoice::Unselected`] so an
+/// `Enter` keystroke can never carry through from Welcome or from a prior step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepReviewChoice {
+    #[default]
+    Unselected,
+    CancelBack,
+    ApplyStep,
+}
+
+/// Offline C2 local setup step-review state.
+///
+/// Stays strictly inside [`ConsolePhase::LocalWelcome`] and is completely
+/// separate from authenticated kernel [`OneShotProposal`] reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSetupReviewState {
+    pub status: BootstrapStatus,
+    pub current: LocalSetupStepProposal,
+    pub choice: StepReviewChoice,
+    pub drawn_at_ms: Option<u64>,
+    pub last_key_ms: Option<u64>,
+    pub armed: bool,
+    pub last_applied_summary: Option<String>,
+}
+
 /// Which top-level surface the session currently shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveSurface {
     Welcome,
+    LocalSetupReview(LocalSetupReviewState),
     Console,
     HumanShell(ShellSessionState),
     RegularContext(RegularContextView),
@@ -184,6 +213,14 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
     /// Updates both phase-transition arming (quiet hold after first draw and
     /// after any queued keystroke) and tiny-terminal truncation visibility.
     pub fn on_frame_drawn(&mut self, now_ms: u64, width: u16, height: u16) {
+        if let ActiveSurface::LocalSetupReview(review) = &mut self.surface {
+            let first_drawn = *review.drawn_at_ms.get_or_insert(now_ms);
+            let quiet_anchor = first_drawn.max(review.last_key_ms.unwrap_or(0));
+            if !review.armed && now_ms.saturating_sub(quiet_anchor) >= PROPOSAL_ARM_HOLD_MS {
+                review.armed = true;
+            }
+            return;
+        }
         if self.surface != ActiveSurface::Console
             || self.phase != ConsolePhase::WaitingForOneDecision
         {
@@ -222,6 +259,12 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         match self.surface {
             ActiveSurface::Welcome => {
                 self.note("Paste is ignored on local welcome.", false);
+            }
+            ActiveSurface::LocalSetupReview(_) => {
+                self.note(
+                    "Pasted text cannot apply a local setup step; review target and effect, then select [Apply step] explicitly.",
+                    true,
+                );
             }
             ActiveSurface::Console => {
                 if self.phase == ConsolePhase::WaitingForOneDecision {
@@ -405,6 +448,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         }
         match self.surface {
             ActiveSurface::Welcome => self.handle_welcome_key(key),
+            ActiveSurface::LocalSetupReview(_) => self.handle_setup_review_key(key, now_ms),
             ActiveSurface::Console => self.handle_console_key(key, now_ms),
             ActiveSurface::HumanShell(_) => self.handle_shell_key(key),
             ActiveSurface::RegularContext(_) => self.handle_regular_context_key(key),
@@ -505,6 +549,46 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             host: self.welcome.connect_host.clone(),
             port: self.welcome.connect_port,
         };
+
+        // When C2 bootstrap reports NeedsSetup on StartHere, open the explicit
+        // offline per-step review channel instead of applying silently or
+        // inventing kernel trust.
+        if action == WelcomeAction::StartHere
+            && self
+                .welcome
+                .bootstrap
+                .as_ref()
+                .is_some_and(|bs| bs.readiness == BootstrapReadiness::NeedsSetup)
+        {
+            match self.adapter.plan_local_setup(&request) {
+                Ok(plan) => {
+                    if let Some(first_step) = plan.steps.into_iter().next() {
+                        self.phase = ConsolePhase::LocalWelcome;
+                        self.surface = ActiveSurface::LocalSetupReview(LocalSetupReviewState {
+                            status: plan.status,
+                            current: first_step,
+                            choice: StepReviewChoice::Unselected,
+                            drawn_at_ms: None,
+                            last_key_ms: None,
+                            armed: false,
+                            last_applied_summary: None,
+                        });
+                        self.note(
+                            "Offline local setup step review: press Tab/Right to select [Apply step] then Enter, or Esc/b to cancel.",
+                            false,
+                        );
+                    } else {
+                        self.welcome = self.adapter.welcome_snapshot();
+                        self.note("No pending local setup steps remain.", false);
+                    }
+                }
+                Err(err) => {
+                    self.note(err.to_string(), true);
+                }
+            }
+            return;
+        }
+
         match self.adapter.apply_welcome(request) {
             WelcomeResult::Connected(auth) => {
                 self.notice = None;
@@ -518,6 +602,154 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 self.note(
                     format!("{}: {}", reason.badge(), reason.guidance_line()),
                     true,
+                );
+            }
+        }
+    }
+
+    fn handle_setup_review_key(&mut self, key: KeyEvent, now_ms: u64) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        // Before connection: never open or spawn a local host shell.
+        if ctrl && key.code == KeyCode::Char('z') {
+            self.note(
+                "Human shell requires a kernel connection — complete setup and connect first (no local shell is spawned).",
+                true,
+            );
+            return;
+        }
+        if ctrl || alt {
+            return;
+        }
+
+        // Cancel / back is always available immediately without applying.
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('b')) {
+            self.welcome = self.adapter.welcome_snapshot();
+            self.kernel_pin = self.welcome.kernel_pin.clone();
+            self.surface = ActiveSurface::Welcome;
+            self.phase = ConsolePhase::LocalWelcome;
+            self.note("Returned to local welcome without applying this step.", false);
+            return;
+        }
+
+        let (armed, choice, plan_revision, action) = match &mut self.surface {
+            ActiveSurface::LocalSetupReview(review) => {
+                if !review.armed {
+                    review.last_key_ms = Some(now_ms);
+                    self.note(
+                        "Local setup step arming… queued keystroke ignored; review target and effect first.",
+                        true,
+                    );
+                    return;
+                }
+                (
+                    review.armed,
+                    review.choice,
+                    review.current.plan_revision,
+                    review.current.action,
+                )
+            }
+            _ => return,
+        };
+        let _ = armed;
+
+        match key.code {
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                if let ActiveSurface::LocalSetupReview(review) = &mut self.surface {
+                    review.choice = StepReviewChoice::ApplyStep;
+                }
+                self.notice = None;
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                if let ActiveSurface::LocalSetupReview(review) = &mut self.surface {
+                    review.choice = StepReviewChoice::CancelBack;
+                }
+                self.notice = None;
+            }
+            KeyCode::Enter => match choice {
+                StepReviewChoice::Unselected => {
+                    self.note(
+                        "No Enter carry-through: select [Apply step] with Tab/Right first, or press Esc/b to cancel.",
+                        true,
+                    );
+                }
+                StepReviewChoice::CancelBack => {
+                    self.welcome = self.adapter.welcome_snapshot();
+                    self.kernel_pin = self.welcome.kernel_pin.clone();
+                    self.surface = ActiveSurface::Welcome;
+                    self.phase = ConsolePhase::LocalWelcome;
+                    self.note("Cancelled local setup step without applying.", false);
+                }
+                StepReviewChoice::ApplyStep => {
+                    match self.adapter.apply_local_setup_step(plan_revision, action) {
+                        Ok(applied) => {
+                            self.welcome = applied.updated_welcome;
+                            self.kernel_pin = self.welcome.kernel_pin.clone();
+                            self.phase = ConsolePhase::LocalWelcome;
+                            if let Some(next_step) = applied.next_step {
+                                self.surface = ActiveSurface::LocalSetupReview(
+                                    LocalSetupReviewState {
+                                        status: applied.updated_status,
+                                        current: next_step,
+                                        choice: StepReviewChoice::Unselected,
+                                        drawn_at_ms: None,
+                                        last_key_ms: None,
+                                        armed: false,
+                                        last_applied_summary: Some(applied.summary),
+                                    },
+                                );
+                                self.notice = None;
+                            } else {
+                                self.selected_action = WelcomeAction::ALL
+                                    .iter()
+                                    .position(|a| *a == self.welcome.default_action)
+                                    .unwrap_or(0);
+                                self.surface = ActiveSurface::Welcome;
+                                self.note(
+                                    format!(
+                                        "Local setup complete ({}). No kernel trust invented; choose Resume or Connect when ready.",
+                                        applied.updated_status.readiness.badge()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let is_stale = matches!(err, SetupStepError::Stale { .. });
+                            self.welcome = self.adapter.welcome_snapshot();
+                            self.kernel_pin = self.welcome.kernel_pin.clone();
+                            if let ActiveSurface::LocalSetupReview(review) = &mut self.surface {
+                                if let Some(bs) = self.welcome.bootstrap.clone() {
+                                    review.status = bs;
+                                }
+                                review.choice = StepReviewChoice::Unselected;
+                                review.armed = false;
+                                review.drawn_at_ms = None;
+                                review.last_key_ms = Some(now_ms);
+                            }
+                            if is_stale {
+                                self.note(
+                                    format!(
+                                        "{err} — press [b]/Esc to return to welcome and re-plan."
+                                    ),
+                                    true,
+                                );
+                            } else {
+                                self.note(err.to_string(), true);
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {
+                self.note(
+                    "Offline local setup review (distinct from kernel assist [a]): Tab/Right to select [Apply step] + Enter, or Esc/b to cancel.",
+                    false,
                 );
             }
         }

@@ -626,3 +626,178 @@ fn pin_mismatch_existing_identity_and_ctrl_z_in_idle_and_stopped_preserve_draft(
     assert_eq!(session.phase, ConsolePhase::Stopped);
     assert_eq!(session.draft, "draft after stop");
 }
+
+/// Offline C2 local setup step-review channel:
+/// - Distinct from authenticated assist approvals (stays in `LocalWelcome`,
+///   never enters `WaitingForOneDecision` or `AssistedIdle`).
+/// - Shows proposed effect and target from C2.
+/// - No `Enter` carry-through (initial `Enter`, queued `Enter`, paste, or
+///   kernel assist key `'a'` never apply a step).
+/// - Cancel/back (`Esc` / `b`) returns without applying.
+/// - Rejects stale local plan revision when state changes underneath.
+/// - Affirmative per-step selection walks via keyboard all the way through
+///   resumable `ReadyNoModel` state without inventing kernel trust.
+#[test]
+fn local_setup_step_review_channel_no_carrythrough_stale_cancel_and_resumable_no_model() {
+    use super::contract::{BootstrapAction, BootstrapReadiness};
+    use super::state::StepReviewChoice;
+
+    let mut session =
+        ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::LocalStepRehearsal));
+    assert_eq!(session.phase, ConsolePhase::LocalWelcome);
+    assert_eq!(
+        session.welcome.bootstrap.as_ref().map(|b| b.readiness),
+        Some(BootstrapReadiness::NeedsSetup)
+    );
+    assert!(!session.welcome.can_resume);
+
+    // Confirm Start here on Welcome -> opens offline LocalSetupReview (still LocalWelcome!).
+    session.handle_key(key(KeyCode::Enter));
+    assert_eq!(session.phase, ConsolePhase::LocalWelcome);
+    match &session.surface {
+        ActiveSurface::LocalSetupReview(review) => {
+            assert_eq!(review.current.action, BootstrapAction::PinHost);
+            assert_eq!(review.choice, StepReviewChoice::Unselected);
+        }
+        other => panic!("expected LocalSetupReview surface, got {other:?}"),
+    }
+
+    // Visual distinction from authenticated kernel assist approvals + C2 effect/target shown.
+    let step1_screen = render_text(&session, 92, 24);
+    assert!(
+        step1_screen.contains("LOCAL SETUP STEP") && !step1_screen.contains("ONE-SHOT PROPOSAL"),
+        "local setup review must be visually distinct from kernel assist approval:\n{step1_screen}"
+    );
+    assert!(
+        step1_screen.contains("127.0.0.1:2222") && step1_screen.contains("SHA256:localpin01"),
+        "must show C2 target and proposed effect:\n{step1_screen}"
+    );
+
+    // No Enter carry-through before draw/arming OR while Unselected; 'a' and paste do nothing.
+    session.handle_key_at(key(KeyCode::Enter), 1_000);
+    session.on_frame_drawn(1_000, 92, 24);
+    session.on_frame_drawn(1_300, 92, 24);
+    session.handle_key_at(key(KeyCode::Enter), 1_310);
+    session.handle_key_at(key(KeyCode::Char('a')), 1_320);
+    session.handle_paste("y\n");
+    assert!(
+        session.adapter.applied_setup_actions.is_empty(),
+        "Enter carry-through, kernel 'a', and paste must never apply a local setup step"
+    );
+
+    // Ctrl-Z during local setup step review explains shell requires connection, never spawns shell.
+    session.handle_key_at(ctrl('z'), 1_330);
+    assert!(matches!(session.surface, ActiveSurface::LocalSetupReview(_)));
+    assert!(
+        !session
+            .adapter
+            .calls
+            .iter()
+            .any(|c| c == "open_human_shell"),
+        "Ctrl-Z during local setup review must never open or spawn shell"
+    );
+
+    // Cancel/back (Esc) returns to Welcome without applying anything.
+    session.handle_key_at(key(KeyCode::Esc), 1_340);
+    assert_eq!(session.surface, ActiveSurface::Welcome);
+    assert_eq!(session.phase, ConsolePhase::LocalWelcome);
+    assert!(session.adapter.applied_setup_actions.is_empty());
+
+    // Re-enter step review, simulate external state change -> stale revision rejected!
+    session.handle_key(key(KeyCode::Enter));
+    session.on_frame_drawn(2_000, 92, 24);
+    session.on_frame_drawn(2_300, 92, 24);
+    session
+        .adapter
+        .bump_local_bootstrap_revision("external local edit");
+    // Affirmatively select ApplyStep then press Enter -> must be rejected as Stale!
+    session.handle_key_at(key(KeyCode::Tab), 2_310);
+    session.handle_key_at(key(KeyCode::Enter), 2_320);
+    assert!(
+        session.adapter.applied_setup_actions.is_empty(),
+        "stale local setup revision must apply nothing"
+    );
+    assert_eq!(session.adapter.refused_stale_setup_revisions.len(), 1);
+    let stale_notice = session
+        .notice
+        .as_ref()
+        .expect("stale refusal must display warning notice");
+    assert!(
+        stale_notice.text.to_ascii_lowercase().contains("stale"),
+        "expected stale warning, got: {}",
+        stale_notice.text
+    );
+    // Selection resets to Unselected after stale refusal.
+    if let ActiveSurface::LocalSetupReview(review) = &session.surface {
+        assert_eq!(review.choice, StepReviewChoice::Unselected);
+    }
+
+    // Back out cleanly and re-plan fresh against the new revision.
+    session.handle_key_at(key(KeyCode::Char('b')), 2_330);
+    assert_eq!(session.surface, ActiveSurface::Welcome);
+    session.handle_key(key(KeyCode::Enter));
+
+    // Walk all 5 C2 steps affirmatively by keyboard: PinHost, RecordIdentity,
+    // EnsureRoot, ConfigureBackend (NoModel), EnsureMinimumRoster.
+    let expected_actions = [
+        BootstrapAction::PinHost,
+        BootstrapAction::RecordIdentity,
+        BootstrapAction::EnsureRoot,
+        BootstrapAction::ConfigureBackend,
+        BootstrapAction::EnsureMinimumRoster,
+    ];
+    let mut now = 3_000u64;
+    for (idx, expected_action) in expected_actions.iter().enumerate() {
+        assert_eq!(session.phase, ConsolePhase::LocalWelcome);
+        match &session.surface {
+            ActiveSurface::LocalSetupReview(review) => {
+                assert_eq!(review.current.action, *expected_action);
+                assert_eq!(
+                    review.choice,
+                    StepReviewChoice::Unselected,
+                    "step {} must start Unselected (no Enter carry-through)",
+                    idx + 1
+                );
+            }
+            other => panic!("expected LocalSetupReview for step {}, got {other:?}", idx + 1),
+        }
+        // Extra Enter before affirmative selection does not apply.
+        session.on_frame_drawn(now, 92, 24);
+        now += PROPOSAL_ARM_HOLD_MS + 20;
+        session.on_frame_drawn(now, 92, 24);
+        session.handle_key_at(key(KeyCode::Enter), now + 5);
+        assert_eq!(session.adapter.applied_setup_actions.len(), idx);
+
+        // Affirmatively select ApplyStep (Right) then Enter.
+        session.handle_key_at(key(KeyCode::Right), now + 10);
+        session.handle_key_at(key(KeyCode::Enter), now + 15);
+        assert_eq!(session.adapter.applied_setup_actions.len(), idx + 1);
+        assert_eq!(session.adapter.applied_setup_actions[idx], *expected_action);
+        now += 500;
+    }
+
+    // All 5 steps applied -> back on LocalWelcome in resumable ReadyNoModel state,
+    // WITHOUT inventing kernel trust or entering AssistedIdle!
+    assert_eq!(session.surface, ActiveSurface::Welcome);
+    assert_eq!(session.phase, ConsolePhase::LocalWelcome);
+    assert!(session.welcome.can_resume);
+    assert_eq!(session.selected_welcome_action(), WelcomeAction::Resume);
+    assert_eq!(
+        session.welcome.bootstrap.as_ref().map(|b| b.readiness),
+        Some(BootstrapReadiness::ReadyNoModel)
+    );
+    let ready_screen = render_text(&session, 92, 24);
+    assert!(
+        ready_screen.contains("READY (NO MODEL)") && ready_screen.contains("Resume"),
+        "expected resumable ReadyNoModel welcome view:\n{ready_screen}"
+    );
+
+    // Resuming enters ConnectedUnassisted (NO MODEL), never AssistedIdle.
+    session.handle_key(key(KeyCode::Enter));
+    assert_eq!(session.surface, ActiveSurface::Console);
+    assert_eq!(session.phase, ConsolePhase::ConnectedUnassisted);
+    assert!(matches!(
+        session.capability,
+        AssistCapability::Unavailable(GuidanceReason::MissingModel)
+    ));
+}

@@ -172,6 +172,8 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let opts = TuiLaunchOptions {
         mode: TuiEntryMode::LegacyDirect,
+        intent: kaijutsu_tui::entry::ConsoleEntryIntent::Welcome,
+        verified_target: None,
         host: Some(cli.host),
         port: cli.port,
         user: cli.user,
