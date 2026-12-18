@@ -78,11 +78,18 @@ watch, a clock model fits the device rate against the local clock (each
 second's earliest observation, ±200 ppm bound) and maps frames to time.
 Against that model:
 - A block more than 5 ms early is a backward jump and invalidates coverage.
-- A block more than 5 ms late is withheld from coverage, keep and the fit
-  until the next block arrives. If the next block agrees with the model, the
-  late block was a stall and becomes valid. If the next block is late too, a
-  gap is placed before the first late block. Otherwise the late block counts
-  as lost.
+  This holds across frame jumps. After loss, with no model, a block more
+  than 5 ms before the last committed end is a backward jump. Observations
+  within 5 ms of the model may arrive out of order; with short periods,
+  receipt jitter routinely exceeds a period.
+- A block more than 5 ms late is withheld from coverage, keep and the fit.
+  Later late blocks join it until the run spans 50 ms of audio and at least
+  two blocks.
+  - If an on-time block arrives first, the run was stalls and becomes valid,
+    timed by the model.
+  - If the run outlasts the window, a gap is placed before its first block
+    and a new timeline starts at the run's smallest lateness.
+  - Anything else counts the run as lost.
 - Frame jumps, queue loss, future timestamps and stale/future heads stay
   immediate (validated before any cross-source pruning).
 - A fitted rate outside the bound is reported (`drift_clamped`, `error`) and

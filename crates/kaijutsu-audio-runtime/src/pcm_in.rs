@@ -995,7 +995,8 @@ mod tests {
         assert!(status.gaps >= 1);
 
         // Restore a valid head, then wrap at u64::MAX with a nonzero-frame drop.
-        assert!(producer.push_block(800, base, 3_000, &block));
+        // Frame 800 was captured when the first block ended.
+        assert!(producer.push_block(800, base + Duration::from_millis(100), 3_000, &block));
         drainer.drain(&mut consumer, &mut store, base);
         assert_eq!(store.head("pcm:wrap").unwrap().frame, 1_600);
         producer.seed_dropped_for_test(u64::MAX, 5_000);
