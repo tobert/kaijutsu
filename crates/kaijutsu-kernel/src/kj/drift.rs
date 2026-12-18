@@ -166,7 +166,9 @@ enum DriftCommand {
     /// Send an intentional notification drift to a target context (typically
     /// `.senpai` or a person's console). Writes a durable notification drift
     /// block directly into the target's log so a subscribed notifier can page
-    /// the person. Refuses an archived or concluded target.
+    /// the person. A notification into a console is held for its person like
+    /// any other drift, with no prompt visibility, offer or drift rc before
+    /// an allow. Refuses an archived or concluded target.
     Notify {
         /// Destination context reference (`.senpai` names the context this one answers to).
         dst: String,
@@ -312,16 +314,18 @@ impl KjDispatcher {
 
     /// Insert a drift block authored by `author` into `target_ctx`, record
     /// the `context_edges` row, run the target's `drift` rc lifecycle, and
-    /// then offer the block to the target's running turn. Every delivery
-    /// (`push`, `pull`, `merge`, `flush`) goes through here, so the turn
-    /// wakes with the rc output already in the log.
+    /// then offer the block to the target's running turn. Every non-held
+    /// delivery (`push`, `pull`, `merge`, `flush`, `notify`) goes through
+    /// here, so the turn wakes with the rc output already in the log.
     ///
     /// A drift into a console — either a person's root console (`root_ctx`)
-    /// or a legacy model console (`console_ctx`) — of any kind but
-    /// `Notification`, is held instead: the block lands `Pending` and
-    /// excluded, nothing is offered, and an ask with origin `Drift` waits for
-    /// the console's reviewer. The approval worker releases or dismisses the
-    /// block once it is answered ([`settle_drift_answer`]).
+    /// or a legacy model console (`console_ctx`) — is held instead, including
+    /// a `Notification`: the block lands `Pending` and excluded, no prompt
+    /// sees it, no drift rc runs before acceptance, nothing is offered, and an
+    /// ask with origin `Drift` waits for the console's reviewer. The approval
+    /// worker releases or dismisses the block once it is answered
+    /// ([`settle_drift_answer`]). Held correspondence never runs the target's
+    /// drift rc, so a held block cannot recursively trigger another wake.
     ///
     /// A failed admission or *insert* is returned to the caller so it can
     /// decide what to do with the content (immediate `push` stages it,
@@ -342,7 +346,7 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<DriftDeliveryOutcome, String> {
         let admission = self.kernel().admit_context(target_ctx)?;
-        let held = drift_kind != DriftKind::Notification && {
+        let held = {
             let db = self.kernel_db().lock();
             let facts = db.context_facts(target_ctx)
                 .map_err(|e| format!("could not read whether the target is a console: {e}"))?;
@@ -410,6 +414,13 @@ impl KjDispatcher {
             }
         }
 
+        // A held block waits for its human: no drift rc runs and nothing is
+        // offered before acceptance. An allow releases it through
+        // `settle_drift_answer`.
+        if let Some(ask) = held_by {
+            return Ok(DriftDeliveryOutcome::Complete(Some(ask)));
+        }
+
         let lifecycle = crate::rc::run(
             self,
             crate::rc::RcInvocation {
@@ -425,10 +436,7 @@ impl KjDispatcher {
         )
             .await;
         // Offered after the drift rc output has landed, so it rides along.
-        // A held drift is offered when its ask is allowed.
-        if held_by.is_none() {
-            self.offer_drift(target_ctx, block);
-        }
+        self.offer_drift(target_ctx, block);
         if caller.cancel.is_cancelled() {
             return Ok(DriftDeliveryOutcome::LifecycleCancelled(
                 lifecycle.err().unwrap_or_else(|| "owner cancelled after rc completion".into()),
@@ -438,7 +446,7 @@ impl KjDispatcher {
             return Ok(DriftDeliveryOutcome::LifecycleFault(error));
         }
 
-        Ok(DriftDeliveryOutcome::Complete(held_by))
+        Ok(DriftDeliveryOutcome::Complete(None))
     }
 
     /// The human who answers a drift into the console: whoever reviews
@@ -696,8 +704,11 @@ impl KjDispatcher {
             )
             .await
         {
-            Ok(DriftDeliveryOutcome::Complete(_)) => {
+            Ok(DriftDeliveryOutcome::Complete(None)) => {
                 KjResult::ok(format!("notified → {dst_shown}"))
+            }
+            Ok(DriftDeliveryOutcome::Complete(Some(ask))) => {
+                KjResult::ok(held_message(&dst_shown, &ask))
             }
             Ok(DriftDeliveryOutcome::LifecycleCancelled(error)) => KjResult::Err(format!(
                 "kj drift notify: delivered to {dst_shown}, but its rc lifecycle was cancelled: {error}"
@@ -1565,7 +1576,7 @@ mod tests {
     /// `amy`; the console under it is played by the model
     /// `rootbot`; `lane`, a worker under amy, is played by `coder`.
     struct RootHouse {
-        d: crate::kj::KjDispatcher,
+        d: std::sync::Arc<crate::kj::KjDispatcher>,
         amy: PrincipalId,
         rootbot: PrincipalId,
         coder: PrincipalId,
@@ -1575,7 +1586,8 @@ mod tests {
     }
 
     async fn root_house() -> RootHouse {
-        let d = test_dispatcher().await;
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
         let [amy, rootbot, coder] = std::array::from_fn(|_| PrincipalId::new());
         let root = register_context(&d, Some("amy"), None, amy);
         let console = register_context(&d, Some("console"), Some(root), amy);
@@ -1654,22 +1666,24 @@ mod tests {
         assert_eq!(h.d.kernel_db().lock().approval_drift_block(&ask.request_id).unwrap(), Some(drift.id));
     }
 
-    /// A notification into the console passes through as before, and a push into
-    /// any other context is not held.
+    /// A notification into the console now holds like any other drift; a
+    /// push into any other context is still not held.
     #[tokio::test]
-    async fn only_a_non_notification_drift_into_the_root_console_holds() {
+    async fn notification_into_console_holds_and_non_console_drift_does_not() {
         let h = root_house().await;
         let outcome = h.d.deliver_drift(h.lane, h.console, "a resource changed", None, kaijutsu_types::DriftKind::Notification,
             "notification".into(), h.coder, &seat(h.lane, h.coder)).await.unwrap();
-        assert!(matches!(outcome, super::DriftDeliveryOutcome::Complete(None)));
+        assert!(matches!(outcome, super::DriftDeliveryOutcome::Complete(Some(_))),
+            "notification into a console must be held");
         let drift = drift_in(&h.d, h.console);
-        assert!(!drift.is_held_drift() && !drift.excluded, "{drift:?}");
+        assert!(drift.is_held_drift() && drift.excluded, "{drift:?}");
 
         let result = h.d.dispatch(&[s("drift"), s("push"), s("lane"), s("for the lane")], &seat(h.console, h.rootbot)).await;
         assert!(result.is_ok(), "push failed: {}", result.message());
         let drift = drift_in(&h.d, h.lane);
         assert!(!drift.is_held_drift() && !drift.excluded, "{drift:?}");
-        assert!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+        assert_eq!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().len(), 1,
+            "only the console notification is held");
     }
 
     /// The human's allow releases the drift: `Done`, included, and offered
@@ -3986,7 +4000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drift_notify_delivers_unheld_notification_block_and_validates_priority() {
+    async fn drift_notify_to_non_console_stays_unheld_and_validates_priority() {
         let h = root_house().await;
         // Invalid priority fails loudly before writing anything.
         let bad = h
@@ -4006,14 +4020,14 @@ mod tests {
         assert!(!bad.is_ok(), "invalid priority must fail loudly");
         assert!(bad.message().contains("scream"), "got: {}", bad.message());
 
-        // Valid notify into console delivers directly as DriftKind::Notification (not held!).
+        // Valid notify into a non-console still delivers unheld.
         let ok = h
             .d
             .dispatch(
                 &[
                     s("drift"),
                     s("notify"),
-                    s("console"),
+                    s("lane"),
                     s("--priority"),
                     s("high"),
                     s("--category"),
@@ -4022,20 +4036,21 @@ mod tests {
                     s("Astra"),
                     s("PR is green"),
                 ],
-                &seat(h.lane, h.coder),
+                &seat(h.console, h.rootbot),
             )
             .await;
         assert!(ok.is_ok(), "notify failed: {}", ok.message());
-        assert!(ok.message().contains("notified → console"), "got: {}", ok.message());
+        assert!(ok.message().contains("notified → lane"), "got: {}", ok.message());
 
-        let blocks = h.d.block_store().block_snapshots(h.console).unwrap();
+        let blocks = h.d.block_store().block_snapshots(h.lane).unwrap();
         let notif = blocks
             .iter()
             .find(|b| b.drift_kind == Some(DriftKind::Notification))
-            .expect("notification drift block must land in console");
-        assert!(!notif.is_held_drift(), "notification drift must not be held");
+            .expect("notification drift block must land in lane");
+        assert!(!notif.is_held_drift() && !notif.excluded, "notification drift to a non-console must not be held");
         assert!(notif.content.contains("priority=high"), "got: {}", notif.content);
         assert!(notif.content.contains("PR is green"), "got: {}", notif.content);
+        assert!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
     }
 
     /// An ordinary drift into the root console (`characters.root_ctx`) is held
@@ -4062,10 +4077,125 @@ mod tests {
         drop(lease);
     }
 
-    /// Notification drifts into the root console remain unheld by design and
-    /// still start no turn.
+    /// User- or worker-authored `kj drift notify` into either console kind is
+    /// held like other correspondence, including from a privileged script
+    /// caller: pending and excluded, no offer before acceptance, and no drift
+    /// rc. It opens an ask for the human reviewer and starts no turn.
     #[tokio::test]
-    async fn notification_drift_into_root_ctx_console_is_not_held_and_starts_no_turn() {
+    async fn notification_drift_into_both_consoles_holds_without_offer_or_drift_rc() {
+        for (label, target_is_root, privileged, user_sender) in [
+            ("console", false, false, false),
+            ("amy", true, true, false),
+            ("console", false, false, true),
+        ] {
+            let h = root_house().await;
+            install_rc_script_file(&h.d, "/config/rc/kohai/drift/S00-marker.kai",
+                "kj block create --role system --kind text --content CONSOLE-NOTIFY-RC").await;
+            install_rc_script_file(&h.d, "/config/rc/person/drift/S00-marker.kai",
+                "kj block create --role system --kind text --content CONSOLE-NOTIFY-RC").await;
+            let target = if target_is_root { h.root } else { h.console };
+            let turns = h.d.kernel().turns();
+            let lease = turns.begin(target);
+            turns.open_ingress(target, lease.id(), lease.interrupt());
+            let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
+            let mut caller = if user_sender {
+                // A person in their own root console sends the notification.
+                seat(h.root, h.amy)
+            } else {
+                seat(h.lane, h.coder)
+            };
+            caller.privileged = privileged;
+            let result = h.d.dispatch(
+                &[
+                    s("drift"), s("notify"), s(label),
+                    s("--priority"), s("high"), s("--category"), s("review"),
+                    s("--title"), s("Astra"), s("Sensitive body that must stay off prompt"),
+                ],
+                &caller,
+            ).await;
+            assert!(result.is_ok(), "{label}/{privileged}: {}", result.message());
+            assert!(result.message().contains("held") && !result.message().contains("notified →"),
+                "{label}/{privileged}: {}", result.message());
+            let drift = drift_in(&h.d, target);
+            assert_eq!(drift.drift_kind, Some(DriftKind::Notification));
+            assert!(drift.is_held_drift() && drift.excluded, "{label}/{privileged}: {drift:?}");
+            assert!(turns.close_ingress(target, lease.id()).is_empty(), "{label}/{privileged}: no pre-acceptance offer");
+            assert!(requested.try_recv().is_none(), "{label}/{privileged}: no wake");
+            let blocks = h.d.block_store().block_snapshots(target).unwrap();
+            assert!(!blocks.iter().any(|b| b.content.contains("CONSOLE-NOTIFY-RC")),
+                "{label}/{privileged}: drift rc ran before acceptance");
+            let ask = drift_ask(&h.d);
+            assert_eq!(ask.origin, approval_ledger::types::Origin::Drift);
+            assert_eq!(ask.context_id, target.as_bytes().to_vec());
+            assert_eq!(ask.reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()));
+            assert_eq!(h.d.kernel_db().lock().approval_drift_block(&ask.request_id).unwrap(), Some(drift.id));
+            drop(lease);
+        }
+    }
+
+    /// A privileged rc script caller's `kj drift notify` into a console is
+    /// held exactly like a worker's.
+    #[tokio::test]
+    async fn notification_from_privileged_rc_script_into_console_holds() {
+        let h = root_house().await;
+        install_rc_script_file(&h.d, "/config/rc/kohai/tick/S00-notify.kai",
+            &format!("kj drift notify {} --priority high 'script notice'", h.console.to_hex())).await;
+        let admission = h.d.kernel().admit_context(h.lane).unwrap();
+        let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(
+            PrincipalId::system(), Some(h.lane), kaijutsu_types::SessionId::new(),
+        ));
+        let result = crate::rc::run(
+            &h.d,
+            crate::rc::RcInvocation::new(crate::rc::VERB_TICK, &admission, &caller.cancel),
+            &caller,
+        ).await;
+        assert!(result.is_ok(), "rc script notification failed: {result:?}");
+        let drift = h.d.block_store().block_snapshots(h.console).unwrap().into_iter()
+            .find(|b| b.kind == kaijutsu_types::BlockKind::Drift)
+            .unwrap_or_else(|| panic!("no drift; lane blocks: {:#?}", h.d.block_store().block_snapshots(h.lane).unwrap()));
+        assert!(drift.is_held_drift() && drift.excluded, "{drift:?}");
+        assert!(drift.content.contains("script notice"), "{}", drift.content);
+        assert_eq!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().len(), 1);
+    }
+
+    /// An allowed held notification releases once without waking a turn; a
+    /// denied one never delivers to a turn or the prompt.
+    #[tokio::test]
+    async fn held_notification_allow_delivers_once_without_wake_and_deny_never_delivers() {
+        for (verb, released) in [("allow", true), ("deny", false)] {
+            let h = root_house().await;
+            h.d.kernel().start_approval_delivery().unwrap();
+            let turns = h.d.kernel().turns();
+            let lease = turns.begin(h.console);
+            turns.open_ingress(h.console, lease.id(), lease.interrupt());
+            let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
+            let notified = h.d.dispatch(
+                &[s("drift"), s("notify"), s("console"), s("--priority"), s("high"), s("--title"), s("Astra"), s(verb)],
+                &seat(h.lane, h.coder),
+            ).await;
+            assert!(notified.is_ok(), "{verb}: {}", notified.message());
+            assert!(notified.message().contains("held"), "{verb}: {}", notified.message());
+            let ask = drift_ask(&h.d);
+            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+            assert!(answered.is_ok(), "{verb}: {}", answered.message());
+            let drift = settled(&h.d, h.console).await;
+            assert_eq!(drift.status, kaijutsu_types::Status::Done);
+            assert_eq!(drift.excluded, !released, "{verb}: {drift:?}");
+            if released {
+                // Replaying the settled answer must not deliver the block twice.
+                let _ = settle_drift_answer(h.d.kernel(), &ask.request_id, true);
+            }
+            let offered = turns.close_ingress(h.console, lease.id());
+            let deliveries = offered.iter().filter(|input| input.block == drift.id).count();
+            assert_eq!(deliveries, usize::from(released), "{verb}: {offered:?}");
+            assert!(requested.try_recv().is_none(), "{verb}: no wake");
+            drop(lease);
+        }
+    }
+
+    /// Notification drifts into the root console are held and start no turn.
+    #[tokio::test]
+    async fn notification_drift_into_root_ctx_console_is_held_and_starts_no_turn() {
         let h = root_house().await;
         let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
         let result = h.d.dispatch(
@@ -4073,11 +4203,12 @@ mod tests {
             &seat(h.lane, h.coder),
         ).await;
         assert!(result.is_ok(), "notify failed: {}", result.message());
+        assert!(result.message().contains("held"), "{}", result.message());
         let drift = drift_in(&h.d, h.root);
         assert_eq!(drift.drift_kind, Some(DriftKind::Notification));
-        assert!(!drift.is_held_drift() && !drift.excluded, "{drift:?}");
+        assert!(drift.is_held_drift() && drift.excluded, "{drift:?}");
         assert!(requested.try_recv().is_none(), "no turn is requested");
-        assert!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+        assert_eq!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().len(), 1);
     }
 
     /// Startup reconciliation includes root consoles (`root_ctx`), not only
