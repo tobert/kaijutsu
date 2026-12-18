@@ -7,11 +7,14 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use kaijutsu_types::ContextId;
+
 use crate::terminal_safe::terminal_safe;
 
 use super::contract::{
     ActionOutcome, AssistCapability, AuthenticatedConsoleState, BootstrapReadiness,
-    BootstrapStatus, ConsoleAdapter, ConsoleEvent, ConsolePhase, DecideError, GuidanceReason,
+    BootstrapStatus, ConsoleAdapter, ConsoleEvent, ConsolePhase, DecideError, DeliveryKind,
+    GuidanceReason, SubmitFailure,
     HandoffInvite, IdentityOption, KernelPinStatus, LocalSetupStepProposal, ModelOption,
     OneShotProposal, OneShotVerdict, RegularContextView, SetupStepError, ShellSessionState,
     WelcomeAction, WelcomeRequest, WelcomeResult, WelcomeSnapshot,
@@ -102,6 +105,26 @@ pub struct ConsoleNotice {
     pub is_warning: bool,
 }
 
+/// The one submit whose answer the session still waits on, keyed by the
+/// session's own sequence number. The adapter echoes the number back in
+/// [`ConsoleEvent::SubmitRefused`]; an answer for any other number is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSubmit {
+    pub seq: u64,
+    pub text: String,
+}
+
+/// Text a submit took out of the draft that the person may want back. Held
+/// text is never restored on its own and never resent: only the person's
+/// explicit reclaim key moves it, and only into an empty draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldDraft {
+    pub text: String,
+    /// `Refused`: the kernel did not run it, the person typed since.
+    /// `Unknown`: it may have been delivered.
+    pub kind: DeliveryKind,
+}
+
 /// Pure testable session wrapping a [`ConsoleAdapter`].
 pub struct ConsoleSession<A: ConsoleAdapter> {
     pub adapter: A,
@@ -128,6 +151,16 @@ pub struct ConsoleSession<A: ConsoleAdapter> {
     pub shell_input: String,
     pub notice: Option<ConsoleNotice>,
     pub quit: bool,
+    /// The submit awaiting an answer, if any. Set when [`Self::submit_compose`]
+    /// hands the draft to the adapter; cleared by the first event that shows
+    /// the turn went past submission (a proposal, a settled or stopped action,
+    /// a completed turn, a fresh kernel snapshot), by a stop, or by its own
+    /// [`ConsoleEvent::SubmitRefused`].
+    pub pending_submit: Option<PendingSubmit>,
+    /// Draft text a failed submit could not put back, newest last.
+    pub held: Vec<HeldDraft>,
+    /// Submits the adapter accepted so far; the next one is `submit_seq + 1`.
+    pub(crate) submit_seq: u64,
     /// Phase-transition arming state for the active one-shot proposal.
     pub(crate) proposal_drawn_at_ms: Option<u64>,
     pub(crate) proposal_last_key_ms: Option<u64>,
@@ -170,6 +203,9 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             shell_input: String::new(),
             notice: None,
             quit: false,
+            pending_submit: None,
+            held: Vec::new(),
+            submit_seq: 0,
             proposal_drawn_at_ms: None,
             proposal_last_key_ms: None,
             proposal_armed: false,
@@ -344,6 +380,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         self.active_epoch = state.epoch;
         self.last_outcome = state.last_outcome;
         self.handoff = state.handoff;
+        self.pending_submit = None;
         self.surface = ActiveSurface::Console;
 
         match self.capability.clone() {
@@ -385,7 +422,9 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             ConsoleEvent::AssistantText(text) => {
                 self.transcript.push(TranscriptEntry::Assistant(text));
             }
+            ConsoleEvent::SubmitRefused(failure) => self.fold_submit_failure(failure),
             ConsoleEvent::ProposalRaised(proposal) => {
+                self.pending_submit = None;
                 if matches!(self.capability, AssistCapability::Ready { .. }) {
                     self.active_epoch = proposal.epoch;
                     self.pending_proposal = Some(proposal);
@@ -398,6 +437,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 }
             }
             ConsoleEvent::ActionSettled(outcome) => {
+                self.pending_submit = None;
                 self.pending_proposal = None;
                 self.reset_proposal_view_state();
                 self.last_outcome = Some(outcome.clone());
@@ -408,6 +448,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 };
             }
             ConsoleEvent::TurnCompleted => {
+                self.pending_submit = None;
                 if self.pending_proposal.is_none() {
                     self.phase = match self.capability {
                         AssistCapability::Ready { .. } => ConsolePhase::AssistedIdle,
@@ -416,6 +457,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 }
             }
             ConsoleEvent::TurnStopped(outcome) => {
+                self.pending_submit = None;
                 if let ActionOutcome::Stopped { ref receipt, .. } = outcome {
                     self.active_epoch = receipt.epoch.saturating_add(1);
                 }
@@ -438,6 +480,92 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         }
     }
 
+    /// A submit did not complete. Only the session's one pending submit may
+    /// act on this; a delayed answer for an older submit, or one that arrives
+    /// after a stop or a fresh snapshot, changes nothing.
+    ///
+    /// Nothing here resends. A refusal (the kernel answered, the text did not
+    /// run) goes back into an empty draft; if the person typed since, their
+    /// newer text stays and the old text is held for an explicit reclaim. A
+    /// delivery of unknown outcome is always held, never restored as if it had
+    /// not been sent.
+    fn fold_submit_failure(&mut self, failure: SubmitFailure) {
+        let Some(pending) = self.pending_submit.take_if(|p| p.seq == failure.seq) else {
+            return;
+        };
+        let reason = terminal_safe(&failure.reason);
+        match failure.kind {
+            DeliveryKind::Refused => {
+                self.transcript.push(TranscriptEntry::System(format!(
+                    "The kernel did not run your message: {reason}"
+                )));
+                if self.draft.is_empty() {
+                    self.draft = pending.text;
+                    self.note(
+                        format!("Not sent: {reason}. Your message is back in the draft; Enter sends it again."),
+                        true,
+                    );
+                } else {
+                    self.held.push(HeldDraft { text: pending.text, kind: DeliveryKind::Refused });
+                    self.note(
+                        format!(
+                            "Not sent: {reason}. You typed since, so your earlier message is held, not appended: \
+                             empty the draft and press Ctrl-R to bring it back."
+                        ),
+                        true,
+                    );
+                }
+            }
+            DeliveryKind::Unknown => {
+                self.transcript.push(TranscriptEntry::System(format!(
+                    "Delivery unknown ({reason}): your message may have been delivered."
+                )));
+                self.held.push(HeldDraft { text: pending.text, kind: DeliveryKind::Unknown });
+                self.note(
+                    format!(
+                        "Delivery unknown: {reason}. Your message MAY HAVE BEEN DELIVERED, so it was not put back in the \
+                         draft and was not resent. Ctrl-R brings it back into an empty draft; check the assistant first."
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Bring the newest held message back, only into an empty draft.
+    fn reclaim_held(&mut self) {
+        if self.held.is_empty() {
+            self.note("Nothing is held.", false);
+            return;
+        }
+        if !self.draft.is_empty() {
+            self.note("The draft is not empty; empty it first. Held text is never appended.", true);
+            return;
+        }
+        let held = self.held.pop().expect("checked non-empty");
+        self.draft = held.text;
+        let note = match held.kind {
+            DeliveryKind::Refused => "Held message restored to the draft.",
+            DeliveryKind::Unknown => {
+                "Held message restored to the draft. It may already have been delivered; sending it again may repeat it."
+            }
+        };
+        self.note(note, matches!(held.kind, DeliveryKind::Unknown));
+    }
+
+    /// Take the context a handoff entered, and only from the surface the
+    /// adapter admitted it onto. The surface goes back to the console, so a
+    /// handoff the caller then refuses leaves the person where they were; a
+    /// caller that proceeds ends the console.
+    pub fn take_handoff(&mut self) -> Option<ContextId> {
+        let ActiveSurface::RegularContext(view) = &self.surface else {
+            return None;
+        };
+        let id = view.context_id;
+        self.surface = ActiveSurface::Console;
+        Some(id)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_at(key, 0);
     }
@@ -451,7 +579,9 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             ActiveSurface::LocalSetupReview(_) => self.handle_setup_review_key(key, now_ms),
             ActiveSurface::Console => self.handle_console_key(key, now_ms),
             ActiveSurface::HumanShell(_) => self.handle_shell_key(key),
-            ActiveSurface::RegularContext(_) => self.handle_regular_context_key(key),
+            // The ordinary seat owns input after a handoff; the host takes the
+            // handoff before it reads another key (`take_handoff`).
+            ActiveSurface::RegularContext(_) => {}
         }
     }
 
@@ -769,6 +899,22 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             return;
         }
 
+        // Quit is Ctrl-D on an empty draft, as in a shell. It decides nothing:
+        // a pending proposal stays pending in the kernel.
+        if ctrl && key.code == KeyCode::Char('d') {
+            if self.draft.is_empty() {
+                self.quit = true;
+            } else {
+                self.note("Ctrl-D quits only when the draft is empty.", false);
+            }
+            return;
+        }
+
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.reclaim_held();
+            return;
+        }
+
         if self.phase == ConsolePhase::WaitingForOneDecision {
             self.handle_one_shot_key(key, ctrl, alt, now_ms);
             return;
@@ -904,6 +1050,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             ConsolePhase::Responding | ConsolePhase::WaitingForOneDecision => {
                 match self.adapter.stop_assisted() {
                     Ok(events) => {
+                        self.pending_submit = None;
                         self.pending_proposal = None;
                         self.reset_proposal_view_state();
                         self.phase = ConsolePhase::Stopped;
@@ -958,8 +1105,15 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         self.phase = ConsolePhase::Responding;
         self.notice = None;
 
+        // The adapter has taken the text as soon as it returns `Ok`; a
+        // refusal after that point arrives as `SubmitRefused` for this number.
+        // The pending submit is recorded before the returned events apply so
+        // that an event which shows the turn went on can clear it.
+        let seq = self.submit_seq + 1;
         match self.adapter.submit_assisted(&prompt) {
             Ok(events) => {
+                self.submit_seq = seq;
+                self.pending_submit = Some(PendingSubmit { seq, text: prompt });
                 for ev in events {
                     self.apply_event(ev);
                 }
@@ -1036,16 +1190,6 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         self.shell_input.clear();
         self.surface = ActiveSurface::Console;
         self.notice = None;
-    }
-
-    fn handle_regular_context_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            self.notice = Some(ConsoleNotice {
-                text: "Regular context interrupt".to_string(),
-                is_warning: false,
-            });
-        }
     }
 
     fn push_guidance_once(&mut self, reason: GuidanceReason) {

@@ -24,6 +24,7 @@
 
 pub mod contract;
 pub mod fixture;
+pub mod host;
 pub mod live;
 pub mod render;
 pub mod state;
@@ -34,15 +35,15 @@ mod tests;
 pub use contract::{
     ActionOutcome, AssistCapability, AuthenticatedConsoleState, BootstrapAction,
     BootstrapReadiness, BootstrapStatus, BootstrapStep, BootstrapStepState, ConsoleAdapter,
-    ConsoleEvent, ConsolePhase, DecideError, GuidanceReason, HandoffInvite, HomeBootstrapState,
+    ConsoleEvent, ConsolePhase, DecideError, DeliveryKind, GuidanceReason, HandoffInvite, HomeBootstrapState,
     IdentityOption, KernelPinStatus, KeyGuidance, KeyRole, LocalSetupPlan, LocalSetupStepProposal,
     ModelOption, OneShotProposal, OneShotVerdict, ProposalOp, RegularContextView, RunOutcome,
-    SetupStepApplied, SetupStepError, ShellSessionState, StoppedReceipt, WelcomeAction,
+    SetupStepApplied, SetupStepError, ShellSessionState, StoppedReceipt, SubmitFailure, WelcomeAction,
     WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
 pub use fixture::{FixtureScenario, ScriptedConsoleFixture};
 pub use render::{draw_session, render_console, render_session, render_welcome};
 pub use state::{
-    ActiveSurface, ConsoleNotice, ConsoleSession, LocalSetupReviewState, PROPOSAL_ARM_HOLD_MS,
+    ActiveSurface, ConsoleNotice, ConsoleSession, HeldDraft, PendingSubmit, LocalSetupReviewState, PROPOSAL_ARM_HOLD_MS,
     StepReviewChoice, TranscriptEntry, WelcomeFocus,
 };

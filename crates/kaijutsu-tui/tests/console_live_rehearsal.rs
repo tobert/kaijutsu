@@ -13,20 +13,25 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use kaijutsu_client::{HostKeyPolicy, KeySource, SshConfig};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use kaijutsu_client::draft_outbox::{self, Landed};
+use kaijutsu_client::{DraftEdit, FeedEvent, HostKeyPolicy, KeySource, SshConfig};
 use kaijutsu_kernel::kernel_db::{BackendRow, CharacterModelRow, CharacterRow, ContextRow};
 use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
 use kaijutsu_kernel::runtime::console_assist::{HumanOrigin, ensure_child};
 use kaijutsu_server::auth_db::KeyRole;
 use kaijutsu_server::{AuthDb, SharedKernel, SshServer, SshServerConfig};
+use kaijutsu_tui::app::{App, ContextView};
 use kaijutsu_tui::bridge::KernelBridge;
+use kaijutsu_tui::compose::Compose;
+use kaijutsu_tui::console::host::{HostExit, drive};
 use kaijutsu_tui::console::live::{LiveConsoleAdapter, LiveConsoleConfig, pump};
 use kaijutsu_tui::console::*;
 use kaijutsu_tui::present::Palette;
 use kaijutsu_types::{BackendId, ContextId, ContextState, PrincipalId, Role, now_millis};
 use ratatui::{Terminal, backend::TestBackend};
 use russh::keys::{Algorithm, PrivateKey};
+use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 const LABEL: &str = "scribe";
@@ -38,22 +43,42 @@ fn done(reason: &str) -> StreamEvent {
     StreamEvent::Done { stop_reason: Some(reason.into()), input_tokens: None, output_tokens: None, extra: None }
 }
 
-/// A reply that proposes a collaborator and so ends the assist's turn.
-fn propose_reply() -> Vec<StreamEvent> {
+/// The propose call's input is strict JSON the kernel parses (no extra
+/// fields), so its marker is the call's own serialization: it appears in the
+/// stored tool call and in no text the console is meant to draw. If it reaches
+/// the console's screen, the console rendered a tool call. (The kernel
+/// pretty-prints it, hence the space after the colon.)
+const TOOL_INPUT_MARKER: &str = r#""type": "create_collaborator""#;
+
+/// A reply that says something and then proposes a collaborator, which ends
+/// the assist's turn. `said` is model text; the marker rides in the call.
+fn propose_reply(said: &str) -> Vec<StreamEvent> {
     vec![
+        StreamEvent::TextStart,
+        StreamEvent::TextDelta(said.into()),
+        StreamEvent::TextEnd,
         StreamEvent::ToolUse {
             id: "p1".into(),
             name: "propose".into(),
-            input: serde_json::json!({ "op": { "type": "create_collaborator", "label": LABEL, "template": TEMPLATE } }),
+            input: serde_json::json!({
+                "op": { "type": "create_collaborator", "label": LABEL, "template": TEMPLATE },
+            }),
             signature: None,
         },
         done("tool_use"),
     ]
 }
 
+const FIRST_SAID: &str = "ASSISTSAIDONE I will set up a scribe for you.";
+const SECOND_SAID: &str = "ASSISTSAIDTWO Here is the scribe again.";
+const SCRIBE_SAID: &str = "SCRIBEREPLYVISIBLE all finished";
+
 /// The collaborator's first turn: it calls its one tool, `done`.
 fn collaborator_reply() -> Vec<StreamEvent> {
     vec![
+        StreamEvent::TextStart,
+        StreamEvent::TextDelta(SCRIBE_SAID.into()),
+        StreamEvent::TextEnd,
         StreamEvent::ToolUse {
             id: "d1".into(),
             name: "done".into(),
@@ -65,7 +90,7 @@ fn collaborator_reply() -> Vec<StreamEvent> {
 }
 
 fn closing_reply() -> Vec<StreamEvent> {
-    vec![StreamEvent::TextDelta("finished".into()), done("end_turn")]
+    vec![StreamEvent::TextStart, StreamEvent::TextDelta(SCRIBE_SAID.into()), StreamEvent::TextEnd, done("end_turn")]
 }
 
 struct Rig {
@@ -197,6 +222,11 @@ impl Rig {
         self.kernel.kernel_db.lock().list_turns(context, 100).unwrap().len()
     }
 
+    /// How many submits the kernel has taken into `context`: its user blocks.
+    fn user_blocks(&self, context: ContextId) -> usize {
+        self.kernel.kernel.blocks().block_snapshots(context).unwrap().iter().filter(|b| b.role == Role::User).count()
+    }
+
     fn blocks(&self, context: ContextId) -> usize {
         self.kernel.kernel.blocks().block_snapshots(context).unwrap().len()
     }
@@ -308,7 +338,7 @@ fn run_local<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F + Sen
 #[test]
 fn a_non_user_key_is_guided_and_submits_nothing() {
     run_local(|| async {
-        let rig = Rig::new(vec![propose_reply()]).await;
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID)]).await;
         let assist = rig.configure();
         let (session, _bridge) = rig.adapter("unknown").await;
         let mut seat = Seat::new(session);
@@ -329,20 +359,123 @@ fn a_non_user_key_is_guided_and_submits_nothing() {
     });
 }
 
-/// The keyboard rehearsal against a live kernel: ask, deny, ask again, allow
-/// once, be offered the collaborator, enter it only on `g`, send its first
-/// message, and watch it call `done` without waking anyone.
+/// One person at the ordinary seat the console hands off to: the same `App`,
+/// compose line, draft outbox, mirror and renderer `run::run` builds, driven
+/// without a terminal. `run::run` owns the real terminal and its event loop
+/// and cannot run headless, so this reproduces its setup (`run::run`'s attach)
+/// and its compose path (`run/act.rs` `compose_key`: vi keys, one `edit_input`
+/// per op, `Enter` in normal mode submits the kernel's copy of the draft) over
+/// the public pieces, and draws with `render::draw_screen`.
+struct Ordinary {
+    app: App,
+    ctx: ContextId,
+    feed: mpsc::Receiver<FeedEvent>,
+    landed: mpsc::UnboundedReceiver<Landed>,
+    terminal: Terminal<TestBackend>,
+    /// What the kernel answered the last submit, as `compose_key` would see it.
+    last_submit: Option<Result<(), String>>,
+}
+
+impl Ordinary {
+    async fn attach(bridge: &KernelBridge, ctx: ContextId) -> Ordinary {
+        let mut app = App::new("amy");
+        app.set_contexts(bridge.list_contexts().await.unwrap());
+        let (mirror, feed) = bridge.hydrate_context(ctx).await.unwrap();
+        app.views.insert(ctx, ContextView::new(mirror));
+        app.switch_to(ctx);
+        let identity = bridge.identity().await.unwrap();
+        app.identity = identity.display_name;
+        app.principal = Some(identity.principal_id);
+        app.compose = Compose::over(&bridge.read_input(ctx).await.unwrap_or_default());
+        let (drafts, landed) = draft_outbox::spawn(bridge.actor().clone());
+        app.drafts = drafts;
+        Ordinary { app, ctx, feed, landed, terminal: Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap(), last_submit: None }
+    }
+
+    /// Fold in what the kernel has sent: feed deliveries into the mirror and
+    /// the acks of our own draft edits into the compose line.
+    fn pump(&mut self) {
+        while let Ok(event) = self.feed.try_recv() {
+            if let FeedEvent::Changed(delivery) = event {
+                let view = self.app.views.get_mut(&self.ctx).unwrap();
+                view.mirror.receive(delivery).expect("the mirror takes the delivery");
+                view.auto_fold();
+            }
+        }
+        while let Ok(landed) = self.landed.try_recv() {
+            self.app.compose.landed(landed.generation, landed.result.ok());
+        }
+    }
+
+    fn draw(&mut self) -> String {
+        self.pump();
+        kaijutsu_tui::render::draw_screen(&mut self.terminal, &mut self.app, now_millis(), true).unwrap();
+        self.terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    async fn press(&mut self, key: KeyEvent) {
+        let action = self.app.compose.press(key);
+        for op in &action.ops {
+            let generation = self.app.compose.sent();
+            self.app
+                .drafts
+                .edit(self.ctx, generation, DraftEdit { offset: op.offset as u64, insert: op.insert.clone(), delete: op.delete as u64 })
+                .expect("queue the draft edit");
+        }
+        if action.submit && !self.app.compose.text().trim().is_empty() {
+            self.draw(); // the edge the submit carries is the last frame's tail
+            let edge = self.app.views.get(&self.ctx).and_then(|view| view.edge());
+            match self.app.drafts.submit(self.ctx, edge).await {
+                Ok(block) => {
+                    self.app.mark_submitted(block);
+                    self.app.compose.reset();
+                    self.app.mark_turn_running(self.ctx);
+                    self.last_submit = Some(Ok(()));
+                }
+                Err(e) => self.last_submit = Some(Err(format!("{e:#}"))),
+            }
+        }
+    }
+
+    /// vi: `i`, the text, `Esc` back to normal mode, then `Enter` submits.
+    async fn type_and_submit(&mut self, text: &str) {
+        self.press(key(KeyCode::Char('i'))).await;
+        for c in text.chars() {
+            self.press(key(KeyCode::Char(c))).await;
+        }
+        self.press(key(KeyCode::Esc)).await;
+        self.press(key(KeyCode::Enter)).await;
+    }
+}
+
+/// Keys fed to the console host loop as a terminal would, then closed.
+async fn host_keys(keys: &[KeyEvent]) -> mpsc::Receiver<Event> {
+    let (tx, rx) = mpsc::channel(32);
+    for k in keys {
+        tx.send(Event::Key(*k)).await.unwrap();
+    }
+    rx
+}
+
+fn ctrl(c: char) -> KeyEvent { KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL) }
+
+/// The keyboard rehearsal against a live kernel, both sides: in the console,
+/// type and press Enter, read the assistant's model text (labelled unverified,
+/// its propose call never drawn), deny, ask again, allow once, be offered the
+/// collaborator; the host verifies it again and hands off on `g`; at the
+/// ordinary seat type and press Enter for a real first turn on the scripted
+/// model, and see both the message and the reply drawn.
 #[test]
 fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
     run_local(|| async {
-        let rig = Rig::new(vec![propose_reply(), propose_reply(), collaborator_reply(), closing_reply()]).await;
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID), propose_reply(SECOND_SAID), collaborator_reply(), closing_reply()]).await;
         let assist = rig.configure();
-        let (session, _bridge) = rig.adapter("user").await;
+        let (session, bridge) = rig.adapter("user").await;
         let mut seat = Seat::new(session);
         assert!(matches!(seat.session.capability, AssistCapability::Ready { .. }), "{:?}", seat.session.capability);
         assert_eq!(seat.session.phase, ConsolePhase::AssistedIdle);
 
-        // (b) A request proposes a collaborator. Enter returns at once with the
+        // (b) Typed text plus Enter submits. Enter returns at once with the
         // turn only started: the kernel's answer arrives through the pump.
         seat.type_text("please make me a scribe");
         seat.press(key(KeyCode::Enter));
@@ -351,6 +484,16 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
         seat.until("a proposal", |s| s.phase == ConsolePhase::WaitingForOneDecision).await;
         let first = seat.session.pending_proposal.clone().expect("a proposal");
         assert_eq!(first.op, ProposalOp::CreateCollaborator { label: LABEL.into(), template: TEMPLATE.into() });
+        seat.until("the assistant's text", |s| s.transcript.iter().any(|e| matches!(e, TranscriptEntry::Assistant(t) if t.contains("ASSISTSAIDONE")))).await;
+        let screen = seat.draw();
+        assert!(screen.contains("unverified") && screen.contains("ASSISTSAIDONE"), "the model's text is drawn, labelled:\n{screen}");
+        assert!(screen.contains("you: please make me a scribe"), "the person's own line is drawn");
+        assert!(!screen.contains(TOOL_INPUT_MARKER), "the propose call's input is never drawn:\n{screen}");
+        assert!(
+            !seat.session.transcript.iter().any(|e| format!("{e:?}").contains(TOOL_INPUT_MARKER)),
+            "nor does it reach the transcript",
+        );
+        assert_eq!(rig.user_blocks(assist), 1, "one submit reached the kernel");
 
         // (c) Deny. Nothing is made.
         seat.arm().await;
@@ -372,6 +515,11 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
         let second = seat.session.pending_proposal.clone().expect("a proposal");
         assert_ne!(second.ask_id, first.ask_id, "a fresh ask");
         assert!(second.epoch > first.epoch, "a submit opens a new epoch");
+        seat.until("the second answer's text", |s| s.transcript.iter().any(|e| matches!(e, TranscriptEntry::Assistant(t) if t.contains("ASSISTSAIDTWO")))).await;
+        let after_second = seat.draw();
+        assert!(after_second.contains("ASSISTSAIDTWO") && !after_second.contains(TOOL_INPUT_MARKER));
+        let said_one = seat.session.transcript.iter().filter(|e| matches!(e, TranscriptEntry::Assistant(t) if t.contains("ASSISTSAIDONE"))).count();
+        assert_eq!(said_one, 1, "the first turn's text was not shown again for the second");
         seat.arm().await;
         let shown = seat.draw();
         assert!(shown.contains(LABEL) && shown.contains(TEMPLATE), "the kernel's effect is on screen");
@@ -410,40 +558,76 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
             assert!(seat.session.notice.as_ref().is_some_and(|n| n.text.contains("Could not switch")), "{:?}", seat.session.notice);
             seat.session.handoff = real;
         }
+        assert_eq!(rig.turns(created), 0, "nothing ran in the collaborator");
 
-        // `g` enters the collaborator the decision made.
-        seat.press(key(KeyCode::Char('g')));
-        let ActiveSurface::RegularContext(view) = seat.session.surface.clone() else {
-            panic!("g did not enter: {:?} / {:?}", seat.session.surface, seat.session.notice)
-        };
-        assert_eq!((view.context_id, view.label.as_str(), view.performer.as_str(), view.is_console), (created, LABEL, TEMPLATE, false));
-        assert_eq!(seat.session.adapter.active_destination(), Some(created));
-        assert_eq!(rig.turns(created), 0, "entering ran no turn");
-
-        // (f) The first message. A destination that changed since the offer is
-        // refused and writes nothing; restored, the message is the collaborator's first turn.
-        let quiet_before = rig.quiet(assist, created);
-        let senpai = rig.kernel.kernel_db.lock().get_context(created).unwrap().unwrap().senpai_ctx;
-        assert_eq!(senpai, Some(rig.console), "the collaborator answers to the console");
+        // (f) The host verifies the destination again immediately before it
+        // leaves. A relabel between the offer and `g` keeps the person in the
+        // console with a notice, and nothing ran. Ctrl-D then ends the console.
+        let palette = Palette::tokyo_midnight();
         rig.kernel.kernel.drift().write().rename(created, Some("renamed")).unwrap();
-        seat.session.adapter.submit_first_turn("hello scribe").unwrap();
-        seat.until("the refusal", |s| s.notice.as_ref().is_some_and(|n| n.text.contains("not sent"))).await;
-        assert_eq!(rig.turns(created), 0, "a changed destination got a turn");
+        let mut keys = host_keys(&[key(KeyCode::Char('g')), ctrl('d')]).await;
+        let exit = drive(&mut seat.session, &mut seat.terminal, &mut keys, &palette).await.unwrap();
+        assert!(matches!(exit, HostExit::Quit), "a changed destination is not entered: {exit:?}");
+        assert_eq!(seat.session.surface, ActiveSurface::Console);
         assert!(
-            !rig.kernel.kernel.blocks().block_snapshots(created).unwrap().iter().any(|b| b.role == Role::User),
-            "a changed destination got a user block",
+            seat.session.notice.as_ref().is_some_and(|n| n.text.contains("Not entering") && n.text.contains("still in the console")),
+            "{:?}", seat.session.notice,
         );
+        assert_eq!(rig.turns(created), 0, "a changed destination got no turn");
         rig.kernel.kernel.drift().write().rename(created, Some(LABEL)).unwrap();
 
-        seat.session.adapter.submit_first_turn("hello scribe, please finish").unwrap();
+        // Restored, the same `g` hands off: the console ends and the host
+        // returns the verified context for the ordinary seat.
+        seat.session.quit = false;
+        seat.session.apply_event(ConsoleEvent::HandoffOffered(invite.clone()));
+        let mut keys = host_keys(&[key(KeyCode::Char('g'))]).await;
+        let exit = drive(&mut seat.session, &mut seat.terminal, &mut keys, &palette).await.unwrap();
+        let HostExit::Handoff(info) = exit else { panic!("g did not hand off: {exit:?}; {:?}", seat.session.notice) };
+        assert_eq!((info.id, info.label.as_str(), info.performer.as_deref()), (created, LABEL, Some(TEMPLATE)));
+        assert_eq!(rig.turns(created), 0, "entering ran no turn");
+        let senpai = rig.kernel.kernel_db.lock().get_context(created).unwrap().unwrap().senpai_ctx;
+        assert_eq!(senpai, Some(rig.console), "the collaborator answers to the console");
+
+        // (g) The ordinary seat on the collaborator: typed text plus Enter is a
+        // real first turn on the scripted model, and the transcript shows both
+        // sides. Nothing the console drew is here.
+        let mut ordinary = Ordinary::attach(&bridge, created).await;
+        let before = ordinary.draw();
+        assert!(!before.contains("unverified") && !before.contains("ONE-SHOT"), "the console is not the ordinary seat:\n{before}");
+
+        // FINDING, pinned: a collaborator is made with a done-only capability
+        // binding (`rc/collaborator/create/S10-binding.kai`), and the kernel
+        // gates the ordinary seat's `edit_input` and `submit_input` on that
+        // binding. So the person's first message is refused at the seat the
+        // console hands them to. If this stops being refused, the binding
+        // changed: delete this block and the grant below. Typing to the
+        // collaborator needs the facades granted; that is the kernel lane's
+        // decision (a person's facades are not the model's tools).
+        ordinary.type_and_submit("refused before the grant").await;
+        let refused = ordinary.last_submit.take().expect("a submit was tried").expect_err("the done-only binding refuses the person's submit");
+        assert!(refused.contains("allow-set"), "{refused}");
+        assert_eq!(rig.turns(created), 0, "a refused submit ran no turn");
+        for facade in ["facade:edit_input", "facade:submit_input"] {
+            let granted = bridge.execute_kj(rig.console, vec!["binding".into(), "allow".into(), facade.into(), created.to_string()]).await;
+            let granted = granted.expect("the grant reached the kernel");
+            assert_eq!(granted.exit_code, 0, "the test operator could not grant {facade}: {} {}", granted.stdout, granted.stderr);
+        }
+        // The grant ran `kj` in the console, which is why the baseline is taken here.
+        let quiet_before = rig.quiet(assist, created);
+        let rc_before = rig.rc_verbs();
+        let mut ordinary = Ordinary::attach(&bridge, created).await;
+        ordinary.type_and_submit("hello scribe, please finish").await;
+        assert!(matches!(ordinary.last_submit, Some(Ok(()))), "{:?}", ordinary.last_submit);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            pump(&mut seat.session);
-            seat.draw();
-            if rig.turns(created) == 1 && !rig.kernel.kernel.turn_in_flight(created) { break; }
-            assert!(tokio::time::Instant::now() < deadline, "the collaborator never finished a turn; {:?}", seat.session.notice);
+            ordinary.pump();
+            if rig.turns(created) == 1 && !rig.kernel.kernel.turn_in_flight(created) && ordinary.draw().contains("SCRIBEREPLYVISIBLE") { break; }
+            assert!(tokio::time::Instant::now() < deadline, "the collaborator never finished a turn:\n{}", ordinary.draw());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let screen = ordinary.draw();
+        assert!(screen.contains("hello scribe, please finish"), "the person's message is drawn:\n{screen}");
+        assert!(screen.contains("SCRIBEREPLYVISIBLE"), "the model's reply is drawn:\n{screen}");
         let blocks = rig.kernel.kernel.blocks().block_snapshots(created).unwrap();
         assert!(
             blocks.iter().any(|b| b.role == Role::User && b.content.contains("please finish")),
@@ -454,14 +638,130 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
             "the scripted model ran in the collaborator and called done: {blocks:?}",
         );
 
-        // (g) `done` woke nothing. Give a woken turn time to appear, then compare.
+        // (h) `done` woke nothing. Give a woken turn time to appear, then compare.
         for _ in 0..15 {
-            pump(&mut seat.session);
+            ordinary.pump();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!rig.any_turn_in_flight(), "a turn is running: {:?}", rig.kernel.kernel.turns_in_flight());
-        assert_eq!(rig.quiet(assist, created), quiet_before, "done moved a supervisor");
+        // The ordinary seat's submit is the collaborator's own `submit`
+        // lifecycle (the old `prompt` path skipped it): one run, and no more.
+        let rc_after = rig.rc_verbs();
+        assert_eq!(rc_after.len(), rc_before.len() + 1, "rc runs before {rc_before:?} after {rc_after:?}");
+        assert_eq!(rc_after.iter().filter(|verb| *verb == "submit").count(), 1, "{rc_after:?}");
+        let expected = Quiet { rc_runs: quiet_before.rc_runs + 1, ..quiet_before };
+        assert_eq!(rig.quiet(assist, created), expected, "done moved a supervisor");
         assert!(!rig.rc_verbs().iter().any(|verb| verb == "done"), "a done lifecycle ran: {:?}", rig.rc_verbs());
         assert_eq!(rig.labeled(LABEL), vec![created], "nothing made another collaborator");
+    });
+}
+
+/// A seat on `who`'s key whose session was told, locally, that the assist is
+/// ready. The kernel still decides: a key that is not a `User` key is refused
+/// on every submit, which gives the session real asynchronous refusals.
+async fn seat_told_ready(rig: &Rig, who: &'static str) -> (Seat, KernelBridge) {
+    let bridge = rig.bridge(who).await;
+    let mut adapter = LiveConsoleAdapter::new(
+        bridge.actor().clone(),
+        tokio::runtime::Handle::current(),
+        LiveConsoleConfig {
+            console: rig.console, console_label: "amy-console".into(), person_name: "amy".into(),
+            kernel_pin: KernelPinStatus::UnpinnedLocal,
+        },
+    );
+    let mut state = adapter.authenticate().await;
+    state.capability = AssistCapability::Ready {
+        stance_label: "console assist".into(), provider: "kernel".into(), model: "mock-model".into(), effort: None,
+    };
+    state.phase = ConsolePhase::AssistedIdle;
+    (Seat::new(ConsoleSession::from_authenticated(adapter, state)), bridge)
+}
+
+/// The kernel refuses a submit after the key press returned. With nothing
+/// typed since, the text goes back into the draft; the kernel never ran it and
+/// nothing was resent.
+#[test]
+fn a_refused_submit_is_restored_into_an_empty_draft_and_never_resent() {
+    run_local(|| async {
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID)]).await;
+        let assist = rig.configure();
+        let (mut seat, _bridge) = seat_told_ready(&rig, "unknown").await;
+        seat.type_text("make a helper");
+        seat.press(key(KeyCode::Enter));
+        assert!(seat.session.draft.is_empty(), "Enter took the draft before the kernel answered");
+        assert_eq!(seat.session.pending_submit.as_ref().map(|p| p.seq), Some(1));
+        seat.until("the refusal restores the draft", |s| s.draft == "make a helper").await;
+        assert!(seat.session.pending_submit.is_none() && seat.session.held.is_empty());
+        assert!(matches!(seat.session.capability, AssistCapability::Unavailable(GuidanceReason::NotUserKey { .. })));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pump(&mut seat.session);
+        assert_eq!(seat.session.draft, "make a helper", "nothing changed it again");
+        assert_eq!((rig.user_blocks(assist), rig.turns(assist)), (0, 0), "the kernel ran nothing and nothing was resent");
+    });
+}
+
+/// The person typed while the refusal was on its way: their newer text stays,
+/// the older text is held, and only the reclaim key (into an empty draft) moves it.
+#[test]
+fn a_refusal_after_new_typing_keeps_the_new_text_and_holds_the_old() {
+    run_local(|| async {
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID)]).await;
+        let assist = rig.configure();
+        let (mut seat, _bridge) = seat_told_ready(&rig, "unknown").await;
+        seat.type_text("make a helper");
+        seat.press(key(KeyCode::Enter));
+        seat.type_text("newer thought");
+        seat.until("the old text is held", |s| !s.held.is_empty()).await;
+        assert_eq!(seat.session.draft, "newer thought", "the newer text was neither replaced nor appended to");
+        assert_eq!(seat.session.held[0].text, "make a helper");
+        assert!(seat.draw().contains("1 held"), "the held text is visible");
+        seat.press(ctrl('r'));
+        assert_eq!(seat.session.draft, "newer thought", "reclaim never appends");
+        for _ in 0.."newer thought".len() {
+            seat.press(key(KeyCode::Backspace));
+        }
+        seat.press(ctrl('r'));
+        assert_eq!(seat.session.draft, "make a helper");
+        assert!(seat.session.held.is_empty());
+        assert_eq!((rig.user_blocks(assist), rig.turns(assist)), (0, 0), "nothing was resent");
+    });
+}
+
+/// A reply for an older submit, arriving after a newer submit, restores
+/// nothing and changes nothing: the adapter drops it by number.
+#[test]
+fn a_delayed_reply_for_an_older_submit_is_dropped() {
+    run_local(|| async {
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID)]).await;
+        let assist = rig.configure();
+        let (mut seat, _bridge) = seat_told_ready(&rig, "unknown").await;
+        seat.type_text("old request");
+        seat.press(key(KeyCode::Enter));
+        // The person moves on before the answer (as after a stop): a second submit.
+        seat.session.phase = ConsolePhase::AssistedIdle;
+        seat.type_text("new request");
+        seat.press(key(KeyCode::Enter));
+        assert_eq!(seat.session.pending_submit.as_ref().map(|p| p.seq), Some(2));
+        seat.until("the newer refusal restores the newer text", |s| s.draft == "new request").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pump(&mut seat.session);
+        assert_eq!(seat.session.draft, "new request", "the old request's reply restored nothing");
+        assert!(seat.session.held.is_empty(), "and held nothing: {:?}", seat.session.held);
+        assert_eq!((rig.user_blocks(assist), rig.turns(assist)), (0, 0), "no resend");
+    });
+}
+
+/// Ctrl-D quits the console host on an empty draft.
+#[test]
+fn the_host_quits_on_ctrl_d() {
+    run_local(|| async {
+        let rig = Rig::new(vec![propose_reply(FIRST_SAID)]).await;
+        rig.configure();
+        let (session, _bridge) = rig.adapter("user").await;
+        let mut seat = Seat::new(session);
+        let mut keys = host_keys(&[key(KeyCode::Char('x')), ctrl('d'), key(KeyCode::Backspace), ctrl('d')]).await;
+        let exit = drive(&mut seat.session, &mut seat.terminal, &mut keys, &Palette::tokyo_midnight()).await.unwrap();
+        assert!(matches!(exit, HostExit::Quit));
+        assert!(seat.session.draft.is_empty(), "the second Ctrl-D came after the draft was emptied");
     });
 }

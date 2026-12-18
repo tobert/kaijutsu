@@ -895,12 +895,24 @@ fn render_console_status_bar<A: ConsoleAdapter>(
         .active_model_label()
         .map(|m| format!(" · {}", terminal_safe(&m)))
         .unwrap_or_default();
+    let held_part = if session.held.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} held · Ctrl-R reclaim", session.held.len())
+    };
     let text = format!(
-        "{} · {phase_label}{model_part} · Ctrl-Z human shell",
+        "{} · {phase_label}{model_part}{held_part} · Ctrl-Z human shell · Ctrl-D quit",
         terminal_safe(&session.console_label)
     );
     Line::from(Span::styled(ellipsize(&text, w), palette.status_bar()))
 }
+
+/// Model text is the model's claim, not a kernel fact: the label says so on
+/// every entry, and the proposal pane (kernel-built fields only) is the place
+/// to learn what an action does.
+const ASSISTANT_PREFIX: &str = "assistant (model text, unverified): ";
+/// Longest an assistant entry draws, in wrapped rows.
+const ASSISTANT_MAX_LINES: usize = 6;
 
 fn render_transcript_entry(
     entry: &TranscriptEntry,
@@ -910,7 +922,18 @@ fn render_transcript_entry(
     match entry {
         TranscriptEntry::System(text) => wrap_prefixed("console: ", text, w, palette.divider()),
         TranscriptEntry::Person(text) => wrap_prefixed("you: ", text, w, palette.status_active()),
-        TranscriptEntry::Assistant(text) => wrap_prefixed("assistant: ", text, w, palette.status()),
+        TranscriptEntry::Assistant(text) => {
+            let mut lines = wrap_prefixed(ASSISTANT_PREFIX, text, w, palette.status());
+            if lines.len() > ASSISTANT_MAX_LINES {
+                let hidden = lines.len() - ASSISTANT_MAX_LINES;
+                lines.truncate(ASSISTANT_MAX_LINES);
+                lines.push(Line::from(Span::styled(
+                    ellipsize(&format!("  ... {hidden} more line(s) of model text not shown"), w),
+                    palette.divider(),
+                )));
+            }
+            lines
+        }
         TranscriptEntry::Guidance(reason) => wrap_prefixed(
             &format!("[{}] ", reason.badge()),
             &reason.guidance_line(),

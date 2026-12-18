@@ -829,3 +829,153 @@ fn local_setup_step_review_channel_no_carrythrough_stale_cancel_and_resumable_no
         AssistCapability::Unavailable(GuidanceReason::MissingModel)
     ));
 }
+
+// --- Submit failures after an asynchronous submit (the draft after a submit) ---
+
+use super::contract::{DeliveryKind, SubmitFailure};
+
+/// A connected, idle session on the scripted fixture, with `text` submitted as
+/// a request the fixture answers with no event, so the submit stays pending.
+fn session_with_pending_submit(text: &str) -> ConsoleSession<ScriptedConsoleFixture> {
+    let mut session = ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::FirstRehearsal));
+    session.handle_key(key(KeyCode::Enter));
+    assert_eq!(session.phase, ConsolePhase::AssistedIdle);
+    type_text(&mut session, text);
+    session.handle_key(key(KeyCode::Enter));
+    assert!(session.draft.is_empty(), "the submit took the draft");
+    let pending = session.pending_submit.clone().expect("the submit is pending");
+    assert_eq!((pending.seq, pending.text.as_str()), (1, text));
+    session
+}
+
+fn refusal(seq: u64, kind: DeliveryKind, reason: &str) -> ConsoleEvent {
+    ConsoleEvent::SubmitRefused(SubmitFailure { seq, kind, reason: reason.to_string() })
+}
+
+#[test]
+fn a_refused_submit_goes_back_into_an_empty_draft_and_is_not_resent() {
+    let mut session = session_with_pending_submit("stream-only please");
+    session.apply_event(refusal(1, DeliveryKind::Refused, "the assistant is already running a turn"));
+    assert_eq!(session.draft, "stream-only please");
+    assert!(session.pending_submit.is_none());
+    assert!(session.held.is_empty());
+    assert!(session.notice.as_ref().is_some_and(|n| n.text.contains("back in the draft")));
+    assert_eq!(session.adapter.assisted_submits.len(), 1, "nothing resent");
+}
+
+#[test]
+fn a_refusal_after_new_typing_keeps_the_newer_text_and_holds_the_old_for_an_explicit_reclaim() {
+    let mut session = session_with_pending_submit("stream-only first");
+    type_text(&mut session, "newer");
+    session.apply_event(refusal(1, DeliveryKind::Refused, "busy"));
+    assert_eq!(session.draft, "newer", "never appended, never replaced");
+    assert_eq!(session.held.len(), 1);
+    assert_eq!((session.held[0].text.as_str(), session.held[0].kind), ("stream-only first", DeliveryKind::Refused));
+    assert!(render_text(&session, 100, 26).contains("1 held"), "the held text is visible");
+
+    // A reclaim into a non-empty draft is refused, and changes nothing.
+    session.handle_key(ctrl('r'));
+    assert_eq!((session.draft.as_str(), session.held.len()), ("newer", 1));
+    for _ in 0.."newer".len() {
+        session.handle_key(key(KeyCode::Backspace));
+    }
+    session.handle_key(ctrl('r'));
+    assert_eq!(session.draft, "stream-only first");
+    assert!(session.held.is_empty());
+    assert_eq!(session.adapter.assisted_submits.len(), 1, "nothing resent");
+}
+
+#[test]
+fn an_unknown_delivery_is_held_as_maybe_delivered_not_restored_as_unsent() {
+    let mut session = session_with_pending_submit("stream-only maybe");
+    session.apply_event(refusal(1, DeliveryKind::Unknown, "connection reset"));
+    assert!(session.draft.is_empty(), "an unknown delivery is not put back as if unsent");
+    assert_eq!(session.held.len(), 1);
+    assert_eq!(session.held[0].kind, DeliveryKind::Unknown);
+    let notice = session.notice.clone().expect("a notice").text;
+    assert!(notice.contains("MAY HAVE BEEN DELIVERED") && notice.contains("not resent"), "{notice}");
+    assert_eq!(session.adapter.assisted_submits.len(), 1, "nothing resent");
+    session.handle_key(ctrl('r'));
+    assert_eq!(session.draft, "stream-only maybe");
+    assert!(
+        session.notice.as_ref().is_some_and(|n| n.text.contains("already have been delivered")),
+        "reclaiming a maybe-delivered message says so: {:?}", session.notice,
+    );
+}
+
+#[test]
+fn a_delayed_reply_for_an_older_submit_changes_nothing() {
+    let mut session = session_with_pending_submit("stream-only old");
+    // Stop, then ask again: the old submit's answer is still on its way.
+    session.handle_key(ctrl('c'));
+    assert_eq!(session.phase, ConsolePhase::Stopped);
+    assert!(session.pending_submit.is_none(), "a stop ends the wait for the old submit");
+    session.apply_event(refusal(1, DeliveryKind::Refused, "late"));
+    assert!(session.draft.is_empty() && session.held.is_empty(), "a reply after a stop restores nothing");
+
+    type_text(&mut session, "stream-only new");
+    session.handle_key(key(KeyCode::Enter));
+    assert_eq!(session.pending_submit.as_ref().map(|p| p.seq), Some(2));
+    session.apply_event(refusal(1, DeliveryKind::Unknown, "late again"));
+    assert!(session.draft.is_empty() && session.held.is_empty(), "an old reply after a newer submit restores nothing");
+    assert_eq!(session.pending_submit.as_ref().map(|p| p.text.as_str()), Some("stream-only new"));
+    session.apply_event(refusal(7, DeliveryKind::Refused, "from nowhere"));
+    assert!(session.draft.is_empty() && session.held.is_empty(), "an unknown number is ignored");
+
+    session.apply_event(refusal(2, DeliveryKind::Refused, "now"));
+    assert_eq!(session.draft, "stream-only new");
+    assert_eq!(session.adapter.assisted_submits.len(), 2, "two submits, none resent");
+    assert_eq!(session.adapter.accepted_submits, 2, "the fixture and the session count alike");
+}
+
+#[test]
+fn a_proposal_or_a_fresh_snapshot_ends_the_wait_so_a_late_refusal_is_ignored() {
+    let mut session = ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::FirstRehearsal));
+    session.handle_key(key(KeyCode::Enter));
+    type_text(&mut session, "make a collaborator");
+    session.handle_key(key(KeyCode::Enter));
+    assert_eq!(session.phase, ConsolePhase::WaitingForOneDecision);
+    assert!(session.pending_submit.is_none(), "the proposal came, so the submit ran");
+    session.apply_event(refusal(1, DeliveryKind::Refused, "late"));
+    assert!(session.draft.is_empty() && session.held.is_empty());
+}
+
+#[test]
+fn ctrl_d_quits_only_on_an_empty_draft_and_a_handoff_is_taken_once_from_the_view() {
+    let mut session = ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::FirstRehearsal));
+    session.handle_key(key(KeyCode::Enter));
+    type_text(&mut session, "x");
+    session.handle_key(ctrl('d'));
+    assert!(!session.quit, "a draft is not thrown away by quitting");
+    session.handle_key(key(KeyCode::Backspace));
+    assert_eq!(session.take_handoff(), None, "no handoff on the console surface");
+    session.handle_key(ctrl('d'));
+    assert!(session.quit);
+
+    let mut session = ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::FirstRehearsal));
+    session.handle_key(key(KeyCode::Enter));
+    type_text(&mut session, "propose a read-only Rust collaborator");
+    session.handle_key(key(KeyCode::Enter));
+    arm_proposal(&mut session, 100, 26);
+    session.handle_key_at(key(KeyCode::Char('a')), 3_000);
+    session.handle_key(key(KeyCode::Char('g')));
+    let id = session.adapter.collaborator_id;
+    assert_eq!(session.take_handoff(), Some(id));
+    assert_eq!(session.surface, ActiveSurface::Console, "taking it puts the console surface back");
+    assert_eq!(session.take_handoff(), None);
+}
+
+#[test]
+fn model_text_is_labelled_unverified_and_capped() {
+    let mut session = ConsoleSession::new(ScriptedConsoleFixture::new(FixtureScenario::FirstRehearsal));
+    session.handle_key(key(KeyCode::Enter));
+    session.apply_event(ConsoleEvent::AssistantText("MODELSAYS \x1b]52;c;ZXZpbA==\x07 hello".to_string()));
+    session.apply_event(ConsoleEvent::AssistantText(
+        (0..400).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" "),
+    ));
+    let screen = render_text(&session, 80, 40);
+    assert!(screen.contains("unverified") && screen.contains("MODELSAYS"), "{screen}");
+    assert!(!screen.contains('\x1b') && !screen.contains('\x07'));
+    assert!(screen.contains("more line(s) of model text not shown"), "a long entry is capped:\n{screen}");
+    assert!(!screen.contains("w399"), "the cap hides the tail:\n{screen}");
+}

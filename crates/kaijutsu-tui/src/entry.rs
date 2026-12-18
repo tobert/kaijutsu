@@ -196,6 +196,22 @@ pub fn open_console_session<A: ConsoleAdapter>(adapter: A) -> ConsoleSession<A> 
     ConsoleSession::new(adapter)
 }
 
+/// Run the console host on a connection the caller has already made.
+///
+/// This is where [`TuiEntryMode::ConsoleEntry`] leads once a launcher holds a
+/// [`KernelBridge`] built from a [`VerifiedConsoleTarget`]: the host runs the
+/// console, and a handoff to a collaborator ends it and starts the ordinary
+/// seat. Nothing here dials, reads a key file or creates a context; that stays
+/// the caller's, and [`run_direct`] still refuses `ConsoleEntry`.
+pub async fn run_console_host(
+    bridge: KernelBridge,
+    config: crate::console::live::LiveConsoleConfig,
+    identity: String,
+    opts: &TuiLaunchOptions,
+) -> Result<()> {
+    crate::console::host::run_console(bridge, config, identity, opts.kitty_keyboard, opts.kitty_graphics).await
+}
+
 /// Connect directly over SSH and run the live TUI event loop.
 ///
 /// **LegacyDirect only.** Rejects [`TuiEntryMode::ConsoleEntry`] before any

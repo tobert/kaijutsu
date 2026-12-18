@@ -39,14 +39,14 @@ const KEY_POLL: Duration = Duration::from_millis(20);
 /// terminal, and the keys typed at the shell prompt are lost. One mutex
 /// arbitrates: the key reader takes it for the length of one [`KEY_POLL`],
 /// and every terminal operation takes it too.
-pub(super) type TermLock = Arc<Mutex<()>>;
+pub(crate) type TermLock = Arc<Mutex<()>>;
 
 /// Read keys on a blocking thread, one bounded poll at a time.
 ///
 /// A dedicated thread rather than `crossterm::event::EventStream`: the stream
 /// polls with no timeout, which holds crossterm's internal reader forever and
 /// leaves no window for the exit path to stop it.
-pub(super) fn spawn_key_reader(term_lock: TermLock, tx: mpsc::Sender<Event>) -> Arc<AtomicBool> {
+pub(crate) fn spawn_key_reader(term_lock: TermLock, tx: mpsc::Sender<Event>) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     std::thread::spawn(move || {
@@ -148,7 +148,7 @@ pub(super) fn set_cursor_shape(sent: &mut Option<CursorShape>, want: CursorShape
 
 /// Take the alternate screen with raw mode and bracketed paste.
 /// Full-screen viewport avoids cursor-position queries (`ESC [ 6 n`).
-pub(super) fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+pub(crate) fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     crossterm::execute!(io::stdout(), EnableBracketedPaste)?;
     editor::take_screen()?;
@@ -245,7 +245,7 @@ pub(super) fn pop_kitty_keyboard() {
 }
 
 /// Restore the terminal silently (leaving the alternate screen restores the shell's view).
-pub(super) fn leave_terminal(
+pub(crate) fn leave_terminal(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     term_lock: &TermLock,
     reader_stop: &AtomicBool,

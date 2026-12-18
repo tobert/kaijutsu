@@ -50,6 +50,10 @@ pub struct ScriptedConsoleFixture {
     pub calls: Vec<String>,
     pub shell_commands: Vec<String>,
     pub assisted_submits: Vec<String>,
+    /// Submits this fixture accepted (returned `Ok` for). The session numbers
+    /// its submits the same way, so a test builds a
+    /// [`ConsoleEvent::SubmitRefused`] for the latest one with this count.
+    pub accepted_submits: u64,
     pub decisions: Vec<(String, u64, OneShotVerdict)>,
     pub refused_stale_decisions: Vec<String>,
     pub applied_setup_actions: Vec<BootstrapAction>,
@@ -95,6 +99,7 @@ impl ScriptedConsoleFixture {
             calls: Vec::new(),
             shell_commands: Vec::new(),
             assisted_submits: Vec::new(),
+            accepted_submits: 0,
             decisions: Vec::new(),
             refused_stale_decisions: Vec::new(),
             applied_setup_actions: Vec::new(),
@@ -688,12 +693,14 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
         let lower = text.to_ascii_lowercase();
         if lower.contains("stream-only") {
+            self.accepted_submits += 1;
             return Ok(vec![ConsoleEvent::AssistantText(
                 "Preparing a read-only collaborator outline…".to_string(),
             )]);
         }
 
         if lower.contains("yes") && !lower.contains("collaborator") {
+            self.accepted_submits += 1;
             return Ok(vec![
                 ConsoleEvent::AssistantText(
                     "Understood — no command was run. Tell me what collaborator or setup action you want proposed."
@@ -705,6 +712,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
         let proposal = self.next_proposal();
         self.pending = Some(proposal.clone());
+        self.accepted_submits += 1;
         Ok(vec![
             ConsoleEvent::AssistantText(
                 "I can help you make a Rust collaborator and choose what it can see. Review the kernel proposal below:"

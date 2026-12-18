@@ -28,8 +28,27 @@
 //! the label and performer the person was shown, and that it is neither the
 //! console nor the assist. The trait's `enter_regular_context` is synchronous,
 //! so it cannot read anything: it admits only an id that already passed that
-//! check. The first turn re-reads the destination before it sends, because
-//! time has passed since the offer.
+//! check. Time passes between the offer and the person pressing `g`, so the
+//! host calls [`LiveConsoleAdapter::verify_handoff`] immediately before it
+//! leaves the console, which reads the context back again against the same
+//! table. The first message in the collaborator is the ordinary seat's, not
+//! this adapter's.
+//!
+//! # Submits
+//!
+//! Each [`ConsoleAdapter::submit_assisted`] call takes the next number from a
+//! counter the session keeps in step (it counts the same calls). The number
+//! rides the spawned call and comes back on a refusal
+//! ([`ConsoleEvent::SubmitRefused`]). An answer whose number is not the latest
+//! submit's is dropped here and again in the session: a stale answer must not
+//! change the assist's capability or restore text.
+//!
+//! # Assistant text
+//!
+//! After a submit the kernel accepts, the adapter subscribes to the assist
+//! context and emits [`ConsoleEvent::AssistantText`] for model text only; see
+//! [`finished_model_text`] for exactly which blocks count. The subscription is
+//! dropped when the person stops or submits again (a new epoch).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -38,15 +57,16 @@ use kaijutsu_client::console_assist::{
     Answer, AssistState, Decided, Proposal, ProposalOp as WireOp, ProposalOutcome, Refusal, Stopped, Submitted,
     Unavailable,
 };
-use kaijutsu_client::{ActorHandle, CallError, ContextInfo};
-use kaijutsu_types::ContextId;
+use kaijutsu_client::{ActorHandle, CallError, ContextInfo, FeedEvent};
+use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, Role, Status};
 use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
 use super::contract::{
     ActionOutcome, AssistCapability, AuthenticatedConsoleState, BootstrapAction, ConsoleAdapter,
-    ConsoleEvent, ConsolePhase, DecideError, GuidanceReason, HandoffInvite, HomeBootstrapState,
+    ConsoleEvent, ConsolePhase, DecideError, DeliveryKind, GuidanceReason, HandoffInvite, HomeBootstrapState,
     KernelPinStatus, KeyGuidance, OneShotProposal, OneShotVerdict, ProposalOp, RegularContextView,
-    RunOutcome, SetupStepApplied, SetupStepError, ShellSessionState, StoppedReceipt, WelcomeAction,
+    RunOutcome, SetupStepApplied, SetupStepError, ShellSessionState, StoppedReceipt, SubmitFailure, WelcomeAction,
     WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
 use super::state::{ConsoleNotice, ConsoleSession};
@@ -191,11 +211,101 @@ pub fn check_destination(
 /// An answer a spawned task put on the channel.
 enum Reply {
     Status(Result<Result<AssistState, Unavailable>, CallError>),
-    Submit(Result<Result<Answer<Submitted>, Unavailable>, CallError>),
+    Submit { seq: u64, result: Result<Result<Answer<Submitted>, Unavailable>, CallError> },
     Decide { ask_id: String, result: Result<Result<Answer<Decided>, Unavailable>, CallError> },
     Stop(Result<Result<Answer<Stopped>, Unavailable>, CallError>),
     Destination { expected: Expected, result: Result<RegularContextView, String> },
-    FirstTurn(Result<(), String>),
+    /// Finished model text the assist feed found, by feed generation.
+    AssistText { generation: u64, blocks: Vec<String> },
+    /// The assist feed gave up, by feed generation.
+    AssistFeedEnded { generation: u64, why: String },
+}
+
+/// The most characters of one model block this console carries.
+const ASSIST_TEXT_MAX_CHARS: usize = 4000;
+
+/// The model text of the assist's current turn that is safe to show, in
+/// document order, as `(id, text)`.
+///
+/// The current turn is everything after the LAST `Role::User` block in the
+/// assist context (the submit writes the person's text as one); with no user
+/// block nothing counts, so a context read before the submit landed shows
+/// nothing rather than an earlier turn. After that block only a block that is
+/// all of these counts: `Role::Model`, `BlockKind::Text`, `Status::Done` (not
+/// still streaming), not `excluded`, not `ephemeral`, no `tool_name` or
+/// `tool_call_id`, and non-blank. A tool call (which carries the proposal's
+/// input), a tool result, thinking, drift, and every user, system and tool
+/// block are dropped.
+pub fn finished_model_text(blocks: &[BlockSnapshot]) -> Vec<(BlockId, String)> {
+    let Some(turn_start) = blocks.iter().rposition(|b| b.role == Role::User) else {
+        return Vec::new();
+    };
+    blocks[turn_start + 1..]
+        .iter()
+        .filter(|b| {
+            b.role == Role::Model
+                && b.kind == BlockKind::Text
+                && b.status == Status::Done
+                && !b.excluded
+                && !b.ephemeral
+                && b.tool_name.is_none()
+                && b.tool_call_id.is_none()
+                && !b.content.trim().is_empty()
+        })
+        .map(|b| (b.id, b.content.chars().take(ASSIST_TEXT_MAX_CHARS).collect()))
+        .collect()
+}
+
+fn refusal_reason(refusal: Refusal) -> String {
+    match classify_refusal(refusal) {
+        RefusalClass::Guidance(reason) => reason.guidance_line(),
+        RefusalClass::Conflict(why) => why.to_string(),
+    }
+}
+
+/// The assist subscription of one submit: read the assist context, then send
+/// the model text that has finished, once per block, as the feed changes.
+async fn follow_assist(actor: ActorHandle, assist: ContextId, generation: u64, reply_to: Sender<Reply>) {
+    let end = |why: String| {
+        let _ = reply_to.send(Reply::AssistFeedEnded { generation, why });
+    };
+    let (mut mirror, mut feed) = match actor.hydrate_context(assist).await {
+        Ok(pair) => pair,
+        Err(error) => return end(format!("could not read the assistant's context: {error}")),
+    };
+    let mut sent: HashSet<BlockId> = HashSet::new();
+    let mut flush = |mirror: &kaijutsu_client::ContextMirror| {
+        let fresh: Vec<String> = finished_model_text(mirror.blocks())
+            .into_iter()
+            .filter(|(id, _)| sent.insert(*id))
+            .map(|(_, text)| text)
+            .collect();
+        if !fresh.is_empty() {
+            let _ = reply_to.send(Reply::AssistText { generation, blocks: fresh });
+        }
+    };
+    flush(&mirror);
+    while let Some(event) = feed.recv().await {
+        let needs_snapshot = match event {
+            FeedEvent::Changed(delivery) => mirror.receive(delivery).is_err(),
+            FeedEvent::Resubscribed => {
+                mirror.begin_rehydrate();
+                true
+            }
+            FeedEvent::Terminated { .. } => return end("the assistant's feed ended".to_string()),
+        };
+        if needs_snapshot {
+            match actor.fetch_context_snapshot(assist).await {
+                Ok((blocks, version)) => {
+                    if let Err(error) = mirror.apply_snapshot(blocks, version) {
+                        return end(format!("could not refresh the assistant's context: {error}"));
+                    }
+                }
+                Err(error) => return end(format!("could not refresh the assistant's context: {error}")),
+            }
+        }
+        flush(&mirror);
+    }
 }
 
 /// What one [`LiveConsoleAdapter::poll_events`] call produced.
@@ -232,7 +342,12 @@ pub struct LiveConsoleAdapter {
     /// Destinations a decision made and the client then read back correctly.
     verified: HashMap<ContextId, RegularContextView>,
     active: Option<ContextId>,
-    first_turn_in_flight: bool,
+    /// Submits accepted so far; the session counts the same calls.
+    submit_seq: u64,
+    /// The assist subscription of the latest submit and its generation. A
+    /// reply from an older generation is ignored.
+    feed_generation: u64,
+    feed: Option<JoinHandle<()>>,
 }
 
 impl LiveConsoleAdapter {
@@ -256,7 +371,9 @@ impl LiveConsoleAdapter {
             shown: HashMap::new(),
             verified: HashMap::new(),
             active: None,
-            first_turn_in_flight: false,
+            submit_seq: 0,
+            feed_generation: 0,
+            feed: None,
         }
     }
 
@@ -403,22 +520,44 @@ impl LiveConsoleAdapter {
                     }
                 }
             }
-            Reply::Submit(answer) => match answer {
-                Ok(Ok(Answer::Done(Submitted { assist_ctx, epoch }))) => {
-                    self.assist = Some(assist_ctx);
-                    self.min_epoch = epoch;
-                    self.status_armed = true;
+            Reply::Submit { seq, result } => {
+                // An answer for an older submit (the person stopped and asked
+                // again) must change nothing: not the epoch, not the capability.
+                if seq != self.submit_seq {
+                    return;
                 }
-                Ok(Ok(Answer::Refused(refusal))) => self.fold_refusal(refusal, "submit", out),
-                Ok(Err(unavailable)) => {
-                    let state = self.unavailable_state(guidance_for_unavailable(unavailable));
-                    out.events.push(ConsoleEvent::KernelState(state));
+                let refuse = |kind, reason: String| ConsoleEvent::SubmitRefused(SubmitFailure { seq, kind, reason });
+                match result {
+                    Ok(Ok(Answer::Done(Submitted { assist_ctx, epoch }))) => {
+                        self.assist = Some(assist_ctx);
+                        self.min_epoch = epoch;
+                        self.status_armed = true;
+                        self.start_assist_feed(assist_ctx);
+                    }
+                    Ok(Ok(Answer::Refused(refusal))) => {
+                        out.events.push(refuse(DeliveryKind::Refused, refusal_reason(refusal)));
+                        match classify_refusal(refusal) {
+                            RefusalClass::Guidance(reason) => {
+                                let state = self.unavailable_state(reason);
+                                out.events.push(ConsoleEvent::KernelState(state));
+                            }
+                            // The kernel's state moved; read it instead of guessing.
+                            RefusalClass::Conflict(_) => self.resync(),
+                        }
+                    }
+                    Ok(Err(unavailable)) => {
+                        out.events.push(refuse(DeliveryKind::Refused, "this kernel cannot run console assist".to_string()));
+                        let state = self.unavailable_state(guidance_for_unavailable(unavailable));
+                        out.events.push(ConsoleEvent::KernelState(state));
+                    }
+                    Err(error) => {
+                        // Transport failed: the kernel may have taken it. Read
+                        // its state; do not treat the text as unsent.
+                        out.events.push(refuse(DeliveryKind::Unknown, error.to_string()));
+                        self.resync();
+                    }
                 }
-                Err(error) => {
-                    let state = self.unavailable_state(guidance_for_call_error(&error));
-                    out.events.push(ConsoleEvent::KernelState(state));
-                }
-            },
+            }
             Reply::Decide { ask_id, result } => {
                 self.decide_in_flight.remove(&ask_id);
                 match result {
@@ -475,10 +614,14 @@ impl LiveConsoleAdapter {
                     format!("Not offering '{}': the kernel's context did not match what was proposed ({why}).", expected.label),
                 ),
             },
-            Reply::FirstTurn(result) => {
-                self.first_turn_in_flight = false;
-                if let Err(why) = result {
-                    Self::warn(out, format!("First message was not sent: {why}"));
+            Reply::AssistText { generation, blocks } => {
+                if generation == self.feed_generation {
+                    out.events.extend(blocks.into_iter().map(ConsoleEvent::AssistantText));
+                }
+            }
+            Reply::AssistFeedEnded { generation, why } => {
+                if generation == self.feed_generation {
+                    Self::warn(out, format!("The assistant's text feed ended ({why}); model text may be missing."));
                 }
             }
         }
@@ -574,41 +717,42 @@ impl LiveConsoleAdapter {
         });
     }
 
-    /// Send the person's first message to the collaborator the person entered.
-    /// The destination is read back again first; any difference refuses. The
-    /// send itself is the existing `prompt` call: the kernel runs the turn.
-    /// Returns at once; a failure arrives as a notice from [`Self::poll_events`].
-    ///
-    /// [`ConsoleAdapter`] has no method for a message in a regular context, so
-    /// the session's keys do not reach this; a driver calls it (see the
-    /// integration test).
-    pub fn submit_first_turn(&mut self, text: &str) -> Result<(), String> {
-        let Some(context) = self.active else {
-            return Err("no collaborator was entered".to_string());
-        };
-        let view = self.verified.get(&context).cloned().ok_or("the entered context is not a verified destination")?;
-        if text.trim().is_empty() {
-            return Err("nothing to send".to_string());
-        }
-        if self.first_turn_in_flight {
-            return Err("the first message is already being sent".to_string());
-        }
-        self.first_turn_in_flight = true;
-        let actor = self.actor.clone();
-        let console = self.config.console;
-        let assist = self.assist;
-        let reply_to = self.reply_to.clone();
-        let text = text.to_string();
-        self.runtime.spawn(async move {
-            let result = async {
-                let contexts = actor.list_contexts().await.map_err(|e| format!("could not read the context back: {e}"))?;
-                check_destination(&contexts, context, &view.label, &view.performer, console, assist)?;
-                actor.prompt(&text, context).await.map(|_| ()).map_err(|e| e.to_string())
+    /// Drop the assist subscription: the person stopped, or a new epoch begins.
+    /// Anything it already queued is ignored by generation.
+    fn stop_assist_feed(&mut self) {
+        self.feed_generation += 1;
+        if let Some(feed) = self.feed.take() {
+            feed.abort();
+            if let Some(assist) = self.assist {
+                self.actor.unsubscribe_context(assist);
             }
-            .await;
-            let _ = reply_to.send(Reply::FirstTurn(result));
-        });
-        Ok(())
+        }
+    }
+
+    fn start_assist_feed(&mut self, assist: ContextId) {
+        self.stop_assist_feed();
+        let generation = self.feed_generation;
+        let actor = self.actor.clone();
+        let reply_to = self.reply_to.clone();
+        self.feed = Some(self.runtime.spawn(follow_assist(actor, assist, generation, reply_to)));
+    }
+
+    /// Read the destination back once more, immediately before the host leaves
+    /// the console for it. It must be a destination a decision made and this
+    /// adapter verified (the table, not the id the key press carried), and the
+    /// kernel must still list it with the label and performer the person was
+    /// shown, not archived and not the console or the assist.
+    pub async fn verify_handoff(&self, context: ContextId) -> Result<ContextInfo, String> {
+        let view = self
+            .verified
+            .get(&context)
+            .ok_or("that context is not one a decision made and the console verified")?;
+        if self.active != Some(context) {
+            return Err("that context is not the one the console entered".to_string());
+        }
+        let contexts = self.actor.list_contexts().await.map_err(|e| format!("could not read the context back: {e}"))?;
+        check_destination(&contexts, context, &view.label, &view.performer, self.config.console, self.assist)?;
+        contexts.into_iter().find(|info| info.id == context).ok_or_else(|| "the context disappeared".to_string())
     }
 
     pub fn active_destination(&self) -> Option<ContextId> {
@@ -667,14 +811,17 @@ impl ConsoleAdapter for LiveConsoleAdapter {
     }
 
     fn submit_assisted(&mut self, text: &str) -> Result<Vec<ConsoleEvent>, GuidanceReason> {
-        // One request at a time: a new submit while the status is being read
-        // for the last one would race its epoch.
+        // The session runs one submit at a time; a new one is a new epoch, so
+        // the last turn's text feed ends here.
+        self.submit_seq += 1;
+        let seq = self.submit_seq;
+        self.stop_assist_feed();
         let actor = self.actor.clone();
         let console = self.config.console;
         let reply_to = self.reply_to.clone();
         let text = text.to_string();
         self.runtime.spawn(async move {
-            let _ = reply_to.send(Reply::Submit(actor.console_assist_submit(console, text).await));
+            let _ = reply_to.send(Reply::Submit { seq, result: actor.console_assist_submit(console, text).await });
         });
         Ok(Vec::new())
     }
@@ -701,6 +848,7 @@ impl ConsoleAdapter for LiveConsoleAdapter {
     }
 
     fn stop_assisted(&mut self) -> Result<Vec<ConsoleEvent>, String> {
+        self.stop_assist_feed();
         let actor = self.actor.clone();
         let console = self.config.console;
         let reply_to = self.reply_to.clone();
@@ -779,6 +927,54 @@ mod tests {
     fn an_unavailable_assist_is_guidance_never_a_shell() {
         assert_eq!(guidance_for_unavailable(Unavailable::OldKernel), GuidanceReason::OldKernel { detected: None });
         assert!(matches!(guidance_for_unavailable(Unavailable::Unknown), GuidanceReason::UnknownProtocol { .. }));
+    }
+
+    fn block(seq: u64, kind: BlockKind, role: Role) -> kaijutsu_types::BlockSnapshotBuilder {
+        let id = BlockId::new(ContextId::new(), kaijutsu_types::PrincipalId::new(), seq);
+        kaijutsu_types::BlockSnapshotBuilder::new(id, kind).role(role).status(Status::Done)
+    }
+
+    /// Everything that is not one finished model text block of the current
+    /// turn is dropped: the guard each filter line is, named by its block.
+    #[test]
+    fn only_finished_unexcluded_model_text_after_the_last_user_block_is_shown() {
+        let mut ephemeral = block(9, BlockKind::Text, Role::Model).content("EPHEMERAL").build();
+        ephemeral.ephemeral = true;
+        let blocks = vec![
+            block(1, BlockKind::Text, Role::User).content("an earlier request").build(),
+            block(2, BlockKind::Text, Role::Model).content("STALE-EARLIER-TURN").build(),
+            block(3, BlockKind::Text, Role::User).content("the current request").build(),
+            block(4, BlockKind::Text, Role::Model).content("SHOWN-ONE").build(),
+            block(5, BlockKind::Text, Role::Model).status(Status::Running).content("PENDING-STREAMING").build(),
+            block(6, BlockKind::Text, Role::Model).excluded(true).content("EXCLUDED").build(),
+            block(7, BlockKind::ToolCall, Role::Model).tool_name("propose").tool_input("TOOL-INPUT-MARKER").content("TOOL-CALL-CONTENT").build(),
+            block(8, BlockKind::ToolResult, Role::Tool).content("TOOL-RESULT").build(),
+            ephemeral,
+            block(10, BlockKind::Thinking, Role::Model).content("THINKING").build(),
+            block(11, BlockKind::Drift, Role::Model).content("DRIFT").build(),
+            block(12, BlockKind::Text, Role::System).content("SYSTEM").build(),
+            block(13, BlockKind::Text, Role::Tool).content("TOOL-ROLE").build(),
+            block(14, BlockKind::Text, Role::Model).tool_name("done").content("TEXT-WITH-TOOL-NAME").build(),
+            block(15, BlockKind::Text, Role::Model).content("   \n ").build(),
+            block(16, BlockKind::Text, Role::Model).content("SHOWN-TWO").build(),
+        ];
+        let shown: Vec<String> = finished_model_text(&blocks).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(shown, vec!["SHOWN-ONE".to_string(), "SHOWN-TWO".to_string()]);
+    }
+
+    #[test]
+    fn no_user_block_means_no_turn_and_nothing_is_shown() {
+        let blocks = vec![block(1, BlockKind::Text, Role::Model).content("NO-TURN-YET").build()];
+        assert!(finished_model_text(&blocks).is_empty());
+    }
+
+    #[test]
+    fn a_long_block_is_cut_at_the_character_cap() {
+        let blocks = vec![
+            block(1, BlockKind::Text, Role::User).content("q").build(),
+            block(2, BlockKind::Text, Role::Model).content("x".repeat(ASSIST_TEXT_MAX_CHARS + 50)).build(),
+        ];
+        assert_eq!(finished_model_text(&blocks)[0].1.chars().count(), ASSIST_TEXT_MAX_CHARS);
     }
 
     #[test]

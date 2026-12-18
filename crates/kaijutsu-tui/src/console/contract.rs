@@ -650,6 +650,33 @@ pub enum ConsoleEvent {
     TurnCompleted,
     TurnStopped(ActionOutcome),
     HandoffOffered(HandoffInvite),
+    /// A submit the session sent did not run, or may not have. Carries the
+    /// session's own sequence number for that submit so a delayed answer for an
+    /// older submit can be told from the current one.
+    SubmitRefused(SubmitFailure),
+}
+
+/// Whether the kernel is known not to have run a submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryKind {
+    /// The kernel answered with a refusal: the text did not run.
+    Refused,
+    /// The call failed in transport. The kernel may or may not have received
+    /// the text, so it must never be treated as unsent.
+    Unknown,
+}
+
+/// Why a submit did not complete, for [`ConsoleEvent::SubmitRefused`].
+///
+/// `seq` is the 1-based count of submits the session has sent through
+/// [`ConsoleAdapter::submit_assisted`] and the adapter accepted. The adapter
+/// counts the same calls and echoes the number back; the session ignores an
+/// answer whose number is not its one pending submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitFailure {
+    pub seq: u64,
+    pub kind: DeliveryKind,
+    pub reason: String,
 }
 
 /// Seam implemented by offline fixtures today and by live adapters once agreed.
