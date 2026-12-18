@@ -65,7 +65,7 @@ impl fmt::Display for ParseError {
                 write!(f, "unexpected arguments; nothing was run. Try 'kaijutsu --help'.")
             }
             Self::KjModeRequired => write!(f, "'kj' needs --live or --offline; nothing was run."),
-            Self::KjModeConflict => write!(f, "'kj' takes one mode, --live or --offline; nothing was run."),
+            Self::KjModeConflict => write!(f, "'kj' takes one mode flag, --live or --offline, not both or repeated; nothing was run."),
             Self::KjVerbRequired => write!(f, "'kj' needs a verb after its mode; nothing was run."),
             Self::UnknownHelpTopic => write!(
                 f,
@@ -138,8 +138,9 @@ fn parse_kj(args: Vec<OsString>) -> Result<Action, ParseError> {
     let mut index = 0;
     while index < args.len() {
         match args[index].to_str() {
-            Some("--live") => live = true,
-            Some("--offline") => offline = true,
+            Some("--live") if !live => live = true,
+            Some("--offline") if !offline => offline = true,
+            Some("--live" | "--offline") => return Err(ParseError::KjModeConflict),
             Some("--") => { index += 1; break; }
             _ => break,
         }
@@ -152,7 +153,7 @@ fn parse_kj(args: Vec<OsString>) -> Result<Action, ParseError> {
         return Err(ParseError::KjModeRequired);
     }
     let argv: Vec<OsString> = args.into_iter().skip(index).collect();
-    if argv.is_empty() {
+    if argv.first().is_none_or(|arg| arg.is_empty()) {
         return Err(ParseError::KjVerbRequired);
     }
     if argv.len() == 1 && is_help(&argv[0]) {
@@ -185,8 +186,9 @@ Usage:
   kaijutsu --help | --version
 
 welcome is the no-argument default. serve takes no arguments and never runs
-admin commands. kj needs exactly one explicit mode and reaches the kernel,
-never a shell. Unknown input is refused before anything runs.
+admin commands. kj needs exactly one explicit mode (--live or --offline).
+All command adapters are currently unavailable in this build: valid commands
+refuse with nonzero status and nothing runs. Unknown input is refused first.
 ";
 
 const HELP_KJ: &str = "\

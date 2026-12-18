@@ -73,7 +73,7 @@ fn help_and_version_succeed_on_stdout() {
     assert!(stdout.contains("kaijutsu kj (--live | --offline)"));
     assert!(stdout.contains("setup"));
     assert!(stdout.contains("doctor"));
-    assert!(stdout.contains("never a shell"));
+    assert!(stdout.contains("adapters are currently unavailable"));
 
     let kj_help = run_bin(&["kj", "--help"], None, None);
     assert!(kj_help.status.success());

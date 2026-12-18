@@ -68,6 +68,39 @@ fn kj_modes_are_explicit_and_conflict() {
         parse(args(&["kj", "--offline", "--live", "--", "whoami"])),
         Err(ParseError::KjModeConflict)
     );
+    assert_eq!(
+        parse(args(&["kj", "--live", "--live", "whoami"])),
+        Err(ParseError::KjModeConflict)
+    );
+    assert_eq!(
+        parse(args(&["kj", "--offline", "--offline", "--", "whoami"])),
+        Err(ParseError::KjModeConflict)
+    );
+}
+
+#[test]
+fn kj_refuses_an_empty_verb() {
+    for argv in [
+        vec!["kj", "--live", ""],
+        vec!["kj", "--offline", "--", ""],
+    ] {
+        assert_eq!(parse(args(&argv)), Err(ParseError::KjVerbRequired), "argv {argv:?}");
+    }
+}
+
+#[test]
+fn kj_preserves_literal_arguments_after_the_verb() {
+    assert_eq!(
+        parse(args(&["kj", "--live", "whoami", "--live", "--offline", "--", "x"])),
+        Ok(Action::Kj(
+            KjMode::Live,
+            args(&["whoami", "--live", "--offline", "--", "x"])
+        ))
+    );
+    assert_eq!(
+        parse(args(&["kj", "--live", "--", "--offline"])),
+        Ok(Action::Kj(KjMode::Live, args(&["--offline"])))
+    );
 }
 
 #[test]
