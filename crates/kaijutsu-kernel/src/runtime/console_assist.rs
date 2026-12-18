@@ -54,13 +54,12 @@ pub struct ReviewedTemplate {
 /// script nobody reviewed.
 ///
 /// `collaborator` is the one entry. Its `create/` bucket is a single script,
-/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn"` and
+/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"` and
 /// `kj tool load 'builtin.turn:done'`. That is inert: the bucket starts no
 /// turn, sends no prompt, attaches no beat or transport, drives and pings
-/// nothing, and runs no network or exec. The binding allows the whole
-/// `builtin.turn` instance (`done` and `get_system_messages`, whose manual
-/// call returns an empty list); the load line narrows what a model request
-/// offers to `done`. The turn loop acts on `done` only inside a turn, and
+/// nothing, and runs no network or exec. The binding allows only
+/// `builtin.turn:done` and the load line offers it. The turn loop acts on
+/// `done` only inside a turn, and
 /// the directory has no `done/` bucket, so a `done` runs no lifecycle. The shipped content is pinned by sha256 in the tests,
 /// and no character uses the directory until a collaborator-enabled setup
 /// installs a sheet for it.
