@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.HeadsetOff
 import androidx.compose.material.icons.filled.Keyboard
@@ -109,6 +110,7 @@ import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.StandChartItem
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
+import dev.kaijutsu.android.speech.ClipCaptureState
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -138,6 +140,7 @@ fun StandScreen(
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
+    clipState: ClipCaptureState = ClipCaptureState.Idle,
     speakerEnabled: Boolean,
     audioMonitorEnabled: Boolean,
     isSpeaking: Boolean,
@@ -163,6 +166,11 @@ fun StandScreen(
     onDraftTextChange: (String) -> Unit,
     onStartListening: () -> Unit,
     onFinishListening: () -> Unit,
+    onStartClipRecording: () -> Unit = {},
+    onStopClipRecording: () -> Unit = {},
+    onPlayClipPreview: () -> Unit = {},
+    onDiscardClip: () -> Unit = {},
+    onSendClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onToggleSpeaker: () -> Unit,
@@ -363,7 +371,22 @@ fun StandScreen(
                 }
             }
 
-            // 2. CONDITIONAL FLOATING DRAFT BAR (only shown while listening/typing/drafting!)
+            // 2. CONDITIONAL RECORD CLIP PREVIEW STRIP (only while recording/staged/uploading)
+            if (clipState !is ClipCaptureState.Idle) {
+                Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    AudioClipStrip(
+                        clipState = clipState,
+                        hasCaption = draftText.isNotBlank(),
+                        onStopRecording = onStopClipRecording,
+                        onPlayPreview = onPlayClipPreview,
+                        onDiscardClip = onDiscardClip,
+                        onSendClip = onSendClip,
+                    )
+                }
+                HorizontalDivider()
+            }
+
+            // 2b. CONDITIONAL FLOATING DRAFT BAR (only shown while listening/typing/drafting!)
             if (draftVisible) {
                 Surface(
                     tonalElevation = 4.dp,
@@ -453,7 +476,9 @@ fun StandScreen(
                         },
                     )
 
-                    // Primary voice Listen / Finish control
+                    // Primary voice Listen / Finish control (on-device STT -> text)
+                    val isRecordingClip = clipState is ClipCaptureState.Recording
+                    val clipSending = clipState is ClipCaptureState.Sending
                     if (isListening) {
                         Button(
                             onClick = onFinishListening,
@@ -467,11 +492,40 @@ fun StandScreen(
                     } else {
                         Button(
                             onClick = onStartListening,
+                            enabled = !isRecordingClip && !clipSending,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Listen")
+                        }
+                    }
+
+                    // Explicit raw WAV Record Clip control (separate from STT Listen)
+                    if (isRecordingClip) {
+                        Button(
+                            onClick = onStopClipRecording,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Stop clip")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onStartClipRecording,
+                            enabled = !clipSending,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FiberManualRecord,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Rec")
                         }
                     }
 
@@ -1110,6 +1164,7 @@ private fun StandSideFeed(
                                     visual = visual,
                                     onLoadBitmap = onLoadVisualBitmap,
                                     onOpenFullscreen = onOpenFullscreenVisual,
+                                    onPlayAudioClip = onPlayAudioClip,
                                 )
                             }
                             if (block.audioClips.isNotEmpty()) {
@@ -1260,7 +1315,12 @@ private fun WatchBlocksColumn(
                         overflow = TextOverflow.Ellipsis,
                     )
                     block.visuals.forEach { v ->
-                        InlineVisualCard(v, onLoadVisualBitmap, onOpenFullscreenVisual)
+                        InlineVisualCard(
+                            visual = v,
+                            onLoadBitmap = onLoadVisualBitmap,
+                            onOpenFullscreen = onOpenFullscreenVisual,
+                            onPlayAudioClip = onPlayAudioClip,
+                        )
                     }
                     if (block.audioClips.isNotEmpty()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

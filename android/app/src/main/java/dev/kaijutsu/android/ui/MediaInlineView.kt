@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,6 +57,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import dev.kaijutsu.android.core.AudioMediaRedirectException
+import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileVisual
 
 private val ScorePaperColor = Color(0xFFFAF8F4)
@@ -71,6 +74,7 @@ fun InlineVisualCard(
     onLoadBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
     onOpenFullscreen: (MobileVisual) -> Unit,
     onOpenInStand: (() -> Unit)? = null,
+    onPlayAudioClip: ((MobileAudioRef) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -82,20 +86,51 @@ fun InlineVisualCard(
         }
         var bitmap by remember(visual, targetWidthPx) { mutableStateOf<Bitmap?>(null) }
         var error by remember(visual, targetWidthPx) { mutableStateOf<String?>(null) }
+        var detectedAudioMime by remember(visual, targetWidthPx) { mutableStateOf<String?>(null) }
         var loading by remember(visual, targetWidthPx) { mutableStateOf(true) }
 
         LaunchedEffect(visual, targetWidthPx) {
             loading = true
             error = null
+            detectedAudioMime = null
             val res = onLoadBitmap(visual, targetWidthPx)
             res.onSuccess { bmp ->
                 bitmap = bmp
                 error = null
             }.onFailure { err ->
                 bitmap = null
-                error = err.message ?: "Failed to load media"
+                if (err is AudioMediaRedirectException) {
+                    detectedAudioMime = err.mime
+                    error = null
+                } else {
+                    error = err.message ?: "Failed to load media"
+                }
             }
             loading = false
+        }
+
+        val audioHash = visual.hash
+        if (detectedAudioMime != null && !audioHash.isNullOrBlank()) {
+            val label = "Audio clip · ${audioHash.take(8)}"
+            AssistChip(
+                onClick = { onPlayAudioClip?.invoke(MobileAudioRef(hash = audioHash, label = label)) },
+                enabled = onPlayAudioClip != null,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                label = {
+                    Text(
+                        text = label,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+            )
+            return@BoxWithConstraints
         }
 
         val isPaper = visual.kind == "abc_score" || visual.kind == "svg"

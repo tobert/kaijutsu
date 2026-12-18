@@ -6719,6 +6719,7 @@ dependencies = [
  "rand 0.10.4",
  "resvg",
  "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "symphonia 0.5.5",

@@ -170,6 +170,18 @@ impl MobileTranscriptProjector {
     }
 
     pub fn project(&mut self, context_id: ContextId, blocks: &[BlockSnapshot]) -> Vec<MobileBlock> {
+        self.project_with_audio_classifier(context_id, blocks, |_| false)
+    }
+
+    /// Project transcript blocks while classifying `ContentType::Media` CAS
+    /// hashes that are already known to be audio (e.g. recorded clips or
+    /// cached WAV/OGG blobs) as playable audio chips instead of raster images.
+    pub fn project_with_audio_classifier(
+        &mut self,
+        context_id: ContextId,
+        blocks: &[BlockSnapshot],
+        is_audio_hash: impl Fn(&str) -> bool,
+    ) -> Vec<MobileBlock> {
         for block in blocks {
             self.collapsed
                 .entry(block.id)
@@ -214,8 +226,22 @@ impl MobileTranscriptProjector {
                 } else {
                     Vec::new()
                 };
-                let audio_clips = extract_audio_refs(block);
-                let visuals = extract_visuals(block);
+                let mut audio_clips = extract_audio_refs(block);
+                let mut visuals = extract_visuals(block);
+                if block.content_type == ContentType::Media
+                    && let Ok(hash) = kaijutsu_cas::ContentHash::from_str_checked(block.content.trim())
+                {
+                    let h = hash.into_inner();
+                    if is_audio_hash(&h) {
+                        visuals.retain(|v| !matches!(v, MobileVisual::CasImage { hash: vh, .. } if vh == &h));
+                        if !audio_clips.iter().any(|c| c.hash == h) {
+                            audio_clips.push(MobileAudioRef {
+                                label: format!("Audio clip · {}", &h[..8]),
+                                hash: h,
+                            });
+                        }
+                    }
+                }
                 MobileBlock {
                     id: block.id.to_key(),
                     role: role_label(block.role).to_string(),

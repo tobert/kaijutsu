@@ -23,8 +23,9 @@ use uuid::Uuid;
 
 use crate::audio::{
     AudioOutputEvent, MobileAudioController, MobileAudioStatus, MobileBeatSnapshot,
-    MobileStandTelemetry, spawn_monitor_loop,
+    MobileStandTelemetry, is_audio_magic, spawn_monitor_loop, validate_wav_clip,
 };
+use crate::media::{encode_media_audio_frame, encode_media_bytes_frame, encode_media_error_frame};
 use crate::projection::{
     FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
     MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
@@ -164,6 +165,18 @@ pub enum ReconcileOutcome {
     },
     /// Still unable to reach the kernel to verify.
     StillOffline { reason: String },
+}
+
+/// Result of explicitly uploading a locally recorded WAV audio clip into kernel
+/// CAS and attaching it as a multimodal `(Role::Asset, BlockKind::Text,
+/// ContentType::Media)` block in the active context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedAudioClip {
+    pub hash: String,
+    pub asset_block_id: String,
+    pub duration_ms: u64,
+    pub bytes: usize,
+    pub send_outcome: SendOutcome,
 }
 
 /// Result of a Quick `kj` command execution.
@@ -407,6 +420,137 @@ impl MobileSession {
             .block_on(async move { audio.resolve_cas_bytes(&hash).await })
     }
 
+    /// Fetch a CAS media object and encode a binary JNI frame:
+    /// - `MEDIA_FRAME_AUDIO` (`2`) if magic bytes identify WAV/OGG/FLAC/MP3 audio
+    ///   (also marks the hash as known audio for subsequent projections).
+    /// - `MEDIA_FRAME_BYTES` (`1`) for raster images (PNG/JPEG/WebP/GIF).
+    /// - `MEDIA_FRAME_ERROR` (`0`) on resolution failure.
+    pub fn fetch_cas_media_frame(&self, hash_str: &str) -> Vec<u8> {
+        match self.fetch_cas_bytes(hash_str) {
+            Ok(bytes) => {
+                if let Some(mime) = is_audio_magic(&bytes) {
+                    self.audio.mark_audio_hash(hash_str);
+                    encode_media_audio_frame(mime)
+                } else {
+                    encode_media_bytes_frame(&bytes)
+                }
+            }
+            Err(err) => encode_media_error_frame(&err),
+        }
+    }
+
+    /// Explicitly upload a locally recorded RIFF/WAVE clip into kernel CAS,
+    /// attach it as a `(Role::Asset, BlockKind::Text, ContentType::Media)` block
+    /// so multimodal models hydrate it as `audio/wav`, and submit an accompanying
+    /// user prompt (`caption`, or a concise `[Audio clip · X.Xs]` note) so the
+    /// character receives the clip on their next turn.
+    pub fn upload_audio_clip(
+        &self,
+        context_id_str: &str,
+        wav_bytes: &[u8],
+        caption: Option<&str>,
+    ) -> Result<UploadedAudioClip, String> {
+        let info = validate_wav_clip(wav_bytes)?;
+        let context_id = parse_context_id(context_id_str)?;
+
+        // Never silently upload into an archived/rotated context, and locate
+        // the operator root console so `kj cas put` (which requires `operator`)
+        // works even when targeting a companion/musician context like `astra`.
+        let contexts = self.rt.block_on(self.actor.list_contexts()).ok();
+        if let Some(ref ctxs) = contexts
+            && let Some((succ_id, succ_label)) = detect_rotation(ctxs, context_id)
+        {
+            let target = succ_label
+                .or_else(|| succ_id.map(|id| id.short()))
+                .unwrap_or_else(|| "successor".into());
+            return Err(format!(
+                "context rotated → {target}; switch to the live context before sending audio"
+            ));
+        }
+        let cas_exec_context_id = contexts
+            .as_ref()
+            .and_then(|ctxs| ctxs.iter().find(|c| c.is_root_console && !c.archived))
+            .map(|c| c.id)
+            .unwrap_or(context_id);
+        let principal_id = self
+            .ensure_principal()
+            .ok_or_else(|| "authenticated principal unknown".to_string())?;
+
+        // 1. Stage bounded WAV to `/tmp/kaijutsu-mobile-<uuid>.wav` over SFTP.
+        let audio = self.audio.clone();
+        let (staging_path, expected_hash) = self
+            .rt
+            .block_on(async move { audio.stage_wav_to_tmp(wav_bytes).await })?;
+
+        // 2. Ingest into kernel CAS as `audio/wav`, ALWAYS cleaning up `/tmp` afterwards.
+        let cas_res = self.rt.block_on(self.actor.execute_kj(
+            cas_exec_context_id,
+            vec!["cas".into(), "put".into(), staging_path.clone()],
+        ));
+        let audio_cleanup = self.audio.clone();
+        let cleanup_path = staging_path.clone();
+        self.rt
+            .block_on(async move { audio_cleanup.remove_tmp_file(&cleanup_path).await });
+
+        let cas_out = cas_res.map_err(|e| format!("kj cas put transport failed: {e}"))?;
+        if cas_out.exit_code != 0 {
+            let msg = if !cas_out.stderr.trim().is_empty() {
+                cas_out.stderr.trim().to_string()
+            } else {
+                cas_out.stdout.trim().to_string()
+            };
+            return Err(format!("kj cas put failed: {msg}"));
+        }
+        let server_hash_str = cas_out.stdout.trim().to_ascii_lowercase();
+        let expected_str = expected_hash.to_string();
+        if server_hash_str != expected_str {
+            return Err(format!(
+                "CAS hash mismatch after upload (expected {expected_str}, server returned {server_hash_str})"
+            ));
+        }
+
+        // 3. Populate local app-private CAS cache + audio hash index for instant replay.
+        let _ = self.audio.cache_local_blob(wav_bytes, "audio/wav");
+
+        // 4. Author the `(Role::Asset, BlockKind::Text, ContentType::Media)` block
+        //    over RPC (`authorBlock`, the sanctioned client write path) so
+        //    multimodal LLM hydration attaches it as `audio/wav` even in
+        //    contexts whose loadout omits `block_create`.
+        let mut req = kaijutsu_client::AuthorBlock::text(
+            context_id,
+            principal_id,
+            Role::Asset,
+            expected_str.clone(),
+        );
+        req.content_type = Some("audio/wav".to_string());
+        let asset_block_id = self
+            .rt
+            .block_on(self.actor.author_block(req))
+            .map_err(|e| format!("authorBlock audio asset failed: {e}"))?
+            .to_key();
+
+        // 5. Submit the accompanying user note so the character gets a turn
+        //    with the audio asset immediately preceding the user message.
+        let prompt_text = caption
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let secs = (info.duration_ms as f64) / 1000.0;
+                format!("[Audio clip · {secs:.1}s]")
+            });
+        let send_outcome =
+            self.send_message_with_source(context_id_str, &prompt_text, Some("android-audio"));
+
+        Ok(UploadedAudioClip {
+            hash: expected_str,
+            asset_block_id,
+            duration_ms: info.duration_ms,
+            bytes: info.byte_len,
+            send_outcome,
+        })
+    }
+
     /// Resume a suspended actor (or cancel cooldown) when Android foregrounds.
     pub fn resume(&self) -> Result<(), String> {
         self.rt
@@ -453,6 +597,7 @@ impl MobileSession {
             .block_on(self.actor.get_blocks_versioned(context_id, BlockQuery::All))
             .map_err(|e| e.to_string())?;
 
+        let audio_ctrl = &self.audio;
         let mut inner = self.inner.lock();
         if let Some(&prev_ver) = inner.cached_versions.get(&context_id)
             && version < prev_ver
@@ -462,7 +607,9 @@ impl MobileSession {
                 .projectors
                 .entry(context_id)
                 .or_default()
-                .project(context_id, &newer_blocks);
+                .project_with_audio_classifier(context_id, &newer_blocks, |h| {
+                    audio_ctrl.is_known_audio_hash(h)
+                });
             return Ok(MobileTranscriptSnapshot {
                 context_id: context_id.to_string(),
                 blocks: projected,
@@ -487,7 +634,9 @@ impl MobileSession {
             .projectors
             .entry(context_id)
             .or_default()
-            .project(context_id, &blocks);
+            .project_with_audio_classifier(context_id, &blocks, |h| {
+                audio_ctrl.is_known_audio_hash(h)
+            });
         inner.cached_blocks.insert(context_id, blocks);
 
         Ok(MobileTranscriptSnapshot {
@@ -514,7 +663,9 @@ impl MobileSession {
             .ok_or_else(|| "transcript not loaded for context".to_string())?;
         let projector = inner.projectors.entry(context_id).or_default();
         projector.toggle_fold(block_id, &blocks);
-        Ok(projector.project(context_id, &blocks))
+        Ok(projector.project_with_audio_classifier(context_id, &blocks, |h| {
+            self.audio.is_known_audio_hash(h)
+        }))
     }
 
     /// Explicitly submit a user message to `context_id` without touching the

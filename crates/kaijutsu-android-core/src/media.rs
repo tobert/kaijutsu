@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 pub const MEDIA_FRAME_ERROR: u8 = 0;
 /// Binary frame tag for raw encoded image bytes (PNG/JPEG/WebP/GIF).
 pub const MEDIA_FRAME_BYTES: u8 = 1;
+/// Binary frame tag indicating a CAS media object is audio (payload is UTF-8 MIME, e.g. `audio/wav`).
+pub const MEDIA_FRAME_AUDIO: u8 = 2;
 
 /// Safety clamp on rasterized output width/height in pixels.
 const MAX_RASTER_WIDTH: u32 = 2400;
@@ -216,6 +218,13 @@ pub fn encode_media_bytes_frame(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + bytes.len());
     out.push(MEDIA_FRAME_BYTES);
     out.extend_from_slice(bytes);
+    out
+}
+
+pub fn encode_media_audio_frame(mime: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + mime.len());
+    out.push(MEDIA_FRAME_AUDIO);
+    out.extend_from_slice(mime.as_bytes());
     out
 }
 

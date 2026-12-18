@@ -425,15 +425,43 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_fetchCasMedia
     handle: jlong,
     hash: JString,
 ) -> jbyteArray {
-    let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+    let frame = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
         let h = read_str(&mut env, hash)?;
         let session = session_arc(handle)?;
-        session.fetch_cas_bytes(&h)
+        Ok(session.fetch_cas_media_frame(&h))
     })) {
-        Ok(r) => r,
-        Err(_) => Err("native panic in fetchCasMedia".into()),
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(msg)) => encode_media_error_frame(&msg),
+        Err(_) => encode_media_error_frame("native panic in fetchCasMedia"),
     };
-    reply_media_bytes(&mut env, res)
+    match env.byte_array_from_slice(&frame) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadAudioClip(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    context_id: JString,
+    wav_bytes: jbyteArray,
+    caption: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let ctx = read_str(env, context_id)?;
+        let cap = read_str(env, caption)?;
+        let cap_opt = (!cap.trim().is_empty()).then_some(cap);
+        let jarr = unsafe { jni::objects::JByteArray::from_raw(wav_bytes) };
+        let bytes = env
+            .convert_byte_array(&jarr)
+            .map_err(|e| format!("failed to read WAV byte array: {e}"))?;
+        // Do not delete local ref owned by JVM caller.
+        let _ = jarr.into_raw();
+        let session = session_arc(handle)?;
+        session.upload_audio_clip(&ctx, &bytes, cap_opt.as_deref())
+    })
 }
 
 #[unsafe(no_mangle)]

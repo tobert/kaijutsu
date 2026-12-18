@@ -349,4 +349,69 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
     assert_eq!(tel.measured_latency_ms, 188);
     assert!(tel.beat_active);
     assert!(tel.cas_misses >= 1);
+
+    // 7. Record Clip upload: grant `operator` on the root console (matching
+    //    `assets/defaults/rc/person/create/S10-binding.kai`), then verify:
+    //    SFTP staging -> `kj cas put` -> `/tmp` cleanup ->
+    //    `(Role::Asset, BlockKind::Text, ContentType::Media)` block ->
+    //    transcript projection as audio chip (NOT CasImage) -> audio frame sniffing.
+    {
+        let mut binding = kaijutsu_kernel::mcp::ContextToolBinding::new();
+        binding.grant(kaijutsu_kernel::mcp::Capability::Operator);
+        kernel
+            .kernel_db
+            .lock()
+            .upsert_context_binding(root_id, &binding)
+            .expect("grant operator on root console");
+    }
+    let clip_wav = synth_mono_wav(16_000, &vec![4_000i16; 8_000]); // 0.5 s mono WAV
+    let uploaded = session
+        .upload_audio_clip(&root_id.to_string(), &clip_wav, Some("hummed riff"))
+        .expect("upload_audio_clip succeeds end-to-end");
+    assert_eq!(uploaded.duration_ms, 500);
+    assert_eq!(uploaded.bytes, clip_wav.len());
+    assert!(!uploaded.asset_block_id.is_empty());
+
+    // Kernel CAS holds the exact bytes with MIME `audio/wav`.
+    let cas_hash: kaijutsu_cas::ContentHash = uploaded.hash.parse().expect("valid 32-hex hash");
+    let record = kernel
+        .kernel
+        .cas()
+        .inspect(&cas_hash)
+        .expect("cas inspect")
+        .expect("cas object present");
+    assert_eq!(record.mime_type, "audio/wav");
+    assert_eq!(record.size_bytes as usize, clip_wav.len());
+
+    // Transcript projects the uploaded `ContentType::Media` block as an audio
+    // play chip rather than a broken raster image card.
+    let snap = session
+        .refresh_transcript(&root_id.to_string(), true)
+        .expect("refresh_transcript after clip upload");
+    let asset_block = snap
+        .blocks
+        .iter()
+        .find(|b| b.id == uploaded.asset_block_id)
+        .expect("uploaded asset block present in transcript");
+    assert!(
+        asset_block.audio_clips.iter().any(|c| c.hash == uploaded.hash),
+        "audio asset block must surface a playable audio chip: {:?}",
+        asset_block
+    );
+    assert!(
+        asset_block.visuals.is_empty(),
+        "audio asset block must NOT surface a CasImage visual: {:?}",
+        asset_block.visuals
+    );
+
+    // `fetch_cas_media_frame` identifies audio magic bytes as `MEDIA_FRAME_AUDIO`.
+    let media_frame = session.fetch_cas_media_frame(&uploaded.hash);
+    assert_eq!(media_frame.first().copied(), Some(kaijutsu_android_core::MEDIA_FRAME_AUDIO));
+    assert_eq!(&media_frame[1..], b"audio/wav");
+
+    // Replaying the uploaded clip succeeds straight from local CAS cache.
+    let replayed = session
+        .fetch_cas_audio(&uploaded.hash, Some("Hummed riff"))
+        .expect("replay uploaded clip");
+    assert!(matches!(replayed, AudioOutputEvent::PlayPcm { .. }));
 }

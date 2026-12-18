@@ -6,7 +6,7 @@
 //! enforces `docs/time.md` staleness/flush contracts, and decodes WAV/OGG media
 //! into normalized 48 kHz stereo `i16` PCM frames for Android's `AudioTrack`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,12 +17,17 @@ use kaijutsu_audio::{
     BeatRef, CLIP_MIME, Clip, CuePayload, LocalBeat, PREPARE_MIME, REF_STALE_MAX,
     RENDER_FLUSH_MIME, RefDisposition, RenderCue, StampAge, stamp_age,
 };
-use kaijutsu_cas::{CasConfig, ContentHash, FileStore};
+use kaijutsu_cas::{CasConfig, ContentHash, ContentStore, FileStore};
 use kaijutsu_client::{
     ActorHandle, CasResolver, KernelClockHandle, ResolveSource, ServerEvent, SftpClient, SftpError,
-    SshConfig,
+    SshClient, SshConfig,
 };
+use kaijutsu_types::SSH_SFTP_SUBSYSTEM;
 use parking_lot::{Condvar, Mutex};
+use russh_sftp::{
+    client::SftpSession,
+    protocol::{FileAttributes, OpenFlags},
+};
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -31,8 +36,16 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
+use uuid::Uuid;
+
+/// Hard upper bound on a single mobile recorded audio clip upload (4 MiB ≈ 125 s
+/// at 16 kHz mono 16-bit PCM).
+pub const MAX_CLIP_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+const SFTP_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const SFTP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Normalized output sample rate delivered to Android's `AudioTrack`.
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
@@ -523,6 +536,7 @@ pub struct MobileAudioController {
     condvar: Condvar,
     ssh_config: SshConfig,
     cas_cache_dir: PathBuf,
+    known_audio_hashes: Mutex<HashSet<String>>,
     resolver: Arc<AsyncMutex<Option<Arc<CasResolver<SftpClient>>>>>,
 }
 
@@ -550,6 +564,7 @@ impl MobileAudioController {
             condvar: Condvar::new(),
             ssh_config,
             cas_cache_dir,
+            known_audio_hashes: Mutex::new(HashSet::new()),
             resolver: Arc::new(AsyncMutex::new(None)),
         })
     }
@@ -834,17 +849,237 @@ impl MobileAudioController {
             pcm16_le: decoded.pcm16_le,
         })
     }
+
+    /// Record a CAS hash as audio so subsequent transcript projections emit an
+    /// audio playback chip instead of attempting image decoding.
+    pub fn mark_audio_hash(&self, hash: &str) {
+        self.known_audio_hashes
+            .lock()
+            .insert(hash.trim().to_ascii_lowercase());
+    }
+
+    /// Check whether a 32-hex CAS hash is known to hold audio (from our
+    /// in-memory set or by peeking the first 12 bytes in the local CAS cache).
+    pub fn is_known_audio_hash(&self, hash_str: &str) -> bool {
+        let lower = hash_str.trim().to_ascii_lowercase();
+        if self.known_audio_hashes.lock().contains(&lower) {
+            return true;
+        }
+        let Ok(hash) = ContentHash::from_str_checked(&lower) else {
+            return false;
+        };
+        let obj_path = match FileStore::read_only_at(&self.cas_cache_dir).path(&hash) {
+            Some(p) => p,
+            None => return false,
+        };
+        if let Ok(mut f) = std::fs::File::open(obj_path) {
+            use std::io::Read;
+            let mut hdr = [0u8; 12];
+            if let Ok(n) = f.read(&mut hdr)
+                && is_audio_magic(&hdr[..n]).is_some()
+            {
+                self.known_audio_hashes.lock().insert(lower);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Populate the local app-private CAS cache after an upload so tapping
+    /// Play on our own recorded clip is instant with zero extra SFTP fetch.
+    pub fn cache_local_blob(&self, bytes: &[u8], mime: &str) -> Result<ContentHash, String> {
+        let _ = std::fs::create_dir_all(&self.cas_cache_dir);
+        let store = FileStore::new(CasConfig {
+            base_path: self.cas_cache_dir.clone(),
+            store_metadata: false,
+            read_only: false,
+        });
+        let hash = store
+            .store(bytes, mime)
+            .map_err(|e| format!("local CAS cache store failed: {e}"))?;
+        if mime.starts_with("audio/") {
+            self.mark_audio_hash(&hash.to_string());
+        }
+        Ok(hash)
+    }
+
+    /// Stage bounded WAV bytes to `/tmp/kaijutsu-mobile-<uuid>.wav` over SFTP
+    /// with `0o600` permissions. Caller MUST remove the staging file after
+    /// `kj cas put` completes or fails.
+    pub async fn stage_wav_to_tmp(&self, wav_bytes: &[u8]) -> Result<(String, ContentHash), String> {
+        if wav_bytes.is_empty() || wav_bytes.len() > MAX_CLIP_UPLOAD_BYTES {
+            return Err(format!(
+                "audio clip must be 1..={MAX_CLIP_UPLOAD_BYTES} bytes (got {})",
+                wav_bytes.len()
+            ));
+        }
+        let hash = ContentHash::from_data(wav_bytes);
+        let staging_path = format!("/tmp/kaijutsu-mobile-{}.wav", Uuid::now_v7());
+        let ssh_config = self.ssh_config.clone();
+
+        tokio::time::timeout(SFTP_UPLOAD_TIMEOUT, async {
+            let mut ssh = SshClient::new(ssh_config);
+            let channel = ssh
+                .connect_subsystem(SSH_SFTP_SUBSYSTEM)
+                .await
+                .map_err(|e| format!("SFTP SSH connect failed: {e}"))?;
+            let session = SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|e| format!("SFTP session init failed: {e}"))?;
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some(0o600);
+            let mut file = session
+                .open_with_flags_and_attributes(
+                    &staging_path,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                    attrs,
+                )
+                .await
+                .map_err(|e| format!("SFTP open {staging_path} failed: {e}"))?;
+            for chunk in wav_bytes.chunks(SFTP_UPLOAD_CHUNK_BYTES) {
+                file.write_all(chunk)
+                    .await
+                    .map_err(|e| format!("SFTP write failed: {e}"))?;
+                file.flush()
+                    .await
+                    .map_err(|e| format!("SFTP flush failed: {e}"))?;
+            }
+            file.shutdown()
+                .await
+                .map_err(|e| format!("SFTP close failed: {e}"))?;
+            drop(file);
+            drop(session);
+            drop(ssh);
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| format!("audio clip upload timed out after {SFTP_UPLOAD_TIMEOUT:?}"))??;
+
+        Ok((staging_path, hash))
+    }
+
+    /// Best-effort removal of a staged `/tmp/kaijutsu-mobile-*.wav` file over SFTP.
+    pub async fn remove_tmp_file(&self, staging_path: &str) {
+        if !staging_path.starts_with("/tmp/kaijutsu-mobile-") || !staging_path.ends_with(".wav") {
+            return;
+        }
+        let ssh_config = self.ssh_config.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut ssh = SshClient::new(ssh_config);
+            let Ok(channel) = ssh.connect_subsystem(SSH_SFTP_SUBSYSTEM).await else {
+                return;
+            };
+            let Ok(session) = SftpSession::new(channel.into_stream()).await else {
+                return;
+            };
+            let _ = session.remove_file(staging_path).await;
+            drop(session);
+            drop(ssh);
+        })
+        .await;
+    }
+}
+
+/// Validated metadata extracted from a RIFF/WAVE clip before upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavClipInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub duration_ms: u64,
+    pub byte_len: usize,
+}
+
+/// Validate a RIFF/WAVE PCM clip and compute its duration before staging it
+/// to the kernel. Refuses empty, non-WAV, or oversized payloads loudly.
+pub fn validate_wav_clip(bytes: &[u8]) -> Result<WavClipInfo, String> {
+    if bytes.len() < 44 {
+        return Err(format!("WAV clip too small ({} bytes)", bytes.len()));
+    }
+    if bytes.len() > MAX_CLIP_UPLOAD_BYTES {
+        return Err(format!(
+            "WAV clip exceeds maximum size ({} > {MAX_CLIP_UPLOAD_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("payload is not a RIFF/WAVE audio file".into());
+    }
+
+    let mut pos = 12usize;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut bits_per_sample = 0u16;
+    let mut data_bytes = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(chunk_len).min(bytes.len());
+
+        if chunk_id == b"fmt " && body_end - body_start >= 16 {
+            let audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().unwrap());
+            if audio_fmt != 1 && audio_fmt != 3 {
+                return Err(format!("unsupported WAV format tag {audio_fmt} (expected PCM)"));
+            }
+            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().unwrap());
+            sample_rate = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
+            bits_per_sample =
+                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().unwrap());
+        } else if chunk_id == b"data" {
+            data_bytes = Some(body_end - body_start);
+            break;
+        }
+
+        // RIFF chunks are padded to an even byte boundary.
+        let padded = chunk_len + (chunk_len & 1);
+        pos = match body_start.checked_add(padded) {
+            Some(next) if next > pos => next,
+            _ => break,
+        };
+    }
+
+    if sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
+        return Err("WAV clip is missing a valid fmt chunk".into());
+    }
+    let data_len = data_bytes.ok_or_else(|| "WAV clip is missing a data chunk".to_string())?;
+    if data_len == 0 {
+        return Err("WAV clip has zero audio samples".into());
+    }
+    let bytes_per_sec =
+        (sample_rate as u64) * (channels as u64) * ((bits_per_sample as u64) / 8).max(1);
+    let duration_ms = ((data_len as u64) * 1000) / bytes_per_sec.max(1);
+
+    Ok(WavClipInfo {
+        sample_rate,
+        channels,
+        bits_per_sample,
+        duration_ms,
+        byte_len: bytes.len(),
+    })
+}
+
+/// Detect audio MIME type from magic bytes so untyped `ContentType::Media`
+/// blocks containing audio clips render as playable chips instead of failing
+/// raster image decoding.
+pub fn is_audio_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        Some("audio/wav")
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        Some("audio/ogg")
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        Some("audio/flac")
+    } else if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
+        Some("audio/mpeg")
+    } else {
+        None
+    }
 }
 
 /// Detect WAV/OGG MIME from magic bytes for untyped CAS hash fetches.
 pub fn sniff_audio_mime(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        "audio/wav"
-    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
-        "audio/ogg"
-    } else {
-        "audio/wav"
-    }
+    is_audio_magic(bytes).unwrap_or("audio/wav")
 }
 
 /// Spawn the background render-cue listener task on the session's Tokio runtime.
@@ -1216,5 +1451,21 @@ mod tests {
         );
         // Still deactivates after > 12 beats (~9 s).
         assert!(!slow.snapshot(t0 + Duration::from_secs(10)).active);
+    }
+
+    #[test]
+    fn validate_wav_clip_checks_header_duration_and_audio_magic() {
+        let wav = synth_mono_wav(16_000, &vec![1000i16; 16_000]);
+        let info = validate_wav_clip(&wav).expect("valid 1s 16kHz mono wav");
+        assert_eq!(info.sample_rate, 16_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.bits_per_sample, 16);
+        assert_eq!(info.duration_ms, 1_000);
+        assert_eq!(is_audio_magic(&wav), Some("audio/wav"));
+        assert_eq!(is_audio_magic(b"OggS\x00\x02"), Some("audio/ogg"));
+        assert_eq!(is_audio_magic(b"\x89PNG\r\n\x1a\nxxxx"), None);
+
+        assert!(validate_wav_clip(b"not a wav").is_err());
+        assert!(validate_wav_clip(&synth_mono_wav(16_000, &[])).is_err());
     }
 }

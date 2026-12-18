@@ -22,17 +22,19 @@ pub mod projection;
 pub mod session;
 
 pub use audio::{
-    AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM, MobileAudioStatus,
-    MobileBeatSnapshot, MobileStandTelemetry, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE,
-    compute_compensated_delay_ms, decode_audio_frame, decode_audio_to_pcm16, encode_audio_frame,
-    encode_error_frame,
+    AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM,
+    MAX_CLIP_UPLOAD_BYTES, MobileAudioStatus, MobileBeatSnapshot, MobileStandTelemetry,
+    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE, WavClipInfo, compute_compensated_delay_ms,
+    decode_audio_frame, decode_audio_to_pcm16, encode_audio_frame, encode_error_frame,
+    is_audio_magic, validate_wav_clip,
 };
 pub use draft::{DraftPhase, LocalDraft};
 pub use identity::{KeypairMaterial, fingerprint_from_openssh_private, generate_ed25519_keypair};
 pub use media::{
-    AbcLayoutManifest, AbcSystemMeta, MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR,
-    encode_media_bytes_frame, encode_media_error_frame, engrave_abc_to_svg, last_abc_engrave_ms,
-    measure_abc_systems, render_abc_system_png, render_abc_to_png, render_svg_to_png,
+    AbcLayoutManifest, AbcSystemMeta, MEDIA_FRAME_AUDIO, MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR,
+    encode_media_audio_frame, encode_media_bytes_frame, encode_media_error_frame,
+    engrave_abc_to_svg, last_abc_engrave_ms, measure_abc_systems, render_abc_system_png,
+    render_abc_to_png, render_svg_to_png,
 };
 pub use notify::{NOTIFY_PAYLOAD_VERSION, NotifyPayload, NotifyPriority, parse_notify_payload};
 pub use projection::{
@@ -42,5 +44,5 @@ pub use projection::{
 };
 pub use session::{
     FreshReply, MobileAskAction, MobileConnectConfig, MobileConnectionState, MobileKjResult,
-    MobileSession, MobileTranscriptSnapshot, ReconcileOutcome, SendOutcome,
+    MobileSession, MobileTranscriptSnapshot, ReconcileOutcome, SendOutcome, UploadedAudioClip,
 };

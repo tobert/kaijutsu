@@ -58,6 +58,7 @@ import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
+import dev.kaijutsu.android.speech.ClipCaptureState
 
 enum class RootTab { Chat, Stand, Contexts, Ledger }
 
@@ -93,6 +94,7 @@ fun KaijutsuApp(
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
+    clipState: ClipCaptureState = ClipCaptureState.Idle,
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -120,6 +122,11 @@ fun KaijutsuApp(
     onDraftTextChange: (String) -> Unit,
     onStartListening: () -> Unit,
     onFinishListening: () -> Unit,
+    onStartClipRecording: () -> Unit = {},
+    onStopClipRecording: () -> Unit = {},
+    onPlayClipPreview: () -> Unit = {},
+    onDiscardClip: () -> Unit = {},
+    onSendClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -177,6 +184,9 @@ fun KaijutsuApp(
             // Close mic cleanly before hiding composer so mic is never open invisibly.
             if (draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing) {
                 onFinishListening()
+            }
+            if (clipState is ClipCaptureState.Recording) {
+                onStopClipRecording()
             }
             immersiveReading = true
             lastBackPressMs = 0L
@@ -313,6 +323,7 @@ fun KaijutsuApp(
                         draftText = draftText,
                         partialText = partialText,
                         draftPhase = draftPhase,
+                        clipState = clipState,
                         speakerEnabled = speakerEnabled,
                         audioMonitorEnabled = audioMonitorEnabled,
                         isSpeaking = isSpeaking,
@@ -337,6 +348,11 @@ fun KaijutsuApp(
                         onDraftTextChange = onDraftTextChange,
                         onStartListening = onStartListening,
                         onFinishListening = onFinishListening,
+                        onStartClipRecording = onStartClipRecording,
+                        onStopClipRecording = onStopClipRecording,
+                        onPlayClipPreview = onPlayClipPreview,
+                        onDiscardClip = onDiscardClip,
+                        onSendClip = onSendClip,
                         onDiscardDraft = onDiscardDraft,
                         onSendDraft = onSendDraft,
                         onToggleSpeaker = onToggleSpeaker,
@@ -372,6 +388,7 @@ fun KaijutsuApp(
                             draftText = draftText,
                             partialText = partialText,
                             draftPhase = draftPhase,
+                            clipState = clipState,
                             detectedRotation = detectedRotation,
                             speakerEnabled = speakerEnabled,
                             isSpeaking = isSpeaking || isAudioPlaying,
@@ -384,6 +401,11 @@ fun KaijutsuApp(
                             onDraftTextChange = onDraftTextChange,
                             onStartListening = onStartListening,
                             onFinishListening = onFinishListening,
+                            onStartClipRecording = onStartClipRecording,
+                            onStopClipRecording = onStopClipRecording,
+                            onPlayClipPreview = onPlayClipPreview,
+                            onDiscardClip = onDiscardClip,
+                            onSendClip = onSendClip,
                             onDiscardDraft = onDiscardDraft,
                             onSendDraft = onSendDraft,
                             onReconcilePending = onReconcilePending,
@@ -410,6 +432,7 @@ fun KaijutsuApp(
                         draftText = draftText,
                         partialText = partialText,
                         draftPhase = draftPhase,
+                        clipState = clipState,
                         detectedRotation = detectedRotation,
                         speakerEnabled = speakerEnabled,
                         isSpeaking = isSpeaking || isAudioPlaying,
@@ -422,6 +445,11 @@ fun KaijutsuApp(
                         onDraftTextChange = onDraftTextChange,
                         onStartListening = onStartListening,
                         onFinishListening = onFinishListening,
+                        onStartClipRecording = onStartClipRecording,
+                        onStopClipRecording = onStopClipRecording,
+                        onPlayClipPreview = onPlayClipPreview,
+                        onDiscardClip = onDiscardClip,
+                        onSendClip = onSendClip,
                         onDiscardDraft = onDiscardDraft,
                         onSendDraft = onSendDraft,
                         onReconcilePending = onReconcilePending,

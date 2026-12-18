@@ -57,11 +57,14 @@ import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
+import dev.kaijutsu.android.speech.AudioClipRecorder
 import dev.kaijutsu.android.speech.AudioMonitorPlayer
+import dev.kaijutsu.android.speech.ClipCaptureState
 import dev.kaijutsu.android.speech.MlKitGenAiSpeechEngine
 import dev.kaijutsu.android.speech.OnDeviceSpeechEngine
 import dev.kaijutsu.android.speech.SpeechEvent
 import dev.kaijutsu.android.speech.SpeechPlayer
+import dev.kaijutsu.android.speech.WavClipCodec
 import dev.kaijutsu.android.ui.KaijutsuApp
 import dev.kaijutsu.android.ui.KaijutsuTheme
 import dev.kaijutsu.android.ui.RootTab
@@ -97,8 +100,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var profileStore: ServerProfileStore
     private lateinit var speechPlayer: SpeechPlayer
     private lateinit var audioMonitorPlayer: AudioMonitorPlayer
+    private val audioClipRecorder = AudioClipRecorder()
     private val mediaBitmapCache = MediaBitmapCache()
     private var speechEngine: OnDeviceSpeechEngine? = null
+    private var pendingMicAction: String? = null
     private var listenJob: Job? = null
     private var pollJob: Job? = null
     private var audioPollJob: Job? = null
@@ -156,7 +161,13 @@ class MainActivity : ComponentActivity() {
 
     private val requestMicPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) startListeningInternal()
+            val action = pendingMicAction
+            pendingMicAction = null
+            if (!granted) return@registerForActivityResult
+            when (action) {
+                "clip" -> startClipRecordingInternal()
+                else -> startListeningInternal()
+            }
         }
 
     private val requestNotificationPermission =
@@ -185,8 +196,9 @@ class MainActivity : ComponentActivity() {
     private val appLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
             isForegrounded.set(false)
-            // Invariant: mic always closes on backgrounding, preserving any partial draft visibly.
+            // Invariant: mic always closes on backgrounding, preserving any partial draft or staged clip visibly.
             closeMicPreservingDraft()
+            audioClipRecorder.stop()
             speechPlayer.stopImmediately()
             audioMonitorPlayer.stopImmediately()
             if (NativeBridge.isLoaded) {
@@ -291,6 +303,7 @@ class MainActivity : ComponentActivity() {
             val isSpeaking by speechPlayer.isSpeaking.collectAsState()
             val isAudioPlaying by audioMonitorPlayer.isPlaying.collectAsState()
             val hardwareMetrics by audioMonitorPlayer.hardwareMetrics.collectAsState()
+            val clipState by audioClipRecorder.state.collectAsState()
 
             KaijutsuTheme {
                 KaijutsuApp(
@@ -324,6 +337,7 @@ class MainActivity : ComponentActivity() {
                     draftText = draftText,
                     partialText = partialText,
                     draftPhase = draftPhase,
+                    clipState = clipState,
                     detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
@@ -368,6 +382,14 @@ class MainActivity : ComponentActivity() {
                     },
                     onStartListening = ::onRequestStartListening,
                     onFinishListening = ::closeMicPreservingDraft,
+                    onStartClipRecording = ::onRequestStartClipRecording,
+                    onStopClipRecording = { audioClipRecorder.stop() },
+                    onPlayClipPreview = ::playStagedClipPreview,
+                    onDiscardClip = {
+                        audioMonitorPlayer.stopImmediately()
+                        audioClipRecorder.discard()
+                    },
+                    onSendClip = ::sendStagedAudioClip,
                     onDiscardDraft = {
                         listenJob?.cancel()
                         listenJob = null
@@ -490,6 +512,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         // Close mic immediately on activity pause (no 700ms ProcessLifecycleOwner lag).
         closeMicPreservingDraft()
+        audioClipRecorder.stop()
         speechPlayer.stopImmediately()
         super.onPause()
     }
@@ -524,6 +547,7 @@ class MainActivity : ComponentActivity() {
         pollJob?.cancel()
         audioPollJob?.cancel()
         listenJob?.cancel()
+        audioClipRecorder.shutdown()
         speechEngine?.close()
         speechPlayer.shutdown()
         audioMonitorPlayer.shutdown()
@@ -559,6 +583,7 @@ class MainActivity : ComponentActivity() {
         // Close mic and stash any unsent draft under the previous context so
         // switching contexts never silently retargets a draft.
         closeMicPreservingDraft()
+        audioClipRecorder.stop()
         activeContextId?.let { prev -> saveContextDraft(prev, draftText) }
 
         activeContextId = newContextId
@@ -697,7 +722,93 @@ class MainActivity : ComponentActivity() {
         ) {
             startListeningInternal()
         } else {
+            pendingMicAction = "listen"
             requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun onRequestStartClipRecording() {
+        if (audioClipRecorder.state.value is ClipCaptureState.Sending) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startClipRecordingInternal()
+        } else {
+            pendingMicAction = "clip"
+            requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startClipRecordingInternal() {
+        if (audioClipRecorder.state.value is ClipCaptureState.Sending) return
+        // Invariant: stop speaker, audio monitor, and STT mic BEFORE opening AudioRecord.
+        closeMicPreservingDraft()
+        speechPlayer.stopImmediately()
+        audioMonitorPlayer.stopImmediately()
+        audioClipRecorder.start().onFailure { err ->
+            Toast.makeText(
+                this,
+                "Unable to start recording: ${err.message ?: "mic unavailable"}",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun playStagedClipPreview() {
+        val staged = audioClipRecorder.state.value as? ClipCaptureState.Staged ?: return
+        speechPlayer.stopImmediately()
+        audioMonitorPlayer.stopImmediately()
+        val frame = WavClipCodec.buildLocalPreviewFrame(staged.clip, "Local clip preview")
+        audioMonitorPlayer.enqueue(frame)
+    }
+
+    private fun sendStagedAudioClip() {
+        val staged = audioClipRecorder.state.value as? ClipCaptureState.Staged ?: return
+        val ctx = activeContextId
+        val handle = sessionHandle.get()
+        if (ctx.isNullOrBlank() || handle == 0L || !NativeBridge.isLoaded) {
+            Toast.makeText(this, "Connect to a server before sending clips", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clip = staged.clip
+        val caption = draftText.trim()
+        audioMonitorPlayer.stopImmediately()
+        audioClipRecorder.markSending(clip)
+        lifecycleScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.uploadAudioClip(handle, ctx, clip.wavBytes, caption)
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    audioClipRecorder.discard()
+                    if (caption.isNotEmpty() && activeContextId == ctx && draftText.trim() == caption) {
+                        draftText = ""
+                        partialText = ""
+                        draftWasDictated = false
+                        draftsByContext.remove(ctx)
+                        dictatedByContext.remove(ctx)
+                        draftPhase = DraftPhaseUi.Idle
+                    }
+                    refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
+                    val durLabel = WavClipCodec.formatDuration(clip.durationMs)
+                    Toast.makeText(this@MainActivity, "Sent audio clip ($durLabel)", Toast.LENGTH_SHORT).show()
+                } else {
+                    audioClipRecorder.restoreStaged(clip)
+                    val err = root?.get("error")?.jsonPrimitive?.content ?: "upload failed"
+                    Toast.makeText(this@MainActivity, "Clip upload failed: $err", Toast.LENGTH_LONG).show()
+                }
+            } catch (ce: CancellationException) {
+                audioClipRecorder.restoreStaged(clip)
+                throw ce
+            } catch (t: Throwable) {
+                audioClipRecorder.restoreStaged(clip)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Clip upload error: ${t.message ?: "unknown"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
@@ -709,7 +820,8 @@ class MainActivity : ComponentActivity() {
         ) {
             return
         }
-        // Invariant: stop speaker playback BEFORE opening the mic.
+        // Invariant: stop speaker playback and clip recorder BEFORE opening the STT mic.
+        audioClipRecorder.stop()
         speechPlayer.stopImmediately()
         audioMonitorPlayer.stopImmediately()
         val previousJob = listenJob
@@ -1047,7 +1159,12 @@ class MainActivity : ComponentActivity() {
             if (activeContextId == snap.contextId) {
                 blocks = snap.blocks
                 // Invariant: never start TTS while mic is open or app is backgrounded.
-                if (speakerEnabled && !resetBaseline && listenJob == null && isForegrounded.get()) {
+                if (speakerEnabled &&
+                    !resetBaseline &&
+                    listenJob == null &&
+                    audioClipRecorder.state.value !is ClipCaptureState.Recording &&
+                    isForegrounded.get()
+                ) {
                     snap.freshPublicReplies.forEach { reply ->
                         speechPlayer.speak(reply.blockId, reply.text)
                     }

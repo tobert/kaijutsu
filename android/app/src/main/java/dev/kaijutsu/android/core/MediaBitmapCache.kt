@@ -16,12 +16,21 @@ import java.security.MessageDigest
  */
 sealed class MediaFrame {
     data class Bytes(val data: ByteArray) : MediaFrame()
+    data class Audio(val mime: String) : MediaFrame()
     data class Error(val message: String) : MediaFrame()
 }
+
+/**
+ * Thrown by [MediaBitmapCache.loadVisual] when a `ContentType::Media` CAS hash
+ * resolves to an audio blob (e.g. `audio/wav`) rather than a raster image, so
+ * the card can switch seamlessly to an audio playback chip.
+ */
+class AudioMediaRedirectException(val mime: String) : Exception("Audio clip ($mime)")
 
 object MediaFrameParser {
     const val TAG_ERROR: Byte = 0
     const val TAG_BYTES: Byte = 1
+    const val TAG_AUDIO: Byte = 2
 
     fun parse(bytes: ByteArray): MediaFrame {
         if (bytes.isEmpty()) return MediaFrame.Error("empty media frame")
@@ -32,6 +41,14 @@ object MediaFrameParser {
                 } else {
                     MediaFrame.Bytes(bytes.copyOfRange(1, bytes.size))
                 }
+            }
+            TAG_AUDIO -> {
+                val mime = if (bytes.size > 1) {
+                    String(bytes, 1, bytes.size - 1, Charsets.UTF_8)
+                } else {
+                    "audio/wav"
+                }
+                MediaFrame.Audio(mime)
             }
             TAG_ERROR -> {
                 val msg = if (bytes.size > 1) {
@@ -108,6 +125,7 @@ class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
 
             when (val parsed = MediaFrameParser.parse(rawFrame)) {
                 is MediaFrame.Error -> Result.failure(IllegalStateException(parsed.message))
+                is MediaFrame.Audio -> Result.failure(AudioMediaRedirectException(parsed.mime))
                 is MediaFrame.Bytes -> {
                     val bmp = BitmapFactory.decodeByteArray(parsed.data, 0, parsed.data.size)
                         ?: return@withContext Result.failure(
@@ -166,6 +184,7 @@ class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
             val rawFrame = NativeBridge.renderAbcSystemPng(abcSource, systemIndex, bucketWidth, clampedScale)
             when (val parsed = MediaFrameParser.parse(rawFrame)) {
                 is MediaFrame.Error -> Result.failure(IllegalStateException(parsed.message))
+                is MediaFrame.Audio -> Result.failure(AudioMediaRedirectException(parsed.mime))
                 is MediaFrame.Bytes -> {
                     val bmp = BitmapFactory.decodeByteArray(parsed.data, 0, parsed.data.size)
                         ?: return@withContext Result.failure(

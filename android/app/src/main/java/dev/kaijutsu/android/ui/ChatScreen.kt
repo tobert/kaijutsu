@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -73,6 +74,7 @@ import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileSpan
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
+import dev.kaijutsu.android.speech.ClipCaptureState
 
 /**
  * Primary "Within earshot" Chat & Speech screen.
@@ -93,6 +95,7 @@ fun ChatScreen(
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
+    clipState: ClipCaptureState = ClipCaptureState.Idle,
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -105,6 +108,11 @@ fun ChatScreen(
     onDraftTextChange: (String) -> Unit,
     onStartListening: () -> Unit,
     onFinishListening: () -> Unit,
+    onStartClipRecording: () -> Unit = {},
+    onStopClipRecording: () -> Unit = {},
+    onPlayClipPreview: () -> Unit = {},
+    onDiscardClip: () -> Unit = {},
+    onSendClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -423,6 +431,18 @@ fun ChatScreen(
                 )
             }
 
+            // Explicit Record Clip strip (recording meter or local staged preview/send).
+            if (clipState !is ClipCaptureState.Idle) {
+                AudioClipStrip(
+                    clipState = clipState,
+                    hasCaption = draftText.isNotBlank(),
+                    onStopRecording = onStopClipRecording,
+                    onPlayPreview = onPlayClipPreview,
+                    onDiscardClip = onDiscardClip,
+                    onSendClip = onSendClip,
+                )
+            }
+
             // Provisional partial words render in place without scrolling transcript.
             if (partialText.isNotBlank()) {
                 Text(
@@ -441,10 +461,12 @@ fun ChatScreen(
                 maxLines = 5,
             )
 
-            // Large, flat-on-piano reachable controls: Discard | Listen/Finish | Send.
+            // Large, flat-on-piano reachable controls: Discard | Listen | Rec | Send.
             // On compact phones, drop button text so icons stay crisp on one row without wrapping.
             val canDiscard = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening
             val isListening = draftPhase is DraftPhaseUi.Listening
+            val isRecordingClip = clipState is ClipCaptureState.Recording
+            val clipSending = clipState is ClipCaptureState.Sending
             val canSend = draftText.isNotBlank() &&
                 draftPhase !is DraftPhaseUi.Sending &&
                 draftPhase !is DraftPhaseUi.DestinationRotated &&
@@ -495,6 +517,7 @@ fun ChatScreen(
                     } else {
                         FilledTonalButton(
                             onClick = onStartListening,
+                            enabled = !isRecordingClip && !clipSending,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp),
@@ -503,6 +526,42 @@ fun ChatScreen(
                             if (showButtonLabels) {
                                 Spacer(Modifier.width(6.dp))
                                 Text("Listen", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+
+                    // Explicit Record Clip control (separate from STT Listen).
+                    if (isRecordingClip) {
+                        Button(
+                            onClick = onStopClipRecording,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                            ),
+                            modifier = Modifier.height(48.dp),
+                            contentPadding = PaddingValues(horizontal = if (showButtonLabels) 14.dp else 12.dp),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Stop recording clip")
+                            if (showButtonLabels) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("Stop clip", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onStartClipRecording,
+                            enabled = !clipSending,
+                            modifier = Modifier.height(48.dp),
+                            contentPadding = PaddingValues(horizontal = if (showButtonLabels) 14.dp else 12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FiberManualRecord,
+                                contentDescription = if (showButtonLabels) null else "Record audio clip",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            if (showButtonLabels) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("Rec", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -648,6 +707,7 @@ private fun TranscriptBlockCard(
                             } else {
                                 null
                             },
+                            onPlayAudioClip = onPlayAudioClip,
                         )
                     }
                 }
