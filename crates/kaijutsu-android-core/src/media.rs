@@ -72,9 +72,16 @@ pub struct AbcLayoutManifest {
     /// Available voices in the score (empty or length 1 for single-voice scores).
     #[serde(default)]
     pub voices: Vec<AbcVoiceMeta>,
-    /// Active voice ID when filtered to one part; `None` for full score.
+    /// Active voice ID when filtered to one part; `None` for full score or when
+    /// the requested voice is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_voice: Option<String>,
+    /// Set when the caller requested a specific voice ID that is absent from
+    /// this chart. In that case `systems` is empty — the stand must warn the
+    /// musician and let them choose explicitly rather than silently
+    /// substituting a different part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_voice: Option<String>,
 }
 
 struct CachedSystemSvg {
@@ -139,12 +146,21 @@ fn extract_tune_voices(tune: &kaijutsu_abc::Tune) -> Vec<AbcVoiceMeta> {
     out
 }
 
+enum VoiceFilterResult {
+    /// No voice filter requested — engrave the full score.
+    FullScore(kaijutsu_abc::Tune),
+    /// Requested voice matched — engrave only that voice.
+    Matched(kaijutsu_abc::Tune, String),
+    /// Requested voice is absent from this tune — never substitute silently.
+    Missing(String),
+}
+
 fn filter_tune_to_voice(
     tune: &kaijutsu_abc::Tune,
     voice_filter: Option<&str>,
-) -> (kaijutsu_abc::Tune, Option<String>) {
+) -> VoiceFilterResult {
     let Some(req) = voice_filter.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (tune.clone(), None);
+        return VoiceFilterResult::FullScore(tune.clone());
     };
     let matched = tune.voices.iter().enumerate().find(|(idx, v)| {
         let vid = v
@@ -171,9 +187,7 @@ fn filter_tune_to_voice(
             .is_some_and(|n| n.trim().eq_ignore_ascii_case(req))
     });
     let Some((idx, voice)) = matched else {
-        // Requested voice not in this score (e.g. switched to a single-voice chart):
-        // fall back cleanly to the full score rather than rendering blank.
-        return (tune.clone(), None);
+        return VoiceFilterResult::Missing(req.to_string());
     };
     let resolved_id = voice
         .id
@@ -185,7 +199,7 @@ fn filter_tune_to_voice(
     let mut filtered = tune.clone();
     // Keep `header.voice_defs` intact so clef=bass / transpose= attributes stay honored.
     filtered.voices = vec![voice.clone()];
-    (filtered, Some(resolved_id))
+    VoiceFilterResult::Matched(filtered, resolved_id)
 }
 
 fn get_or_build_abc_layout(
@@ -249,11 +263,23 @@ fn get_or_build_abc_layout(
 
     let mut systems = Vec::new();
     let mut active_voice: Option<String> = None;
+    let mut missing_voice: Option<String> = None;
     for (tune_index, tune) in parsed.value.iter().enumerate() {
-        let (engraved_tune, matched_voice) = filter_tune_to_voice(tune, norm_filter);
-        if tune_index == 0 {
-            active_voice = matched_voice;
-        }
+        let engraved_tune = match filter_tune_to_voice(tune, norm_filter) {
+            VoiceFilterResult::FullScore(t) => t,
+            VoiceFilterResult::Matched(t, resolved) => {
+                if active_voice.is_none() {
+                    active_voice = Some(resolved);
+                }
+                t
+            }
+            VoiceFilterResult::Missing(req) => {
+                if missing_voice.is_none() {
+                    missing_voice = Some(req);
+                }
+                continue;
+            }
+        };
         for elems in engrave_systems(&engraved_tune, &opts, svg_width) {
             if elems.is_empty() {
                 continue;
@@ -279,7 +305,12 @@ fn get_or_build_abc_layout(
         }
     }
 
-    if systems.is_empty() {
+    if active_voice.is_some() {
+        // At least one tune matched the requested voice.
+        missing_voice = None;
+    }
+
+    if systems.is_empty() && missing_voice.is_none() {
         return Err("ABC tune engraved 0 visible systems".into());
     }
 
@@ -290,6 +321,7 @@ fn get_or_build_abc_layout(
         systems: systems.iter().map(|s| s.meta.clone()).collect(),
         voices,
         active_voice,
+        missing_voice,
     };
     let built = Arc::new(CachedAbcLayout { manifest, systems });
     LAST_ABC_ENGRAVE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -630,8 +662,12 @@ K:Bb
         let png2 = render_abc_system_png_for_voice(duet, 0, 960, 105, Some("2")).expect("render part 2");
         assert_eq!(&png2[0..8], b"\x89PNG\r\n\x1a\n");
 
-        // Unknown voice gracefully falls back to full score without erroring.
-        let fallback = measure_abc_systems_for_voice(duet, 960, 105, Some("Tuba")).expect("fallback");
-        assert_eq!(fallback.active_voice, None);
+        // Missing requested voice must NOT silently substitute another part or full score.
+        let missing = measure_abc_systems_for_voice(duet, 960, 105, Some("Tuba")).expect("missing voice manifest");
+        assert_eq!(missing.active_voice, None);
+        assert_eq!(missing.missing_voice.as_deref(), Some("Tuba"));
+        assert_eq!(missing.system_count, 0);
+        assert!(missing.systems.is_empty());
+        assert_eq!(missing.voices.len(), 2);
     }
 }

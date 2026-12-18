@@ -906,10 +906,11 @@ class MainActivity : ComponentActivity() {
                     }
                     refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
                     val durLabel = WavClipCodec.formatDuration(clip.durationMs)
+                    val hashShort = root["hash"]?.jsonPrimitive?.content?.take(8).orEmpty()
                     val toastMsg = if (triggerTurn) {
                         "Sent audio clip ($durLabel)"
                     } else {
-                        "Saved audio clip ($durLabel) to ${activeContextLabel.ifBlank { "context" }}"
+                        "Saved audio ($durLabel) to kernel CAS${if (hashShort.isNotEmpty()) " · $hashShort" else ""} (not shared)"
                     }
                     Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
                 } else {
@@ -970,10 +971,11 @@ class MainActivity : ComponentActivity() {
                         draftPhase = DraftPhaseUi.Idle
                     }
                     refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
+                    val hashShort = root["hash"]?.jsonPrimitive?.content?.take(8).orEmpty()
                     val toastMsg = if (triggerTurn) {
                         "Sent MIDI clip (${clip.noteCount} notes)"
                     } else {
-                        "Saved MIDI clip (${clip.noteCount} notes) to ${activeContextLabel.ifBlank { "context" }}"
+                        "Saved MIDI (${clip.noteCount} notes) to kernel CAS${if (hashShort.isNotEmpty()) " · $hashShort" else ""} (not shared)"
                     }
                     Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
                 } else {

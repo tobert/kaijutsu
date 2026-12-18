@@ -120,8 +120,9 @@ fun MidiClipStrip(
                     tint = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier.size(16.dp),
                 )
+                val gapLabel = if (clip.hasGaps) " · ${clip.gaps.size} gap" else ""
                 Text(
-                    text = "MIDI · $dur · ${clip.noteCount}n$susLabel",
+                    text = "MIDI · $dur · ${clip.noteCount}n$susLabel$gapLabel",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -240,6 +241,17 @@ private fun MidiPianoRollCanvas(
                     topLeft = Offset(x0, y.coerceIn(1f, rollH - noteH)),
                     size = Size(w, noteH),
                     cornerRadius = CornerRadius(2f, 2f),
+                )
+            }
+
+            // Explicit discontinuity gap markers (e.g. USB unplug/reconnect).
+            for (gap in clip.gaps) {
+                val gx = ((gap.timeMs / durF) * size.width).coerceIn(1f, size.width - 1f)
+                drawLine(
+                    color = SustainRibbon,
+                    start = Offset(gx, 0f),
+                    end = Offset(gx, size.height),
+                    strokeWidth = 2f,
                 )
             }
 

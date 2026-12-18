@@ -442,14 +442,17 @@ impl MobileSession {
         }
     }
 
-    /// Explicitly upload a locally recorded RIFF/WAVE clip into kernel CAS and
-    /// attach it as a `(Role::Asset, BlockKind::Text, ContentType::Media)` block
-    /// so multimodal models can hydrate it as `audio/wav`.
+    /// Explicitly upload a locally recorded RIFF/WAVE clip into kernel CAS.
     ///
-    /// When `trigger_turn` is `true` (**Send**), also submits an accompanying
-    /// user prompt (`caption`, or a concise `[Audio clip · X.Xs]` note) so the
-    /// character receives the clip on their next turn. When `false` (**Save**),
-    /// saves the clip to kernel CAS + context log without starting inference.
+    /// When `trigger_turn` is `true` (**Send**), also authors a `(Role::Asset,
+    /// BlockKind::Text, ContentType::Media)` block in the target context and
+    /// submits the accompanying user prompt (`caption`, or a concise
+    /// `[Audio clip · X.Xs]` note) so multimodal models hydrate it as `audio/wav`.
+    ///
+    /// When `trigger_turn` is `false` (**Save**), stores the clip durably in
+    /// kernel CAS and local cache WITHOUT authoring any block into the target
+    /// conversation context — guaranteeing a saved clip can never leak into
+    /// later model hydration.
     pub fn upload_audio_clip(
         &self,
         context_id_str: &str,
@@ -519,26 +522,25 @@ impl MobileSession {
         // 3. Populate local app-private CAS cache + audio hash index for instant replay.
         let _ = self.audio.cache_local_blob(wav_bytes, "audio/wav");
 
-        // 4. Author the `(Role::Asset, BlockKind::Text, ContentType::Media)` block
-        //    over RPC (`authorBlock`, the sanctioned client write path) so
-        //    multimodal LLM hydration attaches it as `audio/wav` even in
-        //    contexts whose loadout omits `block_create`.
-        let mut req = kaijutsu_client::AuthorBlock::text(
-            context_id,
-            principal_id,
-            Role::Asset,
-            expected_str.clone(),
-        );
-        req.content_type = Some("audio/wav".to_string());
-        let asset_block_id = self
-            .rt
-            .block_on(self.actor.author_block(req))
-            .map_err(|e| format!("authorBlock audio asset failed: {e}"))?
-            .to_key();
+        // 4. Only attach to the target conversation context and start a turn on
+        //    explicit **Send** (`trigger_turn == true`). On **Save**
+        //    (`trigger_turn == false`), keeping the clip in kernel CAS without
+        //    authoring a `Role::Asset` block in `context_id` guarantees it can
+        //    never be hydrated into a later model request on that context.
+        let (asset_block_id, send_outcome) = if trigger_turn {
+            let mut req = kaijutsu_client::AuthorBlock::text(
+                context_id,
+                principal_id,
+                Role::Asset,
+                expected_str.clone(),
+            );
+            req.content_type = Some("audio/wav".to_string());
+            let block_id = self
+                .rt
+                .block_on(self.actor.author_block(req))
+                .map_err(|e| format!("authorBlock audio asset failed: {e}"))?
+                .to_key();
 
-        // 5. Optionally submit the accompanying user note so the character gets
-        //    a turn with the audio asset immediately preceding the user message.
-        let send_outcome = if trigger_turn {
             let prompt_text = caption
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -547,13 +549,14 @@ impl MobileSession {
                     let secs = (info.duration_ms as f64) / 1000.0;
                     format!("[Audio clip · {secs:.1}s]")
                 });
-            Some(self.send_message_with_source(
+            let outcome = self.send_message_with_source(
                 context_id_str,
                 &prompt_text,
                 Some("android-audio"),
-            ))
+            );
+            (block_id, Some(outcome))
         } else {
-            None
+            (String::new(), None)
         };
 
         Ok(UploadedAudioClip {
@@ -566,13 +569,17 @@ impl MobileSession {
     }
 
     /// Explicitly upload a locally captured Standard MIDI File (`.mid`, `MThd`)
-    /// into kernel CAS and attach it as a `(Role::Asset, BlockKind::Text,
-    /// ContentType::Media)` block in the active context.
+    /// into kernel CAS.
     ///
-    /// When `trigger_turn` is `true` (**Send**), submits `summary_prompt` (e.g.
-    /// optional user caption + readable MIDI note/sustain summary) with
-    /// `input_source = "android-midi"`. When `false` (**Save**), saves to kernel
-    /// CAS + context log without starting a model turn.
+    /// When `trigger_turn` is `true` (**Send**), authors the `(Role::Asset,
+    /// BlockKind::Text, ContentType::Media)` block in the target context and
+    /// submits `summary_prompt` (optional caption + derived note/pedal summary)
+    /// with `input_source = "android-midi"`.
+    ///
+    /// When `trigger_turn` is `false` (**Save**), stores the `.mid` durably in
+    /// kernel CAS and local cache WITHOUT authoring any block into the target
+    /// conversation context — guaranteeing a saved MIDI clip can never leak
+    /// into later model hydration.
     pub fn upload_midi_clip(
         &self,
         context_id_str: &str,
@@ -645,22 +652,24 @@ impl MobileSession {
         // 3. Cache locally so transcript projection recognizes the hash cleanly.
         let _ = self.audio.cache_local_blob(midi_bytes, "audio/midi");
 
-        // 4. Author `(Role::Asset, BlockKind::Text, ContentType::Media)` via RPC.
-        let mut req = kaijutsu_client::AuthorBlock::text(
-            context_id,
-            principal_id,
-            Role::Asset,
-            expected_str.clone(),
-        );
-        req.content_type = Some("audio/midi".to_string());
-        let asset_block_id = self
-            .rt
-            .block_on(self.actor.author_block(req))
-            .map_err(|e| format!("authorBlock MIDI asset failed: {e}"))?
-            .to_key();
+        // 4. Only author into the target conversation context and send the
+        //    derived summary on explicit **Send** (`trigger_turn == true`).
+        //    On **Save** (`trigger_turn == false`), keeping the SMF purely in
+        //    kernel CAS ensures it never leaks into later model hydration.
+        let (asset_block_id, send_outcome) = if trigger_turn {
+            let mut req = kaijutsu_client::AuthorBlock::text(
+                context_id,
+                principal_id,
+                Role::Asset,
+                expected_str.clone(),
+            );
+            req.content_type = Some("audio/midi".to_string());
+            let block_id = self
+                .rt
+                .block_on(self.actor.author_block(req))
+                .map_err(|e| format!("authorBlock MIDI asset failed: {e}"))?
+                .to_key();
 
-        // 5. Optionally submit the user prompt + readable note summary (`Send`).
-        let send_outcome = if trigger_turn {
             let prompt_text = summary_prompt
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -669,13 +678,14 @@ impl MobileSession {
                     let secs = (duration_ms as f64) / 1000.0;
                     format!("[MIDI clip · {secs:.1}s]")
                 });
-            Some(self.send_message_with_source(
+            let outcome = self.send_message_with_source(
                 context_id_str,
                 &prompt_text,
                 Some("android-midi"),
-            ))
+            );
+            (block_id, Some(outcome))
         } else {
-            None
+            (String::new(), None)
         };
 
         Ok(UploadedAudioClip {

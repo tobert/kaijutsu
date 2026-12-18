@@ -50,6 +50,7 @@ data class AbcLayoutManifest(
     val systems: List<AbcSystemMeta> = emptyList(),
     val voices: List<AbcVoiceMeta> = emptyList(),
     @SerialName("active_voice") val activeVoice: String? = null,
+    @SerialName("missing_voice") val missingVoice: String? = null,
 )
 
 @Serializable

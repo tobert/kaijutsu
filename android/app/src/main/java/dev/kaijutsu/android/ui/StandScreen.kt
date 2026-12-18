@@ -1102,7 +1102,7 @@ private fun MusicStandCanvas(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (m.voices.size >= 2) {
+                                if (m.voices.size >= 2 || m.missingVoice != null) {
                                     var partMenuOpen by remember { mutableStateOf(false) }
                                     val activeVoiceMeta = m.activeVoice?.let { id ->
                                         m.voices.firstOrNull { it.id.equals(id, ignoreCase = true) }
@@ -1111,15 +1111,23 @@ private fun MusicStandCanvas(
                                         Surface(
                                             onClick = { partMenuOpen = true },
                                             shape = RoundedCornerShape(10.dp),
-                                            color = if (activeVoiceMeta != null) StandInk else StandPaperBar,
+                                            color = when {
+                                                m.missingVoice != null -> MaterialTheme.colorScheme.errorContainer
+                                                activeVoiceMeta != null -> StandInk
+                                                else -> StandPaperBar
+                                            },
                                         ) {
                                             Text(
-                                                text = if (activeVoiceMeta != null) {
-                                                    "Part: ${activeVoiceMeta.label}"
-                                                } else {
-                                                    "Part: Full Score (${m.voices.size})"
+                                                text = when {
+                                                    m.missingVoice != null -> "Part '${m.missingVoice}' missing"
+                                                    activeVoiceMeta != null -> "Part: ${activeVoiceMeta.label}"
+                                                    else -> "Part: Full Score (${m.voices.size})"
                                                 },
-                                                color = if (activeVoiceMeta != null) Color.White else StandInk,
+                                                color = when {
+                                                    m.missingVoice != null -> MaterialTheme.colorScheme.onErrorContainer
+                                                    activeVoiceMeta != null -> Color.White
+                                                    else -> StandInk
+                                                },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1,
@@ -1131,7 +1139,15 @@ private fun MusicStandCanvas(
                                             onDismissRequest = { partMenuOpen = false },
                                         ) {
                                             DropdownMenuItem(
-                                                text = { Text("Full Score (All ${m.voices.size} parts)") },
+                                                text = {
+                                                    Text(
+                                                        if (m.voices.size >= 2) {
+                                                            "Full Score (All ${m.voices.size} parts)"
+                                                        } else {
+                                                            "Full Score"
+                                                        },
+                                                    )
+                                                },
                                                 onClick = {
                                                     partMenuOpen = false
                                                     onSelectVoice(null)
@@ -1149,7 +1165,7 @@ private fun MusicStandCanvas(
                                         }
                                     }
                                 }
-                                if (pageTurnMode && pages.isNotEmpty()) {
+                                if (m.missingVoice == null && pageTurnMode && pages.isNotEmpty()) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         IconButton(
                                             onClick = { onPageChange(currentPage - 1) },
@@ -1175,7 +1191,51 @@ private fun MusicStandCanvas(
                                 }
                             }
 
-                            if (pageTurnMode && pages.isNotEmpty()) {
+                            if (m.missingVoice != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(20.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        tonalElevation = 2.dp,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(20.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Text(
+                                                text = "Part '${m.missingVoice}' is not in this chart",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            Text(
+                                                text = "This stand stays paused rather than silently substituting a different part. Choose an available part or switch to Full Score:",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                m.voices.forEach { voice ->
+                                                    Button(onClick = { onSelectVoice(voice.id) }) {
+                                                        Text("${voice.label} (V:${voice.id})")
+                                                    }
+                                                }
+                                                OutlinedButton(onClick = { onSelectVoice(null) }) {
+                                                    Text("View Full Score")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (pageTurnMode && pages.isNotEmpty()) {
                                 val safePage = currentPage.coerceIn(0, pages.lastIndex)
                                 val visibleRange = pages[safePage]
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {

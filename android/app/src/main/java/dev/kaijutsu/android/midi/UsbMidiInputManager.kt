@@ -124,7 +124,7 @@ class UsbMidiInputManager(private val context: Context) {
         if (!started) return
         started = false
         runCatching { midiManager?.unregisterDeviceCallback(deviceCallback) }
-        closeOpenDevice()
+        closeOpenDevice(recordDisconnectGap = false)
         history.clear()
         _state.value = MidiMonitorState(supported = _state.value.supported)
     }
@@ -210,7 +210,8 @@ class UsbMidiInputManager(private val context: Context) {
         )
     }
 
-    private fun closeOpenDevice() {
+    private fun closeOpenDevice(recordDisconnectGap: Boolean = true) {
+        val wasOpen = openPort != null || openDevice != null
         runCatching { openPort?.disconnect(receiver) }
         runCatching { openPort?.close() }
         runCatching { openDevice?.close() }
@@ -219,6 +220,9 @@ class UsbMidiInputManager(private val context: Context) {
         openDeviceId = null
         openDeviceName = null
         runningStatus = 0
+        if (wasOpen && recordDisconnectGap) {
+            history.recordGap(SystemClock.elapsedRealtime(), "usb disconnected")
+        }
         _state.value = _state.value.copy(
             connectedDeviceName = null,
             sustainDown = false,

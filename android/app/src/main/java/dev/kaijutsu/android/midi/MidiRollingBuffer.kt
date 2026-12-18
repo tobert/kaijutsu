@@ -24,6 +24,10 @@ data class MidiNoteSpan(
     val startMs: Long,
     val endMs: Long,
     val channel: Int,
+    /** True when the note was already held before the clip start boundary. */
+    val heldFromStart: Boolean = false,
+    /** True when the note was still held at a gap or clip end boundary and closed synthetically. */
+    val clippedAtEnd: Boolean = false,
 )
 
 /** One sustain-pedal-down region (CC 64 >= 64) for the piano-roll sustain ribbon. */
@@ -31,6 +35,12 @@ data class MidiSustainSpan(
     val startMs: Long,
     val endMs: Long,
     val maxValue: Int,
+)
+
+/** Explicit discontinuity marker (e.g. USB disconnect/reconnect) inside a clip. */
+data class MidiGapMarker(
+    val timeMs: Long,
+    val reason: String,
 )
 
 /**
@@ -43,11 +53,13 @@ class CapturedMidiClip(
     val durationMs: Long,
     val notes: List<MidiNoteSpan>,
     val sustainSpans: List<MidiSustainSpan>,
+    val gaps: List<MidiGapMarker> = emptyList(),
     val smfBytes: ByteArray,
     val summaryPrompt: String,
 ) {
     val noteCount: Int get() = notes.size
     val usedSustain: Boolean get() = sustainSpans.isNotEmpty()
+    val hasGaps: Boolean get() = gaps.isNotEmpty()
     val sizeBytes: Int get() = smfBytes.size
 }
 
@@ -58,6 +70,19 @@ class CapturedMidiClip(
  */
 object MidiCodec {
     private val NOTE_NAMES = arrayOf("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+
+    private sealed interface TrackItem {
+        val timeMs: Long
+        val order: Int
+        data class Voice(val ev: MidiEvent) : TrackItem {
+            override val timeMs: Long get() = ev.timeMs
+            override val order: Int get() = 1
+        }
+        data class GapText(val gap: MidiGapMarker) : TrackItem {
+            override val timeMs: Long get() = gap.timeMs
+            override val order: Int get() = 0
+        }
+    }
 
     /** Format MIDI note `0..127` as scientific pitch (`60` -> `"C4"`). */
     fun pitchName(pitch: Int): String {
@@ -173,13 +198,17 @@ object MidiCodec {
     }
 
     /**
-     * Encode timestamped relative MIDI events (`timeMs >= 0`) into a canonical
-     * Standard MIDI File Format 0 (`MThd` + `MTrk`, 480 PPQN @ 120 BPM = 0.96 ticks/ms).
+     * Encode timestamped relative MIDI events (`timeMs >= 0`) and optional
+     * discontinuity gap markers (`FF 01` Text Meta events) into a canonical
+     * Standard MIDI File Format 0 (`MThd` + `MTrk`, 480 PPQN @ 120 BPM).
      */
-    fun encodeSmfFormat0(events: List<MidiEvent>): ByteArray {
+    fun encodeSmfFormat0(
+        events: List<MidiEvent>,
+        gaps: List<MidiGapMarker> = emptyList(),
+    ): ByteArray {
         val ppqn = 480
         // 500,000 us/quarter note = 120 BPM -> 1 ms = 0.96 ticks.
-        val track = ByteArrayOutputStream(256 + events.size * 5)
+        val track = ByteArrayOutputStream(256 + events.size * 5 + gaps.size * 24)
 
         // Meta event: Set Tempo = 500,000 us/qn (0x07A120) at tick 0.
         writeVlq(track, 0)
@@ -190,17 +219,34 @@ object MidiCodec {
         track.write(0xA1)
         track.write(0x20)
 
+        val timeline = ArrayList<TrackItem>(events.size + gaps.size)
+        for (ev in events) timeline.add(TrackItem.Voice(ev))
+        for (g in gaps) timeline.add(TrackItem.GapText(g))
+        timeline.sortWith(compareBy<TrackItem> { it.timeMs }.thenBy { it.order })
+
         var lastTick = 0L
-        for (ev in events.sortedBy { it.timeMs }) {
-            val tick = ((ev.timeMs.coerceAtLeast(0L) * ppqn * 2L) / 1000L).coerceAtLeast(lastTick)
+        for (item in timeline) {
+            val tick = ((item.timeMs.coerceAtLeast(0L) * ppqn * 2L) / 1000L).coerceAtLeast(lastTick)
             val delta = (tick - lastTick).toInt()
             lastTick = tick
             writeVlq(track, delta)
-            track.write(ev.status and 0xFF)
-            track.write(ev.data1 and 0x7F)
-            val cmd = ev.status and 0xF0
-            if (cmd != 0xC0 && cmd != 0xD0) {
-                track.write(ev.data2 and 0x7F)
+            when (item) {
+                is TrackItem.Voice -> {
+                    val ev = item.ev
+                    track.write(ev.status and 0xFF)
+                    track.write(ev.data1 and 0x7F)
+                    val cmd = ev.status and 0xF0
+                    if (cmd != 0xC0 && cmd != 0xD0) {
+                        track.write(ev.data2 and 0x7F)
+                    }
+                }
+                is TrackItem.GapText -> {
+                    val textBytes = "gap: ${item.gap.reason}".toByteArray(Charsets.UTF_8)
+                    track.write(0xFF)
+                    track.write(0x01) // Text Event meta
+                    writeVlq(track, textBytes.size)
+                    track.write(textBytes)
+                }
             }
         }
 
@@ -264,7 +310,18 @@ object MidiCodec {
 class MidiRollingHistory(
     private val maxWindowMs: Long = 120_000L,
 ) {
-    private val events = ArrayDeque<MidiEvent>(2048)
+    private sealed interface Entry {
+        val timeMs: Long
+        data class Voice(val ev: MidiEvent) : Entry {
+            override val timeMs: Long get() = ev.timeMs
+        }
+        data class Gap(val gap: MidiGapMarker) : Entry {
+            override val timeMs: Long get() = gap.timeMs
+        }
+    }
+
+    private val entries = ArrayDeque<Entry>(2048)
+    private val heldNotesBeforeBuffer = HashMap<Pair<Int, Int>, Int>() // (ch, pitch) -> velocity
     private val sustainBeforeBufferByChannel = HashMap<Int, Int>()
     private val liveSustainByChannel = HashMap<Int, Int>()
     private var lastNoteName: String? = null
@@ -274,25 +331,50 @@ class MidiRollingHistory(
         if (event.command !in setOf(0x80, 0x90, 0xB0, 0xE0)) return
         if (event.command == 0xB0 && event.data1 != 64) return // Keep CC 64 sustain (skip noisy CCs for now).
 
-        events.addLast(event)
+        entries.addLast(Entry.Voice(event))
         if (event.isSustainCc) {
             liveSustainByChannel[event.channel] = event.data2
         } else if (event.isNoteOn) {
             lastNoteName = MidiCodec.pitchName(event.data1)
         }
+        evictBefore(event.timeMs - maxWindowMs)
+    }
 
-        val cutoff = event.timeMs - maxWindowMs
-        while (events.isNotEmpty() && events.first().timeMs < cutoff) {
-            val evicted = events.removeFirst()
-            if (evicted.isSustainCc) {
-                sustainBeforeBufferByChannel[evicted.channel] = evicted.data2
+    /**
+     * Record a capture discontinuity (such as USB unplug/reconnect) so notes
+     * and sustain pedal are closed cleanly at the gap boundary and the gap is
+     * marked explicitly in the SMF track and clip summary.
+     */
+    @Synchronized
+    fun recordGap(timeMs: Long, reason: String) {
+        entries.addLast(Entry.Gap(MidiGapMarker(timeMs, reason)))
+        liveSustainByChannel.clear()
+        evictBefore(timeMs - maxWindowMs)
+    }
+
+    private fun evictBefore(cutoff: Long) {
+        while (entries.isNotEmpty() && entries.first().timeMs < cutoff) {
+            when (val evicted = entries.removeFirst()) {
+                is Entry.Voice -> {
+                    val ev = evicted.ev
+                    when {
+                        ev.isNoteOn -> heldNotesBeforeBuffer[ev.channel to ev.data1] = ev.data2
+                        ev.isNoteOff -> heldNotesBeforeBuffer.remove(ev.channel to ev.data1)
+                        ev.isSustainCc -> sustainBeforeBufferByChannel[ev.channel] = ev.data2
+                    }
+                }
+                is Entry.Gap -> {
+                    heldNotesBeforeBuffer.clear()
+                    sustainBeforeBufferByChannel.clear()
+                }
             }
         }
     }
 
     @Synchronized
     fun clear() {
-        events.clear()
+        entries.clear()
+        heldNotesBeforeBuffer.clear()
         sustainBeforeBufferByChannel.clear()
         liveSustainByChannel.clear()
         lastNoteName = null
@@ -302,8 +384,10 @@ class MidiRollingHistory(
     fun statusSnapshot(nowMs: Long): Triple<Int, Boolean, String?> {
         val cutoff = nowMs - maxWindowMs
         var noteCount = 0
-        for (ev in events) {
-            if (ev.timeMs >= cutoff && ev.isNoteOn) noteCount += 1
+        for (entry in entries) {
+            if (entry is Entry.Voice && entry.timeMs >= cutoff && entry.ev.isNoteOn) {
+                noteCount += 1
+            }
         }
         val sustainDown = liveSustainByChannel.values.any { it >= 64 }
         return Triple(noteCount, sustainDown, lastNoteName)
@@ -311,9 +395,10 @@ class MidiRollingHistory(
 
     /**
      * Slice the last [windowSec] seconds of played MIDI into a self-contained
-     * [CapturedMidiClip] with clean sustain entry/exit boundaries and a valid
-     * Standard MIDI File (`.mid`). Returns `null` if no notes were played in
-     * that window.
+     * [CapturedMidiClip] preserving notes and CC 64 sustain already held at
+     * clip start, closing all held notes/pedal at gaps and clip end, and
+     * encoding explicit gap markers into the SMF track. Returns `null` if no
+     * notes sounded in that window.
      */
     @Synchronized
     fun captureWindow(
@@ -324,77 +409,171 @@ class MidiRollingHistory(
         val windowMs = windowSec.coerceIn(5, 120) * 1000L
         val windowStart = nowMs - windowMs
 
-        // Track sustain value entering `windowStart` across channels.
+        // Reconstruct notes + sustain already held entering `windowStart`.
+        val heldAtStart = HashMap(heldNotesBeforeBuffer)
         val sustainAtStart = HashMap(sustainBeforeBufferByChannel)
-        val sliced = mutableListOf<MidiEvent>()
-        for (ev in events) {
-            if (ev.timeMs < windowStart) {
-                if (ev.isSustainCc) {
-                    sustainAtStart[ev.channel] = ev.data2
+        val sliced = mutableListOf<Entry>()
+        for (entry in entries) {
+            if (entry.timeMs < windowStart) {
+                when (entry) {
+                    is Entry.Voice -> {
+                        val ev = entry.ev
+                        when {
+                            ev.isNoteOn -> heldAtStart[ev.channel to ev.data1] = ev.data2
+                            ev.isNoteOff -> heldAtStart.remove(ev.channel to ev.data1)
+                            ev.isSustainCc -> sustainAtStart[ev.channel] = ev.data2
+                        }
+                    }
+                    is Entry.Gap -> {
+                        heldAtStart.clear()
+                        sustainAtStart.clear()
+                    }
                 }
-            } else if (ev.timeMs <= nowMs) {
-                sliced.add(ev)
+            } else if (entry.timeMs <= nowMs) {
+                sliced.add(entry)
             }
         }
 
-        val firstNoteIdx = sliced.indexOfFirst { it.isNoteOn }
-        if (firstNoteIdx < 0) return null
-
-        // Advance sustain state up to the first actual note so leading dead air is trimmed cleanly.
-        val originMs = sliced[firstNoteIdx].timeMs
-        for (i in 0 until firstNoteIdx) {
-            val ev = sliced[i]
-            if (ev.isSustainCc) {
-                sustainAtStart[ev.channel] = ev.data2
+        // Determine clip origin:
+        // - If notes are ALREADY held at `windowStart`, preserve them from `windowStart`!
+        // - Otherwise, trim leading silence up to the first Note On in the window.
+        val originMs: Long
+        val trimmed: List<Entry>
+        if (heldAtStart.isNotEmpty()) {
+            originMs = windowStart
+            trimmed = sliced
+        } else {
+            val firstNoteIdx = sliced.indexOfFirst { it is Entry.Voice && it.ev.isNoteOn }
+            if (firstNoteIdx < 0) return null
+            originMs = sliced[firstNoteIdx].timeMs
+            for (i in 0 until firstNoteIdx) {
+                when (val pre = sliced[i]) {
+                    is Entry.Voice -> {
+                        if (pre.ev.isSustainCc) {
+                            sustainAtStart[pre.ev.channel] = pre.ev.data2
+                        }
+                    }
+                    is Entry.Gap -> {
+                        sustainAtStart.clear()
+                    }
+                }
             }
+            trimmed = sliced.subList(firstNoteIdx, sliced.size)
         }
-        val trimmed = sliced.subList(firstNoteIdx, sliced.size)
-        val rawDurationMs = (trimmed.last().timeMs - originMs).coerceAtLeast(250L)
 
-        // Build normalized relative MIDI events, preserving initial sustain-down state
-        // and closing any still-held notes + sustain pedal cleanly at the end.
+        val lastEntryTime = trimmed.lastOrNull()?.timeMs ?: nowMs
+        val rawDurationMs = (lastEntryTime - originMs).coerceAtLeast(250L)
+
+        // Build normalized relative MIDI events, preserving initial held notes
+        // and sustain-down state, closing cleanly across gaps and clip end.
         val relative = mutableListOf<MidiEvent>()
-        val openNotes = HashMap<Pair<Int, Int>, Pair<Long, Int>>() // (ch, pitch) -> (startMs, vel)
+        val openNotes = HashMap<Pair<Int, Int>, Triple<Long, Int, Boolean>>() // (ch, pitch) -> (startMs, vel, heldFromStart)
         val notes = mutableListOf<MidiNoteSpan>()
         val sustainSpans = mutableListOf<MidiSustainSpan>()
         val activeSustainStart = HashMap<Int, Pair<Long, Int>>() // ch -> (startMs, maxVal)
+        val gapMarkers = mutableListOf<MidiGapMarker>()
 
-        for ((ch, value) in sustainAtStart) {
+        // 1. Re-emit sustain pedal already down at clip start.
+        for ((ch, value) in sustainAtStart.entries.sortedBy { it.key }) {
             if (value >= 64) {
                 relative.add(MidiEvent(0L, 0xB0 or (ch and 0x0F), 64, value))
                 activeSustainStart[ch] = 0L to value
             }
         }
+        // 2. Re-emit notes already held at clip start.
+        for ((key, vel) in heldAtStart.entries.sortedWith(compareBy({ it.key.first }, { it.key.second }))) {
+            val (ch, pitch) = key
+            relative.add(MidiEvent(0L, 0x90 or (ch and 0x0F), pitch, vel.coerceIn(1, 127)))
+            openNotes[key] = Triple(0L, vel.coerceIn(1, 127), true)
+        }
 
-        for (ev in trimmed) {
-            val relMs = (ev.timeMs - originMs).coerceAtLeast(0L)
-            relative.add(ev.copy(timeMs = relMs))
-            when {
-                ev.isNoteOn -> {
-                    val key = ev.channel to ev.data1
-                    openNotes.remove(key)?.let { (st, vel) ->
-                        notes.add(MidiNoteSpan(ev.data1, vel, st, relMs.coerceAtLeast(st + 20L), ev.channel))
-                    }
-                    openNotes[key] = relMs to ev.data2
+        fun closeAllOpenAt(boundaryMs: Long) {
+            for ((key, info) in openNotes.entries.sortedWith(compareBy({ it.key.first }, { it.key.second }))) {
+                val (ch, pitch) = key
+                val (st, vel, heldFromStart) = info
+                relative.add(MidiEvent(boundaryMs, 0x80 or (ch and 0x0F), pitch, 0))
+                notes.add(
+                    MidiNoteSpan(
+                        pitch = pitch,
+                        velocity = vel,
+                        startMs = st,
+                        endMs = boundaryMs.coerceAtLeast(st + 20L),
+                        channel = ch,
+                        heldFromStart = heldFromStart,
+                        clippedAtEnd = true,
+                    ),
+                )
+            }
+            openNotes.clear()
+            for ((ch, startAndMax) in activeSustainStart.entries.sortedBy { it.key }) {
+                relative.add(MidiEvent(boundaryMs, 0xB0 or (ch and 0x0F), 64, 0))
+                sustainSpans.add(
+                    MidiSustainSpan(
+                        startMs = startAndMax.first,
+                        endMs = boundaryMs.coerceAtLeast(startAndMax.first + 10L),
+                        maxValue = startAndMax.second,
+                    ),
+                )
+            }
+            activeSustainStart.clear()
+        }
+
+        for (entry in trimmed) {
+            val relMs = (entry.timeMs - originMs).coerceAtLeast(0L)
+            when (entry) {
+                is Entry.Gap -> {
+                    closeAllOpenAt(relMs)
+                    gapMarkers.add(MidiGapMarker(relMs, entry.gap.reason))
                 }
-                ev.isNoteOff -> {
-                    val key = ev.channel to ev.data1
-                    openNotes.remove(key)?.let { (st, vel) ->
-                        notes.add(MidiNoteSpan(ev.data1, vel, st, relMs.coerceAtLeast(st + 20L), ev.channel))
-                    }
-                }
-                ev.isSustainCc -> {
-                    val ch = ev.channel
-                    if (ev.data2 >= 64) {
-                        val cur = activeSustainStart[ch]
-                        if (cur == null) {
-                            activeSustainStart[ch] = relMs to ev.data2
-                        } else if (ev.data2 > cur.second) {
-                            activeSustainStart[ch] = cur.first to ev.data2
+                is Entry.Voice -> {
+                    val ev = entry.ev
+                    relative.add(ev.copy(timeMs = relMs))
+                    when {
+                        ev.isNoteOn -> {
+                            val key = ev.channel to ev.data1
+                            openNotes.remove(key)?.let { (st, vel, fromStart) ->
+                                notes.add(
+                                    MidiNoteSpan(
+                                        pitch = ev.data1,
+                                        velocity = vel,
+                                        startMs = st,
+                                        endMs = relMs.coerceAtLeast(st + 20L),
+                                        channel = ev.channel,
+                                        heldFromStart = fromStart,
+                                    ),
+                                )
+                            }
+                            openNotes[key] = Triple(relMs, ev.data2, false)
                         }
-                    } else {
-                        activeSustainStart.remove(ch)?.let { (st, maxV) ->
-                            sustainSpans.add(MidiSustainSpan(st, relMs.coerceAtLeast(st + 10L), maxV))
+                        ev.isNoteOff -> {
+                            val key = ev.channel to ev.data1
+                            openNotes.remove(key)?.let { (st, vel, fromStart) ->
+                                notes.add(
+                                    MidiNoteSpan(
+                                        pitch = ev.data1,
+                                        velocity = vel,
+                                        startMs = st,
+                                        endMs = relMs.coerceAtLeast(st + 20L),
+                                        channel = ev.channel,
+                                        heldFromStart = fromStart,
+                                    ),
+                                )
+                            }
+                        }
+                        ev.isSustainCc -> {
+                            val ch = ev.channel
+                            if (ev.data2 >= 64) {
+                                val cur = activeSustainStart[ch]
+                                if (cur == null) {
+                                    activeSustainStart[ch] = relMs to ev.data2
+                                } else if (ev.data2 > cur.second) {
+                                    activeSustainStart[ch] = cur.first to ev.data2
+                                }
+                            } else {
+                                activeSustainStart.remove(ch)?.let { (st, maxV) ->
+                                    sustainSpans.add(MidiSustainSpan(st, relMs.coerceAtLeast(st + 10L), maxV))
+                                }
+                            }
                         }
                     }
                 }
@@ -402,26 +581,24 @@ class MidiRollingHistory(
         }
 
         val endMs = rawDurationMs + 120L
-        for ((key, startAndVel) in openNotes) {
-            val (ch, pitch) = key
-            val (st, vel) = startAndVel
-            relative.add(MidiEvent(endMs, 0x80 or (ch and 0x0F), pitch, 0))
-            notes.add(MidiNoteSpan(pitch, vel, st, endMs, ch))
-        }
-        for ((ch, startAndMax) in activeSustainStart) {
-            relative.add(MidiEvent(endMs, 0xB0 or (ch and 0x0F), 64, 0))
-            sustainSpans.add(MidiSustainSpan(startAndMax.first, endMs, startAndMax.second))
-        }
+        closeAllOpenAt(endMs)
 
+        if (notes.isEmpty()) return null
         notes.sortBy { it.startMs }
-        val smfBytes = MidiCodec.encodeSmfFormat0(relative)
+        val smfBytes = MidiCodec.encodeSmfFormat0(relative, gapMarkers)
         val durSec = "%.1fs".format(endMs / 1000.0)
         val minP = notes.minOf { it.pitch }
         val maxP = notes.maxOf { it.pitch }
         val previewNotes = notes.take(24).joinToString(" ") { MidiCodec.pitchName(it.pitch) }
         val suffix = if (notes.size > 24) " …" else ""
         val susTag = if (sustainSpans.isNotEmpty()) " · sustain" else ""
-        val summary = "[MIDI clip · $deviceName · $durSec · ${notes.size} notes$susTag · ${MidiCodec.pitchName(minP)}–${MidiCodec.pitchName(maxP)}] $previewNotes$suffix"
+        val heldTag = if (notes.any { it.heldFromStart }) " · held-in" else ""
+        val gapTag = when (gapMarkers.size) {
+            0 -> ""
+            1 -> " · 1 gap (${gapMarkers[0].reason})"
+            else -> " · ${gapMarkers.size} gaps"
+        }
+        val summary = "[MIDI clip · $deviceName · $durSec · ${notes.size} notes$susTag$heldTag$gapTag · ${MidiCodec.pitchName(minP)}–${MidiCodec.pitchName(maxP)}] $previewNotes$suffix"
 
         return CapturedMidiClip(
             deviceName = deviceName,
@@ -429,6 +606,7 @@ class MidiRollingHistory(
             durationMs = endMs,
             notes = notes,
             sustainSpans = sustainSpans,
+            gaps = gapMarkers,
             smfBytes = smfBytes,
             summaryPrompt = summary,
         )

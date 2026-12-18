@@ -365,13 +365,75 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
             .expect("grant operator on root console");
     }
     let clip_wav = synth_mono_wav(16_000, &vec![4_000i16; 8_000]); // 0.5 s mono WAV
-    // Attach-only (`trigger_turn = false`) saves CAS + Asset block without submitting a turn prompt.
-    let attached = session
+    let before_save_blocks = kernel
+        .documents
+        .block_snapshots(root_id)
+        .expect("blocks before save");
+    // Save (`trigger_turn = false`) stores in kernel CAS ONLY — zero blocks
+    // authored into the conversation context so a saved clip can NEVER leak
+    // into later model hydration.
+    let saved_wav = session
         .upload_audio_clip(&root_id.to_string(), &clip_wav, None, false)
-        .expect("upload_audio_clip attach-only succeeds");
-    assert!(attached.send_outcome.is_none());
+        .expect("upload_audio_clip save-only succeeds");
+    assert!(saved_wav.send_outcome.is_none());
+    assert!(
+        saved_wav.asset_block_id.is_empty(),
+        "Save must not author a conversation asset block"
+    );
+    let after_save_blocks = kernel
+        .documents
+        .block_snapshots(root_id)
+        .expect("blocks after save");
+    assert_eq!(
+        before_save_blocks.len(),
+        after_save_blocks.len(),
+        "Save must not add any block to the target conversation context"
+    );
+    let saved_wav_hash: kaijutsu_cas::ContentHash =
+        saved_wav.hash.parse().expect("valid 32-hex hash");
+    assert!(
+        kernel
+            .kernel
+            .cas()
+            .inspect(&saved_wav_hash)
+            .expect("cas inspect")
+            .is_some(),
+        "Saved WAV must be durable in kernel CAS"
+    );
 
-    // Send (`trigger_turn = true`) also submits the accompanying caption prompt.
+    // Same isolation guarantee for Save on Standard MIDI File (`.mid`).
+    let sample_smf: Vec<u8> = vec![
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0, // MThd: fmt 0, 1 track, 480 ppqn
+        b'M', b'T', b'r', b'k', 0, 0, 0, 12, // MTrk (12 bytes)
+        0x00, 0x90, 60, 100, // C4 note on
+        0x60, 0x80, 60, 0,   // C4 note off
+        0x00, 0xFF, 0x2F, 0x00, // End of track
+    ];
+    let saved_midi = session
+        .upload_midi_clip(&root_id.to_string(), &sample_smf, 500, None, false)
+        .expect("upload_midi_clip save-only succeeds");
+    assert!(saved_midi.send_outcome.is_none());
+    assert!(saved_midi.asset_block_id.is_empty());
+    assert_eq!(
+        kernel.documents.block_snapshots(root_id).expect("blocks after midi save").len(),
+        before_save_blocks.len(),
+        "MIDI Save must not leak any block into the conversation context"
+    );
+
+    // Send (`trigger_turn = true`) authors the Asset block + derived summary prompt.
+    let sent_midi = session
+        .upload_midi_clip(
+            &root_id.to_string(),
+            &sample_smf,
+            500,
+            Some("[MIDI clip · RD-2000 · 0.5s · 1 note] C4"),
+            true,
+        )
+        .expect("upload_midi_clip send succeeds");
+    assert!(sent_midi.send_outcome.is_some());
+    assert!(!sent_midi.asset_block_id.is_empty());
+
+    // Send (`trigger_turn = true`) for audio also authors the Asset block + caption prompt.
     let uploaded = session
         .upload_audio_clip(&root_id.to_string(), &clip_wav, Some("hummed riff"), true)
         .expect("upload_audio_clip succeeds end-to-end");
