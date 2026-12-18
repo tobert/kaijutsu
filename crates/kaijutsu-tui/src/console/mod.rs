@@ -24,6 +24,7 @@
 
 pub mod contract;
 pub mod fixture;
+pub mod live;
 pub mod render;
 pub mod state;
 
