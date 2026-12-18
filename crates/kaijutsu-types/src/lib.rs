@@ -112,9 +112,9 @@ pub fn wire_version_mismatch_message(client_version: u32, kernel_version: u32) -
     } else {
         format!(
             "client wire version {client_version}, kernel wire version {kernel_version} — this \
-             kernel is stale: rebuild and restart it (`cargo build -p kaijutsu-server && \
-             systemctl --user restart kaijutsu-server`). The unit runs the DEBUG binary \
-             deliberately for now, so a `--release` build will not change what is deployed."
+             kernel is stale: deploy a kernel built from the client's revision. A build in \
+             the checkout does not change the running service until it is installed \
+             (docs/operating.md, \"Deploy workflow\")."
         )
     }
 }

@@ -2,10 +2,14 @@
 
 ## The systemd service
 
- zorak runs the kernel as a systemd **user** unit from `target/debug/kaijutsu-server`:
+zorak runs the kernel as a systemd **user** unit from a release build
+installed at `~/bin/kaijutsu-server`. The deploy checklist installs it, so
+a build in the checkout never replaces the running executable. The
+`kaijutsu-mcp` that Claude Code and Codex run, `kaijutsu-audiod`, `kjc`,
+`kaijutsu-tui` and `kaijutsu-acp` are copies in `~/bin` from the same staged set.
 
 ```bash
-systemctl --user restart kaijutsu-server.service   # ~30 s to accepting
+systemctl --user restart kaijutsu-server.service   # a few seconds to accepting
 systemctl --user status kaijutsu-server.service
 ```
 
