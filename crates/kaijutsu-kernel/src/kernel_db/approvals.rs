@@ -81,7 +81,9 @@ pub(crate) enum HeldAskEnd {
 
 impl KernelDb {
     /// Abandon every ask that has not reached a terminal state, once at
-    /// kernel cold start. Returns how many rows moved.
+    /// kernel cold start. Returns how many rows moved. The same pass stops
+    /// every console assist and turns each proposal still `running` into
+    /// `unknown`, so no allowed proposal runs after a restart.
     ///
     /// The public face of `approval_ledger::decide::abandon_unresolved_on_restart`
     /// for callers outside this crate: the ledger's whole API borrows a
@@ -93,10 +95,11 @@ impl KernelDb {
     /// condition without claiming execution never occurred: result reviews
     /// follow execution. See `docs/gate-resume.md`.
     pub fn abandon_unresolved_asks_on_restart(&self, reason: &str) -> KernelDbResult<usize> {
-        Ok(approval_ledger::decide::abandon_unresolved_on_restart(
-            self.conn_for_ledger(),
-            reason,
-        )?)
+        self.in_immediate_transaction(|db| {
+            let swept = approval_ledger::decide::abandon_unresolved_on_restart(db.conn_for_ledger(), reason)?;
+            db.settle_console_assists_on_restart()?;
+            Ok(swept)
+        })
     }
 
     /// Link the ask's original pair and retain its execution receipt together.

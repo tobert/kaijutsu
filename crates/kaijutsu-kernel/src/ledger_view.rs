@@ -50,6 +50,7 @@ pub fn list_asks(db: &KernelDb, filter: &AskFilter) -> Result<AskListing, String
     let generation = approval_ledger::generation::current(conn).map_err(|e| e.to_string())?;
     let (rows, total) = approval_ledger::ask::list_asks_filtered(conn, &ledger_filter).map_err(|e| e.to_string())?;
     let asks = rows.iter().map(|row| summary(db, row)).collect::<Result<Vec<_>, _>>()?;
+    // `list_asks_filtered` never returns a console assist ask, so every row converted.
     Ok(AskListing { generation, asks, total: u64::try_from(total).map_err(|_| format!("negative ask count {total}"))? })
 }
 
@@ -59,6 +60,9 @@ pub fn get_ask(db: &KernelDb, request_id: &str) -> Result<Option<AskDetail>, Str
     let Some(row) = approval_ledger::ask::get_approval(conn, request_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    if ask_origin(row.origin).is_none() {
+        return Ok(None);
+    }
     let env = approval_ledger::ask::load_ask_env(conn, request_id).map_err(|e| e.to_string())?
         .into_iter().map(|e| AskEnv { name: e.name, value: e.value }).collect();
     let redeemed_at_ms = approval_ledger::ask::redeemed_at(conn, request_id).map_err(|e| e.to_string())?;
@@ -114,12 +118,17 @@ pub fn asks_changed_since(db: &KernelDb, generation: i64) -> Result<(i64, Vec<As
     let conn = db.conn_for_ledger();
     let current = approval_ledger::generation::current(conn).map_err(|e| e.to_string())?;
     let changed = approval_ledger::changes::changed_since(conn, generation).map_err(|e| e.to_string())?;
-    let asks = changed.iter().map(|(_, row)| summary(db, row)).collect::<Result<Vec<_>, _>>()?;
+    let asks = changed.iter()
+        .filter(|(_, row)| ask_origin(row.origin).is_some())
+        .map(|(_, row)| summary(db, row)).collect::<Result<Vec<_>, _>>()?;
     Ok((current.max(generation), asks))
 }
 
-/// The card for one ledger row.
+/// The card for one ledger row. A row of an origin the feed does not carry
+/// is an error, never another origin's card.
 pub(crate) fn summary(db: &KernelDb, row: &ApprovalRow) -> Result<AskSummary, String> {
+    let origin = ask_origin(row.origin)
+        .ok_or_else(|| format!("ask {} is a {} ask, which the ask feed does not carry", row.request_id, row.origin))?;
     let statements = approval_ledger::ask::load_ask_statements(db.conn_for_ledger(), &row.request_id)
         .map_err(|e| e.to_string())?
         .into_iter().map(|s| s.statement.rendered).collect();
@@ -137,7 +146,7 @@ pub(crate) fn summary(db: &KernelDb, row: &ApprovalRow) -> Result<AskSummary, St
     Ok(AskSummary {
         request_id: row.request_id.clone(),
         status: crate::kj::gate::ask_status(row.status),
-        origin: ask_origin(row.origin),
+        origin,
         context_id: ContextId::try_from_slice(&row.context_id),
         description: row.description.clone(),
         statements,
@@ -163,8 +172,12 @@ fn principal_ref(db: &KernelDb, raw: &[u8]) -> Result<PrincipalRef, String> {
     Ok(PrincipalRef { id, name })
 }
 
-pub(crate) fn ask_origin(origin: Origin) -> AskOrigin {
-    match origin {
+/// The wire origin of a ledger origin, or `None` for one the generic ask feed
+/// does not carry. A console assist proposal is decided only through the
+/// console entry, and the wire enum has no value for it, so no read here
+/// converts one.
+pub(crate) fn ask_origin(origin: Origin) -> Option<AskOrigin> {
+    Some(match origin {
         Origin::Hook => AskOrigin::Hook,
         Origin::HookResult => AskOrigin::HookResult,
         Origin::ShellGate => AskOrigin::ShellGate,
@@ -172,7 +185,8 @@ pub(crate) fn ask_origin(origin: Origin) -> AskOrigin {
         Origin::Drift => AskOrigin::Drift,
         Origin::Refusal => AskOrigin::Refusal,
         Origin::Board => AskOrigin::Board,
-    }
+        Origin::ConsoleAssist => return None,
+    })
 }
 
 pub(crate) fn ledger_origin(origin: AskOrigin) -> Origin {
@@ -207,14 +221,54 @@ mod tests {
     #[test]
     fn origin_and_status_maps_agree_with_the_ledger_names() {
         for origin in [Origin::Hook, Origin::HookResult, Origin::ShellGate, Origin::KjVerb, Origin::Drift, Origin::Refusal, Origin::Board] {
-            assert_eq!(ask_origin(origin).as_str(), origin.as_str());
-            assert_eq!(ledger_origin(ask_origin(origin)), origin);
+            let wire = ask_origin(origin).expect("the feed carries this origin");
+            assert_eq!(wire.as_str(), origin.as_str());
+            assert_eq!(ledger_origin(wire), origin);
         }
+        assert_eq!(ask_origin(Origin::ConsoleAssist), None);
         for status in [
             AskStatus::Pending, AskStatus::Claimed, AskStatus::Allowed,
             AskStatus::Denied, AskStatus::Expired, AskStatus::Abandoned,
         ] {
             assert_eq!(ledger_status(status).to_string(), status.as_str());
         }
+    }
+
+    /// The owner is the proposal's reviewer, the case where nothing but the
+    /// origin keeps the ask out of the generic feed.
+    #[test]
+    fn a_console_proposal_never_reaches_the_generic_ask_reads() {
+        use kaijutsu_types::{AskFilter, AskView};
+        let db = KernelDb::temporary().unwrap();
+        let (owner, console) = db.seed_test_root_console().unwrap();
+        let assist = ContextId::new();
+        let ws = db.get_or_create_default_workspace(owner).unwrap();
+        let row = crate::kernel_db::ContextRow {
+            context_id: assist, label: Some("assist".into()), system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live, created_at: 1, created_by: owner,
+            forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
+            concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
+            origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+        };
+        db.insert_context_with_document(&row, ws).unwrap();
+        let actor = db.ensure_internal_actor(owner).unwrap();
+        db.register_console_assist(assist, owner, console, actor).unwrap();
+        let request = db.create_console_proposal(assist, "create_collaborator", &serde_json::json!({}), "make one").unwrap();
+        let (before, _) = asks_changed_since(&db, 0).unwrap();
+        assert!(before > 0, "the ask moved the ledger generation");
+
+        let queue = list_asks(&db, &AskFilter::default()).unwrap();
+        assert!((queue.asks.len(), queue.total) == (0, 0), "queue: {queue:?}");
+        db.decide_console_proposal(&request, owner, true).unwrap();
+        let history = list_asks(&db, &AskFilter { view: AskView::History, ..AskFilter::default() }).unwrap();
+        assert!((history.asks.len(), history.total) == (0, 0), "history: {history:?}");
+        for status in [AskStatus::Pending, AskStatus::Allowed] {
+            let by_status = list_asks(&db, &AskFilter { status: Some(status), ..AskFilter::default() }).unwrap();
+            assert_eq!(by_status.total, 0);
+        }
+        assert_eq!(get_ask(&db, &request).unwrap(), None);
+        let (_, pushed) = asks_changed_since(&db, 0).unwrap();
+        assert!(pushed.is_empty(), "feed: {pushed:?}");
+        assert!(summary(&db, &db.get_approval(&request).unwrap().unwrap()).is_err(), "a card is never made of one");
     }
 }
