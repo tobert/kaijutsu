@@ -14,6 +14,7 @@ use kaijutsu_server::config_mounts::ConfigMounts;
 use kaijutsu_server::constants::DEFAULT_SSH_PORT;
 use kaijutsu_server::offline::{KjRunArgs, run_kj};
 use kaijutsu_server::rpc::kernel_data_dir;
+use kaijutsu_server::auth_db::KeyRole;
 use kaijutsu_server::{AuthDb, SshServer, SshServerConfig};
 use russh::keys::ssh_key::{self, HashAlg};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -93,6 +94,24 @@ struct PathArgs {
     port: u16,
 }
 
+/// The roles an operator may assign; `unknown` is what no assignment leaves.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum KeyRoleArg {
+    User,
+    SpecializedMcp,
+    Unknown,
+}
+
+impl From<KeyRoleArg> for kaijutsu_server::auth_db::KeyRole {
+    fn from(arg: KeyRoleArg) -> Self {
+        match arg {
+            KeyRoleArg::User => Self::User,
+            KeyRoleArg::SpecializedMcp => Self::SpecializedMcp,
+            KeyRoleArg::Unknown => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create the human console, bind its key and seed missing model characters.
@@ -130,6 +149,20 @@ enum Command {
         /// Move an already-bound key to this character instead of refusing.
         #[arg(long)]
         rebind: bool,
+        /// What the key is for. `user` lets the key's holder approve console
+        /// assist proposals; without it the key is unclassified, which is
+        /// never enough. A rebind resets the role to unclassified.
+        #[arg(long, value_enum)]
+        role: Option<KeyRoleArg>,
+    },
+    /// Set the role of an already-bound key, by fingerprint. Host-only: no
+    /// kj verb or RPC changes a role, so a session cannot promote its own key.
+    SetKeyRole {
+        /// The key's fingerprint, as `list-keys` prints it.
+        fingerprint: String,
+        /// The role to set.
+        #[arg(value_enum)]
+        role: KeyRoleArg,
     },
     /// List every bound fingerprint.
     ListKeys,
@@ -335,9 +368,10 @@ async fn async_main() -> ExitCode {
             }
         }
         Some(Command::Init { as_name, key }) => cmd_init(as_name, key),
-        Some(Command::AddKey { pubkey_file, as_name, rebind }) => {
-            cmd_add_key(pubkey_file, as_name, rebind)
+        Some(Command::AddKey { pubkey_file, as_name, rebind, role }) => {
+            cmd_add_key(pubkey_file, as_name, rebind, role.map(Into::into))
         }
+        Some(Command::SetKeyRole { fingerprint, role }) => cmd_set_key_role(&fingerprint, role.into()),
         Some(Command::ListKeys) => cmd_list_keys(),
         Some(Command::ListCharacters) => cmd_list_characters(),
         Some(Command::PairQr {
@@ -719,7 +753,7 @@ fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
 }
 
 /// Bind a public key to an existing character (`docs/character.md`).
-fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
+fn cmd_add_key(key_file: String, character: String, rebind: bool, role: Option<KeyRole>) -> ExitCode {
     // Expand path (handle ~)
     let key_path: PathBuf = shellexpand::tilde(&key_file).as_ref().into();
 
@@ -800,7 +834,12 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        match auth_db.rebind_key(character.principal_id, &key, comment.as_deref()) {
+        match auth_db.rebind_key(character.principal_id, &key, comment.as_deref()).and_then(|fp| {
+            if let Some(role) = role {
+                auth_db.set_key_role(&fp, role)?;
+            }
+            Ok(fp)
+        }) {
             Ok(fp) => {
                 println!(
                     "Moved key {fp} to {} ({})",
@@ -815,7 +854,12 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
             }
         }
     } else {
-        match auth_db.add_key(character.principal_id, &key, comment.as_deref()) {
+        match auth_db.add_key(character.principal_id, &key, comment.as_deref()).and_then(|fp| {
+            if let Some(role) = role {
+                auth_db.set_key_role(&fp, role)?;
+            }
+            Ok(fp)
+        }) {
             Ok(fp) => {
                 println!(
                     "Bound key {fp} to {} ({})",
@@ -828,6 +872,31 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
                 eprintln!("Failed to add key: {}", e);
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+/// Set a bound key's role, offline. Refuses a fingerprint no key has.
+fn cmd_set_key_role(fingerprint: &str, role: KeyRole) -> ExitCode {
+    let auth_db = match AuthDb::open(AuthDb::default_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to open auth database: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    match auth_db.set_key_role(fingerprint, role) {
+        Ok(true) => {
+            println!("Key {fingerprint} is now role {}", role.as_str());
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Failed to set key role: {}", e);
+            ExitCode::FAILURE
         }
     }
 }
@@ -869,17 +938,18 @@ fn cmd_list_keys() -> ExitCode {
     };
 
     println!(
-        "{:<16} {:<12} {:<48} COMMENT",
-        "CHARACTER", "TYPE", "FINGERPRINT"
+        "{:<16} {:<12} {:<16} {:<48} COMMENT",
+        "CHARACTER", "TYPE", "ROLE", "FINGERPRINT"
     );
-    println!("{}", "-".repeat(90));
+    println!("{}", "-".repeat(108));
 
     for key in keys {
         let comment = key.comment.as_deref().unwrap_or("");
         println!(
-            "{:<16} {:<12} {:<48} {}",
+            "{:<16} {:<12} {:<16} {:<48} {}",
             name_for(key.principal_id),
             key.key_type,
+            key.role.as_str(),
             key.fingerprint,
             comment
         );

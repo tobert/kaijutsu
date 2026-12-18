@@ -49,8 +49,7 @@ pub const BEAT_ARMING_RC_DIRS: &[&str] = &["musician"];
 pub const BEAT_ROTATION_ONLY_RC_DIRS: &[&str] = &["companion"];
 
 /// Proof that `owner` took a deliberate action in their own console. The RPC
-/// layer will mint it after checking that the caller holds a User-role key;
-/// nothing outside this module and its tests can build one yet.
+/// layer mints it after checking that the caller holds a User-role key.
 pub struct HumanOrigin {
     owner: PrincipalId,
     _p: (),
@@ -59,6 +58,14 @@ pub struct HumanOrigin {
 impl HumanOrigin {
     pub fn owner(&self) -> PrincipalId {
         self.owner
+    }
+
+    /// Only the RPC layer calls this, and only after it has re-read the
+    /// calling key's role and found it `user` and the caller to be `owner`.
+    /// Nothing else may mint a `HumanOrigin`: it is what lets a call start a
+    /// turn in, or decide a proposal of, `owner`'s assist.
+    pub fn from_verified_user_key(owner: PrincipalId) -> Self {
+        Self { owner, _p: () }
     }
 
     #[cfg(test)]
@@ -520,6 +527,124 @@ async fn create_collaborator(
         crate::kj::KjResult::Err(error) => Err(error),
         other => Err(format!("unexpected result: {other:?}")),
     }
+}
+
+/// What a proposal asks for, as the checked values stored with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalOp {
+    CreateCollaborator { label: String, template: String },
+}
+
+/// An undecided proposal, as its owner is shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalView {
+    pub request_id: String,
+    pub epoch: i64,
+    pub op: ProposalOp,
+    /// The kernel's description of what an allow does, from the ask row.
+    pub effect: String,
+    /// How the owner reverses an allow.
+    pub undo_hint: String,
+}
+
+/// How the last decided proposal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultKind {
+    Done,
+    Failed,
+    Unknown,
+    Denied,
+}
+
+/// What an owner's console assist is doing now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistState {
+    /// No assist context exists for the owner.
+    NotConfigured,
+    NoModel,
+    Idle { model: String },
+    Responding { model: String, epoch: i64 },
+    AwaitingDecision(ProposalView),
+    /// The latest proposal of the current epoch was decided.
+    Result { request_id: String, outcome: ResultKind, detail: String },
+    /// Stopped; the epoch the stop ended.
+    Stopped { epoch: i64 },
+}
+
+/// Read `owner`'s assist state for the RPC layer. Read-only: it writes
+/// nothing and starts nothing. A stop outranks every other state, then an
+/// undecided proposal, then a running turn, then the epoch's last decided
+/// proposal.
+pub fn status(kernel: &Kernel, owner: PrincipalId, console_ctx: ContextId) -> Result<AssistState, String> {
+    let db = kernel.kernel_db().lock();
+    let Some(row) = db.console_assist_for_owner(owner).map_err(|e| e.to_string())? else {
+        return Ok(AssistState::NotConfigured);
+    };
+    if row.console_ctx != console_ctx {
+        return Ok(AssistState::NotConfigured);
+    }
+    let Some(model) = db.get_character_model(row.actor).map_err(|e| e.to_string())? else {
+        return Ok(AssistState::NoModel);
+    };
+    let model = model.model;
+    if row.stopped_at.is_some() {
+        return Ok(AssistState::Stopped { epoch: row.epoch });
+    }
+    let proposals = db.console_proposals_for_epoch(row.assist_ctx, row.epoch).map_err(|e| e.to_string())?;
+    let mut decided = None;
+    for proposal in proposals {
+        let ask = approval_ledger::ask::get_approval(db.conn_for_ledger(), &proposal.request_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("proposal {} has no ask row", proposal.request_id))?;
+        use approval_ledger::types::ApprovalStatus;
+        match ask.status {
+            ApprovalStatus::Pending | ApprovalStatus::Claimed => {
+                let op = match proposal.op.as_str() {
+                    OP_CREATE_COLLABORATOR => {
+                        #[derive(serde::Deserialize)]
+                        struct Stored {
+                            label: String,
+                            template: String,
+                        }
+                        let Stored { label, template } = serde_json::from_str(&proposal.payload)
+                            .map_err(|e| format!("stored payload of {}: {e}", proposal.request_id))?;
+                        ProposalOp::CreateCollaborator { label, template }
+                    }
+                    other => return Err(format!("proposal {} has unknown operation '{other}'", proposal.request_id)),
+                };
+                return Ok(AssistState::AwaitingDecision(ProposalView {
+                    request_id: proposal.request_id,
+                    epoch: proposal.epoch,
+                    op,
+                    effect: ask.description,
+                    undo_hint: "Archive the new context with `kj context archive`; its history stays and `kj context promote` restores it.".to_string(),
+                }));
+            }
+            ApprovalStatus::Denied => {
+                decided = Some(AssistState::Result {
+                    request_id: proposal.request_id, outcome: ResultKind::Denied,
+                    detail: "denied; nothing changed".to_string(),
+                });
+            }
+            ApprovalStatus::Allowed => {
+                let outcome = match proposal.run_state {
+                    ProposalRunState::Done => ResultKind::Done,
+                    ProposalRunState::Failed => ResultKind::Failed,
+                    ProposalRunState::Waiting | ProposalRunState::Running | ProposalRunState::Unknown => ResultKind::Unknown,
+                };
+                decided = Some(AssistState::Result {
+                    request_id: proposal.request_id, outcome,
+                    detail: proposal.result.unwrap_or_default(),
+                });
+            }
+            // An expired or abandoned proposal never ran and is not a result.
+            ApprovalStatus::Expired | ApprovalStatus::Abandoned => {}
+        }
+    }
+    if kernel.turn_in_flight(row.assist_ctx) {
+        return Ok(AssistState::Responding { model, epoch: row.epoch });
+    }
+    Ok(decided.unwrap_or(AssistState::Idle { model }))
 }
 
 /// What a stop did.

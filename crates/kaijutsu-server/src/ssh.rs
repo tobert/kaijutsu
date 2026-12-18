@@ -628,6 +628,7 @@ impl SshServer {
         let auth_db = Arc::new(Mutex::new(auth_db));
         let registry = Arc::new(ServerRegistry {
             kernel: shared_kernel,
+            auth_db: auth_db.clone(),
         });
 
         log::info!("Shared kernel created: {}", registry.kernel.name);
@@ -705,6 +706,9 @@ struct ConnectionHandler {
     auth_db: Arc<Mutex<AuthDb>>,
     peer_addr: Option<SocketAddr>,
     identity: Option<PrincipalId>,
+    /// Fingerprint of the key that authenticated this connection, kept so the
+    /// RPC layer can re-read the key's role at the time of a call.
+    key_fingerprint: Option<String>,
     /// Shared kernel and MCP pool (created at server startup)
     registry: Arc<ServerRegistry>,
     /// Channels opened but not yet bound to a subsystem. `channel_open_session`
@@ -731,6 +735,7 @@ impl ConnectionHandler {
             auth_db,
             peer_addr,
             identity: None,
+            key_fingerprint: None,
             registry,
             pending_channels: HashMap::new(),
             active_connections,
@@ -747,6 +752,7 @@ impl ConnectionHandler {
     fn spawn_rpc_thread(&self, channel: Channel<Msg>, principal: PrincipalId) -> bool {
         let stream = channel.into_stream();
         let registry = self.registry.clone();
+        let key_fingerprint = self.key_fingerprint.clone();
         let short_id_for_thread = principal.short();
         let session_label = format!(
             "kjutsu-rpc-{}-{:?}",
@@ -783,7 +789,7 @@ impl ConnectionHandler {
             let local = tokio::task::LocalSet::new();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 local.block_on(&rt, async move {
-                    run_rpc(stream, principal, registry).await;
+                    run_rpc(stream, principal, key_fingerprint, registry).await;
                 });
             }));
             if let Err(panic) = result {
@@ -829,6 +835,7 @@ impl Drop for ConnectionHandler {
 async fn run_rpc(
     stream: russh::ChannelStream<Msg>,
     principal: PrincipalId,
+    key_fingerprint: Option<String>,
     registry: Arc<ServerRegistry>,
 ) {
     // Stamp a liveness timestamp on every byte that moves in either
@@ -841,8 +848,10 @@ async fn run_rpc(
     let session_contexts = registry.kernel.session_contexts.clone();
     let connection = Rc::new(RefCell::new(ConnectionState::new(
         principal,
+        key_fingerprint,
         session_contexts.clone(),
     )));
+    connection.borrow_mut().keyring = Some(registry.auth_db.clone());
     let session_id = connection.borrow().session_id;
     // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();
@@ -1241,6 +1250,7 @@ impl server::Handler for ConnectionHandler {
                 );
 
                 self.identity = Some(principal_id);
+                self.key_fingerprint = Some(fingerprint.clone());
 
                 Ok(Auth::Accept)
             }
