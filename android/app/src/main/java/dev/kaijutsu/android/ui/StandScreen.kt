@@ -111,6 +111,7 @@ import dev.kaijutsu.android.core.StandChartItem
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
 import dev.kaijutsu.android.speech.ClipCaptureState
+import dev.kaijutsu.android.speech.PlaybackProgress
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -141,6 +142,9 @@ fun StandScreen(
     partialText: String,
     draftPhase: DraftPhaseUi,
     clipState: ClipCaptureState = ClipCaptureState.Idle,
+    clipDestinationLabel: String = "",
+    clipPreviewProgress: PlaybackProgress? = null,
+    clipMediaVolumeWarning: String? = null,
     speakerEnabled: Boolean,
     audioMonitorEnabled: Boolean,
     isSpeaking: Boolean,
@@ -168,8 +172,10 @@ fun StandScreen(
     onFinishListening: () -> Unit,
     onStartClipRecording: () -> Unit = {},
     onStopClipRecording: () -> Unit = {},
-    onPlayClipPreview: () -> Unit = {},
+    onToggleClipPreview: () -> Unit = {},
+    onToggleClipAutoLevel: () -> Unit = {},
     onDiscardClip: () -> Unit = {},
+    onSaveClipOnly: () -> Unit = {},
     onSendClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
@@ -376,10 +382,15 @@ fun StandScreen(
                 Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                     AudioClipStrip(
                         clipState = clipState,
+                        destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
                         hasCaption = draftText.isNotBlank(),
+                        previewProgress = clipPreviewProgress,
+                        mediaVolumeWarning = clipMediaVolumeWarning,
                         onStopRecording = onStopClipRecording,
-                        onPlayPreview = onPlayClipPreview,
+                        onTogglePreview = onToggleClipPreview,
+                        onToggleAutoLevel = onToggleClipAutoLevel,
                         onDiscardClip = onDiscardClip,
+                        onSaveClipOnly = onSaveClipOnly,
                         onSendClip = onSendClip,
                     )
                 }

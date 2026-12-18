@@ -176,7 +176,10 @@ pub struct UploadedAudioClip {
     pub asset_block_id: String,
     pub duration_ms: u64,
     pub bytes: usize,
-    pub send_outcome: SendOutcome,
+    /// Present only when `trigger_turn == true` (Send); `None` when saving the
+    /// clip to the context (`Attach`) without starting a model turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_outcome: Option<SendOutcome>,
 }
 
 /// Result of a Quick `kj` command execution.
@@ -439,16 +442,20 @@ impl MobileSession {
         }
     }
 
-    /// Explicitly upload a locally recorded RIFF/WAVE clip into kernel CAS,
+    /// Explicitly upload a locally recorded RIFF/WAVE clip into kernel CAS and
     /// attach it as a `(Role::Asset, BlockKind::Text, ContentType::Media)` block
-    /// so multimodal models hydrate it as `audio/wav`, and submit an accompanying
+    /// so multimodal models can hydrate it as `audio/wav`.
+    ///
+    /// When `trigger_turn` is `true` (**Send**), also submits an accompanying
     /// user prompt (`caption`, or a concise `[Audio clip · X.Xs]` note) so the
-    /// character receives the clip on their next turn.
+    /// character receives the clip on their next turn. When `false` (**Save**),
+    /// saves the clip to kernel CAS + context log without starting inference.
     pub fn upload_audio_clip(
         &self,
         context_id_str: &str,
         wav_bytes: &[u8],
         caption: Option<&str>,
+        trigger_turn: bool,
     ) -> Result<UploadedAudioClip, String> {
         let info = validate_wav_clip(wav_bytes)?;
         let context_id = parse_context_id(context_id_str)?;
@@ -529,18 +536,25 @@ impl MobileSession {
             .map_err(|e| format!("authorBlock audio asset failed: {e}"))?
             .to_key();
 
-        // 5. Submit the accompanying user note so the character gets a turn
-        //    with the audio asset immediately preceding the user message.
-        let prompt_text = caption
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                let secs = (info.duration_ms as f64) / 1000.0;
-                format!("[Audio clip · {secs:.1}s]")
-            });
-        let send_outcome =
-            self.send_message_with_source(context_id_str, &prompt_text, Some("android-audio"));
+        // 5. Optionally submit the accompanying user note so the character gets
+        //    a turn with the audio asset immediately preceding the user message.
+        let send_outcome = if trigger_turn {
+            let prompt_text = caption
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let secs = (info.duration_ms as f64) / 1000.0;
+                    format!("[Audio clip · {secs:.1}s]")
+                });
+            Some(self.send_message_with_source(
+                context_id_str,
+                &prompt_text,
+                Some("android-audio"),
+            ))
+        } else {
+            None
+        };
 
         Ok(UploadedAudioClip {
             hash: expected_str,

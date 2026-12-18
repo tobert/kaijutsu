@@ -31,6 +31,16 @@ data class AudioHardwareMetrics(
     val underrunCount: Long = 0L,
 )
 
+/** Live playback progress of the active clip for timeline playhead rendering. */
+data class PlaybackProgress(
+    val label: String,
+    val positionMs: Long,
+    val durationMs: Long,
+) {
+    val fraction: Float
+        get() = if (durationMs <= 0L) 0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+}
+
 /**
  * Native Android PCM mixer and cue player for kernel render cues and tap-to-play
  * CAS audio clips (`48 kHz` stereo signed 16-bit PCM).
@@ -54,8 +64,18 @@ class AudioMonitorPlayer(private val context: Context) {
     private val _nowPlayingLabel = MutableStateFlow<String?>(null)
     val nowPlayingLabel: StateFlow<String?> = _nowPlayingLabel.asStateFlow()
 
+    private val _playbackProgress = MutableStateFlow<PlaybackProgress?>(null)
+    val playbackProgress: StateFlow<PlaybackProgress?> = _playbackProgress.asStateFlow()
+
     private val _hardwareMetrics = MutableStateFlow(AudioHardwareMetrics())
     val hardwareMetrics: StateFlow<AudioHardwareMetrics> = _hardwareMetrics.asStateFlow()
+
+    /** Current Android media stream volume (`current` to `max`) for low-volume hints. */
+    fun mediaVolumeRatio(): Pair<Int, Int> {
+        val cur = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(10)
+        val max = runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(15)
+        return cur to max
+    }
 
     private val lock = ReentrantLock()
     private val hasWork = lock.newCondition()
@@ -164,6 +184,35 @@ class AudioMonitorPlayer(private val context: Context) {
     }
 
     /**
+     * Atomically replace any currently playing clips and begin playing [frame]
+     * immediately without tearing down or racing the mixer loop.
+     */
+    fun enqueueExclusive(frame: AudioFrame.PlayPcm) {
+        if (frame.pcm16Le.size < 4) return
+        val sampleCount = frame.pcm16Le.size / 2
+        val shorts = ShortArray(sampleCount)
+        ByteBuffer.wrap(frame.pcm16Le)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer()
+            .get(shorts)
+
+        lock.withLock {
+            if (stopped) return
+            activeClips.clear()
+            flushRequested = false
+            activeClips.add(ActiveClip(shorts, currentFrame, frame.label))
+            _nowPlayingLabel.value = frame.label
+            val durMs = (shorts.size.toLong() * 1000L) / (SAMPLE_RATE * CHANNELS)
+            _playbackProgress.value = PlaybackProgress(
+                label = frame.label,
+                positionMs = 0L,
+                durationMs = durMs,
+            )
+            hasWork.signalAll()
+        }
+    }
+
+    /**
      * Immediately silence active and scheduled audio (`RENDER_FLUSH_MIME`,
      * headphone unplug, mic open, or user Quiet tap).
      */
@@ -175,6 +224,7 @@ class AudioMonitorPlayer(private val context: Context) {
         }
         _isPlaying.value = false
         _nowPlayingLabel.value = null
+        _playbackProgress.value = null
     }
 
     fun flush() = stopImmediately()
@@ -200,6 +250,7 @@ class AudioMonitorPlayer(private val context: Context) {
         runCatching { thread?.join(500L) }
         _isPlaying.value = false
         _nowPlayingLabel.value = null
+        _playbackProgress.value = null
     }
 
     private fun runMixerLoop() {
@@ -291,8 +342,18 @@ class AudioMonitorPlayer(private val context: Context) {
                         }
                     }
                     currentFrame += CHUNK_FRAMES
-                    if (activeClips.isEmpty()) {
+                    val tracked = activeClips.lastOrNull()
+                    if (tracked == null) {
                         _nowPlayingLabel.value = null
+                        _playbackProgress.value = null
+                    } else {
+                        val durMs = (tracked.samples.size.toLong() * 1000L) / (SAMPLE_RATE * CHANNELS)
+                        val posMs = (tracked.cursorSamples.toLong() * 1000L) / (SAMPLE_RATE * CHANNELS)
+                        _playbackProgress.value = PlaybackProgress(
+                            label = tracked.label,
+                            positionMs = posMs.coerceIn(0L, durMs),
+                            durationMs = durMs,
+                        )
                     }
                 }
 
@@ -391,6 +452,7 @@ class AudioMonitorPlayer(private val context: Context) {
         }
         _isPlaying.value = false
         _nowPlayingLabel.value = null
+        _playbackProgress.value = null
     }
 
     companion object {

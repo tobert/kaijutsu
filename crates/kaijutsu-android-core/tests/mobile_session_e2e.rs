@@ -365,9 +365,17 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
             .expect("grant operator on root console");
     }
     let clip_wav = synth_mono_wav(16_000, &vec![4_000i16; 8_000]); // 0.5 s mono WAV
+    // Attach-only (`trigger_turn = false`) saves CAS + Asset block without submitting a turn prompt.
+    let attached = session
+        .upload_audio_clip(&root_id.to_string(), &clip_wav, None, false)
+        .expect("upload_audio_clip attach-only succeeds");
+    assert!(attached.send_outcome.is_none());
+
+    // Send (`trigger_turn = true`) also submits the accompanying caption prompt.
     let uploaded = session
-        .upload_audio_clip(&root_id.to_string(), &clip_wav, Some("hummed riff"))
+        .upload_audio_clip(&root_id.to_string(), &clip_wav, Some("hummed riff"), true)
         .expect("upload_audio_clip succeeds end-to-end");
+    assert!(uploaded.send_outcome.is_some());
     assert_eq!(uploaded.duration_ms, 500);
     assert_eq!(uploaded.bytes, clip_wav.len());
     assert!(!uploaded.asset_block_id.is_empty());

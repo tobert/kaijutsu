@@ -75,6 +75,7 @@ import dev.kaijutsu.android.core.MobileSpan
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.speech.ClipCaptureState
+import dev.kaijutsu.android.speech.PlaybackProgress
 
 /**
  * Primary "Within earshot" Chat & Speech screen.
@@ -96,6 +97,9 @@ fun ChatScreen(
     partialText: String,
     draftPhase: DraftPhaseUi,
     clipState: ClipCaptureState = ClipCaptureState.Idle,
+    clipDestinationLabel: String = "",
+    clipPreviewProgress: PlaybackProgress? = null,
+    clipMediaVolumeWarning: String? = null,
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -110,8 +114,10 @@ fun ChatScreen(
     onFinishListening: () -> Unit,
     onStartClipRecording: () -> Unit = {},
     onStopClipRecording: () -> Unit = {},
-    onPlayClipPreview: () -> Unit = {},
+    onToggleClipPreview: () -> Unit = {},
+    onToggleClipAutoLevel: () -> Unit = {},
     onDiscardClip: () -> Unit = {},
+    onSaveClipOnly: () -> Unit = {},
     onSendClip: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
@@ -431,14 +437,19 @@ fun ChatScreen(
                 )
             }
 
-            // Explicit Record Clip strip (recording meter or local staged preview/send).
+            // Explicit Record Clip strip (live meter or spectral timeline + preview/save/send).
             if (clipState !is ClipCaptureState.Idle) {
                 AudioClipStrip(
                     clipState = clipState,
+                    destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
                     hasCaption = draftText.isNotBlank(),
+                    previewProgress = clipPreviewProgress,
+                    mediaVolumeWarning = clipMediaVolumeWarning,
                     onStopRecording = onStopClipRecording,
-                    onPlayPreview = onPlayClipPreview,
+                    onTogglePreview = onToggleClipPreview,
+                    onToggleAutoLevel = onToggleClipAutoLevel,
                     onDiscardClip = onDiscardClip,
+                    onSaveClipOnly = onSaveClipOnly,
                     onSendClip = onSendClip,
                 )
             }

@@ -144,6 +144,7 @@ class MainActivity : ComponentActivity() {
     private var speakerEnabled by mutableStateOf(false)
     private var audioMonitorEnabled by mutableStateOf(false)
     private var loadingAudioHash by mutableStateOf<String?>(null)
+    private var clipMediaVolumeWarning by mutableStateOf<String?>(null)
     private var beatSnapshot by mutableStateOf(MobileBeatSnapshot())
     private var beatAnchoredMonoMs by mutableLongStateOf(0L)
     private var standTelemetry by mutableStateOf<MobileStandTelemetry?>(null)
@@ -302,8 +303,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isSpeaking by speechPlayer.isSpeaking.collectAsState()
             val isAudioPlaying by audioMonitorPlayer.isPlaying.collectAsState()
+            val playbackProgress by audioMonitorPlayer.playbackProgress.collectAsState()
             val hardwareMetrics by audioMonitorPlayer.hardwareMetrics.collectAsState()
             val clipState by audioClipRecorder.state.collectAsState()
+            val activeCtxInfo = contexts.firstOrNull { it.contextId == activeContextId }
+            val clipDestinationLabel = buildString {
+                append(activeContextLabel.ifBlank { activeCtxInfo?.label.orEmpty() })
+                val route = activeCtxInfo?.modelRoute?.trim().orEmpty()
+                if (route.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(route)
+                }
+            }
 
             KaijutsuTheme {
                 KaijutsuApp(
@@ -338,6 +349,9 @@ class MainActivity : ComponentActivity() {
                     partialText = partialText,
                     draftPhase = draftPhase,
                     clipState = clipState,
+                    clipDestinationLabel = clipDestinationLabel,
+                    clipPreviewProgress = playbackProgress,
+                    clipMediaVolumeWarning = clipMediaVolumeWarning,
                     detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
@@ -384,12 +398,18 @@ class MainActivity : ComponentActivity() {
                     onFinishListening = ::closeMicPreservingDraft,
                     onStartClipRecording = ::onRequestStartClipRecording,
                     onStopClipRecording = { audioClipRecorder.stop() },
-                    onPlayClipPreview = ::playStagedClipPreview,
+                    onToggleClipPreview = ::toggleStagedClipPreview,
+                    onToggleClipAutoLevel = {
+                        audioMonitorPlayer.stopImmediately()
+                        audioClipRecorder.toggleAutoLevel()
+                    },
                     onDiscardClip = {
                         audioMonitorPlayer.stopImmediately()
+                        clipMediaVolumeWarning = null
                         audioClipRecorder.discard()
                     },
-                    onSendClip = ::sendStagedAudioClip,
+                    onSaveClipOnly = { uploadStagedAudioClip(triggerTurn = false) },
+                    onSendClip = { uploadStagedAudioClip(triggerTurn = true) },
                     onDiscardDraft = {
                         listenJob?.cancel()
                         listenJob = null
@@ -745,6 +765,7 @@ class MainActivity : ComponentActivity() {
         closeMicPreservingDraft()
         speechPlayer.stopImmediately()
         audioMonitorPlayer.stopImmediately()
+        clipMediaVolumeWarning = null
         audioClipRecorder.start().onFailure { err ->
             Toast.makeText(
                 this,
@@ -754,35 +775,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun playStagedClipPreview() {
+    private fun toggleStagedClipPreview() {
         val staged = audioClipRecorder.state.value as? ClipCaptureState.Staged ?: return
+        if (audioMonitorPlayer.playbackProgress.value?.label == WavClipCodec.PREVIEW_LABEL) {
+            audioMonitorPlayer.stopImmediately()
+            return
+        }
         speechPlayer.stopImmediately()
-        audioMonitorPlayer.stopImmediately()
-        val frame = WavClipCodec.buildLocalPreviewFrame(staged.clip, "Local clip preview")
-        audioMonitorPlayer.enqueue(frame)
+        val (volCur, volMax) = audioMonitorPlayer.mediaVolumeRatio()
+        clipMediaVolumeWarning = when {
+            volCur <= 0 -> "Media volume muted (0/$volMax) — turn volume up to hear preview"
+            volCur == 1 && volMax >= 10 -> "Media volume very low ($volCur/$volMax)"
+            else -> null
+        }
+        val preview = WavClipCodec.buildLocalPreview(staged.clip)
+        audioMonitorPlayer.enqueueExclusive(preview.frame)
     }
 
-    private fun sendStagedAudioClip() {
+    private fun uploadStagedAudioClip(triggerTurn: Boolean) {
         val staged = audioClipRecorder.state.value as? ClipCaptureState.Staged ?: return
         val ctx = activeContextId
         val handle = sessionHandle.get()
         if (ctx.isNullOrBlank() || handle == 0L || !NativeBridge.isLoaded) {
-            Toast.makeText(this, "Connect to a server before sending clips", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Connect to a server before uploading clips", Toast.LENGTH_SHORT).show()
             return
         }
         val clip = staged.clip
-        val caption = draftText.trim()
+        val caption = if (triggerTurn) draftText.trim() else ""
         audioMonitorPlayer.stopImmediately()
-        audioClipRecorder.markSending(clip)
+        audioClipRecorder.markSending(
+            clip,
+            label = if (triggerTurn) "Sending audio clip" else "Saving audio clip",
+        )
         lifecycleScope.launch {
             try {
                 val raw = withContext(Dispatchers.IO) {
-                    NativeBridge.uploadAudioClip(handle, ctx, clip.wavBytes, caption)
+                    NativeBridge.uploadAudioClip(handle, ctx, clip.activeWavBytes, caption, triggerTurn)
                 }
                 val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
                 if (root?.get("ok")?.jsonPrimitive?.content == "true") {
                     audioClipRecorder.discard()
-                    if (caption.isNotEmpty() && activeContextId == ctx && draftText.trim() == caption) {
+                    clipMediaVolumeWarning = null
+                    if (triggerTurn && caption.isNotEmpty() && activeContextId == ctx && draftText.trim() == caption) {
                         draftText = ""
                         partialText = ""
                         draftWasDictated = false
@@ -792,7 +826,12 @@ class MainActivity : ComponentActivity() {
                     }
                     refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
                     val durLabel = WavClipCodec.formatDuration(clip.durationMs)
-                    Toast.makeText(this@MainActivity, "Sent audio clip ($durLabel)", Toast.LENGTH_SHORT).show()
+                    val toastMsg = if (triggerTurn) {
+                        "Sent audio clip ($durLabel)"
+                    } else {
+                        "Saved audio clip ($durLabel) to ${activeContextLabel.ifBlank { "context" }}"
+                    }
+                    Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
                 } else {
                     audioClipRecorder.restoreStaged(clip)
                     val err = root?.get("error")?.jsonPrimitive?.content ?: "upload failed"

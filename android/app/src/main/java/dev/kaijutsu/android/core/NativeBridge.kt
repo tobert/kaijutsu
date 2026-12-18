@@ -44,7 +44,13 @@ object NativeBridge {
     external fun pollAudioEvent(handle: Long, timeoutMs: Long): ByteArray?
     external fun fetchCasAudio(handle: Long, hash: String, label: String): ByteArray
     external fun fetchCasMedia(handle: Long, hash: String): ByteArray
-    external fun uploadAudioClip(handle: Long, contextId: String, wavBytes: ByteArray, caption: String): String
+    external fun uploadAudioClip(
+        handle: Long,
+        contextId: String,
+        wavBytes: ByteArray,
+        caption: String,
+        triggerTurn: Boolean,
+    ): String
     external fun renderSvgPng(svg: String, maxWidthPx: Int, lightPaperBg: Boolean): ByteArray
     external fun renderAbcPng(abcSource: String, targetWidthPx: Int): ByteArray
     external fun measureAbcSystems(abcSource: String, targetWidthPx: Int, staffScalePct: Int): String

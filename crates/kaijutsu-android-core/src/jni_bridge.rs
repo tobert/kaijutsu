@@ -448,6 +448,7 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadAudioCl
     context_id: JString,
     wav_bytes: jbyteArray,
     caption: JString,
+    trigger_turn: jboolean,
 ) -> jstring {
     catch_reply(&mut env, |env| {
         let ctx = read_str(env, context_id)?;
@@ -460,7 +461,7 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadAudioCl
         // Do not delete local ref owned by JVM caller.
         let _ = jarr.into_raw();
         let session = session_arc(handle)?;
-        session.upload_audio_clip(&ctx, &bytes, cap_opt.as_deref())
+        session.upload_audio_clip(&ctx, &bytes, cap_opt.as_deref(), trigger_turn != 0)
     })
 }
 
