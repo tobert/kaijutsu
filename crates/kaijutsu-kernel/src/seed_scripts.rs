@@ -988,8 +988,10 @@ mod tests {
                 "set -e",
                 "kj binding allow \"builtin.turn:done\"",
                 "kj tool load 'builtin.turn:done'",
+                "kj binding allow \"facade:edit_input\"",
+                "kj binding allow \"facade:submit_input\"",
             ],
-            "the binding stays exactly three lines"
+            "the binding allows only done and the two person input facades"
         );
         assert!(seed_files().iter().any(|(p, _)| p == path));
 
