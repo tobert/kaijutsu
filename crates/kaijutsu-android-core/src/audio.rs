@@ -755,9 +755,19 @@ impl MobileAudioController {
         *guard = None;
     }
 
-    /// Resolve a CAS hash from app-private cache or over SFTP (single-flight +
-    /// single redial on stale transport).
+    /// Resolve a CAS hash from app-private cache first (works 100% offline /
+    /// airplane mode without touching SSH/SFTP), falling back to lazy SFTP
+    /// (single-flight + single redial on stale transport) on a cache miss.
     pub async fn resolve_cas_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, String> {
+        let local_store = FileStore::read_only_at(&self.cas_cache_dir);
+        if let Ok(Some(bytes)) = local_store.retrieve(hash) {
+            // Self-verify cached bytes against the requested hash before trusting.
+            if ContentHash::from_data(&bytes) == *hash {
+                self.cas_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(bytes);
+            }
+        }
+
         let mut redialed = false;
         loop {
             let resolver = self
@@ -1467,5 +1477,31 @@ mod tests {
 
         assert!(validate_wav_clip(b"not a wav").is_err());
         assert!(validate_wav_clip(&synth_mono_wav(16_000, &[])).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_cas_bytes_hits_local_cache_offline_without_dialing_sftp() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let kp = crate::identity::generate_ed25519_keypair("offline-test").expect("keypair");
+        let ssh_config = SshConfig {
+            host: "127.0.0.1".into(),
+            port: 1, // unreachable — must never be dialed for a local cache hit
+            username: "amy".into(),
+            key_source: kaijutsu_client::KeySource::from_openssh_str(&kp.private_key_openssh, None)
+                .expect("key source"),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let ctrl = MobileAudioController::new(ssh_config, temp.path().join("cas"));
+        let wav = synth_mono_wav(16_000, &vec![5_000i16; 800]);
+        let hash = ctrl
+            .cache_local_blob(&wav, "audio/wav")
+            .expect("seed local cache");
+
+        let resolved = ctrl
+            .resolve_cas_bytes(&hash)
+            .await
+            .expect("cached CAS blob must resolve offline without SSH");
+        assert_eq!(resolved, wav);
+        assert_eq!(ctrl.cas_hits.load(Ordering::Relaxed), 1);
     }
 }

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Headphones
@@ -107,7 +108,9 @@ import dev.kaijutsu.android.core.MobileBeatSnapshot
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileVisual
+import dev.kaijutsu.android.core.ReadingPositionMath
 import dev.kaijutsu.android.core.StandChartItem
+import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
 import dev.kaijutsu.android.speech.ClipCaptureState
@@ -133,8 +136,10 @@ private val StandInk = Color(0xFF1A1A1A)
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun StandScreen(
+    contextId: String? = null,
     contextLabel: String,
     connectionSummary: String,
+    isOffline: Boolean = false,
     turnInFlight: Boolean,
     blocks: List<MobileBlock>,
     asks: List<MobileAskRow>,
@@ -158,6 +163,8 @@ fun StandScreen(
     standTelemetry: MobileStandTelemetry?,
     initialSubMode: StandSubMode = StandSubMode.Music,
     initialPinnedKey: String? = null,
+    initialStandState: StandReadingState = StandReadingState(),
+    onStandStateChange: (String, StandReadingState) -> Unit = { _, _ -> },
     staffScalePct: Int = 105,
     pedalNextSignal: Long = 0L,
     pedalPrevSignal: Long = 0L,
@@ -202,13 +209,20 @@ fun StandScreen(
         }
     }
 
-    var subMode by remember { mutableStateOf(initialSubMode) }
-    var pinnedKey by remember(initialPinnedKey) { mutableStateOf(initialPinnedKey) }
-    var dismissedPendingKey by remember { mutableStateOf<String?>(null) }
+    var subMode by remember(contextId) {
+        mutableStateOf(
+            if (initialStandState.subMode == "watch") StandSubMode.Watch else initialSubMode,
+        )
+    }
+    var pinnedKey by remember(contextId, initialPinnedKey) {
+        mutableStateOf(initialPinnedKey ?: initialStandState.pinnedChartKey)
+    }
+    var dismissedPendingKey by remember(contextId) { mutableStateOf<String?>(null) }
     // Default to 1-tap / Bluetooth-pedal Page Turn mode per Amy's stand ergonomics.
-    var pageTurnMode by remember { mutableStateOf(true) }
-    var currentPage by remember { mutableIntStateOf(0) }
-    var totalPages by remember { mutableIntStateOf(1) }
+    var pageTurnMode by remember(contextId) { mutableStateOf(initialStandState.pageTurnMode) }
+    var currentPage by remember(contextId) { mutableIntStateOf(initialStandState.currentPage.coerceAtLeast(0)) }
+    var totalPages by remember(contextId) { mutableIntStateOf(1) }
+    var lastActiveChartKey by remember(contextId) { mutableStateOf<String?>(null) }
     var feedOpen by remember { mutableStateOf(true) } // Default open on wide tablets.
     var showTypeBar by remember { mutableStateOf(false) }
     var showSyncSheet by remember { mutableStateOf(false) }
@@ -219,9 +233,36 @@ fun StandScreen(
         StandState.resolveChartSelection(charts, pinnedKey, dismissedPendingKey)
     }
 
-    // Reset page to 0 whenever the active chart changes.
-    LaunchedEffect(selection.active?.key) {
-        currentPage = 0
+    // Preserve saved page across tab switches, backgrounding, and network blips;
+    // reset to page 0 ONLY when switching from one resolved chart to a different one.
+    val activeChartKey = selection.active?.key
+    LaunchedEffect(activeChartKey) {
+        val next = ReadingPositionMath.resolveStandPageOnChartChange(
+            previousChartKey = lastActiveChartKey,
+            nextChartKey = activeChartKey,
+            currentPage = currentPage,
+            totalPages = totalPages.coerceAtLeast(currentPage + 1),
+        )
+        currentPage = next
+        if (activeChartKey != null) {
+            lastActiveChartKey = activeChartKey
+        }
+    }
+
+    // Persist Stand reading state (pinned chart, page, page-turn mode, sub-mode)
+    // whenever it changes so returning to Stand or reopening offline keeps the exact page.
+    val latestSaveStandState by rememberUpdatedState(onStandStateChange)
+    LaunchedEffect(contextId, pinnedKey, currentPage, pageTurnMode, subMode) {
+        val ctxId = contextId ?: return@LaunchedEffect
+        latestSaveStandState(
+            ctxId,
+            StandReadingState(
+                pinnedChartKey = pinnedKey,
+                currentPage = currentPage,
+                pageTurnMode = pageTurnMode,
+                subMode = if (subMode == StandSubMode.Watch) "watch" else "music",
+            ),
+        )
     }
 
     // Bluetooth pedal hardware key signals.
@@ -463,12 +504,27 @@ fun StandScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Chat", modifier = Modifier.size(18.dp))
                     }
 
-                    // Active context jump
+                    // Active context jump (subtly notes offline/cached mode without touching the score canvas)
                     AssistChip(
                         onClick = onOpenContexts,
+                        leadingIcon = if (isOffline) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Default.CloudOff,
+                                    contentDescription = "Offline cached score",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         label = {
                             Text(
-                                text = contextLabel.ifBlank { "Context" },
+                                text = buildString {
+                                    append(contextLabel.ifBlank { "Context" })
+                                    if (isOffline) append(" · cached")
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )

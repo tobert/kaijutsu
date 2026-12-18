@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.kaijutsu.android.core.AbcLayoutManifest
+import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileAudioRef
@@ -56,6 +57,7 @@ import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
+import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.speech.AudioHardwareMetrics
 import dev.kaijutsu.android.speech.ClipCaptureState
@@ -87,9 +89,14 @@ fun KaijutsuApp(
     contextLabel: String,
     activeContextId: String?,
     connectionSummary: String,
+    isOffline: Boolean = false,
     deviceIdentity: String?,
     turnInFlight: Boolean,
     blocks: List<MobileBlock>,
+    chatScrollAnchor: ChatScrollAnchor? = null,
+    onSaveChatScrollAnchor: (String, ChatScrollAnchor) -> Unit = { _, _ -> },
+    standReadingState: StandReadingState = StandReadingState(),
+    onSaveStandReadingState: (String, StandReadingState) -> Unit = { _, _ -> },
     contexts: List<MobileContextSummary>,
     asks: List<MobileAskRow>,
     draftText: String,
@@ -321,8 +328,10 @@ fun KaijutsuApp(
 
                 when {
                     selectedTab == RootTab.Stand -> StandScreen(
+                        contextId = activeContextId,
                         contextLabel = contextLabel,
                         connectionSummary = connectionSummary,
+                        isOffline = isOffline,
                         turnInFlight = turnInFlight,
                         blocks = blocks,
                         asks = asks,
@@ -345,6 +354,8 @@ fun KaijutsuApp(
                         manualNudgeMs = manualNudgeMs,
                         standTelemetry = standTelemetry,
                         initialPinnedKey = standPinnedChartKey,
+                        initialStandState = standReadingState,
+                        onStandStateChange = onSaveStandReadingState,
                         staffScalePct = staffScalePct,
                         pedalNextSignal = pedalNextSignal,
                         pedalPrevSignal = pedalPrevSignal,
@@ -391,11 +402,14 @@ fun KaijutsuApp(
                         )
                         VerticalDivider()
                         ChatScreen(
+                            contextId = activeContextId,
                             contextLabel = contextLabel,
                             connectionSummary = connectionSummary,
                             deviceIdentity = deviceIdentity,
                             turnInFlight = turnInFlight,
                             blocks = blocks,
+                            initialScrollAnchor = chatScrollAnchor,
+                            onSaveScrollAnchor = onSaveChatScrollAnchor,
                             draftText = draftText,
                             partialText = partialText,
                             draftPhase = draftPhase,
@@ -440,11 +454,14 @@ fun KaijutsuApp(
                         )
                     }
                     selectedTab == RootTab.Chat -> ChatScreen(
+                        contextId = activeContextId,
                         contextLabel = contextLabel,
                         connectionSummary = connectionSummary,
                         deviceIdentity = deviceIdentity,
                         turnInFlight = turnInFlight,
                         blocks = blocks,
+                        initialScrollAnchor = chatScrollAnchor,
+                        onSaveScrollAnchor = onSaveChatScrollAnchor,
                         draftText = draftText,
                         partialText = partialText,
                         draftPhase = draftPhase,

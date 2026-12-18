@@ -22,14 +22,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
@@ -51,6 +56,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -68,14 +74,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileSpan
 import dev.kaijutsu.android.core.MobileVisual
+import dev.kaijutsu.android.core.ReadingPositionMath
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.speech.ClipCaptureState
 import dev.kaijutsu.android.speech.PlaybackProgress
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
  * Primary "Within earshot" Chat & Speech screen.
@@ -88,11 +98,14 @@ import dev.kaijutsu.android.speech.PlaybackProgress
  */
 @Composable
 fun ChatScreen(
+    contextId: String? = null,
     contextLabel: String,
     connectionSummary: String,
     deviceIdentity: String?,
     turnInFlight: Boolean,
     blocks: List<MobileBlock>,
+    initialScrollAnchor: ChatScrollAnchor? = null,
+    onSaveScrollAnchor: (String, ChatScrollAnchor) -> Unit = { _, _ -> },
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
@@ -213,14 +226,89 @@ fun ChatScreen(
             }
         }
 
-        // Transcript — auto-scrolls only when a new block arrives, never on partial STT syllables.
+        // Transcript — snaps instantaneously to saved reading position on open/context
+        // switch (no slow animated crawl through history), tracks reading position by
+        // block ID, and only auto-follows new arrivals when already near the bottom.
         val listState = rememberLazyListState()
-        val tailId = blocks.lastOrNull()?.id
-        LaunchedEffect(tailId) {
-            if (blocks.isNotEmpty()) {
-                listState.animateScrollToItem(blocks.lastIndex)
+        val coroutineScope = rememberCoroutineScope()
+        val latestBlocks by rememberUpdatedState(blocks)
+        val latestAnchor by rememberUpdatedState(initialScrollAnchor)
+        val latestSaveAnchor by rememberUpdatedState(onSaveScrollAnchor)
+
+        var restoredForContextKey by remember { mutableStateOf<String?>(null) }
+        var lastSeenTailId by remember(contextId) { mutableStateOf<String?>(null) }
+        var hasUnreadBelow by remember(contextId) { mutableStateOf(false) }
+
+        val isNearBottom by remember {
+            derivedStateOf {
+                val visible = listState.layoutInfo.visibleItemsInfo
+                val lastVisible = visible.lastOrNull()?.index
+                ReadingPositionMath.isNearBottom(lastVisible, latestBlocks.size)
             }
         }
+
+        // Instant snap when entering a context (or once cached/live blocks first populate).
+        val restoreKey = if (blocks.isEmpty()) null else (contextId ?: "__default__")
+        LaunchedEffect(restoreKey) {
+            if (restoreKey == null || restoredForContextKey == restoreKey) return@LaunchedEffect
+            val target = ReadingPositionMath.resolveChatScrollTarget(latestBlocks, latestAnchor)
+            if (target != null) {
+                listState.scrollToItem(target.first, target.second)
+            }
+            restoredForContextKey = restoreKey
+            lastSeenTailId = latestBlocks.lastOrNull()?.id
+            hasUnreadBelow = false
+        }
+
+        // Follow new blocks ONLY when already at the bottom; never yank a user reading history.
+        val tailId = blocks.lastOrNull()?.id
+        LaunchedEffect(tailId) {
+            val prevTail = lastSeenTailId
+            if (tailId == null || restoredForContextKey != restoreKey) return@LaunchedEffect
+            if (prevTail != null && prevTail != tailId) {
+                if (isNearBottom) {
+                    listState.animateScrollToItem(blocks.lastIndex)
+                    hasUnreadBelow = false
+                } else {
+                    hasUnreadBelow = true
+                }
+            }
+            lastSeenTailId = tailId
+        }
+
+        // Persist settled reading anchor by stable block ID.
+        LaunchedEffect(contextId, listState) {
+            val ctx = contextId ?: return@LaunchedEffect
+            snapshotFlow {
+                Triple(
+                    listState.isScrollInProgress,
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { (scrolling, firstIdx, offsetPx) ->
+                    if (scrolling) return@collect
+                    if (restoredForContextKey != ctx) return@collect
+                    val curBlocks = latestBlocks
+                    if (curBlocks.isEmpty()) return@collect
+                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+                    val atBottom = ReadingPositionMath.isNearBottom(lastVisible, curBlocks.size)
+                    if (atBottom) {
+                        hasUnreadBelow = false
+                    }
+                    val anchorBlockId = curBlocks.getOrNull(firstIdx)?.id
+                    latestSaveAnchor(
+                        ctx,
+                        ChatScrollAnchor(
+                            blockId = anchorBlockId,
+                            offsetPx = offsetPx,
+                            atBottom = atBottom,
+                        ),
+                    )
+                }
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -257,6 +345,42 @@ fun ChatScreen(
                             onOpenFullscreenVisual = { fullscreenVisual = it },
                             onOpenChartInStand = onOpenChartInStand,
                         )
+                    }
+                }
+            }
+
+            // Floating snap-to-latest control whenever scrolled up reading history.
+            if (!isNearBottom && blocks.isNotEmpty()) {
+                if (hasUnreadBelow) {
+                    FilledTonalButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                listState.scrollToItem(blocks.lastIndex)
+                                hasUnreadBelow = false
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = if (immersiveReading) 52.dp else 12.dp),
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New", maxLines = 1)
+                    }
+                } else {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                listState.scrollToItem(blocks.lastIndex)
+                                hasUnreadBelow = false
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = if (immersiveReading) 52.dp else 12.dp),
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = "Jump to latest")
                     }
                 }
             }

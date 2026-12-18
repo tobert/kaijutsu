@@ -32,11 +32,13 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.kaijutsu.android.core.AudioFrame
 import dev.kaijutsu.android.core.AudioFrameParser
+import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.ContextRotation
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.KeypairMaterial
 import dev.kaijutsu.android.core.KeystoreVault
+import dev.kaijutsu.android.core.LocalStateStore
 import dev.kaijutsu.android.core.MediaBitmapCache
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileAudioRef
@@ -53,6 +55,7 @@ import dev.kaijutsu.android.core.PedalAction
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.ServerProfileStore
+import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
@@ -98,6 +101,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var vault: KeystoreVault
     private lateinit var profileStore: ServerProfileStore
+    private lateinit var localStateStore: LocalStateStore
     private lateinit var speechPlayer: SpeechPlayer
     private lateinit var audioMonitorPlayer: AudioMonitorPlayer
     private val audioClipRecorder = AudioClipRecorder()
@@ -135,7 +139,10 @@ class MainActivity : ComponentActivity() {
     private var activeContextLabel by mutableStateOf("")
     private var detectedRotation by mutableStateOf<RotatedSuccessor?>(null)
     private var connectionSummary by mutableStateOf("Offline")
+    private var isConnectedLive by mutableStateOf(false)
     private var blocks by mutableStateOf<List<MobileBlock>>(emptyList())
+    private var activeChatAnchor by mutableStateOf<ChatScrollAnchor?>(null)
+    private var activeStandState by mutableStateOf(StandReadingState())
     private var contexts by mutableStateOf<List<MobileContextSummary>>(emptyList())
     private var asks by mutableStateOf<List<MobileAskRow>>(emptyList())
     private var draftText by mutableStateOf("")
@@ -202,6 +209,9 @@ class MainActivity : ComponentActivity() {
             audioClipRecorder.stop()
             speechPlayer.stopImmediately()
             audioMonitorPlayer.stopImmediately()
+            if (::localStateStore.isInitialized) {
+                localStateStore.flushPositions()
+            }
             if (NativeBridge.isLoaded) {
                 lifecycleScope.launch(Dispatchers.IO) {
                     sessionMutex.withLock {
@@ -267,8 +277,36 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
         val pushPrefs = getSharedPreferences(KaijutsuPushReceiver.PREFS_NAME, MODE_PRIVATE)
         profileStore = ServerProfileStore(prefs)
+        localStateStore = LocalStateStore(cacheDir.resolve("state"), prefs)
         savedServers = profileStore.loadAll()
         tailscaleStatus = TailscaleDetector.detect(this)
+
+        // Hydrate cached contexts, last viewed transcript, reading anchor, and
+        // Stand chart/page immediately so cold launch and airplane mode show
+        // stable music & conversation before SSH connects.
+        val cachedContexts = localStateStore.loadContexts()
+        if (cachedContexts.isNotEmpty()) {
+            contexts = cachedContexts
+        }
+        val savedTab = prefs.getString("last_tab", null)
+        if (savedTab == "stand") {
+            selectedTab = RootTab.Stand
+        }
+        val savedLastCtxId = prefs.getString("last_context_id", null)
+        val savedLastCtxLabel = prefs.getString("last_context_label", null)
+        if (!savedLastCtxId.isNullOrBlank()) {
+            activeContextId = savedLastCtxId
+            activeContextLabel = savedLastCtxLabel
+                ?: cachedContexts.firstOrNull { it.contextId == savedLastCtxId }?.label
+                ?: savedLastCtxId.take(8)
+            activeContextLiveLabel = activeContextLabel
+            activeContextPerformer = cachedContexts.firstOrNull { it.contextId == savedLastCtxId }?.performer
+            activeChatAnchor = localStateStore.getChatAnchor(savedLastCtxId)
+            activeStandState = localStateStore.getStandState(savedLastCtxId)
+            localStateStore.loadTranscript(savedLastCtxId)?.let { cachedBlocks ->
+                blocks = cachedBlocks
+            }
+        }
 
         handleIncomingIntent(intent)
 
@@ -321,6 +359,9 @@ class MainActivity : ComponentActivity() {
                     selectedTab = selectedTab,
                     onSelectTab = { tab ->
                         selectedTab = tab
+                        if (tab == RootTab.Chat || tab == RootTab.Stand) {
+                            prefs.edit().putString("last_tab", if (tab == RootTab.Stand) "stand" else "chat").apply()
+                        }
                         if (tab == RootTab.Contexts) {
                             refreshContexts()
                         }
@@ -340,9 +381,24 @@ class MainActivity : ComponentActivity() {
                     contextLabel = activeContextLabel,
                     activeContextId = activeContextId,
                     connectionSummary = connectionSummary,
+                    isOffline = !isConnectedLive,
                     deviceIdentity = fingerprint?.take(18),
                     turnInFlight = contexts.firstOrNull { it.contextId == activeContextId }?.running == true,
                     blocks = blocks,
+                    chatScrollAnchor = activeChatAnchor,
+                    onSaveChatScrollAnchor = { ctxId, anchor ->
+                        localStateStore.putChatAnchor(ctxId, anchor)
+                        if (activeContextId == ctxId) {
+                            activeChatAnchor = anchor
+                        }
+                    },
+                    standReadingState = activeStandState,
+                    onSaveStandReadingState = { ctxId, state ->
+                        localStateStore.putStandState(ctxId, state)
+                        if (activeContextId == ctxId) {
+                            activeStandState = state
+                        }
+                    },
                     contexts = contexts,
                     asks = asks,
                     draftText = draftText,
@@ -534,6 +590,9 @@ class MainActivity : ComponentActivity() {
         closeMicPreservingDraft()
         audioClipRecorder.stop()
         speechPlayer.stopImmediately()
+        if (::localStateStore.isInitialized) {
+            localStateStore.flushPositions()
+        }
         super.onPause()
     }
 
@@ -612,7 +671,11 @@ class MainActivity : ComponentActivity() {
         activeContextLiveLabel = targetInfo?.takeIf { !it.archived }?.label ?: newLabel.takeIf { it.isNotBlank() }
         activeContextPerformer = targetInfo?.performer
         detectedRotation = null
-        blocks = emptyList()
+        standPinnedChartKey = null
+        activeChatAnchor = localStateStore.getChatAnchor(newContextId)
+        activeStandState = localStateStore.getStandState(newContextId)
+        blocks = localStateStore.loadTranscript(newContextId).orEmpty()
+        localStateStore.flushPositions()
         getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
             .edit()
             .putString("last_context_id", newContextId)
@@ -1052,6 +1115,7 @@ class MainActivity : ComponentActivity() {
                     val data = root["data"]?.jsonObject
                     when (val state = data?.get("state")?.jsonPrimitive?.content) {
                         "connected" -> {
+                            isConnectedLive = true
                             val who = data["principal_name"]?.jsonPrimitive?.content
                             connectionSummary = if (!who.isNullOrBlank()) {
                                 "Connected ($who)"
@@ -1079,24 +1143,29 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         "connecting" -> {
+                            isConnectedLive = false
                             val attempt = data["attempt"]?.jsonPrimitive?.content ?: "1"
                             connectionSummary = "Connecting to $host:$port (attempt $attempt)…"
                         }
                         "cooldown" -> {
+                            isConnectedLive = false
                             val err = data["last_error"]?.jsonPrimitive?.content ?: "retrying"
                             connectionSummary = "Retrying ($err)"
                             hydratedOnce = false
                         }
                         "suspended" -> {
+                            isConnectedLive = false
                             connectionSummary = "Suspended"
                             hydratedOnce = false
                         }
                         "terminal" -> {
+                            isConnectedLive = false
                             val reason = data["reason"]?.jsonPrimitive?.content ?: "failed"
                             connectionSummary = "Disconnected: $reason"
                             break
                         }
                         else -> {
+                            isConnectedLive = false
                             if (state != null) connectionSummary = state
                         }
                     }
@@ -1144,6 +1213,9 @@ class MainActivity : ComponentActivity() {
             json.decodeFromString<List<MobileContextSummary>>(root["data"].toString())
         }.getOrNull() ?: return null
         applyContextList(list)
+        withContext(Dispatchers.IO) {
+            localStateStore.saveContexts(list)
+        }
         return list
     }
 
@@ -1196,7 +1268,12 @@ class MainActivity : ComponentActivity() {
                 json.decodeFromString<MobileTranscriptSnapshot>(root["data"].toString())
             }.getOrNull() ?: return
             if (activeContextId == snap.contextId) {
-                blocks = snap.blocks
+                if (blocks != snap.blocks) {
+                    blocks = snap.blocks
+                }
+                withContext(Dispatchers.IO) {
+                    localStateStore.saveTranscript(snap.contextId, snap.blocks)
+                }
                 // Invariant: never start TTS while mic is open or app is backgrounded.
                 if (speakerEnabled &&
                     !resetBaseline &&
