@@ -12,6 +12,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, decoder
 use tracing::warn;
 
 use kaijutsu_audio::{REF_STALE_MAX, StampAge, stamp_age};
+use crate::log_gate::{ErrorTally, TallyReporter};
 
 /// One command the scheduler thread understands. Bevy systems never
 /// construct these directly (see [`AudioSchedulerHandle`]'s convenience
@@ -85,18 +86,19 @@ pub(crate) fn spawn(output_name: Option<String>, priority: u8) -> Result<(AudioS
     let (tx, rx) = unbounded();
     let failed = Arc::new(AtomicBool::new(false));
     let worker_failed = failed.clone();
+    let tally = Arc::new(ErrorTally::new());
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let join = std::thread::Builder::new()
         .name("kaijutsu-audio-sched".into())
         .spawn(move || {
-            let initialized = open_output(output_name.as_deref(), worker_failed.clone());
+            let initialized = open_output(output_name.as_deref(), worker_failed.clone(), tally.clone());
             match initialized {
                 Ok(output) => {
                     if let Err(e) = crate::scheduling::set_priority(priority) {
                         warn!("{e}; continuing at the current scheduling priority");
                     }
                     let _ = ready_tx.send(Ok(()));
-                    run(rx, output, worker_failed)
+                    run(rx, output, worker_failed, TallyReporter::new("audio output stream", tally))
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.clone()));
@@ -108,7 +110,7 @@ pub(crate) fn spawn(output_name: Option<String>, priority: u8) -> Result<(AudioS
     Ok((AudioSchedulerHandle { tx, failed }, join))
 }
 
-fn open_output(name: Option<&str>, failed: Arc<AtomicBool>) -> Result<MixerDeviceSink, String> {
+fn open_output(name: Option<&str>, failed: Arc<AtomicBool>, tally: Arc<ErrorTally<cpal::StreamError>>) -> Result<MixerDeviceSink, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
     let device = match name {
@@ -152,7 +154,8 @@ fn open_output(name: Option<&str>, failed: Arc<AtomicBool>) -> Result<MixerDevic
     };
     DeviceSinkBuilder::from_device(device).map_err(|e| e.to_string())?
         .with_error_callback(move |error| {
-            tracing::error!("audio device stream failed: {error}");
+            // cpal calls this on every failed poll: count only, the owner logs.
+            tally.record(error);
             failed.store(true, AtomicOrdering::Relaxed);
         })
         .open_stream().map_err(|e| format!("cannot open audio output: {e}"))
@@ -392,14 +395,22 @@ fn handle_cmd(
 /// sleep-until-deadline wait — a fresh command wakes it early with no
 /// separate unpark to wire up, and a timeout means it's time to fire
 /// whatever's ready.
-fn run(rx: Receiver<SchedulerCmd>, output: MixerDeviceSink, failed: Arc<AtomicBool>) -> Result<(), String> {
+fn run(
+    rx: Receiver<SchedulerCmd>,
+    output: MixerDeviceSink,
+    failed: Arc<AtomicBool>,
+    mut errors: TallyReporter<cpal::StreamError>,
+) -> Result<(), String> {
     let output = Some(output);
     let mut pending: BinaryHeap<Scheduled<BoxedSource>> = BinaryHeap::new();
     let mut live: Vec<Player> = Vec::new();
     let mut next_seq: u64 = 0;
 
     loop {
-        if failed.load(AtomicOrdering::Relaxed) { return Err("audio output stream failed; restart the audio node after restoring the device".into()); }
+        errors.poll(Instant::now());
+        if failed.load(AtomicOrdering::Relaxed) {
+            errors.finish(Instant::now());
+            return Err("audio output stream failed; restart the audio node after restoring the device".into()); }
         // Opportunistic pruning: cheap, and keeps `live` from growing
         // unbounded across a long session.
         live.retain(|p| !p.empty());

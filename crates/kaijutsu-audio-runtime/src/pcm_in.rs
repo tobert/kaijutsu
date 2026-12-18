@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
 use kaijutsu_client::KernelClockHandle;
 
-use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore, PcmStampClock, PcmStampState};
+use crate::log_gate::{ErrorTally, RateGate, REPEAT_INTERVAL};
+use crate::pcm_history::{
+    PcmHistoryLimits, PcmHistoryStore, PcmSourceState, PcmStampClock, PcmStampState,
+};
 
 /// One queued callback block. 16 slots of 64 KiB bound capture RAM to 1 MiB
 /// per input before the history budget; a larger or late block is dropped and
@@ -331,6 +334,8 @@ pub(crate) struct QueueDrainer {
     last_dropped_blocks: u64,
     last_dropped_frames: u64,
     stamp: Option<PcmStampState>,
+    /// A run of bad blocks logs once per interval, not once per block.
+    reject_log: RateGate,
 }
 
 impl QueueDrainer {
@@ -341,6 +346,7 @@ impl QueueDrainer {
             last_dropped_blocks: 0,
             last_dropped_frames: 0,
             stamp: None,
+            reject_log: RateGate::new(REPEAT_INTERVAL),
         }
     }
 
@@ -368,6 +374,7 @@ impl QueueDrainer {
         while let Some(result) = consumer.pop_with(|meta, bytes| {
             decode_samples(self.format, bytes).map(|samples| (meta, samples))
         }) {
+            store.note_block_received(&self.address, now);
             match result {
                 Ok((meta, samples)) => {
                     if meta.dropped_blocks_before != last_blocks
@@ -395,13 +402,16 @@ impl QueueDrainer {
                         meta.epoch_ns,
                         meta.observed_at,
                         samples,
-                    ) {
-                        tracing::warn!(source = %self.address, %error, "PCM block rejected");
+                    ) && let Some(held_back) = self.reject_log.hit(now)
+                    {
+                        tracing::warn!(source = %self.address, %error, held_back, "PCM block rejected");
                     }
                 }
                 Err(error) => {
                     store.mark_loss(&self.address, now);
-                    tracing::warn!(source = %self.address, %error, "PCM capture block rejected");
+                    if let Some(held_back) = self.reject_log.hit(now) {
+                        tracing::warn!(source = %self.address, %error, held_back, "PCM capture block rejected");
+                    }
                 }
             }
         }
@@ -427,6 +437,44 @@ impl QueueDrainer {
         }
         self.last_dropped_blocks = last_blocks;
         self.last_dropped_frames = last_frames;
+    }
+}
+
+/// Owner-side delivery watch for one source: logs each state change once.
+/// Runs on the worker thread, never in the device callback.
+pub(crate) struct HealthWatch {
+    address: String,
+    last: PcmSourceState,
+}
+
+impl HealthWatch {
+    pub(crate) fn new(address: String) -> Self {
+        Self { address, last: PcmSourceState::Starting }
+    }
+
+    pub(crate) fn observe(&mut self, store: &PcmHistoryStore, now: Instant) {
+        let Some(health) = store.source_health(&self.address, now) else {
+            return;
+        };
+        if health.state == self.last {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.last, health.state);
+        let source = self.address.as_str();
+        match health.state {
+            PcmSourceState::NoFirstFrame | PcmSourceState::Stalled => tracing::error!(
+                source,
+                idle_ms = health.idle.as_millis() as u64,
+                "music input {}; capture left running, restart the audio node if the device does not recover",
+                health.error.as_deref().unwrap_or("not delivering")
+            ),
+            PcmSourceState::Flowing if previous != PcmSourceState::Starting => tracing::info!(
+                source,
+                idle_ms = health.idle.as_millis() as u64,
+                "music input delivering frames again after {previous:?}"
+            ),
+            PcmSourceState::Flowing | PcmSourceState::Starting | PcmSourceState::Stopped => {}
+        }
     }
 }
 
@@ -890,7 +938,12 @@ pub(crate) fn spawn_music_input(
                 );
                 frame_cursor = frame_cursor.saturating_add(frames);
             };
-            let error_callback = move |_error: cpal::StreamError| {
+            // cpal calls this once per failed poll: count, keep the first, and
+            // leave formatting and logging to the owner below.
+            let stream_errors = Arc::new(ErrorTally::<cpal::StreamError>::new());
+            let callback_errors = stream_errors.clone();
+            let error_callback = move |error_value: cpal::StreamError| {
+                callback_errors.record(error_value);
                 error.signal_error();
             };
             let stream = match opened.device.build_input_stream_raw(
@@ -922,19 +975,26 @@ pub(crate) fn spawn_music_input(
             let mut consumer = consumer;
             let mut drainer = QueueDrainer::new(address.clone(), format);
             let mut stop_error: Option<String> = None;
+            let mut health = HealthWatch::new(address.clone());
             while !worker_stop.load(Ordering::Relaxed) {
                 {
                     let mut store = pcm.lock().expect("PCM observation lock poisoned");
-                    drainer.drain(&mut consumer, &mut store, Instant::now());
+                    let now = Instant::now();
+                    drainer.drain(&mut consumer, &mut store, now);
+                    health.observe(&store, now);
                 }
                 if consumer.has_error() {
                     let now = Instant::now();
                     let mut store = pcm.lock().expect("PCM observation lock poisoned");
                     drainer.drain(&mut consumer, &mut store, now);
-                    let error = "music input stream reported an error; capture stopped".to_string();
+                    let errors = stream_errors.count();
+                    let cause = stream_errors
+                        .take_first()
+                        .map_or_else(|| "unknown error".to_string(), |first| first.to_string());
+                    let error = format!("music input stream reported an error; capture stopped: {cause}");
                     finish_stopped_capture(&mut store, &address, now, Some(error.clone()), true);
                     stop_error = Some(error);
-                    tracing::warn!(source = %address, "music input stream error; capture stopped");
+                    tracing::warn!(source = %address, errors, "music input stream error; capture stopped: {cause}");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -957,6 +1017,8 @@ pub(crate) fn spawn_music_input(
 
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod health_tests;
 
 #[cfg(test)]
 mod tests {

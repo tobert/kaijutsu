@@ -13,6 +13,13 @@ use serde::Serialize;
 use uuid::Uuid;
 
 const STALE_HEAD: Duration = Duration::from_secs(1);
+/// A started input that has delivered no block this long after start is
+/// `no_first_frame`: past USB enumeration and stream start-up, short of a
+/// human noticing.
+pub(crate) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+/// Silence after the last block that makes a flowing input `stalled`: the
+/// same bound that makes a head stale for keep.
+pub(crate) const STALL_AFTER: Duration = STALE_HEAD;
 /// Largest residual between a block's observed capture time and the clock
 /// model before the block is a discontinuity (early) or suspect (late).
 const MAX_CAPTURE_TIME_SKEW: Duration = Duration::from_millis(5);
@@ -269,12 +276,41 @@ pub struct PcmStampState {
     pub unverified: bool,
 }
 
+/// Whether an input is delivering blocks, judged from receipt times on the
+/// owner side. Visibility only: no state reopens or ends the capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcmSourceState {
+    /// Watch registered, no block yet, inside `FIRST_FRAME_TIMEOUT`.
+    Starting,
+    /// A block arrived within `STALL_AFTER`.
+    Flowing,
+    /// Still no block `FIRST_FRAME_TIMEOUT` after start.
+    NoFirstFrame,
+    /// Blocks arrived before, none for `STALL_AFTER`.
+    Stalled,
+    /// The watch ended (device error or shutdown); see `error`.
+    Stopped,
+}
+
+/// A source's delivery state and, when it is a fault, its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PcmSourceHealth {
+    pub state: PcmSourceState,
+    /// Since the last block, or since start when none arrived.
+    pub idle: Duration,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PcmSourceStatus {
     pub kind: &'static str,
     pub address: String,
     pub generation: Uuid,
     pub listening: bool,
+    pub state: PcmSourceState,
+    /// Milliseconds since the last block arrived (since start when none has).
+    pub idle_ms: u64,
     pub format: PcmFormat,
     pub retained_frames: u64,
     pub retained_bytes: usize,
@@ -313,6 +349,9 @@ struct PcmSource {
     /// Consecutive late blocks, held in order.
     held: Vec<Suspect>,
     last_observed: Instant,
+    started_at: Instant,
+    /// Owner-side receipt time of the last block, kept or rejected.
+    last_block_at: Option<Instant>,
     /// Model time of the last committed block's end; survives invalidation
     /// so a block after loss can still be checked for moving backward.
     last_end_at: Option<Instant>,
@@ -394,6 +433,8 @@ impl PcmHistoryStore {
                 clock: None,
                 held: Vec::new(),
                 last_observed: now,
+                started_at: now,
+                last_block_at: None,
                 last_end_at: None,
                 drift_clamped: false,
                 stamp: PcmStampState::default(),
@@ -440,6 +481,17 @@ impl PcmHistoryStore {
         if let Some(source) = self.sources.get_mut(address) {
             source.stamp = stamp;
         }
+    }
+
+    /// The owner drained a block for this source at `now`.
+    pub(crate) fn note_block_received(&mut self, address: &str, now: Instant) {
+        if let Some(source) = self.sources.get_mut(address) {
+            source.last_block_at = Some(now);
+        }
+    }
+
+    pub(crate) fn source_health(&self, address: &str, now: Instant) -> Option<PcmSourceHealth> {
+        self.sources.get(address).map(|source| source.health(now))
     }
 
     pub fn head(&self, address: &str) -> Option<PcmHead> {
@@ -744,11 +796,14 @@ impl PcmHistoryStore {
                     self.limits.artifact_bytes as u64,
                 )
                 .unwrap_or(0);
+                let health = source.health(now);
                 PcmSourceStatus {
                     kind: "pcm",
                     address: source.address.clone(),
                     generation: source.generation,
                     listening: source.listening,
+                    state: health.state,
+                    idle_ms: health.idle.as_millis().min(u128::from(u64::MAX)) as u64,
                     format: source.format,
                     retained_frames: source.ring.retained_frames(),
                     retained_bytes: source.ring.retained_bytes(),
@@ -772,7 +827,8 @@ impl PcmHistoryStore {
                     error: source
                         .error
                         .clone()
-                        .or_else(|| source.stamp.unverified.then(|| STAMP_UNVERIFIED_ERROR.to_string())),
+                        .or_else(|| source.stamp.unverified.then(|| STAMP_UNVERIFIED_ERROR.to_string()))
+                        .or(health.error),
                 }
             })
             .collect()
@@ -833,6 +889,31 @@ impl PcmHistoryStore {
 }
 
 impl PcmSource {
+    fn health(&self, now: Instant) -> PcmSourceHealth {
+        let since = |at: Instant| now.saturating_duration_since(at);
+        let (state, idle, error) = match (self.listening, self.last_block_at) {
+            (false, last) => (PcmSourceState::Stopped, since(last.unwrap_or(self.started_at)), None),
+            (true, None) => {
+                let idle = since(self.started_at);
+                if idle < FIRST_FRAME_TIMEOUT {
+                    (PcmSourceState::Starting, idle, None)
+                } else {
+                    let error = format!("no frames received {} ms after start", idle.as_millis());
+                    (PcmSourceState::NoFirstFrame, idle, Some(error))
+                }
+            }
+            (true, Some(last)) => {
+                let idle = since(last);
+                if idle <= STALL_AFTER {
+                    (PcmSourceState::Flowing, idle, None)
+                } else {
+                    (PcmSourceState::Stalled, idle, Some(format!("no frames for {} ms", idle.as_millis())))
+                }
+            }
+        };
+        PcmSourceHealth { state, idle, error }
+    }
+
     /// Drop the read head and clock model; the next block re-anchors.
     fn invalidate(&mut self) {
         self.lost = self.lost.saturating_add(1);

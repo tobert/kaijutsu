@@ -242,6 +242,8 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
     let inventory_own_client = inventory_reader.as_ref().and_then(|r| r.client_id().ok());
     let mut inventory_revision = 0u64;
     let mut last_inventory_report: Option<std::time::Instant> = None;
+    // The snapshot is retried every tick; a persistent failure logs per interval.
+    let mut snapshot_failures = crate::log_gate::RateGate::new(crate::log_gate::REPEAT_INTERVAL);
     let mut last_inventory_snapshot: Option<crate::patch_graph::PatchGraphSnapshot> = None;
     let mut last_inventory_render_events = 0u64;
     let mut last_inventory_input_events: BTreeMap<String, u64> = BTreeMap::new();
@@ -400,7 +402,11 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
                             last_inventory_snapshot = Some(snapshot);
                         }
                     }
-                    Err(e) => tracing::warn!("audio inventory snapshot failed: {e}"),
+                    Err(e) => {
+                        if let Some(held_back) = snapshot_failures.hit(std::time::Instant::now()) {
+                            tracing::warn!(held_back, "audio inventory snapshot failed: {e}");
+                        }
+                    }
                 }
             }
             if let Some(target) = context {

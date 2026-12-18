@@ -70,6 +70,40 @@ fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
 counts overflow; the owner worker holds locks, decodes samples, updates bounded
 history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO.
 
+Each PCM source reports `state`, `idle_ms` and, for a fault, `error`. The
+worker judges delivery from the time it drained the last block (never in the
+device callback), so a stream that is RUNNING with a frozen hardware pointer
+no longer looks healthy:
+
+- `starting`: watch registered, no block yet, under 2 s since start.
+- `flowing`: a block arrived within the last 1 s (the `STALE_HEAD` bound).
+- `no_first_frame`: no block 2 s after start; `error` says so.
+- `stalled`: blocks arrived before, none for over 1 s; `error` is
+  `no frames for N ms`.
+- `stopped`: the watch ended (device error or shutdown); `error` carries why.
+
+`idle_ms` is the time since the last block (since start when none arrived).
+The first `error` of any source rolls up into `pcm.error`. These states are
+visibility only: capture is not reopened, ended or restarted, and `lost` and
+`gaps` still count only what the queue and clock model observed. Each
+transition into `no_first_frame` or `stalled` logs one ERROR line, and a return
+to `flowing` logs one INFO line. Example source entry:
+
+```json
+{"address":"pcm:alsa:plughw:CARD=6,DEV=0","listening":true,"state":"stalled",
+ "idle_ms":49197,"head_age_ms":49197,"covered_seconds":0.02,"lost":0,"gaps":0,
+ "error":"no frames for 49197 ms"}
+```
+
+Stream-error callbacks only count. cpal calls the output error callback on
+every failed poll (a USB disconnect gave 12-23k lines in a second), so the
+callback counts, keeps the first error and sets the failed flag; the owning
+thread logs one ERROR with the first error's text, then at most one WARN count
+per 5 s, and a final count when the output scheduler exits on the failure. The
+input error callback does the same and its text is now in the stop reason.
+Repeating per-block rejections and failed inventory snapshots log the first
+occurrence, then once per 5 s with `held_back`, the count withheld.
+
 Each block's capture time comes from cpal's stamp, not its receipt. cpal
 reports `callback = htstamp − trigger` and `capture = callback − delay` on
 its timestamp clock: MONOTONIC_RAW, or MONOTONIC if the driver refused RAW
