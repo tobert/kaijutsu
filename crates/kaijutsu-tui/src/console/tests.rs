@@ -529,6 +529,34 @@ fn stop_invalidates_pending_proposal_and_unknown_outcome_renders_clearly() {
         unknown_screen.contains("ALLOWED · UNKNOWN"),
         "expected UNKNOWN outcome badge:\n{unknown_screen}"
     );
+
+    // Unknown future capnp union/enum decode failure maps to unavailable(unknown)
+    // and fails closed without ever falling back to shell.
+    session.apply_event(ConsoleEvent::KernelState(
+        super::contract::AuthenticatedConsoleState {
+            console_label: "console".to_string(),
+            person_name: "person".to_string(),
+            kernel_pin: session.kernel_pin.clone(),
+            capability: AssistCapability::Unavailable(GuidanceReason::UnknownProtocol {
+                detail: "NotInSchema(99)".to_string(),
+            }),
+            phase: ConsolePhase::AssistedIdle, // Even if mis-tagged, must fail closed!
+            epoch: 3,
+            pending_proposal: None,
+            last_outcome: None,
+            handoff: None,
+            greeting: None,
+        },
+    ));
+    assert_eq!(session.phase, ConsolePhase::ConnectedUnassisted);
+    type_text(&mut session, "rm -rf /never");
+    session.handle_key(key(KeyCode::Enter));
+    assert!(session.adapter.shell_commands.is_empty());
+    let unknown_proto_screen = render_text(&session, 90, 22);
+    assert!(
+        unknown_proto_screen.contains("UNAVAILABLE (UNKNOWN)"),
+        "expected fail-closed unavailable(unknown) badge:\n{unknown_proto_screen}"
+    );
 }
 
 #[test]

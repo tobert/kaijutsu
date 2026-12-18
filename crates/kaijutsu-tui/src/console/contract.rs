@@ -370,8 +370,12 @@ pub enum GuidanceReason {
     MissingModel,
     /// Authenticated key is `SpecializedMcp` or `Unknown` rather than a `User`-role key (`not_user_key`).
     NotUserKey { key_role: String },
+    /// Authenticated principal is not the console's owner (`not_owner`).
+    NotOwner,
     /// Console assistance is not configured on this kernel (`not_configured`).
     NotConfigured,
+    /// Client could not decode a future/unknown console-assist union or enum variant (`unavailable(unknown)`).
+    UnknownProtocol { detail: String },
     /// Selected backend or provider is not supported for assisted mode.
     UnsupportedBackend { backend: String },
     /// Identity could not be uniquely resolved.
@@ -388,7 +392,9 @@ impl GuidanceReason {
             Self::OldKernel { .. } => "OLD KERNEL",
             Self::MissingModel => "NO MODEL",
             Self::NotUserKey { .. } => "NOT USER KEY",
+            Self::NotOwner => "NOT OWNER",
             Self::NotConfigured => "NOT CONFIGURED",
+            Self::UnknownProtocol { .. } => "UNAVAILABLE (UNKNOWN)",
             Self::UnsupportedBackend { .. } => "UNSUPPORTED BACKEND",
             Self::AmbiguousIdentity { .. } => "AMBIGUOUS IDENTITY",
             Self::UnassistedSelected => "UNASSISTED",
@@ -410,9 +416,16 @@ impl GuidanceReason {
             Self::NotUserKey { key_role } => format!(
                 "This connection uses a '{key_role}' key, not a User-role console key. Assisted submit and decisions stay disabled; reconnect with your User key or press Ctrl-Z for human shell."
             ),
+            Self::NotOwner => {
+                "This connection is not authenticated as the console owner. Assisted submit and decisions stay disabled; press Ctrl-Z for human shell if permitted."
+                    .to_string()
+            }
             Self::NotConfigured => {
                 "Console assistance is not configured on this kernel. Text entered here will not run as shell; press Ctrl-Z for the explicit human shell.".to_string()
             }
+            Self::UnknownProtocol { detail } => format!(
+                "Kernel returned an unrecognized console-assist state ({detail}). Failing closed with assistance disabled; compose will not run as shell — press Ctrl-Z for human shell."
+            ),
             Self::UnsupportedBackend { backend } => format!(
                 "Backend '{backend}' is not supported for console assistance. Text entered here will not run as shell; press Ctrl-Z for human shell or adjust model setup."
             ),
@@ -506,12 +519,13 @@ pub enum OneShotVerdict {
     Deny,
 }
 
-/// Outcome of an allowed one-shot operation (`result { askId, outcome, detail }`).
+/// Outcome of a settled one-shot proposal (`result { askId, outcome, detail }`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Done,
     Failed,
     Unknown,
+    Denied,
 }
 
 impl RunOutcome {
@@ -520,6 +534,7 @@ impl RunOutcome {
             Self::Done => "ALLOWED · DONE",
             Self::Failed => "ALLOWED · FAILED",
             Self::Unknown => "ALLOWED · UNKNOWN",
+            Self::Denied => "DENIED",
         }
     }
 }

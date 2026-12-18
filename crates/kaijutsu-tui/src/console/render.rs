@@ -921,9 +921,9 @@ fn render_transcript_entry(
             ActionOutcome::Result { outcome, detail, .. } => {
                 let style = match outcome {
                     super::contract::RunOutcome::Done => palette.status_active(),
-                    super::contract::RunOutcome::Failed | super::contract::RunOutcome::Unknown => {
-                        palette.warning()
-                    }
+                    super::contract::RunOutcome::Failed
+                    | super::contract::RunOutcome::Unknown
+                    | super::contract::RunOutcome::Denied => palette.warning(),
                 };
                 wrap_prefixed(&format!("[{}] ", outcome.badge()), detail, w, style)
             }
