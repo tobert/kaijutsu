@@ -1023,3 +1023,24 @@ Astra will tune the shipped text. The same pass gave senpai, kohai and
 banto the week's coordination lessons: an approval covers only what it
 names, character authority refusals are the person's to change, and a
 client-placed peer runs no kernel turn, so its silence is not idleness.
+
+## The editor and peers answer their owners (December 17)
+
+An agent could send `:r !<cmd>` into a person's editor session and run it
+as the opener, outside the shell gate, and any connected principal could
+call invokePeer into another principal's app or into audiod. Amy kept
+the editor small ("`:r` and `:r!` ... maybe 100 times in the last 25
+years") and wanted invokePeer gone ("ideally we kill invokePeer and a lot
+of problems go away"). The editor now reads no files and runs no
+commands; `:r`, `:r !` and `:e` are refused, and `:s`/`:%s` and the
+arglist stay. Pulling text in for the model goes through the Ctrl-Z
+shell. A session's typists are its opener's requester and performer;
+only they drive it, see its state over the feed or `kj vi`, or recover
+it. invokePeer is retired: attachPeer is roster presence owned by the
+principal holding the nick, editor pop-ups ride `onEditorOpen` to the
+opener's subscriptions, and audiod attaches with `attachAudioNode` as the
+live character named after its node. A keep job answers only the actor
+and requester that started it (Astra's rule). The retired methods raised
+WIRE_VERSION to 5, so every client moves with the kernel. Two DeepSeek
+reviews through kaibo scoped the editor feed and reads to typists,
+reserved `audio/` nicks and made the attach one critical section.
