@@ -7072,6 +7072,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-launcher"
+version = "0.1.0"
+
+[[package]]
 name = "kaijutsu-mcp"
 version = "0.1.0"
 dependencies = [
