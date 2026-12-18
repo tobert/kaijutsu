@@ -983,15 +983,9 @@ impl Provider {
         match self {
             Self::Council(client) => client.media_refusal(model, media_type).await,
             _ if !media_type_is_recorded(media_type) => Ok(Some(UNRECORDED_MEDIA_TYPE.to_string())),
-            Self::Gemini(_)
-                if media_type.starts_with("image/")
-                    || media_type.starts_with("audio/")
-                    || media_type.starts_with("video/") =>
-            {
-                Ok(None)
-            }
+            Self::Gemini(_) if gemini_supports_inline_media(media_type) => Ok(None),
             Self::Gemini(_) => Ok(Some(format!(
-                "{model} on provider {} reads image, audio, and video only, so it cannot read {media_type}",
+                "{model} on provider {} reads image, waveform audio, and video only, so it cannot read {media_type}",
                 self.name()
             ))),
             _ if media_type.starts_with("image/") => Ok(None),
@@ -1394,6 +1388,21 @@ impl LlmRegistry {
 #[cfg(test)]
 pub(crate) fn test_credentials() -> Arc<chatgpt::credentials::Credentials> {
     Arc::new(chatgpt::credentials::Credentials::at(std::env::temp_dir().join("kaijutsu-test-credentials-unused")))
+}
+
+/// Gemini reads images, waveform audio, and video inline via `inlineData`, but
+/// rejects symbolic MIDI (`audio/midi`, `audio/x-midi`). Excluding symbolic MIDI
+/// ensures an attached `.mid` asset degrades to a harmless marker rather than a
+/// 400 INVALID_ARGUMENT from the Gemini API.
+pub(crate) fn gemini_supports_inline_media(media_type: &str) -> bool {
+    if media_type.eq_ignore_ascii_case("audio/midi")
+        || media_type.eq_ignore_ascii_case("audio/x-midi")
+    {
+        return false;
+    }
+    media_type.starts_with("image/")
+        || media_type.starts_with("audio/")
+        || media_type.starts_with("video/")
 }
 
 /// The bytes of a media part when `reads(media_type)` holds and the CAS

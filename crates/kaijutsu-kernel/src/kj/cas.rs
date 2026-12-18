@@ -115,7 +115,8 @@ impl KjDispatcher {
         // to the streaming writer; a dropped, unfinalized `writer` cleans up
         // its own staging file (see `StreamingWriter`'s `Drop`).
         let needs_image_check = is_supported_image_mime(mime);
-        let mut image_checked = !needs_image_check;
+        let needs_midi_check = mime == "audio/midi";
+        let mut header_checked = !(needs_image_check || needs_midi_check);
         let mut first = true;
         loop {
             let read = if std::mem::take(&mut first) { read_header(&mut file, &mut buf) } else { file.read(&mut buf) };
@@ -126,22 +127,30 @@ impl KjDispatcher {
             if n == 0 {
                 break;
             }
-            if !image_checked {
-                if let Err(e) = validate_image_bytes(mime, &buf[..n]) {
+            if !header_checked {
+                if needs_image_check
+                    && let Err(e) = validate_image_bytes(mime, &buf[..n])
+                {
                     return KjResult::Err(format!("kj cas put: {}: {}", path_str, e));
                 }
-                image_checked = true;
+                if needs_midi_check
+                    && let Err(e) = validate_midi_smf_bytes(mime, &buf[..n])
+                {
+                    return KjResult::Err(format!("kj cas put: {}: {}", path_str, e));
+                }
+                header_checked = true;
             }
             if let Err(e) = writer.write(&buf[..n]) {
                 return KjResult::Err(format!("kj cas put: {}", e));
             }
         }
-        if !image_checked {
-            // The loop never ran: an image-declared file with zero bytes
-            // can't be a valid image either.
+        if !header_checked {
+            // The loop never ran: a typed image or MIDI file with zero bytes
+            // cannot be valid either.
+            let kind = if needs_midi_check { "MIDI" } else { "image" };
             return KjResult::Err(format!(
-                "kj cas put: {}: declared image type '{}' but the file is empty",
-                path_str, mime
+                "kj cas put: {}: declared {} type '{}' but the file is empty",
+                path_str, kind, mime
             ));
         }
 
@@ -391,6 +400,55 @@ pub fn validate_image_bytes(declared_mime: &str, data: &[u8]) -> Result<(), Stri
     }
 }
 
+/// Refuse a `.mid` / `.midi` import whose bytes are not a valid Standard MIDI
+/// File (SMF) header + initial track chunk. Raw MIDI byte streams (e.g.
+/// `0x90 0x3C 0x64 ...`), truncated headers, bad format numbers, or unrelated
+/// files renamed to `.mid` are refused loudly so nothing mislabeled as
+/// `audio/midi` lands in CAS.
+pub fn validate_midi_smf_bytes(declared_mime: &str, data: &[u8]) -> Result<(), String> {
+    if data.len() < 14 {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but the bytes are too short for an SMF MThd header ({} bytes; need at least 14)",
+            data.len()
+        ));
+    }
+    if &data[0..4] != b"MThd" {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but the bytes lack an MThd Standard MIDI File header (raw MIDI byte streams are not valid SMF)"
+        ));
+    }
+    let header_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if header_len != 6 {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but MThd header length is {header_len} (expected 6)"
+        ));
+    }
+    let format = u16::from_be_bytes([data[8], data[9]]);
+    if format > 2 {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but SMF format {format} is invalid (expected 0, 1, or 2)"
+        ));
+    }
+    let tracks = u16::from_be_bytes([data[10], data[11]]);
+    if tracks == 0 || (format == 0 && tracks != 1) {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but SMF format {format} has invalid track count {tracks}"
+        ));
+    }
+    let division = u16::from_be_bytes([data[12], data[13]]);
+    if division == 0 {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but SMF time division is 0"
+        ));
+    }
+    if data.len() < 22 || &data[14..18] != b"MTrk" {
+        return Err(format!(
+            "declared MIDI type '{declared_mime}' but the bytes lack an MTrk track chunk header"
+        ));
+    }
+    Ok(())
+}
+
 /// Bytes a caller should offer [`sniff_image_format`]: enough for an `ftyp`
 /// box with a long compatible-brands list.
 pub const SNIFF_LEN: usize = 64;
@@ -425,6 +483,8 @@ pub fn mime_from_extension(path: &str) -> &'static str {
         "audio/wav"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
+    } else if lower.ends_with(".mid") || lower.ends_with(".midi") {
+        "audio/midi"
     } else if lower.ends_with(".pdf") {
         "application/pdf"
     } else {
@@ -454,7 +514,10 @@ impl Classify for CasCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{sniff_image_format, validate_image_bytes, SniffedImageFormat};
+    use super::{
+        mime_from_extension, sniff_image_format, validate_image_bytes, validate_midi_smf_bytes,
+        SniffedImageFormat,
+    };
 
     fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
         let size = (16 + 4 * compatible.len()) as u32;
@@ -824,5 +887,99 @@ mod tests {
             &caller,
         );
         assert!(res.is_ok(), "non-image put must be unaffected: {}", res.message());
+    }
+
+    const VALID_SMF_FMT0: &[u8] = &[
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0, // MThd: fmt 0, 1 track, 480 ppqn
+        b'M', b'T', b'r', b'k', 0, 0, 0, 12, // MTrk (12 bytes)
+        0x00, 0x90, 60, 96, // Note On C4
+        0x60, 0x80, 60, 0,  // Note Off C4
+        0x00, 0xFF, 0x2F, 0x00, // End of track
+    ];
+
+    const VALID_SMF_FMT1: &[u8] = &[
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 1, 0, 2, 0x00, 0x60, // MThd: fmt 1, 2 tracks, 96 ppqn
+        b'M', b'T', b'r', b'k', 0, 0, 0, 4, 0x00, 0xFF, 0x2F, 0x00,
+        b'M', b'T', b'r', b'k', 0, 0, 0, 4, 0x00, 0xFF, 0x2F, 0x00,
+    ];
+
+    #[test]
+    fn validate_midi_smf_accepts_valid_smf_and_refuses_raw_or_malformed() {
+        assert_eq!(mime_from_extension("take.mid"), "audio/midi");
+        assert_eq!(mime_from_extension("TAKE.MIDI"), "audio/midi");
+
+        assert!(validate_midi_smf_bytes("audio/midi", VALID_SMF_FMT0).is_ok());
+        assert!(validate_midi_smf_bytes("audio/midi", VALID_SMF_FMT1).is_ok());
+
+        // Raw MIDI 1.0 byte stream (no MThd wrapper) must never be tagged as SMF.
+        let raw_stream = [0x90u8, 60, 100, 0x80, 60, 0, 0x90, 64, 90, 0x80, 64, 0, 0xB0, 64, 127, 0xB0, 64, 0];
+        let err = validate_midi_smf_bytes("audio/midi", &raw_stream)
+            .expect_err("raw MIDI byte stream must be refused");
+        assert!(err.contains("MThd"), "{err}");
+
+        // Truncated header.
+        assert!(validate_midi_smf_bytes("audio/midi", b"MThd\x00\x00\x00\x06").is_err());
+
+        // Invalid SMF format (3).
+        let mut bad_fmt = VALID_SMF_FMT0.to_vec();
+        bad_fmt[9] = 3;
+        assert!(validate_midi_smf_bytes("audio/midi", &bad_fmt).is_err());
+
+        // Format 0 with 2 tracks is invalid.
+        let mut bad_tracks = VALID_SMF_FMT0.to_vec();
+        bad_tracks[11] = 2;
+        assert!(validate_midi_smf_bytes("audio/midi", &bad_tracks).is_err());
+
+        // Missing MTrk header.
+        let mut missing_mtrk = VALID_SMF_FMT0.to_vec();
+        missing_mtrk[14..18].copy_from_slice(b"NOPE");
+        assert!(validate_midi_smf_bytes("audio/midi", &missing_mtrk).is_err());
+    }
+
+    #[tokio::test]
+    async fn cas_put_accepts_valid_mid_and_midi_and_refuses_raw_or_empty() {
+        let dispatcher = Arc::new(test_dispatcher().await);
+        dispatcher.set_self_arc();
+        let caller = test_caller();
+        let dir = tempfile::tempdir().expect("tmpdir");
+
+        // Valid .mid and .midi land in CAS as `audio/midi`.
+        for (name, bytes) in [("clip.mid", VALID_SMF_FMT0), ("duet.midi", VALID_SMF_FMT1)] {
+            let src = dir.path().join(name);
+            std::fs::write(&src, bytes).expect("write smf");
+            let res = dispatcher.dispatch_cas(
+                &["put".to_string(), src.to_string_lossy().into_owned()],
+                &caller,
+            );
+            assert!(res.is_ok(), "{name} put failed: {}", res.message());
+            let hash: kaijutsu_cas::ContentHash = res.message().trim().parse().expect("valid hash");
+            let info = dispatcher.kernel().cas().inspect(&hash).unwrap().expect("stored");
+            assert_eq!(info.mime_type, "audio/midi");
+        }
+
+        // Raw MIDI stream renamed .mid is refused and never stored.
+        let raw_bytes = [0x90u8, 60, 100, 0x80, 60, 0, 0xB0, 64, 127, 0xB0, 64, 0, 0x90, 67, 90, 0x80, 67, 0];
+        let raw_src = dir.path().join("raw.mid");
+        std::fs::write(&raw_src, raw_bytes).expect("write raw");
+        let res = dispatcher.dispatch_cas(
+            &["put".to_string(), raw_src.to_string_lossy().into_owned()],
+            &caller,
+        );
+        assert!(!res.is_ok(), "raw MIDI stream must be refused: {res:?}");
+        assert!(res.message().contains("audio/midi"), "msg: {}", res.message());
+        let raw_hash = kaijutsu_cas::ContentHash::from_data(&raw_bytes);
+        assert!(
+            dispatcher.kernel().cas().retrieve(&raw_hash).unwrap().is_none(),
+            "rejected raw MIDI bytes must not be stored"
+        );
+
+        // Empty .mid is refused.
+        let empty_src = dir.path().join("empty.mid");
+        std::fs::write(&empty_src, b"").expect("write empty");
+        let res = dispatcher.dispatch_cas(
+            &["put".to_string(), empty_src.to_string_lossy().into_owned()],
+            &caller,
+        );
+        assert!(!res.is_ok(), "empty .mid must be refused: {res:?}");
     }
 }
