@@ -104,9 +104,9 @@ Tailnet reachability is not an application credential. Every phone gets its own 
 
 ## Notifications: intentional drift + `kaijutsu-notify` + UnifiedPush
 
-1. **Intentional drift (`kj drift notify`)**: Authorized characters (primarily Astra, governed by `gate.toml`) write a durable `BlockKind::Drift` (`DriftKind::Notification`) into the target context.
-2. **Standalone daemon (`kaijutsu-notify`)**: Lightweight SSH/RPC client subscribing to `ServerEvent::BlockInserted`, filtering for `DriftKind::Notification`. Enforces fixed destination outside agent control, coalescing/deduplication, quiet hours, and a kill switch, then publishes a content-free payload by default to the configured `ntfy` server.
-3. **UnifiedPush on Android**: The standard `ntfy` Android app acts as the UnifiedPush distributor (handling self-hosted Tailscale auth, Doze, and battery). Kaijutsu Android registers a UnifiedPush receiver, parses the JSON payload, and renders a local notification that deep-links to `kaijutsu://context/<id>` or `kaijutsu://ask/<request_id>`. Approvals remain authenticated inside the app.
+1. **Intentional drift (`kj drift notify`)**: Authorized characters (primarily Astra, governed by `gate.toml`) write a durable `BlockKind::Drift` (`DriftKind::Notification`) into the target context. A notification into a console is held for its person like other correspondence: it becomes a ledger ask and is neither visible in the prompt nor delivered to the console before an allow. Allowing it delivers the correspondence; it is not authorization to page.
+2. **Standalone daemon (`kaijutsu-notify`)**: Lightweight SSH/RPC client subscribing to `ServerEvent::BlockInserted`, filtering for `DriftKind::Notification`. It drops held (`Pending`) or excluded notification blocks before dedupe or publishing, so a sender cannot page the phone for console-held correspondence and an allow/deny decision never triggers a page. Ordinary eligible (non-held, non-excluded) notifications are unchanged. It enforces fixed destination outside agent control, coalescing/deduplication, quiet hours, and a kill switch, then publishes a content-free payload by default to the configured `ntfy` server.
+3. **UnifiedPush on Android**: The standard `ntfy` Android app acts as the UnifiedPush distributor (handling self-hosted Tailscale auth, Doze, and battery). Kaijutsu Android registers a UnifiedPush receiver, parses the JSON payload, and renders a local notification that deep-links to `kaijutsu://context/<id>` or `kaijutsu://ask/<request_id>`. Approvals and held-ledger asks remain visible and authenticated in the app independently of sender-directed pages.
 
 ### UnifiedPush JSON payload (v1 contract — content-free by default)
 
@@ -162,8 +162,8 @@ Secondary surfaces: **Quick `kj` sheet** (`ActorHandle::execute_kj()` + `get_kj_
   - Wire ML Kit GenAI Speech Recognition (`AudioSource.fromMic()`, airplane-mode verified) + local-draft edit protection (piano test)
   - Wire opt-in Android `TextToSpeech` (fresh public replies only, stop-before-mic, route-loss pause, separate from model interrupt)
 - **M3 — Intentional Notify**:
-  - `kj drift notify` (unheld notification drift gated in `gate.toml`)
-  - Standalone `kaijutsu-notify` daemon (`ntfy`, fixed destination, coalescing, quiet hours, disable switch, content-free default)
+  - `kj drift notify` (notification drift gated in `gate.toml`; console-bound notifications are held as ledger asks and never paged by the daemon)
+  - Standalone `kaijutsu-notify` daemon (`ntfy`, fixed destination, coalescing, quiet hours, disable switch, content-free default; drops held/excluded drift blocks)
   - UnifiedPush receiver + deep links in Kaijutsu Android
 - **M4 — Polish & Future Audio**:
   - Boards drill-down, Share Sheet target, Quick `kj` polish, optional expressive audio channel (`AudioSource.fromPfd` + local features) once server retention/erasure is settled

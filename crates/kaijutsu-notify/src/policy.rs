@@ -227,6 +227,12 @@ impl PolicyGate {
         if block.kind != BlockKind::Drift || block.drift_kind != Some(DriftKind::Notification) {
             return FilterDecision::Skip("not_notification_drift");
         }
+        // A held (Pending) or excluded notification is console correspondence
+        // awaiting a person, not a sender-directed page. Checked before dedupe
+        // and coalesce so it neither pages nor consumes their state.
+        if block.is_held_drift() || block.excluded {
+            return FilterDecision::Skip("held_or_excluded_drift");
+        }
         if !self.policy.enabled {
             return FilterDecision::Skip("disabled_in_config");
         }
@@ -339,7 +345,7 @@ impl PolicyGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaijutsu_types::{PrincipalId, Role};
+    use kaijutsu_types::{PrincipalId, Role, Status};
 
     fn notif_block(ctx: ContextId, seq: u64, content: &str) -> BlockSnapshot {
         let mut b = BlockSnapshot::text(
@@ -351,6 +357,78 @@ mod tests {
         b.kind = BlockKind::Drift;
         b.drift_kind = Some(DriftKind::Notification);
         b
+    }
+
+    /// Held (Pending), dismissed/denied (excluded) and ask-linked
+    /// notifications never page, and the guard runs before dedupe or
+    /// coalescing.
+    #[test]
+    fn held_and_excluded_notifications_skip_before_dedupe_and_coalesce() {
+        let ctx = ContextId::new();
+        let mut gate = PolicyGate::new(NotifyPolicy::default());
+        let mut held = notif_block(
+            ctx,
+            1,
+            "[notify priority=urgent category=review ask=ask-7 title=Astra]\nSecret transcript line",
+        );
+        held.status = Status::Pending;
+        held.excluded = true;
+        assert_eq!(
+            gate.evaluate(ctx, Some("console".into()), "astra".into(), &held, 1_000, 600),
+            FilterDecision::Skip("held_or_excluded_drift"),
+            "a held notification with sender ask metadata must not page"
+        );
+
+        let mut denied = held.clone();
+        denied.status = Status::Done;
+        assert_eq!(
+            gate.evaluate(ctx, Some("console".into()), "astra".into(), &denied, 1_500, 600),
+            FilterDecision::Skip("held_or_excluded_drift"),
+            "a denied/excluded notification must not page even when replayed"
+        );
+
+        let eligible = notif_block(ctx, 2, "ordinary notification");
+        assert!(matches!(
+            gate.evaluate(ctx, None, "astra".into(), &eligible, 2_000, 600),
+            FilterDecision::Publish(_)
+        ));
+        let mut same_id_held = eligible.clone();
+        same_id_held.status = Status::Pending;
+        same_id_held.excluded = true;
+        assert_eq!(
+            gate.evaluate(ctx, None, "astra".into(), &same_id_held, 2_500, 600),
+            FilterDecision::Skip("held_or_excluded_drift"),
+            "the held guard runs before duplicate_block"
+        );
+        let mut same_id_excluded = eligible.clone();
+        same_id_excluded.status = Status::Done;
+        same_id_excluded.excluded = true;
+        assert_eq!(
+            gate.evaluate(ctx, None, "astra".into(), &same_id_excluded, 2_600, 600),
+            FilterDecision::Skip("held_or_excluded_drift"),
+            "the excluded guard runs before duplicate_block"
+        );
+
+        let mut coalescing = PolicyGate::new(NotifyPolicy {
+            coalesce_window: Duration::from_secs(30),
+            ..NotifyPolicy::default()
+        });
+        let held_attempt = notif_block(ctx, 3, "held attempt");
+        let mut held_attempt = held_attempt;
+        held_attempt.status = Status::Pending;
+        held_attempt.excluded = true;
+        assert_eq!(
+            coalescing.evaluate(ctx, None, "astra".into(), &held_attempt, 10_000, 600),
+            FilterDecision::Skip("held_or_excluded_drift")
+        );
+        let eligible_next = notif_block(ctx, 4, "next eligible");
+        assert!(
+            matches!(
+                coalescing.evaluate(ctx, None, "astra".into(), &eligible_next, 11_000, 600),
+                FilterDecision::Publish(_)
+            ),
+            "a skipped held notification must not consume the coalesce window"
+        );
     }
 
     #[test]
