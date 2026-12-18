@@ -53,7 +53,19 @@ pub struct ReviewedTemplate {
 /// another rc directory, a retired or renamed template, a directory with a
 /// script nobody reviewed.
 ///
-/// `kohai` is not here yet. Its `create/S50-council-seats.kai` runs
+/// `collaborator` is the one entry. Its `create/` bucket is a single script,
+/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn"` and
+/// `kj tool load 'builtin.turn:done'`. That is inert: the bucket starts no
+/// turn, sends no prompt, attaches no beat or transport, drives and pings
+/// nothing, and runs no network or exec. The binding allows the whole
+/// `builtin.turn` instance (`done` and `get_system_messages`, whose manual
+/// call returns an empty list); the load line narrows what a model request
+/// offers to `done`. The turn loop acts on `done` only inside a turn, and
+/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The shipped content is pinned by sha256 in the tests,
+/// and no character uses the directory until a collaborator-enabled setup
+/// installs a sheet for it.
+///
+/// `kohai` is not here. Its `create/S50-council-seats.kai` runs
 /// `kj council build`, which for a performer whose layers enable a council
 /// plans seats and spawns a background build that prepares council servers
 /// (`council::sync::build_context_seats`). That is network and model-server
@@ -63,7 +75,10 @@ pub struct ReviewedTemplate {
 ///
 /// `shipped_create_scripts_match_the_reviewed_names` rereads the shipped
 /// scripts so a new or renamed script fails until someone reviews it.
-pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[];
+pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
+    rc_dir: "collaborator",
+    create_scripts: &["S10-binding.kai"],
+}];
 
 /// Mechanism fixtures: kohai with every shipped create script, S50 included,
 /// so the tests exercise the allowlist, pin and re-verify paths against a

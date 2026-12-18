@@ -1016,18 +1016,6 @@ fn shipped_create_scripts_match_the_reviewed_names() {
     }
 }
 
-/// The production list names no directory until its scripts are reviewed as
-/// inert. `kohai` waits on `S50-council-seats.kai` (`kj council build`
-/// spawns council server prepares); when that is reviewed, or a collaborator
-/// bundle without it ships, list the directory and replace this test with one
-/// that pins its reviewed names.
-#[test]
-fn no_rc_directory_is_reviewed_for_collaborators_in_production_yet() {
-    for dir in ["kohai", "companion", "musician", "assistant", "coder", "banto", "person"] {
-        assert!(reviewed_in(REVIEWED_COLLABORATOR_RC_DIRS, dir).is_none(), "{dir} is on the production allowlist");
-    }
-}
-
 #[test]
 fn the_propose_schema_has_one_operation_and_no_extra_fields() {
     let schema = crate::mcp::schema::tool_input_schema::<crate::mcp::servers::console::ProposeParams>().to_string();
@@ -1269,4 +1257,147 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
     let KjResult::Err(error) = result else { panic!("a stale performer was accepted") };
     assert!(error.contains(crate::rc::STALE_TEMPLATE), "{error}");
     assert_eq!(rig.d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
+}
+
+// ---- the reviewed collaborator template ----
+
+const COLLABORATOR_BINDING_SHA256: &str = "bc79ba6454bf696e3b9a46a113c40242eafc87c4e4f77ef82e02aa2734718e8e";
+const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
+
+impl Rig {
+    /// A live, non-root sheet `collaborator` running the `collaborator` rc directory.
+    fn install_collaborator_sheet(&self) {
+        self.d.kernel_db().lock().insert_character(&CharacterRow {
+            rc_dir: Some(s("collaborator")), console_ctx: None, mcp_hub_ctx: None, principal_id: PrincipalId::new(),
+            name: s("collaborator"), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        }).unwrap();
+    }
+
+    /// The verbs of every rc run recorded so far.
+    fn rc_verbs(&self) -> Vec<String> {
+        let db = self.d.kernel_db().lock();
+        approval_ledger::rc_runs::list_runs(db.conn_for_ledger()).unwrap().into_iter().map(|r| r.verb).collect()
+    }
+
+    fn rc_run_count(&self) -> usize {
+        self.rc_verbs().len()
+    }
+}
+
+/// Falsified by any edit to the shipped seed: the review covered these bytes
+/// and no others.
+#[test]
+fn the_collaborator_seed_is_the_reviewed_content() {
+    use sha2::{Digest, Sha256};
+    let hex = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let embedded = crate::seed_scripts::seed_body(COLLABORATOR_BINDING).expect("the collaborator binding seed");
+    assert_eq!(
+        hex(embedded.as_bytes()), COLLABORATOR_BINDING_SHA256,
+        "assets/defaults/rc/collaborator/create/S10-binding.kai changed: the template needs re-review \
+         (inert: no turn, no beat, no exec, no grant beyond builtin.turn:done) before this pin is updated",
+    );
+    let pinned = shipped_create_pin("collaborator");
+    assert_eq!(pinned, vec![(s("S10-binding.kai"), s(COLLABORATOR_BINDING_SHA256))]);
+}
+
+#[test]
+fn production_reviews_exactly_the_collaborator_directory() {
+    let listed: Vec<(&str, &[&str])> = REVIEWED_COLLABORATOR_RC_DIRS.iter().map(|t| (t.rc_dir, t.create_scripts)).collect();
+    assert_eq!(listed, vec![("collaborator", &["S10-binding.kai"][..])]);
+    for dir in ["kohai", "companion", "musician", "assistant", "coder", "banto", "person"] {
+        assert!(reviewed_in(REVIEWED_COLLABORATOR_RC_DIRS, dir).is_none(), "{dir} is on the production allowlist");
+    }
+}
+
+/// Allow-once on the shipped collaborator template: the context offers
+/// exactly `builtin.turn:done`, nothing starts, and a `done` call wakes nothing.
+#[tokio::test]
+async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wakes_nothing() {
+    let rig = Rig::new(vec![propose_reply("scribe", "collaborator"), text_reply("NEVER-CONSUMED")]).await;
+    rig.install_collaborator_sheet();
+    let child = rig.child();
+    rig.ask("make me a scribe").await;
+    let proposal = pending_only(&rig);
+    let pinned: CollaboratorPayload = serde_json::from_str(&proposal.payload).unwrap();
+    assert_eq!(pinned.rc_dir, "collaborator");
+    assert_eq!(pinned.scripts, vec![(s("S10-binding.kai"), s(COLLABORATOR_BINDING_SHA256))], "the pinned payload carries the reviewed hash");
+
+    let turns_before = (rig.turns(child), rig.kernel().turns_in_flight().len());
+    let receipt = decide(rig.kernel(), rig.origin(), &proposal.request_id, true).await.unwrap();
+    assert!(receipt.allowed && receipt.run_state == crate::kernel_db::ProposalRunState::Done && receipt.lifecycle.is_none(), "{receipt:?}");
+    let created = receipt.created.expect("a context was made");
+    assert_eq!(rig.labeled("scribe").unwrap().context_id, created);
+    assert!(receipt.create_scripts.iter().all(|path| path.contains("/collaborator/create/")), "{:?}", receipt.create_scripts);
+
+    // (a) What a model request loads: the tools bound to the context that it
+    // has also loaded, the filter `build_tool_definitions` applies. The
+    // binding is wider (`allow "builtin.turn"` takes the instance, and its
+    // `get_system_messages` answers with an empty list), so the load is what
+    // narrows the request.
+    let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
+    let loaded = crate::mcp::loaded::loaded_set(&rig.kernel().blocks().block_snapshots(created).unwrap());
+    let offered: Vec<(String, String)> = bound.iter()
+        .filter(|(_, tool)| loaded.contains(&(tool.instance.clone(), tool.name.clone())))
+        .map(|(visible, tool)| (tool.instance.as_str().to_string(), visible.clone())).collect();
+    assert_eq!(offered, vec![(s("builtin.turn"), s("done"))], "effective tools: {offered:?}");
+    let bound_names: Vec<&str> = bound.iter().map(|(visible, _)| visible.as_str()).collect();
+    assert!(bound.iter().all(|(_, tool)| tool.instance.as_str() == "builtin.turn"), "bound beyond builtin.turn: {bound_names:?}");
+
+    let runs_after_create = rig.rc_run_count();
+
+    // (b) Creation started no turn anywhere.
+    rig.settle(child).await;
+    rig.settle(created).await;
+    assert_eq!((rig.turns(child), rig.kernel().turns_in_flight().len()), turns_before, "the allow started a turn");
+    assert!(rig.turns(created) == 0 && !rig.kernel().turn_in_flight(created), "the collaborator ran a turn");
+    assert!(!rig.texts(created).iter().any(|b| b.0 == Role::Model || b.0 == Role::User), "{:?}", rig.texts(created));
+
+    // (c) A `done` in the new context returns its report and wakes nothing:
+    // no turn, no continuation, no done lifecycle (the template has no done/).
+    let blocks = rig.texts(created).len();
+    let contexts = rig.mark(child).contexts;
+    let call = tool_call_ctx(created, rig.owner, Some(kaijutsu_types::TurnId::new()));
+    let result = rig.kernel().broker().call_tool(
+        crate::mcp::KernelCallParams {
+            instance: crate::mcp::InstanceId::new("builtin.turn"), tool: s("done"),
+            arguments: serde_json::json!({"status": "done", "feedback": "finished"}),
+        },
+        &call, tokio_util::sync::CancellationToken::new(),
+    ).await.unwrap();
+    assert!(!result.is_error, "{:?}", result.content);
+    rig.settle(child).await;
+    rig.settle(created).await;
+    assert_eq!((rig.turns(child), rig.turns(created), rig.kernel().turns_in_flight().len()), (turns_before.0, 0, 0), "done woke a turn");
+    assert_eq!(rig.mark(child).contexts, contexts, "done made a context");
+    assert_eq!(rig.texts(created).len(), blocks, "done wrote blocks on its own");
+    assert_eq!(rig.rc_run_count(), runs_after_create, "an rc lifecycle ran after the create: {:?}", rig.rc_verbs());
+    assert!(!rig.rc_verbs().iter().any(|verb| verb == crate::rc::VERB_DONE), "a done lifecycle ran: {:?}", rig.rc_verbs());
+}
+
+/// A host copy that is not the shipped content, or an extra script beside
+/// it, is refused at propose and again at decide; nothing is made.
+#[tokio::test]
+async fn an_edited_or_extended_collaborator_template_is_refused() {
+    let edits: [(&str, String, &str); 2] = [
+        (COLLABORATOR_BINDING, format!("set -e\nkj binding allow \"builtin.turn\"\nkj tool load 'builtin.turn:done'\n{MARKER_LINE}"), "S10-binding.kai"),
+        ("/config/rc/collaborator/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}"), "not the reviewed shipped ones"),
+    ];
+    for (path, body, why) in &edits {
+        // Drift before the proposal: refused at propose.
+        let rig = Rig::new(vec![propose_reply("scribe", "collaborator"), text_reply("NEVER-CONSUMED")]).await;
+        rig.install_collaborator_sheet();
+        rig.write_rc(path, body).await;
+        rig.ask("make me a scribe").await;
+        assert!(rig.proposals().is_empty(), "{path}: a proposal was recorded");
+        let results = rig.results(rig.child());
+        assert!(results.iter().any(|(_, text)| text.contains("not the reviewed shipped ones")), "{path}: {results:?}");
+        assert!(rig.labeled("scribe").is_none() && !rig.marker_ran(), "{path}");
+
+        // Drift after the proposal: refused at decide.
+        let rig = Rig::new(vec![propose_reply("scribe", "collaborator")]).await;
+        rig.install_collaborator_sheet();
+        let proposal = rig.propose_scribe().await;
+        rig.write_rc(path, body).await;
+        rig.assert_stale(&proposal, why).await;
+    }
 }
