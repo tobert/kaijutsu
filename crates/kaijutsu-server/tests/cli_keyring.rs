@@ -232,3 +232,42 @@ fn add_key_role_and_set_key_role_classify_a_key_offline() {
     assert!(!out.status.success(), "an unknown role must be refused");
     assert_eq!(listed_role(&fx, &plain_fp), "specialized_mcp");
 }
+
+/// `--rebind --role` moves the key and sets its role in one command; a plain
+/// `--rebind` still resets to unknown.
+#[test]
+fn add_key_rebind_with_role_moves_and_classifies_in_one_step() {
+    let fx = Fixture::new("hajime");
+    let db = KernelDb::open(fx.home_path().join(".local/share/kaijutsu/kernel/kernel.db")).unwrap();
+    db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        principal_id: PrincipalId::new(), name: "amy".into(), created_at: 1, retired_at: None,
+        handoff_ctx: None, root_ctx: None, root: false,
+    }).unwrap();
+    drop(db);
+    let (path, fp) = fx.write_pubkey("laptop");
+
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &fp), "unknown");
+
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "amy", "--rebind", "--role", "user"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &fp), "user");
+
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime", "--rebind"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed_role(&fx, &fp), "unknown");
+}
+
+/// `add-key --role` on an already-bound key refuses and changes nothing
+/// (the key keeps its principal and role).
+#[test]
+fn add_key_role_on_a_bound_key_without_rebind_changes_nothing() {
+    let fx = Fixture::new("hajime");
+    let (path, fp) = fx.write_pubkey("laptop");
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]);
+    assert!(out.status.success());
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime", "--role", "user"]);
+    assert!(!out.status.success(), "binding an already-bound key must refuse");
+    assert_eq!(listed_role(&fx, &fp), "unknown");
+}

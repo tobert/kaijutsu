@@ -192,6 +192,11 @@ CREATE TABLE IF NOT EXISTS credentials (
             Some(amy),
             "the existing credential must still authenticate to the same principal"
         );
+        assert_eq!(
+            auth_db.role_for("SHA256:fixture").unwrap().map(|(_, role)| role),
+            Some(crate::auth_db::KeyRole::Unknown),
+            "migration must not classify a key"
+        );
     }
 
     /// Re-running the migration against an already-melted database is a

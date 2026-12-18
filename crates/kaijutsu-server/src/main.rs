@@ -834,12 +834,12 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool, role: Option<K
             );
             return ExitCode::FAILURE;
         }
-        match auth_db.rebind_key(character.principal_id, &key, comment.as_deref()).and_then(|fp| {
-            if let Some(role) = role {
-                auth_db.set_key_role(&fp, role)?;
-            }
-            Ok(fp)
-        }) {
+        match auth_db.rebind_key_with_role(
+            character.principal_id,
+            &key,
+            comment.as_deref(),
+            role.unwrap_or(KeyRole::Unknown),
+        ) {
             Ok(fp) => {
                 println!(
                     "Moved key {fp} to {} ({})",
@@ -854,12 +854,11 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool, role: Option<K
             }
         }
     } else {
-        match auth_db.add_key(character.principal_id, &key, comment.as_deref()).and_then(|fp| {
-            if let Some(role) = role {
-                auth_db.set_key_role(&fp, role)?;
-            }
-            Ok(fp)
-        }) {
+        let added = match role {
+            Some(role) => auth_db.add_key_with_role(character.principal_id, &key, comment.as_deref(), role),
+            None => auth_db.add_key(character.principal_id, &key, comment.as_deref()),
+        };
+        match added {
             Ok(fp) => {
                 println!(
                     "Bound key {fp} to {} ({})",

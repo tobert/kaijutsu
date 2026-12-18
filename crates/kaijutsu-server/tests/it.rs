@@ -68,6 +68,7 @@ mod reconnect_fsm;
 mod repair_order;
 mod roster_refresh_boot;
 mod rpc_integration;
+mod server_start_lock_order;
 mod sftp_adapter;
 mod sftp_transport;
 mod share_adapter;

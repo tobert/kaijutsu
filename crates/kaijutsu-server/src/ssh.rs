@@ -542,6 +542,14 @@ impl SshServer {
         socket: TcpListener,
         kernel_tx: Option<tokio::sync::oneshot::Sender<crate::rpc::SharedKernel>>,
     ) -> Result<(), std::io::Error> {
+        // Single-writer lock shared with `kaijutsu-server kj` so two processes
+        // cannot open and run rc/workers over the same `kernel.db`. It is taken
+        // before `auth.db` is opened so a second start refuses before running
+        // any `auth.db` schema writes.
+        let data_dir = crate::offline::resolve_data_dir(self.config.data_dir.as_deref());
+        let _kernel_lock = crate::offline::KernelLock::acquire(&data_dir)
+            .map_err(std::io::Error::other)?;
+
         // Load or generate the host key
         let host_key = self.config.key_source.load_or_generate()?;
         log::info!(
@@ -582,12 +590,6 @@ impl SshServer {
         }
 
         let config = russh_config(host_key);
-
-        // Single-writer lock shared with `kaijutsu-server kj` so two processes
-        // cannot open and run rc/workers over the same `kernel.db`.
-        let data_dir = crate::offline::resolve_data_dir(self.config.data_dir.as_deref());
-        let _kernel_lock = crate::offline::KernelLock::acquire(&data_dir)
-            .map_err(std::io::Error::other)?;
 
         // Create the shared kernel at server startup — 会の場所 (the meeting place).
         // All connections share this single kernel.

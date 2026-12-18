@@ -154,5 +154,9 @@ mod tests {
         let stored = kernel_db.get_character_by_name("amy").unwrap().unwrap();
         assert!(stored.root);
         assert_eq!(stored.rc_dir.as_deref(), Some("person"));
+        // Initialising the root never classifies its key: `user` is an explicit
+        // `set-key-role` or `add-key --role` decision.
+        let role = auth_db.role_for(&report.fingerprint).unwrap().unwrap().1;
+        assert_eq!(role, crate::auth_db::KeyRole::Unknown);
     }
 }
