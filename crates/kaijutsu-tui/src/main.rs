@@ -21,8 +21,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use kaijutsu_client::{KeyArgs, SshConfig};
-use kaijutsu_tui::bridge::KernelBridge;
+use kaijutsu_client::KeyArgs;
+use kaijutsu_tui::entry::{TuiEntryMode, TuiLaunchOptions};
 
 #[derive(Parser, Debug)]
 #[command(name = "kaijutsu-tui")]
@@ -163,29 +163,6 @@ fn init_tracing(file: Option<PathBuf>) -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let config = SshConfig {
-        host: cli.host.clone(),
-        port: cli.port,
-        username: cli.user.clone().unwrap_or_else(whoami::username),
-        key_source: cli.key.key_source()?,
-        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
-    };
-    let identity = config.username.clone();
-
-    let bridge = KernelBridge::connect(
-        config,
-        cli.parent,
-        cli.character,
-        std::time::Duration::from_secs(cli.connect_timeout),
-    )
-    .await?;
-
-    let start = match &cli.context {
-        Some(target) => bridge.open(target).await?,
-        None => bridge.open_last_or_root().await?,
-    };
-    tracing::info!(context = %start.id.short(), label = %start.label, "attached");
-
     let kitty_graphics = if cli.kitty_graphics {
         Some(true)
     } else if cli.no_kitty_graphics {
@@ -193,5 +170,22 @@ async fn run(cli: Cli) -> Result<()> {
     } else {
         None
     };
-    kaijutsu_tui::run::run(bridge, start, identity, cli.diff, cli.kitty_keyboard, kitty_graphics).await
+    let opts = TuiLaunchOptions {
+        mode: TuiEntryMode::LegacyDirect,
+        intent: kaijutsu_tui::entry::ConsoleEntryIntent::Welcome,
+        verified_target: None,
+        host: Some(cli.host),
+        port: cli.port,
+        user: cli.user,
+        insecure: cli.insecure,
+        key: cli.key,
+        context: cli.context,
+        parent: cli.parent,
+        character: cli.character,
+        connect_timeout: std::time::Duration::from_secs(cli.connect_timeout),
+        diff: cli.diff,
+        kitty_keyboard: cli.kitty_keyboard,
+        kitty_graphics,
+    };
+    kaijutsu_tui::entry::run_direct(opts).await
 }
