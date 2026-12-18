@@ -50,6 +50,32 @@ If the owner is unavailable, a person with the system capability can use
 `kj system resume --force` after coordinating with the other operators and
 verifying that the service can accept turns. This overrides any current hold.
 
+## Host key administration
+
+`kaijutsu-server add-key`, `set-key-role`, `list-keys` and `init` edit `auth.db` as the service's own Unix user, with no server RPC. They are the person's path for enrolling keys, and they work while the service runs. `init` also writes `kernel.db`, so run it with the service stopped. Same-uid access to `auth.db` is trusted, so the checks below make a wrong enrollment deliberate; they do not stop a local user who can edit the file.
+
+Every bound key signs in as its character with that character's full SSH and RPC authority. A key's role adds one thing: `user` lets the key approve console assist proposals on its own root console. `specialized-mcp` and `unknown` approve nothing. Binding a key to a root character (a person) is therefore the significant act.
+
+- `kaijutsu-server add-key '<file>' --as '<name>'` on a non-root character binds the key with role `unknown`, as before.
+- On a root character, `--role user|specialized-mcp|unknown` is required, also with `--rebind`. Without it the command refuses, changes nothing and lists the three roles.
+- `--role user` also needs `--fingerprint 'SHA256:...'`, equal to the key file's fingerprint (`ssh-keygen -lf '<file>'`). A given `--fingerprint` that does not match refuses for any role.
+- `kaijutsu-server set-key-role 'SHA256:...' user --as '<name>'` needs `--as` equal to the key's bound character. Setting `specialized-mcp` or `unknown` needs nothing.
+- `add-key`, `set-key-role` and `list-keys` print each key's effective rights. `init` binds its key to a new or promoted root with role `unknown` and prints the same line: the key is a full key for that root and cannot approve console assist until `set-key-role ... user --as` is run. `init` stays two flags so first-run and recovery remain scriptable.
+
+Enroll a person's dedicated console key:
+`kaijutsu-server add-key /work/example/new.pub --as '<root-name>' --role user --fingerprint 'SHA256:...'`
+
+Old invocations that now refuse:
+
+| Old | Now |
+|---|---|
+| `add-key <file> --as <root>` | add `--role <role>` |
+| `add-key <file> --as <root> --rebind` | add `--role <role>` |
+| `add-key <file> --as <name> --role user` (any character) | add `--fingerprint 'SHA256:...'` |
+| `set-key-role <fingerprint> user` | add `--as <name>` |
+
+`kaijutsu-server init --as <name> --key <file>`, plain `add-key` to a non-root character, `set-key-role <fingerprint> unknown|specialized-mcp` and `list-keys` are unchanged. The `list-keys` table gains a RIGHTS column.
+
 ## The macOS LaunchAgent
 
 On macOS, `contrib/install-launchd.sh` builds a release binary, copies it to `~/bin/kaijutsu-server`, and runs it as the LaunchAgent `local.kaijutsu-server`, logging to `~/Library/Logs/kaijutsu-server.log`. Re-running it deploys a new build. Bootstrap the kernel first, with the agent stopped:

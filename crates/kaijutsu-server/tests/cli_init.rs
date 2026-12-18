@@ -83,6 +83,13 @@ fn init_on_a_fresh_home_creates_a_root_and_binds_the_key() {
     assert!(amy.root, "init creates a root character");
     assert!(amy.retired_at.is_none());
     assert_eq!(home.key_owner(&fingerprint), Some(amy.principal_id));
+
+    // init keeps the key unclassified, so it never grants console assist,
+    // and says so: the key is still a full key for the root.
+    let role = AuthDb::open(home.auth_db_path()).unwrap().role_for(&fingerprint).unwrap().unwrap().1;
+    assert_eq!(role, kaijutsu_server::KeyRole::Unknown);
+    assert!(stdout.contains("a root character, with its full SSH and RPC authority"), "{stdout}");
+    assert!(stdout.contains("Role unknown") && stdout.contains("still a full key for this root character"), "{stdout}");
 }
 
 /// Running the same `init` twice changes nothing and succeeds.

@@ -82,7 +82,7 @@ Tailnet reachability is not an application credential. Every phone gets its own 
 1. On first launch, `kaijutsu-android-core` generates an Ed25519 keypair.
 2. Kotlin encrypts the private key at rest with an Android Keystore key (StrongBox / Titan M2 on Pixel 11 Pro) in app-private storage.
 3. The pairing screen displays the OpenSSH public key (copy / QR) and the single server command to enroll it:
-   `kaijutsu-server add-key --as '<character>' '<pubkey-file>'`
+   `kaijutsu-server add-key '<pubkey-file>' --as '<character>'`; a root character also needs `--role` (see `docs/operating.md`, "Host key administration")
 4. The person enters one tailnet host and port (`2222`). First connect verifies the server host key fingerprint via TOFU into app-private `known_hosts` and displays which device identity is connected.
 
 ## Speech recognition and playback

@@ -137,7 +137,7 @@ the unset. Existing contexts keep the model slot they were created with.
 
 - **Fresh:** `kaijutsu-server bootstrap` creates `claude --rc claude` with no
   model. Binding its key stays a host-only manual step (`kaijutsu-server
-  add-key`).
+  add-key '<file>' --as claude`; `claude` is not a root, so no `--role` is needed).
 - **Existing:** `kaijutsu-server rc reseed` installs `rc/claude/` where it is
   absent and leaves local edits alone. `rc reseed --force` restores shipped
   content over local edits, so an installation with a customized

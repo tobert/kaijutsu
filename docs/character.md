@@ -12,7 +12,7 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 | Person | A person is a root character. Contexts performed by a person run no model turns, draft as shell, and skip self-review checks. |
 | Legacy model console | Older installations may have a separate `console_ctx` performed by a non-root character. Fresh bootstrap leaves this pointer empty. |
 | Wire facts | `ContextHandleInfo` carries `performer`, `performedByPerson`, `isRootConsole`, `isConsole`, and `isMcpSession`, computed in kernel. |
-| Credentials | `auth.db` binds fingerprints to principals; `add-key --as <character>` binds to an existing character. |
+| Credentials | `auth.db` binds fingerprints to principals; `add-key --as <character>` binds to an existing character; a root character needs an explicit `--role` (`docs/operating.md`, "Host key administration"). |
 | Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj context create '<character>'`. |
 | Gate layers | `gate.toml` layers: `[global]`, `[rc.<dir>]`, `[root]`, and `[character.<name>]`. Narrowest decides. |
 | Senpai edge | Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console. |
@@ -230,4 +230,4 @@ Each character gets a handoff log: a context with no performer, pointed at by `h
 - `kj handoff tail [--window N] ['<character>']` reads the last N notes.
 
 ### Bootstrap: the person creates themself
-`kaijutsu-server init --as <name> --key <pubkey-file>` creates a root character with a minted id. Roots are equal: 1 is typical, more than one possible. Adding keys stays host-only, with no anonymous auth.
+`kaijutsu-server init --as <name> --key <pubkey-file>` creates a root character with a minted id. Roots are equal: 1 is typical, more than one possible. Adding keys stays host-only, with no anonymous auth. `init` leaves its key role `unknown`: the key is still a full key for the root, and gets console assist approval only through `set-key-role`.
