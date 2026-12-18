@@ -286,6 +286,36 @@ impl KernelDb {
         )?)
     }
 
+    /// The person whose private context `ctx` is: the owner of an assist
+    /// context, or of the internal actor that performs `ctx` (a fork or
+    /// rotation of an assist). `None` for every other context. Read from the
+    /// tables on each call, so a context made private a moment ago is never
+    /// served from an earlier answer.
+    pub fn console_private_owner(&self, ctx: ContextId) -> KernelDbResult<Option<PrincipalId>> {
+        Ok(self.conn.query_row(
+            "SELECT owner_id FROM console_assists WHERE assist_ctx = ?1
+             UNION ALL
+             SELECT i.owner_id FROM contexts c JOIN internal_actors i ON i.principal_id = c.performer
+              WHERE c.context_id = ?1
+             LIMIT 1",
+            params![blob_param(ctx.as_bytes())],
+            |row| read_principal_id(row, 0),
+        ).optional()?)
+    }
+
+    /// Every private context with its owner: the same set
+    /// [`Self::console_private_owner`] answers for, in one read.
+    pub fn console_private_contexts(&self) -> KernelDbResult<Vec<(ContextId, PrincipalId)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT assist_ctx, owner_id FROM console_assists
+             UNION
+             SELECT c.context_id, i.owner_id FROM contexts c
+               JOIN internal_actors i ON i.principal_id = c.performer",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((read_context_id(row, 0)?, read_principal_id(row, 1)?)))?;
+        Ok(rows.collect::<SqliteResult<_>>()?)
+    }
+
     /// Record `owner`'s assist context at epoch 1. `actor` must be the owner's
     /// internal actor.
     pub fn register_console_assist(

@@ -24,6 +24,10 @@ const FEED_BATCH_MAX: usize = 512;
 /// Callback acceptance timeout.
 const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Asked before every delivery: may this connection still read the context?
+/// `false` ends this feed and leaves the connection alone.
+pub(crate) type FeedGuard = Box<dyn Fn() -> bool>;
+
 /// Subscribe before returning the feed future so events published after the
 /// RPC reply are covered even if the client reads its snapshot before the
 /// future is first polled.
@@ -34,6 +38,7 @@ pub(crate) fn start_context_feed(
     kernel_id: KernelId,
     conn_cancel: CancellationToken,
     disconnect: DisconnectToken,
+    guard: FeedGuard,
 ) -> impl std::future::Future<Output = ()> + 'static {
     // `block.*` is a superset: the feed's own filter decides which event kinds
     // it carries, while scoping by `context_id` at the bus keeps other
@@ -41,7 +46,7 @@ pub(crate) fn start_context_feed(
     let sub = block_flows
         .subscribe_filtered("block.*", move |flow| flow.context_id() == context_id);
     async move {
-        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect).await;
+        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect, guard).await;
     }
 }
 
@@ -58,6 +63,7 @@ pub(crate) async fn run_context_feed(
     kernel_id: KernelId,
     conn_cancel: CancellationToken,
     disconnect: DisconnectToken,
+    guard: FeedGuard,
 ) {
     let mut delivered_version = 0u64;
 
@@ -106,6 +112,9 @@ pub(crate) async fn run_context_feed(
                 Ok(Some(FlowRecv::Terminated(info))) => {
                     // Only complete groups can advance the client's version.
                     batch.truncate(complete);
+                    if !guard() {
+                        batch.clear();
+                    }
                     if let Ok(Some(v)) =
                         deliver(&observer, context_id, &mut batch, kernel_id, delivered_version)
                             .await
@@ -119,7 +128,17 @@ pub(crate) async fn run_context_feed(
             }
         }
 
-        // 3. Deliver. A batch that holds nothing this feed carries (a beat, a
+        // 3. Ask again whether this connection may still read the context, so
+        //    an event already queued is not delivered after a demotion, a
+        //    rebind or a removal. That ends this feed only; the observer is
+        //    told to refetch, which the same check then refuses.
+        if !guard() {
+            tracing::info!(kernel = %kernel_id, %context_id, "context feed ended: the connection may no longer read this context");
+            terminate_fault(&observer, delivered_version, kernel_id, FeedFault::ReadRevoked).await;
+            break;
+        }
+
+        // 3b. Deliver. A batch that holds nothing this feed carries (a beat, a
         //    cue, another context's change) is not an empty delivery — it is no
         //    delivery at all.
         match deliver(&observer, context_id, &mut batch, kernel_id, delivered_version).await {
@@ -219,6 +238,7 @@ enum FeedFault {
     IncompleteGroup,
     CallbackRefused,
     CallbackTimeout,
+    ReadRevoked,
 }
 
 /// End the feed because the server cannot deliver a correct stream.
@@ -233,12 +253,16 @@ async fn terminate_fault(
     fault: FeedFault,
 ) {
     const TERMINATE_TIMEOUT: Duration = Duration::from_secs(1);
-    tracing::error!(
-        kernel = %kernel_id,
-        ?fault,
-        delivered_version,
-        "context feed ending on a delivery fault; the client will refetch"
-    );
+    if matches!(fault, FeedFault::ReadRevoked) {
+        tracing::debug!(kernel = %kernel_id, delivered_version, "context feed ending: read revoked; the client will refetch");
+    } else {
+        tracing::error!(
+            kernel = %kernel_id,
+            ?fault,
+            delivered_version,
+            "context feed ending on a delivery fault; the client will refetch"
+        );
+    }
     let mut req = observer.on_terminated_request();
     {
         let mut p = req.get();
@@ -476,7 +500,7 @@ mod tests {
             });
             let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
-                observer, ctx, sub, KernelId::new(), CancellationToken::new(), disconnect.clone(),
+                observer, ctx, sub, KernelId::new(), CancellationToken::new(), disconnect.clone(), Box::new(|| true),
             ));
             publish(1);
             assert_eq!(rx.recv().await, Some(1));
@@ -519,7 +543,7 @@ mod tests {
             });
             let cancel = CancellationToken::new();
             let feed = start_context_feed(
-                observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(),
+                observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(), Box::new(|| true),
             );
             bus.publish(BlockFlow::TextAppended {
                 context_id: ctx, block_id: id, suffix: "x".into(), version: 1,
@@ -570,7 +594,7 @@ mod tests {
             let cancel = CancellationToken::new();
             let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
-                observer.cast_to(), ctx, sub, KernelId::new(), cancel.clone(), disconnect.clone(),
+                observer.cast_to(), ctx, sub, KernelId::new(), cancel.clone(), disconnect.clone(), Box::new(|| true),
             ));
             let mut last = 0;
             while last < target {
@@ -618,7 +642,7 @@ mod tests {
             let (observer, mut rx) = context_feed_channel(8);
             let disconnect = DisconnectToken::default();
             run_context_feed(observer.cast_to(), ctx, sub, KernelId::new(),
-                CancellationToken::new(), disconnect.clone()).await;
+                CancellationToken::new(), disconnect.clone(), Box::new(|| true)).await;
             assert!(disconnect.is_cancelled());
             assert!(matches!(rx.recv().await, Some(FeedEvent::Terminated {
                 reason: SubscriptionEndReason::InternalFault, delivered_version: 0,

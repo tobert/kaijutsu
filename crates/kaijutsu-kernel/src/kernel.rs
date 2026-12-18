@@ -1273,6 +1273,14 @@ impl Kernel {
         tokio::spawn(async move { crate::council::sync::build_seats(&kernel).await });
     }
 
+    /// Whether `ctx` may be read as `as_`; see
+    /// [`crate::runtime::console_assist::may_read_context`].
+    pub fn may_read_context(
+        &self, ctx: kaijutsu_types::ContextId, as_: &crate::runtime::console_assist::ReadAs,
+    ) -> Result<(), crate::runtime::console_assist::ReadRefusal> {
+        crate::runtime::console_assist::may_read_context(&self.kernel_db().lock(), ctx, as_)
+    }
+
     pub fn kernel_db(&self) -> &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>> {
         &self.db
     }

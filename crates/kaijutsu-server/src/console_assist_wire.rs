@@ -10,7 +10,8 @@
 use kaijutsu_kernel::Kernel;
 use kaijutsu_kernel::kernel_db::{ConsoleRefusal, ProposalRunState};
 use kaijutsu_kernel::runtime::console_assist::{
-    AssistState, DecideError, DecideReceipt, HumanOrigin, ProposalOp, ResultKind, StopReceipt,
+    AssistState, DecideError, DecideReceipt, HumanOrigin, OwnerUserKey, ProposalOp, ReadAs, ReadRefusal, ResultKind,
+    StopReceipt,
 };
 use kaijutsu_types::{ContextId, PrincipalId};
 
@@ -24,19 +25,83 @@ use crate::rpc::ConnectionState;
 /// Why a call is refused before it reaches the kernel.
 pub(crate) type Refused = Refusal;
 
-/// The person behind this connection, if its key is a `user` key now.
-fn verified_user(conn: &ConnectionState) -> Result<PrincipalId, Refused> {
-    let (Some(fingerprint), Some(keyring)) = (conn.key_fingerprint.as_deref(), conn.keyring.as_ref()) else {
-        return Err(Refusal::NotUserKey);
-    };
-    match keyring.lock().role_for(fingerprint) {
-        Ok(Some((principal, KeyRole::User))) if principal == conn.principal => Ok(principal),
-        Ok(_) => Err(Refusal::NotUserKey),
-        Err(error) => {
-            log::error!("console assist: could not read the key role, refusing: {error}");
-            Err(Refusal::NotUserKey)
+/// What a read needs to know about the connection behind it, copied out of
+/// [`ConnectionState`] so a feed that outlives the RPC call can ask again at
+/// each delivery. It holds the key's fingerprint and the keyring, never a
+/// role: the role is read from `auth.db` on every question.
+#[derive(Clone)]
+pub(crate) struct Reader {
+    principal: PrincipalId,
+    fingerprint: Option<String>,
+    keyring: Option<std::sync::Arc<parking_lot::Mutex<crate::auth_db::AuthDb>>>,
+}
+
+impl Reader {
+    pub(crate) fn of(conn: &ConnectionState) -> Self {
+        Self {
+            principal: conn.principal,
+            fingerprint: conn.key_fingerprint.clone(),
+            keyring: conn.keyring.clone(),
         }
     }
+
+    /// The person behind this connection, if its key is a `user` key now.
+    fn verified_user(&self) -> Result<PrincipalId, Refused> {
+        let (Some(fingerprint), Some(keyring)) = (self.fingerprint.as_deref(), self.keyring.as_ref()) else {
+            return Err(Refusal::NotUserKey);
+        };
+        match keyring.lock().role_for(fingerprint) {
+            Ok(Some((principal, KeyRole::User))) if principal == self.principal => Ok(principal),
+            Ok(_) => Err(Refusal::NotUserKey),
+            Err(error) => {
+                log::error!("console assist: could not read the key role, refusing: {error}");
+                Err(Refusal::NotUserKey)
+            }
+        }
+    }
+
+    /// Whether this connection's key is a `user` key of the person who owns
+    /// the private contexts it asks about, as of this call.
+    pub(crate) fn is_user_key(&self) -> bool {
+        self.verified_user().is_ok()
+    }
+
+    /// May this connection read `ctx` now? Every read RPC and every feed
+    /// delivery asks this. A context that is not private never reaches the
+    /// keyring; a private one reads only for its owner's `user` key, which
+    /// is re-read here, so a demotion, a rebind or a removal takes effect on
+    /// the next question.
+    pub(crate) fn may_read(&self, kernel: &Kernel, ctx: ContextId) -> Result<(), ReadRefusal> {
+        if kernel.may_read_context(ctx, &ReadAs::Other).is_ok() {
+            return Ok(());
+        }
+        match self.verified_user() {
+            Ok(principal) => kernel.may_read_context(
+                ctx, &ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(principal)),
+            ),
+            Err(_) => Err(ReadRefusal),
+        }
+    }
+}
+
+impl Reader {
+    /// The private contexts this connection may not read: every assist context
+    /// and copy of one except those of the person whose `user` key this is.
+    /// Listings and the search index drop these before they rank, count or
+    /// quote anything. A database error is an error, never an empty set.
+    pub(crate) fn hidden_contexts(&self, kernel: &Kernel) -> Result<std::collections::HashSet<ContextId>, ReadRefusal> {
+        let private = kernel.kernel_db().lock().console_private_contexts().map_err(|error| {
+            log::error!("console assist: could not list private contexts, refusing: {error}");
+            ReadRefusal
+        })?;
+        let me = self.verified_user().ok();
+        Ok(private.into_iter().filter(|(_, owner)| Some(*owner) != me).map(|(ctx, _)| ctx).collect())
+    }
+}
+
+/// The person behind this connection, if its key is a `user` key now.
+fn verified_user(conn: &ConnectionState) -> Result<PrincipalId, Refused> {
+    Reader::of(conn).verified_user()
 }
 
 /// Gate a call about `console`: a `user` key whose principal owns it.

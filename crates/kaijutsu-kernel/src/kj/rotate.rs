@@ -404,7 +404,9 @@ impl KjDispatcher {
     pub(super) async fn context_rotate(&self, ctx_ref: Option<&str>, migrate: Option<&[String]>, compact: Option<usize>, handoff: Option<&str>, caller: &KjCaller) -> KjResult {
         let (predecessor, character, handoff_owner) = {
             let db = self.kernel_db().lock();
-            let id = match super::refs::resolve_context_arg(ctx_ref, caller, &db) {
+            // Control verb: it reads no content, and an assist context refuses it
+            // itself, so the name resolves without the private-context read gate.
+            let id = match super::refs::resolve_context_arg_from(ctx_ref, caller.inv.context_id, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
             };

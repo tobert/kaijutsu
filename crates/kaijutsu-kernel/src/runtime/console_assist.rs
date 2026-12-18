@@ -159,6 +159,68 @@ impl HumanOrigin {
     }
 }
 
+/// Proof that a connection's key is a `user` key of `owner` right now. The
+/// RPC layer mints it after re-reading the key from the keyring; nothing in
+/// the kernel does, so no kj verb, model or tool can hold one.
+pub struct OwnerUserKey {
+    owner: PrincipalId,
+    _p: (),
+}
+
+impl OwnerUserKey {
+    /// Only the RPC layer calls this, after `auth.db` said the calling key is
+    /// a `user` key and its principal is `owner`.
+    pub fn from_verified_user_key(owner: PrincipalId) -> Self {
+        Self { owner, _p: () }
+    }
+
+    pub fn owner(&self) -> PrincipalId {
+        self.owner
+    }
+}
+
+/// On whose behalf a context is read, for [`may_read_context`].
+pub enum ReadAs {
+    /// A person's `user` key, verified now.
+    OwnerUserKey(OwnerUserKey),
+    /// The assist turn reading its own context.
+    KernelAssist(ContextId),
+    /// Anyone else: another key, a model, a kj verb.
+    Other,
+}
+
+/// A read of a private context was refused, or its owner could not be read.
+/// Callers word it as they word a context that does not exist, so a refusal
+/// tells nothing about whether the context is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRefusal;
+
+impl std::fmt::Display for ReadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("context not found")
+    }
+}
+
+impl std::error::Error for ReadRefusal {}
+
+/// Whether `ctx`'s content may be read as `as_`. A context that is not
+/// private is always readable. A private one, an assist context or a copy of
+/// one, reads only for its owner's `user` key or for the assist turn itself.
+/// A database error refuses: a context that cannot be classified is not
+/// served. The answer comes from the tables on every call.
+pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(), ReadRefusal> {
+    let owner = db.console_private_owner(ctx).map_err(|error| {
+        tracing::error!(%ctx, %error, "console assist: could not classify a context for reading, refusing");
+        ReadRefusal
+    })?;
+    let Some(owner) = owner else { return Ok(()) };
+    match as_ {
+        ReadAs::OwnerUserKey(key) if key.owner == owner => Ok(()),
+        ReadAs::KernelAssist(assist) if *assist == ctx => Ok(()),
+        _ => Err(ReadRefusal),
+    }
+}
+
 /// One assisted submit's permission to start one turn: the assist context,
 /// its owner and the epoch [`submit`] opened. Turn startup compares all three
 /// with the stored assist row, so a stale, foreign or stopped admission

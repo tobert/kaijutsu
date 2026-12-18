@@ -587,7 +587,7 @@ impl KjDispatcher {
         content: &[String],
         caller: &KjCaller,
     ) -> KjResult {
-        let context_id = match caller.require_context() {
+        let context_id = match self.require_readable_context(caller) {
             Ok(id) => id,
             Err(e) => return e,
         };
@@ -702,7 +702,7 @@ impl KjDispatcher {
         // to push from, and `.`/`.parent` below are relative to it. This also
         // keeps the friendly "no active context joined" error ahead of any
         // destination-lookup failure.
-        let context_id = match caller.require_context() {
+        let context_id = match self.require_readable_context(caller) {
             Ok(id) => id,
             Err(e) => return e,
         };
@@ -865,7 +865,7 @@ impl KjDispatcher {
             }
         };
 
-        let context_id = match caller.require_context() {
+        let context_id = match self.require_readable_context(caller) {
             Ok(id) => id,
             Err(e) => return e,
         };
@@ -938,7 +938,7 @@ impl KjDispatcher {
         target_arg: Option<&str>,
         caller: &KjCaller,
     ) -> KjResult {
-        let context_id = match caller.require_context() {
+        let context_id = match self.require_readable_context(caller) {
             Ok(id) => id,
             Err(e) => return e,
         };

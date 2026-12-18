@@ -512,6 +512,37 @@ impl SemanticIndex {
         }).await.map_err(|e| IndexError::Index(format!("search index: {e}")))?
     }
 
+    /// [`Self::search`] as if the `excluded` contexts were not indexed: they
+    /// are dropped before the top `k` is taken, so a caller that may not see
+    /// them gets the `k` best of the rest, in the same order and with the same
+    /// scores, not `k` minus however many were dropped afterwards.
+    pub async fn search_excluding(
+        &self, query: &str, k: usize, excluded: &std::collections::HashSet<ContextId>,
+    ) -> Result<Vec<SearchResult>, IndexError> {
+        if excluded.is_empty() {
+            return self.search(query, k).await;
+        }
+        let mut found = self.search(query, k.saturating_add(excluded.len())).await?;
+        found.retain(|hit| !excluded.contains(&hit.context_id));
+        found.truncate(k);
+        Ok(found)
+    }
+
+    /// [`Self::neighbors`] as if the `excluded` contexts were not indexed; see
+    /// [`Self::search_excluding`]. An excluded `ctx_id` has no neighbors, as an
+    /// unindexed one has none.
+    pub fn neighbors_excluding(
+        &self, ctx_id: ContextId, k: usize, excluded: &std::collections::HashSet<ContextId>,
+    ) -> Result<Vec<SearchResult>, IndexError> {
+        if excluded.contains(&ctx_id) {
+            return Ok(vec![]);
+        }
+        let mut found = self.neighbors(ctx_id, k.saturating_add(excluded.len()))?;
+        found.retain(|hit| !excluded.contains(&hit.context_id));
+        found.truncate(k);
+        Ok(found)
+    }
+
     /// Search for contexts similar to a text query, restricted to `allowed` IDs.
     ///
     /// Returns immediately without calling the embedder when `allowed` is empty
@@ -616,9 +647,31 @@ impl SemanticIndex {
     ///
     /// Blocking — call from `spawn_blocking`.
     pub fn clusters(&self, min_cluster_size: usize) -> Result<Vec<ClusterInfo>, IndexError> {
+        self.clusters_excluding(min_cluster_size, &std::collections::HashSet::new())
+    }
+
+    /// [`Self::clusters`] over the index as if the `excluded` contexts were not
+    /// in it: they are left out before clustering, so they move no cluster's
+    /// membership, size or id.
+    ///
+    /// Blocking — call from `spawn_blocking`.
+    pub fn clusters_excluding(
+        &self, min_cluster_size: usize, excluded: &std::collections::HashSet<ContextId>,
+    ) -> Result<Vec<ClusterInfo>, IndexError> {
         let hnsw = self.hnsw.read().unwrap();
-        let all_embeddings = hnsw.get_all_embeddings()?;
+        let mut all_embeddings = hnsw.get_all_embeddings()?;
         drop(hnsw);
+        if !excluded.is_empty() {
+            let meta = self.metadata.lock().unwrap();
+            let mut kept = Vec::with_capacity(all_embeddings.len());
+            for (slot, embedding) in all_embeddings {
+                let hidden = meta.get_context_id(slot)?.is_some_and(|ctx| excluded.contains(&ctx));
+                if !hidden {
+                    kept.push((slot, embedding));
+                }
+            }
+            all_embeddings = kept;
+        }
 
         if all_embeddings.is_empty() {
             return Ok(vec![]);
@@ -1927,5 +1980,83 @@ mod tests {
         assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 0.0]), 0.0);
         assert_eq!(cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]), 0.0);
         assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+    }
+
+    /// Two indexes over the same public contexts, one of which also holds the
+    /// `private` ones. Contexts are indexed under the same ids in both.
+    async fn with_and_without_private() -> (
+        TempDir, TempDir, SemanticIndex, SemanticIndex, Vec<ContextId>, std::collections::HashSet<ContextId>,
+    ) {
+        let (dir_all, dir_public) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let all = SemanticIndex::new(test_config(dir_all.path()), Box::new(AngleEmbedder { dims: 32, calls: calls.clone() })).unwrap();
+        let public = SemanticIndex::new(test_config(dir_public.path()), Box::new(AngleEmbedder { dims: 32, calls })).unwrap();
+        let ids: Vec<ContextId> = (0..4).map(|_| ContextId::new()).collect();
+        for (id, text) in ids.iter().zip(["EXACT public one", "CLOSE public two", "FAR public three", "other public four"]) {
+            all.index_context(*id, &make_blocks(*id, text)).await.unwrap();
+            public.index_context(*id, &make_blocks(*id, text)).await.unwrap();
+        }
+        // Private contexts that outrank every public one for an EXACT query.
+        let private: Vec<ContextId> = (0..3).map(|_| ContextId::new()).collect();
+        for id in &private {
+            all.index_context(*id, &make_blocks(*id, "EXACT private secret")).await.unwrap();
+        }
+        (dir_all, dir_public, all, public, ids, private.into_iter().collect())
+    }
+
+    /// The excluded contexts are dropped before the top `k`, so a caller that
+    /// may not see them gets exactly what an index without them gives: the
+    /// same number of hits, the same order, the same scores.
+    #[tokio::test]
+    async fn test_search_and_neighbors_excluding_match_an_index_without_them() {
+        let (_a, _b, all, public, ids, private) = with_and_without_private().await;
+        for k in [1usize, 2, 3, 4] {
+            let got = all.search_excluding("EXACT query", k, &private).await.unwrap();
+            let want = public.search("EXACT query", k).await.unwrap();
+            assert_eq!(
+                got.iter().map(|r| (r.context_id, r.score)).collect::<Vec<_>>(),
+                want.iter().map(|r| (r.context_id, r.score)).collect::<Vec<_>>(),
+                "k={k}",
+            );
+        }
+        // A filter applied after the top k loses slots to the private hits.
+        let after: Vec<_> = all.search("EXACT query", 2).await.unwrap().into_iter().filter(|r| !private.contains(&r.context_id)).collect();
+        assert!(after.len() < 2, "the fixture must show the difference: {after:?}");
+
+        let got = all.neighbors_excluding(ids[0], 2, &private).unwrap();
+        let want = public.neighbors(ids[0], 2).unwrap();
+        assert_eq!(
+            got.iter().map(|r| (r.context_id, r.score)).collect::<Vec<_>>(),
+            want.iter().map(|r| (r.context_id, r.score)).collect::<Vec<_>>(),
+        );
+        let private_one = *private.iter().next().unwrap();
+        assert!(all.neighbors_excluding(private_one, 3, &private).unwrap().is_empty(), "an excluded context has no neighbors");
+        // Nothing excluded is the plain call.
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            all.search_excluding("EXACT query", 3, &none).await.unwrap().iter().map(|r| r.context_id).collect::<Vec<_>>(),
+            all.search("EXACT query", 3).await.unwrap().iter().map(|r| r.context_id).collect::<Vec<_>>(),
+        );
+    }
+
+    /// Clusters are computed over the index without the excluded contexts, so
+    /// they move no cluster's membership, and none lists one.
+    #[tokio::test]
+    async fn test_clusters_excluding_match_an_index_without_them() {
+        let (_a, _b, all, public, _ids, private) = with_and_without_private().await;
+        let shape = |clusters: Vec<ClusterInfo>| -> Vec<Vec<ContextId>> {
+            let mut shapes: Vec<Vec<ContextId>> = clusters.into_iter().map(|c| {
+                let mut members = c.context_ids;
+                members.sort();
+                members
+            }).collect();
+            shapes.sort();
+            shapes
+        };
+        for min in [2usize, 3] {
+            let got = shape(all.clusters_excluding(min, &private).unwrap());
+            assert!(got.iter().flatten().all(|id| !private.contains(id)), "min={min}: {got:?}");
+            assert_eq!(got, shape(public.clusters(min).unwrap()), "min={min}");
+        }
     }
 }

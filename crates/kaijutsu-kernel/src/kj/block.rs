@@ -420,6 +420,10 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<kaijutsu_types::BlockId, String> {
         if let Some(id) = kaijutsu_types::BlockId::from_key(id_str) {
+            // A block of a private context reads as a block that is not there.
+            if super::refs::gate_block_context(&self.kernel_db().lock(), caller, id.context_id).is_err() {
+                return Err(format!("block not found: {id_str}"));
+            }
             if self.blocks.get(id.context_id)
                 .and_then(|entry| entry.doc.get_block_header(&id))
                 .is_some_and(|header| header.status == Status::Draft)

@@ -239,7 +239,8 @@ async fn ping_and_fork_prompt_leave_an_assist_child_alone() {
 
     let result = rig.d.dispatch(&[s("fork"), s("--prompt"), s("go")], &privileged_in(child)).await;
     assert!(matches!(result, KjResult::Err(_)), "fork --prompt from the child must refuse: {}", result.message());
-    refused(&result.message());
+    // A caller that is not the assist turn is refused at the source before the prompt is considered.
+    assert!(result.message().contains("console assist context") || result.message().contains("no context matches"), "{}", result.message());
     rig.assert_untouched(child, &before, "kj fork --prompt").await;
 }
 
@@ -1398,5 +1399,183 @@ async fn an_edited_or_extended_collaborator_template_is_refused() {
         let proposal = rig.propose_scribe().await;
         rig.write_rc(path, body).await;
         rig.assert_stale(&proposal, why).await;
+    }
+}
+
+// ── Read gate: what a context other than the owner's assist cannot read ────
+
+mod read_gate {
+    use super::*;
+
+
+    const ASSIST_TOKEN: &str = "AMBER-HERON-9";
+    const PLAIN_TOKEN: &str = "COBALT-FINCH-3";
+
+    /// A block of `text` at the tail of `ctx`.
+    fn plant(rig: &Rig, ctx: ContextId, text: &str) -> kaijutsu_types::BlockId {
+        let documents = rig.kernel().blocks();
+        match documents.create_document_in_workspace(ctx, kaijutsu_types::DocKind::Conversation, None, None) {
+            Ok(()) | Err(crate::BlockStoreError::DocumentAlreadyExists(_)) => {}
+            Err(error) => panic!("document for {ctx}: {error}"),
+        }
+        documents.insert_block_as(ctx, None, documents.last_block_id(ctx).as_ref(), Role::User, BlockKind::Text,
+            text, Status::Done, kaijutsu_types::ContentType::Plain, Some(rig.owner)).unwrap()
+    }
+
+    fn label_of(rig: &Rig, ctx: ContextId) -> String {
+        rig.d.kernel_db().lock().get_context(ctx).unwrap().unwrap().label.unwrap()
+    }
+
+    /// A model's context: a stranger performs it, under the owner's console.
+    fn model_context(rig: &Rig, label: &str) -> ContextId {
+        register_context(&rig.d, Some(label), Some(rig.console), PrincipalId::new())
+    }
+
+    /// The assist turn itself: the internal actor, in the assist context.
+    fn assist_turn(rig: &Rig, ctx: ContextId) -> KjCaller {
+        let actor = rig.actor();
+        KjCaller::new(crate::invocation::Invocation::new(actor, Some(ctx), SessionId::new()).with_actor(actor, None))
+    }
+
+    fn dump(result: &KjResult) -> String {
+        format!("{} {:?}", result.message(), result)
+    }
+
+    #[tokio::test]
+    async fn kj_block_read_from_model_context_refused() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let id = plant(&rig, child, ASSIST_TOKEN);
+        let label = label_of(&rig, child);
+        let scout = model_context(&rig, "scout");
+        let caller = caller_with_context(scout);
+
+        let key = id.to_key();
+        let short = format!("{}#{}", id.principal_id.short(), id.seq);
+        let argvs: Vec<Vec<String>> = vec![
+            vec![s("block"), s("read"), key.clone()],
+            vec![s("block"), s("read"), short.clone(), s("-c"), label.clone()],
+            vec![s("block"), s("list"), s("-c"), label.clone()],
+            vec![s("block"), s("list"), s("-c"), child.to_hex()],
+            vec![s("block"), s("inspect"), key.clone()],
+            vec![s("block"), s("count"), s("-c"), label.clone()],
+            vec![s("context"), s("info"), label.clone()],
+            vec![s("search"), s("AMBER"), s("--context"), label.clone()],
+        ];
+        for argv in argvs {
+            let result = rig.d.dispatch(&argv, &caller).await;
+            let shown = dump(&result);
+            assert!(matches!(result, KjResult::Err(_)), "{argv:?} was not refused: {shown}");
+            assert!(!shown.contains(ASSIST_TOKEN), "{argv:?} leaked the content: {shown}");
+        }
+
+        // No existence oracle: a refused label reads as a label that names nothing.
+        let refused_list = rig.d.dispatch(&[s("block"), s("list"), s("-c"), label.clone()], &caller).await.message().to_string();
+        let ghost_list = rig.d.dispatch(&[s("block"), s("list"), s("-c"), s("no-such-ctx")], &caller).await.message().to_string();
+        assert_eq!(refused_list.replace(&label, "X"), ghost_list.replace("no-such-ctx", "X"), "the refusal tells assist from absent");
+
+        // Control: the same verbs on an ordinary context work.
+        let plain = model_context(&rig, "plain-peer");
+        let plain_block = plant(&rig, plain, PLAIN_TOKEN);
+        let read = rig.d.dispatch(&[s("block"), s("read"), plain_block.to_key()], &caller).await;
+        assert!(read.message().contains(PLAIN_TOKEN), "{}", dump(&read));
+        let listed = rig.d.dispatch(&[s("block"), s("list"), s("-c"), s("plain-peer")], &caller).await;
+        assert!(listed.is_ok(), "{}", dump(&listed));
+
+        // Control: the assist turn reads its own context.
+        let own = rig.d.dispatch(&[s("block"), s("read"), key], &assist_turn(&rig, child)).await;
+        assert!(own.message().contains(ASSIST_TOKEN), "the assist turn lost its own context: {}", dump(&own));
+    }
+
+    #[tokio::test]
+    async fn kj_drift_pull_and_search_all_of_assist_refused() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        plant(&rig, child, ASSIST_TOKEN);
+        let label = label_of(&rig, child);
+        let scout = model_context(&rig, "scout");
+        let plain = model_context(&rig, "plain-peer");
+        plant(&rig, plain, PLAIN_TOKEN);
+        let before = rig.kernel().blocks().block_snapshots(scout).map(|b| b.len()).unwrap_or(0);
+
+        let pulled = rig.d.dispatch(&[s("drift"), s("pull"), label.clone()], &caller_with_context(scout)).await;
+        assert!(matches!(pulled, KjResult::Err(_)), "{}", dump(&pulled));
+        assert!(!dump(&pulled).contains(ASSIST_TOKEN));
+        assert_eq!(rig.kernel().blocks().block_snapshots(scout).map(|b| b.len()).unwrap_or(0), before, "a pull copied something");
+
+        // `--all` walks every context; the assist's blocks are not among them.
+        let all = rig.d.dispatch(&[s("search"), s("(AMBER-HERON|COBALT-FINCH)-[0-9]"), s("--all")], &caller_with_context(scout)).await;
+        let shown = dump(&all);
+        assert!(shown.contains(PLAIN_TOKEN), "control: an ordinary context is searched: {shown}");
+        assert!(!shown.contains(ASSIST_TOKEN), "search --all read the assist context: {shown}");
+    }
+
+    #[tokio::test]
+    async fn fork_of_assist_is_private() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        // A fork or rotation of the assist is performed by the same internal
+        // actor, and is no more public than its source.
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let id = plant(&rig, copy, ASSIST_TOKEN);
+        let scout = model_context(&rig, "scout");
+
+        for argv in [
+            vec![s("block"), s("read"), id.to_key()],
+            vec![s("block"), s("list"), s("-c"), s("assist-copy")],
+        ] {
+            let result = rig.d.dispatch(&argv, &caller_with_context(scout)).await;
+            let shown = dump(&result);
+            assert!(matches!(result, KjResult::Err(_)) && !shown.contains(ASSIST_TOKEN), "{argv:?}: {shown}");
+        }
+    }
+
+
+    #[tokio::test]
+    async fn predicate_admits_only_the_owner_key_or_the_assist_turn() {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let plain = model_context(&rig, "plain-peer");
+        let owner = || ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner));
+        let stranger = || ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(PrincipalId::new()));
+        let db = rig.d.kernel_db().lock();
+
+        // An ordinary context reads for anyone.
+        for as_ in [ReadAs::Other, owner(), stranger(), ReadAs::KernelAssist(child)] {
+            assert!(may_read_context(&db, plain, &as_).is_ok());
+        }
+        // An assist context and its copy read for the owner's key and the turn itself.
+        for private in [child, copy] {
+            assert!(may_read_context(&db, private, &ReadAs::Other).is_err(), "{private}: other");
+            assert!(may_read_context(&db, private, &stranger()).is_err(), "{private}: another person's key");
+            assert!(may_read_context(&db, private, &owner()).is_ok(), "{private}: the owner's key");
+        }
+        assert!(may_read_context(&db, child, &ReadAs::KernelAssist(child)).is_ok());
+        assert!(may_read_context(&db, child, &ReadAs::KernelAssist(plain)).is_err(), "an assist turn does not read another context");
+        assert!(may_read_context(&db, copy, &ReadAs::KernelAssist(child)).is_err(), "nor its copy");
+    }
+
+    #[tokio::test]
+    async fn db_error_fails_closed() {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let plain = model_context(&rig, "plain-peer");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        // A context that cannot be classified is not served, whoever asks.
+        let owner = ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner));
+        for ctx in [child, plain] {
+            assert!(may_read_context(&db, ctx, &ReadAs::Other).is_err(), "{ctx}: other");
+            assert!(may_read_context(&db, ctx, &owner).is_err(), "{ctx}: owner");
+            assert!(may_read_context(&db, ctx, &ReadAs::KernelAssist(ctx)).is_err(), "{ctx}: assist turn");
+        }
+        assert!(db.console_private_contexts().is_err(), "the listing errors rather than answering empty");
     }
 }
