@@ -207,9 +207,21 @@ impl PcmHistoryStore {
         observed_at: Instant,
         samples: PcmSamples,
     ) -> Result<(), String> {
+        self.ingest_block_at(address, start_frame, epoch_ns, observed_at, samples, Instant::now())
+    }
+
+    /// `ingest_block` with the receipt clock reading supplied by the caller.
+    pub(crate) fn ingest_block_at(
+        &mut self,
+        address: &str,
+        start_frame: u64,
+        epoch_ns: u64,
+        observed_at: Instant,
+        samples: PcmSamples,
+        wall_now: Instant,
+    ) -> Result<(), String> {
         // Validate the timestamp before global pruning: a future callback must
         // not evict unrelated sources' valid coverage.
-        let wall_now = Instant::now();
         if observed_at > wall_now + MAX_FUTURE_SKEW {
             if let Some(source) = self.sources.get_mut(address) {
                 source.lost = source.lost.saturating_add(1);

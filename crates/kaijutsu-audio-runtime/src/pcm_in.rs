@@ -714,6 +714,9 @@ pub(crate) fn spawn_music_input(
 }
 
 #[cfg(test)]
+mod clock_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
