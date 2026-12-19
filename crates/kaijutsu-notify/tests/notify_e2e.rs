@@ -294,7 +294,8 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
         let (context_id, block) = next_notification_event(&mut events).await;
         assert_eq!(context_id, root.id);
         assert!(block.is_held_drift() && block.excluded, "{block:?}");
-        assert!(block.content.contains("ask=sender-ask-7"), "{}", block.content);
+        // The actor's key is not a `user` key: the firehose carries the block as a placeholder.
+        assert!(!block.content.contains("ask=sender-ask-7") && !block.content.contains("Sensitive body"), "{}", block.content);
         assert_eq!(
             gate.evaluate(context_id, Some(root.label.clone()), "astra".into(), &block, 1_000, 600),
             FilterDecision::Skip("held_or_excluded_drift"),
@@ -308,7 +309,8 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
             .find(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(root.id))
             .unwrap_or_else(|| panic!("held notification ask must be visible in the ledger: {listing:?}"));
         assert_eq!(ask.status, AskStatus::Pending);
-        assert!(ask.description.contains(title) && ask.description.contains("Sensitive body"),
+        // The actor's key is not a `user` key, so the ask withholds the held body.
+        assert!(!ask.description.contains(title) && !ask.description.contains("Sensitive body"),
             "{}", ask.description);
         assert_ne!(ask.request_id, "sender-ask-7", "the ledger ask id is kernel-generated");
 

@@ -1779,3 +1779,179 @@ mod read_gate {
         assert!(db.console_private_contexts().is_err(), "the listing errors rather than answering empty");
     }
 }
+
+/// The body of a held console drift is private to its person's `user` key,
+/// pending or rejected, and returns to ordinary visibility only after an
+/// authorized release.
+mod held_privacy {
+    use super::*;
+    use crate::runtime::console_assist::{HELD_PLACEHOLDER, OwnerUserKey, ReadAs, is_held_private, may_read_held};
+    use kaijutsu_types::{BlockId, DriftKind};
+
+    const PENDING: &str = "PENDING-BODY-1";
+    const REJECTED: &str = "REJECTED-BODY-2";
+    const RELEASED: &str = "RELEASED-BODY-3";
+
+    struct Held {
+        source: ContextId,
+        pending: BlockId,
+        rejected: BlockId,
+        released: BlockId,
+    }
+
+    /// Three drifts held in the owner's console: one still pending, one the
+    /// person rejected and one the person released.
+    fn plant(rig: &Rig) -> Held {
+        let source = register_context(&rig.d, Some("sender"), Some(rig.console), PrincipalId::new());
+        let blocks = rig.kernel().blocks();
+        if !blocks.contains(rig.console) {
+            blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
+        }
+        let sender = PrincipalId::new();
+        let mut held = |text: &str| {
+            blocks.insert_held_drift_block_as(rig.console, blocks.last_block_id(rig.console).as_ref(), text, source, None, DriftKind::Push, sender).unwrap()
+        };
+        let (pending, rejected, released) = (held(PENDING), held(REJECTED), held(RELEASED));
+        blocks.settle_held_drift(rig.console, &rejected, false).unwrap();
+        blocks.settle_held_drift(rig.console, &released, true).unwrap();
+        Held { source, pending, rejected, released }
+    }
+
+    fn snapshot(rig: &Rig, id: &BlockId) -> kaijutsu_types::BlockSnapshot {
+        rig.kernel().blocks().get_block_snapshot(id.context_id, id).unwrap().unwrap()
+    }
+
+    fn owner_key(rig: &Rig) -> ReadAs {
+        ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner))
+    }
+
+    /// Only the owner's verified `user` key reads a pending or a rejected body.
+    /// The assist turn, another person's key, anyone else and the reserved
+    /// delegated-guardian seat do not; a released body is ordinary.
+    #[tokio::test]
+    async fn only_the_owners_user_key_reads_a_pending_or_rejected_body() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let db = rig.d.kernel_db().lock();
+        let stranger = ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(PrincipalId::new()));
+        for (what, id) in [("pending", &held.pending), ("rejected", &held.rejected)] {
+            let block = snapshot(&rig, id);
+            assert!(is_held_private(Some(&db), id.context_id, &block), "{what}");
+            assert!(may_read_held(&db, id.context_id, &block, &owner_key(&rig)), "{what}: the owner's user key");
+            assert!(!may_read_held(&db, id.context_id, &block, &stranger), "{what}: another person's user key");
+            assert!(!may_read_held(&db, id.context_id, &block, &ReadAs::Other), "{what}: other");
+            assert!(!may_read_held(&db, id.context_id, &block, &ReadAs::KernelAssist(id.context_id)), "{what}: the console's own turn");
+            assert!(!may_read_held(&db, id.context_id, &block, &ReadAs::DelegatedGuardian), "{what}: the reserved delegated seat denies");
+        }
+        let released = snapshot(&rig, &held.released);
+        assert!(!is_held_private(Some(&db), held.released.context_id, &released));
+        for as_ in [&owner_key(&rig), &stranger, &ReadAs::Other, &ReadAs::DelegatedGuardian] {
+            assert!(may_read_held(&db, held.released.context_id, &released, as_), "a released drift is ordinary");
+        }
+    }
+
+    /// A legacy model console has no person who owns it: nobody reads its held
+    /// bodies, the owner's key included.
+    #[tokio::test]
+    async fn a_legacy_model_console_withholds_from_everyone() {
+        let rig = Rig::new(vec![]).await;
+        let legacy = register_context(&rig.d, Some("legacy-console"), None, rig.owner);
+        let model = PrincipalId::new();
+        {
+            let db = rig.d.kernel_db().lock();
+            db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: Some(legacy), mcp_hub_ctx: None,
+                principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+        }
+        rig.kernel().blocks().create_document(legacy, crate::DocumentKind::Conversation, None).unwrap();
+        let id = rig.kernel().blocks().insert_held_drift_block_as(legacy, None, PENDING, rig.console, None, DriftKind::Push, model).unwrap();
+        let block = snapshot(&rig, &id);
+        let db = rig.d.kernel_db().lock();
+        assert!(is_held_private(Some(&db), legacy, &block));
+        assert!(!may_read_held(&db, legacy, &block, &owner_key(&rig)), "no person owns a legacy console");
+    }
+
+    /// An excluded drift outside a console is a person's curation, not a
+    /// rejection, and stays ordinary.
+    #[tokio::test]
+    async fn an_excluded_drift_outside_a_console_stays_ordinary() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let plain = register_context(&rig.d, Some("plain"), Some(rig.console), PrincipalId::new());
+        rig.kernel().blocks().create_document(plain, crate::DocumentKind::Conversation, None).unwrap();
+        let id = rig.kernel().blocks().insert_drift_block_as(plain, None, None, "curated away", held.source, None, DriftKind::Push, None).unwrap();
+        rig.kernel().blocks().set_excluded(plain, &id, true).unwrap();
+        let block = snapshot(&rig, &id);
+        assert!(block.excluded && !is_held_private(Some(&rig.d.kernel_db().lock()), plain, &block));
+        let read = rig.kernel().blocks().non_draft_snapshots(plain).unwrap();
+        assert!(read.iter().any(|b| b.id == id && b.content == "curated away"));
+    }
+
+    /// Generic commands and model tools read through the non-draft helpers: a
+    /// pending or rejected body reads as absent there; the raw store, which
+    /// settling and replay use, still has it.
+    #[tokio::test]
+    async fn generic_reads_see_neither_a_pending_nor_a_rejected_drift() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let blocks = rig.kernel().blocks();
+        let visible = blocks.non_draft_snapshots(rig.console).unwrap();
+        let text: String = visible.iter().map(|b| b.content.as_str()).collect::<Vec<_>>().join("|");
+        assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{text}");
+        assert!(text.contains(RELEASED), "the released drift is ordinary: {text}");
+        for id in [&held.pending, &held.rejected] {
+            assert!(blocks.get_non_draft_snapshot(rig.console, id).unwrap().is_none());
+        }
+        assert!(blocks.get_non_draft_snapshot(rig.console, &held.released).unwrap().is_some());
+        let raw = blocks.block_snapshots(rig.console).unwrap();
+        assert!(raw.iter().any(|b| b.content == PENDING) && raw.iter().any(|b| b.content == REJECTED), "settling still sees them");
+    }
+
+    /// A copy never carries a held body: both fork paths leave them behind.
+    #[tokio::test]
+    async fn a_fork_never_copies_a_pending_or_rejected_drift() {
+        let rig = Rig::new(vec![]).await;
+        plant(&rig);
+        let blocks = rig.kernel().blocks();
+        let full = ContextId::new();
+        blocks.fork_document(rig.console, full).unwrap();
+        let filtered = ContextId::new();
+        blocks.fork_document_filtered(rig.console, filtered, kaijutsu_types::now_millis(), &Default::default()).unwrap();
+        for copy in [full, filtered] {
+            let text: String = blocks.block_snapshots(copy).unwrap().iter().map(|b| b.content.clone()).collect::<Vec<_>>().join("|");
+            assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{copy}: {text}");
+            assert!(text.contains(RELEASED), "{copy}: the released drift is ordinary: {text}");
+        }
+    }
+
+    /// A rejected drift cannot be put back in view by including it again, and a
+    /// pending one still cannot; a released one is curated as before.
+    #[tokio::test]
+    async fn a_rejected_drift_cannot_be_included_again() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let blocks = rig.kernel().blocks();
+        for id in [&held.pending, &held.rejected] {
+            assert!(blocks.set_excluded(rig.console, id, false).is_err(), "{id:?}");
+            assert!(snapshot(&rig, id).excluded);
+        }
+        // A released drift is as ordinary as before. (Excluding it afterwards
+        // makes it look like a rejected one, which then stays excluded: the
+        // two share a state.)
+        blocks.set_excluded(rig.console, &held.released, false).unwrap();
+        assert!(!snapshot(&rig, &held.released).excluded);
+    }
+
+    /// No request to a model carries a pending or a rejected body.
+    #[tokio::test]
+    async fn no_model_request_carries_a_pending_or_rejected_drift() {
+        let rig = Rig::new(vec![]).await;
+        plant(&rig);
+        let all = rig.kernel().blocks().block_snapshots(rig.console).unwrap();
+        let messages = format!("{:?}", crate::llm::hydrate_from_blocks(&all));
+        assert!(!messages.contains(PENDING) && !messages.contains(REJECTED), "{messages}");
+        assert!(messages.contains(RELEASED), "the released drift reaches the model as before: {messages}");
+        let placeholder = HELD_PLACEHOLDER;
+        assert!(!messages.contains(placeholder));
+    }
+}

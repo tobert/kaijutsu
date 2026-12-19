@@ -1750,7 +1750,8 @@ mod tests {
         assert!(drift_in(&h.d, h.console).is_held_drift());
 
         let shown = h.d.dispatch(&[s("ledger"), s("show"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
-        assert!(shown.is_ok() && shown.message().contains("drift:      held") && shown.message().contains("hello"),
+        // kj holds no `user` key, so even the reviewer's kj ask view withholds the body.
+        assert!(shown.is_ok() && shown.message().contains("drift:      held") && !shown.message().contains("hello"),
             "{}", shown.message());
     }
 

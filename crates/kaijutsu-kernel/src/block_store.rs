@@ -906,6 +906,15 @@ impl BlockStore {
             return Err(BlockStoreError::DocumentAlreadyExists(new_id));
         }
 
+        // A copy carries no held console drift: the new context is readable by
+        // people who may not read the held body.
+        let held = self.held_private_keys(source_id);
+        if !held.is_empty() {
+            let filter = ForkBlockFilter { exclude_block_ids: held, ..Default::default() };
+            return self.fork_document_filtered_checked(source_id, new_id, kaijutsu_types::now_millis(), &filter, None)
+                .map(|_| ());
+        }
+
         let source_entry = self
             .get(source_id)
             .ok_or(BlockStoreError::DocumentNotFound(source_id))?;
@@ -959,6 +968,18 @@ impl BlockStore {
         if self.documents.contains_key(&new_id) {
             return Err(BlockStoreError::DocumentAlreadyExists(new_id));
         }
+
+        // A copy carries no held console drift; see `fork_document`.
+        let held = self.held_private_keys(source_id);
+        let held_filter;
+        let filter = if held.is_empty() {
+            filter
+        } else {
+            let mut widened = filter.clone();
+            widened.exclude_block_ids.extend(held);
+            held_filter = widened;
+            &held_filter
+        };
 
         let source_entry = self
             .get(source_id)
@@ -2316,6 +2337,19 @@ impl BlockStore {
                     block_id.to_key()
                 )));
             }
+            // A drift the person rejected stays out of every reader's and
+            // model's view: it was never released, and including it here
+            // would be a release no `user` key answered.
+            if !excluded
+                && let Some(block) = entry.doc.get_block_snapshot(block_id)
+                && block.status == Status::Done
+                && crate::runtime::console_assist::is_held_private(self.db.as_ref().map(|db| db.lock()).as_deref(), context_id, &block)
+            {
+                return Err(BlockStoreError::Validation(format!(
+                    "block {} is a drift the console's human dismissed; it stays excluded",
+                    block_id.to_key()
+                )));
+            }
             // A held board post is included only by its ask's allow
             // (`settle_held_board_post`); `kj board unhide` cannot bypass review.
             if !excluded
@@ -3078,9 +3112,40 @@ impl BlockStore {
 
     /// Blocks available to generic commands and model tools. Compose drafts
     /// remain available through the compose operations and client queries.
+    ///
+    /// A held console drift's body is private to its person's `user` key
+    /// ([`crate::runtime::console_assist::may_read_held`]), and generic
+    /// commands and model tools hold no such key, so those blocks read as
+    /// absent here, a pending one and a rejected one alike.
     pub fn non_draft_snapshots(&self, context_id: ContextId) -> BlockStoreResult<Vec<BlockSnapshot>> {
-        Ok(self.block_snapshots(context_id)?.into_iter()
-            .filter(|block| block.status != Status::Draft).collect())
+        let blocks: Vec<BlockSnapshot> = self.block_snapshots(context_id)?.into_iter()
+            .filter(|block| block.status != Status::Draft).collect();
+        Ok(self.without_held_private(context_id, blocks))
+    }
+
+    /// `blocks` of `context_id` without its held console drifts that no
+    /// generic reader may see. Asks the database only when a block could be one.
+    fn without_held_private(&self, context_id: ContextId, blocks: Vec<BlockSnapshot>) -> Vec<BlockSnapshot> {
+        if !blocks.iter().any(crate::runtime::console_assist::is_held_candidate) {
+            return blocks;
+        }
+        let db = self.db.as_ref().map(|db| db.lock());
+        blocks.into_iter()
+            .filter(|block| !crate::runtime::console_assist::is_held_private(db.as_deref(), context_id, block))
+            .collect()
+    }
+
+    /// The keys of the held console drifts in `context_id` that no copy may carry.
+    fn held_private_keys(&self, context_id: ContextId) -> HashSet<String> {
+        let Ok(blocks) = self.block_snapshots(context_id) else { return HashSet::new() };
+        if !blocks.iter().any(crate::runtime::console_assist::is_held_candidate) {
+            return HashSet::new();
+        }
+        let db = self.db.as_ref().map(|db| db.lock());
+        blocks.iter()
+            .filter(|block| crate::runtime::console_assist::is_held_private(db.as_deref(), context_id, block))
+            .map(|block| block.id.to_key())
+            .collect()
     }
 
     /// A generic command cannot inspect or edit an unsubmitted compose block.
@@ -3089,8 +3154,9 @@ impl BlockStore {
         context_id: ContextId,
         block_id: &BlockId,
     ) -> BlockStoreResult<Option<BlockSnapshot>> {
-        Ok(self.get_block_snapshot(context_id, block_id)?
-            .filter(|block| block.status != Status::Draft))
+        let block = self.get_block_snapshot(context_id, block_id)?
+            .filter(|block| block.status != Status::Draft);
+        Ok(block.and_then(|block| self.without_held_private(context_id, vec![block]).pop()))
     }
 
     /// Get block snapshots for a document.

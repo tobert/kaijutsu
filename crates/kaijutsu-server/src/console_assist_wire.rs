@@ -85,6 +85,73 @@ impl Reader {
 }
 
 impl Reader {
+    /// On whose behalf this connection reads a held console drift: the
+    /// person's `user` key when it is one now, anyone else otherwise. The role
+    /// is re-read on every call.
+    fn read_as(&self) -> ReadAs {
+        match self.verified_user() {
+            Ok(principal) => ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(principal)),
+            Err(_) => ReadAs::Other,
+        }
+    }
+
+    /// Replace the body of each held console drift in `blocks` of `ctx` this
+    /// connection may not read with a placeholder: a pending one and a
+    /// rejected one alike. The keyring is asked only when a block could be one.
+    pub(crate) fn conceal_blocks(&self, kernel: &Kernel, ctx: ContextId, blocks: &mut [kaijutsu_types::BlockSnapshot]) {
+        if blocks.iter().any(kaijutsu_kernel::runtime::console_assist::is_held_candidate) {
+            kernel.withhold_held_bodies(ctx, blocks, &self.read_as());
+        }
+    }
+
+    /// The same for the asks a drift into a console holds, which state the
+    /// drift's text.
+    pub(crate) fn conceal_asks(&self, kernel: &Kernel, asks: &mut [kaijutsu_types::AskSummary]) {
+        if asks.iter().any(|ask| ask.origin == kaijutsu_types::AskOrigin::Drift) {
+            let as_ = self.read_as();
+            for ask in asks.iter_mut() {
+                kernel.conceal_ask_body(ask, &as_);
+            }
+        }
+    }
+
+    /// `flow` as this connection may read it, or `None` when it carries
+    /// nothing withheld. A change feed and the firehose call this for each
+    /// event at delivery, so a role change takes effect on an open feed.
+    pub(crate) fn concealed_flow(
+        &self, kernel: &Kernel, flow: &kaijutsu_kernel::flows::BlockFlow,
+    ) -> Option<kaijutsu_kernel::flows::BlockFlow> {
+        use kaijutsu_kernel::flows::BlockFlow;
+        use kaijutsu_kernel::runtime::console_assist::{is_held_candidate, withhold_body, HELD_PLACEHOLDER};
+        match flow {
+            BlockFlow::Inserted { context_id, block, after_id, version, source } if is_held_candidate(block) => {
+                if kernel.may_read_held(*context_id, block, &self.read_as()) {
+                    return None;
+                }
+                let mut hidden = (**block).clone();
+                withhold_body(&mut hidden);
+                Some(BlockFlow::Inserted {
+                    context_id: *context_id, block: std::sync::Arc::new(hidden), after_id: *after_id,
+                    version: *version, source: *source,
+                })
+            }
+            // A rewrite carries the whole text. A held drift is never rewritten
+            // by its own path, but a tool could edit it.
+            BlockFlow::TextReplaced { context_id, block_id, version, source, .. } => {
+                let held = kernel.blocks().get_block_snapshot(*context_id, block_id).ok().flatten()
+                    .filter(kaijutsu_kernel::runtime::console_assist::is_held_candidate)?;
+                if kernel.may_read_held(*context_id, &held, &self.read_as()) {
+                    return None;
+                }
+                Some(BlockFlow::TextReplaced {
+                    context_id: *context_id, block_id: *block_id, content: HELD_PLACEHOLDER.into(),
+                    version: *version, source: *source,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The private contexts this connection may not read: every assist context
     /// and copy of one except those of the person whose `user` key this is.
     /// Listings and the search index drop these before they rank, count or

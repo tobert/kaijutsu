@@ -183,6 +183,12 @@ pub enum ReadAs {
     OwnerUserKey(OwnerUserKey),
     /// The assist turn reading its own context.
     KernelAssist(ContextId),
+    /// Reserved seat for scoped, delegated review of held console drifts: a
+    /// guardian the owner has handed one review to. No path builds one and
+    /// [`may_read_held`] denies it until a delegation exists and an arm there
+    /// checks it. It is not a [`ReadAs::OwnerUserKey`], so it reads nothing
+    /// else either.
+    DelegatedGuardian,
     /// Anyone else: another key, a model, a kj verb.
     Other,
 }
@@ -217,6 +223,86 @@ pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(
         ReadAs::KernelAssist(assist) if *assist == ctx => Ok(()),
         _ => Err(ReadRefusal),
     }
+}
+
+/// What stands in for the body of a held console drift the reader may not see.
+pub const HELD_PLACEHOLDER: &str = "[a drift held for its person's review]";
+
+/// Whether `block` could be a held console drift: a drift that is held or
+/// excluded. A cheap test on the block alone, so a reader asks the database
+/// only about these.
+pub fn is_held_candidate(block: &kaijutsu_types::BlockSnapshot) -> bool {
+    block.kind == BlockKind::Drift && (block.is_held_drift() || block.excluded)
+}
+
+/// Whether `block` of `ctx` is a held console drift whose body is private: a
+/// drift that is `Pending` (held, awaiting its person) or one the person
+/// rejected (`Done` and still excluded, in a console). A released drift is
+/// `Done` and included and has ordinary visibility.
+///
+/// A rejected drift looks the same as a drift an owner excluded after
+/// releasing it, so a console's excluded `Done` drifts all count: the answer
+/// errs toward private. A drift is only excluded `Done` outside a console by
+/// a person's curation, which stays ordinary. `db` is `None` for a store with
+/// no database, which has no consoles; a database error counts as private.
+pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_types::BlockSnapshot) -> bool {
+    if block.kind != BlockKind::Drift {
+        return false;
+    }
+    if block.is_held_drift() {
+        return true;
+    }
+    if !(block.excluded && block.status == Status::Done) {
+        return false;
+    }
+    let Some(db) = db else { return false };
+    match db.context_facts(ctx) {
+        Ok(facts) => facts.is_root_console || facts.is_console,
+        Err(error) => {
+            tracing::error!(%ctx, %error, "held drift privacy: could not classify a context, withholding");
+            true
+        }
+    }
+}
+
+/// Whether the body of `block` (of `ctx`) may be read as `as_`. A block that
+/// is not a private held drift ([`is_held_private`]) always may. A private one
+/// reads only for the verified `user` key of the person who owns the console
+/// (the live root at the top of its senpai chain, as for [`may_input`]); a
+/// console with no such person, a legacy model console, reads for nobody. A
+/// database error withholds. The answer comes from the tables on every call.
+///
+/// This is the one predicate for held bodies. The explicit arm for
+/// [`ReadAs::DelegatedGuardian`] is where scoped delegated review would be
+/// granted; it denies, as do the assist turn and every other reader.
+pub fn may_read_held(db: &KernelDb, ctx: ContextId, block: &kaijutsu_types::BlockSnapshot, as_: &ReadAs) -> bool {
+    if !is_held_private(Some(db), ctx, block) {
+        return true;
+    }
+    match as_ {
+        ReadAs::OwnerUserKey(key) => match db.live_lineage_root(ctx) {
+            Ok(Some(owner)) => owner == key.owner,
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(%ctx, %error, "held drift privacy: could not walk the lineage, withholding");
+                false
+            }
+        },
+        // The model never reads a held body, not even the assist's own.
+        ReadAs::KernelAssist(_) => false,
+        // Future: a delegation scoped to one review would be checked here.
+        ReadAs::DelegatedGuardian => false,
+        ReadAs::Other => false,
+    }
+}
+
+/// Replace the body of `block` with [`HELD_PLACEHOLDER`], keeping its identity,
+/// status, exclusion and position so ordering and versions stay coherent.
+pub fn withhold_body(block: &mut kaijutsu_types::BlockSnapshot) {
+    block.content = HELD_PLACEHOLDER.to_string();
+    block.tool_input = None;
+    block.stderr = None;
+    block.output = None;
 }
 
 /// An input call was refused. Callers word it as they word a context that

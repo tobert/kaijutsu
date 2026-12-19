@@ -2057,4 +2057,269 @@ mod wake_combined {
             assert!(rig.w_snapshots(seat).iter().any(|b| b.content == "mirrored prompt"));
         });
     }
+
+    /// The body of a held console drift is private to its person's `user` key,
+    /// pending or rejected, on every way a body can leave the kernel.
+    mod held_privacy {
+        use super::*;
+        use kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
+
+        const PENDING: &str = "HP-PENDING-BODY-8";
+        const REJECTED: &str = "HP-REJECTED-BODY-8";
+        const LIVE: &str = "HP-LIVE-BODY-8";
+        const LATER: &str = "HP-LATER-BODY-8";
+        const STRANGERS: [&str; 4] = ["bob", "unknown", "mcp", "agent"];
+
+        /// An owner with two held drifts in the console: one pending, one the
+        /// owner rejected.
+        struct World {
+            rig: Rig,
+            owner: KernelHandle,
+            agent: KernelHandle,
+            sender: ContextId,
+            reader: ContextId,
+            pending: BlockId,
+            rejected: BlockId,
+            pending_ask: String,
+            rejected_ask: String,
+        }
+
+        async fn world() -> World {
+            let rig = Rig::new(vec![text_reply("MODEL-CALLED-IN-ERROR"), text_reply("MODEL-CALLED-IN-ERROR")]).await;
+            let owner = rig.session("user").await;
+            let agent = rig.session("agent").await;
+            let sender = rig.w_ordinary(&owner, "sender").await;
+            // The sender's own command blocks hold what it typed; readers work from a clean context.
+            let reader = rig.w_ordinary(&owner, "reader").await;
+            let console_hex = rig.console.to_hex();
+            for body in [PENDING, REJECTED] {
+                let (code, said) = kj(&agent, sender, &["drift", "push", &console_hex, body]).await;
+                assert_eq!(code, 0, "{said}");
+            }
+            let asks = drift_asks(&owner, rig.console).await;
+            assert_eq!(asks.len(), 2, "{asks:?}");
+            let ask_for = |token: &str| asks.iter().find(|a| a.description.contains(token))
+                .unwrap_or_else(|| panic!("the owner's user key sees the ask for {token}: {asks:?}")).request_id.clone();
+            let (pending_ask, rejected_ask) = (ask_for(PENDING), ask_for(REJECTED));
+            owner.decide_ask(&rejected_ask, AskVerdict::Deny, None).await.expect("decide").expect("the owner rejects");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while rig.w_held(rig.console).len() != 1 {
+                assert!(tokio::time::Instant::now() < deadline, "the rejection never settled");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let id_of = |token: &str| rig.w_snapshots(rig.console).into_iter().find(|b| b.content == token).expect("the block").id;
+            let (pending, rejected) = (id_of(PENDING), id_of(REJECTED));
+            World { rig, owner, agent, sender, reader, pending, rejected, pending_ask, rejected_ask }
+        }
+
+        fn seen<T: std::fmt::Debug>(what: &T) -> String {
+            format!("{what:?}")
+        }
+
+        fn leaks(text: &str) -> Vec<&'static str> {
+            [PENDING, REJECTED, LIVE, LATER].into_iter().filter(|token| text.contains(token)).collect()
+        }
+
+        /// Everything a non-owner can read about the console, as one string.
+        async fn read_everywhere(w: &World, who: &'static str, handle: &KernelHandle) -> String {
+            let console = w.rig.console;
+            let mut out = String::new();
+            let ids = BlockQuery::ByIds(vec![w.pending, w.rejected]);
+            for query in [BlockQuery::All, ids] {
+                out += &seen(&handle.get_blocks(console, &query).await);
+            }
+            out += &seen(&handle.get_blocks_versioned(console, &BlockQuery::All).await);
+            out += &seen(&handle.get_context_history(console, 100).await);
+            out += &seen(&handle.get_context_version(console).await);
+            out += &seen(&handle.list_contexts().await);
+            out += &seen(&handle.search_similar("HP-PENDING", 10).await);
+            out += &seen(&handle.get_neighbors(console, 10).await);
+            for view in [kaijutsu_types::AskView::Queue, kaijutsu_types::AskView::History] {
+                out += &seen(&handle.list_asks(&AskFilter { view, ..Default::default() }).await);
+            }
+            for ask in [&w.pending_ask, &w.rejected_ask] {
+                out += &seen(&handle.get_ask(ask).await);
+            }
+            let (cb, mut pushes) = kaijutsu_client::ledger_events_channel(64);
+            handle.subscribe_ledger_events(cb, 0).await.unwrap();
+            while let Ok(Ok(push)) = tokio::time::timeout(QUIET, pushes.recv()).await {
+                out += &seen(&push);
+            }
+            let console_hex = console.to_hex();
+            let (pending, rejected) = (w.pending.to_key(), w.rejected.to_key());
+            for argv in [
+                vec!["block", "list", "-c", &console_hex],
+                vec!["block", "read", &pending],
+                vec!["block", "read", &rejected],
+                vec!["block", "inspect", &pending],
+                vec!["block", "count", "-c", &console_hex],
+                vec!["context", "log", &console_hex],
+                vec!["context", "prompt", &console_hex],
+                vec!["drift", "pull", &console_hex],
+                vec!["fork", "-n", &format!("held-copy-{who}")],
+                vec!["ledger", "show", &w.pending_ask],
+                vec!["ledger", "show", &w.rejected_ask],
+                vec!["ledger", "list", "--status", "denied"],
+                vec!["ledger", "list"],
+                vec!["search", "HP-"],
+            ] {
+                // Run from the console (the reader's own place) and from another context.
+                for from in [console, w.reader] {
+                    let (_, said) = kj(handle, from, &argv).await;
+                    out += &said;
+                }
+            }
+            out
+        }
+
+        /// No body in any new context a fork or copy could have made, anywhere.
+        fn contexts_with_bodies(rig: &Rig, sender: ContextId) -> Vec<ContextId> {
+            let ids: Vec<ContextId> = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().iter().map(|row| row.context_id).collect();
+            ids.into_iter().filter(|ctx| *ctx != rig.console && *ctx != sender)
+                .filter(|ctx| rig.w_snapshots(*ctx).iter().any(|b| !leaks(&b.content).is_empty())).collect()
+        }
+
+        /// Pending and rejected: a stranger's `user` key, the owner's `unknown`
+        /// and `mcp` keys and an own-seat agent connection get no body from any
+        /// read, listing, ledger view, kj verb or copy.
+        #[test]
+        fn nobody_but_the_owners_user_key_reads_a_pending_or_rejected_body() {
+            run_local(|| async {
+                let w = world().await;
+                let mut requested = w.rig.kernel.kernel.turn_flows().subscribe("turn.requested");
+                let turns = w.rig.w_all_turns();
+                for who in STRANGERS {
+                    let handle = w.rig.session(who).await;
+                    let said = read_everywhere(&w, who, &handle).await;
+                    assert!(leaks(&said).is_empty(), "{who} read a held body: {:?}", leaks(&said));
+                    // The block is still there, as a placeholder, in its place.
+                    let blocks = handle.get_blocks(w.rig.console, &BlockQuery::ByIds(vec![w.pending, w.rejected])).await.unwrap();
+                    assert_eq!(blocks.len(), 2, "{who}: the blocks keep their ids and places");
+                    assert!(blocks.iter().all(|b| b.content == HELD_PLACEHOLDER), "{who}: {blocks:?}");
+                }
+                assert!(contexts_with_bodies(&w.rig, w.sender).is_empty(), "a held body was copied into another context: {:?}", contexts_with_bodies(&w.rig, w.sender));
+
+                // The owner's user key reads both, on the wire paths that carry a body.
+                let blocks = w.owner.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                for token in [PENDING, REJECTED] {
+                    assert!(blocks.iter().any(|b| b.content == token), "the owner's user key reads {token}");
+                }
+                let asks = w.owner.list_asks(&AskFilter::default()).await.unwrap().asks;
+                assert!(asks.iter().any(|a| a.description.contains(PENDING)), "the owner's ask list: {asks:?}");
+                let detail = w.owner.get_ask(&w.rejected_ask).await.unwrap().expect("the rejected ask");
+                assert!(detail.summary.description.contains(REJECTED), "the owner's ask show: {detail:?}");
+                // kj holds no user key, so even the owner's kj sees no held body.
+                let (_, said) = kj(&w.owner, w.rig.console, &["block", "read", &w.pending.to_key()]).await;
+                assert!(!said.contains(PENDING), "{said}");
+
+                // Nothing here woke anything.
+                tokio::time::sleep(QUIET).await;
+                assert!(requested.try_recv().is_none(), "a turn was requested");
+                assert_eq!(w.rig.w_all_turns(), turns, "a turn began");
+                assert!(w.rig.kernel.kernel.turns_in_flight().is_empty());
+                assert_eq!(w.rig.w_held(w.rig.console).len(), 1, "the pending drift is still held, once");
+                let _ = &w.agent;
+            });
+        }
+
+        /// A feed and a firehose open before a drift is held never deliver its
+        /// body to a non-owner; the owner's `user` key gets it. A key demoted
+        /// mid-feed stops getting held bodies at the next delivery.
+        #[test]
+        fn feeds_and_firehoses_withhold_a_body_per_event() {
+            run_local(|| async {
+                let w = world().await;
+                let filter = kaijutsu_types::BlockEventFilter::default();
+                let mut taps = Vec::new();
+                for who in ["user", "bob", "unknown", "mcp", "agent"] {
+                    let handle = w.rig.session(who).await;
+                    let (observer, feed) = context_feed_channel(256);
+                    handle.subscribe_context(w.rig.console, observer).await.unwrap();
+                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
+                    handle.subscribe_blocks(all_cb).await.unwrap();
+                    let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
+                    handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("held-tap-{who}")).await.unwrap();
+                    taps.push((who, feed, all_rx, filtered_rx));
+                }
+                let mut requested = w.rig.kernel.kernel.turn_flows().subscribe("turn.requested");
+                let console_hex = w.rig.console.to_hex();
+                let (code, said) = kj(&w.agent, w.sender, &["drift", "push", &console_hex, LIVE]).await;
+                assert_eq!(code, 0, "{said}");
+                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                    let feed = drain_feed(&mut feed).await;
+                    // The sender's own command block holds what it typed; the console's events are the question.
+                    let console = w.rig.console;
+                    let all: Vec<_> = drain_firehose(&mut all_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
+                    let filtered: Vec<_> = drain_firehose(&mut filtered_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
+                    let firehose = format!("{all:?}{filtered:?}");
+                    if who == "user" {
+                        assert!(feed.contains(LIVE), "the owner's feed carries the body: {feed}");
+                        assert!(firehose.contains(LIVE), "the owner's firehoses carry the body: {firehose}");
+                    } else {
+                        assert!(!feed.contains(LIVE), "{who}: the feed delivered a held body: {feed}");
+                        assert!(!firehose.contains(LIVE), "{who}: a firehose delivered a held body: {firehose}");
+                        assert!(feed.contains(HELD_PLACEHOLDER), "{who}: the feed still tells a drift arrived: {feed}");
+                    }
+                }
+
+                // Demote the owner's key with a feed open: the next held body is withheld.
+                let (observer, mut feed) = context_feed_channel(256);
+                w.owner.subscribe_context(w.rig.console, observer).await.unwrap();
+                w.rig.set_role("user", KeyRole::Unknown);
+                let (code, said) = kj(&w.agent, w.sender, &["drift", "push", &console_hex, LATER]).await;
+                assert_eq!(code, 0, "{said}");
+                let seen = drain_feed(&mut feed).await;
+                assert!(!seen.contains(LATER), "a demoted key got a held body mid-feed: {seen}");
+                assert!(seen.contains(HELD_PLACEHOLDER), "{seen}");
+                w.rig.set_role("user", KeyRole::User);
+                tokio::time::sleep(QUIET).await;
+                assert!(requested.try_recv().is_none(), "a held drift requested a turn");
+            });
+        }
+
+        /// An authorized release happens once: the body then has ordinary
+        /// visibility, a second release changes nothing and adds no block, the
+        /// rejected drift stays private, and no turn starts.
+        #[test]
+        fn a_release_happens_once_and_then_the_body_is_ordinary() {
+            run_local(|| async {
+                let w = world().await;
+                let mut requested = w.rig.kernel.kernel.turn_flows().subscribe("turn.requested");
+                let turns = w.rig.w_all_turns();
+                let bob = w.rig.session("bob").await;
+                let before = bob.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                assert!(!seen(&before).contains(PENDING));
+
+                w.owner.decide_ask(&w.pending_ask, AskVerdict::Allow, None).await.expect("decide").expect("the owner releases");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while !w.rig.w_held(w.rig.console).is_empty() {
+                    assert!(tokio::time::Instant::now() < deadline, "the release never settled");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                for who in ["bob", "unknown", "mcp", "agent"] {
+                    let handle = w.rig.session(who).await;
+                    let blocks = handle.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                    assert_eq!(blocks.iter().filter(|b| b.content == PENDING).count(), 1, "{who}: the released body is ordinary, once");
+                    assert!(!seen(&blocks).contains(REJECTED), "{who}: the rejected body stays private");
+                    let asks = handle.get_ask(&w.pending_ask).await.unwrap().expect("the ask");
+                    assert!(asks.summary.description.contains(PENDING), "{who}: the released drift's ask is ordinary: {asks:?}");
+                    let ask = handle.get_ask(&w.rejected_ask).await.unwrap().expect("the ask");
+                    assert!(!ask.summary.description.contains(REJECTED), "{who}: {ask:?}");
+                }
+
+                // A second answer changes nothing.
+                let again = w.owner.decide_ask(&w.pending_ask, AskVerdict::Allow, None).await;
+                assert!(!matches!(again, Ok(Ok(_))), "a second release was accepted: {again:?}");
+                let denied = w.owner.decide_ask(&w.pending_ask, AskVerdict::Deny, None).await;
+                assert!(!matches!(denied, Ok(Ok(_))), "an answered ask was turned: {denied:?}");
+                tokio::time::sleep(QUIET).await;
+                let blocks = w.rig.w_snapshots(w.rig.console);
+                assert_eq!(blocks.iter().filter(|b| b.content == PENDING && !b.excluded).count(), 1, "{blocks:?}");
+                assert_eq!(blocks.iter().filter(|b| b.content == PENDING).count(), 1, "no duplicate block");
+                assert!(requested.try_recv().is_none(), "the release requested a turn");
+                assert_eq!(w.rig.w_all_turns(), turns);
+                assert!(w.rig.kernel.kernel.turns_in_flight().is_empty());
+            });
+        }
+    }
 }

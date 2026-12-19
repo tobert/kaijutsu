@@ -2552,6 +2552,10 @@ impl kernel::Server for KernelImpl {
         if reader.may_read(&kernel, context_id).is_err() {
             return Promise::ok(());
         }
+        // A held console drift's body reaches only its owner's `user` key, asked
+        // again for each event at delivery.
+        let conceal_reader = reader.clone();
+        let conceal_kernel = kernel.clone();
 
         // Subscribe now, before the reply, so no event published after it is
         // missed; the feed runs on the local set because Cap'n Proto callbacks
@@ -2564,6 +2568,7 @@ impl kernel::Server for KernelImpl {
             conn_cancel,
             disconnect,
             Box::new(move || reader.may_read(&kernel, context_id).is_ok()),
+            Box::new(move |flow| conceal_reader.concealed_flow(&conceal_kernel, flow)),
         ));
         Promise::ok(())
     }
@@ -3701,6 +3706,9 @@ impl kernel::Server for KernelImpl {
             kaijutsu_kernel::ledger_view::list_asks(&self.kernel.kernel_db.lock(), &filter)
                 .map_err(|e| capnp::Error::failed(format!("listAsks: {e}")))
         );
+        let mut listing = listing;
+        crate::console_assist_wire::Reader::of(&self.connection.borrow())
+            .conceal_asks(&self.kernel.kernel, &mut listing.asks);
         let mut r = results.get();
         r.set_generation(listing.generation);
         r.set_total(listing.total);
@@ -3723,7 +3731,9 @@ impl kernel::Server for KernelImpl {
             kaijutsu_kernel::ledger_view::get_ask(&self.kernel.kernel_db.lock(), &request_id)
                 .map_err(|e| capnp::Error::failed(format!("getAsk: {e}")))
         );
-        if let Some(detail) = detail {
+        if let Some(mut detail) = detail {
+            crate::console_assist_wire::Reader::of(&self.connection.borrow())
+                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut detail.summary));
             crate::ledger_wire::set_ask_detail(results.get().init_ask(), &detail);
         }
         Promise::ok(())
@@ -3746,7 +3756,11 @@ impl kernel::Server for KernelImpl {
             None
         };
         let principal = self.connection.borrow().principal;
-        let outcome = kaijutsu_kernel::kj::ledger::decide_ask(&self.kernel.kernel, principal, None, &request_id, verdict, remember);
+        let mut outcome = kaijutsu_kernel::kj::ledger::decide_ask(&self.kernel.kernel, principal, None, &request_id, verdict, remember);
+        if let Ok(answered) = &mut outcome {
+            crate::console_assist_wire::Reader::of(&self.connection.borrow())
+                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut answered.summary));
+        }
         crate::ledger_wire::set_answer_outcome(results.get().init_outcome(), &outcome);
         Promise::ok(())
     }
@@ -3766,7 +3780,11 @@ impl kernel::Server for KernelImpl {
             Some(pry!(PrincipalId::try_from_slice(to).ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))))
         };
         let principal = self.connection.borrow().principal;
-        let outcome = kaijutsu_kernel::kj::ledger::escalate_ask(&self.kernel.kernel, principal, &request_id, to);
+        let mut outcome = kaijutsu_kernel::kj::ledger::escalate_ask(&self.kernel.kernel, principal, &request_id, to);
+        if let Ok(answered) = &mut outcome {
+            crate::console_assist_wire::Reader::of(&self.connection.borrow())
+                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut answered.summary));
+        }
         crate::ledger_wire::set_answer_outcome(results.get().init_outcome(), &outcome);
         Promise::ok(())
     }
@@ -4158,6 +4176,9 @@ impl kernel::Server for KernelImpl {
         // Subscribe before the catch-up read, so a change committed between
         // the two still wakes the loop.
         let mut sub = ledger_flows.subscribe("ledger.changed");
+        // A drift ask states the drift's text: asked again for each push.
+        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+        let kernel = self.kernel.kernel.clone();
 
         tokio::task::spawn_local(async move {
             const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -4176,6 +4197,8 @@ impl kernel::Server for KernelImpl {
                         break;
                     }
                 };
+                let mut asks = asks;
+                reader.conceal_asks(&kernel, &mut asks);
                 if !asks.is_empty() {
                     let mut req = callback.on_asks_request();
                     req.get().set_generation(generation);
@@ -4647,6 +4670,16 @@ impl kernel::Server for KernelImpl {
             None => return Promise::err(capnp::Error::failed("Block not found".into())),
         };
         drop(doc_entry);
+
+        // A held console drift is never a cherry-pick source, for its owner
+        // too: this copies the body out under the caller's authorship.
+        if kaijutsu_kernel::runtime::console_assist::is_held_candidate(&block_snapshot)
+            && !kernel_arc.may_read_held(
+                source_block_id.context_id, &block_snapshot, &kaijutsu_kernel::runtime::console_assist::ReadAs::Other,
+            )
+        {
+            return Promise::err(capnp::Error::failed("Block not found".into()));
+        }
 
         let span = extract_rpc_trace(params_reader.get_trace(), "cherry_pick_block");
         Promise::from_future(
@@ -5568,12 +5601,17 @@ impl kernel::Server for KernelImpl {
         }
 
         // Blocks and version come from one guard for gap-recovery atomicity.
-        let (blocks, version) = pry!(
+        let (mut blocks, version) = pry!(
             self.kernel
                 .documents
                 .query_versioned(context_id, &query)
                 .map_err(|e| capnp::Error::failed(e.to_string()))
         );
+        // A held console drift's body reaches only its owner's `user` key; the
+        // rest see the block as a placeholder, in the same place, so ids,
+        // order and versions stay coherent.
+        crate::console_assist_wire::Reader::of(&self.connection.borrow())
+            .conceal_blocks(&self.kernel.kernel, context_id, &mut blocks);
 
         let mut r = results.get();
         r.set_version(version);
@@ -8260,7 +8298,9 @@ async fn run_block_bridge(
                         continue;
                     }
                     let s = seq.next(msg.topic);
-                    let ok = send_block_event(&callback, &msg.payload, s, kernel_id).await;
+                    // A held console drift's body goes only to its owner's `user` key.
+                    let concealed = readers.reader.concealed_flow(&readers.kernel, &msg.payload);
+                    let ok = send_block_event(&callback, concealed.as_ref().unwrap_or(&msg.payload), s, kernel_id).await;
                     i += 1;
                     ok
                 }

@@ -269,7 +269,8 @@ fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
         let listing = rig.amy_kj.list_asks(&AskFilter::default()).await.unwrap();
         let card = listing.asks.iter().find(|a| a.origin == AskOrigin::Drift).expect("a drift ask").clone();
         assert_eq!(card.context_id, Some(console));
-        assert!(card.description.contains("please read this first"), "{}", card.description);
+        // Amy's key here is not a `user` key, so the ask withholds the drift's text.
+        assert!(!card.description.contains("please read this first"), "{}", card.description);
         assert!(card.answerable_by(rig.amy) && !card.can_remember(rig.amy), "{card:?}");
 
         let always = kaijutsu_types::Remember { scope: kaijutsu_types::RememberScope::Always, family: false };

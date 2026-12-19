@@ -1281,6 +1281,56 @@ impl Kernel {
         crate::runtime::console_assist::may_read_context(&self.kernel_db().lock(), ctx, as_)
     }
 
+    /// Whether the body of `block` of `ctx` may be read as `as_`; see
+    /// [`crate::runtime::console_assist::may_read_held`].
+    pub fn may_read_held(
+        &self, ctx: kaijutsu_types::ContextId, block: &kaijutsu_types::BlockSnapshot,
+        as_: &crate::runtime::console_assist::ReadAs,
+    ) -> bool {
+        !crate::runtime::console_assist::is_held_candidate(block)
+            || crate::runtime::console_assist::may_read_held(&self.kernel_db().lock(), ctx, block, as_)
+    }
+
+    /// Replace the body of each held console drift in `blocks` that `as_`
+    /// may not read with a placeholder. Cheap when no block is a candidate.
+    pub fn withhold_held_bodies(
+        &self, ctx: kaijutsu_types::ContextId, blocks: &mut [kaijutsu_types::BlockSnapshot],
+        as_: &crate::runtime::console_assist::ReadAs,
+    ) {
+        for block in blocks.iter_mut() {
+            if !self.may_read_held(ctx, block, as_) {
+                crate::runtime::console_assist::withhold_body(block);
+            }
+        }
+    }
+
+    /// Withhold a drift ask's copy of its body from a reader who may not read
+    /// the held drift block it carries: an ask for a drift into a console
+    /// states the drift's text in its description. The first line (the sender
+    /// and kind) stays. An ask whose block cannot be found or read is
+    /// withheld; one whose block was released, or is not a private held drift,
+    /// is left as it is.
+    pub fn conceal_ask_body(
+        &self, ask: &mut kaijutsu_types::AskSummary, as_: &crate::runtime::console_assist::ReadAs,
+    ) {
+        if ask.origin != kaijutsu_types::AskOrigin::Drift {
+            return;
+        }
+        let readable = (|| {
+            let block = self.kernel_db().lock().approval_drift_block(&ask.request_id).ok().flatten()?;
+            if !self.blocks().contains(block.context_id) {
+                self.blocks().load_one_from_db(block.context_id).ok()?;
+            }
+            let snapshot = self.blocks().get_block_snapshot(block.context_id, &block).ok().flatten()?;
+            Some(self.may_read_held(block.context_id, &snapshot, as_))
+        })()
+        .unwrap_or(false);
+        if !readable {
+            let header = ask.description.lines().next().unwrap_or("");
+            ask.description = format!("{header}\n{}", crate::runtime::console_assist::HELD_PLACEHOLDER);
+        }
+    }
+
     /// Whether the person behind `key` may type into `ctx`; see
     /// [`crate::runtime::console_assist::may_input`].
     pub fn may_input(

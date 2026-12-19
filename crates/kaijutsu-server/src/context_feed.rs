@@ -28,6 +28,12 @@ const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// `false` ends this feed and leaves the connection alone.
 pub(crate) type FeedGuard = Box<dyn Fn() -> bool>;
 
+/// Asked for each event at delivery: the event as this connection may read it,
+/// or `None` when it may read it as it is. A held console drift's body is
+/// withheld here, per event and per delivery, so a key demoted mid-feed or a
+/// drift held after the feed opened never reaches a reader who may not see it.
+pub(crate) type FeedConceal = Box<dyn Fn(&BlockFlow) -> Option<BlockFlow>>;
+
 /// Subscribe before returning the feed future so events published after the
 /// RPC reply are covered even if the client reads its snapshot before the
 /// future is first polled.
@@ -39,6 +45,7 @@ pub(crate) fn start_context_feed(
     conn_cancel: CancellationToken,
     disconnect: DisconnectToken,
     guard: FeedGuard,
+    conceal: FeedConceal,
 ) -> impl std::future::Future<Output = ()> + 'static {
     // `block.*` is a superset: the feed's own filter decides which event kinds
     // it carries, while scoping by `context_id` at the bus keeps other
@@ -46,7 +53,7 @@ pub(crate) fn start_context_feed(
     let sub = block_flows
         .subscribe_filtered("block.*", move |flow| flow.context_id() == context_id);
     async move {
-        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect, guard).await;
+        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect, guard, conceal).await;
     }
 }
 
@@ -64,6 +71,7 @@ pub(crate) async fn run_context_feed(
     conn_cancel: CancellationToken,
     disconnect: DisconnectToken,
     guard: FeedGuard,
+    conceal: FeedConceal,
 ) {
     let mut delivered_version = 0u64;
 
@@ -116,7 +124,7 @@ pub(crate) async fn run_context_feed(
                         batch.clear();
                     }
                     if let Ok(Some(v)) =
-                        deliver(&observer, context_id, &mut batch, kernel_id, delivered_version)
+                        deliver(&observer, context_id, &mut batch, kernel_id, delivered_version, &conceal)
                             .await
                     {
                         delivered_version = v;
@@ -141,7 +149,7 @@ pub(crate) async fn run_context_feed(
         // 3b. Deliver. A batch that holds nothing this feed carries (a beat, a
         //    cue, another context's change) is not an empty delivery — it is no
         //    delivery at all.
-        match deliver(&observer, context_id, &mut batch, kernel_id, delivered_version).await {
+        match deliver(&observer, context_id, &mut batch, kernel_id, delivered_version, &conceal).await {
             Ok(Some(v)) => delivered_version = v,
             Ok(None) => continue,
             // The observer answered with an error, or its capability is gone:
@@ -180,12 +188,18 @@ async fn deliver(
     batch: &mut Vec<BlockFlow>,
     kernel_id: KernelId,
     last_delivered: u64,
+    conceal: &FeedConceal,
 ) -> Result<Option<u64>, FeedFault> {
     // This feed is one context's. Another context's changes share the bus, not
     // the version counter, so they are not ours to deliver.
     batch.retain(|flow| flow.context_id() == context_id && carries(flow));
     if batch.is_empty() {
         return Ok(None);
+    }
+    for flow in batch.iter_mut() {
+        if let Some(concealed) = conceal(flow) {
+            *flow = concealed;
+        }
     }
 
     let version = batch.last().and_then(|flow| flow.version()).unwrap_or(0);
@@ -500,7 +514,7 @@ mod tests {
             });
             let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
-                observer, ctx, sub, KernelId::new(), CancellationToken::new(), disconnect.clone(), Box::new(|| true),
+                observer, ctx, sub, KernelId::new(), CancellationToken::new(), disconnect.clone(), Box::new(|| true), Box::new(|_| None),
             ));
             publish(1);
             assert_eq!(rx.recv().await, Some(1));
@@ -543,7 +557,7 @@ mod tests {
             });
             let cancel = CancellationToken::new();
             let feed = start_context_feed(
-                observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(), Box::new(|| true),
+                observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(), Box::new(|| true), Box::new(|_| None),
             );
             bus.publish(BlockFlow::TextAppended {
                 context_id: ctx, block_id: id, suffix: "x".into(), version: 1,
@@ -594,7 +608,7 @@ mod tests {
             let cancel = CancellationToken::new();
             let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
-                observer.cast_to(), ctx, sub, KernelId::new(), cancel.clone(), disconnect.clone(), Box::new(|| true),
+                observer.cast_to(), ctx, sub, KernelId::new(), cancel.clone(), disconnect.clone(), Box::new(|| true), Box::new(|_| None),
             ));
             let mut last = 0;
             while last < target {
@@ -642,7 +656,7 @@ mod tests {
             let (observer, mut rx) = context_feed_channel(8);
             let disconnect = DisconnectToken::default();
             run_context_feed(observer.cast_to(), ctx, sub, KernelId::new(),
-                CancellationToken::new(), disconnect.clone(), Box::new(|| true)).await;
+                CancellationToken::new(), disconnect.clone(), Box::new(|| true), Box::new(|_| None)).await;
             assert!(disconnect.is_cancelled());
             assert!(matches!(rx.recv().await, Some(FeedEvent::Terminated {
                 reason: SubscriptionEndReason::InternalFault, delivered_version: 0,
