@@ -50,16 +50,14 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give
   audio characters an rc directory (or let the installer name one).
-- **Render cue media at the node's native format, in the kernel.** audiod
-  should stay sympathetic to its hardware: open each device at its native
-  config (48 kHz preferred) and play bytes untouched. Today rodio's mixer
-  resamples every cue to the output stream's rate inside audiod, on the
-  playback path. Inventory now reports the open output's `format` (inputs
-  already report theirs); have the kernel prepare
-  each cue for its target node on a worker: decode (symphonia), resample
-  (rubato, already in the tree via `beat-this`) or render (`rustysynth`),
-  cached in CAS by source hash plus target format so a clip converts once.
-  audiod then refuses or counts, rather than converts, a mismatched cue.
+- **Keep media in its original format; resample just in time.** Amy,
+  2026-12-19: carry the highest-quality original all the way into CAS, and
+  let each consumer resample at the moment it needs to (beat tracking wants
+  16-bit mono, others 44.1 or 48 kHz). No house format and no per-node
+  copies. Playback already works this way: audiod opens devices at their
+  native rate and rodio resamples each cue at the sink. Open: a shared
+  kernel helper (symphonia decode, rubato resample) so consumers stop
+  each carrying their own, and a measure of its cost on the workers.
 - **House verbs are authorized per seat, and two entries skip a gate.**
   Found while opening PCM keep (Kaibo review, 2026-12-19). `verb_restrictions`
   reads the addressed context's binding, not the caller's, so any
