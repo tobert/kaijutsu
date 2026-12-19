@@ -256,13 +256,49 @@ pub struct MidiPolicy {
     pub exclude: Vec<String>,
 }
 
+/// How far back the in-RAM history reaches, so a snapshot can take a
+/// moment that has already passed. Nothing is saved until one is asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionPolicy {
+    pub midi_minutes: Option<f64>,
+    pub pcm_minutes: Option<f64>,
+}
+
+pub const DEFAULT_MIDI_MINUTES: f64 = 10.0;
+pub const DEFAULT_PCM_MINUTES: f64 = 5.0;
+/// The longest retention a policy may ask for. Five minutes of a 48 kHz
+/// stereo input is about 115 MB of RAM; an hour would be over a gigabyte.
+pub const MAX_RETENTION_MINUTES: f64 = 60.0;
+
+impl RetentionPolicy {
+    fn minutes(value: Option<f64>, default: f64) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(value.unwrap_or(default) * 60.0)
+    }
+
+    pub fn midi(&self) -> std::time::Duration { Self::minutes(self.midi_minutes, DEFAULT_MIDI_MINUTES) }
+    pub fn pcm(&self) -> std::time::Duration { Self::minutes(self.pcm_minutes, DEFAULT_PCM_MINUTES) }
+
+    fn validate(&self) -> Result<(), String> {
+        for (name, value) in [("midi_minutes", self.midi_minutes), ("pcm_minutes", self.pcm_minutes)] {
+            if let Some(minutes) = value
+                && !(minutes > 0.0 && minutes <= MAX_RETENTION_MINUTES)
+            {
+                return Err(format!("retention.{name} must be above 0 and at most {MAX_RETENTION_MINUTES}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `audio.toml`. Omitted lists take the built-in defaults, which open the
 /// USB audio devices and play through the system output.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevicePolicy {
     pub pcm: PcmPolicy,
     pub midi: MidiPolicy,
+    pub retention: RetentionPolicy,
 }
 
 /// Built-in input interest: USB audio cards, the rack's usual interfaces.
@@ -272,7 +308,9 @@ pub const DEFAULT_INPUT_INCLUDE: &[&str] = &["usb-audio"];
 
 impl DevicePolicy {
     pub fn parse(body: &str) -> Result<Self, String> {
-        toml::from_str(body).map_err(|e| format!("invalid audio.toml: {e}"))
+        let policy: Self = toml::from_str(body).map_err(|e| format!("invalid audio.toml: {e}"))?;
+        policy.retention.validate().map_err(|e| format!("invalid audio.toml: {e}"))?;
+        Ok(policy)
     }
 
     pub fn input_include(&self) -> Vec<String> {
@@ -571,6 +609,17 @@ Capture:
         assert_eq!(native_rate(&[(44_100, 44_100)]), 44_100, "a 44.1-only device runs at 44.1");
         assert_eq!(native_rate(&[(96_000, 192_000)]), 96_000);
         assert_eq!(native_rate(&[]), PREFERRED_RATE, "unknown: ask for 48 kHz");
+    }
+
+    #[test]
+    fn retention_defaults_to_ten_and_five_minutes_and_is_bounded() {
+        let defaults = DevicePolicy::default();
+        assert_eq!(defaults.retention.midi().as_secs(), 600);
+        assert_eq!(defaults.retention.pcm().as_secs(), 300);
+        let longer = DevicePolicy::parse("[retention]\nmidi_minutes = 30\npcm_minutes = 15\n").unwrap();
+        assert_eq!((longer.retention.midi().as_secs(), longer.retention.pcm().as_secs()), (1800, 900));
+        assert!(DevicePolicy::parse("[retention]\npcm_minutes = 0\n").is_err());
+        assert!(DevicePolicy::parse("[retention]\nmidi_minutes = 600\n").is_err());
     }
 
     #[test]

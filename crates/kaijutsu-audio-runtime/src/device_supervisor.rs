@@ -189,6 +189,11 @@ impl PolicySlot {
         Arc::new(Self { inner: Mutex::new((None, PolicySource::Pending, None)), midi_exclude: Default::default() })
     }
 
+    /// The retention the policy in force asks for, once one is read.
+    pub(crate) fn retention(&self) -> Option<crate::devices::RetentionPolicy> {
+        self.inner.lock().expect("policy lock poisoned").0.as_ref().map(|p| p.retention)
+    }
+
     pub(crate) fn midi_exclude(&self) -> Arc<crate::devices::MidiExclude> {
         self.midi_exclude.clone()
     }
@@ -254,6 +259,29 @@ impl DeviceSupervisor {
             self.publish(None, &present, source, policy_error, scan_error);
             return;
         };
+        // The PCM history keeps `retention.pcm` of each input. A change resizes
+        // the rings, which takes a reopen.
+        let pcm_limits = crate::pcm_history::PcmHistoryLimits::for_retention(policy.retention.pcm());
+        let resized = {
+            let mut store = self.pcm.lock().expect("PCM observation lock poisoned");
+            let changed = store.limits() != pcm_limits;
+            if changed
+                && let Err(error) = store.set_limits(pcm_limits)
+            {
+                tracing::warn!("PCM retention not applied: {error}");
+            }
+            changed
+        };
+        if resized {
+            tracing::info!(seconds = pcm_limits.retention.as_secs(), source_bytes = pcm_limits.source_bytes, "PCM retention changed; reopening inputs");
+            for slot in self.inputs.values_mut() {
+                if let Some(worker) = slot.worker.take() {
+                    drain(&mut self.draining, &slot.endpoint.card_id, worker);
+                }
+                slot.opened_at = None;
+                slot.retry_at = now;
+            }
+        }
         // With no listing, the output stays as it is.
         if let Some(output) = &self.output
             && scan_error.is_none()
@@ -847,6 +875,21 @@ mod tests {
         let bluebox = device(&report, "bluebox:0");
         assert_eq!(bluebox.input_state, Some("wedged"), "{report:?}");
         assert!(bluebox.input_error.as_deref().is_some_and(|e| e.contains("power-cycle")), "{report:?}");
+    }
+
+    #[test]
+    fn pcm_retention_follows_the_policy_and_a_change_reopens_inputs() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        assert_eq!(r.pcm.lock().unwrap().limits().retention.as_secs(), 300, "five minutes by default");
+        assert!(r.pcm.lock().unwrap().limits().source_bytes >= 300 * 384_000, "room for 5 min of 48 kHz stereo f32");
+        let (_, _, _, shut) = r.opens.last();
+        r.policy.set(DevicePolicy::parse("[retention]\npcm_minutes = 15\n").unwrap(), PolicySource::Default);
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.pcm.lock().unwrap().limits().retention.as_secs(), 900);
+        assert!(shut.load(Ordering::SeqCst), "the old ring was sized for the old retention");
+        assert_eq!(r.opens.count(), 2, "reopened at once with the new budget");
     }
 
     #[test]

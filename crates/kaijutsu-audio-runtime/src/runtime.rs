@@ -386,6 +386,16 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
             if last_metronome_fetch.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true) {
                 last_metronome_fetch = Some(std::time::Instant::now());
                 refresh_policy(actor, options, policy).await?;
+                if let (Some(ear), Some(retention)) = (&ear, policy.retention()) {
+                    let limits = crate::history::HistoryLimits::for_retention(retention.midi());
+                    let mut observation = ear.shared.lock().expect("MIDI observation lock poisoned");
+                    if observation.history.limits().retention != limits.retention {
+                        match observation.history.set_limits(limits) {
+                            Ok(()) => tracing::info!(seconds = limits.retention.as_secs(), "MIDI retention changed"),
+                            Err(error) => tracing::warn!("MIDI retention not applied: {error}"),
+                        }
+                    }
+                }
                 let mut loaded = false;
                 let layers = options.config_client.as_deref().map(Some).into_iter().chain(std::iter::once(None));
                 for client in layers {

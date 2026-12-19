@@ -17,6 +17,14 @@ pub struct HistoryLimits {
     pub keep_bytes: usize,
 }
 
+impl HistoryLimits {
+    /// Limits for keeping `retention` of MIDI. Byte budgets are generous:
+    /// a busy sequencer sends a few dozen small events a second.
+    pub fn for_retention(retention: Duration) -> Self {
+        Self { retention, source_bytes: 16 * 1024 * 1024, node_bytes: 64 * 1024 * 1024, ..Self::default() }
+    }
+}
+
 impl Default for HistoryLimits {
     fn default() -> Self {
         Self { retention: Duration::from_secs(60), source_bytes: 1024 * 1024,
@@ -89,6 +97,20 @@ impl HistoryStore {
             return Err("MIDI history limits must all be greater than zero".into());
         }
         Ok(Self { limits, sources: BTreeMap::new() })
+    }
+
+    pub fn limits(&self) -> HistoryLimits {
+        self.limits
+    }
+
+    /// Change the limits in place. A shorter retention trims at the next
+    /// prune; a longer one starts keeping more from now on.
+    pub fn set_limits(&mut self, limits: HistoryLimits) -> Result<(), String> {
+        if limits.retention.is_zero() || limits.source_bytes == 0 || limits.node_bytes == 0 {
+            return Err("MIDI history limits must be positive".into());
+        }
+        self.limits = limits;
+        Ok(())
     }
 
     pub fn reconcile(&mut self, ports: &[ObservedPort], now: Instant) -> Result<(), String> {
@@ -252,6 +274,19 @@ mod tests {
         let generation = store.inventory(now)[0].generation;
         store.mark_loss(now + Duration::from_secs(1));
         assert!(store.keep("24:0", generation, 1.0, now + Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn a_shorter_retention_trims_at_the_next_prune() {
+        let now = Instant::now();
+        let mut store = HistoryStore::new(HistoryLimits::for_retention(Duration::from_secs(600))).unwrap();
+        store.reconcile(&[port()], now).unwrap();
+        store.ingest(CaptureEvent { source: "24:0".into(), epoch_ns: 1, bytes: vec![0x90, 60, 100] }, now + Duration::from_secs(1)).unwrap();
+        store.ingest(CaptureEvent { source: "24:0".into(), epoch_ns: 2, bytes: vec![0x80, 60, 0] }, now + Duration::from_secs(300)).unwrap();
+        assert_eq!(store.inventory(now + Duration::from_secs(301))[0].retained_events, 2);
+        store.set_limits(HistoryLimits::for_retention(Duration::from_secs(60))).unwrap();
+        assert_eq!(store.inventory(now + Duration::from_secs(301))[0].retained_events, 1);
+        assert!(store.set_limits(HistoryLimits { retention: Duration::ZERO, ..HistoryLimits::default() }).is_err());
     }
 
     #[test]

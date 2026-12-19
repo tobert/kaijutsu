@@ -48,6 +48,11 @@ restart.
 
   [midi]
   exclude = []              # client or port name patterns
+
+  [retention]               # how far back the in-RAM history reaches
+  midi_minutes = 10         # default 10, at most 60
+  pcm_minutes = 5           # default 5, at most 60; about 23 MB a minute
+                            # for each 48 kHz stereo input
   ```
 
   A pattern is a case-insensitive substring of the key, card id, driver
@@ -61,6 +66,11 @@ restart.
   direction, its exclusions included, so the file cannot silently veto a
   pin; `--exclude` adds exclusions for PCM and MIDI alike. Excluding `*` or
   `system` also rules out the system output.
+- **Retention.** audiod captures all the time into RAM and saves nothing
+  until asked, so an idle rack costs no storage. The history reaches back
+  `retention` minutes; a MIDI change applies at once, and a PCM change
+  reopens the inputs to resize their rings. The PCM byte budget is sized for
+  a 48 kHz stereo f32 input with a tenth spare, per input slot (4).
 - **MIDI.** The MIDI listener already follows ports as they appear and leave
   (announce events, plus a rescan every 2 s). An excluded port is not
   listened to, reported or routed; a port excluded while subscribed is let go

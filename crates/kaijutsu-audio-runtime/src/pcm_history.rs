@@ -220,13 +220,34 @@ struct Suspect {
     samples: PcmSamples,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmHistoryLimits {
     pub retention: Duration,
     pub source_bytes: usize,
     pub node_bytes: usize,
     pub max_sources: usize,
     pub artifact_bytes: usize,
+}
+
+/// Bytes a second of the busiest stream budgeted for: 48 kHz, stereo, f32.
+const BUDGET_BYTES_PER_SECOND: usize = 48_000 * 2 * 4;
+
+impl PcmHistoryLimits {
+    /// Limits for keeping `retention` of each input: a 48 kHz stereo f32
+    /// input fits, with a tenth spare for segment metadata. The node budget
+    /// covers every source slot at that rate, so it bounds RAM rather than
+    /// starving a second input.
+    pub fn for_retention(retention: Duration) -> Self {
+        let defaults = Self::default();
+        let seconds = retention.as_secs_f64().ceil() as usize;
+        let source_bytes = (seconds * BUDGET_BYTES_PER_SECOND).saturating_mul(11) / 10;
+        Self {
+            retention,
+            source_bytes: source_bytes.max(defaults.source_bytes),
+            node_bytes: source_bytes.max(defaults.source_bytes).saturating_mul(defaults.max_sources),
+            ..defaults
+        }
+    }
 }
 
 impl Default for PcmHistoryLimits {
@@ -391,6 +412,16 @@ impl PcmHistoryStore {
             limits,
             sources: BTreeMap::new(),
         })
+    }
+
+    /// Change the limits. Rings already open keep their byte budget until
+    /// their input reopens; the supervisor reopens inputs when this changes.
+    pub fn set_limits(&mut self, limits: PcmHistoryLimits) -> Result<(), String> {
+        if limits.retention.is_zero() || limits.source_bytes == 0 || limits.node_bytes == 0 || limits.max_sources == 0 {
+            return Err("PCM history limits must be positive".into());
+        }
+        self.limits = limits;
+        Ok(())
     }
 
     pub fn limits(&self) -> PcmHistoryLimits {
