@@ -2584,6 +2584,43 @@ fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
     keys
 }
 
+#[tokio::test]
+async fn topic_wait_returns_posts_and_cursor_without_consuming() {
+    let d = test_dispatcher().await;
+    let (_root, root_ctx) = seed_root(&d);
+    let id = create_character(&d, "alice", false).await;
+    let ctx = register_bound_context(&d, "alice-ctx", id, Some(root_ctx), &worker_binding());
+    let caller = caller_as(id, Some(ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &caller).await.is_ok());
+    assert!(d.dispatch(&[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide"), s("first")], &caller).await.is_ok());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    for _ in 0..2 {
+        let result = d.wait_for_topic("alice/notes/guide", Some(0), deadline, &caller).await;
+        let data = data_of(&result);
+        assert_eq!(data["posts"][0]["text"], "first");
+        assert_eq!(data["cursor"], 1);
+        assert_eq!(data["reason"], "posts");
+    }
+    let result = d.wait_for_topic("alice/notes/guide", Some(1), tokio::time::Instant::now(), &caller).await;
+    let data = data_of(&result);
+    assert_eq!(data["cursor"], 1);
+    assert_eq!(data["reason"], "timeout");
+    assert!(data["posts"].as_array().unwrap().is_empty());
+    assert!(d.dispatch(&[s("board"), s("reply"), s("alice/notes/guide"), s("second")], &caller).await.is_ok());
+    assert!(d.dispatch(&[s("board"), s("hide"), s("alice/notes/guide#2")], &caller).await.is_ok());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let waiter = d.wait_for_topic("alice/notes/guide", Some(1), deadline, &caller);
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(d.dispatch(&[s("board"), s("unhide"), s("alice/notes/guide#2")], &caller).await.is_ok());
+    };
+    let (result, ()) = tokio::join!(waiter, release);
+    let data = data_of(&result);
+    assert_eq!(data["reason"], "posts");
+    assert_eq!(data["cursor"], 2);
+    assert_eq!(data["posts"][0]["text"], "second");
+}
+
 /// The `.data` of `list`, `topics`, `recent` and `read` is what clients decode
 /// (`kaijutsu_present::board`): the exact keys are the contract.
 #[tokio::test]

@@ -20,6 +20,7 @@ pub mod binding;
 pub mod ledger;
 pub mod block;
 pub mod board;
+mod wait_topic;
 pub mod cache;
 pub mod cas;
 pub mod cc;
