@@ -25,7 +25,7 @@ pub mod kaijutsu_capnp {
     include!(concat!(env!("OUT_DIR"), "/kaijutsu_capnp.rs"));
 }
 
-pub use auth_db::{AuthDb, KeyRole, SshKeyRecord};
+pub use auth_db::{AgentEnrollment, AuthDb, EnrollRefusal, EnrollRefusalOrDb, KeyRole, SshKeyRecord};
 pub use kaijutsu_kernel::runtime::docs_filesystem::KaijutsuFilesystem;
 pub use kaijutsu_kernel::runtime::embedded_kaish::EmbeddedKaish;
 pub use kaijutsu_kernel::runtime::kaish_backend::KaijutsuBackend;

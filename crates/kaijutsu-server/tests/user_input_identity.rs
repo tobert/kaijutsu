@@ -565,8 +565,8 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
         let (worker_kj, _) = worker_client.bind_kernel().await.unwrap();
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
 
-        let worker_ctx = create_context(&worker_kj, "coder-cannot-answer-worker").await.unwrap();
-        let coder_ctx = create_context(&coder_kj, "coder-cannot-answer-coder").await.unwrap();
+        let worker_ctx = common::seed_context(&server, worker_principal, "coder-cannot-answer-worker").await.unwrap();
+        let coder_ctx = common::seed_context(&server, coder_principal, "coder-cannot-answer-coder").await.unwrap();
         server
             .kernel_db
             .lock()

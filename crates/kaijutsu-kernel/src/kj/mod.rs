@@ -380,6 +380,12 @@ pub struct KjDispatcher {
     /// lifecycle, which no database lock can.
     session_attach: tokio::sync::Mutex<()>,
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
+    /// Unit tests build callers that only name a context. They run with the
+    /// loadout of any context open to any caller, which is not what a
+    /// connection gets; a test of the rule itself turns this off with
+    /// [`KjDispatcher::enforce_context_authority_for_test`].
+    #[cfg(test)]
+    lenient_context_authority: std::sync::atomic::AtomicBool,
 }
 
 impl KjDispatcher {
@@ -479,7 +485,29 @@ impl KjDispatcher {
                 ping::DEFAULT_PING_RATE_LIMIT,
                 ping::DEFAULT_PING_RATE_WINDOW_MS,
             )),
+            #[cfg(test)]
+            lenient_context_authority: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// Whether this dispatcher is a unit-test one that skips the rule; always
+    /// false outside tests.
+    pub(crate) fn context_authority_is_lenient(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.lenient_context_authority.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Hold callers to the rule that only a context's performer or its
+    /// verified owner spends its loadout, which unit-test callers skip.
+    #[cfg(test)]
+    pub(crate) fn enforce_context_authority_for_test(&self) {
+        self.lenient_context_authority.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sliding-window rate limiter for `open` boards.
@@ -845,6 +873,16 @@ impl KjDispatcher {
                  this verb requires the '{label}' capability"
             )));
         };
+        // The loadout of a context the caller only names is not the caller's
+        // authority: only its performer, or the person who owns it with a
+        // verified user key, may spend it.
+        if !self.holds_context_authority(caller, ctx) {
+            return Err(KjResult::Err(format!(
+                "kj {verb}: denied — context {} is not one this caller performs or owns, so its loadout \
+                 grants this caller nothing; this verb requires the '{label}' capability",
+                ctx.short()
+            )));
+        }
         // Keep DB read error, missing/empty loadout, and missing grant distinct.
         let loaded = self.kernel_db().lock().get_context_binding(ctx);
         match loaded {
@@ -880,6 +918,41 @@ impl KjDispatcher {
                 }
             }
         }
+    }
+
+    /// Whether the caller may spend `ctx`'s loadout: the caller's actor performs
+    /// `ctx`, or `ctx`'s live lineage root is the caller's principal on a
+    /// session whose key is a verified `user` key. A read that fails reads as no.
+    pub(crate) fn holds_context_authority(&self, caller: &KjCaller, ctx: ContextId) -> bool {
+        if self.context_authority_is_lenient() {
+            return true;
+        }
+        match self.kernel_db().lock().get_context(ctx) {
+            Ok(Some(row)) if row.performer == Some(caller.inv.actor_id) => return true,
+            Ok(Some(_)) => {}
+            _ => return false,
+        }
+        // An agent key enrolled to the person whose root console this is spends
+        // that console's loadout, so it can make and end its own seat there. The
+        // caller gate lets such a key run nothing else in the console.
+        if let Some(owner) = self.kernel().session_enrolled_owner(caller.inv.session_id) {
+            let console = self.kernel_db().lock().root_console(owner);
+            if matches!(console, Ok(Some(console)) if console == ctx) {
+                return true;
+            }
+        }
+        self.owns_with_user_key(caller, ctx)
+    }
+
+    /// Whether `ctx`'s live lineage root is the caller's principal, on a session
+    /// whose key is a verified `user` key now, or the host's own offline `kj`:
+    /// the person's own hands.
+    pub(crate) fn owns_with_user_key(&self, caller: &KjCaller, ctx: ContextId) -> bool {
+        let owned = matches!(
+            self.kernel_db().lock().live_lineage_root(ctx),
+            Ok(Some(root)) if root == caller.inv.principal_id
+        );
+        owned && self.kernel().session_acts_as_owner(caller.inv.session_id)
     }
 
     /// Whether `ctx` has a non-empty binding row (DB fault returns `Err`).

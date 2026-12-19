@@ -27,9 +27,12 @@ async fn server_with_character(gate: Option<&str>) -> (std::net::SocketAddr, Key
     // Any fresh Ed25519 key will do; an ephemeral config mints one.
     let key = SshServerConfig::ephemeral(0).root_key();
     let principal = PrincipalId::new();
-    AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().add_key(principal, key.public_key(), Some("claude")).unwrap();
-    kaijutsu_kernel::kernel_db::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
-        .unwrap()
+    let fingerprint = AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().add_key(principal, key.public_key(), Some("claude")).unwrap();
+    let kernel_db = kaijutsu_kernel::kernel_db::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db")).unwrap();
+    // The operator enrolls the agent's key to the person it works for.
+    let amy = kernel_db.get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+    AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().enroll_agent_key(&fingerprint, amy).unwrap();
+    kernel_db
         .insert_character(&CharacterRow {
             rc_dir: Some("mcp".into()),
             console_ctx: None,

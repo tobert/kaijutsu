@@ -131,8 +131,8 @@ impl Held {
         let reviewer_client = connect(reviewer_key).await;
         let (performer_kj, _) = performer_client.bind_kernel().await.unwrap();
         let (reviewer_kj, _) = reviewer_client.bind_kernel().await.unwrap();
-        let context = create_context(&performer_kj, label).await.unwrap();
-        let reviewer_context = create_context(&reviewer_kj, &format!("{label}-review")).await.unwrap();
+        let context = common::seed_context(&server, performer, label).await.unwrap();
+        let reviewer_context = common::seed_context(&server, reviewer, &format!("{label}-review")).await.unwrap();
         server.kernel_db.lock().assign_test_review_recasting(context, Some(performer), Some(reviewer)).unwrap();
         // The reviewer answers from its own seat: a character runs shell in the context it performs.
         server.kernel_db.lock().assign_test_review_recasting(reviewer_context, Some(reviewer), None).unwrap();
@@ -150,7 +150,7 @@ impl Held {
     /// ask stores no command: allowing it lets the call itself proceed.
     async fn ask_before(&self, tool: &str) {
         if tool == "glob" {
-            common::grant(&self.reviewer_kj, self.context, "builtin.file:glob").await;
+            common::seed_grant(&self.server, self.context, "builtin.file:glob").await;
         }
         self.server.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
             id: HookId(format!("held-ask-{tool}")),
@@ -304,7 +304,7 @@ fn file_tools_follow_the_cwd_persisted_by_shell_write() {
         std::fs::write(new.join("target.txt"), "new cwd\n").unwrap();
         let initial = common::shell_exec_wait(&h.performer_kj, &format!("cd {}", h.scratch.path().display()), h.context).await;
         assert_eq!(initial.2, Status::Done, "cd: {}", initial.1);
-        common::grant(&h.reviewer_kj, h.context, "builtin.file").await;
+        common::seed_grant(&h.server, h.context, "builtin.file").await;
         let tool = |id: &str, name: &str, input| StreamEvent::ToolUse {
             id: id.into(), name: name.into(), input, signature: None,
         };

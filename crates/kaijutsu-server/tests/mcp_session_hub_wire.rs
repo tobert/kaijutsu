@@ -54,7 +54,8 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");
         common::allow_in_shipped_gate(&config, &[]);
-        let auth = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap();
+        let auth_path = config.auth_db_path.clone().unwrap();
+        let auth = kaijutsu_server::AuthDb::open(&auth_path).unwrap();
         let mut keys = Vec::new();
         for name in ["claude", "bob"] {
             let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -76,6 +77,15 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
+        // The operator enrolls each agent's key to the person it works for, which is
+        // what lets it bind and end its own session from her root console.
+        let amy = kernel.kernel_db.lock().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let auth = kaijutsu_server::AuthDb::open(&auth_path).unwrap();
+        for (_, _, key) in &keys {
+            let fingerprint = key.public_key().fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string();
+            auth.enroll_agent_key(&fingerprint, amy).expect("enroll the agent's key");
+        }
+        drop(auth);
         let claude = connect(addr, "claude", keys[0].2.clone()).await;
         let bob = connect(addr, "bob", keys[1].2.clone()).await;
 

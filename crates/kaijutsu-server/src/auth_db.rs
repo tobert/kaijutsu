@@ -53,6 +53,40 @@ impl KeyRole {
     }
 }
 
+/// A live enrollment of an agent key: the person it works for. It grants the
+/// agent only the bootstrap of its own seat under that person's root console,
+/// never a role, a root's authority or a receipt authored as the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEnrollment {
+    pub fingerprint: String,
+    /// The character the key was bound to when enrolled.
+    pub agent_principal: PrincipalId,
+    /// The root character (person) the agent works for.
+    pub owner_principal: PrincipalId,
+    pub enrolled_at: i64,
+}
+
+/// Why an enrollment was refused. Nothing changes on any of these.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrollRefusal {
+    /// No key has this fingerprint.
+    NoSuchKey,
+    /// A `user` key is a person's own; it has no use for an agent enrollment.
+    UserKey,
+    /// The key is already enrolled, for this owner or another. Revoke first.
+    AlreadyEnrolled(PrincipalId),
+}
+
+impl std::fmt::Display for EnrollRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSuchKey => f.write_str("no key has that fingerprint"),
+            Self::UserKey => f.write_str("the key has role user, a person's own key; an agent enrollment is for an agent's key"),
+            Self::AlreadyEnrolled(owner) => write!(f, "the key is already enrolled to {}; revoke it first", owner.short()),
+        }
+    }
+}
+
 /// An SSH public key record (DB columns not on the resolved principal).
 #[derive(Debug, Clone)]
 pub struct SshKeyRecord {
@@ -82,6 +116,20 @@ CREATE TABLE IF NOT EXISTS credentials (
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     last_used_at INTEGER,
     role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'unknown'))
+);
+
+-- An agent key an operator has deliberately tied to the person it works for.
+-- One row per key; revoking deletes the row. Nothing writes it but the host
+-- CLI. A key with no row here is not enrolled, which is every key a file had
+-- before this table existed. Deleting the key deletes its row, so a key bound
+-- again later starts unenrolled; `agent_principal` is the principal the key
+-- was bound to when it was enrolled, so a rebind (even by an older binary,
+-- which does not know this table) leaves the row inert.
+CREATE TABLE IF NOT EXISTS agent_enrollments (
+    fingerprint TEXT NOT NULL PRIMARY KEY REFERENCES credentials(fingerprint) ON DELETE CASCADE,
+    agent_principal BLOB NOT NULL,
+    owner_principal BLOB NOT NULL,
+    enrolled_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 "#;
 
@@ -410,6 +458,8 @@ impl AuthDb {
                 role.as_str()
             ],
         )?;
+        // A rebind is a new trust decision, so it ends the key's enrollment.
+        self.conn.execute("DELETE FROM agent_enrollments WHERE fingerprint = ?1", params![fingerprint])?;
         tx.commit()?;
         Ok(fingerprint)
     }
@@ -462,6 +512,113 @@ impl AuthDb {
             Ok(None)
         }
     }
+}
+
+impl AuthDb {
+    /// Enroll the agent key `fingerprint` to work for `owner`, bound to the
+    /// principal it has now. Host-only: the offline CLI is the only caller.
+    /// Refuses, changing nothing, a key that does not exist, a `user` key and
+    /// a key already enrolled.
+    pub fn enroll_agent_key(&self, fingerprint: &str, owner: PrincipalId) -> Result<AgentEnrollment, EnrollRefusalOrDb> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some((agent, role)) = self.role_for(fingerprint)? else {
+            return Err(EnrollRefusal::NoSuchKey.into());
+        };
+        if role == KeyRole::User {
+            return Err(EnrollRefusal::UserKey.into());
+        }
+        if let Some(existing) = self.agent_enrollment(fingerprint)? {
+            return Err(EnrollRefusal::AlreadyEnrolled(existing.owner_principal).into());
+        }
+        self.conn.execute(
+            "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal) VALUES (?1, ?2, ?3)",
+            params![fingerprint, agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(self.agent_enrollment(fingerprint)?.expect("the enrollment just written"))
+    }
+
+    /// Revoke a key's enrollment. Returns whether it had one. The next call a
+    /// session makes under the key finds none.
+    pub fn revoke_agent_key(&self, fingerprint: &str) -> SqliteResult<bool> {
+        let deleted = self.conn.execute("DELETE FROM agent_enrollments WHERE fingerprint = ?1", params![fingerprint])?;
+        Ok(deleted > 0)
+    }
+
+    /// The enrollment row stored for `fingerprint`, whether or not it is
+    /// still valid ([`Self::enrolled_owner`] is the question a gate asks).
+    pub fn agent_enrollment(&self, fingerprint: &str) -> SqliteResult<Option<AgentEnrollment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fingerprint, agent_principal, owner_principal, enrolled_at FROM agent_enrollments WHERE fingerprint = ?1",
+        )?;
+        let mut rows = stmt.query(params![fingerprint])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row_to_enrollment(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The person the key `fingerprint` works for, when it is enrolled and
+    /// the key is still bound to `principal`, the character the caller says it
+    /// is. Read on every call: a revocation, a removal or a rebind shows on the
+    /// next one. `None` for every other case.
+    pub fn enrolled_owner(&self, fingerprint: &str, principal: PrincipalId) -> SqliteResult<Option<PrincipalId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.owner_principal, e.agent_principal, c.principal_id
+             FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
+             WHERE e.fingerprint = ?1",
+        )?;
+        let mut rows = stmt.query(params![fingerprint])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let owner = principal_at(row, 0)?;
+        let enrolled_for = principal_at(row, 1)?;
+        let bound_to = principal_at(row, 2)?;
+        Ok((enrolled_for == principal && bound_to == principal).then_some(owner))
+    }
+}
+
+/// An enrollment refusal, or the database failing.
+#[derive(Debug)]
+pub enum EnrollRefusalOrDb {
+    Refused(EnrollRefusal),
+    Db(rusqlite::Error),
+}
+
+impl From<EnrollRefusal> for EnrollRefusalOrDb {
+    fn from(refusal: EnrollRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<rusqlite::Error> for EnrollRefusalOrDb {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl std::fmt::Display for EnrollRefusalOrDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::Db(error) => error.fmt(f),
+        }
+    }
+}
+
+fn principal_at(row: &rusqlite::Row<'_>, index: usize) -> SqliteResult<PrincipalId> {
+    let bytes: Vec<u8> = row.get(index)?;
+    PrincipalId::try_from_slice(&bytes).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Blob, "invalid PrincipalId bytes".into())
+    })
+}
+
+fn row_to_enrollment(row: &rusqlite::Row<'_>) -> SqliteResult<AgentEnrollment> {
+    Ok(AgentEnrollment {
+        fingerprint: row.get(0)?,
+        agent_principal: principal_at(row, 1)?,
+        owner_principal: principal_at(row, 2)?,
+        enrolled_at: row.get(3)?,
+    })
 }
 
 /// Extract an `SshKeyRecord` from a row with columns (fingerprint,
@@ -677,6 +834,125 @@ mod tests {
         // The CHECK came with the ALTER: a role outside the set is refused.
         let bad = db.conn.execute("UPDATE credentials SET role = 'root'", []);
         assert!(bad.is_err(), "the role CHECK must survive the ALTER path");
+    }
+
+    /// A file with keys but no `agent_enrollments` table, as every file is until
+    /// this version first opens it.
+    fn pre_enrollment_file(path: &std::path::Path, key: &ssh_key::PublicKey, principal: PrincipalId) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE principals (id BLOB NOT NULL PRIMARY KEY, created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE credentials (
+                 fingerprint TEXT NOT NULL PRIMARY KEY, principal_id BLOB NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'ssh_key', key_type TEXT NOT NULL, key_blob BLOB NOT NULL, comment TEXT,
+                 created_at INTEGER NOT NULL DEFAULT (unixepoch()), last_used_at INTEGER,
+                 role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'unknown'))
+             );",
+        ).unwrap();
+        conn.execute("INSERT INTO principals (id) VALUES (?1)", params![principal.as_bytes().as_slice()]).unwrap();
+        conn.execute(
+            "INSERT INTO credentials (fingerprint, principal_id, key_type, key_blob, comment, role)
+             VALUES (?1, ?2, 'ssh-ed25519', ?3, 'bridge', 'specialized_mcp')",
+            params![fp(key), principal.as_bytes().as_slice(), key.to_bytes().unwrap()],
+        ).unwrap();
+    }
+
+    /// Opening an older file adds the table and enrolls nothing: every key it
+    /// held reads back unenrolled, and the credentials are untouched. The new
+    /// table is the only addition, so an older binary (which names its columns
+    /// and creates only its own tables) still reads and writes the file.
+    #[test]
+    fn a_pre_enrollment_file_reopens_with_every_key_unenrolled_and_nothing_else_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let (key, owner, agent) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        pre_enrollment_file(&path, &key, agent);
+        let before: Vec<_> = Connection::open(&path).unwrap()
+            .prepare("SELECT * FROM credentials").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        drop(AuthDb::open(&path).unwrap());
+        let db = AuthDb::open(&path).unwrap();
+        assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None, "an old key is not enrolled");
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((agent, KeyRole::SpecializedMcp)));
+        let after: Vec<_> = db.conn.prepare("SELECT * FROM credentials").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(before, after);
+        // And a deliberate enrollment works on the migrated file.
+        db.enroll_agent_key(&fp(&key), owner).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), Some(owner));
+
+        // An older binary's statements name only the columns it knows, so they run unchanged.
+        db.conn.execute("UPDATE credentials SET last_used_at = unixepoch() WHERE fingerprint = ?1", params![fp(&key)]).unwrap();
+        db.conn.prepare("SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at, role FROM credentials").unwrap();
+    }
+
+    #[test]
+    fn enrollment_is_per_key_deliberate_and_revocable() {
+        let db = AuthDb::temporary().unwrap();
+        let (agent, owner) = (PrincipalId::new(), PrincipalId::new());
+        let (a, b) = (make_test_key(), make_test_key());
+        db.add_key(agent, &a, None).unwrap();
+        db.add_key(agent, &b, None).unwrap();
+        // Fresh keys are not enrolled, for the owner or for anyone.
+        assert_eq!(db.enrolled_owner(&fp(&a), agent).unwrap(), None);
+        let enrolled = db.enroll_agent_key(&fp(&a), owner).unwrap();
+        assert_eq!((enrolled.owner_principal, enrolled.agent_principal), (owner, agent));
+        // The sibling key on the same character is not enrolled by it.
+        assert_eq!(db.enrolled_owner(&fp(&a), agent).unwrap(), Some(owner));
+        assert_eq!(db.enrolled_owner(&fp(&b), agent).unwrap(), None);
+        // Another principal claiming this key is not the enrolled character.
+        assert_eq!(db.enrolled_owner(&fp(&a), PrincipalId::new()).unwrap(), None);
+        // Enrolling twice refuses, even for the same owner, and changes nothing.
+        for again in [owner, PrincipalId::new()] {
+            assert!(matches!(db.enroll_agent_key(&fp(&a), again), Err(EnrollRefusalOrDb::Refused(EnrollRefusal::AlreadyEnrolled(o))) if o == owner));
+        }
+        assert_eq!(db.enrolled_owner(&fp(&a), agent).unwrap(), Some(owner));
+        // Revocation is immediate and leaves the sibling alone.
+        db.enroll_agent_key(&fp(&b), owner).unwrap();
+        assert!(db.revoke_agent_key(&fp(&a)).unwrap());
+        assert!(!db.revoke_agent_key(&fp(&a)).unwrap(), "nothing left to revoke");
+        assert_eq!(db.enrolled_owner(&fp(&a), agent).unwrap(), None);
+        assert_eq!(db.enrolled_owner(&fp(&b), agent).unwrap(), Some(owner), "rotation: the new key stands");
+    }
+
+    #[test]
+    fn enrolling_refuses_a_missing_key_and_a_user_key() {
+        let db = AuthDb::temporary().unwrap();
+        let (person, owner) = (PrincipalId::new(), PrincipalId::new());
+        let key = make_test_key();
+        db.add_key_with_role(person, &key, None, KeyRole::User).unwrap();
+        assert!(matches!(db.enroll_agent_key(&fp(&key), owner), Err(EnrollRefusalOrDb::Refused(EnrollRefusal::UserKey))));
+        assert!(matches!(db.enroll_agent_key("SHA256:nobody", owner), Err(EnrollRefusalOrDb::Refused(EnrollRefusal::NoSuchKey))));
+        assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None);
+    }
+
+    /// Removing a key, rebinding it, or an older binary rebinding it leaves no
+    /// enrollment that a later binding could inherit.
+    #[test]
+    fn a_removed_or_rebound_key_loses_its_enrollment() {
+        let db = AuthDb::temporary().unwrap();
+        let (agent, owner, other) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let key = make_test_key();
+        db.add_key(agent, &key, None).unwrap();
+        db.enroll_agent_key(&fp(&key), owner).unwrap();
+        // Rebind through this binary: the row goes with the old binding.
+        db.rebind_key(other, &key, None).unwrap();
+        assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None);
+        assert_eq!(db.enrolled_owner(&fp(&key), other).unwrap(), None);
+        // Rebind the way an older binary does, which knows no enrollment table.
+        db.rebind_key(agent, &key, None).unwrap();
+        db.enroll_agent_key(&fp(&key), owner).unwrap();
+        db.conn.execute(
+            "UPDATE credentials SET principal_id = ?2 WHERE fingerprint = ?1", params![fp(&key), other.as_bytes().as_slice()],
+        ).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), other).unwrap(), None, "enrolled for another character");
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None, "no longer bound to that character");
+        // Removal takes the row; binding the same key again starts unenrolled.
+        db.conn.execute("UPDATE credentials SET principal_id = ?2 WHERE fingerprint = ?1", params![fp(&key), agent.as_bytes().as_slice()]).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), Some(owner));
+        assert!(db.remove_key(&fp(&key)).unwrap());
+        assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None, "the cascade removes the row");
+        db.add_key(agent, &key, None).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
     }
 
     #[test]

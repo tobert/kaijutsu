@@ -1619,6 +1619,14 @@ mod tests {
         { let base = caller_with_context(context); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: actor, ..base.inv.clone() }, ..base } }
     }
 
+    /// [`seat`] on a connection whose key is a verified `user` key: the person's own.
+    fn human_seat(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
+        let mut caller = seat(context, actor);
+        caller.inv.principal_id = actor;
+        d.kernel().register_session_user_key(caller.inv.session_id, std::sync::Arc::new(|| true));
+        caller
+    }
+
     fn drift_in(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> kaijutsu_types::BlockSnapshot {
         d.block_store().block_snapshots(context).unwrap().into_iter()
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift).expect("drift block")
@@ -1700,7 +1708,7 @@ mod tests {
             let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s(verb)], &seat(h.lane, h.coder)).await;
             assert!(pushed.is_ok(), "{}", pushed.message());
             let ask = drift_ask(&h.d);
-            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
             assert!(answered.is_ok(), "amy may {verb}: {}", answered.message());
 
             let drift = settled(&h.d, h.console).await;
@@ -1713,6 +1721,94 @@ mod tests {
         }
     }
 
+    /// The person's principal on a session with no verified user key (another
+    /// key of hers, a model's turn, an rc script) neither releases nor dismisses
+    /// a held drift, by `kj ledger` or by the shared `decide_ask`. The refusal reads
+    /// as an ask that is not there, and the drift stays held. A ask of another
+    /// origin ignores the fact.
+    #[tokio::test]
+    async fn a_session_without_a_user_key_cannot_answer_a_held_drift() {
+        let h = root_house().await;
+        let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("hold me")], &seat(h.lane, h.coder)).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+        let ask = drift_ask(&h.d);
+        for verb in ["allow", "deny"] {
+            let refused = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+            assert!(!refused.is_ok() && refused.message().contains("no such ask"), "{verb}: {}", refused.message());
+        }
+        let shared = crate::kj::ledger::decide_ask(h.d.kernel(), h.amy, Some(h.console), &ask.request_id,
+            kaijutsu_types::AskVerdict::Allow, None, false);
+        assert!(matches!(&shared, Err(failure) if failure.kind == kaijutsu_types::AskAnswerFailureKind::NotFound), "{shared:?}");
+        assert_eq!(drift_ask(&h.d).request_id, ask.request_id, "the ask is still open");
+        assert!(drift_in(&h.d, h.console).is_held_drift());
+        // The same person with the key answers it.
+        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        assert!(answered.is_ok(), "{}", answered.message());
+    }
+
+    /// A loadout is spent by the context's performer, or by the person who owns
+    /// it on her verified user key. A caller that only names the context holds
+    /// neither, however much the context's loadout holds.
+    #[tokio::test]
+    async fn only_a_contexts_performer_or_verified_owner_spends_its_loadout() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        let h = root_house().await;
+        h.d.enforce_context_authority_for_test();
+        let mut loadout = ContextToolBinding::new();
+        loadout.grant(Capability::Operator);
+        h.d.kernel_db().lock().upsert_context_binding(h.lane, &loadout).unwrap();
+        let stranger = PrincipalId::new();
+        let spend = |who: &crate::kj::KjCaller| h.d.require_cap(who, Capability::Operator, "test").is_ok();
+
+        assert!(spend(&seat(h.lane, h.coder)), "the performer spends its own loadout");
+        assert!(!spend(&seat(h.lane, stranger)), "a stranger naming the context spends nothing");
+        assert!(!spend(&seat(h.lane, h.rootbot)), "another character naming it spends nothing");
+        let mut keyless = seat(h.lane, h.amy);
+        keyless.inv.principal_id = h.amy;
+        assert!(!spend(&keyless), "the owner without a verified user key spends nothing");
+        assert!(spend(&human_seat(&h.d, h.lane, h.amy)), "the owner on her user key spends it");
+        let mut elsewhere = human_seat(&h.d, h.lane, stranger);
+        elsewhere.inv.principal_id = stranger;
+        assert!(!spend(&elsewhere), "a user key of someone who does not own it spends nothing");
+        // The named context must exist.
+        assert!(!spend(&seat(kaijutsu_types::ContextId::new(), h.coder)));
+    }
+
+    /// Naming a context that holds `operator` lends it to no one: `kj context archive`
+    /// run by a stranger from there archives nothing, and `kj interrupt .` is no
+    /// shortcut for a caller who does not play the context.
+    #[tokio::test]
+    async fn naming_a_context_lends_neither_its_loadout_nor_its_seat() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        let h = root_house().await;
+        h.d.enforce_context_authority_for_test();
+        let mut loadout = ContextToolBinding::new();
+        loadout.grant(Capability::Operator);
+        loadout.grant(Capability::Drive);
+        h.d.kernel_db().lock().upsert_context_binding(h.lane, &loadout).unwrap();
+        let victim = register_context(&h.d, Some("victim"), Some(h.lane), h.coder);
+        let stranger = PrincipalId::new();
+
+        let archive = [s("context"), s("archive"), victim.to_hex(), s("--confirm")];
+        let lent = h.d.dispatch(&archive, &seat(h.lane, stranger)).await;
+        assert!(!lent.is_ok(), "a stranger archived a context with a borrowed operator: {}", lent.message());
+        assert!(!h.d.kernel_db().lock().get_context(victim).unwrap().unwrap().is_archived());
+
+        for verb in ["interrupt", "drive"] {
+            let named = h.d.dispatch(&[s(verb), s(".")], &seat(h.lane, stranger)).await;
+            assert!(!named.is_ok() && named.message().contains("not one this caller performs"), "{verb}: {}", named.message());
+        }
+        // The performer still drives its own seat, and the owner on her key may too.
+        let own = h.d.require_drive_scope(&seat(h.lane, h.coder), h.lane, "drive");
+        assert!(own.is_ok(), "the performer drives itself");
+        let owner = h.d.require_drive_scope(&human_seat(&h.d, h.lane, h.amy), h.lane, "drive");
+        assert!(owner.is_ok(), "the owner on her user key drives it");
+        let mut keyless = seat(h.lane, h.amy);
+        keyless.inv.principal_id = h.amy;
+        let keyless = h.d.require_drive_scope(&keyless, h.lane, "interrupt");
+        assert!(keyless.is_err(), "the owner's principal without the user key drives nothing");
+    }
+
     /// An answer given while no worker runs (a restart between the answer
     /// and its settling) is settled when the worker starts: a held drift
     /// has no caller to retry, so the backlog does not skip it.
@@ -1722,7 +1818,7 @@ mod tests {
         let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("early")], &seat(h.lane, h.coder)).await;
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         assert!(drift_in(&h.d, h.console).is_held_drift(), "nothing settles it without the worker");
         h.d.kernel().start_approval_delivery().unwrap();
@@ -1744,13 +1840,13 @@ mod tests {
             assert!(!refused.is_ok(), "only the human answers: {}", refused.message());
         }
         let remembered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone(), s("--remember"), s("always")],
-            &seat(h.console, h.amy)).await;
+            &human_seat(&h.d, h.console, h.amy)).await;
         assert!(!remembered.is_ok() && remembered.message().contains("--remember"), "{}", remembered.message());
         assert_eq!(drift_ask(&h.d).request_id, ask.request_id, "the ask is still open");
         assert!(drift_in(&h.d, h.console).is_held_drift());
 
-        let shown = h.d.dispatch(&[s("ledger"), s("show"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
-        // kj holds no `user` key, so even the reviewer's kj ask view withholds the body.
+        let shown = h.d.dispatch(&[s("ledger"), s("show"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        // kj is keyless for held bodies (ReadAs::Other), so even the owner's kj ask view withholds the body.
         assert!(shown.is_ok() && shown.message().contains("drift:      held") && !shown.message().contains("hello"),
             "{}", shown.message());
     }
@@ -1795,7 +1891,7 @@ mod tests {
         assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0, "its drift still has a live ask");
         assert!(!kernel.blocks().contains(h.console) || kernel.blocks().get_block_snapshot(h.console, &block).unwrap().unwrap().is_held_drift());
 
-        crate::kj::ledger::decide_ask(&kernel, h.amy, Some(h.console), &ask.request_id, kaijutsu_types::AskVerdict::Allow, None)
+        crate::kj::ledger::decide_ask(&kernel, h.amy, Some(h.console), &ask.request_id, kaijutsu_types::AskVerdict::Allow, None, true)
             .expect("amy releases it after the restart");
         // Unload the console again: the worker must load it itself.
         let fresh = restarted(&h.d, dir.path()).await;
@@ -1977,7 +2073,7 @@ mod tests {
         assert!(refused.to_string().contains("drift") && refused.to_string().contains("kj ledger"), "{refused}");
         assert!(!h.d.kernel_db().lock().get_context(h.console).unwrap().unwrap().is_archived());
 
-        let denied = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        let denied = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(denied.is_ok(), "{}", denied.message());
         assert!(h.d.kernel_db().lock().archive_context(h.console).is_err(), "an answer the worker has not settled still holds it");
         settle_drift_answer(h.d.kernel(), &ask.request_id, false).unwrap();
@@ -2035,7 +2131,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let included = h.d.dispatch(&[s("stage"), s("include"), block.to_key()], &seat(h.console, h.amy)).await;
+        let included = h.d.dispatch(&[s("stage"), s("include"), block.to_key()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(!included.is_ok() && included.message().contains(&format!("kj ledger allow '{}'", ask.request_id)),
             "{}", included.message());
         assert!(h.d.block_store().set_excluded(h.console, &block, false).is_err());

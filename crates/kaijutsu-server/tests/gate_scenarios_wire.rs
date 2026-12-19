@@ -154,8 +154,8 @@ impl Seat {
         let reviewer_client = connect(reviewer_key).await;
         let (performer_kj, _) = performer_client.bind_kernel().await.unwrap();
         let (reviewer_kj, _) = reviewer_client.bind_kernel().await.unwrap();
-        let context = create_context(&performer_kj, label).await.unwrap();
-        let reviewer_context = create_context(&reviewer_kj, &format!("{label}-review")).await.unwrap();
+        let context = common::seed_context(&server, performer, label).await.unwrap();
+        let reviewer_context = common::seed_context(&server, reviewer, &format!("{label}-review")).await.unwrap();
         server.kernel_db.lock().assign_test_review_recasting(context, Some(performer), Some(reviewer)).unwrap();
         // The reviewer answers from its own seat: a character runs shell in the context it performs.
         server.kernel_db.lock().assign_test_review_recasting(reviewer_context, Some(reviewer), None).unwrap();
@@ -474,7 +474,7 @@ fn a_config_deny_is_listed_in_the_ledger_history() {
 fn a_contained_model_commits_with_real_git() {
     run_local(|| async {
         let h = Seat::new("git-commit", &gate(&[], "uncovered = \"allow\""), true).await;
-        common::grant(&h.reviewer_kj, h.context, "builtin.file:write").await;
+        common::seed_grant(&h.server, h.context, "builtin.file:write").await;
         let git = "git -c user.name=seat -c user.email=seat@example.invalid -c commit.gpgsign=false";
         let sent = h.drive_to_end(vec![
             calls(vec![shell_write("init", "git init -q")]),

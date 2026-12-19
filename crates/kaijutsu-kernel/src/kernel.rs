@@ -141,6 +141,20 @@ pub struct Kernel {
     editor_flows: SharedEditorFlowBus,
     /// Kernel-wide FlowBus for approval-ledger change notifications.
     ledger_flows: SharedLedgerFlowBus,
+    /// What a connection's session says about its key right now: whether it
+    /// is a verified `user` key. Registered by the server for each live
+    /// connection and asked at decision time, so a demotion takes effect on
+    /// the next answer. A session nobody registered holds no user key.
+    session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// What a connection's session says about its key's enrollment right now:
+    /// the person an enrolled agent key works for. Registered by the server for
+    /// each live connection and asked at use, so a revocation shows on the next
+    /// call. A session nobody registered is enrolled to no one.
+    session_enrollments: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> Option<kaijutsu_types::PrincipalId> + Send + Sync>>>,
+    /// Sessions the host's own offline `kj` runs as: same-uid administration of
+    /// the kernel's files, which is not a verified `user` key. Only the offline
+    /// command registers one; a connection never does.
+    host_admin_sessions: parking_lot::Mutex<std::collections::HashSet<kaijutsu_types::SessionId>>,
     /// Durable shell receipts and context-owned kaish jobs.
     shell_operations: Arc<crate::shell_operations::ShellOperationRegistry>,
     /// Persistent kernel-hosted kaish REPL sessions (`Ctrl+Z`).
@@ -404,6 +418,9 @@ impl Kernel {
             board_editors: parking_lot::Mutex::new(std::collections::HashMap::new()),
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
+            session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            session_enrollments: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            host_admin_sessions: parking_lot::Mutex::new(std::collections::HashSet::new()),
             shell_operations: {
                 let operations = crate::shell_operations::ShellOperationRegistry::new(db.clone())
                     .expect("initialize shell operation registry");
@@ -1347,6 +1364,63 @@ impl Kernel {
         &self, ctx: kaijutsu_types::ContextId, key: &crate::runtime::console_assist::OwnerUserKey,
     ) -> Result<(), crate::runtime::console_assist::InputRefusal> {
         crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
+    }
+
+    /// Record how to ask whether `session`'s key is a verified `user` key now.
+    /// The server registers each connection; `check` re-reads the role.
+    pub fn register_session_user_key(&self, session: kaijutsu_types::SessionId, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.session_user_keys.lock().insert(session, check);
+    }
+
+    /// Forget a closed connection's session.
+    pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
+        self.session_user_keys.lock().remove(&session);
+        self.session_enrollments.lock().remove(&session);
+    }
+
+    /// Record how to ask whom `session`'s agent key is enrolled to work for now.
+    /// The server registers each connection; `check` re-reads the enrollment.
+    pub fn register_session_enrollment(
+        &self, session: kaijutsu_types::SessionId, check: Arc<dyn Fn() -> Option<kaijutsu_types::PrincipalId> + Send + Sync>,
+    ) {
+        self.session_enrollments.lock().insert(session, check);
+    }
+
+    /// The person `session`'s key is enrolled to work for at this moment, if any.
+    pub fn session_enrolled_owner(&self, session: kaijutsu_types::SessionId) -> Option<kaijutsu_types::PrincipalId> {
+        let check = self.session_enrollments.lock().get(&session).cloned();
+        check.and_then(|check| check())
+    }
+
+    /// Whether `session` belongs to a connection whose key is a verified
+    /// `user` key at this moment. A session that is not registered, such as
+    /// a model's turn or an rc script, holds none.
+    pub fn session_holds_user_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let check = self.session_user_keys.lock().get(&session).cloned();
+        check.is_some_and(|check| check())
+    }
+
+    /// Record `session` as the host's own offline `kj`: whoever can run it can
+    /// edit the key database and the kernel's files directly, so it acts as the
+    /// person it names. It is not a `user` key: [`Self::session_holds_user_key`]
+    /// stays false for it, and no read that asks whether a caller is a verified
+    /// key holder (a private context, an assist) counts it. Called only by the
+    /// offline command; a test pins that no connection path calls it.
+    pub fn register_host_admin_session(&self, session: kaijutsu_types::SessionId) {
+        self.host_admin_sessions.lock().insert(session);
+    }
+
+    /// Whether `session` is the host's own offline `kj`.
+    pub fn session_is_host_admin(&self, session: kaijutsu_types::SessionId) -> bool {
+        self.host_admin_sessions.lock().contains(&session)
+    }
+
+    /// Whether `session` may act as the owner of the contexts its principal
+    /// roots: a connection whose key is a verified `user` key now, or the
+    /// host's own offline `kj`. Context authority and the answers to held
+    /// asks ask this; reading private content does not.
+    pub fn session_acts_as_owner(&self, session: kaijutsu_types::SessionId) -> bool {
+        self.session_holds_user_key(session) || self.session_is_host_admin(session)
     }
 
     /// Whether `principal` performs `ctx` itself; see
