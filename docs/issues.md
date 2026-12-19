@@ -55,13 +55,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   wedged USB card delays every other device's reconcile (and the output's
   retarget) by that long, and shutdown waits for it. Poll input readiness
   instead of blocking, as the output's opener does.
-- **The bluebox's capture wedges with playback open on it.** On 2026-12-19
-  audiod opened `bluebox:0` capture, then playback through `plughw` 35 ms
-  later: capture delivered one block, then sat RUNNING with `hw_ptr` 0, and
-  afterwards even a lone `arecord` got EIO until the box was power-cycled.
-  The supervisor reopens it every few seconds, which cannot cure a wedged
-  device. Find whether the order of opens, `plughw` versus
-  `default:CARD=bluebox`, or the 221-frame capture period is the trigger.
+- **Render cue media at the node's native format, in the kernel.** audiod
+  should stay sympathetic to its hardware: open each device at its native
+  config (48 kHz preferred) and play bytes untouched. Today rodio's mixer
+  resamples every cue to the output stream's rate inside audiod, on the
+  playback path. Instead, report the output's rate, channels and format in
+  inventory (inputs already report theirs) and have the kernel prepare
+  each cue for its target node on a worker: decode (symphonia), resample
+  (rubato, already in the tree via `beat-this`) or render (`rustysynth`),
+  cached in CAS by source hash plus target format so a clip converts once.
+  audiod then refuses or counts, rather than converts, a mismatched cue.
 - **Keep-job limits are shared by every caller.** Eight active and 32 total
   `kj audio keep` jobs are counted across all callers: one caller's keeps can
   refuse another's, and its refusal says how many are active. A new keep

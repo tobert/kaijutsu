@@ -555,9 +555,13 @@ fn open_named_input(name: &str) -> Result<OpenedInput, String> {
     }
     let index = match_device(&entries, name)?;
     let device = devices.into_iter().nth(index).expect("index in bounds");
-    let supported = device.default_input_config().map_err(|error| {
+    let default = device.default_input_config().map_err(|error| {
         format!("music input '{name}' has no default input config: {error}")
     })?;
+    let supported = crate::devices::choose_config(
+        device.supported_input_configs().map(|ranges| ranges.collect::<Vec<_>>()).unwrap_or_default(),
+        default,
+    );
     let sample_format = match supported.sample_format() {
         cpal::SampleFormat::I16 => PcmSampleFormat::I16,
         cpal::SampleFormat::F32 => PcmSampleFormat::F32,

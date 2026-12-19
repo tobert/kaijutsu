@@ -23,7 +23,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::audio_sched::{OutputControl, STABLE_AFTER, reopen_delay};
-use crate::devices::{DevicePolicy, PcmEndpoint};
+use crate::devices::{DevicePolicy, OutputTarget, PcmEndpoint};
+
+/// The input waits because the output on its card is not open yet.
+fn output_waits(output: &crate::audio_sched::OutputStatus, endpoint: &PcmEndpoint) -> bool {
+    output.state != "open"
+        && output.device.as_deref().and_then(|key| key.rsplit_once(':')).is_some_and(|(card, _)| card == endpoint.card_id)
+}
 use crate::pcm_history::{PcmHistoryStore, PcmSourceState};
 
 /// How often the listing is read. A rack switched on is playing within about
@@ -199,6 +205,15 @@ impl DeviceSupervisor {
         {
             output.want(policy.choose_output(&present));
         }
+        // A card's playback starts before its capture: inputs on the output's
+        // card wait for the output to be open, and are closed while it is not.
+        let output_card = self.output.as_ref().and_then(|o| match o.wanted() {
+            Some(target @ OutputTarget::Device(_)) => Some((target.clone(), o.is_open(&target))),
+            _ => None,
+        }).and_then(|(target, open)| match target {
+            OutputTarget::Device(endpoint) => Some((endpoint.card_id, open)),
+            OutputTarget::System => None,
+        });
         let wanted: BTreeMap<String, &PcmEndpoint> =
             policy.wanted_inputs(&present).into_iter().map(|e| (e.key(), e)).collect();
 
@@ -227,6 +242,15 @@ impl DeviceSupervisor {
                 slot.retry_at = now;
             }
             let address = input_address(endpoint);
+            let output_first = output_card.as_ref().is_some_and(|(card, open)| *card == endpoint.card_id && !open);
+            if output_first {
+                if let Some(mut worker) = slot.worker.take() {
+                    tracing::info!(device = key, "music input closed while its card's output opens");
+                    worker.shutdown();
+                    slot.opened_at = None;
+                }
+                continue;
+            }
             if let Some(worker) = &mut slot.worker {
                 let health = self.pcm.lock().expect("PCM observation lock poisoned").source_health(&address, now);
                 let failed = if worker.finished() {
@@ -276,6 +300,11 @@ impl DeviceSupervisor {
                 }
             }
         }
+        if let (Some(output), Some((card, false))) = (&self.output, &output_card)
+            && !self.inputs.values().any(|slot| slot.worker.is_some() && slot.endpoint.card_id == *card)
+        {
+            output.set_card_clear();
+        }
         self.publish(Some(&policy), &present, source, policy_error, scan_error);
     }
 
@@ -298,6 +327,7 @@ impl DeviceSupervisor {
                 input,
                 input_state: slot.map(|s| match (&s.worker, &s.error) {
                     (Some(_), _) => "open",
+                    _ if output_waits(&output, &s.endpoint) => "waiting for output",
                     (None, Some(_)) => "retrying",
                     (None, None) => "opening",
                 }),
@@ -449,6 +479,10 @@ mod tests {
         r.sup.step(Ok(rack_off()), t0);
         assert_eq!(r.opens.count(), 0, "the onboard codec is not included by default");
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 0, "the bluebox's playback must start before its capture");
+        assert!(r.output.card_clear(), "the scheduler may open the output");
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
         assert_eq!(r.opens.count(), 1);
         let (id, address, _, _) = r.opens.last();
         assert_eq!(id, "alsa:plughw:CARD=6,DEV=0");
@@ -466,12 +500,16 @@ mod tests {
         let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
         let t0 = Instant::now();
         r.sup.step(Ok(rack_on()), t0);
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0);
         let (_, _, _, shut) = r.opens.last();
         assert_eq!(r.output.wanted().map(|t| t.key()), Some("bluebox:0".into()));
         r.sup.step(Ok(rack_off()), t0 + SCAN_INTERVAL);
         assert!(shut.load(Ordering::SeqCst));
         assert_eq!(r.output.wanted(), None, "no listed preference is present, so nothing sounds");
-        // Back on: opened again at once, with no backoff left over.
+        // Back on: opened again once the output is, with no backoff left over.
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
+        r.output.mark_open_for_test();
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
         assert_eq!(r.opens.count(), 2);
     }
@@ -483,8 +521,9 @@ mod tests {
         r.sup.step(Ok(rack_on()), t0);
         let (_, _, _, first_shut) = r.opens.last();
         let moved = parse_asound(&CARDS.replace(" 6 [bluebox", " 7 [bluebox"), &PCM.replace("06-00", "07-00"));
-        r.sup.step(Ok(moved), t0 + SCAN_INTERVAL);
+        r.sup.step(Ok(moved.clone()), t0 + SCAN_INTERVAL);
         assert!(first_shut.load(Ordering::SeqCst));
+        r.sup.step(Ok(moved), t0 + SCAN_INTERVAL * 2);
         let (id, address, _, _) = r.opens.last();
         assert_eq!((id.as_str(), address.as_str()), ("alsa:plughw:CARD=7,DEV=0", "pcm:bluebox:0"));
     }
@@ -606,6 +645,46 @@ mod tests {
             assert_eq!(device(&report, "bluebox:0").input_attempts, Some(expected));
             now += Duration::from_millis(20) + reopen_delay(expected);
         }
+    }
+
+    #[test]
+    fn an_output_reopening_on_the_inputs_card_closes_them_first() {
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, _, shut) = r.opens.last();
+        assert!(!shut.load(Ordering::SeqCst));
+        // The scheduler lost the stream and is waiting to reopen it.
+        r.output.set_state_for_test("waiting");
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert!(shut.load(Ordering::SeqCst), "capture closes so playback can start first");
+        assert!(r.output.card_clear());
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("waiting for output"));
+    }
+
+    #[test]
+    fn a_renumbered_output_card_reopens_its_playback_before_capture() {
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0);
+        assert_eq!(r.opens.count(), 1);
+        // Card 6 comes back as card 7. The scheduler still holds the card-6
+        // stream (state "open"), but that is not the output now wanted.
+        let moved = parse_asound(&CARDS.replace(" 6 [bluebox", " 7 [bluebox"), &PCM.replace("06-00", "07-00"));
+        r.sup.step(Ok(moved), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 1, "capture at the new index waits for playback there");
+    }
+
+    #[test]
+    fn inputs_on_other_cards_do_not_wait() {
+        let mut r = rig(Some("[pcm.inputs]\ninclude = [\"*\"]\n[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        r.sup.step(Ok(rack_on()), Instant::now());
+        let opened: Vec<String> = r.opens.log.lock().unwrap().iter().map(|o| o.1.clone()).collect();
+        assert_eq!(opened, ["pcm:Generic_1:0"], "the onboard input opens; the bluebox's waits for its output");
     }
 
     #[test]

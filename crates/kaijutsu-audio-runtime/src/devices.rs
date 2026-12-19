@@ -290,6 +290,33 @@ impl MidiExclude {
     }
 }
 
+/// The rate audiod asks of every device that offers it. Rack gear and USB
+/// interfaces commonly run natively at 48 kHz and resample anything else
+/// (the bluebox plays only 48 kHz WAV files and its 44.1 kHz USB audio
+/// aliased before firmware 1.5.2). Its 44.1 kHz full-duplex wedged capture on
+/// spaceghost, 2026-12-19.
+pub const PREFERRED_RATE: u32 = 48_000;
+
+/// Pick a stream config from what a device supports: [`PREFERRED_RATE`] when
+/// any range offers it, at the default config's channel count if possible,
+/// preferring f32 then i16 samples (the formats PCM capture decodes); else
+/// the device's default config.
+pub fn choose_config(
+    supported: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+    default: cpal::SupportedStreamConfig,
+) -> cpal::SupportedStreamConfig {
+    let format_rank = |f: cpal::SampleFormat| match f {
+        cpal::SampleFormat::F32 => 0,
+        cpal::SampleFormat::I16 => 1,
+        _ => 2,
+    };
+    supported.into_iter()
+        .filter(|range| range.min_sample_rate() <= PREFERRED_RATE && PREFERRED_RATE <= range.max_sample_rate())
+        .min_by_key(|range| (range.channels() != default.channels(), format_rank(range.sample_format())))
+        .and_then(|range| range.try_with_sample_rate(PREFERRED_RATE))
+        .unwrap_or(default)
+}
+
 /// Where cues sound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputTarget {
@@ -416,6 +443,27 @@ mod tests {
         assert!(DevicePolicy::parse("[pcm.input]\ninclude = [\"*\"]\n").is_err());
         assert!(DevicePolicy::parse("[pcm.inputs]\ninclde = [\"*\"]\n").is_err());
         assert_eq!(DevicePolicy::parse("").unwrap(), DevicePolicy::default());
+    }
+
+    fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Unknown, format)
+    }
+
+    #[test]
+    fn configs_prefer_48k_at_the_default_channel_count() {
+        use cpal::SampleFormat::{F32, I16, I32};
+        let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, I32);
+        // The bluebox through plughw: 1-32 channels, 4 kHz-768 kHz, every format.
+        let plug = [range(2, 4_000, 768_000, I32), range(2, 4_000, 768_000, I16), range(2, 4_000, 768_000, F32), range(1, 4_000, 768_000, F32)];
+        let chosen = choose_config(plug, default.clone());
+        assert_eq!((chosen.sample_rate(), chosen.channels(), chosen.sample_format()), (48_000, 2, F32));
+        // A device without 48 kHz keeps its default.
+        let only_44 = [range(2, 44_100, 44_100, F32)];
+        assert_eq!(choose_config(only_44, default.clone()), default);
+        // 48 kHz at another channel count beats no 48 kHz at all.
+        let mono_48 = [range(2, 44_100, 44_100, F32), range(1, 48_000, 48_000, I16)];
+        let chosen = choose_config(mono_48, default);
+        assert_eq!((chosen.sample_rate(), chosen.channels()), (48_000, 1));
     }
 
     #[test]

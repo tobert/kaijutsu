@@ -80,12 +80,29 @@ restart.
   stream, and is reopened with the same backoff. Cues that come due with no
   output open are dropped and counted. The DJ, MIDI and inputs keep running
   through any of this.
+- **Native config.** Inputs and outputs open at 48 kHz whenever the device
+  offers it, at the device's default channel count, with f32 samples
+  (`plughw` converts the sample format in ALSA, not the rate); otherwise at
+  the device's default config. Rack gear and USB interfaces commonly run at
+  48 kHz and resample anything else; the bluebox plays only 48 kHz files.
+  audiod stays close to the hardware; converting cue media belongs in the
+  kernel (see `docs/issues.md`).
+- **Playback before capture, per card.** When the chosen output is on the
+  same card as an input, the input opens only after the output is open,
+  and is closed before the output (re)opens: the scheduler waits until the
+  supervisor reports the card clear. Tested on the bluebox, 2026-12-19:
+  starting playback while capture ran wedged capture until a power cycle at
+  44.1 kHz and dropped the box off USB at 48 kHz; capture started during
+  playback, and playback stopping during capture, were fine. Inputs on
+  other cards are not held. The output state `waiting` means the card is
+  not clear yet, and such an input reports `waiting for output`.
 - **Inventory.** `kj audio devices` includes `devices`: the policy's source
   (`pending`, `default` or the config path) and any refusal, each device
   present with its key, driver, directions, input verdict (`included by
   'usb-audio'`, `excluded by 'hdmi'`, `not included`) and, when wanted,
-  `input_state` (`open`, `opening`, `retrying`) with attempts and the last
-  error, and `output` with `state` (`none`, `opening`, `open`, `retrying`),
+  `input_state` (`open`, `opening`, `retrying`, `waiting for output`) with
+  attempts and the last error, and `output` with `state` (`none`,
+  `waiting`, `opening`, `open`, `retrying`),
   `device`, `opens`, `attempts`, `error` and `dropped_cues`.
 
 ## PCM samples and clips

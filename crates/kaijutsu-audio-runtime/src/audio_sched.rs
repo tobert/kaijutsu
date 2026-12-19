@@ -87,12 +87,21 @@ impl AudioSchedulerHandle {
 pub(crate) struct OutputControl {
     desired: std::sync::Mutex<Option<OutputTarget>>,
     status: std::sync::Mutex<OutputStatus>,
+    /// The supervisor has closed every input on the wanted output's card.
+    /// Some USB interfaces fail when playback starts while their capture
+    /// runs (the bluebox wedges or drops off the bus), so a device output is
+    /// opened only once its card is clear. The scheduler resets this whenever
+    /// it drops a stream; the supervisor sets it after closing those inputs.
+    card_clear: AtomicBool,
+    /// Exactly what is open now, card index included.
+    open: std::sync::Mutex<Option<OutputTarget>>,
 }
 
 /// How the output stands, for inventory and logs.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct OutputStatus {
-    /// `none` (no preferred output present), `opening`, `open` or `retrying`.
+    /// `none` (no preferred output present), `waiting` (for the card's
+    /// inputs to close), `opening`, `open` or `retrying`.
     pub state: &'static str,
     /// The stable name of the output wanted now: `system` or `<card id>:<device>`.
     pub device: Option<String>,
@@ -114,12 +123,35 @@ impl Default for OutputStatus {
 
 impl OutputControl {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { desired: Default::default(), status: Default::default() })
+        Arc::new(Self { desired: Default::default(), status: Default::default(), card_clear: AtomicBool::new(false), open: Default::default() })
     }
 
     /// Ask for `target`. Asking for the output already wanted changes nothing.
     pub(crate) fn want(&self, target: Option<OutputTarget>) {
-        *self.desired.lock().expect("output control lock poisoned") = target;
+        let mut desired = self.desired.lock().expect("output control lock poisoned");
+        if *desired != target {
+            self.card_clear.store(false, AtomicOrdering::Release);
+            *desired = target;
+        }
+    }
+
+    /// The supervisor has closed the inputs on the wanted output's card.
+    pub(crate) fn set_card_clear(&self) {
+        self.card_clear.store(true, AtomicOrdering::Release);
+    }
+
+    pub(crate) fn card_clear(&self) -> bool {
+        self.card_clear.load(AtomicOrdering::Acquire)
+    }
+
+    /// `target` itself is open (same card index), so the inputs on its card
+    /// may open.
+    pub(crate) fn is_open(&self, target: &OutputTarget) -> bool {
+        self.open.lock().expect("output control lock poisoned").as_ref() == Some(target)
+    }
+
+    fn set_open(&self, target: Option<OutputTarget>) {
+        *self.open.lock().expect("output control lock poisoned") = target;
     }
 
     pub(crate) fn wanted(&self) -> Option<OutputTarget> {
@@ -128,6 +160,19 @@ impl OutputControl {
 
     pub(crate) fn status(&self) -> OutputStatus {
         self.status.lock().expect("output control lock poisoned").clone()
+    }
+
+    /// Stand in for the scheduler in supervisor tests.
+    #[cfg(test)]
+    pub(crate) fn mark_open_for_test(&self) {
+        self.set_state_for_test("open");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&self, state: &'static str) {
+        let device = self.wanted().map(|t| t.key());
+        self.set_open(if state == "open" { self.wanted() } else { None });
+        self.update(|s| { s.state = state; s.device = device; });
     }
 
     fn update(&self, f: impl FnOnce(&mut OutputStatus)) {
@@ -214,13 +259,22 @@ fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn Ou
         }
         OutputTarget::System => host.default_output_device().ok_or("no system audio output")?,
     };
-    let sink = DeviceSinkBuilder::from_device(device).map_err(|e| e.to_string())?
+    let mut builder = DeviceSinkBuilder::from_device(device.clone()).map_err(|e| e.to_string())?;
+    if let Ok(default) = device.default_output_config() {
+        let ranges = device.supported_output_configs().map(|r| r.collect::<Vec<_>>()).unwrap_or_default();
+        builder = builder.with_supported_config(&crate::devices::choose_config(ranges, default));
+    }
+    let sink = builder
         .with_error_callback(move |error| {
             // cpal calls this on every failed poll: count only, the owner logs.
             errors.tally.record(error);
             errors.failed.store(true, AtomicOrdering::Release);
         })
         .open_stream().map_err(|e| format!("cannot open audio output {}: {e}", target.key()))?;
+    // Closing is routine here (loss, retarget, shutdown) and logged by the
+    // scheduler; rodio's own drop notice goes to stderr.
+    let mut sink = sink;
+    sink.log_on_drop(false);
     Ok(Box::new(sink))
 }
 
@@ -470,10 +524,12 @@ impl Supervised {
         for player in live.drain(..) {
             player.stop();
         }
-        if let Some((_, errors, mut reporter)) = self.output.take()
-            && !errors.failed()
-        {
-            reporter.finish(Instant::now());
+        if let Some((_, errors, mut reporter)) = self.output.take() {
+            self.control.set_open(None);
+            if !errors.failed() { reporter.finish(Instant::now()); }
+            // The card's inputs may have reopened while this stream played:
+            // the next open waits for the supervisor to clear it again.
+            self.control.card_clear.store(false, AtomicOrdering::Release);
         }
         self.opened_at = None;
     }
@@ -541,6 +597,7 @@ impl Supervised {
                     tracing::info!(output = key, "audio output open");
                     let reporter = TallyReporter::new("audio output stream", errors.tally.clone());
                     self.output = Some((device, errors, reporter));
+                    self.control.set_open(self.target.clone());
                     self.opened_at = Some(now);
                     // `attempts` stays until the stream proves stable.
                     self.control.update(|s| { s.state = "open"; s.opens += 1; s.error = None; });
@@ -551,9 +608,17 @@ impl Supervised {
                 }
             }
         }
-        if self.output.is_none() && self.opening.is_none() && now >= self.retry_at
+        let card_ready = match &self.target {
+            Some(OutputTarget::Device(_)) => self.control.card_clear(),
+            _ => true,
+        };
+        if self.output.is_none() && self.opening.is_none() && now >= self.retry_at && !card_ready {
+            self.control.update(|s| s.state = "waiting");
+        }
+        if self.output.is_none() && self.opening.is_none() && now >= self.retry_at && card_ready
             && let Some(target) = self.target.clone()
         {
+            self.control.update(|s| if s.state == "waiting" { s.state = "opening" });
             let (tx, rx) = crossbeam_channel::bounded(1);
             let opener = self.opener.clone();
             let spawned = std::thread::Builder::new().name("kaijutsu-audio-open".into()).spawn(move || {
@@ -1141,6 +1206,8 @@ mod tests {
         let give_up = Instant::now() + Duration::from_secs(5);
         while !done(out) {
             assert!(Instant::now() < give_up, "supervision did not settle: {:?}", out.control.status());
+            // The supervisor's half: the card has no inputs open.
+            out.control.set_card_clear();
             out.step(Instant::now(), pending, &mut live, dropped);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1310,6 +1377,7 @@ mod tests {
         };
         let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
         let start = Instant::now();
+        control.set_card_clear();
         out.step(start, &mut pending, &mut Vec::new(), &mut dropped);
         assert!(out.opening.is_some());
         out.step(start + Duration::from_secs(1), &mut pending, &mut Vec::new(), &mut dropped);
@@ -1320,6 +1388,29 @@ mod tests {
         assert_eq!(status.state, "retrying");
         assert!(status.error.as_deref().is_some_and(|e| e.contains("did not open")), "{status:?}");
         release.store(true, AtomicOrdering::SeqCst);
+    }
+
+    #[test]
+    fn a_device_output_waits_until_its_card_is_clear() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        for _ in 0..3 { out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped); }
+        assert_eq!(fake.opens(), 0, "an input may still be capturing on this card");
+        assert_eq!(control.status().state, "waiting");
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        // A loss puts the card back to not-clear: the reopen waits again.
+        fake.fail_last();
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        out.retry_at = Instant::now();
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.opening.is_none() && out.output.is_none());
+        assert_eq!(control.status().state, "waiting");
+        // The system output shares no card with an input.
+        control.want(Some(OutputTarget::System));
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
     }
 
     #[test]
