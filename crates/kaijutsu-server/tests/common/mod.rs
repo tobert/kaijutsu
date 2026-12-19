@@ -372,6 +372,9 @@ pub async fn start_state_dir_server(state_dir: std::path::PathBuf) -> StateDirSe
             Some("state dir root"),
         )
         .expect("init root character for state dir");
+        // Typing into a context requires a `user` key; `init_root` leaves it `unknown`.
+        let fingerprint = root_key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        assert!(auth_db.set_key_role(&fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap());
         SshServerConfig::seed_ephemeral_performer(&kernel_db);
     }
     register_root_key(addr, Arc::new(root_key));

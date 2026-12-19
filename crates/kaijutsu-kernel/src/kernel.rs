@@ -1281,6 +1281,14 @@ impl Kernel {
         crate::runtime::console_assist::may_read_context(&self.kernel_db().lock(), ctx, as_)
     }
 
+    /// Whether the person behind `key` may type into `ctx`; see
+    /// [`crate::runtime::console_assist::may_input`].
+    pub fn may_input(
+        &self, ctx: kaijutsu_types::ContextId, key: &crate::runtime::console_assist::OwnerUserKey,
+    ) -> Result<(), crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
+    }
+
     pub fn kernel_db(&self) -> &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>> {
         &self.db
     }

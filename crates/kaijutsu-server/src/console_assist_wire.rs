@@ -10,7 +10,7 @@
 use kaijutsu_kernel::Kernel;
 use kaijutsu_kernel::kernel_db::{ConsoleRefusal, ProposalRunState};
 use kaijutsu_kernel::runtime::console_assist::{
-    AssistState, DecideError, DecideReceipt, HumanOrigin, OwnerUserKey, ProposalOp, ReadAs, ReadRefusal, ResultKind,
+    AssistState, DecideError, DecideReceipt, HumanOrigin, InputRefusal, OwnerUserKey, ProposalOp, ReadAs, ReadRefusal, ResultKind,
     StopReceipt,
 };
 use kaijutsu_types::{ContextId, PrincipalId};
@@ -102,6 +102,27 @@ impl Reader {
 /// The person behind this connection, if its key is a `user` key now.
 fn verified_user(conn: &ConnectionState) -> Result<PrincipalId, Refused> {
     Reader::of(conn).verified_user()
+}
+
+/// Gate a call that types into, prompts, runs a shell in or authors a block
+/// into `ctx`: the connection's key must be a `user` key of the person who
+/// owns `ctx` (the live root at the top of its senpai chain), as of this call.
+/// It runs before the capability check, which still runs after it. A refusal
+/// reads as a context that is not there.
+pub(crate) fn gate_input(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId) -> Result<(), InputRefusal> {
+    let principal = verified_user(conn).map_err(|_| InputRefusal)?;
+    kernel.may_input(ctx, &OwnerUserKey::from_verified_user_key(principal))
+}
+
+/// [`gate_input`]'s refusal as the structured refusal a result carries.
+pub(crate) fn input_refusal() -> kaijutsu_types::Refusal {
+    kaijutsu_types::Refusal {
+        kind: kaijutsu_types::RefusalKind::Denied,
+        reason: InputRefusal.to_string(),
+        subject: String::new(),
+        ask: None,
+        remedy: None,
+    }
 }
 
 /// Gate a call about `console`: a `user` key whose principal owns it.

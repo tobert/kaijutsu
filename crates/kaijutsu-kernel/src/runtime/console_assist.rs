@@ -219,6 +219,53 @@ pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(
     }
 }
 
+/// An input call was refused. Callers word it as they word a context that
+/// does not exist, so a refusal tells nothing about whether the context is
+/// there or who owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRefusal;
+
+impl std::fmt::Display for InputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("context not found")
+    }
+}
+
+impl std::error::Error for InputRefusal {}
+
+/// Whether the person behind `key` may type into `ctx`: edit or submit its
+/// draft, prompt it, run a shell in it or author a block into it.
+///
+/// Only the owner may, and the owner is the live root person at the top of
+/// the context's senpai chain ([`KernelDb::live_lineage_root`]). A senpai or
+/// lead connection does not type into a kohai's draft. An assist context and
+/// a copy of one take no input here at all: the assisted submit is their only
+/// way in. A lineage with no live root (a legacy model console, a retired
+/// root, a context that is not there) refuses, and so does anything that
+/// cannot be read: a missing ancestor, a senpai cycle, a database error. The
+/// answer comes from the tables on every call.
+///
+/// The capability checks (`facade:edit_input` and the rest) are a second
+/// layer the caller still runs.
+pub fn may_input(db: &KernelDb, ctx: ContextId, key: &OwnerUserKey) -> Result<(), InputRefusal> {
+    match db.console_private_owner(ctx) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(InputRefusal),
+        Err(error) => {
+            tracing::error!(%ctx, %error, "input gate: could not classify a context, refusing");
+            return Err(InputRefusal);
+        }
+    }
+    match db.live_lineage_root(ctx) {
+        Ok(Some(root)) if root == key.owner => Ok(()),
+        Ok(_) => Err(InputRefusal),
+        Err(error) => {
+            tracing::error!(%ctx, %error, "input gate: could not walk the lineage, refusing");
+            Err(InputRefusal)
+        }
+    }
+}
+
 /// One assisted submit's permission to start one turn: the assist context,
 /// its owner and the epoch [`submit`] opened. Turn startup compares all three
 /// with the stored assist row, so a stale, foreign or stopped admission

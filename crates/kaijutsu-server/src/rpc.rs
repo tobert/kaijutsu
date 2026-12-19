@@ -3153,6 +3153,10 @@ impl kernel::Server for KernelImpl {
             (conn.principal, conn.session_id)
         };
         trace_span.record("principal.id", user_principal_id.to_string());
+        // Only the owner's user key starts a turn in a context.
+        if let Err(refusal) = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id) {
+            return Promise::err(capnp::Error::failed(refusal.to_string()));
+        }
 
         Promise::from_future(
             async move {
@@ -3527,9 +3531,16 @@ impl kernel::Server for KernelImpl {
         let connection = self.connection.clone();
         let user_principal_id = self.connection.borrow().principal;
         trace_span.record("principal.id", user_principal_id.to_string());
+        // Only the owner's user key runs a shell in a context; the capability
+        // check below still runs after it.
+        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
 
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate (deny-by-default): humans (app) and agents
                 // (MCP) both reach shell execution through this RPC, so the
                 // allow-set is enforced here for everyone, keyed on the context
@@ -5149,8 +5160,15 @@ impl kernel::Server for KernelImpl {
         let kernel = self.kernel.clone();
         // Draft ownership always comes from the authenticated connection.
         let principal_id = self.connection.borrow().principal;
+        // Only the owner's user key types into a context; the capability check
+        // below still runs after it, and a refusal writes nothing.
+        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate — every client's compose typing (app,
                 // tui, ACP) reaches the draft through this RPC, so the
                 // allow-set is enforced here for everyone.
@@ -5251,9 +5269,17 @@ impl kernel::Server for KernelImpl {
         let kernel = self.kernel.clone();
         let connection = self.connection.clone();
         let user_principal_id = self.connection.borrow().principal;
+        // One owner gate in front of both branches (the model turn and the
+        // person-performed draft that runs as a shell), before any capability
+        // check and before the draft is read.
+        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
 
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate (deny-by-default): every client's Enter
                 // in compose reaches submit through this RPC.
                 if let Err(e) = kernel
@@ -5932,6 +5958,18 @@ impl kernel::Server for KernelImpl {
             PrincipalId::try_from_slice(pry!(p.get_principal_id()))
                 .ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))
         );
+
+        // A block's author is the connection's own principal, never one the
+        // request names, and only the owner's user key authors into a context.
+        // Both checks come before anything is written.
+        if principal_id != self.connection.borrow().principal {
+            results.get().set_error("authorBlock: principalId must be the connection's own principal".to_string());
+            return Promise::ok(());
+        }
+        if let Err(refusal) = crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id) {
+            results.get().set_error(refusal.to_string());
+            return Promise::ok(());
+        }
 
         let parent_id = if p.get_has_parent_id() {
             Some(pry!(parse_block_id_from_reader(&pry!(p.get_parent_id()))))

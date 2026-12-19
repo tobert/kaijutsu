@@ -134,7 +134,7 @@ fn appends_and_an_edit_reproduce_the_kernel_text() {
 
         let context_id = create_context(&kernel, "feed-stream").await.unwrap();
         kernel.join_context(context_id, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let block_id = author_empty_block(&kernel, context_id, principal).await;
         let key = block_id.to_key();
 
@@ -228,7 +228,7 @@ fn subscribing_before_the_snapshot_does_not_double_apply() {
 
         let context_id = create_context(&kernel, "feed-recovery").await.unwrap();
         kernel.join_context(context_id, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let block_id = author_empty_block(&kernel, context_id, principal).await;
         let key = block_id.to_key();
 
@@ -278,7 +278,7 @@ fn status_changes_arrive_on_the_same_feed_as_text() {
 
         let context_id = create_context(&kernel, "feed-status").await.unwrap();
         kernel.join_context(context_id, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let block_id = author_empty_block(&kernel, context_id, principal).await;
         let key = block_id.to_key();
 
@@ -324,7 +324,7 @@ fn a_feed_carries_only_its_own_context() {
         let watched = create_context(&kernel, "feed-watched").await.unwrap();
         let other = create_context(&kernel, "feed-other").await.unwrap();
         kernel.join_context(watched, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let watched_block = author_empty_block(&kernel, watched, principal).await;
         let other_block = author_empty_block(&kernel, other, principal).await;
 
@@ -394,7 +394,7 @@ fn a_released_feed_does_not_end_the_session_or_other_feeds() {
         let released = create_context(&kernel, "feed-released").await.unwrap();
         let kept = create_context(&kernel, "feed-kept").await.unwrap();
         kernel.join_context(kept, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let released_block = author_empty_block(&kernel, released, principal).await;
         let kept_block = author_empty_block(&kernel, kept, principal).await;
 
@@ -455,7 +455,7 @@ fn an_append_crosses_the_wire_as_a_suffix() {
 
         let context_id = create_context(&kernel, "feed-suffix").await.unwrap();
         kernel.join_context(context_id, "feed-test").await.unwrap();
-        let principal = PrincipalId::for_agent_session("feed-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         let block_id = author_empty_block(&kernel, context_id, principal).await;
         let key = block_id.to_key();
         kj(

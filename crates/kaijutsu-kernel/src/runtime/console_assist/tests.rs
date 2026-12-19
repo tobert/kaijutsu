@@ -1606,6 +1606,102 @@ mod read_gate {
         assert!(may_read_context(&db, copy, &ReadAs::KernelAssist(child)).is_err(), "nor its copy");
     }
 
+    /// A person's ordinary context: a stranger model performs it under the
+    /// owner's root console, so the owner is its lineage root.
+    fn owned_context(rig: &Rig, label: &str) -> ContextId {
+        crate::kj::test_helpers::register_rooted_context(&rig.d, Some(label), PrincipalId::new())
+    }
+
+    fn key_of(person: PrincipalId) -> OwnerUserKey {
+        OwnerUserKey::from_verified_user_key(person)
+    }
+
+    #[tokio::test]
+    async fn input_is_admitted_only_for_the_lineage_roots_key() {
+        let rig = Rig::new(vec![]).await;
+        let plain = owned_context(&rig, "plain-owned");
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(db.live_lineage_root(plain).unwrap(), Some(rig.owner), "the fixture's lineage root is the owner");
+        assert!(may_input(&db, plain, &key_of(rig.owner)).is_ok(), "the owner types into their own context");
+        assert!(may_input(&db, rig.console, &key_of(rig.owner)).is_ok(), "the owner types into their own console");
+        for ctx in [plain, rig.console] {
+            assert_eq!(may_input(&db, ctx, &key_of(PrincipalId::new())), Err(InputRefusal), "{ctx}: a stranger");
+        }
+    }
+
+    #[tokio::test]
+    async fn input_into_a_context_that_does_not_exist_is_refused_like_a_stranger() {
+        let rig = Rig::new(vec![]).await;
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(may_input(&db, ContextId::new(), &key_of(rig.owner)), Err(InputRefusal));
+    }
+
+    #[tokio::test]
+    async fn assist_contexts_and_their_copies_take_no_input_even_from_the_owner() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let db = rig.d.kernel_db().lock();
+        for private in [child, copy] {
+            assert_eq!(may_input(&db, private, &key_of(rig.owner)), Err(InputRefusal), "{private}: the owner");
+            assert_eq!(may_input(&db, private, &key_of(PrincipalId::new())), Err(InputRefusal), "{private}: a stranger");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lineage_rooted_at_a_model_console_fails_closed() {
+        let rig = Rig::new(vec![]).await;
+        // A legacy console: no senpai, performed by a character that is not a root.
+        let model = PrincipalId::new();
+        let legacy = register_context(&rig.d, Some("legacy-console"), None, model);
+        {
+            let db = rig.d.kernel_db().lock();
+            db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.assign_test_review(legacy, Some(model), None).unwrap();
+            assert_eq!(db.live_lineage_root(legacy).unwrap(), None, "the fixture has no live root");
+        }
+        let db = rig.d.kernel_db().lock();
+        for caller in [model, rig.owner] {
+            assert_eq!(may_input(&db, legacy, &key_of(caller)), Err(InputRefusal), "{caller}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_ancestor_or_a_senpai_cycle_fails_closed() {
+        let rig = Rig::new(vec![]).await;
+        let orphan = owned_context(&rig, "orphan");
+        let (a, b) = (owned_context(&rig, "loop-a"), owned_context(&rig, "loop-b"));
+        let mut db = rig.d.kernel_db().lock();
+        assert!(may_input(&db, orphan, &key_of(rig.owner)).is_ok(), "before the damage the owner types");
+        let conn = db.conn_for_test_mut();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let missing = ContextId::new();
+        conn.execute("UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
+            rusqlite::params![missing.as_bytes().to_vec(), orphan.as_bytes().to_vec()]).unwrap();
+        for (from, to) in [(a, b), (b, a)] {
+            conn.execute("UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
+                rusqlite::params![to.as_bytes().to_vec(), from.as_bytes().to_vec()]).unwrap();
+        }
+        assert!(db.live_lineage_root(orphan).is_err(), "the fixture's chain is broken, not merely rootless");
+        assert!(db.live_lineage_root(a).is_err(), "the fixture's chain loops");
+        for ctx in [orphan, a, b] {
+            assert_eq!(may_input(&db, ctx, &key_of(rig.owner)), Err(InputRefusal), "{ctx}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_error_refuses_input_even_for_the_owner() {
+        let rig = Rig::new(vec![]).await;
+        let plain = owned_context(&rig, "plain-owned");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        assert_eq!(may_input(&db, plain, &key_of(rig.owner)), Err(InputRefusal));
+    }
+
     #[tokio::test]
     async fn db_error_fails_closed() {
         use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};

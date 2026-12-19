@@ -1072,3 +1072,379 @@ fn the_owner_submits_to_a_collaborator_made_by_allow_once_with_no_grant() {
         );
     });
 }
+
+/// Who may type into a context. The owner is the live root person at the top
+/// of the context's senpai chain, and only that person's `user` key, re-read
+/// from `auth.db` on every call, edits, submits, prompts or runs a shell
+/// there. A refusal reads as a context that does not exist, and it comes
+/// before anything is written.
+mod input_authority {
+    use super::*;
+    use kaijutsu_client::RpcError;
+    use kaijutsu_types::{BlockSnapshot, Status};
+
+    impl Rig {
+        /// Let the ephemeral performer run the scripted mock model, so a
+        /// context made as it can take a turn.
+        fn performer_runs_the_mock(&self) {
+            let db = self.kernel.kernel_db.lock();
+            let backend = db.upsert_backend(&BackendRow {
+                backend_id: BackendId::new(), name: "mock".into(), kind: "mock".into(), base_url: None,
+                api_key_env: None, api_key_file: None, key_optional: true, request_timeout_secs: None,
+                idle_timeout_secs: None, max_concurrent: None, created_at: 0, created_by: PrincipalId::system(),
+            }).unwrap();
+            let performer = db.get_character_by_name(common::PERFORMER).unwrap().expect("the ephemeral performer");
+            db.set_character_model(&CharacterModelRow {
+                principal_id: performer.principal_id, backend_id: backend.backend_id, model: "mock-model".into(),
+                max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
+                thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
+                replay_phase: None,
+            }).unwrap();
+        }
+
+        /// An ordinary model-performed context under amy's console, made by amy.
+        async fn ordinary(&self, owner: &KernelHandle, label: &str) -> ContextId {
+            self.performer_runs_the_mock();
+            let ctx = common::create_context(owner, label).await.expect("create the context");
+            owner.join_context(ctx, "owner-seat").await.unwrap();
+            ctx
+        }
+
+        fn blocks_of(&self, ctx: ContextId) -> Vec<BlockSnapshot> {
+            // A context row made straight in the database has no block document yet.
+            self.kernel.kernel.blocks().block_snapshots(ctx).unwrap_or_default()
+        }
+
+        /// What a refused call must leave alone: every block, and every turn.
+        fn state_of(&self, ctx: ContextId) -> (Vec<(Role, Status, String)>, usize) {
+            let blocks = self.blocks_of(ctx).into_iter().map(|b| (b.role, b.status, b.content)).collect();
+            (blocks, self.kernel.kernel_db.lock().list_turns(ctx, 100).unwrap().len())
+        }
+
+        fn bob_principal(&self) -> PrincipalId {
+            self.auth().role_for(&self.fingerprints["bob"]).unwrap().unwrap().0
+        }
+    }
+
+    /// The message a refused caller sees.
+    fn said<T: std::fmt::Debug>(result: Result<T, RpcError>) -> String {
+        match result {
+            Ok(done) => panic!("expected a refusal, the kernel did it: {done:?}"),
+            Err(RpcError::Refused(refusal)) => format!("{:?}|{}|{}|{:?}", refusal.kind, refusal.reason, refusal.subject, refusal.remedy),
+            Err(other) => other.to_string(),
+        }
+    }
+
+    fn has_user_block(blocks: &[BlockSnapshot], text: &str) -> bool {
+        blocks.iter().any(|b| b.role == Role::User && b.status != Status::Draft && b.content == text)
+    }
+
+    #[test]
+    fn other_principal_user_key_cannot_edit_or_submit() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            amy.edit_input(ctx, 0, "mine", 0).await.expect("the owner types");
+            let before = rig.state_of(ctx);
+
+            let bob = rig.session("bob").await;
+            assert!(bob.edit_input(ctx, 0, "forged", 0).await.is_err(), "a stranger's edit must be refused");
+            assert!(bob.submit_input(ctx, false).await.is_err(), "a stranger's submit must be refused");
+            rig.settle(ctx).await;
+
+            assert_eq!(rig.state_of(ctx), before, "a refused call wrote a draft or a user block, or started a turn");
+            assert_eq!(amy.get_input_state(ctx).await.unwrap().content, "mine", "the owner's draft was touched");
+        });
+    }
+
+    #[test]
+    fn owner_unknown_key_refused() {
+        run_local(|| async { owner_without_a_user_key_is_refused("unknown").await });
+    }
+
+    #[test]
+    fn owner_specialized_mcp_key_refused() {
+        run_local(|| async { owner_without_a_user_key_is_refused("mcp").await });
+    }
+
+    /// The key is amy's principal's, so it shares her draft: a submit that got
+    /// through would send what she typed.
+    async fn owner_without_a_user_key_is_refused(who: &'static str) {
+        let rig = Rig::new(vec![text_reply("ran"), text_reply("ran")]).await;
+        let amy = rig.session("user").await;
+        let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+        amy.edit_input(ctx, 0, "mine", 0).await.unwrap();
+        let before = rig.state_of(ctx);
+
+        let key = rig.session(who).await;
+        assert!(key.edit_input(ctx, 4, " more", 0).await.is_err(), "{who}: edit");
+        assert!(key.submit_input(ctx, false).await.is_err(), "{who}: submit");
+        assert!(key.prompt("sneaky", ctx).await.is_err(), "{who}: prompt");
+        rig.settle(ctx).await;
+        assert_eq!(rig.state_of(ctx), before, "{who}: a refused call changed the context");
+    }
+
+    #[test]
+    fn owner_user_key_allowed() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("first reply"), text_reply("second reply")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+
+            amy.edit_input(ctx, 0, "typed", 0).await.expect("the owner's user key types");
+            amy.submit_input(ctx, false).await.expect("the owner's user key submits");
+            rig.settle(ctx).await;
+            let blocks = rig.blocks_of(ctx);
+            assert!(has_user_block(&blocks, "typed"), "{blocks:?}");
+            assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("first reply")), "the scripted model answered: {blocks:?}");
+
+            amy.prompt("prompted", ctx).await.expect("the owner's user key prompts");
+            rig.settle(ctx).await;
+            let blocks = rig.blocks_of(ctx);
+            assert!(has_user_block(&blocks, "prompted"), "{blocks:?}");
+            assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("second reply")), "{blocks:?}");
+        });
+    }
+
+    #[test]
+    fn prompt_other_principal_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let before = rig.state_of(ctx);
+            let bob = rig.session("bob").await;
+            assert!(bob.prompt("hijack", ctx).await.is_err());
+            rig.settle(ctx).await;
+            assert_eq!(rig.state_of(ctx), before, "a stranger's prompt wrote a block or started a turn");
+        });
+    }
+
+    #[test]
+    fn shell_execute_other_principal_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let before = rig.state_of(ctx);
+            let bob = rig.session("bob").await;
+            assert!(bob.shell_execute("echo stranger", ctx, false).await.is_err());
+            for who in ["unknown", "mcp"] {
+                let key = rig.session(who).await;
+                assert!(key.shell_execute("echo keyless", ctx, false).await.is_err(), "{who}");
+            }
+            assert_eq!(rig.state_of(ctx), before, "a refused shell_execute wrote a command block");
+        });
+    }
+
+    #[test]
+    fn shell_execute_owner_user_key_allowed() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let (_, output, status) = common::shell_exec_wait(&amy, "echo from-the-owner", ctx).await;
+            assert_eq!(status, Status::Done);
+            assert!(output.contains("from-the-owner"), "{output}");
+        });
+    }
+
+    #[test]
+    fn person_performed_console_draft_shell_branch_refuses_stranger() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let before = rig.state_of(rig.console);
+            let bob = rig.session("bob").await;
+            // The console is performed by a person, so a submitted draft runs as a shell command.
+            assert!(bob.edit_input(rig.console, 0, "echo stolen", 0).await.is_err());
+            assert!(bob.submit_input(rig.console, false).await.is_err());
+            assert!(bob.submit_input(rig.console, true).await.is_err());
+            assert_eq!(rig.state_of(rig.console), before, "a stranger's input reached amy's console");
+        });
+    }
+
+    #[test]
+    fn author_block_principal_must_be_connection() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let before = rig.state_of(ctx);
+            for forged in [rig.bob_principal(), PrincipalId::new(), PrincipalId::system()] {
+                let said = amy.author_block(&kaijutsu_client::AuthorBlock::text(ctx, forged, Role::User, "forged")).await;
+                assert!(said.is_err(), "authoring as {forged} was accepted");
+            }
+            assert_eq!(rig.state_of(ctx), before, "a forged author wrote a block");
+            amy.author_block(&kaijutsu_client::AuthorBlock::text(ctx, rig.amy, Role::User, "honest")).await
+                .expect("the connection's own principal may author");
+            assert!(has_user_block(&rig.blocks_of(ctx), "honest"));
+        });
+    }
+
+    #[test]
+    fn author_block_other_principals_context_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let before = rig.state_of(ctx);
+            let bob = rig.session("bob").await;
+            let bob_self = rig.bob_principal();
+            assert!(bob.author_block(&kaijutsu_client::AuthorBlock::text(ctx, bob_self, Role::User, "intrusion")).await.is_err());
+            assert_eq!(rig.state_of(ctx), before);
+        });
+    }
+
+    #[test]
+    fn legacy_model_root_lineage_fails_closed() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let bob = rig.bob_principal();
+            // A console that a model character plays, with no senpai and no root above it.
+            let legacy = ContextId::new();
+            {
+                let db = rig.kernel.kernel_db.lock();
+                let workspace = db.get_or_create_default_workspace(bob).unwrap();
+                db.insert_context_with_document(
+                    &ContextRow {
+                        context_id: legacy, label: Some("legacy-console".into()), system_prompt: None,
+                        context_state: ContextState::Live, created_at: now_millis() as i64,
+                        created_by: bob, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
+                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                        demoted_at: None, paused_at: None, origin_host: None, performer: None,
+                        senpai_ctx: None, persona: None, board_id: None,
+                    },
+                    workspace,
+                ).unwrap();
+                db.write_context_character(legacy, bob, None, None).unwrap();
+            }
+            let before = rig.state_of(legacy);
+            for who in ["user", "bob"] {
+                let key = rig.session(who).await;
+                assert!(key.edit_input(legacy, 0, "typed", 0).await.is_err(), "{who}: edit");
+                assert!(key.submit_input(legacy, false).await.is_err(), "{who}: submit");
+                assert!(key.prompt("typed", legacy).await.is_err(), "{who}: prompt");
+                assert!(key.shell_execute("echo typed", legacy, false).await.is_err(), "{who}: shell");
+            }
+            assert_eq!(rig.state_of(legacy), before);
+        });
+    }
+
+    #[test]
+    fn demoted_key_refused_next_call() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            amy.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
+            let before = rig.state_of(ctx);
+            rig.set_role("user", KeyRole::Unknown);
+            assert!(amy.edit_input(ctx, 4, " more", 0).await.is_err(), "the demotion must take effect on the open session");
+            assert!(amy.submit_input(ctx, false).await.is_err());
+            assert!(amy.prompt("late", ctx).await.is_err());
+            rig.settle(ctx).await;
+            assert_eq!(rig.state_of(ctx), before);
+        });
+    }
+
+    #[test]
+    fn rebound_key_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            amy.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
+            let before = rig.state_of(ctx);
+            rig.auth().rebind_key_with_role(rig.bob_principal(), rig.keys["user"].public_key(), Some("moved"), KeyRole::User).unwrap();
+            assert!(amy.edit_input(ctx, 4, " more", 0).await.is_err(), "the rebound key still types for its old owner");
+            assert!(amy.submit_input(ctx, false).await.is_err());
+            rig.settle(ctx).await;
+            assert_eq!(rig.state_of(ctx), before);
+        });
+    }
+
+    #[test]
+    fn collaborator_other_principal_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("never")]).await;
+            let owner = rig.session("user").await;
+            let created = rig.allow_once_collaborator(&owner).await;
+            let before = rig.state_of(created);
+            let bob = rig.session("bob").await;
+            assert!(bob.edit_input(created, 0, "hello", 0).await.is_err());
+            assert!(bob.submit_input(created, false).await.is_err());
+            assert!(bob.prompt("hello", created).await.is_err());
+            rig.await_turn_end(created).await;
+            assert_eq!(rig.state_of(created), before);
+        });
+    }
+
+    #[test]
+    fn assist_child_input_refused_for_all() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("never")]).await;
+            let assist = rig.configure_assist();
+            let before = rig.state_of(assist);
+            for who in ["user", "bob"] {
+                let key = rig.session(who).await;
+                let principal = rig.auth().role_for(&rig.fingerprints[who]).unwrap().unwrap().0;
+                assert!(key.edit_input(assist, 0, "typed", 0).await.is_err(), "{who}: edit");
+                assert!(key.submit_input(assist, false).await.is_err(), "{who}: submit");
+                assert!(key.prompt("typed", assist).await.is_err(), "{who}: prompt");
+                assert!(key.shell_execute("echo typed", assist, false).await.is_err(), "{who}: shell");
+                let authored = key.author_block(&kaijutsu_client::AuthorBlock::text(assist, principal, Role::User, "typed")).await;
+                assert!(authored.is_err(), "{who}: author_block");
+            }
+            rig.settle(assist).await;
+            assert_eq!(rig.state_of(assist), before, "input reached the assist");
+        });
+    }
+
+    #[test]
+    fn capability_still_checked() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let revoke = ["binding", "revoke", "facade:submit_input", &ctx.to_string()].map(String::from).to_vec();
+            let result = amy.execute_kj_quiet(rig.console, &revoke).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            amy.edit_input(ctx, 0, "typed", 0).await.expect("the edit facade is still bound");
+            let before = rig.state_of(ctx);
+            match amy.submit_input(ctx, false).await {
+                Err(RpcError::Refused(refusal)) => assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::FacadeDenied, "{refusal:?}"),
+                other => panic!("the owner's user key does not lift the capability check: {other:?}"),
+            }
+            assert_eq!(rig.state_of(ctx), before, "a capability refusal consumed the draft");
+        });
+    }
+
+    /// A caller who may not type there is told what it would be told about a
+    /// context that is not there, on every path.
+    #[test]
+    fn refusal_wording_matches_not_found() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("ran")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let missing = ContextId::new();
+            let bob = rig.session("bob").await;
+            let unknown = rig.session("unknown").await;
+            let bob_self = rig.bob_principal();
+            for (who, caller) in [("bob", &bob), ("unknown key", &unknown)] {
+                let principal = if who == "bob" { bob_self } else { rig.amy };
+                let word = |c: ContextId| async move { c };
+                let (real, none) = (word(ctx).await, word(missing).await);
+                assert_eq!(said(caller.edit_input(real, 0, "x", 0).await), said(caller.edit_input(none, 0, "x", 0).await), "{who}: edit_input");
+                assert_eq!(said(caller.submit_input(real, false).await), said(caller.submit_input(none, false).await), "{who}: submit_input");
+                assert_eq!(said(caller.prompt("x", real).await), said(caller.prompt("x", none).await), "{who}: prompt");
+                assert_eq!(said(caller.shell_execute("echo x", real, false).await), said(caller.shell_execute("echo x", none, false).await), "{who}: shell_execute");
+                let author = |c: ContextId| kaijutsu_client::AuthorBlock::text(c, principal, Role::User, "x");
+                assert_eq!(said(caller.author_block(&author(real)).await), said(caller.author_block(&author(none)).await), "{who}: author_block");
+            }
+            // And the words are the not-found words.
+            assert!(said(bob.prompt("x", ctx).await).contains("context not found"));
+        });
+    }
+}
