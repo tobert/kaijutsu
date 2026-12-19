@@ -1812,9 +1812,58 @@ mod held_privacy {
             blocks.insert_held_drift_block_as(rig.console, blocks.last_block_id(rig.console).as_ref(), text, source, None, DriftKind::Push, sender).unwrap()
         };
         let (pending, rejected, released) = (held(PENDING), held(REJECTED), held(RELEASED));
+        open_ask(rig, &pending, source, PENDING, None);
+        open_ask(rig, &rejected, source, REJECTED, Some(false));
+        open_ask(rig, &released, source, RELEASED, Some(true));
         blocks.settle_held_drift(rig.console, &rejected, false).unwrap();
         blocks.settle_held_drift(rig.console, &released, true).unwrap();
         Held { source, pending, rejected, released }
+    }
+
+    /// The drift ask a delivery records for a held block, answered as given:
+    /// `Some(true)` allows, `Some(false)` denies, `None` leaves it open.
+    /// Returns its request id.
+    fn open_ask(rig: &Rig, block: &BlockId, source: ContextId, body: &str, answer: Option<bool>) -> String {
+        use approval_ledger::types::{NewAsk, NewOption, Origin};
+        let db = rig.d.kernel_db().lock();
+        let sender = PrincipalId::new();
+        let ask = NewAsk {
+            context_id: rig.console.as_bytes().to_vec(),
+            actor_id: sender.as_bytes().to_vec(),
+            reviewer_id: rig.owner.as_bytes().to_vec(),
+            principal_id: sender.as_bytes().to_vec(),
+            origin: Origin::Drift,
+            instance: Some("builtin.kj".into()),
+            tool: Some("drift".into()),
+            hook_id: None,
+            description: format!("push drift from {source}:\n{body}"),
+            statements: vec![],
+            authorized_label: None,
+            rc_run_id: None,
+            expires_at: None,
+            options: vec![
+                NewOption { option_id: "allow_once".into(), label: "Release to the model".into(), kind: "allow_once".into() },
+                NewOption { option_id: "deny".into(), label: "Dismiss".into(), kind: "deny".into() },
+            ],
+            signals: vec![],
+            cwd: None,
+            exec_source: None,
+            exec_stdin: None,
+            continuation_epoch: None,
+            env: vec![],
+        };
+        let request = db.create_approval_ask_recorded(&ask, false, |conn, request| {
+            crate::kernel_db::record_approval_drift_block(conn, request, block)
+        }).unwrap();
+        if let Some(allow) = answer {
+            let owner = rig.owner.as_bytes().to_vec();
+            approval_ledger::decide::decide(db.conn_for_ledger(), &request, approval_ledger::decide::DecideInput {
+                allow,
+                decided_by: Some(approval_ledger::decide::Answerer { principal: &owner, context: None }),
+                ..Default::default()
+            }).unwrap();
+        }
+        request
     }
 
     fn snapshot(rig: &Rig, id: &BlockId) -> kaijutsu_types::BlockSnapshot {
@@ -1924,10 +1973,10 @@ mod held_privacy {
         }
     }
 
-    /// A rejected drift cannot be put back in view by including it again, and a
-    /// pending one still cannot; a released one is curated as before.
+    /// A dismissed drift cannot be put back in view by including it again, and a
+    /// pending one still cannot.
     #[tokio::test]
-    async fn a_rejected_drift_cannot_be_included_again() {
+    async fn a_dismissed_drift_cannot_be_included_again() {
         let rig = Rig::new(vec![]).await;
         let held = plant(&rig);
         let blocks = rig.kernel().blocks();
@@ -1935,11 +1984,217 @@ mod held_privacy {
             assert!(blocks.set_excluded(rig.console, id, false).is_err(), "{id:?}");
             assert!(snapshot(&rig, id).excluded);
         }
-        // A released drift is as ordinary as before. (Excluding it afterwards
-        // makes it look like a rejected one, which then stays excluded: the
-        // two share a state.)
+    }
+
+    /// A released drift an owner later excludes with `kj stage exclude` is
+    /// ordinary curation: every reader sees it as before, and including it
+    /// again works. Its ask was allowed, which is what tells it from a
+    /// dismissed drift.
+    #[tokio::test]
+    async fn a_released_drift_later_excluded_stays_ordinary_and_can_be_included_again() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let blocks = rig.kernel().blocks();
+        blocks.set_excluded(rig.console, &held.released, true).unwrap();
+        let block = snapshot(&rig, &held.released);
+        assert!(block.excluded && block.status == Status::Done);
+        {
+            let db = rig.d.kernel_db().lock();
+            assert!(!is_held_private(Some(&db), rig.console, &block), "a curated release is ordinary");
+            for as_ in [&owner_key(&rig), &ReadAs::Other, &ReadAs::DelegatedGuardian] {
+                assert!(may_read_held(&db, rig.console, &block, as_));
+            }
+        }
+        let read = blocks.non_draft_snapshots(rig.console).unwrap();
+        assert!(read.iter().any(|b| b.id == held.released && b.content == RELEASED), "{read:?}");
         blocks.set_excluded(rig.console, &held.released, false).unwrap();
         assert!(!snapshot(&rig, &held.released).excluded);
+        // The dismissed one beside it still refuses.
+        assert!(blocks.set_excluded(rig.console, &held.rejected, false).is_err());
+    }
+
+    /// Both outcomes keep their classification after the kernel restarts: the
+    /// documents are loaded again from the database and the answer comes from
+    /// the ledger's rows, not from anything held in memory.
+    #[tokio::test]
+    async fn both_outcomes_survive_a_restart() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        rig.kernel().blocks().set_excluded(rig.console, &held.released, true).unwrap();
+        let reloaded = crate::block_store::BlockStore::with_db(
+            rig.d.kernel_db().clone(), Default::default(), PrincipalId::system());
+        reloaded.load_from_db().unwrap();
+        let read = reloaded.non_draft_snapshots(rig.console).unwrap();
+        let text: String = read.iter().map(|b| b.content.as_str()).collect::<Vec<_>>().join("|");
+        assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{text}");
+        assert!(text.contains(RELEASED), "the curated release is ordinary after a restart: {text}");
+        assert!(reloaded.set_excluded(rig.console, &held.rejected, false).is_err(), "the dismissal still refuses");
+        reloaded.set_excluded(rig.console, &held.released, false).unwrap();
+    }
+
+    /// A row settled before the ask was recorded with its block (or whose ask
+    /// ended any way but allowed) has no history that proves a release, so it
+    /// stays private.
+    #[tokio::test]
+    async fn a_legacy_row_stays_private() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let blocks = rig.kernel().blocks();
+        let mut legacy = Vec::new();
+        for text in ["LEGACY-NO-ASK", "LEGACY-ABANDONED"] {
+            let id = blocks.insert_held_drift_block_as(rig.console, blocks.last_block_id(rig.console).as_ref(), text, held.source, None, DriftKind::Push, PrincipalId::new()).unwrap();
+            legacy.push((text, id));
+        }
+        // The second has an ask that ended without an answer.
+        let request = open_ask(&rig, &legacy[1].1, held.source, "LEGACY-ABANDONED", None);
+        approval_ledger::decide::abandon(rig.d.kernel_db().lock().conn_for_ledger(), &request, Some("shutdown")).unwrap();
+        for (_, id) in &legacy {
+            // Settled as a release, as an older kernel did it: Done, included, then curated away.
+            blocks.settle_held_drift(rig.console, id, true).unwrap();
+            blocks.set_excluded(rig.console, id, true).unwrap();
+        }
+        let db = rig.d.kernel_db().lock();
+        for (text, id) in &legacy {
+            let block = snapshot(&rig, id);
+            assert!(is_held_private(Some(&db), rig.console, &block), "{text}");
+            assert!(!may_read_held(&db, rig.console, &block, &ReadAs::Other), "{text}");
+            assert!(may_read_held(&db, rig.console, &block, &owner_key(&rig)), "{text}: the owner still reads it");
+        }
+        drop(db);
+        assert!(blocks.set_excluded(rig.console, &legacy[0].1, false).is_err());
+        let read = blocks.non_draft_snapshots(rig.console).unwrap();
+        assert!(read.iter().all(|b| !b.content.starts_with("LEGACY")));
+    }
+
+    /// An unreadable ledger withholds rather than guessing a release.
+    #[tokio::test]
+    async fn an_unreadable_ledger_withholds_a_curated_drift() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        rig.kernel().blocks().set_excluded(rig.console, &held.released, true).unwrap();
+        let block = snapshot(&rig, &held.released);
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE approval_drift_blocks RENAME TO approval_drift_blocks_gone").unwrap();
+        assert!(is_held_private(Some(&db), rig.console, &block));
+    }
+
+    /// `kj` holds no key, so it never shows a held body, even to the owner; it
+    /// says where the body can be read instead.
+    #[tokio::test]
+    async fn kj_says_where_a_held_body_can_be_read_and_shows_none() {
+        use crate::runtime::console_assist::HELD_KJ_NOTE;
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let owner = caller_with_context(rig.console);
+        let mut said = String::new();
+        for id in [&held.pending, &held.rejected] {
+            for verb in ["read", "inspect", "cat"] {
+                let result = rig.d.dispatch(&[s("block"), s(verb), id.to_key()], &owner).await;
+                assert!(!result.is_ok(), "kj block {verb} read a held block: {}", result.message());
+                assert!(result.message().contains(HELD_KJ_NOTE), "{verb}: {}", result.message());
+                said += result.message();
+            }
+            let short = crate::kj::block::short_key(id);
+            let result = rig.d.dispatch(&[s("block"), s("read"), short, s("-c"), rig.console.to_hex()], &owner).await;
+            assert!(result.message().contains(HELD_KJ_NOTE), "short id: {}", result.message());
+            said += result.message();
+        }
+        for argv in [
+            vec![s("ledger"), s("list"), s("--status"), s("denied")],
+            vec![s("ledger"), s("list")],
+            vec![s("block"), s("list"), s("-c"), rig.console.to_hex()],
+        ] {
+            said += rig.d.dispatch(&argv, &owner).await.message();
+        }
+        let pending_ask = rig.d.kernel_db().lock().approval_for_drift_block(&held.pending).unwrap().unwrap();
+        let rejected_ask = rig.d.kernel_db().lock().approval_for_drift_block(&held.rejected).unwrap().unwrap();
+        for ask in [&pending_ask, &rejected_ask] {
+            let shown = rig.d.dispatch(&[s("ledger"), s("show"), ask.clone()], &owner).await;
+            assert!(shown.message().contains("held for its person's review; open it in the TUI or app with your user key"), "{}", shown.message());
+            said += shown.message();
+        }
+        assert!(!said.contains(PENDING) && !said.contains(REJECTED), "{said}");
+        // A released body is ordinary: read, not described.
+        let read = rig.d.dispatch(&[s("block"), s("read"), held.released.to_key()], &owner).await;
+        assert!(read.is_ok() && read.message().contains(RELEASED), "{}", read.message());
+    }
+
+    /// Nothing appends to or edits a held or dismissed drift: the change would
+    /// publish text to a feed the body is withheld from. The store refuses
+    /// every path, kj and the model tool included, and a released drift is
+    /// edited as before.
+    #[tokio::test]
+    async fn a_held_drift_takes_no_text_edit() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let blocks = rig.kernel().blocks();
+        let mut events = rig.kernel().block_flows().subscribe("block.*");
+        let owner = caller_with_context(rig.console);
+        for id in [&held.pending, &held.rejected] {
+            let before = snapshot(&rig, id).content;
+            assert!(blocks.append_text(rig.console, id, "SUFFIX-1").is_err(), "{id:?}: append");
+            assert!(blocks.edit_text(rig.console, id, 0, "SUFFIX-2", 0).is_err(), "{id:?}: edit");
+            assert!(blocks.replace_text_as(rig.console, id, "SUFFIX-3", None).is_err(), "{id:?}: replace");
+            let result = rig.d.dispatch(&[s("block"), s("append"), id.to_key(), s("SUFFIX-4")], &owner).await;
+            assert!(!result.is_ok(), "kj block append: {}", result.message());
+            assert_eq!(snapshot(&rig, id).content, before, "{id:?} changed");
+        }
+        while let Some(event) = events.try_recv() {
+            assert!(!format!("{:?}", event.payload).contains("SUFFIX"), "an edit was published: {event:?}");
+        }
+        blocks.append_text(rig.console, &held.released, " more").unwrap();
+        assert_eq!(snapshot(&rig, &held.released).content, format!("{RELEASED} more"));
+    }
+
+    /// A transcript that leaves the kernel, such as a council judge's, carries
+    /// no pending or dismissed body, and the released one as before.
+    #[tokio::test]
+    async fn an_outbound_transcript_carries_no_held_body() {
+        let rig = Rig::new(vec![]).await;
+        plant(&rig);
+        let blocks = rig.kernel().blocks().block_snapshots_without_held(rig.console).unwrap();
+        let text: String = blocks.iter().map(|b| b.content.as_str()).collect::<Vec<_>>().join("|");
+        assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{text}");
+        assert!(text.contains(RELEASED), "{text}");
+    }
+
+    /// The semantic index reads a context through the block source it is
+    /// given, which is the non-draft read: no held or dismissed body is ever
+    /// embedded, so no search result, neighbour or synthesized preview can
+    /// derive from one. The embedder here records every text it is handed.
+    #[tokio::test]
+    async fn the_semantic_index_never_embeds_a_held_body() {
+        use async_trait::async_trait;
+        use kaijutsu_index::{BlockSource, Embedder, EmbeddingPurpose, IndexConfig, IndexError, SemanticIndex};
+        struct Recording(Arc<parking_lot::Mutex<Vec<String>>>);
+        #[async_trait]
+        impl Embedder for Recording {
+            fn model_name(&self) -> &str { "recording" }
+            fn revision(&self) -> &str { "1" }
+            fn dimensions(&self) -> usize { 4 }
+            async fn embed_batch(&self, texts: &[&str], _purpose: EmbeddingPurpose) -> Result<Vec<Vec<f32>>, IndexError> {
+                self.0.lock().extend(texts.iter().map(|text| text.to_string()));
+                Ok(texts.iter().map(|_| vec![0.5, 0.5, 0.5, 0.5]).collect())
+            }
+        }
+        let rig = Rig::new(vec![]).await;
+        plant(&rig);
+        let embedded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let source = Arc::new(crate::runtime::synthesis::BlockStoreSource(rig.kernel().blocks().clone()));
+        let blocks = source.block_snapshots(rig.console).unwrap();
+        // The synthesis behind previews, gists and keywords reads drift blocks;
+        // the index proper reads only text.
+        let synthesis = crate::runtime::synthesis::run_synthesis(rig.console, Arc::new(Recording(embedded.clone())), source.clone()).await;
+        let seen = embedded.lock().join("|");
+        assert!(seen.contains(RELEASED), "synthesis embeds ordinary drifts: {seen:?} ({synthesis:?})");
+        assert!(!seen.contains(PENDING) && !seen.contains(REJECTED), "a held body was embedded: {seen:?}");
+        assert!(!format!("{synthesis:?}").contains(PENDING) && !format!("{synthesis:?}").contains(REJECTED));
+        let dir = tempfile::tempdir().unwrap();
+        let index = SemanticIndex::new(IndexConfig::new(4, 16 * 1024, dir.path()), Box::new(Recording(embedded.clone()))).unwrap();
+        index.index_context(rig.console, &blocks).await.unwrap();
+        assert!(!embedded.lock().join("|").contains(PENDING));
+        let found = index.search("anything", 10).await.unwrap();
+        assert!(!format!("{found:?}").contains(PENDING));
     }
 
     /// No request to a model carries a pending or a rejected body.

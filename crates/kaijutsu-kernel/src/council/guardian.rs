@@ -536,7 +536,7 @@ pub(crate) async fn evidence(
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
     let blocks = kernel
         .blocks()
-        .block_snapshots(context)
+        .block_snapshots_without_held(context)
         .map_err(|e| format!("the {noun} could not read the context's transcript: {e}"))?;
     let (performer, senpai, names) = {
         let db = kernel.kernel_db().lock();

@@ -1954,3 +1954,91 @@ async fn a_removed_entry_returns_to_a_successor_only_from_the_file_body() {
     assert!(db.binding_basis(successor).unwrap().contains(&Capability::Drift));
     assert!(!db.get_context_binding(f.seat).unwrap().unwrap().allows(&Capability::Drift), "the predecessor stays pruned");
 }
+
+/// A drift held for its person's review, or one the person dismissed, never
+/// reaches a rotation's summary prompt or its successor: the body is private to
+/// the owner's user key, which a rotation does not hold.
+async fn held_drifts_stay_out_of_a_rotation_body() {
+    use kaijutsu_types::{BlockKind, DriftKind};
+    const PENDING: &str = "ROT-PENDING-BODY";
+    const DISMISSED: &str = "ROT-DISMISSED-BODY";
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 5);
+    let store = f.d.block_store();
+    let source = register_context(&f.d, Some("sender"), None, f.coder);
+    // A held drift early in the story and a dismissed one beside it, both before the kept turns.
+    let after = store.block_snapshots(f.seat).unwrap().into_iter().nth(2).map(|b| b.id);
+    let pending = store.insert_held_drift_block_as(f.seat, after.as_ref(), PENDING, source, None, DriftKind::Push, f.coder).unwrap();
+    let dismissed = store.insert_held_drift_block_as(f.seat, Some(&pending), DISMISSED, source, None, DriftKind::Push, f.coder).unwrap();
+    store.settle_held_drift(f.seat, &dismissed, false).unwrap();
+    let sent = recording_mock(&f).await;
+
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("2")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let successor = successor_of(&rotated);
+    let prompt = serde_json::to_string(&*sent.lock()).unwrap();
+    assert!(prompt.contains("U2"), "the summary call ran: {prompt}");
+    assert!(!prompt.contains(PENDING) && !prompt.contains(DISMISSED), "a held body reached the summary prompt: {prompt}");
+    for block in f.d.block_store().block_snapshots(successor).unwrap() {
+        assert!(!block.content.contains(PENDING) && !block.content.contains(DISMISSED), "{block:?}");
+        assert!(block.kind != BlockKind::Drift || block.content == "THE SUMMARY", "{block:?}");
+    }
+}
+
+#[test]
+fn held_drifts_stay_out_of_a_rotation() {
+    crate::on_rc_thread(held_drifts_stay_out_of_a_rotation_body);
+}
+
+/// The same for a migrating rotation and a compact fork, which copy blocks
+/// rather than summarize them. A dismissed drift is private in a console, so
+/// that half runs on amy's root console.
+async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
+    use kaijutsu_types::{BlockId, BlockSnapshot, DriftKind, Role};
+    const PENDING: &str = "MIG-PENDING-BODY";
+    const DISMISSED: &str = "MIG-DISMISSED-BODY";
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 3);
+    let store = f.d.block_store();
+    let source = register_context(&f.d, Some("sender"), None, f.coder);
+    let after = store.last_block_id(f.seat);
+    store.insert_held_drift_block_as(f.seat, after.as_ref(), PENDING, source, None, DriftKind::Push, f.coder).unwrap();
+    // amy's root context is her console.
+    {
+        let db = f.d.kernel_db().lock();
+        db.set_character_root_ctx(f.amy, Some(f.root)).unwrap();
+    }
+    store.create_document(f.root, crate::DocumentKind::Conversation, None).unwrap();
+    store.insert_from_snapshot_as(f.root, BlockSnapshot::text(BlockId::new(f.root, f.amy, 0), None, Role::User, "hello"), None, Some(f.amy)).unwrap();
+    let held = store.insert_held_drift_block_as(f.root, store.last_block_id(f.root).as_ref(), DISMISSED, source, None, DriftKind::Push, f.coder).unwrap();
+    store.settle_held_drift(f.root, &held, false).unwrap();
+    assert!(store.is_held_private_block(f.root, &held), "the dismissed drift is private in a console");
+    recording_mock(&f).await;
+
+    let mut copies = Vec::new();
+    let forked = f.d.dispatch(&[s("fork"), s("-n"), s("held-fork")], &rotation_caller(f.root, f.amy)).await;
+    assert!(!forked.is_ok(), "a root console is not forked: {}", forked.message());
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    copies.push(successor_of(&rotated));
+    let compact = f.d.dispatch(&[s("fork"), s("--compact"), s("--keep"), s("1"), s("-n"), s("held-compact")], &rotation_caller(f.seat, f.banto)).await;
+    if compact.is_ok() {
+        copies.push(successor_of(&compact));
+    }
+    let console_rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.root, f.amy)).await;
+    assert!(console_rotated.is_ok(), "{}", console_rotated.message());
+    copies.push(successor_of(&console_rotated));
+    for copy in copies {
+        for block in f.d.block_store().block_snapshots(copy).unwrap() {
+            assert!(!block.content.contains(PENDING) && !block.content.contains(DISMISSED), "{copy}: {block:?}");
+        }
+    }
+}
+
+#[test]
+fn held_drifts_stay_out_of_a_migration_and_a_compact_fork() {
+    crate::on_rc_thread(held_drifts_stay_out_of_a_migration_and_a_compact_fork_body);
+}

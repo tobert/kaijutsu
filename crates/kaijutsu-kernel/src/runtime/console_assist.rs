@@ -228,6 +228,15 @@ pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(
 /// What stands in for the body of a held console drift the reader may not see.
 pub const HELD_PLACEHOLDER: &str = "[a drift held for its person's review]";
 
+/// What stands in for a held body where the reader is `kj`, which holds no
+/// key: it says where the body can be read.
+pub const HELD_KJ_PLACEHOLDER: &str =
+    "[a drift held for its person's review; open it in the TUI or app with your user key]";
+
+/// Why `kj` omits a held drift block it was asked for by id.
+pub const HELD_KJ_NOTE: &str =
+    "that block is a drift held for its person's review; open it in the TUI or app with your user key";
+
 /// Whether `block` could be a held console drift: a drift that is held or
 /// excluded. A cheap test on the block alone, so a reader asks the database
 /// only about these.
@@ -237,14 +246,16 @@ pub fn is_held_candidate(block: &kaijutsu_types::BlockSnapshot) -> bool {
 
 /// Whether `block` of `ctx` is a held console drift whose body is private: a
 /// drift that is `Pending` (held, awaiting its person) or one the person
-/// rejected (`Done` and still excluded, in a console). A released drift is
+/// dismissed (`Done` and still excluded, in a console). A released drift is
 /// `Done` and included and has ordinary visibility.
 ///
-/// A rejected drift looks the same as a drift an owner excluded after
-/// releasing it, so a console's excluded `Done` drifts all count: the answer
-/// errs toward private. A drift is only excluded `Done` outside a console by
-/// a person's curation, which stays ordinary. `db` is `None` for a store with
-/// no database, which has no consoles; a database error counts as private.
+/// A dismissed drift looks the same as a released one an owner later excluded
+/// with `kj stage exclude`, so the drift's ask tells them apart: an `allowed`
+/// ask ([`KernelDb::drift_block_released`]) means the person released it, and
+/// it stays ordinary and can be included again. Any other ending, and a row no
+/// ask records, is private. A drift is only excluded `Done` outside a console
+/// by a person's curation, which stays ordinary. `db` is `None` for a store
+/// with no database, which has no consoles; a database error counts as private.
 pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_types::BlockSnapshot) -> bool {
     if block.kind != BlockKind::Drift {
         return false;
@@ -257,7 +268,14 @@ pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_t
     }
     let Some(db) = db else { return false };
     match db.context_facts(ctx) {
-        Ok(facts) => facts.is_root_console || facts.is_console,
+        Ok(facts) if facts.is_root_console || facts.is_console => match db.drift_block_released(&block.id) {
+            Ok(released) => !released,
+            Err(error) => {
+                tracing::error!(%ctx, %error, "held drift privacy: could not read the drift's ask, withholding");
+                true
+            }
+        },
+        Ok(_) => false,
         Err(error) => {
             tracing::error!(%ctx, %error, "held drift privacy: could not classify a context, withholding");
             true

@@ -428,7 +428,7 @@ impl CouncilSync {
         let mut contexts = Vec::with_capacity(reads - added.len());
         for label in labels {
             let context_id = resolve_label(kernel, label)?;
-            let blocks = kernel.blocks().block_snapshots(context_id).map_err(|e| {
+            let blocks = kernel.blocks().block_snapshots_without_held(context_id).map_err(|e| {
                 PrepareMiss(format!("council context \"{label}\" cannot be read: {e}"))
             })?;
             let body = project(label, thinking, &blocks, &*kernel.kernel_db().lock())

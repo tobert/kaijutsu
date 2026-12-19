@@ -2215,6 +2215,26 @@ impl BlockStore {
         })
     }
 
+    /// Refuse a text edit or append to a held console drift whose body is
+    /// private ([`crate::runtime::console_assist::is_held_private`]): the
+    /// change would publish text no reader of the feed may see, and a held
+    /// drift's text is what its person is asked to answer. Costs a header read
+    /// for any other block.
+    fn refuse_held_text_edit(&self, entry: &DocumentEntry, context_id: ContextId, block_id: &BlockId) -> BlockStoreResult<()> {
+        let candidate = entry.doc.get_block_header(block_id)
+            .is_some_and(|h| h.kind == BlockKind::Drift && (h.excluded || h.status == Status::Pending));
+        if candidate
+            && let Some(block) = entry.doc.get_block_snapshot(block_id)
+            && crate::runtime::console_assist::is_held_private(self.db.as_ref().map(|db| db.lock()).as_deref(), context_id, &block)
+        {
+            return Err(BlockStoreError::Validation(format!(
+                "block {} is a drift held for its person's review; its text is not edited",
+                block_id.to_key()
+            )));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_text_edit(
         &self,
@@ -2226,6 +2246,7 @@ impl BlockStore {
         delete: usize,
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, ())> {
+        self.refuse_held_text_edit(entry, context_id, block_id)?;
         let mut events = Vec::new();
         let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
         entry.doc.set_principal_id(effective_agent);
@@ -3031,6 +3052,7 @@ impl BlockStore {
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<()> {
         self.accept(context_id, |entry| {
+            self.refuse_held_text_edit(entry, context_id, block_id)?;
             let mut events = Vec::new();
             let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
             entry.doc.set_principal_id(effective_agent);
@@ -3123,6 +3145,13 @@ impl BlockStore {
         Ok(self.without_held_private(context_id, blocks))
     }
 
+    /// Every block of `context_id` (drafts included) without its held console
+    /// drifts, for a reader that sends the transcript out of the kernel, such
+    /// as a council judge.
+    pub fn block_snapshots_without_held(&self, context_id: ContextId) -> BlockStoreResult<Vec<BlockSnapshot>> {
+        Ok(self.without_held_private(context_id, self.block_snapshots(context_id)?))
+    }
+
     /// `blocks` of `context_id` without its held console drifts that no
     /// generic reader may see. Asks the database only when a block could be one.
     fn without_held_private(&self, context_id: ContextId, blocks: Vec<BlockSnapshot>) -> Vec<BlockSnapshot> {
@@ -3133,6 +3162,16 @@ impl BlockStore {
         blocks.into_iter()
             .filter(|block| !crate::runtime::console_assist::is_held_private(db.as_deref(), context_id, block))
             .collect()
+    }
+
+    /// Whether `block_id` of `context_id` is a held console drift whose body no
+    /// generic reader may see ([`crate::runtime::console_assist::is_held_private`]).
+    pub fn is_held_private_block(&self, context_id: ContextId, block_id: &BlockId) -> bool {
+        let Some(block) = self.get(context_id).and_then(|entry| entry.doc.get_block_snapshot(block_id)) else {
+            return false;
+        };
+        crate::runtime::console_assist::is_held_candidate(&block)
+            && crate::runtime::console_assist::is_held_private(self.db.as_ref().map(|db| db.lock()).as_deref(), context_id, &block)
     }
 
     /// The keys of the held console drifts in `context_id` that no copy may carry.

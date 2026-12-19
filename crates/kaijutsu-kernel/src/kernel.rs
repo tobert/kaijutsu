@@ -1331,6 +1331,16 @@ impl Kernel {
         }
     }
 
+    /// [`Self::conceal_ask_body`] for `kj`, which holds no user key: the
+    /// placeholder says where the body can be read.
+    pub fn conceal_ask_body_for_kj(&self, ask: &mut kaijutsu_types::AskSummary) {
+        use crate::runtime::console_assist::{HELD_KJ_PLACEHOLDER, HELD_PLACEHOLDER, ReadAs};
+        self.conceal_ask_body(ask, &ReadAs::Other);
+        if let Some(header) = ask.description.strip_suffix(HELD_PLACEHOLDER) {
+            ask.description = format!("{header}{HELD_KJ_PLACEHOLDER}");
+        }
+    }
+
     /// Whether the person behind `key` may type into `ctx`; see
     /// [`crate::runtime::console_assist::may_input`].
     pub fn may_input(

@@ -148,8 +148,31 @@ impl Reader {
                     version: *version, source: *source,
                 })
             }
+            // Text appended to, or output set on, a held drift. The store
+            // refuses both for such a block, so none arrive today; a suffix
+            // would carry body text, so one that did is emptied.
+            BlockFlow::TextAppended { context_id, block_id, version, source, .. } => {
+                self.held_block_not_readable(kernel, *context_id, block_id)?;
+                Some(BlockFlow::TextAppended {
+                    context_id: *context_id, block_id: *block_id, suffix: "".into(), version: *version, source: *source,
+                })
+            }
+            BlockFlow::OutputChanged { context_id, block_id, version, source, .. } => {
+                self.held_block_not_readable(kernel, *context_id, block_id)?;
+                Some(BlockFlow::OutputChanged {
+                    context_id: *context_id, block_id: *block_id, output: None, version: *version, source: *source,
+                })
+            }
             _ => None,
         }
+    }
+
+    /// `Some(())` when `block_id` of `ctx` is a held console drift this
+    /// connection may not read, `None` when it may or the block is not one.
+    fn held_block_not_readable(&self, kernel: &Kernel, ctx: ContextId, block_id: &kaijutsu_types::BlockId) -> Option<()> {
+        let held = kernel.blocks().get_block_snapshot(ctx, block_id).ok().flatten()
+            .filter(kaijutsu_kernel::runtime::console_assist::is_held_candidate)?;
+        (!kernel.may_read_held(ctx, &held, &self.read_as())).then_some(())
     }
 
     /// The private contexts this connection may not read: every assist context

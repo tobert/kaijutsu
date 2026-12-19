@@ -641,7 +641,7 @@ impl KjDispatcher {
         let mut rows = rows;
         for row in &mut rows {
             // A drift ask states the drift's text; kj holds no key that reads a held body.
-            self.kernel().conceal_ask_body(row, &crate::runtime::console_assist::ReadAs::Other);
+            self.kernel().conceal_ask_body_for_kj(row);
         }
         if rows.is_empty() {
             let msg = if is_default_pending {
@@ -719,7 +719,7 @@ impl KjDispatcher {
             (detail, signal_rows, completion_notification, denial_reason)
         };
         let mut detail = detail;
-        self.kernel().conceal_ask_body(&mut detail.summary, &crate::runtime::console_assist::ReadAs::Other);
+        self.kernel().conceal_ask_body_for_kj(&mut detail.summary);
         let ask = &detail.summary;
         let result_review = if ask.origin == AskOrigin::HookResult {
             let Some(context) = ask.context_id else {
@@ -1050,7 +1050,7 @@ impl KjDispatcher {
         let verb = if allow { "allow" } else { "deny" };
         match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason) {
             Ok(mut answered) => {
-                self.kernel().conceal_ask_body(&mut answered.summary, &crate::runtime::console_assist::ReadAs::Other);
+                self.kernel().conceal_ask_body_for_kj(&mut answered.summary);
                 let decided = if allow { "allowed" } else { "denied" };
                 let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
                 let mut data = serde_json::json!({

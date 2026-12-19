@@ -430,6 +430,11 @@ impl KjDispatcher {
             {
                 return Err(format!("block not found: {id_str}"));
             }
+            // A held drift's body is private to its person's user key, which
+            // kj does not hold: say where to read it rather than nothing.
+            if self.blocks.is_held_private_block(id.context_id, &id) {
+                return Err(format!("block {id_str}: {}", crate::runtime::console_assist::HELD_KJ_NOTE));
+            }
             return Ok(id);
         }
 
@@ -484,6 +489,9 @@ impl KjDispatcher {
             .map(|b| b.id)
             .collect();
         match matches.len() {
+            0 if self.blocks.block_snapshots(ctx_id).is_ok_and(|all| all.iter().any(|b| {
+                b.id.seq == seq && b.id.principal_id.matches_short(prefix) && self.blocks.is_held_private_block(ctx_id, &b.id)
+            })) => Err(format!("block {id_str}: {}", crate::runtime::console_assist::HELD_KJ_NOTE)),
             0 => Err(format!(
                 "no block matches '{id_str}' in context {} (short ids resolve against -c/\
                  --context, defaulting to the caller's current context — pass -c to target \

@@ -2154,6 +2154,8 @@ mod wake_combined {
                 vec!["block", "inspect", &pending],
                 vec!["block", "count", "-c", &console_hex],
                 vec!["context", "log", &console_hex],
+                vec!["context", "info", &console_hex],
+                vec!["context", "list"],
                 vec!["context", "prompt", &console_hex],
                 vec!["drift", "pull", &console_hex],
                 vec!["fork", "-n", &format!("held-copy-{who}")],
@@ -2274,6 +2276,91 @@ mod wake_combined {
                 w.rig.set_role("user", KeyRole::User);
                 tokio::time::sleep(QUIET).await;
                 assert!(requested.try_recv().is_none(), "a held drift requested a turn");
+            });
+        }
+
+        /// A suffix or an output event for a held or rejected drift reaches a
+        /// non-owner's feed and firehoses with no body text. The store refuses
+        /// to append to such a block, so the events are put on the bus by
+        /// hand: the delivery path must hold without relying on that refusal.
+        #[test]
+        fn suffix_and_output_events_on_a_held_block_carry_no_body() {
+            run_local(|| async {
+                use kaijutsu_kernel::flows::BlockFlow;
+                const SUFFIX: &str = "HP-SUFFIX-BODY-8";
+                let w = world().await;
+                let filter = kaijutsu_types::BlockEventFilter::default();
+                let mut taps = Vec::new();
+                for who in ["user", "bob", "unknown", "mcp", "agent"] {
+                    let handle = w.rig.session(who).await;
+                    let (observer, feed) = context_feed_channel(256);
+                    handle.subscribe_context(w.rig.console, observer).await.unwrap();
+                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
+                    handle.subscribe_blocks(all_cb).await.unwrap();
+                    let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
+                    handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("suffix-tap-{who}")).await.unwrap();
+                    taps.push((who, feed, all_rx, filtered_rx));
+                }
+                let bus = w.rig.kernel.kernel.block_flows();
+                // A feed expects the context's versions in order.
+                let mut version = w.rig.kernel.kernel.blocks().version(w.rig.console).unwrap();
+                for block_id in [w.pending, w.rejected] {
+                    version += 1;
+                    bus.publish(BlockFlow::TextAppended {
+                        context_id: w.rig.console, block_id, suffix: SUFFIX.into(), version, source: Default::default(),
+                    });
+                    version += 1;
+                    bus.publish(BlockFlow::OutputChanged {
+                        context_id: w.rig.console, block_id, output: Some(kaijutsu_types::OutputData::text(SUFFIX)),
+                        version, source: Default::default(),
+                    });
+                }
+                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                    let feed = drain_feed(&mut feed).await;
+                    let mut firehose = String::new();
+                    for rx in [&mut all_rx, &mut filtered_rx] {
+                        while let Ok(Ok(event)) = tokio::time::timeout(QUIET, rx.recv()).await {
+                            firehose += &format!("{event:?}");
+                        }
+                    }
+                    if who == "user" {
+                        assert!(feed.contains(SUFFIX), "the owner's feed carries the suffix: {feed}");
+                    } else {
+                        assert!(!feed.contains(SUFFIX), "{who}: the feed delivered a held suffix: {feed}");
+                        assert!(!firehose.contains(SUFFIX), "{who}: a firehose delivered held output: {firehose}");
+                    }
+                }
+            });
+        }
+
+        /// A released drift that its owner later excludes with `kj stage exclude`
+        /// stays ordinary: readers see it as before and it can be included
+        /// again. A dismissed drift stays private and cannot be included.
+        #[test]
+        fn a_curated_release_is_ordinary_and_a_dismissal_is_not() {
+            run_local(|| async {
+                let w = world().await;
+                w.owner.decide_ask(&w.pending_ask, AskVerdict::Allow, None).await.expect("decide").expect("the owner releases");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while !w.rig.w_held(w.rig.console).is_empty() {
+                    assert!(tokio::time::Instant::now() < deadline, "the release never settled");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let released = w.pending.to_key();
+                let (code, said) = kj(&w.owner, w.rig.console, &["stage", "exclude", &released]).await;
+                assert_eq!(code, 0, "{said}");
+                let bob = w.rig.session("bob").await;
+                let blocks = bob.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                let curated = blocks.iter().find(|b| b.id == w.pending).expect("the block");
+                assert!(curated.excluded && curated.content == PENDING, "a curated release reads as before: {curated:?}");
+                assert!(!seen(&blocks).contains(REJECTED));
+                let (code, said) = kj(&w.owner, w.rig.console, &["stage", "include", &released]).await;
+                assert_eq!(code, 0, "a released drift is included again: {said}");
+                let (code, said) = kj(&w.owner, w.rig.console, &["stage", "include", &w.rejected.to_key()]).await;
+                assert!(code != 0, "a dismissed drift was included: {said}");
+                assert!(!said.contains(REJECTED), "{said}");
+                let blocks = bob.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                assert!(blocks.iter().find(|b| b.id == w.rejected).is_some_and(|b| b.excluded && b.content == HELD_PLACEHOLDER), "{blocks:?}");
             });
         }
 
