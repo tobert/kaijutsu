@@ -251,13 +251,38 @@ impl DevicePolicy {
     }
 
     pub fn midi_excluded(&self, client_name: &str, port_name: &str) -> Option<&str> {
-        let hay = [client_name.to_lowercase(), port_name.to_lowercase()];
-        self.midi.exclude.iter()
-            .find(|p| {
-                let p = p.trim().to_lowercase();
-                !p.is_empty() && (p == "*" || hay.iter().any(|h| h.contains(&p)))
-            })
-            .map(String::as_str)
+        midi_pattern_hit(&self.midi.exclude, client_name, port_name)
+    }
+}
+
+/// The first of `patterns` that is `*` or a case-insensitive substring of the
+/// MIDI client or port name.
+pub fn midi_pattern_hit<'a>(patterns: &'a [String], client_name: &str, port_name: &str) -> Option<&'a str> {
+    let hay = [client_name.to_lowercase(), port_name.to_lowercase()];
+    patterns.iter()
+        .find(|p| {
+            let p = p.trim().to_lowercase();
+            !p.is_empty() && (p == "*" || hay.iter().any(|h| h.contains(&p)))
+        })
+        .map(String::as_str)
+}
+
+/// The MIDI exclusions in force, shared with the MIDI listener's thread,
+/// which reads them only when ports appear or are rescanned.
+#[derive(Debug, Default)]
+pub(crate) struct MidiExclude(std::sync::RwLock<Vec<String>>);
+
+impl MidiExclude {
+    pub(crate) fn set(&self, patterns: Vec<String>) {
+        let mut current = self.0.write().expect("MIDI exclude lock poisoned");
+        if *current != patterns {
+            tracing::info!(?patterns, "MIDI exclusions changed");
+            *current = patterns;
+        }
+    }
+
+    pub(crate) fn hit(&self, client_name: &str, port_name: &str) -> Option<String> {
+        midi_pattern_hit(&self.0.read().expect("MIDI exclude lock poisoned"), client_name, port_name).map(str::to_string)
     }
 }
 

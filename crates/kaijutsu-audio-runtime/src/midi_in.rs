@@ -114,7 +114,7 @@ fn epoch_ns_now(clock: &KernelClockHandle) -> u64 {
 /// capture port, ambient subscriptions, readiness-driven reads and bounded
 /// nonblocking ingress. Exits when the receiver closes or shutdown is set.
 #[cfg(target_os = "linux")]
-pub(crate) fn spawn_capture_thread(priority: u8, clock: KernelClockHandle) -> Result<EarWorker, String> {
+pub(crate) fn spawn_capture_thread(priority: u8, clock: KernelClockHandle, exclude: Arc<crate::devices::MidiExclude>) -> Result<EarWorker, String> {
     use alsa::seq::{Addr, PortCap, PortSubscribe, PortType};
     use std::ffi::CString;
 
@@ -150,7 +150,7 @@ pub(crate) fn spawn_capture_thread(priority: u8, clock: KernelClockHandle) -> Re
     // Ambient initial sweep: every external readable port gets subscribed;
     // every external port at all (readable or not — a synth's input port is
     // still evidence the device is here) gets reported for presence matching.
-    let initial = scan_ports(&seq, dest)?;
+    let initial = scan_ports(&seq, dest, &exclude)?;
     let subscribed = initial.iter().filter(|p| p.listening).count();
     let _ = tx.send(EarEvent::Inventory { ports: initial, observed_at: Instant::now() });
     info!(
@@ -165,14 +165,14 @@ pub(crate) fn spawn_capture_thread(priority: u8, clock: KernelClockHandle) -> Re
             if let Err(e) = crate::scheduling::set_priority(priority) {
                 warn!("{e}; continuing at the current scheduling priority");
             }
-            capture_loop(seq, dest, tx, worker_stop, clock)
+            capture_loop(seq, dest, tx, worker_stop, clock, exclude)
         })
         .map_err(|e| e.to_string())?;
     Ok(EarWorker { rx: Some(rx), losses, stop, join: Some(join) })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn spawn_capture_thread(_priority: u8, _clock: KernelClockHandle) -> Result<EarWorker, String> {
+pub(crate) fn spawn_capture_thread(_priority: u8, _clock: KernelClockHandle, _exclude: Arc<crate::devices::MidiExclude>) -> Result<EarWorker, String> {
     Err("MIDI capture is Linux/ALSA-only".into())
 }
 
@@ -200,6 +200,18 @@ fn port_facts(
         address: format!("{}:{}", addr.client, addr.port),
         usb_id: None,
     })
+}
+
+/// Stop listening to an excluded port the ear is subscribed to.
+#[cfg(target_os = "linux")]
+fn release_source(seq: &alsa::Seq, dest: alsa::seq::Addr, addr: alsa::seq::Addr, facts: &crate::midi_match::PortFacts, pattern: &str) {
+    use alsa::seq::{PortSubscribeIter, QuerySubsType};
+    if PortSubscribeIter::new(seq, addr, QuerySubsType::READ).any(|s| s.get_dest() == dest) {
+        match seq.unsubscribe_port(addr, dest) {
+            Ok(()) => info!("MIDI ear: stopped listening to {} ({}): excluded by '{pattern}'", facts.address, facts.client_name),
+            Err(e) => warn!("MIDI ear: cannot stop listening to excluded {}: {e}", facts.address),
+        }
+    }
 }
 
 /// Should the ear listen to this port? Readable-subscribable external sources
@@ -261,12 +273,18 @@ fn subscribe_source(seq: &alsa::Seq, dest: alsa::seq::Addr, addr: alsa::seq::Add
 }
 
 #[cfg(target_os = "linux")]
-fn scan_ports(seq: &alsa::Seq, dest: alsa::seq::Addr) -> Result<Vec<ObservedPort>, String> {
+fn scan_ports(seq: &alsa::Seq, dest: alsa::seq::Addr, exclude: &crate::devices::MidiExclude) -> Result<Vec<ObservedPort>, String> {
     use alsa::seq::PortCap;
     let mut ports = Vec::new();
     for client in alsa::seq::ClientIter::new(seq) {
         for p in alsa::seq::PortIter::new(seq, client.get_client()) {
             let Some(facts) = port_facts(seq, dest.client, p.addr()) else { continue; };
+            if let Some(pattern) = exclude.hit(&facts.client_name, &facts.port_name) {
+                // Excluded: not heard, not reported, not routed. A port
+                // excluded while subscribed is let go here.
+                release_source(seq, dest, p.addr(), &facts, &pattern);
+                continue;
+            }
             if ports.len() == MAX_INVENTORY_PORTS {
                 return Err(format!("MIDI inventory exceeds {MAX_INVENTORY_PORTS} ports; full snapshot unavailable"));
             }
@@ -291,6 +309,7 @@ fn capture_loop(
     tx: EarSender,
     stop: Arc<AtomicBool>,
     clock: KernelClockHandle,
+    exclude: Arc<crate::devices::MidiExclude>,
 ) {
     use alsa::seq::EventType;
     use kaijutsu_audio::{ClockEstimator, ClockEvent};
@@ -319,7 +338,7 @@ fn capture_loop(
     let mut next_scan = Instant::now() + Duration::from_secs(2);
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_scan {
-            let report = match scan_ports(&seq, dest) {
+            let report = match scan_ports(&seq, dest, &exclude) {
                 Ok(ports) => EarEvent::Inventory { ports, observed_at: Instant::now() },
                 Err(error) => EarEvent::InventoryError { error },
             };
@@ -353,12 +372,16 @@ fn capture_loop(
         match ev.get_type() {
             EventType::PortStart => {
                 if let Some(addr) = ev.get_data::<alsa::seq::Addr>() {
-                    if let Some(facts) = port_facts(&seq, dest.client, addr)
-                        && tx.send(EarEvent::PortUp(facts)).is_err()
-                    {
-                        return;
+                    let facts = port_facts(&seq, dest.client, addr);
+                    let excluded = facts.as_ref().is_some_and(|f| exclude.hit(&f.client_name, &f.port_name).is_some());
+                    if !excluded {
+                        if let Some(facts) = facts
+                            && tx.send(EarEvent::PortUp(facts)).is_err()
+                        {
+                            return;
+                        }
+                        let _ = subscribe_source(&seq, dest, addr);
                     }
-                    let _ = subscribe_source(&seq, dest, addr);
                     next_scan = Instant::now();
                 }
                 continue;

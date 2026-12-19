@@ -119,14 +119,21 @@ impl Default for DevicesReport {
 /// supervisor. A read that fails to parse keeps the previous policy.
 pub(crate) struct PolicySlot {
     inner: Mutex<(Option<DevicePolicy>, PolicySource, Option<String>)>,
+    /// The MIDI half, pushed to the MIDI listener whenever a policy is set.
+    midi_exclude: Arc<crate::devices::MidiExclude>,
 }
 
 impl PolicySlot {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new((None, PolicySource::Pending, None)) })
+        Arc::new(Self { inner: Mutex::new((None, PolicySource::Pending, None)), midi_exclude: Default::default() })
+    }
+
+    pub(crate) fn midi_exclude(&self) -> Arc<crate::devices::MidiExclude> {
+        self.midi_exclude.clone()
     }
 
     pub(crate) fn set(&self, policy: DevicePolicy, source: PolicySource) {
+        self.midi_exclude.set(policy.midi.exclude.clone());
         *self.inner.lock().expect("policy lock poisoned") = (Some(policy), source, None);
     }
 
@@ -290,18 +297,36 @@ impl DeviceSupervisor {
     }
 }
 
-/// Run the supervisor on its own thread until `stop` is set.
-pub(crate) fn spawn(
-    mut supervisor: DeviceSupervisor,
+/// The supervisor's thread. Dropping it stops the thread, which closes every
+/// device it opened.
+pub(crate) struct SupervisorThread {
     stop: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>, String> {
-    std::thread::Builder::new().name("kaijutsu-audio-devices".into()).spawn(move || {
-        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SupervisorThread {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            tracing::error!("device supervisor panicked");
+        }
+    }
+}
+
+/// Run the supervisor on its own thread, at normal priority, until dropped.
+pub(crate) fn spawn(mut supervisor: DeviceSupervisor) -> Result<SupervisorThread, String> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let join = std::thread::Builder::new().name("kaijutsu-audio-devices".into()).spawn(move || {
+        while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
             supervisor.step(crate::devices::scan(), Instant::now());
             std::thread::sleep(SCAN_INTERVAL);
         }
         supervisor.shutdown();
-    }).map_err(|e| e.to_string())
+    }).map_err(|e| e.to_string())?;
+    Ok(SupervisorThread { stop, join: Some(join) })
 }
 
 #[cfg(test)]
@@ -505,6 +530,17 @@ mod tests {
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
         assert!(shut.load(Ordering::SeqCst));
         assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input, "excluded by 'bluebox'");
+    }
+
+    #[test]
+    fn setting_a_policy_pushes_its_midi_exclusions() {
+        let r = rig(None);
+        let exclude = r.policy.midi_exclude();
+        assert_eq!(exclude.hit("KeyStep Pro", "KeyStep Pro MIDI 1"), None);
+        r.policy.set(DevicePolicy::parse("[midi]\nexclude = [\"keystep\"]\n").unwrap(), PolicySource::Default);
+        assert_eq!(exclude.hit("KeyStep Pro", "KeyStep Pro MIDI 1").as_deref(), Some("keystep"));
+        r.policy.set(DevicePolicy::default(), PolicySource::Default);
+        assert_eq!(exclude.hit("KeyStep Pro", "KeyStep Pro MIDI 1"), None);
     }
 
     #[test]

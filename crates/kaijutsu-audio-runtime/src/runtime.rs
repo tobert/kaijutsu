@@ -54,6 +54,7 @@ impl Options {
         }
         policy.pcm.inputs.exclude.extend(self.exclude.iter().cloned());
         policy.pcm.output.exclude.extend(self.exclude.iter().cloned());
+        policy.midi.exclude.extend(self.exclude.iter().cloned());
         policy
     }
 }
@@ -125,24 +126,17 @@ impl Engine {
                 let supervisor = crate::device_supervisor::DeviceSupervisor::new(
                     policy.clone(), worker_pcm.clone(), options.audio.then(|| output.clone()), open_input, worker_devices,
                 );
-                let supervisor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let supervisor_join = crate::device_supervisor::spawn(supervisor, supervisor_stop.clone())?;
-                let stop_supervisor = move || {
-                    supervisor_stop.store(true, Ordering::Relaxed);
-                    if supervisor_join.join().is_err() { tracing::error!("device supervisor panicked"); }
-                };
-                let mut dj = match DjHandle::start(&options, output) {
-                    Ok(dj) => dj,
-                    Err(e) => { stop_supervisor(); return Err(e); }
-                };
-                let ear = if options.midi { Some(Observer::start(crate::midi_in::spawn_capture_thread(options.rt_priority, actor.clock_handle())?, context.is_some())?) } else { None };
+                // Dropped on every exit from here, so an error below closes the devices.
+                let supervisor = crate::device_supervisor::spawn(supervisor)?;
+                let mut dj = DjHandle::start(&options, output)?;
+                let ear = if options.midi { Some(Observer::start(crate::midi_in::spawn_capture_thread(options.rt_priority, actor.clock_handle(), policy.midi_exclude())?, context.is_some())?) } else { None };
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
                 dj.ctl_tx.send(DjCtl::ActorReady { handle: actor.clone(), ssh_config: ssh, generation: 0 })
                     .map_err(|e| e.to_string())?;
                 let _ = ready_tx.send(Ok((dj.pulse_rx.clone(), ear.as_ref().map(|ear| ear.shared.clone()))));
                 let result = rt.block_on(serve(&actor, context, ear, &mut dj, stop_rx, &options, &policy));
                 actor.midi_exchange().clear();
-                stop_supervisor();
+                drop(supervisor);
                 let stopped = dj.shutdown();
                 result.and(stopped)
             })();

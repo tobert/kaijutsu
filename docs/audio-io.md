@@ -44,7 +44,7 @@ restart.
   exclude = []
 
   [midi]
-  exclude = []              # reserved; MIDI ports are not filtered yet
+  exclude = []              # client or port name patterns
   ```
 
   A pattern is a case-insensitive substring of the key, card id, driver
@@ -54,7 +54,13 @@ restart.
   codecs are not inputs by default: the desktop's sound server usually owns
   them, and capture would take the desk microphone.
   `--output`, `--music-input` and `--no-music-input` pin the output or the
-  inputs for one process in place of the file; `--exclude` adds exclusions.
+  inputs for one process in place of the file; `--exclude` adds exclusions
+  for PCM and MIDI alike.
+- **MIDI.** The MIDI listener already follows ports as they appear and leave
+  (announce events, plus a rescan every 2 s). An excluded port is not
+  listened to, reported or routed; a port excluded while subscribed is let go
+  at the next rescan. The listener subscribes before the policy's first read,
+  so an excluded port can be heard for up to 2 s at start.
 - **Supervision.** The daemon opens each wanted input that is present, and
   retries a refused open after 0.5 s, doubling to 10 s. An input whose stream
   errors, or that delivers no frames for 3 s, is closed and reopened as a new
