@@ -239,7 +239,8 @@ async fn ping_and_fork_prompt_leave_an_assist_child_alone() {
 
     let result = rig.d.dispatch(&[s("fork"), s("--prompt"), s("go")], &privileged_in(child)).await;
     assert!(matches!(result, KjResult::Err(_)), "fork --prompt from the child must refuse: {}", result.message());
-    refused(&result.message());
+    // A caller that is not the assist turn is refused at the source before the prompt is considered.
+    assert!(result.message().contains("console assist context") || result.message().contains("no context matches"), "{}", result.message());
     rig.assert_untouched(child, &before, "kj fork --prompt").await;
 }
 
@@ -1261,7 +1262,7 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
 
 // ---- the reviewed collaborator template ----
 
-const COLLABORATOR_BINDING_SHA256: &str = "d37ef24a9914625d3e72e6ee4b48fc3d4dfacd7e4d5dc123d664dbc68175cc02";
+const COLLABORATOR_BINDING_SHA256: &str = "2791e1d5e14d9d5a960a73c5be352748fdace229b0bcc91007e478fec8edac44";
 const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
 
 impl Rig {
@@ -1294,7 +1295,7 @@ fn the_collaborator_seed_is_the_reviewed_content() {
     assert_eq!(
         hex(embedded.as_bytes()), COLLABORATOR_BINDING_SHA256,
         "assets/defaults/rc/collaborator/create/S10-binding.kai changed: the template needs re-review \
-         (inert: no turn, no beat, no exec, no grant beyond builtin.turn:done) before this pin is updated",
+         (inert: no turn, no beat, no exec; the only model tool is builtin.turn:done; the only other grants are the owner's edit_input and submit_input facades) before this pin is updated",
     );
     let pinned = shipped_create_pin("collaborator");
     assert_eq!(pinned, vec![(s("S10-binding.kai"), s(COLLABORATOR_BINDING_SHA256))]);
@@ -1373,6 +1374,51 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
     assert!(!rig.rc_verbs().iter().any(|verb| verb == crate::rc::VERB_DONE), "a done lifecycle ran: {:?}", rig.rc_verbs());
 }
 
+/// The collaborator's two person facades are RPC gates, not model tools: the
+/// binding passes `edit_input` and `submit_input` and nothing else (no shell
+/// of either kind, no capture commit), and a model call to the shell tool
+/// that the facade would project is refused. The model's roster stays `done`.
+#[tokio::test]
+async fn a_collaborators_facades_are_the_persons_and_give_its_model_no_shell() {
+    let rig = Rig::new(vec![propose_reply("scribe", "collaborator")]).await;
+    rig.install_collaborator_sheet();
+    let proposal = rig.propose_scribe().await;
+    let receipt = decide(rig.kernel(), rig.origin(), &proposal.request_id, true).await.unwrap();
+    let created = receipt.created.expect("a context was made");
+    let broker = rig.kernel().broker();
+
+    for facade in ["edit_input", "submit_input"] {
+        broker.check_facade(&created, facade).await.unwrap_or_else(|e| panic!("{facade} is refused: {e:?}"));
+    }
+    for facade in ["shell", "shell_readonly", "commit_capture"] {
+        assert!(
+            matches!(broker.check_facade(&created, facade).await, Err(crate::mcp::McpError::FacadeDenied { .. })),
+            "{facade} is passed",
+        );
+    }
+    assert!(broker.check_shell_facade(&created).await.is_err(), "the collaborator has a shell");
+
+    // The model's roster: the granted facades add no tool and no projected instance.
+    let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
+    let names: Vec<(&str, &str)> = bound.iter().map(|(visible, tool)| (tool.instance.as_str(), visible.as_str())).collect();
+    assert_eq!(names, vec![("builtin.turn", "done")], "bound tools: {names:?}");
+    let binding = broker.binding(&created).await.unwrap();
+    for instance in ["builtin.shell", "builtin.shell_readonly", "builtin.shell_operations", "builtin.shell_check"] {
+        assert!(!binding.allows(&crate::mcp::binding::Capability::Instance(crate::mcp::InstanceId::new(instance))), "{instance} is allowed");
+    }
+
+    // A call to the shell tool as the collaborator's model is refused.
+    let call = tool_call_ctx(created, rig.owner, Some(kaijutsu_types::TurnId::new()));
+    let result = broker.call_tool(
+        crate::mcp::KernelCallParams {
+            instance: crate::mcp::InstanceId::new("builtin.shell"), tool: s("shell"),
+            arguments: serde_json::json!({"code": "echo hi"}),
+        },
+        &call, tokio_util::sync::CancellationToken::new(),
+    ).await;
+    assert!(result.is_err() || result.as_ref().is_ok_and(|r| r.is_error), "the collaborator ran a shell: {result:?}");
+}
+
 /// A host copy that is not the shipped content, or an extra script beside
 /// it, is refused at propose and again at decide; nothing is made.
 #[tokio::test]
@@ -1398,5 +1444,338 @@ async fn an_edited_or_extended_collaborator_template_is_refused() {
         let proposal = rig.propose_scribe().await;
         rig.write_rc(path, body).await;
         rig.assert_stale(&proposal, why).await;
+    }
+}
+
+// ── Read gate: what a context other than the owner's assist cannot read ────
+
+mod read_gate {
+    use super::*;
+
+
+    const ASSIST_TOKEN: &str = "AMBER-HERON-9";
+    const PLAIN_TOKEN: &str = "COBALT-FINCH-3";
+
+    /// A block of `text` at the tail of `ctx`.
+    fn plant(rig: &Rig, ctx: ContextId, text: &str) -> kaijutsu_types::BlockId {
+        let documents = rig.kernel().blocks();
+        match documents.create_document_in_workspace(ctx, kaijutsu_types::DocKind::Conversation, None, None) {
+            Ok(()) | Err(crate::BlockStoreError::DocumentAlreadyExists(_)) => {}
+            Err(error) => panic!("document for {ctx}: {error}"),
+        }
+        documents.insert_block_as(ctx, None, documents.last_block_id(ctx).as_ref(), Role::User, BlockKind::Text,
+            text, Status::Done, kaijutsu_types::ContentType::Plain, Some(rig.owner)).unwrap()
+    }
+
+    fn label_of(rig: &Rig, ctx: ContextId) -> String {
+        rig.d.kernel_db().lock().get_context(ctx).unwrap().unwrap().label.unwrap()
+    }
+
+    /// A model's context: a stranger performs it, under the owner's console.
+    fn model_context(rig: &Rig, label: &str) -> ContextId {
+        register_context(&rig.d, Some(label), Some(rig.console), PrincipalId::new())
+    }
+
+    /// The assist turn itself: the internal actor, in the assist context.
+    fn assist_turn(rig: &Rig, ctx: ContextId) -> KjCaller {
+        let actor = rig.actor();
+        KjCaller::new(crate::invocation::Invocation::new(actor, Some(ctx), SessionId::new()).with_actor(actor, None))
+    }
+
+    fn dump(result: &KjResult) -> String {
+        format!("{} {:?}", result.message(), result)
+    }
+
+    #[tokio::test]
+    async fn kj_block_read_from_model_context_refused() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let id = plant(&rig, child, ASSIST_TOKEN);
+        let label = label_of(&rig, child);
+        let scout = model_context(&rig, "scout");
+        let caller = caller_with_context(scout);
+
+        let key = id.to_key();
+        let short = format!("{}#{}", id.principal_id.short(), id.seq);
+        let argvs: Vec<Vec<String>> = vec![
+            vec![s("block"), s("read"), key.clone()],
+            vec![s("block"), s("read"), short.clone(), s("-c"), label.clone()],
+            vec![s("block"), s("list"), s("-c"), label.clone()],
+            vec![s("block"), s("list"), s("-c"), child.to_hex()],
+            vec![s("block"), s("inspect"), key.clone()],
+            vec![s("block"), s("count"), s("-c"), label.clone()],
+            vec![s("context"), s("info"), label.clone()],
+            vec![s("search"), s("AMBER"), s("--context"), label.clone()],
+        ];
+        for argv in argvs {
+            let result = rig.d.dispatch(&argv, &caller).await;
+            let shown = dump(&result);
+            assert!(matches!(result, KjResult::Err(_)), "{argv:?} was not refused: {shown}");
+            assert!(!shown.contains(ASSIST_TOKEN), "{argv:?} leaked the content: {shown}");
+        }
+
+        // No existence oracle: a refused label reads as a label that names nothing.
+        let refused_list = rig.d.dispatch(&[s("block"), s("list"), s("-c"), label.clone()], &caller).await.message().to_string();
+        let ghost_list = rig.d.dispatch(&[s("block"), s("list"), s("-c"), s("no-such-ctx")], &caller).await.message().to_string();
+        assert_eq!(refused_list.replace(&label, "X"), ghost_list.replace("no-such-ctx", "X"), "the refusal tells assist from absent");
+
+        // Control: the same verbs on an ordinary context work.
+        let plain = model_context(&rig, "plain-peer");
+        let plain_block = plant(&rig, plain, PLAIN_TOKEN);
+        let read = rig.d.dispatch(&[s("block"), s("read"), plain_block.to_key()], &caller).await;
+        assert!(read.message().contains(PLAIN_TOKEN), "{}", dump(&read));
+        let listed = rig.d.dispatch(&[s("block"), s("list"), s("-c"), s("plain-peer")], &caller).await;
+        assert!(listed.is_ok(), "{}", dump(&listed));
+
+        // Control: the assist turn reads its own context.
+        let own = rig.d.dispatch(&[s("block"), s("read"), key], &assist_turn(&rig, child)).await;
+        assert!(own.message().contains(ASSIST_TOKEN), "the assist turn lost its own context: {}", dump(&own));
+    }
+
+    #[tokio::test]
+    async fn kj_drift_pull_and_search_all_of_assist_refused() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        plant(&rig, child, ASSIST_TOKEN);
+        let label = label_of(&rig, child);
+        let scout = model_context(&rig, "scout");
+        let plain = model_context(&rig, "plain-peer");
+        plant(&rig, plain, PLAIN_TOKEN);
+        let before = rig.kernel().blocks().block_snapshots(scout).map(|b| b.len()).unwrap_or(0);
+
+        let pulled = rig.d.dispatch(&[s("drift"), s("pull"), label.clone()], &caller_with_context(scout)).await;
+        assert!(matches!(pulled, KjResult::Err(_)), "{}", dump(&pulled));
+        assert!(!dump(&pulled).contains(ASSIST_TOKEN));
+        assert_eq!(rig.kernel().blocks().block_snapshots(scout).map(|b| b.len()).unwrap_or(0), before, "a pull copied something");
+
+        // `--all` walks every context; the assist's blocks are not among them.
+        let all = rig.d.dispatch(&[s("search"), s("(AMBER-HERON|COBALT-FINCH)-[0-9]"), s("--all")], &caller_with_context(scout)).await;
+        let shown = dump(&all);
+        assert!(shown.contains(PLAIN_TOKEN), "control: an ordinary context is searched: {shown}");
+        assert!(!shown.contains(ASSIST_TOKEN), "search --all read the assist context: {shown}");
+    }
+
+    #[tokio::test]
+    async fn fork_of_assist_is_private() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        // A fork or rotation of the assist is performed by the same internal
+        // actor, and is no more public than its source.
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let id = plant(&rig, copy, ASSIST_TOKEN);
+        let scout = model_context(&rig, "scout");
+
+        for argv in [
+            vec![s("block"), s("read"), id.to_key()],
+            vec![s("block"), s("list"), s("-c"), s("assist-copy")],
+        ] {
+            let result = rig.d.dispatch(&argv, &caller_with_context(scout)).await;
+            let shown = dump(&result);
+            assert!(matches!(result, KjResult::Err(_)) && !shown.contains(ASSIST_TOKEN), "{argv:?}: {shown}");
+        }
+    }
+
+
+    #[tokio::test]
+    async fn predicate_admits_only_the_owner_key_or_the_assist_turn() {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let plain = model_context(&rig, "plain-peer");
+        let owner = || ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner));
+        let stranger = || ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(PrincipalId::new()));
+        let db = rig.d.kernel_db().lock();
+
+        // An ordinary context reads for anyone.
+        for as_ in [ReadAs::Other, owner(), stranger(), ReadAs::KernelAssist(child)] {
+            assert!(may_read_context(&db, plain, &as_).is_ok());
+        }
+        // An assist context and its copy read for the owner's key and the turn itself.
+        for private in [child, copy] {
+            assert!(may_read_context(&db, private, &ReadAs::Other).is_err(), "{private}: other");
+            assert!(may_read_context(&db, private, &stranger()).is_err(), "{private}: another person's key");
+            assert!(may_read_context(&db, private, &owner()).is_ok(), "{private}: the owner's key");
+        }
+        assert!(may_read_context(&db, child, &ReadAs::KernelAssist(child)).is_ok());
+        assert!(may_read_context(&db, child, &ReadAs::KernelAssist(plain)).is_err(), "an assist turn does not read another context");
+        assert!(may_read_context(&db, copy, &ReadAs::KernelAssist(child)).is_err(), "nor its copy");
+    }
+
+    /// A person's ordinary context: a stranger model performs it under the
+    /// owner's root console, so the owner is its lineage root.
+    fn owned_context(rig: &Rig, label: &str) -> ContextId {
+        crate::kj::test_helpers::register_rooted_context(&rig.d, Some(label), PrincipalId::new())
+    }
+
+    fn key_of(person: PrincipalId) -> OwnerUserKey {
+        OwnerUserKey::from_verified_user_key(person)
+    }
+
+    #[tokio::test]
+    async fn input_is_admitted_only_for_the_lineage_roots_key() {
+        let rig = Rig::new(vec![]).await;
+        let plain = owned_context(&rig, "plain-owned");
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(db.live_lineage_root(plain).unwrap(), Some(rig.owner), "the fixture's lineage root is the owner");
+        assert!(may_input(&db, plain, &key_of(rig.owner)).is_ok(), "the owner types into their own context");
+        assert!(may_input(&db, rig.console, &key_of(rig.owner)).is_ok(), "the owner types into their own console");
+        for ctx in [plain, rig.console] {
+            assert_eq!(may_input(&db, ctx, &key_of(PrincipalId::new())), Err(InputRefusal), "{ctx}: a stranger");
+        }
+    }
+
+    #[tokio::test]
+    async fn input_into_a_context_that_does_not_exist_is_refused_like_a_stranger() {
+        let rig = Rig::new(vec![]).await;
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(may_input(&db, ContextId::new(), &key_of(rig.owner)), Err(InputRefusal));
+    }
+
+    #[tokio::test]
+    async fn assist_contexts_and_their_copies_take_no_input_even_from_the_owner() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let db = rig.d.kernel_db().lock();
+        for private in [child, copy] {
+            assert_eq!(may_input(&db, private, &key_of(rig.owner)), Err(InputRefusal), "{private}: the owner");
+            assert_eq!(may_input(&db, private, &key_of(PrincipalId::new())), Err(InputRefusal), "{private}: a stranger");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lineage_rooted_at_a_model_console_fails_closed() {
+        let rig = Rig::new(vec![]).await;
+        // A legacy console: no senpai, performed by a character that is not a root.
+        let model = PrincipalId::new();
+        let legacy = register_context(&rig.d, Some("legacy-console"), None, model);
+        {
+            let db = rig.d.kernel_db().lock();
+            db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.assign_test_review(legacy, Some(model), None).unwrap();
+            assert_eq!(db.live_lineage_root(legacy).unwrap(), None, "the fixture has no live root");
+        }
+        let db = rig.d.kernel_db().lock();
+        for caller in [model, rig.owner] {
+            assert_eq!(may_input(&db, legacy, &key_of(caller)), Err(InputRefusal), "{caller}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_ancestor_or_a_senpai_cycle_fails_closed() {
+        let rig = Rig::new(vec![]).await;
+        let orphan = owned_context(&rig, "orphan");
+        let (a, b) = (owned_context(&rig, "loop-a"), owned_context(&rig, "loop-b"));
+        let mut db = rig.d.kernel_db().lock();
+        assert!(may_input(&db, orphan, &key_of(rig.owner)).is_ok(), "before the damage the owner types");
+        let conn = db.conn_for_test_mut();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let missing = ContextId::new();
+        conn.execute("UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
+            rusqlite::params![missing.as_bytes().to_vec(), orphan.as_bytes().to_vec()]).unwrap();
+        for (from, to) in [(a, b), (b, a)] {
+            conn.execute("UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
+                rusqlite::params![to.as_bytes().to_vec(), from.as_bytes().to_vec()]).unwrap();
+        }
+        assert!(db.live_lineage_root(orphan).is_err(), "the fixture's chain is broken, not merely rootless");
+        assert!(db.live_lineage_root(a).is_err(), "the fixture's chain loops");
+        for ctx in [orphan, a, b] {
+            assert_eq!(may_input(&db, ctx, &key_of(rig.owner)), Err(InputRefusal), "{ctx}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_error_refuses_input_even_for_the_owner() {
+        let rig = Rig::new(vec![]).await;
+        let plain = owned_context(&rig, "plain-owned");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        assert_eq!(may_input(&db, plain, &key_of(rig.owner)), Err(InputRefusal));
+    }
+
+    /// A model context under the owner's console, performed by a new character.
+    fn seated_context(rig: &Rig, label: &str) -> (ContextId, PrincipalId) {
+        let performer = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_rooted_context(&rig.d, Some(label), performer);
+        let db = rig.d.kernel_db().lock();
+        db.update_performer(ctx, Some(performer)).unwrap();
+        assert_eq!(db.get_context(ctx).unwrap().unwrap().performer, Some(performer), "the fixture's performer");
+        (ctx, performer)
+    }
+
+    #[tokio::test]
+    async fn only_a_contexts_own_performer_holds_its_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let (other, _) = seated_context(&rig, "seated-elsewhere");
+        let db = rig.d.kernel_db().lock();
+        let seat = own_seat(&db, ctx, performer).expect("the performer holds its own seat");
+        assert_eq!((seat.principal(), seat.context()), (performer, ctx));
+        assert!(own_seat(&db, other, performer).is_err(), "a character holds no other character's seat");
+        assert!(own_seat(&db, ctx, PrincipalId::new()).is_err(), "a stranger holds no seat");
+        assert!(own_seat(&db, ctx, rig.owner).is_err(), "the owner is not the performer; the owner's key is another path");
+        assert!(own_seat(&db, ContextId::new(), performer).is_err(), "no such context");
+    }
+
+    #[tokio::test]
+    async fn a_persons_console_and_an_archived_context_are_nobodys_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let db = rig.d.kernel_db().lock();
+        assert!(own_seat(&db, rig.console, rig.owner).is_err(), "a person performs their console; it is no agent's seat");
+        assert!(own_seat(&db, ctx, performer).is_ok());
+        assert!(db.archive_context(ctx).unwrap());
+        assert!(own_seat(&db, ctx, performer).is_err(), "an archived context is nobody's seat");
+    }
+
+    #[tokio::test]
+    async fn an_assist_context_and_its_copy_are_nobodys_seat() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(db.get_context(child).unwrap().unwrap().performer, Some(actor), "the assist is performed by its actor");
+        for private in [child, copy] {
+            assert!(own_seat(&db, private, actor).is_err(), "{private}: the actor");
+            assert!(own_seat(&db, private, rig.owner).is_err(), "{private}: the owner");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_error_refuses_a_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        assert!(own_seat(&db, ctx, performer).is_err());
+    }
+
+    #[tokio::test]
+    async fn db_error_fails_closed() {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let plain = model_context(&rig, "plain-peer");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        // A context that cannot be classified is not served, whoever asks.
+        let owner = ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner));
+        for ctx in [child, plain] {
+            assert!(may_read_context(&db, ctx, &ReadAs::Other).is_err(), "{ctx}: other");
+            assert!(may_read_context(&db, ctx, &owner).is_err(), "{ctx}: owner");
+            assert!(may_read_context(&db, ctx, &ReadAs::KernelAssist(ctx)).is_err(), "{ctx}: assist turn");
+        }
+        assert!(db.console_private_contexts().is_err(), "the listing errors rather than answering empty");
     }
 }

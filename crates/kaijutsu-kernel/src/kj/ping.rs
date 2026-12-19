@@ -65,7 +65,9 @@ impl KjDispatcher {
 
         let target = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(&parsed.target), caller, &db) {
+            // Control verb: it reads no content, and an assist context refuses it
+            // itself, so the name resolves without the private-context read gate.
+            match refs::resolve_context_arg_from(Some(&parsed.target), caller.inv.context_id, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
             }

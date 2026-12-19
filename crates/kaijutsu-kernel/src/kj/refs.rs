@@ -4,7 +4,8 @@
 
 use kaijutsu_types::ContextId;
 
-use crate::kernel_db::KernelDb;
+use crate::kernel_db::{KernelDb, KernelDbError};
+use crate::runtime::console_assist::{ReadAs, may_read_context};
 
 use super::KjCaller;
 
@@ -63,12 +64,51 @@ pub fn parse_context_ref(s: &str) -> ContextRef {
 }
 
 /// Resolve a context reference to a ContextId.
+///
+/// A private context (an assist context or a copy of one) resolves only for
+/// the assist turn itself; for any other caller it reads as a context that
+/// does not exist. Every kj verb that names another context passes here.
 pub fn resolve_context_ref(
     ctx_ref: &ContextRef,
     caller: &KjCaller,
     db: &KernelDb,
 ) -> Result<ContextId, String> {
-    resolve_context_ref_from(ctx_ref, caller.inv.context_id, db)
+    let id = resolve_context_ref_from(ctx_ref, caller.inv.context_id, db)?;
+    gate_private(db, caller, id, ctx_ref)
+}
+
+/// Refuse `id` unless it may be read by this caller: not private, or the
+/// assist turn reading its own context. The refusal is worded as a query
+/// that matched nothing.
+fn gate_private(db: &KernelDb, caller: &KjCaller, id: ContextId, ctx_ref: &ContextRef) -> Result<ContextId, String> {
+    let assist_turn = caller.inv.context_id == Some(id)
+        && db.is_internal_actor(caller.inv.principal_id).unwrap_or(false);
+    let as_ = if assist_turn { ReadAs::KernelAssist(id) } else { ReadAs::Other };
+    may_read_context(db, id, &as_).map(|()| id).map_err(|_| {
+        let shown = match ctx_ref {
+            ContextRef::Current => ".".to_string(),
+            ContextRef::Chain(steps) => steps.iter().map(|step| format!(".{}", step.word())).collect(),
+            ContextRef::Query(query) => query.clone(),
+        };
+        KernelDbError::NotFound(format!("no context matches '{shown}'")).to_string()
+    })
+}
+
+impl super::KjDispatcher {
+    /// [`KjCaller::require_context`], for a verb that reads or copies out of the
+    /// caller's own context: a private context is the caller's only when the
+    /// caller is the assist turn.
+    pub(crate) fn require_readable_context(&self, caller: &KjCaller) -> Result<ContextId, super::KjResult> {
+        let id = caller.require_context()?;
+        gate_private(&self.kernel_db().lock(), caller, id, &ContextRef::Current)
+            .map_err(|e| super::KjResult::Err(e))
+    }
+}
+
+/// Refuse a block named by its full key when its context is private to
+/// another caller; see [`resolve_context_ref`].
+pub(crate) fn gate_block_context(db: &KernelDb, caller: &KjCaller, id: ContextId) -> Result<(), String> {
+    gate_private(db, caller, id, &ContextRef::Query(id.to_hex())).map(|_| ())
 }
 
 /// Resolve a context reference against `current`, the context `.` names.
@@ -114,7 +154,10 @@ pub fn resolve_context_ref_including_archived(
     db: &KernelDb,
 ) -> Result<ContextId, String> {
     match ctx_ref {
-        ContextRef::Query(query) => db.resolve_context_including_archived(query).map_err(|e| e.to_string()),
+        ContextRef::Query(query) => {
+            let id = db.resolve_context_including_archived(query).map_err(|e| e.to_string())?;
+            gate_private(db, caller, id, ctx_ref)
+        }
         other => resolve_context_ref(other, caller, db),
     }
 }
@@ -125,7 +168,11 @@ pub fn resolve_context_arg(
     caller: &KjCaller,
     db: &KernelDb,
 ) -> Result<ContextId, String> {
-    resolve_context_arg_from(arg, caller.inv.context_id, db)
+    let ctx_ref = match arg {
+        Some(s) if !s.is_empty() => parse_context_ref(s),
+        _ => ContextRef::Current,
+    };
+    resolve_context_ref(&ctx_ref, caller, db)
 }
 
 /// [`resolve_context_arg`] against `current`, the context `.` names.

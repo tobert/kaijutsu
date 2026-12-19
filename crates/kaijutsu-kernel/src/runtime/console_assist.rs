@@ -54,26 +54,24 @@ pub struct ReviewedTemplate {
 /// script nobody reviewed.
 ///
 /// `collaborator` is the one entry. Its `create/` bucket is a single script,
-/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"` and
-/// `kj tool load 'builtin.turn:done'`. That is inert: the bucket starts no
-/// turn, sends no prompt, attaches no beat or transport, drives and pings
-/// nothing, and runs no network or exec. The binding allows only
-/// `builtin.turn:done` and the load line offers it. The turn loop acts on
-/// `done` only inside a turn, and
-/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The shipped content is pinned by sha256 in the tests,
-/// and no character uses the directory until a collaborator-enabled setup
-/// installs a sheet for it.
+/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"`,
+/// `kj tool load 'builtin.turn:done'`, then `kj binding allow` for
+/// `facade:edit_input` and `facade:submit_input`. That is inert: the bucket
+/// starts no turn, sends no prompt, attaches no beat or transport, drives and
+/// pings nothing, and runs no network or exec.
 ///
-/// `kohai` is not here. Its `create/S50-council-seats.kai` runs
-/// `kj council build`, which for a performer whose layers enable a council
-/// plans seats and spawns a background build that prepares council servers
-/// (`council::sync::build_context_seats`). That is network and model-server
-/// work started by a create, so it is not inert. Listing kohai needs either
-/// that script reviewed against the configured councils, or a create bundle
-/// for collaborators that leaves it out.
+/// The binding grants two kinds of capability. The model tool surface is
+/// `builtin.turn:done` alone: it is the only tool allowed and the only one
+/// loaded, and the turn loop acts on `done` only inside a turn. The two
+/// facades are RPC gates, not model tools. `Broker::check_facade` consults
+/// them for `edit_input` and `submit_input` (and `commit_capture`, which is
+/// not granted), so a person's connection can type into and submit the
+/// collaborator's compose draft without any operator grant. They are never
+/// offered to the model. There is no `shell` or `shell_readonly` facade, and
+/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The
+/// shipped content is pinned by sha256 in the tests, and no character uses
+/// the directory until a collaborator-enabled setup installs a sheet for it.
 ///
-/// `shipped_create_scripts_match_the_reviewed_names` rereads the shipped
-/// scripts so a new or renamed script fails until someone reviews it.
 pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
     rc_dir: "collaborator",
     create_scripts: &["S10-binding.kai"],
@@ -156,6 +154,173 @@ impl HumanOrigin {
     #[cfg(test)]
     pub(crate) fn for_test(owner: PrincipalId) -> Self {
         Self { owner, _p: () }
+    }
+}
+
+/// Proof that a connection's key is a `user` key of `owner` right now. The
+/// RPC layer mints it after re-reading the key from the keyring; nothing in
+/// the kernel does, so no kj verb, model or tool can hold one.
+pub struct OwnerUserKey {
+    owner: PrincipalId,
+    _p: (),
+}
+
+impl OwnerUserKey {
+    /// Only the RPC layer calls this, after `auth.db` said the calling key is
+    /// a `user` key and its principal is `owner`.
+    pub fn from_verified_user_key(owner: PrincipalId) -> Self {
+        Self { owner, _p: () }
+    }
+
+    pub fn owner(&self) -> PrincipalId {
+        self.owner
+    }
+}
+
+/// On whose behalf a context is read, for [`may_read_context`].
+pub enum ReadAs {
+    /// A person's `user` key, verified now.
+    OwnerUserKey(OwnerUserKey),
+    /// The assist turn reading its own context.
+    KernelAssist(ContextId),
+    /// Anyone else: another key, a model, a kj verb.
+    Other,
+}
+
+/// A read of a private context was refused, or its owner could not be read.
+/// Callers word it as they word a context that does not exist, so a refusal
+/// tells nothing about whether the context is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRefusal;
+
+impl std::fmt::Display for ReadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("context not found")
+    }
+}
+
+impl std::error::Error for ReadRefusal {}
+
+/// Whether `ctx`'s content may be read as `as_`. A context that is not
+/// private is always readable. A private one, an assist context or a copy of
+/// one, reads only for its owner's `user` key or for the assist turn itself.
+/// A database error refuses: a context that cannot be classified is not
+/// served. The answer comes from the tables on every call.
+pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(), ReadRefusal> {
+    let owner = db.console_private_owner(ctx).map_err(|error| {
+        tracing::error!(%ctx, %error, "console assist: could not classify a context for reading, refusing");
+        ReadRefusal
+    })?;
+    let Some(owner) = owner else { return Ok(()) };
+    match as_ {
+        ReadAs::OwnerUserKey(key) if key.owner == owner => Ok(()),
+        ReadAs::KernelAssist(assist) if *assist == ctx => Ok(()),
+        _ => Err(ReadRefusal),
+    }
+}
+
+/// An input call was refused. Callers word it as they word a context that
+/// does not exist, so a refusal tells nothing about whether the context is
+/// there or who owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRefusal;
+
+impl std::fmt::Display for InputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("context not found")
+    }
+}
+
+impl std::error::Error for InputRefusal {}
+
+/// Whether the person behind `key` may type into `ctx`: edit or submit its
+/// draft, prompt it, run a shell in it or author a block into it.
+///
+/// Only the owner may, and the owner is the live root person at the top of
+/// the context's senpai chain ([`KernelDb::live_lineage_root`]). A senpai or
+/// lead connection does not type into a kohai's draft. An assist context and
+/// a copy of one take no input here at all: the assisted submit is their only
+/// way in. A lineage with no live root (a legacy model console, a retired
+/// root, a context that is not there) refuses, and so does anything that
+/// cannot be read: a missing ancestor, a senpai cycle, a database error. The
+/// answer comes from the tables on every call.
+///
+/// The capability checks (`facade:edit_input` and the rest) are a second
+/// layer the caller still runs.
+pub fn may_input(db: &KernelDb, ctx: ContextId, key: &OwnerUserKey) -> Result<(), InputRefusal> {
+    match db.console_private_owner(ctx) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(InputRefusal),
+        Err(error) => {
+            tracing::error!(%ctx, %error, "input gate: could not classify a context, refusing");
+            return Err(InputRefusal);
+        }
+    }
+    match db.live_lineage_root(ctx) {
+        Ok(Some(root)) if root == key.owner => Ok(()),
+        Ok(_) => Err(InputRefusal),
+        Err(error) => {
+            tracing::error!(%ctx, %error, "input gate: could not walk the lineage, refusing");
+            Err(InputRefusal)
+        }
+    }
+}
+
+/// Proof that `principal` performs `ctx` itself: it is the context's own
+/// performer, the context is live, not archived, not performed by a person
+/// and not an assist context or a copy of one. Only [`own_seat`] makes one,
+/// from the tables, so it cannot be built by hand.
+///
+/// It needs no key role: any authenticated key of the performing agent holds
+/// its seat, subject to every capability, gate and approval check the shell
+/// still runs. Limiting it to `specialized-mcp` keys is possible future
+/// hardening and is not done now. It is not an
+/// [`OwnerUserKey`] and no input path accepts it: it lets a character act in
+/// its own seat, never type as a person or speak in another's context.
+pub struct OwnSeat {
+    principal: PrincipalId,
+    ctx: ContextId,
+    _p: (),
+}
+
+impl OwnSeat {
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    pub fn context(&self) -> ContextId {
+        self.ctx
+    }
+}
+
+/// Whether `principal` performs `ctx` itself, and so holds its seat: the
+/// context's performer is `principal`, a character that is not a person, and
+/// the context is not archived, not an assist context and not a copy of one.
+/// The answer comes from the tables on every call. A context that is not
+/// there, a database error and a principal that cannot be classified all
+/// refuse. The refusal reads as a context that does not exist.
+pub fn own_seat(db: &KernelDb, ctx: ContextId, principal: PrincipalId) -> Result<OwnSeat, InputRefusal> {
+    let refuse = |what: &str, error: &dyn std::fmt::Display| {
+        tracing::error!(%ctx, %error, "own seat: could not {what}, refusing");
+        InputRefusal
+    };
+    match db.console_private_owner(ctx) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(InputRefusal),
+        Err(error) => return Err(refuse("classify a context", &error)),
+    }
+    let row = match db.get_context(ctx) {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(InputRefusal),
+        Err(error) => return Err(refuse("read a context", &error)),
+    };
+    if row.archived_at.is_some() || row.performer != Some(principal) {
+        return Err(InputRefusal);
+    }
+    match db.is_person(principal) {
+        Ok(false) => Ok(OwnSeat { principal, ctx, _p: () }),
+        Ok(true) => Err(InputRefusal),
+        Err(error) => Err(refuse("classify a performer", &error)),
     }
 }
 

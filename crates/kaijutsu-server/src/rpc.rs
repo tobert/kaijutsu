@@ -2128,6 +2128,15 @@ async fn ensure_context_joinable(
     Ok(trace_id)
 }
 
+impl KernelImpl {
+    /// The private contexts this connection may not see in listings and search.
+    fn hidden_contexts(&self) -> Result<std::collections::HashSet<ContextId>, capnp::Error> {
+        crate::console_assist_wire::Reader::of(&self.connection.borrow())
+            .hidden_contexts(&self.kernel.kernel)
+            .map_err(|_| capnp::Error::failed("private contexts unreadable".into()))
+    }
+}
+
 impl kernel::Server for KernelImpl {
     fn get_info(
         self: Rc<Self>,
@@ -2493,6 +2502,8 @@ impl kernel::Server for KernelImpl {
                 (conn.cancel_token(), conn.disconnect_token())
             };
 
+            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+            let kernel = self.kernel.kernel.clone();
             // Cap'n Proto callbacks are not Send, so spawn_local.
             tokio::task::spawn_local(async move {
                 let block_sub = block_flows.subscribe("block.*");
@@ -2504,6 +2515,7 @@ impl kernel::Server for KernelImpl {
                     conn_cancel,
                     disconnect,
                     "FlowBus",
+                    BridgeReader { reader, kernel },
                 )
                 .await;
             });
@@ -2532,6 +2544,15 @@ impl kernel::Server for KernelImpl {
             (conn.cancel_token(), conn.disconnect_token())
         };
 
+        // A private context is subscribed only by its owner's `user` key. A
+        // refusal looks like a context that never changes: the call succeeds and
+        // nothing is ever delivered, so it tells nothing about the context.
+        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+        let kernel = self.kernel.kernel.clone();
+        if reader.may_read(&kernel, context_id).is_err() {
+            return Promise::ok(());
+        }
+
         // Subscribe now, before the reply, so no event published after it is
         // missed; the feed runs on the local set because Cap'n Proto callbacks
         // are not Send.
@@ -2542,6 +2563,7 @@ impl kernel::Server for KernelImpl {
             kernel_id,
             conn_cancel,
             disconnect,
+            Box::new(move || reader.may_read(&kernel, context_id).is_ok()),
         ));
         Promise::ok(())
     }
@@ -2884,6 +2906,8 @@ impl kernel::Server for KernelImpl {
             };
 
             let mut events = turn_flows.subscribe("turn.*");
+            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+            let kernel = self.kernel.kernel.clone();
             tokio::task::spawn_local(async move {
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2911,6 +2935,16 @@ impl kernel::Server for KernelImpl {
                                     break;
                                 }
                             };
+                            // A private context's turns go only to its owner's `user` key,
+                            // checked per event; the rest of the stream is untouched.
+                            let turn_context = match &msg.payload {
+                                TurnFlow::Completed { context_id, .. }
+                                | TurnFlow::Failed { context_id, .. }
+                                | TurnFlow::Requested { context_id, .. } => *context_id,
+                            };
+                            if reader.may_read(&kernel, turn_context).is_err() {
+                                continue;
+                            }
                             match msg.payload {
                                 TurnFlow::Completed {
                                     turn_id,
@@ -3119,6 +3153,10 @@ impl kernel::Server for KernelImpl {
             (conn.principal, conn.session_id)
         };
         trace_span.record("principal.id", user_principal_id.to_string());
+        // Only the owner's user key starts a turn in a context.
+        if let Err(refusal) = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id) {
+            return Promise::err(capnp::Error::failed(refusal.to_string()));
+        }
 
         Promise::from_future(
             async move {
@@ -3148,10 +3186,18 @@ impl kernel::Server for KernelImpl {
         let documents = self.kernel.documents.clone();
 
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_contexts");
+        // An assist context, and a copy of one, is listed only to its owner's
+        // `user` key; for everyone else the list is what it would be without it.
+        let hidden = pry!(
+            crate::console_assist_wire::Reader::of(&self.connection.borrow())
+                .hidden_contexts(&kernel_arc)
+                .map_err(|_| capnp::Error::failed("list_contexts: private contexts unreadable".into()))
+        );
         Promise::from_future(
             async move {
-                let contexts: Vec<kaijutsu_kernel::ContextHandle> =
-                    kernel_arc.drift().read().list_contexts().into_iter().cloned().collect();
+                let contexts: Vec<kaijutsu_kernel::ContextHandle> = kernel_arc
+                    .drift().read().list_contexts().into_iter()
+                    .filter(|ctx| !hidden.contains(&ctx.id)).cloned().collect();
                 let db_map: HashMap<ContextId, ContextRow> = kernel_db_arc
                     .lock()
                     .list_all_contexts()
@@ -3485,9 +3531,16 @@ impl kernel::Server for KernelImpl {
         let connection = self.connection.clone();
         let user_principal_id = self.connection.borrow().principal;
         trace_span.record("principal.id", user_principal_id.to_string());
+        // The owner's user key, or the connection's own seat, runs a shell in a
+        // context; the shell capability check below still runs after it.
+        let owner_gate = crate::console_assist_wire::gate_shell(&self.connection.borrow(), &kernel.kernel, context_id);
 
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate (deny-by-default): humans (app) and agents
                 // (MCP) both reach shell execution through this RPC, so the
                 // allow-set is enforced here for everyone, keyed on the context
@@ -4575,6 +4628,15 @@ impl kernel::Server for KernelImpl {
         let kernel_arc = self.kernel.kernel.clone();
         let user_principal_id = self.connection.borrow().principal;
 
+        // A private context is never a cherry-pick source, for its owner too:
+        // this copies content out under the caller's authorship.
+        if kernel_arc
+            .may_read_context(source_block_id.context_id, &kaijutsu_kernel::runtime::console_assist::ReadAs::Other)
+            .is_err()
+        {
+            return Promise::err(capnp::Error::failed("Source document not found".into()));
+        }
+
         // Get the source document and extract block snapshot (DashMap access is sync)
         let doc_entry = match documents.get(source_block_id.context_id) {
             Some(entry) => entry,
@@ -4651,6 +4713,9 @@ impl kernel::Server for KernelImpl {
                 .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
         );
         let limit = params_reader.get_limit() as usize;
+        if crate::console_assist_wire::Reader::of(&self.connection.borrow()).may_read(&self.kernel.kernel, context_id).is_err() {
+            return Promise::err(capnp::Error::failed("Document not found".into()));
+        }
 
         let _ctx_span = if let Some(drift) = self.kernel.kernel.drift().try_read() {
             let trace_id = drift.trace_id_for_context(context_id).unwrap_or([0u8; 16]);
@@ -5095,8 +5160,15 @@ impl kernel::Server for KernelImpl {
         let kernel = self.kernel.clone();
         // Draft ownership always comes from the authenticated connection.
         let principal_id = self.connection.borrow().principal;
+        // Only the owner's user key types into a context; the capability check
+        // below still runs after it, and a refusal writes nothing.
+        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate — every client's compose typing (app,
                 // tui, ACP) reaches the draft through this RPC, so the
                 // allow-set is enforced here for everyone.
@@ -5197,9 +5269,17 @@ impl kernel::Server for KernelImpl {
         let kernel = self.kernel.clone();
         let connection = self.connection.clone();
         let user_principal_id = self.connection.borrow().principal;
+        // One owner gate in front of both branches (the model turn and the
+        // person-performed draft that runs as a shell), before any capability
+        // check and before the draft is read.
+        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
 
         Promise::from_future(
             async move {
+                if owner_gate.is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 // Shared facade gate (deny-by-default): every client's Enter
                 // in compose reaches submit through this RPC.
                 if let Err(e) = kernel
@@ -5327,12 +5407,13 @@ impl kernel::Server for KernelImpl {
         let query = pry!(pry!(p.get_query()).to_str()).to_string();
         let k = p.get_k() as usize;
         let kernel = self.kernel.clone();
+        let hidden = pry!(self.hidden_contexts());
 
         Promise::from_future(
             async move {
                 let search_results = match &kernel.kj_dispatcher.semantic_index() {
                     Some(idx) => {
-                        idx.search(&query, k).await
+                        idx.search_excluding(&query, k, &hidden).await
                             .map_err(|e| capnp::Error::failed(format!("search: {}", e)))?
                     }
                     None => return Err(capnp::Error::failed(
@@ -5374,13 +5455,14 @@ impl kernel::Server for KernelImpl {
         );
         let k = p.get_k() as usize;
         let kernel = self.kernel.clone();
+        let hidden = pry!(self.hidden_contexts());
 
         Promise::from_future(
             async move {
                 let search_results = match &kernel.kj_dispatcher.semantic_index() {
                     Some(idx) => {
                         let idx = idx.clone();
-                        tokio::task::spawn_blocking(move || idx.neighbors(context_id, k))
+                        tokio::task::spawn_blocking(move || idx.neighbors_excluding(context_id, k, &hidden))
                             .await
                             .map_err(|e| capnp::Error::failed(format!("spawn_blocking: {}", e)))?
                             .map_err(|e| capnp::Error::failed(format!("neighbors: {}", e)))?
@@ -5416,13 +5498,14 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(p.get_trace(), "get_clusters");
         let min_cluster_size = p.get_min_cluster_size() as usize;
         let kernel = self.kernel.clone();
+        let hidden = pry!(self.hidden_contexts());
 
         Promise::from_future(
             async move {
                 let clusters = match &kernel.kj_dispatcher.semantic_index() {
                     Some(idx) => {
                         let idx = idx.clone();
-                        tokio::task::spawn_blocking(move || idx.clusters(min_cluster_size))
+                        tokio::task::spawn_blocking(move || idx.clusters_excluding(min_cluster_size, &hidden))
                             .await
                             .map_err(|e| capnp::Error::failed(format!("spawn_blocking: {}", e)))?
                             .map_err(|e| capnp::Error::failed(format!("clusters: {}", e)))?
@@ -5460,6 +5543,8 @@ impl kernel::Server for KernelImpl {
             ContextId::try_from_slice(context_id_bytes)
                 .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
         );
+
+        pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
 
         let query_reader = pry!(p.get_query());
         let query = pry!(parse_block_query(&query_reader));
@@ -5517,6 +5602,7 @@ impl kernel::Server for KernelImpl {
                 .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
         );
 
+        pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
         let documents = &self.kernel.documents;
         let version = pry!(
             documents
@@ -5605,6 +5691,8 @@ impl kernel::Server for KernelImpl {
             let registry = self.kernel.subscription_registry.clone();
             let dedupe_key = (principal_id, instance.clone());
             let wire_filter = if has_filter { Some(filter) } else { None };
+            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+            let kernel = self.kernel.kernel.clone();
 
             let generation = next_subscription_generation();
             let cleanup_guard = SubscriptionCleanupGuard {
@@ -5632,6 +5720,7 @@ impl kernel::Server for KernelImpl {
                     conn_cancel,
                     disconnect,
                     "Filtered FlowBus",
+                    BridgeReader { reader, kernel },
                 )
                 .await;
             });
@@ -5869,6 +5958,25 @@ impl kernel::Server for KernelImpl {
             PrincipalId::try_from_slice(pry!(p.get_principal_id()))
                 .ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))
         );
+
+        // A block's author is the connection's own principal, never one the
+        // request names, and only the owner's user key authors into a context.
+        // Both checks come before anything is written.
+        // The one exception is a hook mirror, which writes under the agent
+        // session it mirrors: allowed only into the context the connection
+        // performs itself, and only for an id of the session shape.
+        let gated = if principal_id == self.connection.borrow().principal {
+            crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id)
+        } else if principal_id.is_agent_session_shaped() {
+            crate::console_assist_wire::gate_session_mirror(&self.connection.borrow(), &self.kernel.kernel, context_id, principal_id)
+        } else {
+            results.get().set_error("authorBlock: principalId must be the connection's own principal".to_string());
+            return Promise::ok(());
+        };
+        if let Err(refusal) = gated {
+            results.get().set_error(refusal.to_string());
+            return Promise::ok(());
+        }
 
         let parent_id = if p.get_has_parent_id() {
             Some(pry!(parse_block_id_from_reader(&pry!(p.get_parent_id()))))
@@ -6859,6 +6967,7 @@ async fn execute_shell_command(
     kernel: &SharedKernelState,
     connection: &Rc<RefCell<ConnectionState>>,
 ) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
+    refuse_private_read(connection, &kernel.kernel, context_id)?;
     let session = connection.borrow().session_id;
     let reviewer = context_reviewer_for(kernel, context_id, user_principal_id).await;
     let identity = ShellIdentity { requester: user_principal_id, performer: user_principal_id,
@@ -6897,6 +7006,16 @@ fn kj_command_catalog() -> Vec<KjCatalogEntry> {
 
 /// The runtime retains accepted execution and result review; RPC only resolves
 /// connection identity and translates the immediate result or typed Pending.
+/// Refuse a read of a private context for a connection that may not read it,
+/// in the words of a context that does not exist.
+fn refuse_private_read(
+    connection: &Rc<RefCell<ConnectionState>>, kernel: &Kernel, context_id: ContextId,
+) -> Result<(), capnp::Error> {
+    crate::console_assist_wire::Reader::of(&connection.borrow())
+        .may_read(kernel, context_id)
+        .map_err(|_| capnp::Error::failed(kaijutsu_kernel::BlockStoreError::DocumentNotFound(context_id).to_string()))
+}
+
 async fn execute_kj_command(
     context_id: ContextId,
     principal: PrincipalId,
@@ -6905,6 +7024,7 @@ async fn execute_kj_command(
     connection: &Rc<RefCell<ConnectionState>>,
     quiet: bool,
 ) -> Result<Result<ExecutedKj, kaijutsu_types::Refusal>, capnp::Error> {
+    refuse_private_read(connection, &kernel.kernel, context_id)?;
     let session = connection.borrow().session_id;
     let reviewer = context_reviewer_for(kernel, context_id, principal).await;
     let identity = ShellIdentity { requester: principal, performer: principal, reviewer, context: context_id, session };
@@ -8007,6 +8127,12 @@ async fn kick_slow_subscriber(
     }
 }
 
+/// Who a firehose bridge sends to, asked again for each event.
+struct BridgeReader {
+    reader: crate::console_assist_wire::Reader,
+    kernel: Arc<Kernel>,
+}
+
 /// Shared FlowBus -> BlockEvents bridge loop (`filter` is None for `subscribe_blocks`).
 #[allow(clippy::too_many_arguments)]
 async fn run_block_bridge(
@@ -8017,6 +8143,7 @@ async fn run_block_bridge(
     conn_cancel: CancellationToken,
     disconnect: DisconnectToken,
     label: &'static str,
+    readers: BridgeReader,
 ) {
     use kaijutsu_kernel::flows::FlowRecv;
 
@@ -8117,6 +8244,14 @@ async fn run_block_bridge(
         while i < pending.len() {
             let success = match &pending[i] {
                 BridgeItem::Block(msg) => {
+                    // A private context's events go only to its owner's `user`
+                    // key, checked now and per event: a revoked key, or one
+                    // that was never the owner's, simply stops seeing them.
+                    // Ordinary events keep flowing, and the connection stays.
+                    if readers.reader.may_read(&readers.kernel, msg.payload.context_id()).is_err() {
+                        i += 1;
+                        continue;
+                    }
                     // Server-side filter before serializing to the wire.
                     if let Some(f) = &filter
                         && !msg.payload.matches_filter(f)

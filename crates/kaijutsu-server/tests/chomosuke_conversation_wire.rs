@@ -25,7 +25,9 @@ fn conversation_observer_publishes_and_reads_previous_summary_once_per_change() 
         let configured = kj.execute_kj_quiet(root, &["character".into(), "model".into(), "set".into(), character.clone(), "mock/mock-model".into(), "--max-tokens".into(), "4096".into()]).await.unwrap();
         assert_eq!(configured.exit_code, 0, "model setup: {}", configured.stderr);
         let source = common::create_context(&kj, "observed-conversation").await.unwrap();
-        let author = common::seed_turn_identity(&server, source);
+        common::seed_turn_identity(&server, source);
+        // A block is authored as the connection's own principal.
+        let author = client.whoami().await.unwrap().principal_id;
         let first_id = kj.author_block(&AuthorBlock::text(source, author, Role::User, "We chose the quiet route.")).await.unwrap();
         let mut args = kaijutsu_client::context_create_argv("conversation-observer", &character, None);
         args.extend(["--env".into(), format!("KJ_SUMMARY_CONTEXT={}", source.to_hex())]);

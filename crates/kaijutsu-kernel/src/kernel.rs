@@ -1273,6 +1273,30 @@ impl Kernel {
         tokio::spawn(async move { crate::council::sync::build_seats(&kernel).await });
     }
 
+    /// Whether `ctx` may be read as `as_`; see
+    /// [`crate::runtime::console_assist::may_read_context`].
+    pub fn may_read_context(
+        &self, ctx: kaijutsu_types::ContextId, as_: &crate::runtime::console_assist::ReadAs,
+    ) -> Result<(), crate::runtime::console_assist::ReadRefusal> {
+        crate::runtime::console_assist::may_read_context(&self.kernel_db().lock(), ctx, as_)
+    }
+
+    /// Whether the person behind `key` may type into `ctx`; see
+    /// [`crate::runtime::console_assist::may_input`].
+    pub fn may_input(
+        &self, ctx: kaijutsu_types::ContextId, key: &crate::runtime::console_assist::OwnerUserKey,
+    ) -> Result<(), crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
+    }
+
+    /// Whether `principal` performs `ctx` itself; see
+    /// [`crate::runtime::console_assist::own_seat`].
+    pub fn own_seat(
+        &self, ctx: kaijutsu_types::ContextId, principal: kaijutsu_types::PrincipalId,
+    ) -> Result<crate::runtime::console_assist::OwnSeat, crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::own_seat(&self.kernel_db().lock(), ctx, principal)
+    }
+
     pub fn kernel_db(&self) -> &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>> {
         &self.db
     }

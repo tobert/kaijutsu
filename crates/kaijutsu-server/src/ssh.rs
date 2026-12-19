@@ -369,6 +369,13 @@ impl SshServerConfig {
                 Some("ephemeral root"),
             )
             .expect("init the ephemeral root character");
+            // The root key stands in for a person's own key, which typing into
+            // a context requires to be a `user` key; `init` leaves it `unknown`.
+            let fingerprint = root_key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+            assert!(
+                auth_db.set_key_role(&fingerprint, crate::auth_db::KeyRole::User).expect("set the ephemeral root key role"),
+                "the ephemeral root key is bound"
+            );
             Self::seed_ephemeral_performer(&kernel_db);
         }
 

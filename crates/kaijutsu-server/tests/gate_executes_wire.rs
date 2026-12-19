@@ -185,6 +185,8 @@ async fn seats() -> Seats {
         .lock()
         .assign_test_review_recasting(worker, Some(worker_principal), Some(approver_principal))
         .unwrap();
+    // The approver answers from its own seat: a character runs shell in the context it performs.
+    kernel.kernel_db.lock().assign_test_review_recasting(approver, Some(approver_principal), None).unwrap();
     Seats {
         _worker_client: worker_client,
         _approver_client: approver_client,
