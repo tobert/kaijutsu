@@ -7,11 +7,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-const MAX_TAKES: usize = 8;
-const MAX_RECORDS: usize = 32;
+/// Takes held in RAM at once. A snapshot asks for every part together so
+/// each source is cut before its history moves on: 5 min of one 48 kHz
+/// stereo input is about 8 parts of up to 16 MiB, plus one per MIDI source.
+const MAX_TAKES: usize = 48;
+const MAX_RECORDS: usize = 128;
 const MAX_TAKE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FUTURE_HEAD: Duration = Duration::from_millis(50);
-const MAX_POOL_BYTES: usize = 32 * 1024 * 1024;
+/// RAM held by protected takes. Each reserves a whole artifact until it is
+/// encoded, so this bounds the copy a snapshot makes of the history.
+const MAX_POOL_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -591,8 +596,10 @@ mod tests {
     #[test]
     fn preparing_requests_are_charged_before_allocating_snapshots() {
         let mut pool = Pool::default();
-        pool.reserve(request()).unwrap();
-        pool.reserve(request()).unwrap();
+        // Each reservation is charged a whole artifact before it allocates.
+        let fits = MAX_TAKES.min(MAX_POOL_BYTES / MAX_TAKE_BYTES);
+        assert!(fits >= 10, "a 5 min snapshot of one input and its MIDI fits at once");
+        for _ in 0..fits { pool.reserve(request()).unwrap(); }
         assert!(pool.reserve(request()).is_err());
     }
 

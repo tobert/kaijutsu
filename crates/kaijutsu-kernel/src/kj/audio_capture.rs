@@ -11,8 +11,10 @@ use kaijutsu_types::PrincipalId;
 use crate::{Kernel, audio_nodes::{AUDIO_ACTIONS, AudioRequest}, vfs::VfsOps};
 use super::{KjCaller, KjDispatcher, KjResult};
 
-const MAX_ACTIVE: usize = 8;
-const MAX_JOBS: usize = 32;
+/// Active and remembered keep jobs. A snapshot of 5 min of one 48 kHz
+/// stereo input is about 8 PCM parts plus one per MIDI source.
+const MAX_ACTIVE: usize = 48;
+const MAX_JOBS: usize = 128;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CANCEL_POLLS: usize = 20;
@@ -174,6 +176,127 @@ fn reported_path(job: &Job, status: &Value) -> Result<PathBuf, String> {
 
 fn result(value: Value) -> KjResult { KjResult::ok_with_data(value.to_string(), value) }
 
+fn owners_of(caller: &KjCaller) -> Vec<PrincipalId> {
+    let mut owners = vec![caller.inv.actor_id];
+    if caller.inv.principal_id != caller.inv.actor_id { owners.push(caller.inv.principal_id); }
+    owners
+}
+
+/// `[start, end)` on the kernel clock, in epoch nanoseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KeepWindow {
+    pub start_epoch_ns: u64,
+    pub end_epoch_ns: u64,
+}
+
+pub(super) struct SnapshotRequest {
+    pub nodes: Vec<String>,
+    pub sources: Vec<String>,
+    pub last: Duration,
+    pub ago: Duration,
+    pub into: Option<String>,
+}
+
+/// The longest window one snapshot takes (the most any retention allows).
+const SNAPSHOT_MAX: Duration = Duration::from_secs(60 * 60);
+/// How long a snapshot waits for its uploads before reporting them pending.
+const SNAPSHOT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const SNAPSHOT_MIME: &str = "application/vnd.kaijutsu.audio-snapshot+json";
+/// Kept off each PCM part, below the node's per-artifact maximum, so a
+/// window that rounds up a frame still fits.
+const PART_MARGIN: Duration = Duration::from_secs(1);
+/// Kept off the oldest retained edge, which moves on while the keeps travel.
+const EDGE_MARGIN: Duration = Duration::from_millis(500);
+
+fn epoch_now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// One source a snapshot can take, read from a node's inventory.
+#[derive(Clone, Debug, PartialEq)]
+struct SnapshotCandidate {
+    source: String,
+    /// A human name: the MIDI port's client, or the PCM address.
+    label: String,
+    generation: Uuid,
+    covered_seconds: f64,
+    /// PCM: the longest window one artifact holds. MIDI: none.
+    max_part_seconds: Option<u32>,
+}
+
+/// The listening sources of a node that hold anything: MIDI sources with
+/// retained events, and PCM inputs with coverage.
+fn snapshot_candidates(inventory: &Value) -> Vec<SnapshotCandidate> {
+    let mut out = Vec::new();
+    let ports = inventory["ports"].as_array().cloned().unwrap_or_default();
+    for source in inventory["sources"].as_array().into_iter().flatten() {
+        let (Some(address), Some(generation)) = (source["address"].as_str(), source["generation"].as_str().and_then(|g| g.parse().ok())) else { continue };
+        if source["listening"] != true || source["retained_events"].as_u64().unwrap_or(0) == 0 { continue; }
+        let label = ports.iter().find(|p| p["address"] == address)
+            .and_then(|p| p["client_name"].as_str()).unwrap_or(address).to_string();
+        out.push(SnapshotCandidate { source: address.into(), label, generation,
+            covered_seconds: source["covered_seconds"].as_f64().unwrap_or(0.0), max_part_seconds: None });
+    }
+    for source in inventory["pcm"]["sources"].as_array().into_iter().flatten() {
+        let (Some(address), Some(generation)) = (source["address"].as_str(), source["generation"].as_str().and_then(|g| g.parse().ok())) else { continue };
+        if source["listening"] != true || source["covered_seconds"].as_f64().unwrap_or(0.0) <= 0.0 { continue; }
+        out.push(SnapshotCandidate { source: address.into(), label: address.into(), generation,
+            covered_seconds: source["covered_seconds"].as_f64().unwrap_or(0.0),
+            max_part_seconds: source["max_keep_seconds"].as_u64().map(|s| s as u32) });
+    }
+    out
+}
+
+/// The windows to keep from `candidate`: `[start, end)` trimmed to what it
+/// still holds, and for PCM split into consecutive parts one artifact holds.
+fn plan_parts(candidate: &SnapshotCandidate, start_ns: u64, end_ns: u64, now_ns: u64) -> Result<Vec<KeepWindow>, String> {
+    let covered_from = now_ns.saturating_sub((candidate.covered_seconds * 1e9) as u64) + EDGE_MARGIN.as_nanos() as u64;
+    let start = start_ns.max(covered_from);
+    if start >= end_ns {
+        return Err(format!("holds only the last {:.1} s", candidate.covered_seconds));
+    }
+    let Some(max_part) = candidate.max_part_seconds else {
+        return Ok(vec![KeepWindow { start_epoch_ns: start, end_epoch_ns: end_ns }]);
+    };
+    let part = Duration::from_secs(u64::from(max_part)).saturating_sub(PART_MARGIN);
+    if part.is_zero() {
+        return Err(format!("its format allows only {max_part} s per artifact"));
+    }
+    let step = part.as_nanos() as u64;
+    let mut parts = Vec::new();
+    let mut at = start;
+    while at < end_ns {
+        let next = (at + step).min(end_ns);
+        parts.push(KeepWindow { start_epoch_ns: at, end_epoch_ns: next });
+        at = next;
+    }
+    Ok(parts)
+}
+
+/// The pointer block's text: when, how long, and every part's hash, so a
+/// person or model can find and fetch the take.
+fn snapshot_summary(manifest: &Value, manifest_hash: &str) -> String {
+    let start = manifest["start_epoch_ns"].as_u64().unwrap_or(0);
+    let end = manifest["end_epoch_ns"].as_u64().unwrap_or(0);
+    let requested = manifest["requested_at_epoch_ns"].as_u64().unwrap_or(0);
+    let mut text = format!(
+        "audio snapshot: {:.1} s, ending {:.1} s before the request\nmanifest {manifest_hash} ({SNAPSHOT_MIME})\n",
+        (end.saturating_sub(start)) as f64 / 1e9,
+        (requested.saturating_sub(end)) as f64 / 1e9,
+    );
+    for part in manifest["parts"].as_array().into_iter().flatten() {
+        let seconds = (part["end_epoch_ns"].as_u64().unwrap_or(0).saturating_sub(part["start_epoch_ns"].as_u64().unwrap_or(0))) as f64 / 1e9;
+        text.push_str(&format!("- {} {} ({}), {seconds:.1} s, {}: {}\n",
+            part["node"].as_str().unwrap_or("?"), part["source"].as_str().unwrap_or("?"),
+            part["label"].as_str().unwrap_or("?"), part["mime"].as_str().unwrap_or("?"), part["hash"].as_str().unwrap_or("?")));
+    }
+    for skipped in manifest["skipped"].as_array().into_iter().flatten() {
+        text.push_str(&format!("- skipped {} {}: {}\n", skipped["node"].as_str().unwrap_or("?"),
+            skipped["source"].as_str().unwrap_or(""), skipped["reason"].as_str().unwrap_or("?")));
+    }
+    text
+}
+
 async fn new_staging(kernel: &Kernel) -> Result<PathBuf, String> {
     let mapped = kernel.vfs().real_path(Path::new("/tmp")).await.map_err(|e| e.to_string())?;
     if mapped.as_deref() != Some(Path::new("/tmp")) { return Err("audio keep requires VFS /tmp mapped to host /tmp".into()); }
@@ -211,8 +334,16 @@ impl KjDispatcher {
         if caller.inv.context_id.is_none() {
             return KjResult::Err("kj audio keep needs a joined context".into());
         }
-        let mut owners = vec![caller.inv.actor_id];
-        if caller.inv.principal_id != caller.inv.actor_id { owners.push(caller.inv.principal_id); }
+        match self.start_keep(node, source, generation, seconds, None, owners_of(caller)).await {
+            Ok(job) => result(job.view()),
+            Err(e) => KjResult::Err(e),
+        }
+    }
+
+    /// Start one keep job: stage, reserve a slot, ask the node to protect the
+    /// window, then leave `run_job` to accept the upload into CAS and release.
+    /// `Ok` once the node acknowledged protection.
+    async fn start_keep(&self, node: String, source: String, generation: Uuid, seconds: u32, window: Option<KeepWindow>, owners: Vec<PrincipalId>) -> Result<Arc<Job>, String> {
         let prepared = async {
             let instance = select_instance(self.kernel(), &node).await?;
             let id = Uuid::new_v4();
@@ -223,8 +354,11 @@ impl KjDispatcher {
             if let Err(e) = self.audio_keeps.insert(job.clone()) { cleanup(&job.path.lock())?; return Err(e); }
             Ok(job)
         }.await;
-        let job = match prepared { Ok(job) => job, Err(e) => return KjResult::Err(e) };
-        let params = json!({"id":job.id,"source":source,"generation":generation,"seconds":seconds,"upload_path":*job.path.lock()});
+        let job = prepared?;
+        let mut params = json!({"id":job.id,"source":source,"generation":generation,"seconds":seconds,"upload_path":*job.path.lock()});
+        if let Some(window) = window {
+            params["window"] = json!({"start_epoch_ns": window.start_epoch_ns, "end_epoch_ns": window.end_epoch_ns});
+        }
         let acknowledgement = invoke(self.kernel(), &job.node, &job.instance, "keep", params).await;
         // A peer error string can be an application refusal or a transport /
         // timeout / decode failure on the RPC bridge. Preserve the reserved
@@ -250,9 +384,128 @@ impl KjDispatcher {
         let worker = job.clone();
         tokio::spawn(async move { run_job(kernel, worker).await; });
         if job.state.lock().phase == "reserving" {
-            return KjResult::Err(format!("keep {} has no confirmed protection acknowledgement; inspect with kj audio keep-status {}: {}", job.id, job.id, job.state.lock().error.as_deref().unwrap_or("unknown reply")));
+            return Err(format!("keep {} has no confirmed protection acknowledgement; inspect with kj audio keep-status {}: {}", job.id, job.id, job.state.lock().error.as_deref().unwrap_or("unknown reply")));
         }
-        result(job.view())
+        Ok(job)
+    }
+
+    /// `kj audio snapshot`: keep the same kernel-time window from every
+    /// retained source of the chosen nodes, as one take. PCM windows longer
+    /// than one artifact holds are kept as consecutive parts. A manifest
+    /// naming every part goes to CAS, and a pointer block to the requesting
+    /// context (or `into`).
+    pub(super) async fn audio_snapshot(&self, request: SnapshotRequest, caller: &KjCaller) -> KjResult {
+        let Some(home) = caller.inv.context_id else {
+            return KjResult::Err("kj audio snapshot needs a joined context".into());
+        };
+        let target = match request.into.as_deref() {
+            None => home,
+            Some(reference) => {
+                let db = self.kernel_db().lock();
+                match super::refs::resolve_context_arg(Some(reference), caller, &db) {
+                    Ok(id) => id,
+                    Err(e) => return KjResult::Err(format!("kj audio snapshot: {e}")),
+                }
+            }
+        };
+        if request.last.is_zero() || request.last > SNAPSHOT_MAX {
+            return KjResult::Err(format!("--last must be above 0 and at most {} min", SNAPSHOT_MAX.as_secs() / 60));
+        }
+        let now_ns = epoch_now_ns();
+        let end_ns = now_ns.saturating_sub(request.ago.as_nanos() as u64);
+        let start_ns = end_ns.saturating_sub(request.last.as_nanos() as u64);
+        let nodes = if request.nodes.is_empty() { self.kernel().audio_nodes().read().node_names() } else { request.nodes.clone() };
+        if nodes.is_empty() {
+            return KjResult::Err("no audio node is connected".into());
+        }
+
+        // Plan: every retained source of every node, its window trimmed to
+        // what the node still holds, PCM split into parts that fit.
+        let mut plan = Vec::new();
+        let mut skipped = Vec::new();
+        for node in &nodes {
+            let inventory = match async {
+                let instance = select_instance(self.kernel(), node).await?;
+                invoke(self.kernel(), node, &instance, "inventory", json!({})).await
+            }.await {
+                Ok(value) => value,
+                Err(e) => { skipped.push(json!({"node": node, "reason": e})); continue; }
+            };
+            for candidate in snapshot_candidates(&inventory) {
+                if !request.sources.is_empty() && !request.sources.iter().any(|s| s == &candidate.source) { continue; }
+                match plan_parts(&candidate, start_ns, end_ns, now_ns) {
+                    Ok(parts) => plan.extend(parts.into_iter().map(|window| (node.clone(), candidate.clone(), window))),
+                    Err(reason) => skipped.push(json!({"node": node, "source": candidate.source, "reason": reason})),
+                }
+            }
+        }
+        if plan.is_empty() {
+            return KjResult::Err(format!("nothing to snapshot in that window: {}", Value::Array(skipped)));
+        }
+
+        // Ask for every part at once, so each source is cut before its
+        // history moves on; then wait for the uploads to land in CAS.
+        let owners = owners_of(caller);
+        let started = futures::future::join_all(plan.iter().map(|(node, candidate, window)| {
+            let seconds = (window.end_epoch_ns - window.start_epoch_ns).div_ceil(1_000_000_000).max(1) as u32;
+            self.start_keep(node.clone(), candidate.source.clone(), candidate.generation, seconds, Some(*window), owners.clone())
+        })).await;
+        let deadline = std::time::Instant::now() + SNAPSHOT_UPLOAD_TIMEOUT;
+        let mut parts = Vec::new();
+        for ((node, candidate, window), started) in plan.into_iter().zip(started) {
+            let entry = json!({"node": node, "source": candidate.source, "label": candidate.label, "generation": candidate.generation,
+                "start_epoch_ns": window.start_epoch_ns, "end_epoch_ns": window.end_epoch_ns});
+            let job = match started {
+                Ok(job) => job,
+                Err(e) => { skipped.push(json!({"node": node, "source": candidate.source, "reason": e})); continue; }
+            };
+            let outcome = loop {
+                let (phase, hash, error) = { let s = job.state.lock(); (s.phase, s.hash.clone(), s.error.clone()) };
+                if phase == "complete" { break Ok(hash.unwrap_or_default()); }
+                if matches!(phase, "failed" | "cancelled") || job.state.lock().protocol_error {
+                    break Err(error.unwrap_or_else(|| phase.to_string()));
+                }
+                if std::time::Instant::now() >= deadline { break Err(format!("still {phase} after {} s; see kj audio keep-status {}", SNAPSHOT_UPLOAD_TIMEOUT.as_secs(), job.id)); }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            match outcome {
+                Ok(hash) => {
+                    let mut entry = entry;
+                    entry["hash"] = hash.into();
+                    entry["mime"] = job.state.lock().mime.into();
+                    entry["bytes"] = job.state.lock().bytes.into();
+                    parts.push(entry);
+                }
+                Err(reason) => { let mut entry = entry; entry["reason"] = reason.into(); skipped.push(entry); }
+            }
+        }
+        if parts.is_empty() {
+            return KjResult::Err(format!("snapshot kept nothing: {}", Value::Array(skipped)));
+        }
+
+        let manifest = json!({"v": 1, "kind": "audio-snapshot", "requested_at_epoch_ns": now_ns,
+            "requested_by": caller.inv.principal_id.to_string(), "performer": caller.inv.actor_id.to_string(),
+            "start_epoch_ns": start_ns, "end_epoch_ns": end_ns, "parts": parts, "skipped": skipped});
+        let manifest_hash = {
+            use kaijutsu_cas::ContentStore;
+            let bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serializes");
+            match self.kernel().cas().store(&bytes, SNAPSHOT_MIME) {
+                Ok(hash) => hash.to_string(),
+                Err(e) => return KjResult::Err(format!("snapshot manifest not stored: {e}")),
+            }
+        };
+        let summary = snapshot_summary(&manifest, &manifest_hash);
+        let block = match self.blocks.insert_block_marked(
+            target, None, None, kaijutsu_types::Role::Asset, kaijutsu_types::BlockKind::Text, summary.clone(),
+            kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(caller.inv.actor_id), None,
+        ) {
+            Ok(id) => id.to_key(),
+            Err(e) => return KjResult::Err(format!("snapshot kept as {manifest_hash}, but its pointer block failed: {e}")),
+        };
+        let mut data = manifest;
+        data["manifest"] = manifest_hash.into();
+        data["block"] = block.into();
+        KjResult::ok_with_data(summary, data)
     }
 
     pub(super) async fn audio_keep_retry(&self, id: Uuid, caller: &KjCaller) -> KjResult {
@@ -1004,6 +1257,130 @@ mod tests {
         daemon.await.unwrap();
         assert_eq!(d.kernel().cas().inspect(&hash).unwrap().unwrap().mime_type, kaijutsu_audio::PCM_WAV_MIME);
         assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
+    }
+
+    fn inventory_fixture() -> Value {
+        json!({
+            "ports": [{"address": "36:0", "client_name": "KeyStep Pro"}],
+            "sources": [
+                {"address": "36:0", "generation": "00000000-0000-0000-0000-000000000036", "listening": true, "retained_events": 900, "covered_seconds": 600.0},
+                {"address": "32:0", "generation": "00000000-0000-0000-0000-000000000032", "listening": true, "retained_events": 0, "covered_seconds": 600.0},
+            ],
+            "pcm": {"sources": [
+                {"address": "pcm:bluebox:0", "generation": "00000000-0000-0000-0000-0000000000b1", "listening": true, "covered_seconds": 300.0, "max_keep_seconds": 43},
+                {"address": "pcm:off:0", "generation": "00000000-0000-0000-0000-0000000000b2", "listening": false, "covered_seconds": 10.0, "max_keep_seconds": 43},
+            ]},
+        })
+    }
+
+    #[test]
+    fn snapshot_candidates_are_listening_sources_that_hold_something() {
+        let candidates = snapshot_candidates(&inventory_fixture());
+        let names: Vec<_> = candidates.iter().map(|c| (c.source.as_str(), c.label.as_str(), c.max_part_seconds)).collect();
+        assert_eq!(names, [("36:0", "KeyStep Pro", None), ("pcm:bluebox:0", "pcm:bluebox:0", Some(43))],
+            "a MIDI port with nothing retained and a stopped input are left out");
+    }
+
+    #[test]
+    fn plan_parts_trims_to_coverage_and_splits_pcm() {
+        let s = 1_000_000_000u64;
+        let now = 10_000 * s;
+        let pcm = SnapshotCandidate { source: "pcm:bluebox:0".into(), label: "x".into(), generation: Uuid::nil(), covered_seconds: 300.0, max_part_seconds: Some(43) };
+        // 2 min ending now: three parts of 42 s, 42 s and 36 s.
+        let parts = plan_parts(&pcm, now - 120 * s, now, now).unwrap();
+        let lengths: Vec<u64> = parts.iter().map(|w| (w.end_epoch_ns - w.start_epoch_ns) / s).collect();
+        assert_eq!(lengths, [42, 42, 36]);
+        assert_eq!(parts.first().unwrap().start_epoch_ns, now - 120 * s);
+        assert_eq!(parts.last().unwrap().end_epoch_ns, now);
+        assert!(parts.windows(2).all(|w| w[0].end_epoch_ns == w[1].start_epoch_ns), "parts are contiguous");
+        // 10 min asked of 5 min retained: kept from the oldest retained moment.
+        let parts = plan_parts(&pcm, now - 600 * s, now, now).unwrap();
+        assert!(parts[0].start_epoch_ns > now - 300 * s && parts[0].start_epoch_ns < now - 299 * s);
+        // Wholly older than coverage: refused with the reason.
+        assert!(plan_parts(&pcm, now - 900 * s, now - 400 * s, now).unwrap_err().contains("only the last"));
+        let midi = SnapshotCandidate { max_part_seconds: None, covered_seconds: 600.0, ..pcm };
+        assert_eq!(plan_parts(&midi, now - 300 * s, now - 30 * s, now).unwrap().len(), 1, "MIDI is one part");
+    }
+
+    #[test]
+    fn spans_parse_seconds_minutes_and_hours() {
+        assert_eq!(super::super::audio::parse_span_for_test("90").unwrap(), Duration::from_secs(90));
+        assert_eq!(super::super::audio::parse_span_for_test("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(super::super::audio::parse_span_for_test("1.5h").unwrap(), Duration::from_secs(5400));
+        assert!(super::super::audio::parse_span_for_test("2 weeks").is_err());
+        assert!(super::super::audio::parse_span_for_test("-1m").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_keeps_every_source_in_parts_and_points_from_the_caller() {
+        use kaijutsu_cas::ContentStore;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(64);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let keeps = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = keeps.clone();
+        let daemon = tokio::spawn(async move {
+            let mut takes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+            while let Some(request) = receiver.recv().await {
+                let params: Value = serde_json::from_slice(&request.params).unwrap();
+                let reply = match request.action.as_str() {
+                    "inventory" => inventory_fixture(),
+                    "keep" => {
+                        seen.lock().push(params.clone());
+                        let source = params["source"].as_str().unwrap();
+                        let start = params["window"]["start_epoch_ns"].as_u64().expect("a snapshot keep names its window");
+                        let (mime, payload) = if source.starts_with("pcm:") {
+                            (kaijutsu_audio::PCM_WAV_MIME, test_pcm_wav(format!(r#"{{"kind":"pcm-wav","start":{start}}}"#).as_bytes()))
+                        } else {
+                            (kaijutsu_audio::MIDI_HISTORY_MIME, format!(r#"{{"kind":"midi-history","start":{start}}}"#).into_bytes())
+                        };
+                        let id = params["id"].as_str().unwrap().to_string();
+                        takes.insert(id.clone(), (params["upload_path"].as_str().unwrap().to_string(), payload.clone()));
+                        json!({"id": id, "state": "uploading", "bytes": payload.len(), "mime": mime})
+                    }
+                    "keep_status" => {
+                        let id = params["id"].as_str().unwrap();
+                        let (path, payload) = takes[id].clone();
+                        std::fs::write(&path, &payload).unwrap();
+                        let mime = if payload.starts_with(b"RIFF") { kaijutsu_audio::PCM_WAV_MIME } else { kaijutsu_audio::MIDI_HISTORY_MIME };
+                        json!({"id": id, "state": "uploaded", "bytes": payload.len(), "mime": mime,
+                            "hash": kaijutsu_cas::ContentHash::from_data(&payload).to_string(), "upload_path": path})
+                    }
+                    "keep_release" => json!({"id": params["id"], "state": "released"}),
+                    other => panic!("unexpected action {other}"),
+                };
+                let _ = request.reply.send(Ok(serde_json::to_vec(&reply).unwrap()));
+            }
+        });
+        let person = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_context(&d, Some("rack-player"), None, person);
+        d.block_store().create_document(ctx, kaijutsu_types::DocKind::Conversation, None).expect("create_document");
+        let caller = crate::kj::test_helpers::caller_with_context(ctx);
+        let taken = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec![], last: Duration::from_secs(120), ago: Duration::from_secs(30), into: None }, &caller).await;
+        let KjResult::Ok { data: Some(data), .. } = &taken else { panic!("snapshot failed: {taken:?}") };
+        daemon.abort();
+
+        // One MIDI part and three PCM parts, all cut from one window.
+        let parts = data["parts"].as_array().unwrap();
+        assert_eq!(parts.iter().filter(|p| p["source"] == "36:0").count(), 1);
+        assert_eq!(parts.iter().filter(|p| p["source"] == "pcm:bluebox:0").count(), 3);
+        let start = data["start_epoch_ns"].as_u64().unwrap();
+        let end = data["end_epoch_ns"].as_u64().unwrap();
+        assert_eq!(end - start, 120_000_000_000);
+        assert_eq!(parts.iter().map(|p| p["end_epoch_ns"].as_u64().unwrap()).max(), Some(end));
+        assert!(keeps.lock().iter().all(|k| k["window"].is_object()));
+        for part in parts {
+            let hash: kaijutsu_cas::ContentHash = part["hash"].as_str().unwrap().parse().unwrap();
+            assert_eq!(d.kernel().cas().inspect(&hash).unwrap().unwrap().mime_type, part["mime"].as_str().unwrap());
+        }
+        // The manifest is in CAS, and the pointer block is in the caller's context.
+        let manifest: kaijutsu_cas::ContentHash = data["manifest"].as_str().unwrap().parse().unwrap();
+        assert_eq!(d.kernel().cas().inspect(&manifest).unwrap().unwrap().mime_type, SNAPSHOT_MIME);
+        let blocks = d.blocks.block_snapshots(ctx).unwrap();
+        let pointer = blocks.iter().find(|b| b.content.contains(data["manifest"].as_str().unwrap())).expect("pointer block in the caller's context");
+        assert_eq!(pointer.role, kaijutsu_types::Role::Asset);
+        assert!(pointer.content.contains("KeyStep Pro"), "{}", pointer.content);
     }
 
     #[test]

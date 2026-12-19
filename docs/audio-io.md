@@ -153,6 +153,31 @@ disk recording happens, and keep is a
 `write` house verb governed by the caller's existing `house` grant and shell
 gate. Workers without `house` are refused even on direct dispatch.
 
+### Snapshots
+
+`kj audio snapshot` keeps one moment from every retained source as a single
+take, so "keep what I played a minute ago" is one command:
+
+```
+kj audio snapshot                      # the last 2 min from every node and source
+kj audio snapshot --last 90s --ago 30s # 90 s ending 30 s ago
+kj audio snapshot --node audio/spaceghost --source pcm:bluebox:0 --last 5m
+```
+
+The kernel picks one window on its own clock and sends that absolute window to
+every source, so the MIDI and the audio of a take line up. A source that holds
+less than the window is kept from its oldest retained moment; one that holds
+none of it is listed as skipped. Every part is requested at once, so each
+source is cut before its history moves on, then uploaded and verified like any
+keep. A PCM window longer than one 16 MiB artifact holds (about 43 s of 48 kHz
+stereo f32) is kept as consecutive parts. Each part enters CAS in its original
+format. A manifest (`application/vnd.kaijutsu.audio-snapshot+json`) naming the
+window, every part's node, source, window and hash, and anything skipped goes
+to CAS, and a pointer block (role asset) with the same summary lands in the
+requesting context, or in `--into`. A snapshot is a `write` house verb like
+keep, needs a joined context, and its parts count against the keep job limits
+(48 active, 128 remembered) and the daemon's RAM take pool (512 MiB).
+
 `kj audio devices --node '<node>'` reports MIDI `sources` and a `pcm` object
 with `state`, `export_scope`, `keep_available`, supported formats,
 retention/byte budgets and per-source `format`, `generation`,

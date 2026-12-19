@@ -162,6 +162,14 @@ impl AudioNodeRegistry {
     }
 
     /// Every attached instance of `node`.
+    /// Every node with a connected instance, each once, sorted.
+    pub fn node_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.nodes.values().map(|(info, _)| info.node.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub fn instances_of(&self, node: &str) -> Vec<AudioNodeInfo> {
         self.nodes
             .values()

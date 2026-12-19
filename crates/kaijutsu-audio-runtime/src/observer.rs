@@ -31,7 +31,8 @@ impl Observation {
             "ports": self.ports, "sources": self.history.inventory(self.head.map(|h| h.0).unwrap_or_else(Instant::now)),
             "head_age_ms": self.head.map(|h| h.0.elapsed().as_millis() as u64),
             "error": self.error, "ingress_lost": self.ingress_lost, "recording_ingress_lost": self.legacy_lost,
-            "retention_seconds": 60, "source_bytes": 1024 * 1024, "node_bytes": 16 * 1024 * 1024,
+            "retention_seconds": self.history.limits().retention.as_secs(),
+            "source_bytes": self.history.limits().source_bytes, "node_bytes": self.history.limits().node_bytes,
         })
     }
 

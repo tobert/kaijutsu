@@ -38,6 +38,23 @@ pub(crate) struct AudioArgs {
     command: AudioCommand,
 }
 
+/// A span of time: plain seconds (`90`) or a number with `s`, `m` or `h`
+/// (`90s`, `2m`, `1.5h`).
+fn parse_span(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+        Some((at, _)) => (&text[..at], &text[at..]),
+        None => (text, "s"),
+    };
+    let value: f64 = number.trim().parse().map_err(|_| format!("'{text}' is not a span like 90s, 2m or 1h"))?;
+    let scale = match unit { "s" => 1.0, "m" => 60.0, "h" => 3600.0, other => return Err(format!("unknown unit '{other}' in '{text}'; use s, m or h")) };
+    if !value.is_finite() || value < 0.0 { return Err(format!("'{text}' must be zero or more")); }
+    Ok(std::time::Duration::from_secs_f64(value * scale))
+}
+
+#[cfg(test)]
+pub(super) fn parse_span_for_test(text: &str) -> Result<std::time::Duration, String> { parse_span(text) }
+
 #[derive(Subcommand, Debug)]
 enum AudioCommand {
     /// Read a connected audio node's device inventory and retained coverage.
@@ -67,6 +84,33 @@ enum AudioCommand {
         /// For PCM, inventory reports the format's supported maximum.
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=60))]
         seconds: u32,
+    },
+    /// Keep the same moment from every retained source as one take: the
+    /// window `--last` long ending `--ago` before now, from every MIDI
+    /// source and PCM input of the connected nodes (or those named). Each
+    /// source's part lands in CAS in its original format; long PCM windows
+    /// are kept as consecutive parts. A manifest naming every part goes to
+    /// CAS (`application/vnd.kaijutsu.audio-snapshot+json`), and a pointer
+    /// block to this context (or --into). Reaches back as far as the nodes'
+    /// `[retention]` (default 10 min MIDI, 5 min audio); a source that holds
+    /// less is kept from its oldest retained moment.
+    Snapshot {
+        /// Connected audio node, audio/<host>. Repeat for several; omit for all.
+        #[arg(long = "node")]
+        nodes: Vec<String>,
+        /// Window length: 90, 90s, 2m, 1h (default 2m).
+        #[arg(long, default_value = "2m", value_parser = parse_span)]
+        last: std::time::Duration,
+        /// How long before now the window ends (default 0: now).
+        #[arg(long, default_value = "0", value_parser = parse_span)]
+        ago: std::time::Duration,
+        /// Source address from the node inventory, such as pcm:bluebox:0 or
+        /// 36:0. Repeat for several; omit for all.
+        #[arg(long = "source")]
+        sources: Vec<String>,
+        /// Context for the pointer block (default: this one).
+        #[arg(long)]
+        into: Option<String>,
     },
     /// Read a keep job's state, publication hash, or last error. A job answers
     /// only the actor or requester of the keep that started it.
@@ -751,6 +795,8 @@ impl KjDispatcher {
         match parsed.command {
             AudioCommand::Devices { node } => self.audio_devices(node).await,
             AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds, caller).await,
+            AudioCommand::Snapshot { nodes, last, ago, sources, into } => self.audio_snapshot(
+                super::audio_capture::SnapshotRequest { nodes, sources, last, ago, into }, caller).await,
             AudioCommand::KeepStatus { id } => self.audio_keep_status(id, caller),
             AudioCommand::KeepRetry { id } => self.audio_keep_retry(id, caller).await,
             AudioCommand::KeepCancel { id } => self.audio_keep_cancel(id, caller).await,
@@ -830,6 +876,7 @@ impl Classify for AudioCommand {
             | AudioCommand::KeepStatus { .. }
             | AudioCommand::Beats { .. } => Effect::Read,
             AudioCommand::Keep { .. }
+            | AudioCommand::Snapshot { .. }
             | AudioCommand::Render { .. }
             | AudioCommand::KeepRetry { .. }
             | AudioCommand::KeepCancel { .. } => Effect::Write,
