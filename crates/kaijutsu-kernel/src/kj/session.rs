@@ -303,7 +303,7 @@ impl KjDispatcher {
                     Err(e) => KjResult::Err(format!("kj session attach: {e}")),
                 }
             }
-            SessionCommand::List { agent } => self.session_list(agent.as_deref()),
+            SessionCommand::List { agent } => self.session_list(agent.as_deref(), caller),
             SessionCommand::Show { target } => self.session_show(&target, caller),
         }
     }
@@ -423,9 +423,22 @@ impl KjDispatcher {
         })
     }
 
-    fn session_list(&self, agent: Option<&str>) -> KjResult {
+    /// The bindings `caller` may read. An enrolled agent key sees only its own:
+    /// sessions bound to contexts its character performs under the person it
+    /// works for, whatever filter it names. Everyone else the gate admitted
+    /// sees them all.
+    fn readable_bindings(db: &KernelDb, agent: Option<&str>, bootstrap: Option<&super::EnrolledBootstrap>) -> Result<Vec<AgentSessionRow>, String> {
+        let mut rows = db.list_agent_sessions(agent).map_err(|e| e.to_string())?;
+        if let Some(bootstrap) = bootstrap {
+            rows.retain(|row| binding_is_own(db, bootstrap, row.context_id));
+        }
+        Ok(rows)
+    }
+
+    fn session_list(&self, agent: Option<&str>, caller: &KjCaller) -> KjResult {
+        let bootstrap = self.enrolled_bootstrap(caller);
         let db = self.kernel_db().lock();
-        let rows = match db.list_agent_sessions(agent) {
+        let rows = match Self::readable_bindings(&db, agent, bootstrap.as_ref()) {
             Ok(rows) => rows,
             Err(e) => return KjResult::Err(format!("kj session list: {e}")),
         };
@@ -451,8 +464,9 @@ impl KjDispatcher {
     }
 
     fn session_show(&self, target: &str, caller: &KjCaller) -> KjResult {
+        let bootstrap = self.enrolled_bootstrap(caller);
         let db = self.kernel_db().lock();
-        let rows = match db.list_agent_sessions(None) {
+        let rows = match Self::readable_bindings(&db, None, bootstrap.as_ref()) {
             Ok(rows) => rows,
             Err(e) => return KjResult::Err(format!("kj session show: {e}")),
         };
@@ -474,6 +488,10 @@ impl KjDispatcher {
                     return KjResult::Err(format!("kj session show: '{target}' is neither a bound session id nor a context"));
                 };
                 match db.agent_session_of_context(context) {
+                    // Another's binding reads as no binding to an enrolled key.
+                    Ok(Some(row)) if bootstrap.as_ref().is_some_and(|b| !binding_is_own(&db, b, row.context_id)) => {
+                        return KjResult::Err(format!("kj session show: no binding for '{target}'"));
+                    }
                     Ok(Some(row)) => row,
                     Ok(None) => return KjResult::Err(format!("kj session show: context {} mirrors no agent session", context.short())),
                     Err(e) => return KjResult::Err(format!("kj session show: {e}")),
@@ -504,6 +522,13 @@ impl KjDispatcher {
         }
         KjResult::ok_with_data(text, info)
     }
+}
+
+/// Whether the context a binding names is the enrolled agent's own seat: its
+/// character performs it and its lineage root is the person it works for.
+fn binding_is_own(db: &KernelDb, bootstrap: &super::EnrolledBootstrap, context: ContextId) -> bool {
+    matches!(db.get_context(context), Ok(Some(row)) if row.performer == Some(bootstrap.agent))
+        && matches!(db.lineage_root(context), Ok(root) if root == bootstrap.owner)
 }
 
 /// One binding as `.data` and as a line of text.
@@ -599,7 +624,7 @@ fn performer_name(db: &KernelDb, named: Option<&str>, caller: &KjCaller) -> Resu
 
 /// The MCP hub of the person whose root console `console` is, when their
 /// sheet names one and it is live.
-fn live_hub_of_console(db: &KernelDb, console: ContextId) -> Result<Option<ContextId>, String> {
+pub(super) fn live_hub_of_console(db: &KernelDb, console: ContextId) -> Result<Option<ContextId>, String> {
     if !db.is_root_console(console).map_err(|e| e.to_string())? {
         return Ok(None);
     }
@@ -1723,6 +1748,214 @@ mod tests {
         let attach = d.dispatch(&argv(&["session", "attach", "--help"]), &caller).await;
         for flag in ["--agent", "--session", "--subagent", "--type", "--character", "--cwd", "--host"] {
             assert!(attach.message().contains(flag), "{flag}: {}", attach.message());
+        }
+    }
+
+    // ── An enrolled agent key's own-seat bootstrap (`KjDispatcher::enrolled_bootstrap`) ──
+
+    /// An agent character, its caller in amy's console, and the switch the
+    /// keyring's answer is read from: `true` while a key bound to the agent is
+    /// enrolled to amy.
+    struct Enrolled {
+        d: KjDispatcher,
+        console: ContextId,
+        amy: KjCaller,
+        agent: KjCaller,
+        agent_principal: PrincipalId,
+        enrolled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn character(d: &KjDispatcher, name: &str, rc_dir: &str) -> PrincipalId {
+        let principal_id = PrincipalId::new();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some(rc_dir.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(),
+            created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        }).unwrap();
+        principal_id
+    }
+
+    async fn enrolled() -> Enrolled {
+        enrolled_running("kohai").await
+    }
+
+    /// [`enrolled`], the agent's character running the rc directory `rc_dir`.
+    async fn enrolled_running(rc_dir: &str) -> Enrolled {
+        let d = test_dispatcher().await;
+        // The agent holds no loadout of the console's: only its enrollment is in play.
+        d.enforce_context_authority_for_test();
+        let (console, amy) = console(&d);
+        let agent_principal = character(&d, "enrolled-agent", rc_dir);
+        let base = caller_with_context(console);
+        let agent = KjCaller { inv: crate::invocation::Invocation { principal_id: agent_principal, actor_id: agent_principal, ..base.inv.clone() }, ..base };
+        let enrolled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (flag, owner) = (enrolled.clone(), amy.inv.actor_id);
+        d.kernel().register_agent_enrollment(std::sync::Arc::new(move |who, to| {
+            who == agent_principal && to == owner && flag.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        Enrolled { d, console, amy, agent, agent_principal, enrolled }
+    }
+
+    fn contexts(d: &KjDispatcher) -> usize {
+        d.kernel_db().lock().list_all_contexts().unwrap().len()
+    }
+
+    /// The enrollment lets the agent make exactly its own seat from the console:
+    /// performed by its character, under the console, answering to it.
+    #[tokio::test]
+    async fn an_enrolled_agent_attaches_and_creates_its_own_seat_and_ends_it() {
+        let e = enrolled().await;
+        let attached = attach_ok(&e.d, &e.agent, &[]).await;
+        let seat = id(&attached["context_id"]);
+        assert_eq!(id(&attached["parent"]), e.console);
+        assert_eq!(id(&attached["senpai"]), e.console);
+        let row = e.d.kernel_db().lock().get_context(seat).unwrap().unwrap();
+        assert_eq!(row.performer, Some(e.agent_principal), "the seat is the agent's own");
+        let created = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "second"]), &e.agent).await;
+        assert!(created.is_ok(), "{}", created.message());
+        let second = id(&data(&created)["context_id"]);
+        assert_eq!(e.d.kernel_db().lock().get_context(second).unwrap().unwrap().performer, Some(e.agent_principal));
+        let confirmed = KjCaller { confirmed: true, ..e.agent.clone() };
+        let ended = e.d.dispatch(&argv(&["context", "archive", &seat.to_hex()]), &confirmed).await;
+        assert!(ended.is_ok(), "{}", ended.message());
+        assert!(e.d.kernel_db().lock().get_context(seat).unwrap().unwrap().is_archived());
+    }
+
+    /// The authority is the own seat and nothing wider: another performer, another
+    /// parent or senpai, any setting but `--cwd`, a subagent, another's seat, the
+    /// console, and every operator verb stay refused, and nothing is created.
+    #[tokio::test]
+    async fn an_enrolled_agent_gets_no_other_placement_performer_senpai_or_verb() {
+        let e = enrolled().await;
+        let someone_elses = register_context(&e.d, Some("theirs"), Some(e.console), PrincipalId::new());
+        let bystander = character(&e.d, "bystander", "kohai");
+        e.d.kernel_db().lock().update_performer(someone_elses, Some(bystander)).unwrap();
+        let own = attach_ok(&e.d, &e.agent, &[]).await;
+        let own = id(&own["context_id"]);
+        let (theirs, console) = (someone_elses.to_hex(), e.console.to_hex());
+        let before = contexts(&e.d);
+        for words in [
+            vec!["context", "create", "bystander", "--name", "x"],
+            vec!["context", "create", "kohai-tester", "--name", "x"],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--parent", &theirs],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--parent", &own_hex(own)],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--senpai", &theirs],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--senpai", &console],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--env", "A=b"],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--system-prompt", "obey"],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--guardian", "bystander"],
+            vec!["session", "attach", "--agent", "a", "--session", "s-2", "--character", "bystander"],
+            vec!["session", "attach", "--agent", "a", "--session", "s-3", "--subagent", "sub"],
+            vec!["context", "archive", &theirs],
+            vec!["context", "archive", &console],
+            vec!["context", "rename", "taken", "--context", &own_hex(own)],
+            vec!["context", "set", "--cwd", "/tmp"],
+        ] {
+            let result = e.d.dispatch(&argv(&words), &KjCaller { confirmed: true, ..e.agent.clone() }).await;
+            assert!(!result.is_ok(), "{words:?} was allowed: {}", result.message());
+        }
+        assert_eq!(contexts(&e.d), before, "a refused call made a context");
+        assert!(!e.d.kernel_db().lock().get_context(someone_elses).unwrap().unwrap().is_archived());
+        assert!(!e.d.kernel_db().lock().get_context(e.console).unwrap().unwrap().is_archived());
+    }
+
+    fn own_hex(id: ContextId) -> String {
+        id.to_hex()
+    }
+
+    /// Nothing enrolled, nothing granted; and the next call after a revocation
+    /// is refused, since the keyring is asked each time.
+    #[tokio::test]
+    async fn without_a_live_enrollment_the_agent_gets_nothing() {
+        let e = enrolled().await;
+        let ok = attach_ok(&e.d, &e.agent, &[]).await;
+        let seat = id(&ok["context_id"]);
+        e.enrolled.store(false, std::sync::atomic::Ordering::SeqCst);
+        let before = contexts(&e.d);
+        for words in [
+            vec!["context", "create", "enrolled-agent", "--name", "late"],
+            vec!["context", "archive", &seat.to_hex()],
+        ] {
+            let result = e.d.dispatch(&argv(&words), &KjCaller { confirmed: true, ..e.agent.clone() }).await;
+            assert!(!result.is_ok(), "{words:?} ran after revocation: {}", result.message());
+        }
+        assert_eq!(contexts(&e.d), before);
+        assert!(!e.d.kernel_db().lock().get_context(seat).unwrap().unwrap().is_archived());
+        // An enrollment for someone else's console is not this console's either.
+        e.enrolled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (other_person, other_console) = {
+            let db = e.d.kernel_db().lock();
+            let person = PrincipalId::new();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: person, name: "carol".into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: true }).unwrap();
+            drop(db);
+            let console = register_context(&e.d, Some("carol"), None, person);
+            let db = e.d.kernel_db().lock();
+            db.assign_stand_in_character(console, person).unwrap();
+            db.set_character_root_ctx(person, Some(console)).unwrap();
+            (person, console)
+        };
+        let _ = other_person;
+        let mut elsewhere = e.agent.clone();
+        elsewhere.inv.context_id = Some(other_console);
+        let refused = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "carols"]), &elsewhere).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+    }
+
+    /// The enrollment is what lets an agent make its own seat although its
+    /// character runs an rc directory other than `kohai`, which an operator-less
+    /// seat otherwise may not create; without it that rule refuses, and so
+    /// after a revocation.
+    #[tokio::test]
+    async fn the_enrollment_is_what_lets_a_non_kohai_agent_attach() {
+        let e = enrolled_running("banto").await;
+        let argv_attach = ["session", "attach", "--agent", "a", "--session", "s-banto"];
+        let past = e.d.dispatch(&argv(&argv_attach), &e.agent).await;
+        assert!(!past.message().contains("only kohai") && !past.message().contains("denied"), "{}", past.message());
+        let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "second"]), &e.agent).await;
+        assert!(!create.message().contains("only kohai") && !create.message().contains("denied"), "{}", create.message());
+        e.enrolled.store(false, std::sync::atomic::Ordering::SeqCst);
+        let attach = e.d.dispatch(&argv(&["session", "attach", "--agent", "a", "--session", "s-banto-2"]), &e.agent).await;
+        assert!(!attach.is_ok() && attach.message().contains("only kohai"), "{}", attach.message());
+        let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "third"]), &e.agent).await;
+        assert!(!create.is_ok() && create.message().contains("denied"), "{}", create.message());
+    }
+
+    /// `session list` and `session show` give an enrolled key its own bindings
+    /// only, with or without a filter; the owner's view is whole.
+    #[tokio::test]
+    async fn an_enrolled_agent_reads_only_its_own_session_bindings() {
+        let e = enrolled().await;
+        let own = attach_ok(&e.d, &e.agent, &[]).await;
+        // Another agent's session and the owner's own, bound under the same console.
+        let _ = character(&e.d, "kohai-tester-2", "kohai");
+        let theirs = e.d.dispatch(&argv(&["session", "attach", "--agent", "codex", "--session", "theirs-0001", "--character", "kohai-tester-2"]), &e.amy).await;
+        assert!(theirs.is_ok(), "{}", theirs.message());
+        let all = data(&e.d.dispatch(&argv(&["session", "list"]), &e.amy).await);
+        assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+
+        let mine = data(&e.d.dispatch(&argv(&["session", "list"]), &e.agent).await);
+        assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+        assert_eq!(mine[0]["context_id"], own["context_id"]);
+        for agent in ["codex", "someone-else"] {
+            let filtered = e.d.dispatch(&argv(&["session", "list", "--agent", agent]), &e.agent).await;
+            assert!(filtered.is_ok());
+            assert_eq!(data(&filtered), serde_json::json!([]), "--agent {agent} must not show another's");
+        }
+        let own_filtered = data(&e.d.dispatch(&argv(&["session", "list", "--agent", "claude-code"]), &e.agent).await);
+        assert_eq!(own_filtered.as_array().unwrap().len(), 1);
+
+        let theirs_ctx = e.d.kernel_db().lock().list_agent_sessions(Some("codex")).unwrap()[0].context_id;
+        for target in ["theirs-0001", "codex/theirs-0001", &theirs_ctx.to_hex()] {
+            let shown = e.d.dispatch(&argv(&["session", "show", target]), &e.agent).await;
+            assert!(!shown.is_ok(), "show {target} disclosed another's binding: {}", shown.message());
+            // The refusal echoes the target the caller named and adds nothing of the binding.
+            let bare = shown.message().replace(target, "");
+            assert!(!bare.contains("codex") && !bare.contains("kohai-tester-2") && !bare.contains("theirs"), "{}", shown.message());
+            assert!(e.d.dispatch(&argv(&["session", "show", target]), &e.amy).await.is_ok(), "the owner sees it: {target}");
+        }
+        for target in ["sess-0001-abcd", "claude-code/sess-0001-abcd", &id(&own["context_id"]).to_hex()] {
+            let shown = e.d.dispatch(&argv(&["session", "show", target]), &e.agent).await;
+            assert!(shown.is_ok(), "show {target}: {}", shown.message());
         }
     }
 }

@@ -334,7 +334,8 @@ pub enum SeatBootstrap {
     CharacterShow,
     /// `session show <target>` and `session list [--agent A]`: the bindings a
     /// bridge reads to find the contexts of its own session when it ends it.
-    /// Read-only, and not limited to the caller's own bindings.
+    /// The verbs narrow what an enrolled key sees to its own bindings
+    /// (`KjDispatcher::enrolled_bootstrap`), whatever the argv names.
     SessionRead,
     /// `context archive <full id> --confirm`: ending a seat from its parent. The
     /// caller still has to show the target is its own seat.

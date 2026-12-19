@@ -134,7 +134,7 @@ pub use block_store::{
 pub use approval_ledger::ask::UndeliveredAnswer;
 pub use approval_ledger::types::{ApprovalStatus, PairOwner};
 pub use kaijutsu_types::DocKind;
-pub use kernel::{InterruptOutcome, Kernel, KernelMode};
+pub use kernel::{AgentEnrollmentCheck, InterruptOutcome, Kernel, KernelMode};
 pub use llm::{
     // Default model
     // Configuration (SQL-native: kernel_db is the source of truth)

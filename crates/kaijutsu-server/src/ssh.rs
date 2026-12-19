@@ -618,6 +618,21 @@ impl SshServer {
         // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;
 
+        // The kernel asks the keyring whether an agent is enrolled to a person
+        // each time an enrolled key's own-seat bootstrap is used, so it is
+        // registered before anything can call in. A fault answers no.
+        let auth_db = Arc::new(Mutex::new(auth_db));
+        let enrollment_keyring = auth_db.clone();
+        shared_kernel.kernel.register_agent_enrollment(Arc::new(move |agent, owner| {
+            match enrollment_keyring.lock().agent_enrolled_to(agent, owner) {
+                Ok(enrolled) => enrolled,
+                Err(error) => {
+                    log::error!("seat bootstrap: could not read the enrollment, refusing: {error}");
+                    false
+                }
+            }
+        }));
+
         // Best-effort: a caller that dropped its receiver should not abort boot.
         if let Some(kernel_tx) = kernel_tx {
             let _ = kernel_tx.send(shared_kernel.clone());
@@ -634,7 +649,6 @@ impl SshServer {
         // Build/pin council v2 seats off the startup path so a slow server cannot delay serving.
         shared_kernel.kernel.start_council_seats();
 
-        let auth_db = Arc::new(Mutex::new(auth_db));
         let registry = Arc::new(ServerRegistry {
             kernel: shared_kernel,
             auth_db: auth_db.clone(),
@@ -877,9 +891,7 @@ async fn run_rpc(
     // The kernel asks this session's key role when a held drift is answered, so
     // a `kj ledger` run through any door here needs the user key as `decideAsk` does.
     let key_reader = crate::console_assist_wire::Reader::of(&connection.borrow());
-    let enrollment_reader = key_reader.clone();
     registry.kernel.kernel.register_session_user_key(session_id, Arc::new(move || key_reader.is_user_key()));
-    registry.kernel.kernel.register_session_enrollment(session_id, Arc::new(move || enrollment_reader.enrolled_owner()));
     let _forget = ForgetSessionKey { kernel: registry.kernel.kernel.clone(), session: session_id };
     // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();

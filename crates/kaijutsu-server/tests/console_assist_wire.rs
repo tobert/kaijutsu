@@ -2294,6 +2294,63 @@ mod input_authority {
                 said(agent.execute_kj_quiet(rig.console, &show).await);
             });
         }
+
+        /// A role change ends the enrollment on the next call, whether it promotes
+        /// the key to `user` or moves it between the other roles; a fresh enrollment
+        /// is a fresh decision.
+        #[test]
+        fn a_role_change_ends_the_enrollment() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let agent = rig.session("agent").await;
+                let show = argv(&["character", "show", common::PERFORMER]);
+                for role in [KeyRole::User, KeyRole::SpecializedMcp] {
+                    rig.enroll("agent", rig.amy);
+                    assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
+                    rig.set_role("agent", role);
+                    said(agent.execute_kj_quiet(rig.console, &show).await);
+                    said(agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_create_argv("late", common::PERFORMER, None)).await);
+                    rig.set_role("agent", KeyRole::Unknown);
+                    said(agent.execute_kj_quiet(rig.console, &show).await);
+                }
+            });
+        }
+
+        /// Reading bindings from the console shows an enrolled key its own and
+        /// nobody's else, with any filter; the owner's own key reads them all.
+        #[test]
+        fn the_session_reads_show_the_caller_only_its_own_bindings() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                rig.enroll("scout", rig.amy);
+                let amy = rig.session("user").await;
+                let (agent, scout) = (rig.session("agent").await, rig.session("scout").await);
+                let mine = made(agent.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "claude-code", "--session", "mine-0001"])).await.expect("attach"));
+                let theirs = made(scout.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "codex", "--session", "theirs-0001"])).await.expect("attach"));
+                let listed = |result: kaijutsu_client::rpc::KjExecutionResult| -> Vec<String> {
+                    assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
+                    result.data.as_ref().and_then(|data| data.as_array()).expect("a list").iter()
+                        .map(|row| row["context_id"].as_str().expect("an id").to_owned()).collect()
+                };
+                let everyone = listed(amy.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("the owner lists"));
+                assert!(everyone.contains(&mine.to_hex()) && everyone.contains(&theirs.to_hex()), "{everyone:?}");
+                assert_eq!(listed(agent.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("list")), vec![mine.to_hex()]);
+                assert_eq!(listed(scout.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("list")), vec![theirs.to_hex()]);
+                // A filter naming another agent shows nothing of theirs.
+                assert!(listed(agent.execute_kj_quiet(rig.console, &argv(&["session", "list", "--agent", "codex"])).await.expect("list")).is_empty());
+                assert_eq!(listed(agent.execute_kj_quiet(rig.console, &argv(&["session", "list", "--agent", "claude-code"])).await.expect("list")), vec![mine.to_hex()]);
+                for target in ["theirs-0001", "codex/theirs-0001", theirs.to_hex().as_str()] {
+                    let shown = agent.execute_kj_quiet(rig.console, &argv(&["session", "show", target])).await.expect("a refusal is a result");
+                    assert_ne!(shown.exit_code, 0, "{target}: {}{}", shown.stdout, shown.stderr);
+                    // The refusal echoes the target the caller named, and says nothing else of the binding.
+                    let said = format!("{}{}", shown.stdout, shown.stderr).replace(target, "");
+                    assert!(!said.contains(&theirs.to_hex()) && !said.contains("codex"), "{target} named the other's context: {said}");
+                }
+                let own = agent.execute_kj_quiet(rig.console, &argv(&["session", "show", "mine-0001"])).await.expect("show");
+                assert_eq!(own.exit_code, 0, "{}{}", own.stdout, own.stderr);
+            });
+        }
     }
 
     /// Releasing or dismissing a held console drift is the person's input into the

@@ -60,6 +60,9 @@ pub enum KernelMode {
     Headless,
 }
 
+/// Asks whether an agent character has a live enrolled key for a person.
+pub type AgentEnrollmentCheck = Arc<dyn Fn(kaijutsu_types::PrincipalId, kaijutsu_types::PrincipalId) -> bool + Send + Sync>;
+
 /// The Kernel: fundamental primitive of kaijutsu.
 ///
 /// Everything is a kernel. A kernel:
@@ -146,11 +149,11 @@ pub struct Kernel {
     /// connection and asked at decision time, so a demotion takes effect on
     /// the next answer. A session nobody registered holds no user key.
     session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
-    /// What a connection's session says about its key's enrollment right now:
-    /// the person an enrolled agent key works for. Registered by the server for
-    /// each live connection and asked at use, so a revocation shows on the next
-    /// call. A session nobody registered is enrolled to no one.
-    session_enrollments: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> Option<kaijutsu_types::PrincipalId> + Send + Sync>>>,
+    /// Whether some key bound to an agent character is enrolled to work for a
+    /// person right now: `(agent, owner)`. Registered once by the server and
+    /// asked at each use, so a revocation, rebind or role change shows on the
+    /// next one. Unregistered, nobody is enrolled.
+    agent_enrollment: parking_lot::RwLock<Option<AgentEnrollmentCheck>>,
     /// Sessions the host's own offline `kj` runs as: same-uid administration of
     /// the kernel's files, which is not a verified `user` key. Only the offline
     /// command registers one; a connection never does.
@@ -419,7 +422,7 @@ impl Kernel {
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
             session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            session_enrollments: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            agent_enrollment: parking_lot::RwLock::new(None),
             host_admin_sessions: parking_lot::Mutex::new(std::collections::HashSet::new()),
             shell_operations: {
                 let operations = crate::shell_operations::ShellOperationRegistry::new(db.clone())
@@ -1315,21 +1318,20 @@ impl Kernel {
     /// Forget a closed connection's session.
     pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
         self.session_user_keys.lock().remove(&session);
-        self.session_enrollments.lock().remove(&session);
     }
 
-    /// Record how to ask whom `session`'s agent key is enrolled to work for now.
-    /// The server registers each connection; `check` re-reads the enrollment.
-    pub fn register_session_enrollment(
-        &self, session: kaijutsu_types::SessionId, check: Arc<dyn Fn() -> Option<kaijutsu_types::PrincipalId> + Send + Sync>,
-    ) {
-        self.session_enrollments.lock().insert(session, check);
+    /// Record how to ask whether a key bound to `agent` is enrolled to work
+    /// for `owner` at this moment. The server registers it once; `check` reads
+    /// the keyring each time and answers no on any fault.
+    pub fn register_agent_enrollment(&self, check: AgentEnrollmentCheck) {
+        *self.agent_enrollment.write() = Some(check);
     }
 
-    /// The person `session`'s key is enrolled to work for at this moment, if any.
-    pub fn session_enrolled_owner(&self, session: kaijutsu_types::SessionId) -> Option<kaijutsu_types::PrincipalId> {
-        let check = self.session_enrollments.lock().get(&session).cloned();
-        check.and_then(|check| check())
+    /// Whether a key bound to `agent` is enrolled to work for `owner` right now.
+    /// Only the own-seat bootstrap of `kj` asks it ([`crate::kj`]).
+    pub fn agent_enrolled_to(&self, agent: kaijutsu_types::PrincipalId, owner: kaijutsu_types::PrincipalId) -> bool {
+        let check = self.agent_enrollment.read().clone();
+        check.is_some_and(|check| check(agent, owner))
     }
 
     /// Whether `session` belongs to a connection whose key is a verified
