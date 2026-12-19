@@ -229,9 +229,9 @@ pub struct PcmHistoryLimits {
     pub artifact_bytes: usize,
 }
 
-/// How far past the read head a window's end may ask: the head lags capture
-/// by up to a period plus the drain interval.
-pub(crate) const WINDOW_END_SLACK: Duration = Duration::from_millis(500);
+/// How far past the read head a window's end may ask: as far as a head may
+/// lag and still be fresh ([`STALE_HEAD`]).
+pub(crate) const WINDOW_END_SLACK: Duration = STALE_HEAD;
 
 /// Bytes a second of the busiest stream budgeted for: 48 kHz, stereo, f32.
 const BUDGET_BYTES_PER_SECOND: usize = 48_000 * 2 * 4;
@@ -418,11 +418,15 @@ impl PcmHistoryStore {
         })
     }
 
-    /// Change the limits. Rings already open keep their byte budget until
-    /// their input reopens; the supervisor reopens inputs when this changes.
+    /// Change the limits in place. Open rings are resized, keeping what they
+    /// hold (a smaller budget evicts the oldest frames), so raising the
+    /// retention never discards history.
     pub fn set_limits(&mut self, limits: PcmHistoryLimits) -> Result<(), String> {
         if limits.retention.is_zero() || limits.source_bytes == 0 || limits.node_bytes == 0 || limits.max_sources == 0 {
             return Err("PCM history limits must be positive".into());
+        }
+        for source in self.sources.values_mut() {
+            source.ring.set_max_bytes(limits.source_bytes).map_err(|e| e.to_string())?;
         }
         self.limits = limits;
         Ok(())
@@ -758,7 +762,7 @@ impl PcmHistoryStore {
             return Err("PCM window must end after it starts".into());
         }
         let seconds = end.duration_since(start).as_secs_f64();
-        self.keep_window(address, generation, seconds, Some(end), now)
+        self.keep_window(address, generation, seconds, Some((start, end)), now)
     }
 
     fn keep_window(
@@ -766,7 +770,7 @@ impl PcmHistoryStore {
         address: &str,
         generation: Uuid,
         seconds: f64,
-        end: Option<Instant>,
+        bounds: Option<(Instant, Instant)>,
         now: Instant,
     ) -> Result<PcmSnapshot, String> {
         if !seconds.is_finite() || seconds <= 0.0 {
@@ -833,26 +837,35 @@ impl PcmHistoryStore {
                 self.limits.artifact_bytes, source.format.sample_rate
             ));
         }
-        let end_frame = match end {
-            None => head.frame,
-            Some(end) if end >= head.at => {
-                if end.duration_since(head.at) > WINDOW_END_SLACK {
+        let (start_frame, end_frame) = match bounds {
+            None => {
+                let end_frame = head.frame;
+                (end_frame.checked_sub(frames).ok_or("PCM window starts before the captured stream")?, end_frame)
+            }
+            Some((start, end)) => {
+                if end > head.at && end.duration_since(head.at) > WINDOW_END_SLACK {
                     return Err("PCM window ends after the latest captured audio".into());
                 }
-                head.frame
-            }
-            Some(end) => {
-                let back = head.at.duration_since(end).as_secs_f64();
+                // Both ends by one rule, counted back from the head at the
+                // fitted rate, so consecutive windows meet on the same frame.
+                // An end within the slack past the head is the head.
                 let rate = f64::from(source.format.sample_rate)
                     * (1.0 + source.clock.as_ref().map_or(0, CaptureClock::drift_ppb) as f64 / 1e9);
-                head.frame
-                    .checked_sub((back * rate).round() as u64)
-                    .ok_or("PCM window ends before the captured stream")?
+                let frame_at = |at: Instant| -> Option<u64> {
+                    let back = head.at.saturating_duration_since(at).as_secs_f64();
+                    head.frame.checked_sub((back * rate).round() as u64)
+                };
+                let end_frame = frame_at(end).ok_or("PCM window ends before the captured stream")?;
+                let start_frame = frame_at(start).ok_or("PCM window starts before the captured stream")?;
+                if end_frame <= start_frame {
+                    return Err("PCM window holds no frames".into());
+                }
+                if end_frame - start_frame > max_frames {
+                    return Err(format!("PCM window needs {} frames; one artifact holds at most {max_frames}", end_frame - start_frame));
+                }
+                (start_frame, end_frame)
             }
         };
-        let start_frame = end_frame
-            .checked_sub(frames)
-            .ok_or("PCM window starts before the captured stream")?;
         let mut window = source
             .ring
             .read_frames(start_frame, end_frame, self.limits.artifact_bytes)
@@ -1233,6 +1246,57 @@ mod tests {
             .unwrap_err().contains("after the latest"));
         // Before the retained stream: refused, not padded.
         assert!(store.keep_between("pcm:music", generation, head.at - Duration::from_secs(30), head.at - Duration::from_secs(20), head.at).is_err());
+    }
+
+    #[test]
+    fn changing_retention_resizes_rings_in_place() {
+        let rate = 8_000u32;
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits::for_retention(Duration::from_secs(60))).unwrap();
+        let base = Instant::now() - Duration::from_secs(11);
+        let generation = store.watch_started("pcm:music", format(rate), base).unwrap();
+        let mut frame = 0u64;
+        while frame < 10 * u64::from(rate) {
+            let observed = base + Duration::from_nanos(frame * 1_000_000_000 / u64::from(rate));
+            store.ingest_block("pcm:music", frame, 1_000_000_000 + frame * 1_000_000_000 / u64::from(rate), observed, PcmSamples::F32(vec![0.0; 400])).unwrap();
+            frame += 400;
+        }
+        let head = store.head("pcm:music").unwrap();
+        let before = store.inventory(head.at).remove(0).retained_frames;
+        store.set_limits(PcmHistoryLimits::for_retention(Duration::from_secs(600))).unwrap();
+        let after = store.inventory(head.at).remove(0);
+        assert_eq!((after.retained_frames, after.generation), (before, generation), "raising retention keeps the history and its generation");
+        // A budget too small for the history evicts the oldest frames.
+        store.set_limits(PcmHistoryLimits { source_bytes: 4 * u64::from(rate) as usize * 4, ..store.limits() }).unwrap();
+        assert!(store.inventory(head.at).remove(0).retained_frames < before);
+    }
+
+    #[test]
+    fn consecutive_windows_meet_on_the_same_frame_despite_drift() {
+        let rate = 48_000u32;
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits::for_retention(Duration::from_secs(60))).unwrap();
+        let base = Instant::now() - Duration::from_secs(40);
+        let generation = store.watch_started("pcm:music", format(rate), base).unwrap();
+        // A device 150 ppm fast: frames arrive a little quicker than nominal.
+        let fast = 1.0 + 150e-6;
+        let mut frame = 0u64;
+        while frame < 30 * u64::from(rate) {
+            let observed = base + Duration::from_secs_f64(frame as f64 / (f64::from(rate) * fast));
+            store.ingest_block("pcm:music", frame, 1_000_000_000 + frame * 1_000_000_000 / u64::from(rate), observed, PcmSamples::F32(vec![0.0; 960])).unwrap();
+            frame += 960;
+        }
+        let head = store.head("pcm:music").unwrap();
+        let drift = store.inventory(head.at).remove(0).drift_ppm.expect("the drift is fitted");
+        assert!((drift - 150.0).abs() < 20.0, "fitted {drift} ppm: the test needs real drift to mean anything");
+        let cut = |from: u64, to: u64| (head.at - Duration::from_secs(from), head.at - Duration::from_secs(to));
+        let (a0, a1) = cut(20, 12);
+        let (b0, b1) = cut(12, 4);
+        let a = store.keep_between("pcm:music", generation, a0, a1, head.at).unwrap();
+        let b = store.keep_between("pcm:music", generation, b0, b1, head.at).unwrap();
+        assert_eq!(a.window.end_frame, b.window.start_frame, "no gap or overlap at the boundary");
+        // An end a little past the head is the head; the start stays put.
+        let late = store.keep_between("pcm:music", generation, b1, head.at + Duration::from_millis(300), head.at).unwrap();
+        assert_eq!(late.window.start_frame, b.window.end_frame);
+        assert_eq!(late.window.end_frame, head.frame);
     }
 
     #[test]

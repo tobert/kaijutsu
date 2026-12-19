@@ -267,9 +267,12 @@ pub struct RetentionPolicy {
 
 pub const DEFAULT_MIDI_MINUTES: f64 = 10.0;
 pub const DEFAULT_PCM_MINUTES: f64 = 5.0;
-/// The longest retention a policy may ask for. Five minutes of a 48 kHz
-/// stereo input is about 115 MB of RAM; an hour would be over a gigabyte.
-pub const MAX_RETENTION_MINUTES: f64 = 60.0;
+/// The longest retention a policy may ask for. PCM is the costly one: about
+/// 23 MB a minute for each 48 kHz stereo input, so 30 min is about 700 MB.
+pub const MAX_MIDI_RETENTION_MINUTES: f64 = 60.0;
+pub const MAX_PCM_RETENTION_MINUTES: f64 = 30.0;
+/// The shortest: one second.
+const MIN_RETENTION_MINUTES: f64 = 1.0 / 60.0;
 
 impl RetentionPolicy {
     fn minutes(value: Option<f64>, default: f64) -> std::time::Duration {
@@ -280,11 +283,11 @@ impl RetentionPolicy {
     pub fn pcm(&self) -> std::time::Duration { Self::minutes(self.pcm_minutes, DEFAULT_PCM_MINUTES) }
 
     fn validate(&self) -> Result<(), String> {
-        for (name, value) in [("midi_minutes", self.midi_minutes), ("pcm_minutes", self.pcm_minutes)] {
+        for (name, value, max) in [("midi_minutes", self.midi_minutes, MAX_MIDI_RETENTION_MINUTES), ("pcm_minutes", self.pcm_minutes, MAX_PCM_RETENTION_MINUTES)] {
             if let Some(minutes) = value
-                && !(minutes > 0.0 && minutes <= MAX_RETENTION_MINUTES)
+                && !(minutes >= MIN_RETENTION_MINUTES && minutes <= max)
             {
-                return Err(format!("retention.{name} must be above 0 and at most {MAX_RETENTION_MINUTES}"));
+                return Err(format!("retention.{name} must be at least 1 s (1/60) and at most {max}"));
             }
         }
         Ok(())
@@ -620,6 +623,8 @@ Capture:
         assert_eq!((longer.retention.midi().as_secs(), longer.retention.pcm().as_secs()), (1800, 900));
         assert!(DevicePolicy::parse("[retention]\npcm_minutes = 0\n").is_err());
         assert!(DevicePolicy::parse("[retention]\nmidi_minutes = 600\n").is_err());
+        assert!(DevicePolicy::parse("[retention]\npcm_minutes = 45\n").is_err(), "PCM is capped at 30 min");
+        assert!(DevicePolicy::parse("[retention]\npcm_minutes = 1e-12\n").is_err(), "below a second rounds to nothing");
     }
 
     #[test]

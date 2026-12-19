@@ -357,7 +357,7 @@ impl CaptureControl {
             // Snapshot and copy the bounded window under the history lock, then
             // release it before remapping and encoding so other inputs/queues
             // keep draining.
-            let (mut snapshot, head_at) = {
+            let (mut snapshot, head_at, head_frame) = {
                 let mut store = pcm.lock().expect("PCM observation lock poisoned");
                 let head = store
                     .head(&selection.source)
@@ -378,9 +378,9 @@ impl CaptureControl {
                         store.keep_between(&selection.source, selection.generation, start, end, captured_at)?
                     }
                 };
-                (snapshot, head.at)
+                (snapshot, head.at, head.frame)
             };
-            remap_window_to_kernel_time(&mut snapshot.window, head_at, captured_at, kernel_now_ns, snapshot.drift_ppb);
+            remap_window_to_kernel_time(&mut snapshot.window, head_frame, head_at, captured_at, kernel_now_ns, snapshot.drift_ppb);
             encode_pcm_artifact(&selection, &node, &instance, clock_snapshot, &snapshot).map(Into::into)
         }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
     }
@@ -434,6 +434,7 @@ fn kernel_now_from_snapshot(local_epoch_ns: u64, snapshot: &kaijutsu_audio::Cloc
 /// and uncertainty together.
 fn remap_window_to_kernel_time(
     window: &mut kaijutsu_audio::PcmWindow,
+    head_frame: u64,
     head_at: std::time::Instant,
     captured_at: std::time::Instant,
     kernel_now_ns: u64,
@@ -444,9 +445,11 @@ fn remap_window_to_kernel_time(
         .as_nanos()
         .min(u128::from(u64::MAX)) as u64;
     let head_kernel_ns = kernel_now_ns.saturating_sub(elapsed_ns);
+    // The head frame is the one observed at `head_at`; a window that ends
+    // before the head (an absolute or past window) is placed back from it.
     if let Ok(map) = kaijutsu_audio::PcmTimeMap::new(
         window.format.sample_rate,
-        window.end_frame,
+        head_frame,
         head_kernel_ns,
     )
     .and_then(|map| map.with_drift_ppb(drift_ppb))
@@ -1074,10 +1077,26 @@ mod tests {
         let head_at = std::time::Instant::now();
         let captured_at = head_at + std::time::Duration::from_millis(30);
         // A device 100 ppm fast covers 48 000 frames in 999 900 009 ns.
-        remap_window_to_kernel_time(&mut window, head_at, captured_at, 50_000_000_000, 100_000);
+        remap_window_to_kernel_time(&mut window, 49_000, head_at, captured_at, 50_000_000_000, 100_000);
         assert_eq!(window.end_epoch_ns(), 49_970_000_000);
         assert_eq!(window.start_epoch_ns(), 49_970_000_000 - 999_900_009);
         assert_eq!(window.time_map.drift_ppb, 100_000);
+    }
+
+    #[test]
+    fn a_past_window_is_labelled_back_from_the_head_not_at_it() {
+        use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples, PcmTimeMap, PcmWindow};
+        let format = PcmFormat { sample_rate: 48_000, channels: 1, sample_format: PcmSampleFormat::F32 };
+        // One second of audio ending 10 s (480 000 frames) before the head.
+        let mut window = PcmWindow {
+            format, start_frame: 1_000, end_frame: 49_000,
+            time_map: PcmTimeMap::new(48_000, 1_000, 0).unwrap(),
+            samples: PcmSamples::F32(vec![0.0; 48_000]),
+        };
+        let head_at = std::time::Instant::now();
+        remap_window_to_kernel_time(&mut window, 49_000 + 480_000, head_at, head_at, 50_000_000_000, 0);
+        assert_eq!(window.end_epoch_ns(), 40_000_000_000, "ten seconds before the head's kernel time");
+        assert_eq!(window.start_epoch_ns(), 39_000_000_000);
     }
 
     #[tokio::test]

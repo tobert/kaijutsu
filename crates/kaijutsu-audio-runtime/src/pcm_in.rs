@@ -17,7 +17,7 @@ use kaijutsu_client::KernelClockHandle;
 
 use crate::log_gate::{ErrorTally, RateGate, REPEAT_INTERVAL};
 use crate::pcm_history::{
-    PcmHistoryLimits, PcmHistoryStore, PcmSourceState, PcmStampClock, PcmStampState,
+    PcmHistoryStore, PcmSourceState, PcmStampClock, PcmStampState,
 };
 
 /// One queued callback block. 16 slots of 64 KiB bound capture RAM to 1 MiB
@@ -957,7 +957,7 @@ pub(crate) fn spawn_music_input(
                     return;
                 }
             }
-            let limits = PcmHistoryLimits::default();
+            let limits = pcm.lock().expect("PCM observation lock poisoned").limits();
             tracing::info!(
                 source = %address,
                 name = %name,
@@ -1116,6 +1116,7 @@ mod health_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcm_history::PcmHistoryLimits;
 
     const AMB: PcmStampState = PcmStampState { clock: PcmStampClock::Ambiguous, unverified: false };
 

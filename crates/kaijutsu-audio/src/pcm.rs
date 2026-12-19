@@ -556,6 +556,15 @@ impl PcmRing {
         self.max_bytes
     }
 
+    /// Change the byte budget in place. A larger one keeps everything held
+    /// and grows from here; a smaller one evicts the oldest frames to fit.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) -> Result<(), PcmError> {
+        let probe = Self::new(self.format, max_bytes)?;
+        drop(probe);
+        self.max_bytes = max_bytes;
+        self.evict_to_bytes(max_bytes)
+    }
+
     pub fn segment_overhead() -> usize {
         Segment::OVERHEAD
     }

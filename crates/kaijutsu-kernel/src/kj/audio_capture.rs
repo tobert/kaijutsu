@@ -199,6 +199,9 @@ pub(super) struct SnapshotRequest {
 
 /// The longest window one snapshot takes (the most any retention allows).
 const SNAPSHOT_MAX: Duration = Duration::from_secs(60 * 60);
+/// The most parts one snapshot asks for at once, within the daemon's RAM
+/// take pool (32 whole artifacts) and the kernel's active keep jobs.
+const SNAPSHOT_MAX_PARTS: usize = 32;
 /// How long a snapshot waits for its uploads before reporting them pending.
 const SNAPSHOT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const SNAPSHOT_MIME: &str = "application/vnd.kaijutsu.audio-snapshot+json";
@@ -276,8 +279,8 @@ fn plan_parts(candidate: &SnapshotCandidate, start_ns: u64, end_ns: u64, now_ns:
 /// The pointer block's text: when, how long, and every part's hash, so a
 /// person or model can find and fetch the take.
 fn snapshot_summary(manifest: &Value, manifest_hash: &str) -> String {
-    let start = manifest["start_epoch_ns"].as_u64().unwrap_or(0);
-    let end = manifest["end_epoch_ns"].as_u64().unwrap_or(0);
+    let start = manifest["kept_start_epoch_ns"].as_u64().or(manifest["start_epoch_ns"].as_u64()).unwrap_or(0);
+    let end = manifest["kept_end_epoch_ns"].as_u64().or(manifest["end_epoch_ns"].as_u64()).unwrap_or(0);
     let requested = manifest["requested_at_epoch_ns"].as_u64().unwrap_or(0);
     let mut text = format!(
         "audio snapshot: {:.1} s, ending {:.1} s before the request\nmanifest {manifest_hash} ({SNAPSHOT_MIME})\n",
@@ -289,6 +292,10 @@ fn snapshot_summary(manifest: &Value, manifest_hash: &str) -> String {
         text.push_str(&format!("- {} {} ({}), {seconds:.1} s, {}: {}\n",
             part["node"].as_str().unwrap_or("?"), part["source"].as_str().unwrap_or("?"),
             part["label"].as_str().unwrap_or("?"), part["mime"].as_str().unwrap_or("?"), part["hash"].as_str().unwrap_or("?")));
+    }
+    for part in manifest["pending"].as_array().into_iter().flatten() {
+        text.push_str(&format!("- still uploading {} {}: kj audio keep-status {}\n",
+            part["node"].as_str().unwrap_or("?"), part["source"].as_str().unwrap_or("?"), part["job"].as_str().unwrap_or("?")));
     }
     for skipped in manifest["skipped"].as_array().into_iter().flatten() {
         text.push_str(&format!("- skipped {} {}: {}\n", skipped["node"].as_str().unwrap_or("?"),
@@ -439,8 +446,20 @@ impl KjDispatcher {
                 }
             }
         }
+        for wanted in &request.sources {
+            if !plan.iter().any(|(_, candidate, _)| &candidate.source == wanted)
+                && !skipped.iter().any(|s| s["source"].as_str() == Some(wanted.as_str()))
+            {
+                skipped.push(json!({"source": wanted, "reason": "not a listening source with retained data on any chosen node"}));
+            }
+        }
         if plan.is_empty() {
             return KjResult::Err(format!("nothing to snapshot in that window: {}", Value::Array(skipped)));
+        }
+        if plan.len() > SNAPSHOT_MAX_PARTS {
+            return KjResult::Err(format!(
+                "that window needs {} parts; one snapshot takes at most {SNAPSHOT_MAX_PARTS}. Ask for a shorter --last, or fewer --source",
+                plan.len()));
         }
 
         // Ask for every part at once, so each source is cut before its
@@ -452,6 +471,7 @@ impl KjDispatcher {
         })).await;
         let deadline = std::time::Instant::now() + SNAPSHOT_UPLOAD_TIMEOUT;
         let mut parts = Vec::new();
+        let mut pending = Vec::new();
         for ((node, candidate, window), started) in plan.into_iter().zip(started) {
             let entry = json!({"node": node, "source": candidate.source, "label": candidate.label, "generation": candidate.generation,
                 "start_epoch_ns": window.start_epoch_ns, "end_epoch_ns": window.end_epoch_ns});
@@ -459,33 +479,49 @@ impl KjDispatcher {
                 Ok(job) => job,
                 Err(e) => { skipped.push(json!({"node": node, "source": candidate.source, "reason": e})); continue; }
             };
+            enum Outcome { Kept(String), Failed(String), Pending(&'static str) }
             let outcome = loop {
                 let (phase, hash, error) = { let s = job.state.lock(); (s.phase, s.hash.clone(), s.error.clone()) };
-                if phase == "complete" { break Ok(hash.unwrap_or_default()); }
+                if phase == "complete" { break Outcome::Kept(hash.unwrap_or_default()); }
                 if matches!(phase, "failed" | "cancelled") || job.state.lock().protocol_error {
-                    break Err(error.unwrap_or_else(|| phase.to_string()));
+                    break Outcome::Failed(error.unwrap_or_else(|| phase.to_string()));
                 }
-                if std::time::Instant::now() >= deadline { break Err(format!("still {phase} after {} s; see kj audio keep-status {}", SNAPSHOT_UPLOAD_TIMEOUT.as_secs(), job.id)); }
+                if std::time::Instant::now() >= deadline { break Outcome::Pending(phase); }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
+            let mut entry = entry;
             match outcome {
-                Ok(hash) => {
-                    let mut entry = entry;
+                Outcome::Kept(hash) => {
                     entry["hash"] = hash.into();
                     entry["mime"] = job.state.lock().mime.into();
                     entry["bytes"] = job.state.lock().bytes.into();
                     parts.push(entry);
                 }
-                Err(reason) => { let mut entry = entry; entry["reason"] = reason.into(); skipped.push(entry); }
+                Outcome::Failed(reason) => {
+                    // Release what the node still holds for it; a failed
+                    // part would otherwise keep its RAM and its job slot.
+                    let _ = self.audio_keep_cancel(job.id, caller).await;
+                    entry["reason"] = reason.into();
+                    skipped.push(entry);
+                }
+                Outcome::Pending(phase) => {
+                    // Still uploading: it lands in CAS when done. Name the job
+                    // so it can be found with keep-status.
+                    entry["job"] = job.id.to_string().into();
+                    entry["state"] = phase.into();
+                    pending.push(entry);
+                }
             }
         }
-        if parts.is_empty() {
+        if parts.is_empty() && pending.is_empty() {
             return KjResult::Err(format!("snapshot kept nothing: {}", Value::Array(skipped)));
         }
-
+        let kept = |key: &'static str| parts.iter().chain(&pending).filter_map(move |p| p[key].as_u64());
         let manifest = json!({"v": 1, "kind": "audio-snapshot", "requested_at_epoch_ns": now_ns,
             "requested_by": caller.inv.principal_id.to_string(), "performer": caller.inv.actor_id.to_string(),
-            "start_epoch_ns": start_ns, "end_epoch_ns": end_ns, "parts": parts, "skipped": skipped});
+            "start_epoch_ns": start_ns, "end_epoch_ns": end_ns,
+            "kept_start_epoch_ns": kept("start_epoch_ns").min(), "kept_end_epoch_ns": kept("end_epoch_ns").max(),
+            "parts": parts, "pending": pending, "skipped": skipped});
         let manifest_hash = {
             use kaijutsu_cas::ContentStore;
             let bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serializes");
@@ -1381,6 +1417,29 @@ mod tests {
         let pointer = blocks.iter().find(|b| b.content.contains(data["manifest"].as_str().unwrap())).expect("pointer block in the caller's context");
         assert_eq!(pointer.role, kaijutsu_types::Role::Asset);
         assert!(pointer.content.contains("KeyStep Pro"), "{}", pointer.content);
+        assert_eq!(data["kept_end_epoch_ns"], data["end_epoch_ns"]);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_names_unmatched_sources_and_refuses_too_many_parts() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                assert_eq!(request.action, "inventory", "nothing is kept when the plan is refused");
+                let mut inventory = inventory_fixture();
+                inventory["pcm"]["sources"][0]["covered_seconds"] = json!(3600.0);
+                let _ = request.reply.send(Ok(serde_json::to_vec(&inventory).unwrap()));
+            }
+        });
+        let person = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_context(&d, Some("p"), None, person);
+        let caller = crate::kj::test_helpers::caller_with_context(ctx);
+        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["nope:0".into()], last: Duration::from_secs(60), ago: Duration::ZERO, into: None }, &caller).await;
+        assert!(refused.message().contains("nope:0") && refused.message().contains("not a listening source"), "{}", refused.message());
+        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["pcm:bluebox:0".into()], last: Duration::from_secs(30 * 60), ago: Duration::ZERO, into: None }, &caller).await;
+        assert!(refused.message().contains("at most 32"), "{}", refused.message());
     }
 
     #[test]

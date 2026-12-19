@@ -51,7 +51,7 @@ restart.
 
   [retention]               # how far back the in-RAM history reaches
   midi_minutes = 10         # default 10, at most 60
-  pcm_minutes = 5           # default 5, at most 60; about 23 MB a minute
+  pcm_minutes = 5           # default 5, at most 30; about 23 MB a minute
                             # for each 48 kHz stereo input
   ```
 
@@ -68,8 +68,8 @@ restart.
   `system` also rules out the system output.
 - **Retention.** audiod captures all the time into RAM and saves nothing
   until asked, so an idle rack costs no storage. The history reaches back
-  `retention` minutes; a MIDI change applies at once, and a PCM change
-  reopens the inputs to resize their rings. The PCM byte budget is sized for
+  `retention` minutes. A change applies at once and keeps what is held: the
+  rings are resized in place, and a smaller budget evicts the oldest frames. The PCM byte budget is sized for
   a 48 kHz stereo f32 input with a tenth spare, per input slot (4).
 - **MIDI.** The MIDI listener already follows ports as they appear and leave
   (announce events, plus a rescan every 2 s). An excluded port is not
@@ -167,13 +167,18 @@ kj audio snapshot --node audio/spaceghost --source pcm:bluebox:0 --last 5m
 The kernel picks one window on its own clock and sends that absolute window to
 every source, so the MIDI and the audio of a take line up. A source that holds
 less than the window is kept from its oldest retained moment; one that holds
-none of it is listed as skipped. Every part is requested at once, so each
+none of it, or a `--source` that matches nothing, is listed as skipped. Every part is requested at once, so each
 source is cut before its history moves on, then uploaded and verified like any
 keep. A PCM window longer than one 16 MiB artifact holds (about 43 s of 48 kHz
-stereo f32) is kept as consecutive parts. Each part enters CAS in its original
-format. A manifest (`application/vnd.kaijutsu.audio-snapshot+json`) naming the
-window, every part's node, source, window and hash, and anything skipped goes
-to CAS, and a pointer block (role asset) with the same summary lands in the
+stereo f32) is kept as consecutive parts that meet on the same frame: both
+ends of a part are counted back from the read head at the input's fitted
+rate. One snapshot takes at most 32 parts. Each part enters CAS in its original
+format, and its WAV manifest gives that part's own window. A part that fails
+is cancelled, releasing the node's RAM; one still uploading after 120 s is
+listed as pending with its keep job id and lands in CAS when done. A manifest
+(`application/vnd.kaijutsu.audio-snapshot+json`) naming the requested and kept
+windows, every part's node, source, window and hash, and anything pending or
+skipped goes to CAS, and a pointer block (role asset) with the same summary lands in the
 requesting context, or in `--into`. A snapshot is a `write` house verb like
 keep, needs a joined context, and its parts count against the keep job limits
 (48 active, 128 remembered) and the daemon's RAM take pool (512 MiB).

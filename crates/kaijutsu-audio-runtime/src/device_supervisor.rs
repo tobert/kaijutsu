@@ -259,27 +259,16 @@ impl DeviceSupervisor {
             self.publish(None, &present, source, policy_error, scan_error);
             return;
         };
-        // The PCM history keeps `retention.pcm` of each input. A change resizes
-        // the rings, which takes a reopen.
+        // The PCM history keeps `retention.pcm` of each input. The rings are
+        // resized in place, so a change keeps what they hold.
         let pcm_limits = crate::pcm_history::PcmHistoryLimits::for_retention(policy.retention.pcm());
-        let resized = {
+        {
             let mut store = self.pcm.lock().expect("PCM observation lock poisoned");
-            let changed = store.limits() != pcm_limits;
-            if changed
-                && let Err(error) = store.set_limits(pcm_limits)
-            {
-                tracing::warn!("PCM retention not applied: {error}");
-            }
-            changed
-        };
-        if resized {
-            tracing::info!(seconds = pcm_limits.retention.as_secs(), source_bytes = pcm_limits.source_bytes, "PCM retention changed; reopening inputs");
-            for slot in self.inputs.values_mut() {
-                if let Some(worker) = slot.worker.take() {
-                    drain(&mut self.draining, &slot.endpoint.card_id, worker);
+            if store.limits() != pcm_limits {
+                match store.set_limits(pcm_limits) {
+                    Ok(()) => tracing::info!(seconds = pcm_limits.retention.as_secs(), source_bytes = pcm_limits.source_bytes, "PCM retention changed"),
+                    Err(error) => tracing::warn!("PCM retention not applied: {error}"),
                 }
-                slot.opened_at = None;
-                slot.retry_at = now;
             }
         }
         // With no listing, the output stays as it is.
@@ -878,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn pcm_retention_follows_the_policy_and_a_change_reopens_inputs() {
+    fn pcm_retention_follows_the_policy_without_reopening_inputs() {
         let mut r = rig(Some(""));
         let t0 = Instant::now();
         r.sup.step(Ok(rack_on()), t0);
@@ -888,8 +877,8 @@ mod tests {
         r.policy.set(DevicePolicy::parse("[retention]\npcm_minutes = 15\n").unwrap(), PolicySource::Default);
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
         assert_eq!(r.pcm.lock().unwrap().limits().retention.as_secs(), 900);
-        assert!(shut.load(Ordering::SeqCst), "the old ring was sized for the old retention");
-        assert_eq!(r.opens.count(), 2, "reopened at once with the new budget");
+        assert!(!shut.load(Ordering::SeqCst), "rings resize in place; the input keeps its history");
+        assert_eq!(r.opens.count(), 1);
     }
 
     #[test]
