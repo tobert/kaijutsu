@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat, PcmSamples};
 
-use super::alsa_status::{observe, StatusSnapshot, Timebase};
+use super::alsa_status::{observe, MonotonicNs, Origin, StatusSnapshot, Timebase, TriggerWatch};
 use crate::pcm_history::{PcmHistoryLimits, PcmHistoryStore};
 use alsa::pcm::{Frames, State};
 
@@ -41,6 +41,17 @@ const EPOCH_BASE_NS: u64 = 1_000_000_000_000;
 /// What CLOCK_MONOTONIC reads at the harness's `base` instant: arbitrary and
 /// large, so nothing may assume the PCM's clock starts at zero.
 const MONO_AT_BASE_NS: f64 = 3_000.0 * NS;
+
+/// CLOCK_MONOTONIC at `ns` after the harness's `base`, built the way the
+/// reader will build it: from a `timespec`.
+fn mono(ns: f64) -> MonotonicNs {
+    let total = (MONO_AT_BASE_NS + ns).round() as i64;
+    MonotonicNs::from_timespec(libc::timespec {
+        tv_sec: total.div_euclid(1_000_000_000) as _,
+        tv_nsec: total.rem_euclid(1_000_000_000) as _,
+    })
+    .expect("a positive time")
+}
 
 fn hours(h: u64) -> Duration {
     Duration::from_secs(h * 3600)
@@ -336,8 +347,9 @@ fn simulate(scenario: Scenario) -> Report {
     let t0 = NS;
     // The PCM's trigger stamp, and the one the reader expects: both on
     // MONOTONIC, an arbitrary distance from `base`.
-    let mut trigger_ns = (MONO_AT_BASE_NS + t0) as u64;
-    let mut expected_trigger_ns = trigger_ns;
+    let mut trigger = mono(t0);
+    let mut watch = TriggerWatch::new();
+    let origin = Origin::new(base, mono(0.0));
     let mut store = PcmHistoryStore::new(PcmHistoryLimits {
         retention,
         ..PcmHistoryLimits::default()
@@ -483,12 +495,12 @@ fn simulate(scenario: Scenario) -> Report {
         }
         // A restart stamps the trigger at this status read.
         if xrun_blocks > 0 {
-            trigger_ns = (MONO_AT_BASE_NS + status_true).round() as u64;
+            trigger = mono(status_true);
         }
         let mut snapshot = StatusSnapshot {
             state: State::Running,
-            htstamp_ns: (MONO_AT_BASE_NS + status_true + stamp_offset_ns + std::mem::take(&mut outlier_ns)).round() as u64,
-            trigger_ns,
+            htstamp: mono(status_true + stamp_offset_ns + std::mem::take(&mut outlier_ns)),
+            trigger,
             avail: avail_frames,
             delay: delay_frames,
         };
@@ -497,20 +509,19 @@ fn simulate(scenario: Scenario) -> Report {
             snapshot.state = State::XRun;
             snapshot.avail = 0;
             snapshot.delay = 0;
-            snapshot.htstamp_ns = (MONO_AT_BASE_NS + last_status_ns).round() as u64;
+            snapshot.htstamp = mono(last_status_ns);
         }
         last_status_ns = status_true;
         let timebase = Timebase {
             rate,
             buffer: (buffer_periods * period) as Frames,
-            now_ns: (MONO_AT_BASE_NS + readi_done).round() as u64,
-            expected_trigger_ns: Some(expected_trigger_ns),
+            now: mono(readi_done),
         };
         let receipt = at(base, readi_done);
         wall_now = receipt + drain;
         let sim_s = elapsed_ns / NS;
-        let observation = observe(snapshot, timebase).ok();
-        let mapped = observation.map(|seen| at(base, seen.capture_ns as f64 - MONO_AT_BASE_NS));
+        let observation = observe(snapshot, timebase, &mut watch).ok();
+        let mapped = observation.and_then(|seen| origin.instant_at(seen.capture));
         let Some(observed) = mapped else {
             // The reader counts the block as a queue drop; the drainer marks
             // it. `detected()` is then true by construction: assert the drop.
@@ -545,9 +556,8 @@ fn simulate(scenario: Scenario) -> Report {
         let gaps_before = if is_step { store.inventory(wall_now)[0].gaps } else { 0 };
                 if observation.is_some_and(|seen| seen.trigger_changed) {
             // The reader counts the frames the restart lost, as the drainer
-            // does for a queue drop, then takes the new trigger as expected.
+            // does for a queue drop; the watch has taken the new trigger.
             store.mark_loss_with_frames(ADDRESS, wall_now, xrun_blocks * period);
-            expected_trigger_ns = trigger_ns;
             xrun_blocks = 0;
         }
         let epoch_ns = EPOCH_BASE_NS + observed.saturating_duration_since(base).as_nanos() as u64;
