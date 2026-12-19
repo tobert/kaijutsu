@@ -3531,9 +3531,9 @@ impl kernel::Server for KernelImpl {
         let connection = self.connection.clone();
         let user_principal_id = self.connection.borrow().principal;
         trace_span.record("principal.id", user_principal_id.to_string());
-        // Only the owner's user key runs a shell in a context; the capability
-        // check below still runs after it.
-        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
+        // The owner's user key, or the connection's own seat, runs a shell in a
+        // context; the shell capability check below still runs after it.
+        let owner_gate = crate::console_assist_wire::gate_shell(&self.connection.borrow(), &kernel.kernel, context_id);
 
         Promise::from_future(
             async move {
@@ -5962,11 +5962,18 @@ impl kernel::Server for KernelImpl {
         // A block's author is the connection's own principal, never one the
         // request names, and only the owner's user key authors into a context.
         // Both checks come before anything is written.
-        if principal_id != self.connection.borrow().principal {
+        // The one exception is a hook mirror, which writes under the agent
+        // session it mirrors: allowed only into the context the connection
+        // performs itself, and only for an id of the session shape.
+        let gated = if principal_id == self.connection.borrow().principal {
+            crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id)
+        } else if principal_id.is_agent_session_shaped() {
+            crate::console_assist_wire::gate_session_mirror(&self.connection.borrow(), &self.kernel.kernel, context_id, principal_id)
+        } else {
             results.get().set_error("authorBlock: principalId must be the connection's own principal".to_string());
             return Promise::ok(());
-        }
-        if let Err(refusal) = crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id) {
+        };
+        if let Err(refusal) = gated {
             results.get().set_error(refusal.to_string());
             return Promise::ok(());
         }

@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::task::LocalSet;
 
 use kaijutsu_client::{AuthorBlock, KeySource, SshConfig};
-use kaijutsu_types::{PrincipalId, Role};
+use kaijutsu_types::Role;
 use kaijutsu_mcp::{AnalyzeDocumentArgs, Backend, KaijutsuMcp, SearchContextArgs};
 use kaijutsu_server::{SshServer, SshServerConfig};
 use kaijutsu_types::BlockQuery;
@@ -139,7 +139,7 @@ fn search_context_reads_the_server_with_the_event_listener_dead() {
         let Backend::Remote(remote) = mcp.backend().clone() else {
             panic!("expected Remote backend");
         };
-        let principal = PrincipalId::for_agent_session("sess-cold-read-search");
+        let principal = remote.actor.whoami().await.expect("whoami").principal_id;
         let marker = "COLD_READ_PROOF_SEARCH_7f3a9c";
         remote
             .actor
@@ -204,7 +204,7 @@ fn analyze_document_reads_the_server_with_the_event_listener_dead() {
             "get_context_version must agree with get_blocks_versioned's version"
         );
 
-        let principal = PrincipalId::for_agent_session("sess-cold-read-analyze");
+        let principal = remote.actor.whoami().await.expect("whoami").principal_id;
         // Two markers, authored in this order, so the rendered content can
         // be checked for document order — not just presence — the same
         // property `context_blocks` (site 4) already covers for

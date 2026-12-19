@@ -1289,6 +1289,14 @@ impl Kernel {
         crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
     }
 
+    /// Whether `principal` performs `ctx` itself; see
+    /// [`crate::runtime::console_assist::own_seat`].
+    pub fn own_seat(
+        &self, ctx: kaijutsu_types::ContextId, principal: kaijutsu_types::PrincipalId,
+    ) -> Result<crate::runtime::console_assist::OwnSeat, crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::own_seat(&self.kernel_db().lock(), ctx, principal)
+    }
+
     pub fn kernel_db(&self) -> &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>> {
         &self.db
     }

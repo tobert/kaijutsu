@@ -30,14 +30,26 @@ pub fn run_local<F: std::future::Future<Output = ()>>(f: F) {
 }
 
 /// Seed the character an MCP session plays into the ephemeral kernel.db.
+///
+/// The config's key is rebound to that character, as a deployed bridge's own
+/// key is: the bridge connects as the character it plays, so it holds that
+/// character's seat, which is what lets its hook mirror write there.
 pub fn seed_mcp_character(config: &SshServerConfig) {
+    let principal = PrincipalId::new();
+    // The bridge is an ordinary character now, not the root, so the `kj` verbs
+    // these tests run through it, which a root runs unasked, are allowed in the gate.
+    allow_in_shipped_gate(config, &["kj context archive", "kj drift push"]);
+    kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().expect("an ephemeral config has an auth db"))
+        .expect("open the ephemeral auth.db")
+        .rebind_key_with_role(principal, config.root_key().public_key(), Some("mcp session"), kaijutsu_server::KeyRole::Unknown)
+        .expect("bind the bridge's key to the character it plays");
     KernelDb::open(config.data_dir.as_ref().expect("an ephemeral config has a data dir").join("kernel.db"))
         .expect("open the ephemeral kernel.db")
         .insert_character(&CharacterRow {
             rc_dir: Some("mcp".into()),
             console_ctx: None,
             mcp_hub_ctx: None,
-            principal_id: PrincipalId::new(),
+            principal_id: principal,
             name: MCP_CHARACTER.to_string(),
             created_at: 0,
             retired_at: None,
@@ -258,4 +270,17 @@ pub fn bash_before_in(sid: &str, agent_id: &str, kind: &str) -> HookEvent {
         "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash",
         "tool_input": {"command": "ls"}, "agent_id": agent_id, "agent_type": kind,
     }))
+}
+
+/// Write the shipped `gate.toml` into `config`'s kernel config with `keys`
+/// added to its global allow tier.
+fn allow_in_shipped_gate(config: &SshServerConfig, keys: &[&str]) {
+    let path = config.config_mounts.host_dir(kaijutsu_types::paths::CONFIG_ROOT).join("gate.toml");
+    std::fs::create_dir_all(path.parent().expect("gate.toml has a parent dir")).expect("create the kernel config dir");
+    let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/defaults/gate.toml"))
+        .expect("read the shipped gate.toml");
+    let global = "[global]\nallow = [\n";
+    assert_eq!(shipped.matches(global).count(), 1, "the shipped gate.toml carries one global allow tier");
+    let added: String = keys.iter().map(|k| format!("  {k:?},\n")).collect();
+    std::fs::write(&path, shipped.replacen(global, &format!("{global}{added}"), 1)).expect("write gate.toml");
 }

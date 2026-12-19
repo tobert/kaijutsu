@@ -114,6 +114,30 @@ pub(crate) fn gate_input(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId
     kernel.may_input(ctx, &OwnerUserKey::from_verified_user_key(principal))
 }
 
+/// Gate a shell run in `ctx`: the owner's `user` key ([`gate_input`]), or the
+/// connection's own seat, where it is the context's performer. The seat needs
+/// no owner key and gives nothing else: it is not an [`OwnerUserKey`], so
+/// editing, submitting, prompting and authoring never accept it. The shell's
+/// own capability, gate and approval checks still run after this.
+pub(crate) fn gate_shell(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId) -> Result<(), InputRefusal> {
+    gate_input(conn, kernel, ctx).or_else(|_| kernel.own_seat(ctx, conn.principal).map(|_| ()))
+}
+
+/// Gate an `authorBlock` that names a session identity as the author, which a
+/// hook mirror does for the agent session it mirrors: allowed only where the
+/// connection holds the target context's own seat, and only for an id of the
+/// session shape, so the mirror never speaks as a person, a character or the
+/// kernel. The block's author stays that session principal, which no
+/// character sheet names, so mirrored text reads as a session's, not a person's.
+pub(crate) fn gate_session_mirror(
+    conn: &ConnectionState, kernel: &Kernel, ctx: ContextId, author: PrincipalId,
+) -> Result<(), InputRefusal> {
+    if !author.is_agent_session_shaped() {
+        return Err(InputRefusal);
+    }
+    kernel.own_seat(ctx, conn.principal).map(|_| ())
+}
+
 /// [`gate_input`]'s refusal as the structured refusal a result carries.
 pub(crate) fn input_refusal() -> kaijutsu_types::Refusal {
     kaijutsu_types::Refusal {

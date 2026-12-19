@@ -572,6 +572,8 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
             .lock()
             .assign_test_review_recasting(worker_ctx, Some(worker_principal), Some(amy_principal))
             .unwrap();
+        // The coder runs its shell in the context it performs.
+        server.kernel_db.lock().assign_test_review_recasting(coder_ctx, Some(coder_principal), None).unwrap();
         worker_kj.join_context(worker_ctx, "worker").await.unwrap();
         coder_kj.join_context(coder_ctx, "coder").await.unwrap();
 

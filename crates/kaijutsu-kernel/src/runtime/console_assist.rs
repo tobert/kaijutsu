@@ -266,6 +266,64 @@ pub fn may_input(db: &KernelDb, ctx: ContextId, key: &OwnerUserKey) -> Result<()
     }
 }
 
+/// Proof that `principal` performs `ctx` itself: it is the context's own
+/// performer, the context is live, not archived, not performed by a person
+/// and not an assist context or a copy of one. Only [`own_seat`] makes one,
+/// from the tables, so it cannot be built by hand.
+///
+/// It needs no key role: any authenticated key of the performing agent holds
+/// its seat, subject to every capability, gate and approval check the shell
+/// still runs. Limiting it to `specialized-mcp` keys is possible future
+/// hardening and is not done now. It is not an
+/// [`OwnerUserKey`] and no input path accepts it: it lets a character act in
+/// its own seat, never type as a person or speak in another's context.
+pub struct OwnSeat {
+    principal: PrincipalId,
+    ctx: ContextId,
+    _p: (),
+}
+
+impl OwnSeat {
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    pub fn context(&self) -> ContextId {
+        self.ctx
+    }
+}
+
+/// Whether `principal` performs `ctx` itself, and so holds its seat: the
+/// context's performer is `principal`, a character that is not a person, and
+/// the context is not archived, not an assist context and not a copy of one.
+/// The answer comes from the tables on every call. A context that is not
+/// there, a database error and a principal that cannot be classified all
+/// refuse. The refusal reads as a context that does not exist.
+pub fn own_seat(db: &KernelDb, ctx: ContextId, principal: PrincipalId) -> Result<OwnSeat, InputRefusal> {
+    let refuse = |what: &str, error: &dyn std::fmt::Display| {
+        tracing::error!(%ctx, %error, "own seat: could not {what}, refusing");
+        InputRefusal
+    };
+    match db.console_private_owner(ctx) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(InputRefusal),
+        Err(error) => return Err(refuse("classify a context", &error)),
+    }
+    let row = match db.get_context(ctx) {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(InputRefusal),
+        Err(error) => return Err(refuse("read a context", &error)),
+    };
+    if row.archived_at.is_some() || row.performer != Some(principal) {
+        return Err(InputRefusal);
+    }
+    match db.is_person(principal) {
+        Ok(false) => Ok(OwnSeat { principal, ctx, _p: () }),
+        Ok(true) => Err(InputRefusal),
+        Err(error) => Err(refuse("classify a performer", &error)),
+    }
+}
+
 /// One assisted submit's permission to start one turn: the assist context,
 /// its owner and the epoch [`submit`] opened. Turn startup compares all three
 /// with the stored assist row, so a stale, foreign or stopped admission

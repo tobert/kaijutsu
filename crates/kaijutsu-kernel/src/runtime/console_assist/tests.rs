@@ -1702,6 +1702,65 @@ mod read_gate {
         assert_eq!(may_input(&db, plain, &key_of(rig.owner)), Err(InputRefusal));
     }
 
+    /// A model context under the owner's console, performed by a new character.
+    fn seated_context(rig: &Rig, label: &str) -> (ContextId, PrincipalId) {
+        let performer = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_rooted_context(&rig.d, Some(label), performer);
+        let db = rig.d.kernel_db().lock();
+        db.update_performer(ctx, Some(performer)).unwrap();
+        assert_eq!(db.get_context(ctx).unwrap().unwrap().performer, Some(performer), "the fixture's performer");
+        (ctx, performer)
+    }
+
+    #[tokio::test]
+    async fn only_a_contexts_own_performer_holds_its_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let (other, _) = seated_context(&rig, "seated-elsewhere");
+        let db = rig.d.kernel_db().lock();
+        let seat = own_seat(&db, ctx, performer).expect("the performer holds its own seat");
+        assert_eq!((seat.principal(), seat.context()), (performer, ctx));
+        assert!(own_seat(&db, other, performer).is_err(), "a character holds no other character's seat");
+        assert!(own_seat(&db, ctx, PrincipalId::new()).is_err(), "a stranger holds no seat");
+        assert!(own_seat(&db, ctx, rig.owner).is_err(), "the owner is not the performer; the owner's key is another path");
+        assert!(own_seat(&db, ContextId::new(), performer).is_err(), "no such context");
+    }
+
+    #[tokio::test]
+    async fn a_persons_console_and_an_archived_context_are_nobodys_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let db = rig.d.kernel_db().lock();
+        assert!(own_seat(&db, rig.console, rig.owner).is_err(), "a person performs their console; it is no agent's seat");
+        assert!(own_seat(&db, ctx, performer).is_ok());
+        assert!(db.archive_context(ctx).unwrap());
+        assert!(own_seat(&db, ctx, performer).is_err(), "an archived context is nobody's seat");
+    }
+
+    #[tokio::test]
+    async fn an_assist_context_and_its_copy_are_nobodys_seat() {
+        let rig = Rig::new(vec![]).await;
+        let child = rig.child();
+        let copy = register_context(&rig.d, Some("assist-copy"), Some(child), rig.owner);
+        let actor = rig.actor();
+        rig.d.kernel_db().lock().update_performer(copy, Some(actor)).unwrap();
+        let db = rig.d.kernel_db().lock();
+        assert_eq!(db.get_context(child).unwrap().unwrap().performer, Some(actor), "the assist is performed by its actor");
+        for private in [child, copy] {
+            assert!(own_seat(&db, private, actor).is_err(), "{private}: the actor");
+            assert!(own_seat(&db, private, rig.owner).is_err(), "{private}: the owner");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_error_refuses_a_seat() {
+        let rig = Rig::new(vec![]).await;
+        let (ctx, performer) = seated_context(&rig, "seated");
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE console_assists RENAME TO console_assists_gone").unwrap();
+        assert!(own_seat(&db, ctx, performer).is_err());
+    }
+
     #[tokio::test]
     async fn db_error_fails_closed() {
         use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};

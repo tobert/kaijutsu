@@ -74,11 +74,17 @@ impl Rig {
         // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
         // so without this the pin check refuses it. Nothing here runs a subprocess.
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy").with_host_exec();
+        // An agent's own shell asks at PreCall for a command the shipped gate does not cover.
+        common::allow_in_shipped_gate(&config, &["echo"]);
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let amy = kaijutsu_kernel::KernelDb::open(&db_path)
             .unwrap().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
         let bob = PrincipalId::new();
+        // The ephemeral performer plays every ordinary context a test makes, so
+        // its key is an agent's key for its own seat.
+        let performer = kaijutsu_kernel::KernelDb::open(&db_path)
+            .unwrap().get_character_by_name(common::PERFORMER).unwrap().expect("the ephemeral performer").principal_id;
 
         let mut keys: HashMap<&'static str, Arc<PrivateKey>> = HashMap::new();
         let mut fingerprints = HashMap::new();
@@ -88,6 +94,7 @@ impl Rig {
             ("unknown", amy, KeyRole::Unknown),
             ("mcp", amy, KeyRole::SpecializedMcp),
             ("bob", bob, KeyRole::User),
+            ("agent", performer, KeyRole::Unknown),
         ] {
             let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
             let fingerprint = auth.add_key(principal, key.public_key(), Some(name)).unwrap();
@@ -1445,6 +1452,145 @@ mod input_authority {
             }
             // And the words are the not-found words.
             assert!(said(bob.prompt("x", ctx).await).contains("context not found"));
+        });
+    }
+
+    /// A character that performs some other context, for "another character's context".
+    fn other_character(rig: &Rig) -> PrincipalId {
+        let other = PrincipalId::new();
+        rig.kernel.kernel_db.lock().insert_character(&CharacterRow {
+            rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: other, name: format!("other-{}", other.short()), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false,
+        }).unwrap();
+        other
+    }
+
+    fn agent_principal(rig: &Rig) -> PrincipalId {
+        rig.auth().role_for(&rig.fingerprints["agent"]).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn agent_shell_in_its_own_seat_allowed() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            // The agent's key is not a user key and it owns nothing.
+            let agent = rig.session("agent").await;
+            let (_, output, status) = common::shell_exec_wait(&agent, "echo from-the-seat", ctx).await;
+            assert_eq!(status, Status::Done);
+            assert!(output.contains("from-the-seat"), "{output}");
+        });
+    }
+
+    #[test]
+    fn agent_shell_outside_its_own_seat_refused() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let elsewhere = rig.ordinary(&amy, "someone-elses").await;
+            let other = other_character(&rig);
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(elsewhere, Some(other), None).unwrap();
+            let archived = rig.ordinary(&amy, "archived-seat").await;
+            assert!(rig.kernel.kernel_db.lock().archive_context(archived).unwrap());
+            let agent = rig.session("agent").await;
+            let before = [rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(archived)];
+            assert!(agent.shell_execute("echo x", elsewhere, false).await.is_err(), "another character's context");
+            assert!(agent.shell_execute("echo x", rig.console, false).await.is_err(), "a person's console");
+            assert!(agent.shell_execute("echo x", archived, false).await.is_err(), "an archived context");
+            assert!(agent.shell_execute("echo x", ContextId::new(), false).await.is_err(), "no such context");
+            // A person's key that is not a user key does not hold their console as a seat either.
+            let unknown = rig.session("unknown").await;
+            assert!(unknown.shell_execute("echo x", rig.console, false).await.is_err(), "a person's own non-user key");
+            assert_eq!([rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(archived)], before);
+        });
+    }
+
+    #[test]
+    fn own_seat_cannot_edit_submit_or_prompt() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("never")]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let before = rig.state_of(ctx);
+            let agent = rig.session("agent").await;
+            assert!(agent.edit_input(ctx, 0, "typed", 0).await.is_err(), "edit");
+            assert!(agent.submit_input(ctx, false).await.is_err(), "submit");
+            assert!(agent.prompt("typed", ctx).await.is_err(), "prompt");
+            let own = agent_principal(&rig);
+            assert!(agent.author_block(&kaijutsu_client::AuthorBlock::text(ctx, own, Role::User, "typed")).await.is_err(), "author as itself");
+            rig.settle(ctx).await;
+            assert_eq!(rig.state_of(ctx), before, "an own-seat connection typed into its context");
+        });
+    }
+
+    #[test]
+    fn hook_mirror_writes_a_session_principal_into_its_own_seat() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let agent = rig.session("agent").await;
+            let session = PrincipalId::for_agent_session("mirrored-session");
+            agent.author_block(&kaijutsu_client::AuthorBlock::text(ctx, session, Role::User, "mirrored prompt")).await
+                .expect("a session principal mirrors into its own seat");
+            let mirrored = rig.blocks_of(ctx).into_iter().find(|b| b.content == "mirrored prompt").expect("the mirrored block");
+            assert_eq!(mirrored.role, Role::User);
+            // It says whose it is: a session identity, never a person or a character.
+            assert_eq!(mirrored.author(), session);
+            let db = rig.kernel.kernel_db.lock();
+            assert!(session.is_agent_session_shaped());
+            assert!(!db.is_person(session).unwrap(), "a session principal is not a person");
+            assert!(db.get_character(session).unwrap().is_none(), "a session principal is not a character");
+            assert!(!db.is_person(mirrored.author()).unwrap());
+        });
+    }
+
+    #[test]
+    fn hook_mirror_session_principal_is_refused_outside_its_own_seat() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let elsewhere = rig.ordinary(&amy, "someone-elses").await;
+            let other = other_character(&rig);
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(elsewhere, Some(other), None).unwrap();
+            let own = rig.ordinary(&amy, "agent-seat").await;
+            let session = PrincipalId::for_agent_session("mirrored-session");
+            let before = [rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(own)];
+            let agent = rig.session("agent").await;
+            for target in [elsewhere, rig.console] {
+                let said = agent.author_block(&kaijutsu_client::AuthorBlock::text(target, session, Role::User, "mirrored")).await;
+                assert!(said.is_err(), "mirrored into {target}");
+            }
+            // The owner's own user key holds no seat: a session identity needs the performer's connection.
+            let said = amy.author_block(&kaijutsu_client::AuthorBlock::text(own, session, Role::User, "mirrored")).await;
+            assert!(said.is_err(), "mirrored by a connection that does not perform the context");
+            assert_eq!([rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(own)], before);
+        });
+    }
+
+    #[test]
+    fn hook_mirror_cannot_pose_as_a_person_or_another_character() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let amy = rig.session("user").await;
+            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let before = rig.state_of(ctx);
+            let agent = rig.session("agent").await;
+            let posing = [
+                ("the person", rig.amy),
+                ("another person", rig.bob_principal()),
+                ("another character", other_character(&rig)),
+                ("the system principal", PrincipalId::system()),
+                ("the transport principal", PrincipalId::beat()),
+                ("a fresh id", PrincipalId::new()),
+            ];
+            for (who, principal) in posing {
+                let said = agent.author_block(&kaijutsu_client::AuthorBlock::text(ctx, principal, Role::User, "posing")).await;
+                assert!(said.is_err(), "authored as {who}");
+            }
+            assert_eq!(rig.state_of(ctx), before, "a posed block was written");
         });
     }
 }
