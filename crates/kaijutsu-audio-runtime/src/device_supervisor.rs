@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::audio_sched::{OutputControl, reopen_delay};
+use crate::audio_sched::{OutputControl, STABLE_AFTER, reopen_delay};
 use crate::devices::{DevicePolicy, PcmEndpoint};
 use crate::pcm_history::{PcmHistoryStore, PcmSourceState};
 
@@ -58,6 +58,8 @@ pub(crate) fn input_address(endpoint: &PcmEndpoint) -> String {
 struct InputSlot {
     endpoint: PcmEndpoint,
     worker: Option<Box<dyn InputWorker>>,
+    /// When the current worker opened.
+    opened_at: Option<Instant>,
     attempts: u32,
     retry_at: Instant,
     error: Option<String>,
@@ -134,12 +136,23 @@ impl PolicySlot {
 
     pub(crate) fn set(&self, policy: DevicePolicy, source: PolicySource) {
         self.midi_exclude.set(policy.midi.exclude.clone());
-        *self.inner.lock().expect("policy lock poisoned") = (Some(policy), source, None);
+        let mut inner = self.inner.lock().expect("policy lock poisoned");
+        if inner.1 != source || inner.0.as_ref() != Some(&policy) {
+            match &source {
+                PolicySource::Config(path) => tracing::info!(?policy, "device policy from {path}"),
+                _ => tracing::info!(?policy, "device policy: built-in defaults (no audio.toml)"),
+            }
+        }
+        *inner = (Some(policy), source, None);
     }
 
-    /// Record a bad `audio.toml` without dropping the policy in force.
-    pub(crate) fn refuse(&self, error: String) {
-        self.inner.lock().expect("policy lock poisoned").2 = Some(error);
+    /// Record a bad or unreadable `audio.toml` without dropping the policy in
+    /// force. True when the error is new, so the caller logs it once.
+    pub(crate) fn refuse(&self, error: String) -> bool {
+        let slot = &mut self.inner.lock().expect("policy lock poisoned").2;
+        let new = slot.as_deref() != Some(error.as_str());
+        *slot = Some(error);
+        new
     }
 
     fn get(&self) -> (Option<DevicePolicy>, PolicySource, Option<String>) {
@@ -180,7 +193,10 @@ impl DeviceSupervisor {
             self.publish(None, &present, source, policy_error, scan_error);
             return;
         };
-        if let Some(output) = &self.output {
+        // With no listing, the output stays as it is.
+        if let Some(output) = &self.output
+            && scan_error.is_none()
+        {
             output.want(policy.choose_output(&present));
         }
         let wanted: BTreeMap<String, &PcmEndpoint> =
@@ -198,7 +214,7 @@ impl DeviceSupervisor {
 
         for (key, endpoint) in wanted {
             let slot = self.inputs.entry(key.clone()).or_insert_with(|| InputSlot {
-                endpoint: endpoint.clone(), worker: None, attempts: 0, retry_at: now, error: None,
+                endpoint: endpoint.clone(), worker: None, opened_at: None, attempts: 0, retry_at: now, error: None,
             });
             if slot.endpoint != *endpoint {
                 // Same card, new index: the open stream is on the old one.
@@ -220,8 +236,11 @@ impl DeviceSupervisor {
                         Some(h) if matches!(h.state, PcmSourceState::Stalled | PcmSourceState::NoFirstFrame)
                             && h.idle >= REOPEN_STALLED_AFTER => Some(h.error.unwrap_or_else(|| "not delivering".into())),
                         Some(h) if h.state == PcmSourceState::Flowing => {
-                            slot.attempts = 0;
-                            slot.error = None;
+                            // An input that dies soon after it opens keeps
+                            // backing off; one that stayed up starts over.
+                            if slot.opened_at.is_some_and(|at| now.saturating_duration_since(at) >= STABLE_AFTER) {
+                                slot.attempts = 0;
+                            }
                             None
                         }
                         _ => None,
@@ -234,6 +253,7 @@ impl DeviceSupervisor {
                     slot.attempts = slot.attempts.saturating_add(1);
                     slot.retry_at = now + reopen_delay(slot.attempts);
                     slot.error = Some(error);
+                    slot.opened_at = None;
                 }
             }
             if slot.worker.is_none() && now >= slot.retry_at {
@@ -241,6 +261,8 @@ impl DeviceSupervisor {
                     Ok(worker) => {
                         tracing::info!(device = key, id = endpoint.cpal_id(), "music input open");
                         slot.worker = Some(worker);
+                        slot.opened_at = Some(now);
+                        slot.error = None;
                     }
                     Err(error) => {
                         slot.attempts = slot.attempts.saturating_add(1);
@@ -545,12 +567,54 @@ mod tests {
 
     #[test]
     fn a_failed_listing_read_keeps_what_is_open() {
+        // HDMI is a playback-only output and not an input: a rebuilt listing
+        // of open inputs alone would lose it.
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"hdmi\"]\n"));
+        let cards = format!("{CARDS} 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xde800000 irq 160\n");
+        let pcm = format!("{PCM}00-03: HDMI 0 : HDMI 0 : playback 1\n");
+        let t0 = Instant::now();
+        r.sup.step(Ok(parse_asound(&cards, &pcm)), t0);
+        assert_eq!(r.output.wanted().map(|t| t.key()), Some("PCH:3".into()));
+        let (_, _, _, shut) = r.opens.last();
+        r.sup.step(Err("cannot read /proc/asound/cards".into()), t0 + SCAN_INTERVAL);
+        assert!(!shut.load(Ordering::SeqCst));
+        assert_eq!(r.output.wanted().map(|t| t.key()), Some("PCH:3".into()), "the output is left alone too");
+        assert!(r.report.lock().unwrap().scan_error.is_some());
+    }
+
+    #[test]
+    fn an_input_that_dies_soon_after_opening_keeps_backing_off() {
+        let mut r = rig(Some(""));
+        let format = kaijutsu_audio::PcmFormat { sample_rate: 48_000, channels: 2, sample_format: kaijutsu_audio::PcmSampleFormat::F32 };
+        let mut now = Instant::now();
+        for expected in 1..=3u32 {
+            r.sup.step(Ok(rack_on()), now);
+            let (_, _, finished, _) = r.opens.last();
+            {
+                // Delivering, as a real worker would after its first block.
+                let mut store = r.pcm.lock().unwrap();
+                store.watch_started("pcm:bluebox:0", format, now).unwrap();
+                store.note_stream_playing("pcm:bluebox:0", now);
+                store.note_block_received("pcm:bluebox:0", now);
+            }
+            r.sup.step(Ok(rack_on()), now + Duration::from_millis(10));
+            assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_error, None, "a fresh open clears the old error");
+            finished.store(true, Ordering::SeqCst);
+            r.pcm.lock().unwrap().watch_stopped("pcm:bluebox:0", now, Some("stream error".into()));
+            r.sup.step(Ok(rack_on()), now + Duration::from_millis(20));
+            let report = r.report.lock().unwrap().clone();
+            assert_eq!(device(&report, "bluebox:0").input_attempts, Some(expected));
+            now += Duration::from_millis(20) + reopen_delay(expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_listing_read_never_closes_inputs() {
         let mut r = rig(Some(""));
         let t0 = Instant::now();
         r.sup.step(Ok(rack_on()), t0);
         let (_, _, _, shut) = r.opens.last();
-        r.sup.step(Err("cannot read /proc/asound/cards".into()), t0 + SCAN_INTERVAL);
+        r.sup.step(Err("cannot read /proc/asound/pcm".into()), t0 + SCAN_INTERVAL);
         assert!(!shut.load(Ordering::SeqCst));
-        assert!(r.report.lock().unwrap().scan_error.is_some());
     }
 }

@@ -974,12 +974,17 @@ pub(crate) fn spawn_music_input(
                 let _ = ready_tx.send(Err(message));
                 return;
             }
+            // The open may have outlasted OPEN_TIMEOUT: the caller has gone,
+            // so release the device and the watch rather than hold either.
+            if worker_stop.load(Ordering::Relaxed) || ready_tx.send(Ok(())).is_err() {
+                drop(stream);
+                let mut store = pcm.lock().expect("PCM observation lock poisoned");
+                store.watch_stopped(&address, Instant::now(), Some("open outlasted its timeout".into()));
+                return;
+            }
             pcm.lock()
                 .expect("PCM observation lock poisoned")
                 .note_stream_playing(&address, Instant::now());
-            if ready_tx.send(Ok(())).is_err() {
-                return;
-            }
             let mut consumer = consumer;
             let mut drainer = QueueDrainer::new(address.clone(), format);
             let mut stop_error: Option<String> = None;

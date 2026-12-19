@@ -30,9 +30,12 @@ restart.
 - **Policy.** `audio.toml` is read from the kernel's client config,
   `/config/client/<host>/audio.toml` first, then
   `/config/client/default/audio.toml`, every 5 s, so an edit applies within
-  seconds. A file that does not parse is refused and the policy in force
-  stays. Without a file the built-in defaults apply. Nothing opens until the
-  first read, so an excluded device is never opened briefly at start.
+  seconds. A layer the VFS reports missing is skipped; without either file
+  the built-in defaults apply. A file that does not parse, or a read that
+  fails any other way, is refused and the policy in force stays (or stays
+  pending), so a kernel hiccup never swaps a configured rig for the defaults.
+  Nothing opens until the first read, so an excluded device is never opened
+  briefly at start.
 
   ```toml
   [pcm.inputs]
@@ -54,8 +57,10 @@ restart.
   codecs are not inputs by default: the desktop's sound server usually owns
   them, and capture would take the desk microphone.
   `--output`, `--music-input` and `--no-music-input` pin the output or the
-  inputs for one process in place of the file; `--exclude` adds exclusions
-  for PCM and MIDI alike.
+  inputs for one process in place of the file's selection for that
+  direction, its exclusions included, so the file cannot silently veto a
+  pin; `--exclude` adds exclusions for PCM and MIDI alike. Excluding `*` or
+  `system` also rules out the system output.
 - **MIDI.** The MIDI listener already follows ports as they appear and leave
   (announce events, plus a rescan every 2 s). An excluded port is not
   listened to, reported or routed; a port excluded while subscribed is let go
@@ -64,7 +69,10 @@ restart.
 - **Supervision.** The daemon opens each wanted input that is present, and
   retries a refused open after 0.5 s, doubling to 10 s. An input whose stream
   errors, or that delivers no frames for 3 s, is closed and reopened as a new
-  generation. An input that vanishes from the listing or that the policy drops
+  generation. The backoff starts over only after a device has stayed open for
+  10 s, so one that opens and dies at once is retried less and less often.
+  An open that takes over 5 s is abandoned and retried. A failed read of the
+  listing changes nothing that is open. An input that vanishes from the listing or that the policy drops
   is closed at once; its retained history stays until its slot is needed. The
   output is opened on a short-lived thread at normal priority, so neither a
   slow open nor a real-time cpal worker can stall the scheduler. A lost output

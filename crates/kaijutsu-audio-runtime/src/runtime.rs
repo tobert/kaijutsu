@@ -41,13 +41,17 @@ pub struct Options {
 }
 
 impl Options {
-    /// Apply this process's pins to a policy read from config.
+    /// Apply this process's pins to a policy read from config. A pin
+    /// replaces the file's selection for its direction, exclusions included,
+    /// so the file cannot silently veto it; `--exclude` still applies.
     pub(crate) fn pin(&self, mut policy: crate::devices::DevicePolicy) -> crate::devices::DevicePolicy {
         if let Some(output) = &self.output {
             policy.pcm.output.prefer = Some(vec![output.clone()]);
+            policy.pcm.output.exclude.clear();
         }
         if !self.music_inputs.is_empty() {
             policy.pcm.inputs.include = Some(self.music_inputs.clone());
+            policy.pcm.inputs.exclude.clear();
         }
         if !self.pcm_inputs {
             policy.pcm.inputs.include = Some(Vec::new());
@@ -250,24 +254,37 @@ fn policy_paths(options: &Options) -> Vec<String> {
     layers.iter().map(|client| kaijutsu_types::paths::client_config_path(client.as_deref(), crate::devices::POLICY_FILE)).collect()
 }
 
-/// Read the device policy. A layer the kernel answers with an error is
-/// treated as absent; a transport failure keeps the policy in force.
+/// Read the device policy. Only a layer the VFS says does not exist is
+/// skipped; any other failure keeps the policy in force (or keeps it pending),
+/// so a kernel hiccup never swaps a configured rig for the defaults.
 async fn refresh_policy(actor: &ActorHandle, options: &Options, slot: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
     use crate::device_supervisor::PolicySource;
     for path in policy_paths(options) {
-        match actor.get_config(path.clone()).await {
+        let body = match actor.vfs_read_all(path.clone()).await {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|e| format!("{path} is not UTF-8: {e}")),
+            Err(kaijutsu_client::CallError::Vfs { kind: kaijutsu_types::VfsErrorKind::NotFound, .. }) => continue,
+            Err(e) => {
+                let error = format!("device policy unavailable: {path}: {e}");
+                if slot.refuse(error.clone()) { tracing::warn!("{error}; keeping the device policy in force"); }
+                return Ok(());
+            }
+        };
+        match body {
             Ok(body) if !body.trim().is_empty() => {
                 match crate::devices::DevicePolicy::parse(&body) {
                     Ok(policy) => slot.set(options.pin(policy), PolicySource::Config(path)),
                     Err(e) => {
-                        tracing::warn!("{path}: {e}; keeping the device policy in force");
-                        slot.refuse(format!("{path}: {e}"));
+                        let error = format!("{path}: {e}");
+                        if slot.refuse(error.clone()) { tracing::warn!("{error}; keeping the device policy in force"); }
                     }
                 }
                 return Ok(());
             }
-            Ok(_) | Err(kaijutsu_client::CallError::Rpc(_) | kaijutsu_client::CallError::Vfs { .. }) => {}
-            Err(e) => return Err(format!("device policy unavailable: {e}")),
+            Ok(_) => {}
+            Err(e) => {
+                if slot.refuse(e.clone()) { tracing::warn!("{e}; keeping the device policy in force"); }
+                return Ok(());
+            }
         }
     }
     slot.set(options.pin(crate::devices::DevicePolicy::default()), PolicySource::Default);
@@ -579,6 +596,23 @@ mod tests {
         state.ingest(EarEvent::ClientDown { client_id: 24 });
         assert!(state.topology.ports().is_empty());
         assert!(state.clocks.is_empty());
+    }
+
+    #[test]
+    fn a_pin_replaces_the_files_selection_but_not_cli_exclusions() {
+        let file = crate::devices::DevicePolicy::parse(
+            "[pcm.inputs]\nexclude = [\"bluebox\"]\n[pcm.output]\nprefer = [\"system\"]\nexclude = [\"usb\"]\n").unwrap();
+        let options = Options { output: Some("bluebox".into()), music_inputs: vec!["bluebox".into()], exclude: vec!["hdmi".into()], ..Options::default() };
+        let pinned = options.pin(file.clone());
+        assert_eq!(pinned.pcm.output.prefer, Some(vec!["bluebox".to_string()]));
+        assert_eq!(pinned.pcm.output.exclude, ["hdmi"], "the file's exclusions cannot veto a pin");
+        assert_eq!(pinned.pcm.inputs.exclude, ["hdmi"]);
+        assert_eq!(pinned.midi.exclude, ["hdmi"]);
+        let unpinned = Options { exclude: vec!["hdmi".into()], ..Options::default() }.pin(file);
+        assert_eq!(unpinned.pcm.output.exclude, ["usb", "hdmi"]);
+        assert_eq!(unpinned.pcm.inputs.exclude, ["bluebox", "hdmi"]);
+        let off = Options { pcm_inputs: false, ..Options::default() }.pin(crate::devices::DevicePolicy::default());
+        assert_eq!(off.pcm.inputs.include, Some(Vec::new()));
     }
 
     #[test]

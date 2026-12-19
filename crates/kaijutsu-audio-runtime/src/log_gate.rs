@@ -118,6 +118,11 @@ impl<E: std::fmt::Display> TallyReporter<E> {
         }
     }
 
+    /// The first error's text, once a poll has taken it from the tally.
+    pub(crate) fn first(&self) -> Option<&str> {
+        self.first.as_deref()
+    }
+
     /// The owner is about to act on the failure (or exit): report the total
     /// if errors were counted since the last line.
     pub(crate) fn finish(&mut self, now: Instant) {

@@ -142,7 +142,8 @@ pub fn scan() -> Result<Vec<PcmEndpoint>, String> {
         match (cards, pcm) {
             (Ok(cards), Ok(pcm)) => Ok(parse_asound(&cards, &pcm)),
             // With no card at all, ALSA may not create the pcm file.
-            (Ok(cards), Err(_)) => Ok(parse_asound(&cards, "")),
+            (Ok(cards), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(parse_asound(&cards, "")),
+            (Ok(_), Err(e)) => Err(format!("cannot read /proc/asound/pcm: {e}")),
             (Err(e), _) => Err(format!("cannot read /proc/asound/cards: {e}")),
         }
     }
@@ -238,6 +239,9 @@ impl DevicePolicy {
     pub fn choose_output(&self, endpoints: &[PcmEndpoint]) -> Option<OutputTarget> {
         for pattern in self.output_prefer() {
             if pattern.trim().eq_ignore_ascii_case(SYSTEM_OUTPUT) {
+                let excluded = self.pcm.output.exclude.iter()
+                    .any(|x| x.trim() == "*" || x.trim().eq_ignore_ascii_case(SYSTEM_OUTPUT));
+                if excluded { continue; }
                 return Some(OutputTarget::System);
             }
             let found = endpoints.iter().find(|e| {
@@ -303,11 +307,6 @@ impl OutputTarget {
         }
     }
 
-    /// Same output, ignoring a card index change: a renumbered card is still
-    /// the same output, but its stream must be reopened at the new index.
-    pub fn same_device(&self, other: &Self) -> bool {
-        self.key() == other.key()
-    }
 }
 
 #[cfg(test)]
@@ -402,6 +401,8 @@ mod tests {
         assert_eq!(DevicePolicy::default().choose_output(&all), Some(OutputTarget::System));
         let excluded = DevicePolicy::parse("[pcm.output]\nprefer = [\"usb\"]\nexclude = [\"bluebox\"]\n").unwrap();
         assert_eq!(excluded.choose_output(&all), None);
+        let no_system = DevicePolicy::parse("[pcm.output]\nprefer = [\"system\"]\nexclude = [\"*\"]\n").unwrap();
+        assert_eq!(no_system.choose_output(&all), None, "excluding everything excludes the system output too");
     }
 
     #[test]

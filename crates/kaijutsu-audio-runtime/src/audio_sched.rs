@@ -189,6 +189,15 @@ pub(crate) fn spawn_with(control: Arc<OutputControl>, priority: u8, opener: Outp
 const REOPEN_MIN: Duration = Duration::from_millis(500);
 const REOPEN_MAX: Duration = Duration::from_secs(10);
 
+/// A stream open this long has recovered: its next loss starts the backoff
+/// over. A stream lost sooner keeps backing off, so a device that opens and
+/// dies at once is not reopened twice a second forever.
+pub(crate) const STABLE_AFTER: Duration = Duration::from_secs(10);
+
+/// An output open still running after this is abandoned and retried. ALSA
+/// can hold an open for seconds on a half-enumerated USB device.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) fn reopen_delay(attempts: u32) -> Duration {
     REOPEN_MIN.saturating_mul(1u32 << attempts.min(5)).min(REOPEN_MAX)
 }
@@ -438,7 +447,10 @@ struct Supervised {
     /// The output being played or opened. `None` until the supervisor asks.
     target: Option<OutputTarget>,
     output: Option<(Box<dyn OutputDevice>, StreamErrors, TallyReporter<cpal::StreamError>)>,
-    opening: Option<Receiver<OpenResult>>,
+    /// The open in flight and when it started.
+    opening: Option<(Receiver<OpenResult>, Instant)>,
+    /// When the current stream opened.
+    opened_at: Option<Instant>,
     retry_at: Instant,
     attempts: u32,
     dropped_reported: u64,
@@ -458,24 +470,42 @@ impl Supervised {
         for player in live.drain(..) {
             player.stop();
         }
-        if let Some((_, _, mut errors)) = self.output.take() {
-            errors.finish(Instant::now());
+        if let Some((_, errors, mut reporter)) = self.output.take()
+            && !errors.failed()
+        {
+            reporter.finish(Instant::now());
         }
+        self.opened_at = None;
     }
 
     /// One supervision step: notice a lost stream or a new target, collect
     /// a finished open, start the next one when its backoff has passed.
     fn step(&mut self, now: Instant, pending: &mut BinaryHeap<Scheduled<BoxedSource>>, live: &mut Vec<Player>, dropped: &mut u64) {
         if let Some((_, errors, reporter)) = &mut self.output {
-            reporter.poll(now);
             if errors.failed() {
-                let cause = errors.tally.take_first().map_or_else(|| "unknown error".into(), |e| e.to_string());
-                let key = self.target.as_ref().map(OutputTarget::key).unwrap_or_default();
-                tracing::error!(output = key, "audio output lost: {cause}; reopening when it returns");
+                // Read the cause before any poll: a poll takes it to log it.
+                let cause = errors.tally.take_first().map(|e| e.to_string())
+                    .or_else(|| reporter.first().map(str::to_string))
+                    .unwrap_or_else(|| "unknown error".into());
+                let count = errors.tally.count();
+                let stable = self.opened_at.is_some_and(|at| now.duration_since(at) >= STABLE_AFTER);
+                self.attempts = if stable { 0 } else { self.attempts.saturating_add(1) };
+                let delay = reopen_delay(self.attempts);
+                if self.attempts == 0 || self.attempts.is_multiple_of(5) {
+                    let key = self.target.as_ref().map(OutputTarget::key).unwrap_or_default();
+                    tracing::error!(output = key, errors = count, attempts = self.attempts, retry_in_ms = delay.as_millis() as u64,
+                        "audio output lost: {cause}; reopening");
+                }
                 self.close(pending, live, dropped);
-                self.attempts = 0;
-                self.retry_at = now + REOPEN_MIN;
-                self.control.update(|s| { s.state = "retrying"; s.error = Some(cause); });
+                self.retry_at = now + delay;
+                let attempts = self.attempts;
+                self.control.update(|s| { s.state = "retrying"; s.attempts = attempts; s.error = Some(cause); });
+            } else {
+                reporter.poll(now);
+                if self.attempts > 0 && self.opened_at.is_some_and(|at| now.duration_since(at) >= STABLE_AFTER) {
+                    self.attempts = 0;
+                    self.control.update(|s| s.attempts = 0);
+                }
             }
         }
         let wanted = self.control.wanted();
@@ -493,8 +523,13 @@ impl Supervised {
             let state = if self.target.is_some() { "opening" } else { "none" };
             self.control.update(|s| { s.state = state; s.device = device; s.attempts = 0; s.error = None; });
         }
-        if let Some(rx) = &self.opening {
+        if let Some((rx, started)) = &self.opening {
             match rx.try_recv() {
+                Err(crossbeam_channel::TryRecvError::Empty) if now.duration_since(*started) >= OPEN_TIMEOUT => {
+                    // The opener thread is left to finish; its result is dropped.
+                    self.opening = None;
+                    self.failed_open(now, format!("audio output did not open within {} s", OPEN_TIMEOUT.as_secs()));
+                }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.opening = None;
@@ -506,8 +541,9 @@ impl Supervised {
                     tracing::info!(output = key, "audio output open");
                     let reporter = TallyReporter::new("audio output stream", errors.tally.clone());
                     self.output = Some((device, errors, reporter));
-                    self.attempts = 0;
-                    self.control.update(|s| { s.state = "open"; s.opens += 1; s.attempts = 0; s.error = None; });
+                    self.opened_at = Some(now);
+                    // `attempts` stays until the stream proves stable.
+                    self.control.update(|s| { s.state = "open"; s.opens += 1; s.error = None; });
                 }
                 Ok(Err(error)) => {
                     self.opening = None;
@@ -526,7 +562,7 @@ impl Supervised {
                 let _ = tx.send(opener(&target, errors.clone()).map(|device| (device, errors)));
             });
             match spawned {
-                Ok(_) => self.opening = Some(rx),
+                Ok(_) => self.opening = Some((rx, now)),
                 Err(e) => self.failed_open(now, format!("cannot start the output opener: {e}")),
             }
         }
@@ -564,7 +600,7 @@ fn run(rx: Receiver<SchedulerCmd>, control: Arc<OutputControl>, opener: OutputOp
     let mut next_seq: u64 = 0;
     let mut dropped: u64 = 0;
     let mut out = Supervised {
-        control, opener, target: None, output: None, opening: None,
+        control, opener, target: None, output: None, opening: None, opened_at: None,
         retry_at: Instant::now(), attempts: 0, dropped_reported: 0,
     };
 
@@ -1093,7 +1129,7 @@ mod tests {
 
     fn supervised(fake: &FakeOpener, control: Arc<OutputControl>) -> Supervised {
         Supervised {
-            control, opener: fake.opener(), target: None, output: None, opening: None,
+            control, opener: fake.opener(), target: None, output: None, opening: None, opened_at: None,
             retry_at: Instant::now(), attempts: 0, dropped_reported: 0,
         }
     }
@@ -1155,7 +1191,8 @@ mod tests {
         assert_eq!(dropped, 1);
         let status = control.status();
         assert_eq!(status.state, "retrying");
-        assert!(status.error.as_deref().is_some_and(|e| !e.is_empty()));
+        let expected = cpal::StreamError::DeviceNotAvailable.to_string();
+        assert_eq!(status.error.as_deref(), Some(expected.as_str()), "the cause, not 'unknown error'");
 
         step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
         assert_eq!(fake.opens(), 2);
@@ -1180,8 +1217,11 @@ mod tests {
         step_until(&mut out, &mut pending, &mut dropped, |o| o.attempts == 2 && o.opening.is_none());
         out.retry_at = Instant::now();
         step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
-        assert_eq!(control.status().attempts, 0);
         assert_eq!(control.status().error, None);
+        assert_eq!(control.status().attempts, 2, "attempts stay until the stream proves stable");
+        out.opened_at = Some(Instant::now() - STABLE_AFTER);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert_eq!(control.status().attempts, 0);
     }
 
     #[test]
@@ -1209,6 +1249,77 @@ mod tests {
         handle_cmd(SchedulerCmd::PlayNow { bytes: test_wav_bytes() }, out.device(), &mut pending, &mut Vec::new(), &mut seq, &mut dropped);
         out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
         assert_eq!(control.status().dropped_cues, 1);
+    }
+
+    #[test]
+    fn the_cause_survives_a_poll_that_logged_it_first() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        // The callback counts before it sets the flag; a poll between the
+        // two takes the first error to log it.
+        fake.opened.lock().unwrap().last().unwrap().1.tally.record(cpal::StreamError::DeviceNotAvailable);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        fake.opened.lock().unwrap().last().unwrap().1.failed.store(true, AtomicOrdering::Release);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        let expected = cpal::StreamError::DeviceNotAvailable.to_string();
+        assert_eq!(control.status().error.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn a_stream_lost_soon_after_opening_keeps_backing_off() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        for expected in 1..=3u32 {
+            out.retry_at = Instant::now();
+            step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+            fake.fail_last();
+            let now = Instant::now();
+            out.step(now, &mut pending, &mut Vec::new(), &mut dropped);
+            assert_eq!(out.attempts, expected);
+            assert_eq!(out.retry_at, now + reopen_delay(expected));
+        }
+        // A stream that stayed up resets the count at its loss.
+        out.retry_at = Instant::now();
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        out.opened_at = Some(Instant::now() - STABLE_AFTER);
+        fake.fail_last();
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert_eq!(out.attempts, 0);
+    }
+
+    #[test]
+    fn an_open_that_hangs_is_abandoned_and_retried() {
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = release.clone();
+        let opener: OutputOpener = Arc::new(move |_target: &OutputTarget, _errors: StreamErrors| {
+            while !gate.load(AtomicOrdering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
+            Err("released".into())
+        });
+        let mut out = Supervised {
+            control: control.clone(), opener, target: None, output: None, opening: None, opened_at: None,
+            retry_at: Instant::now(), attempts: 0, dropped_reported: 0,
+        };
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        let start = Instant::now();
+        out.step(start, &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.opening.is_some());
+        out.step(start + Duration::from_secs(1), &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.opening.is_some(), "still within the open timeout");
+        out.step(start + OPEN_TIMEOUT, &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.opening.is_none());
+        let status = control.status();
+        assert_eq!(status.state, "retrying");
+        assert!(status.error.as_deref().is_some_and(|e| e.contains("did not open")), "{status:?}");
+        release.store(true, AtomicOrdering::SeqCst);
     }
 
     #[test]

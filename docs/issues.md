@@ -50,6 +50,18 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give
   audio characters an rc directory (or let the installer name one).
+- **One slow input open stalls audiod's device supervisor.** An input open
+  runs on the supervisor's thread and may take up to its 5 s timeout, so a
+  wedged USB card delays every other device's reconcile (and the output's
+  retarget) by that long, and shutdown waits for it. Poll input readiness
+  instead of blocking, as the output's opener does.
+- **The bluebox's capture wedges with playback open on it.** On 2026-12-19
+  audiod opened `bluebox:0` capture, then playback through `plughw` 35 ms
+  later: capture delivered one block, then sat RUNNING with `hw_ptr` 0, and
+  afterwards even a lone `arecord` got EIO until the box was power-cycled.
+  The supervisor reopens it every few seconds, which cannot cure a wedged
+  device. Find whether the order of opens, `plughw` versus
+  `default:CARD=bluebox`, or the 221-frame capture period is the trigger.
 - **Keep-job limits are shared by every caller.** Eight active and 32 total
   `kj audio keep` jobs are counted across all callers: one caller's keeps can
   refuse another's, and its refusal says how many are active. A new keep
