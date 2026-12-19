@@ -71,6 +71,7 @@ fn a_client_directory_the_kernel_sees_becomes_the_cwd_and_one_it_cannot_is_repor
 /// command carries `--cwd-optional`, so when Amy allows it the kernel drops
 /// the directory it cannot see and creates the context without it.
 #[test]
+#[ignore = "HELD: a model's key creating from Amy's root console is refused by executeKj until the agent bootstrap carve-out is decided (no independent parent relationship exists)"]
 fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
     use kaijutsu_client::{CreateContextError, KeySource};
     use russh::keys::{Algorithm, PrivateKey};

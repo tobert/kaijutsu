@@ -42,7 +42,8 @@ async fn kj(kernel: &KernelHandle, context_id: kaijutsu_types::ContextId, argv: 
 
 async fn kj_fails(kernel: &KernelHandle, context_id: kaijutsu_types::ContextId, argv: &[&str]) {
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let result = kernel.execute_kj(context_id, &argv).await.expect("kj reaches kernel");
+    // The console may refuse the call before kj runs; that is a failure too.
+    let Ok(result) = kernel.execute_kj(context_id, &argv).await else { return };
     assert_ne!(
         result.exit_code, 0,
         "kj {argv:?} unexpectedly succeeded: {} {}",
@@ -73,7 +74,9 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let lead_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let judge_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let auth = AuthDb::open(&auth_path).unwrap();
-        auth.add_key(amy, amy_key.public_key(), Some("amy")).unwrap();
+        // Amy is the person: her key is a user key, which runs `kj` in her contexts.
+        let amy_fingerprint = auth.add_key(amy, amy_key.public_key(), Some("amy")).unwrap();
+        auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
         auth.add_key(coder, coder_key.public_key(), Some("kohai")).unwrap();
         auth.add_key(lead, lead_key.public_key(), Some("lead")).unwrap();
         auth.add_key(judge, judge_key.public_key(), Some("judge")).unwrap();
@@ -89,7 +92,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         add_character(&kernel, judge, "judge");
         let lead_client = connect(addr, lead_key, "lead").await;
         let (lead_kj, _) = lead_client.bind_kernel().await.unwrap();
-        let work = create_context(&lead_kj, "coder-work").await.unwrap();
+        let work = common::seed_context(&kernel, lead, "coder-work").await.unwrap();
         let row = kernel.kernel_db.lock().get_context(work).unwrap().unwrap();
         assert_eq!(row.created_by, lead);
         assert!(kernel.kernel_db.lock().senpai_of(work).unwrap().is_some(), "the creating context is the new context's senpai");
@@ -112,7 +115,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let (amy_kj, _) = amy_client.bind_kernel().await.unwrap();
         let judge_client = connect(addr, judge_key, "judge").await;
         let (judge_kj, _) = judge_client.bind_kernel().await.unwrap();
-        let lead_context = create_context(&lead_kj, "lead-review").await.unwrap();
+        let lead_context = common::seed_context(&kernel, lead, "lead-review").await.unwrap();
         lead_kj.join_context(lead_context, "lead-review").await.unwrap();
         kj_fails(&lead_kj, lead_context, &["ledger", "allow", &ask.request_id]).await;
         assert_eq!(kernel.kernel_db.lock().get_approval(&ask.request_id).unwrap().unwrap().status.as_str(), "pending");
@@ -139,11 +142,14 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let escalated_row = kernel.kernel_db.lock().get_approval(&escalated.request_id).unwrap().unwrap();
         assert_eq!(escalated_row.reviewer_id.as_deref(), Some(judge.as_bytes().as_slice()));
         kj_fails(&amy_kj, work, &["ledger", "allow", &escalated.request_id]).await;
-        judge_kj.join_context(work, "coder-work").await.unwrap();
-        kj(&judge_kj, work, &["ledger", "allow", &escalated.request_id]).await;
+        // The new reviewer answers from the context it performs.
+        let judge_seat = common::seed_context(&kernel, judge, "judge-seat").await.unwrap();
+        kernel.kernel_db.lock().assign_test_review_recasting(judge_seat, Some(judge), None).unwrap();
+        judge_kj.join_context(judge_seat, "judge-seat").await.unwrap();
+        kj(&judge_kj, judge_seat, &["ledger", "allow", &escalated.request_id]).await;
         assert!(kernel.kernel_db.lock().get_approval(&escalated.request_id).unwrap().unwrap().status.is_allowed());
 
-        let other = create_context(&coder_kj, "coder-other").await.unwrap();
+        let other = common::seed_context(&kernel, coder, "coder-other").await.unwrap();
         coder_kj.join_context(work, "coder-work").await.unwrap();
         let submission = coder_kj.shell_submit("false", work, true).await.unwrap();
         assert!(submission.refusal.is_some(), "the retained shell submission must carry the gate refusal");

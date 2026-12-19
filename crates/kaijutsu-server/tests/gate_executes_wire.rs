@@ -177,9 +177,9 @@ async fn seats() -> Seats {
     let approver_client = connect(approver_key).await;
     let (worker_kj, _) = worker_client.bind_kernel().await.unwrap();
     let (approver_kj, _) = approver_client.bind_kernel().await.unwrap();
-    let worker = create_context(&worker_kj, "gate-exec-worker").await.unwrap();
-    common::grant(&worker_kj, worker, "builtin.block:block_create").await;
-    let approver = create_context(&approver_kj, "gate-exec-approver").await.unwrap();
+    let worker = common::seed_context(&kernel, worker_principal, "gate-exec-worker").await.unwrap();
+    common::seed_grant(&kernel, worker, "builtin.block:block_create").await;
+    let approver = common::seed_context(&kernel, approver_principal, "gate-exec-approver").await.unwrap();
     kernel
         .kernel_db
         .lock()
@@ -1304,7 +1304,8 @@ fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
         // driver busy. Its performer cannot approve the ask, so the assigned
         // reviewer does — same as every other answer here.
         let kj = &s.worker_kj;
-        let blocker_ctx = create_context(&kj, "gate-exec-blocker").await.unwrap();
+        let worker_principal = s.kernel.kernel_db.lock().get_context(s.worker).unwrap().unwrap().created_by;
+        let blocker_ctx = common::seed_context(&s.kernel, worker_principal, "gate-exec-blocker").await.unwrap();
         let actor = s
             .kernel
             .kernel_db

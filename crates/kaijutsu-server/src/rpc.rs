@@ -3745,8 +3745,11 @@ impl kernel::Server for KernelImpl {
         } else {
             None
         };
-        let principal = self.connection.borrow().principal;
-        let outcome = kaijutsu_kernel::kj::ledger::decide_ask(&self.kernel.kernel, principal, None, &request_id, verdict, remember);
+        let (principal, user_key) = {
+            let conn = self.connection.borrow();
+            (conn.principal, crate::console_assist_wire::Reader::of(&conn).is_user_key())
+        };
+        let outcome = kaijutsu_kernel::kj::ledger::decide_ask(&self.kernel.kernel, principal, None, &request_id, verdict, remember, user_key);
         crate::ledger_wire::set_answer_outcome(results.get().init_outcome(), &outcome);
         Promise::ok(())
     }
@@ -7025,6 +7028,16 @@ async fn execute_kj_command(
     quiet: bool,
 ) -> Result<Result<ExecutedKj, kaijutsu_types::Refusal>, capnp::Error> {
     refuse_private_read(connection, &kernel.kernel, context_id)?;
+    // A quiet read that needs nothing from this context's own authority is
+    // open, as polling clients rely on. Everything else, an argv that does not
+    // parse included, runs as a shell would: the owner's user key or the
+    // connection's own seat. A refusal reads as a context that is not there.
+    if !(quiet && kaijutsu_kernel::kj::effect::needs_no_context_authority(argv))
+        && crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, context_id).is_err()
+    {
+        log::debug!("executeKj refused: the connection holds neither the owner's user key nor the seat");
+        return Ok(Err(crate::console_assist_wire::input_refusal()));
+    }
     let session = connection.borrow().session_id;
     let reviewer = context_reviewer_for(kernel, context_id, principal).await;
     let identity = ShellIdentity { requester: principal, performer: principal, reviewer, context: context_id, session };
@@ -7046,6 +7059,24 @@ mod kj_rpc_tests {
         ]);
         assert!(catalog.iter().all(|c| !matches!(c.argv_prefix, ["attach"] | ["context", "switch"])));
         assert_eq!(catalog[0].argv_prefix, &["help"]);
+    }
+
+    /// The catalog is what a client offers to run without asking: nothing in it
+    /// may write. Adding an entry that is not a read fails here.
+    #[test]
+    fn every_catalog_entry_is_a_read() {
+        for entry in kj_command_catalog() {
+            let argv: Vec<String> = entry.argv_prefix.iter().map(|word| (*word).to_string()).collect();
+            // `help` is the dispatcher's own text and is not a verb to classify.
+            if argv == ["help"] {
+                assert!(kaijutsu_kernel::kj::effect::needs_no_context_authority(&argv));
+                continue;
+            }
+            assert_eq!(
+                kaijutsu_kernel::kj::effect::classify(&argv).unwrap(), kaijutsu_kernel::kj::effect::Effect::Read,
+                "catalog entry {} is not a read", entry.name
+            );
+        }
     }
 
 

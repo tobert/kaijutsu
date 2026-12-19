@@ -237,6 +237,53 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
     Ok(parsed.command.effect())
 }
 
+/// The reads a caller who does not hold the named context may run quietly.
+/// An allow-list, audited verb by verb: each one writes nothing and consults
+/// no capability, loadout or senpai relation of the context the call names.
+/// Everything else, including every read that lazily persists (`tool list`,
+/// `swap list`, `diff`, `roster list`, `binding show`, `context info`, `wait`,
+/// `board topics|recent|search`) or reads that context's authority (`system`,
+/// `ledger`, `board recent --others`), and every house or senpai verb, takes
+/// the shell gate. `(verb, leaves)`: an empty `leaves` allows the whole verb,
+/// whose every leaf must declare [`Effect::Read`].
+const QUIET_READS: &[(&str, &[&str])] = &[
+    ("help", &[]),
+    ("whoami", &[]),
+    ("models", &[]),
+    ("context", &["list", "current", "log", "turns", "prompt"]),
+    ("ctx", &["list", "current", "log", "turns", "prompt"]),
+    ("block", &["list", "inspect", "count", "read", "render", "history", "diff", "cat", "original"]),
+    ("cas", &["ls", "info", "get"]),
+    ("cache", &["list"]),
+    ("watch", &["list", "show"]),
+    ("search", &[]),
+    ("stage", &["status"]),
+    ("shadow", &["list"]),
+    ("board", &["list", "read", "notes"]),
+];
+
+/// Whether `argv` is a read that needs nothing from the invocation context's
+/// own authority, so a caller who does not hold that context may still run it
+/// quietly: it declares [`Effect::Read`] (an argv that does not parse is not a
+/// read) and is on the [`QUIET_READS`] allow-list.
+pub fn needs_no_context_authority(argv: &[String]) -> bool {
+    // The bare help text is the dispatcher's own and is not a verb, so it does
+    // not classify; it shows what a loadout exposes and changes nothing.
+    if argv.len() == 1 && argv[0] == "help" {
+        return true;
+    }
+    if !matches!(classify(argv), Ok(Effect::Read)) {
+        return false;
+    }
+    let mut argv = argv.to_vec();
+    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
+    let mut words = argv.iter().take_while(|word| !word.starts_with('-'));
+    let (Some(verb), leaf) = (words.next(), words.next()) else { return false };
+    QUIET_READS.iter().any(|(allowed, leaves)| {
+        allowed == verb && (leaves.is_empty() || leaf.is_some_and(|leaf| leaves.contains(&leaf.as_str())))
+    })
+}
+
 /// A clone of the built `kj` clap tree, built once. Constructing it from
 /// scratch chains one builder call per domain — around 40 of them, several
 /// nested another level deep — into a single expression; in a debug build

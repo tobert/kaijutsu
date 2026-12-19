@@ -67,7 +67,9 @@ impl Rig {
         let keys: Vec<PrivateKey> = (0..3)
             .map(|_| PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()).collect();
         let auth = AuthDb::open(&auth_path).unwrap();
-        auth.add_key(amy, keys[0].public_key(), Some("amy")).unwrap();
+        // Amy is the person: her key is a user key, which runs `kj` in her console.
+        let amy_fingerprint = auth.add_key(amy, keys[0].public_key(), Some("amy")).unwrap();
+        auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
         auth.add_key(coder, keys[1].public_key(), Some("coder")).unwrap();
         auth.add_key(lead, keys[2].public_key(), Some("lead")).unwrap();
         drop(auth);

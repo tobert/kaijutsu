@@ -132,9 +132,14 @@ fn create_context_refuses_a_characterless_principal() {
             kernel.kernel_db.lock().get_character(unmapped).unwrap().is_none(),
             "the fixture is only valid if this principal really has no character row"
         );
+        // Over the wire the console refuses a key that is not a user key before
+        // the create runs, in the words of a context that is not there.
+        assert!(refused.contains("context not found"), "the wire refuses a characterless principal: {refused}");
+        // The create itself still refuses it: a new context answers to its creator.
+        let unmapped_create = common::seed_context_as(&kernel, unmapped, "played-by-null-test", "anyone").await.unwrap_err();
         assert!(
-            refused.contains("no character sheet"),
-            "a new context answers to its creator, so a characterless principal cannot create one: {refused}"
+            unmapped_create.contains("no character sheet"),
+            "a new context answers to its creator, so a characterless principal cannot create one: {unmapped_create}"
         );
         assert!(
             kernel.kernel_db.lock().find_context_by_label("played-by-null-test").unwrap().is_none(),

@@ -841,6 +841,18 @@ impl Drop for ConnectionHandler {
 /// `ConnectionState::Drop` cancels the per-connection token (unblocking `LocalSet`
 /// bridges) and cleans up `session_contexts` even if `rpc_system.await` stalls.
 /// `run_rpc_watchdog` logs idle stalls on the channel.
+/// Drops a connection's session from the kernel's key registry when it closes.
+struct ForgetSessionKey {
+    kernel: Arc<kaijutsu_kernel::Kernel>,
+    session: kaijutsu_types::SessionId,
+}
+
+impl Drop for ForgetSessionKey {
+    fn drop(&mut self) {
+        self.kernel.forget_session_user_key(self.session);
+    }
+}
+
 async fn run_rpc(
     stream: russh::ChannelStream<Msg>,
     principal: PrincipalId,
@@ -862,6 +874,11 @@ async fn run_rpc(
     )));
     connection.borrow_mut().keyring = Some(registry.auth_db.clone());
     let session_id = connection.borrow().session_id;
+    // The kernel asks this session's key role when a held drift is answered, so
+    // a `kj ledger` run through any door here needs the user key as `decideAsk` does.
+    let key_reader = crate::console_assist_wire::Reader::of(&connection.borrow());
+    registry.kernel.kernel.register_session_user_key(session_id, Arc::new(move || key_reader.is_user_key()));
+    let _forget = ForgetSessionKey { kernel: registry.kernel.kernel.clone(), session: session_id };
     // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();
     let world = WorldImpl::new(registry, connection);

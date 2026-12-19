@@ -233,11 +233,15 @@ pub(crate) fn resolve_caller(
         )
     })?;
 
+    let session = SessionId::new();
     let mut caller = KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
         character.principal_id,
         Some(root_ctx),
-        SessionId::new(),
+        session,
     ));
+    // The host's own `kj` is the person's hands: whoever can run it can edit the
+    // key database, so the session counts as the root's verified user key.
+    shared.kernel.register_session_user_key(session, std::sync::Arc::new(|| true));
 
     if let Some(context_ref) = context {
         let resolved = kaijutsu_kernel::kj::refs::resolve_context_arg(Some(context_ref), &caller, &db)

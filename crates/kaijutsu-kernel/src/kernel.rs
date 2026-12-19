@@ -141,6 +141,11 @@ pub struct Kernel {
     editor_flows: SharedEditorFlowBus,
     /// Kernel-wide FlowBus for approval-ledger change notifications.
     ledger_flows: SharedLedgerFlowBus,
+    /// What a connection's session says about its key right now: whether it
+    /// is a verified `user` key. Registered by the server for each live
+    /// connection and asked at decision time, so a demotion takes effect on
+    /// the next answer. A session nobody registered holds no user key.
+    session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Durable shell receipts and context-owned kaish jobs.
     shell_operations: Arc<crate::shell_operations::ShellOperationRegistry>,
     /// Persistent kernel-hosted kaish REPL sessions (`Ctrl+Z`).
@@ -404,6 +409,7 @@ impl Kernel {
             board_editors: parking_lot::Mutex::new(std::collections::HashMap::new()),
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
+            session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             shell_operations: {
                 let operations = crate::shell_operations::ShellOperationRegistry::new(db.clone())
                     .expect("initialize shell operation registry");
@@ -1287,6 +1293,25 @@ impl Kernel {
         &self, ctx: kaijutsu_types::ContextId, key: &crate::runtime::console_assist::OwnerUserKey,
     ) -> Result<(), crate::runtime::console_assist::InputRefusal> {
         crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
+    }
+
+    /// Record how to ask whether `session`'s key is a verified `user` key now.
+    /// The server registers each connection; `check` re-reads the role.
+    pub fn register_session_user_key(&self, session: kaijutsu_types::SessionId, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.session_user_keys.lock().insert(session, check);
+    }
+
+    /// Forget a closed connection's session.
+    pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
+        self.session_user_keys.lock().remove(&session);
+    }
+
+    /// Whether `session` belongs to a connection whose key is a verified
+    /// `user` key at this moment. A session that is not registered, such as
+    /// a model's turn or an rc script, holds none.
+    pub fn session_holds_user_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let check = self.session_user_keys.lock().get(&session).cloned();
+        check.is_some_and(|check| check())
     }
 
     /// Whether `principal` performs `ctx` itself; see

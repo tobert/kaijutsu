@@ -1041,7 +1041,8 @@ impl KjDispatcher {
         let allow = verdict == AskVerdict::Allow;
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
         let verb = if allow { "allow" } else { "deny" };
-        match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason) {
+        let user_key = self.kernel().session_holds_user_key(caller.inv.session_id);
+        match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason, user_key) {
             Ok(answered) => {
                 let decided = if allow { "allowed" } else { "denied" };
                 let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
@@ -1683,8 +1684,17 @@ pub fn decide_ask(
     request_id: &str,
     verdict: AskVerdict,
     remember: Option<Remember>,
+    answered_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
-    decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None)
+    decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None, answered_with_user_key)
+}
+
+/// A held console drift is released or dismissed only by its owner's verified
+/// `user` key, as typing into the console is. `answered_with_user_key` is the
+/// answerer's connection's own fact about its key; every other kind of ask
+/// ignores it.
+fn drift_needs_user_key(origin: Origin, answered_with_user_key: bool) -> bool {
+    origin == Origin::Drift && !answered_with_user_key
 }
 
 fn decide_ask_with_reason(
@@ -1695,6 +1705,7 @@ fn decide_ask_with_reason(
     verdict: AskVerdict,
     remember: Option<Remember>,
     reason: Option<&str>,
+    answered_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
     let allow = verdict == AskVerdict::Allow;
     let span = tracing::info_span!(
@@ -1728,6 +1739,11 @@ fn decide_ask_with_reason(
             Err(e) => return Err(refused(e)),
         };
         record_ask_identity(&span, &row.principal_id, row.actor_id.as_deref(), row.reviewer_id.as_deref(), &row.context_id);
+        if drift_needs_user_key(row.origin, answered_with_user_key) {
+            // Reads as an ask that is not there, and names only the reason class.
+            tracing::warn!(reason = "held_drift_needs_user_key", "a held drift answer was refused");
+            return Err(not_found(request_id));
+        }
         if row.origin == Origin::ConsoleAssist
             && let Some(message) = console_assist_refusal(conn, request_id, answerer_id, answerer_context)
         {
@@ -2554,7 +2570,7 @@ mod tests {
             }
         }
         // The RPC path shares `decide_ask`.
-        match decide_ask(d.kernel(), owner, None, &request_id, AskVerdict::Allow, None) {
+        match decide_ask(d.kernel(), owner, None, &request_id, AskVerdict::Allow, None, false) {
             Err(failure) if failure.message.contains(refusal) => {}
             other => unrefused.push(format!("decide_ask: {other:?}")),
         }

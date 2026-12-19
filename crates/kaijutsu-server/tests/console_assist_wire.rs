@@ -916,8 +916,11 @@ mod read_gate {
             // From a model context elsewhere, naming the assist.
             let plain = rig.plain_ctx("ordinary");
             let bob = rig.session("bob").await;
-            let result = bob.execute_kj(plain, &["block".to_string(), "read".into(), id.to_key()]).await.unwrap();
-            assert!(result.exit_code != 0 && !result.stdout.contains(SECRET), "{} {}", result.stdout, result.stderr);
+            // Bob holds neither this context nor its owner's key, so the gate may refuse before the read.
+            match bob.execute_kj(plain, &["block".to_string(), "read".into(), id.to_key()]).await {
+                Err(error) => assert!(!error.to_string().contains(SECRET), "{error}"),
+                Ok(result) => assert!(result.exit_code != 0 && !result.stdout.contains(SECRET), "{} {}", result.stdout, result.stderr),
+            }
         });
     }
 
@@ -1592,5 +1595,409 @@ mod input_authority {
             }
             assert_eq!(rig.state_of(ctx), before, "a posed block was written");
         });
+    }
+
+    /// executeKj runs the same `kj` a shell would, so it takes the same gate:
+    /// the owner's `user` key or the connection's own seat, except for a quiet
+    /// read of a verb that needs no authority of its own context.
+    mod execute_kj_gate {
+        use super::*;
+
+        fn argv(words: &[&str]) -> Vec<String> {
+            words.iter().map(|w| (*w).to_string()).collect()
+        }
+
+        fn label_of(rig: &Rig, ctx: ContextId) -> Option<String> {
+            rig.kernel.kernel_db.lock().get_context(ctx).unwrap().expect("the context row").label
+        }
+
+        fn rename(to: &str, ctx: ContextId) -> Vec<String> {
+            argv(&["context", "rename", to, "--context", &ctx.to_hex()])
+        }
+
+        /// A context made by amy and played by some other character, so the
+        /// `agent` key does not hold it as a seat.
+        async fn someone_elses(rig: &Rig, owner: &KernelHandle, label: &str) -> ContextId {
+            let ctx = rig.ordinary(owner, label).await;
+            let other = other_character(rig);
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(ctx, Some(other), None).unwrap();
+            ctx
+        }
+
+        #[test]
+        fn a_stranger_cannot_run_a_write_verb_in_anothers_context() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let label = label_of(&rig, ctx);
+                let before = rig.state_of(ctx);
+                for who in ["unknown", "mcp", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    for quiet in [true, false] {
+                        let call = if quiet { key.execute_kj_quiet(ctx, &rename("taken", ctx)).await } else { key.execute_kj(ctx, &rename("taken", ctx)).await };
+                        said(call);
+                    }
+                }
+                assert_eq!(label_of(&rig, ctx), label, "a refused write renamed the context");
+                assert_eq!(rig.state_of(ctx), before, "a refused write left a block or a turn");
+            });
+        }
+
+        #[test]
+        fn a_non_quiet_read_in_anothers_context_is_refused_and_writes_no_receipt() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let before = rig.state_of(ctx);
+                for who in ["unknown", "mcp", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    said(key.execute_kj(ctx, &argv(&["context", "current"])).await);
+                }
+                assert_eq!(rig.state_of(ctx), before, "a refused read wrote a receipt");
+            });
+        }
+
+        #[test]
+        fn a_quiet_read_is_still_open_to_every_key() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let before = rig.state_of(ctx);
+                for who in ["unknown", "mcp", "bob", "agent", "user"] {
+                    let key = rig.session(who).await;
+                    for words in [&["context", "list"][..], &["context", "current"][..], &["context", "log"][..], &["whoami"][..], &["models"][..]] {
+                        let said = key.execute_kj_quiet(ctx, &argv(words)).await;
+                        assert!(said.is_ok(), "{who} {words:?}: {}", said.err().map(|e| e.to_string()).unwrap_or_default());
+                    }
+                }
+                assert_eq!(rig.state_of(ctx), before, "a quiet read left a block");
+            });
+        }
+
+        /// A house or senpai verb is shown or refused by the loadout of the context it
+        /// names, so reading one quietly would borrow that loadout.
+        /// Reads that lazily persist, or that read the named context's own authority,
+        /// are not quiet reads: the audit found each of these writes or consults it.
+        #[test]
+        fn a_quiet_read_that_writes_or_reads_authority_takes_the_gate() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                for who in ["unknown", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    for words in [
+                        &["context", "info"][..], &["tool", "list"][..], &["swap", "list"][..], &["diff", "x"][..],
+                        &["board", "recent"][..], &["board", "topics"][..], &["binding", "show"][..], &["wait"][..],
+                    ] {
+                        said(key.execute_kj_quiet(ctx, &argv(words)).await);
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn a_quiet_read_of_a_house_or_senpai_verb_takes_the_gate() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                for who in ["unknown", "mcp", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    for words in [&["system", "status"][..], &["character", "list"][..], &["session", "list"][..], &["roster", "list"][..]] {
+                        said(key.execute_kj_quiet(rig.console, &argv(words)).await);
+                        said(key.execute_kj_quiet(ctx, &argv(words)).await);
+                    }
+                }
+                let owner = amy.execute_kj_quiet(rig.console, &argv(&["system", "status"])).await;
+                assert!(owner.is_ok(), "the owner reads: {owner:?}");
+            });
+        }
+
+        #[test]
+        fn the_owner_and_the_seat_run_in_their_own_contexts() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let mine = rig.ordinary(&amy, "agent-seat").await;
+                let theirs = someone_elses(&rig, &amy, "someone-elses").await;
+                let agent = rig.session("agent").await;
+                // The owner's user key, quiet or not, read or write.
+                let owner = amy.execute_kj(mine, &argv(&["context", "current"])).await;
+                assert!(owner.is_ok(), "owner read: {owner:?}");
+                let owner = amy.execute_kj_quiet(mine, &rename("renamed-by-owner", mine)).await;
+                assert!(owner.is_ok(), "owner write: {owner:?}");
+                let owner = amy.execute_kj(theirs, &argv(&["context", "current"])).await;
+                assert!(owner.is_ok(), "owner in a model's context: {owner:?}");
+                // The seat, where it performs the context, and nowhere else.
+                let seat = agent.execute_kj(mine, &argv(&["context", "current"])).await;
+                assert!(seat.is_ok(), "seat: {seat:?}");
+                said(agent.execute_kj(theirs, &argv(&["context", "current"])).await);
+                said(agent.execute_kj(rig.console, &argv(&["context", "current"])).await);
+            });
+        }
+
+        #[test]
+        fn drive_and_interrupt_of_dot_name_a_context_only_its_owner_or_seat_may() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let model = someone_elses(&rig, &amy, "a-model").await;
+                let before = rig.state_of(model);
+                for who in ["unknown", "mcp", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    said(key.execute_kj_quiet(model, &argv(&["interrupt", "."])).await);
+                    said(key.execute_kj_quiet(model, &argv(&["drive", ".", "--prompt", "hijack"])).await);
+                }
+                assert_eq!(rig.state_of(model), before, "a refused drive or interrupt reached the context");
+                let owner = amy.execute_kj_quiet(model, &argv(&["interrupt", "."])).await;
+                assert!(owner.is_ok(), "the owner may interrupt: {owner:?}");
+                let seat_ctx = rig.ordinary(&amy, "seat").await;
+                let seat = rig.session("agent").await.execute_kj_quiet(seat_ctx, &argv(&["interrupt", "."])).await;
+                // Past the input gate, the seat's own shell policy may still hold it for review.
+                let past_the_gate = match &seat {
+                    Ok(_) => true,
+                    Err(RpcError::Refused(refusal)) => refusal.kind == kaijutsu_types::RefusalKind::Pending,
+                    Err(_) => false,
+                };
+                assert!(past_the_gate, "the seat may interrupt its own context: {seat:?}");
+            });
+        }
+
+        /// Naming a context whose loadout holds `operator` lent that capability to
+        /// any connection: `kj context archive <target>` ran with the named
+        /// context's authority, not the caller's.
+        #[test]
+        fn naming_an_operator_context_does_not_lend_its_capabilities() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let target = rig.ordinary(&amy, "lend-target").await;
+                // A person's console holds the house loadout, operator included.
+                let lender = rig.console;
+                let held = rig.kernel.kernel_db.lock().get_context_binding(lender).unwrap().expect("the console has a loadout");
+                assert!(held.allows(&kaijutsu_kernel::mcp::Capability::Operator), "the lender must hold operator");
+                let archive = argv(&["context", "archive", &target.to_hex(), "--confirm"]);
+                for who in ["unknown", "mcp", "bob"] {
+                    let key = rig.session(who).await;
+                    said(key.execute_kj_quiet(lender, &archive).await);
+                }
+                let live = rig.kernel.kernel_db.lock().get_context(target).unwrap().expect("row").archived_at.is_none();
+                assert!(live, "a stranger archived a context by naming an operator context");
+            });
+        }
+
+        #[test]
+        fn argv_that_does_not_parse_counts_as_a_write() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                for who in ["unknown", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    said(key.execute_kj_quiet(ctx, &argv(&["no-such-verb", "--flag"])).await);
+                    said(key.execute_kj_quiet(ctx, &argv(&["context", "list", "--no-such-flag"])).await);
+                }
+                // The owner still gets kj's own error, not a refusal.
+                let owner = amy.execute_kj_quiet(ctx, &argv(&["no-such-verb"])).await.expect("the owner reaches kj");
+                assert_ne!(owner.exit_code, 0);
+            });
+        }
+
+        #[test]
+        fn a_demoted_user_key_is_refused_on_the_next_call() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                assert!(amy.execute_kj_quiet(ctx, &rename("first", ctx)).await.is_ok());
+                rig.set_role("user", KeyRole::Unknown);
+                said(amy.execute_kj_quiet(ctx, &rename("second", ctx)).await);
+                said(amy.execute_kj(ctx, &argv(&["context", "current"])).await);
+            });
+        }
+
+        /// The refusal reads the same on both doors, for a write and for a read.
+        #[test]
+        fn shell_execute_and_execute_kj_refuse_alike() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                for who in ["unknown", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    let shell_write = said(key.shell_execute(&format!("kj context rename taken --context {}", ctx.to_hex()), ctx, false).await);
+                    let kj_write = said(key.execute_kj(ctx, &rename("taken", ctx)).await);
+                    assert_eq!(shell_write, kj_write, "{who}: write");
+                    let shell_read = said(key.shell_execute("kj context current", ctx, false).await);
+                    let kj_read = said(key.execute_kj(ctx, &argv(&["context", "current"])).await);
+                    assert_eq!(shell_read, kj_read, "{who}: read");
+                }
+            });
+        }
+
+        /// HELD: an agent that is not the person's user key and does not yet perform a seat
+        /// cannot run `session attach` or `context create` from the person's console,
+        /// because no independently authenticated record ties the agent to that person.
+        /// This pins the break; it is not the wanted end state.
+        #[test]
+        fn held_bootstrap_from_the_root_console_is_refused() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let agent = rig.session("agent").await;
+                let before = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
+                said(agent.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "claude-code", "--session", "s1"])).await);
+                said(agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_create_argv("child", common::PERFORMER, None)).await);
+                said(agent.execute_kj_quiet(rig.console, &argv(&["session", "show", "s1"])).await);
+                assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), before, "the agent made a context");
+            });
+        }
+    }
+
+    /// Releasing or dismissing a held console drift is the person's input into the
+    /// console, as typing is: every way to decide it needs the owner's verified `user`
+    /// key. The owner's other keys reach `decideAsk` with no context, and reach `kj
+    /// ledger allow|deny` from a context their principal performs.
+    mod held_drift_decide {
+        use super::*;
+        use kaijutsu_types::{AskFilter, AskOrigin, AskVerdict};
+
+        fn argv(words: &[&str]) -> Vec<String> {
+            words.iter().map(|w| (*w).to_string()).collect()
+        }
+
+        /// `n` held drifts from an agent's own seat into amy's console, and the
+        /// context amy's principal performs, from which her keys run `kj`.
+        async fn held(rig: &Rig, owner: &KernelHandle, n: usize) -> (Vec<String>, ContextId) {
+            // A drift is held for the person when a model plays the console she answers for.
+            let rootbot = other_character(rig);
+            {
+                let db = rig.kernel.kernel_db.lock();
+                db.set_character_console_ctx(rig.amy, Some(rig.console)).unwrap();
+                db.assign_test_review_recasting(rig.console, Some(rootbot), Some(rig.amy)).unwrap();
+            }
+            let sender = rig.ordinary(owner, "sender").await;
+            let agent = rig.session("agent").await;
+            for i in 0..n {
+                let pushed = agent.execute_kj(sender, &argv(&["drift", "push", &rig.console.to_hex(), &format!("HELD-{i}")])).await
+                    .expect("the seat pushes");
+                assert_eq!(pushed.exit_code, 0, "{}{}", pushed.stdout, pushed.stderr);
+            }
+            let asks: Vec<String> = owner.list_asks(&AskFilter::default()).await.unwrap().asks.into_iter()
+                .filter(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(rig.console))
+                .map(|ask| ask.request_id).collect();
+            assert_eq!(asks.len(), n, "one held drift per push");
+            let hers = rig.ordinary(owner, "performed-by-amy").await;
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(hers, Some(rig.amy), None).unwrap();
+            (asks, hers)
+        }
+
+        fn status(rig: &Rig, ask: &str) -> String {
+            rig.kernel.kernel_db.lock().get_approval(ask).unwrap().unwrap().status.to_string()
+        }
+
+        #[test]
+        fn decide_ask_by_the_owners_non_user_keys_is_refused() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, _) = held(&rig, &owner, 2).await;
+                for who in ["unknown", "mcp"] {
+                    let key = rig.session(who).await;
+                    for (ask, verdict) in [(&asks[0], AskVerdict::Allow), (&asks[1], AskVerdict::Deny)] {
+                        let answer = key.decide_ask(ask, verdict, None).await;
+                        assert!(!matches!(answer, Ok(Ok(_))), "{who}: decideAsk {verdict:?} decided a held drift: {answer:?}");
+                    }
+                }
+                for ask in &asks {
+                    assert_eq!(status(&rig, ask), "pending", "a refused decide moved the ask");
+                }
+            });
+        }
+
+        #[test]
+        fn kj_ledger_by_the_owners_non_user_keys_is_refused_on_every_door() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, hers) = held(&rig, &owner, 4).await;
+                for who in ["unknown", "mcp"] {
+                    let key = rig.session(who).await;
+                    // executeKj, then shell_execute, each way: allow and deny.
+                    for (ask, verb) in [(&asks[0], "allow"), (&asks[1], "deny")] {
+                        let said = key.execute_kj_quiet(hers, &argv(&["ledger", verb, ask])).await;
+                        assert!(said.as_ref().map_or(true, |r| r.exit_code != 0), "{who}: executeKj ledger {verb}: {said:?}");
+                    }
+                    for (ask, verb) in [(&asks[2], "allow"), (&asks[3], "deny")] {
+                        let _ = key.shell_execute(&format!("kj ledger {verb} {ask}"), hers, false).await;
+                    }
+                }
+                for ask in &asks {
+                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided by a key that is not the owner's user key");
+                }
+            });
+        }
+
+        /// The streaming `execute` and the kernel REPL run `kj` as the connection's
+        /// principal without the shell gate. The ledger decision itself must still
+        /// need the user key there.
+        #[test]
+        fn the_streaming_and_repl_doors_cannot_decide_a_held_drift_without_the_user_key() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, hers) = held(&rig, &owner, 2).await;
+                for who in ["unknown", "mcp"] {
+                    let key = rig.session(who).await;
+                    let joined = key.join_context(hers, who).await;
+                    let _ = (joined.is_ok(), key.execute(&format!("kj ledger allow {}", asks[0])).await);
+                    if let Ok(repl) = key.repl_attach(hers, who).await {
+                        let _ = key.repl_exec(repl.repl_id, &format!("kj ledger deny {}", asks[1])).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                for ask in &asks {
+                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided through the streaming or REPL door");
+                }
+            });
+        }
+
+        /// The root's override: taking the ask over with `--to` and then deciding it.
+        #[test]
+        fn escalating_a_held_drift_does_not_let_a_non_user_key_decide_it() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, hers) = held(&rig, &owner, 1).await;
+                let key = rig.session("unknown").await;
+                let _ = key.execute_kj_quiet(hers, &argv(&["ledger", "escalate", &asks[0], "--to", "amy"])).await;
+                let answer = key.decide_ask(&asks[0], AskVerdict::Allow, None).await;
+                assert!(!matches!(answer, Ok(Ok(_))), "{answer:?}");
+                let said = key.execute_kj_quiet(hers, &argv(&["ledger", "allow", &asks[0]])).await;
+                assert!(said.as_ref().map_or(true, |r| r.exit_code != 0), "{said:?}");
+                assert_ne!(status(&rig, &asks[0]), "allowed");
+            });
+        }
+
+        #[test]
+        fn the_owners_user_key_still_decides_a_held_drift_on_both_doors() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, hers) = held(&rig, &owner, 3).await;
+                let answer = owner.decide_ask(&asks[0], AskVerdict::Allow, None).await;
+                assert!(matches!(answer, Ok(Ok(_))), "decideAsk: {answer:?}");
+                let said = owner.execute_kj_quiet(hers, &argv(&["ledger", "deny", &asks[1]])).await.expect("executeKj");
+                assert_eq!(said.exit_code, 0, "{}{}", said.stdout, said.stderr);
+                let shell = common::shell_exec_wait(&owner, &format!("kj ledger allow {}", asks[2]), hers).await;
+                assert_eq!(shell.2, Status::Done, "{}", shell.1);
+                assert_eq!(status(&rig, &asks[0]), "allowed");
+                assert_eq!(status(&rig, &asks[1]), "denied");
+                assert_eq!(status(&rig, &asks[2]), "allowed");
+            });
+        }
     }
 }
