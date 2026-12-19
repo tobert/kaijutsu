@@ -595,24 +595,10 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
         let before = ordinary.draw();
         assert!(!before.contains("unverified") && !before.contains("ONE-SHOT"), "the console is not the ordinary seat:\n{before}");
 
-        // FINDING, pinned: a collaborator is made with a done-only capability
-        // binding (`rc/collaborator/create/S10-binding.kai`), and the kernel
-        // gates the ordinary seat's `edit_input` and `submit_input` on that
-        // binding. So the person's first message is refused at the seat the
-        // console hands them to. If this stops being refused, the binding
-        // changed: delete this block and the grant below. Typing to the
-        // collaborator needs the facades granted; that is the kernel lane's
-        // decision (a person's facades are not the model's tools).
-        ordinary.type_and_submit("refused before the grant").await;
-        let refused = ordinary.last_submit.take().expect("a submit was tried").expect_err("the done-only binding refuses the person's submit");
-        assert!(refused.contains("allow-set"), "{refused}");
-        assert_eq!(rig.turns(created), 0, "a refused submit ran no turn");
-        for facade in ["facade:edit_input", "facade:submit_input"] {
-            let granted = bridge.execute_kj(rig.console, vec!["binding".into(), "allow".into(), facade.into(), created.to_string()]).await;
-            let granted = granted.expect("the grant reached the kernel");
-            assert_eq!(granted.exit_code, 0, "the test operator could not grant {facade}: {} {}", granted.stdout, granted.stderr);
-        }
-        // The grant ran `kj` in the console, which is why the baseline is taken here.
+        // The collaborator's binding includes the person's input facades
+        // (`rc/collaborator/create/S10-binding.kai`) and input authority is the
+        // owner's user key, so no grant is needed: the first message goes through.
+        // The baselines are taken just before it.
         let quiet_before = rig.quiet(assist, created);
         let rc_before = rig.rc_verbs();
         let mut ordinary = Ordinary::attach(&bridge, created).await;

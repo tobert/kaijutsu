@@ -1594,3 +1594,467 @@ mod input_authority {
         });
     }
 }
+
+/// The wake guards (console drive refused, root-console drifts held) and the
+/// read and input gates, exercised together over the product wire: a drift is
+/// the one input that does not pass through an input verb, so it is the path
+/// most likely to slip between the two change sets. Models are scripted.
+mod wake_combined {
+    use super::*;
+    use kaijutsu_client::{FeedEvent, MidiExchangeSlot, ServerEvent, block_events_channel, context_feed_channel};
+    use kaijutsu_types::{AskOrigin, AskVerdict, BlockId, BlockSnapshot, ContentType, DocKind, DriftKind, Status};
+
+    const AMBER: &str = "AMBER-HERON-9";
+    const SMUGGLE: &str = "SMUGGLED-DRIFT-4";
+    const HELD: &str = "HELD-CONSOLE-7";
+    const QUIET: Duration = Duration::from_millis(400);
+
+    type State = (Vec<(Role, Status, bool, String)>, usize);
+
+    impl Rig {
+        fn w_doc(&self, ctx: ContextId) {
+            use kaijutsu_kernel::BlockStoreError;
+            match self.kernel.kernel.blocks().create_document_in_workspace(ctx, DocKind::Conversation, None, None) {
+                Ok(()) | Err(BlockStoreError::DocumentAlreadyExists(_)) => {}
+                Err(error) => panic!("document for {ctx}: {error}"),
+            }
+        }
+
+        fn w_plant(&self, ctx: ContextId, text: &str) -> BlockId {
+            self.w_doc(ctx);
+            let blocks = self.kernel.kernel.blocks();
+            blocks.insert_block_as(
+                ctx, None, blocks.last_block_id(ctx).as_ref(), Role::User, BlockKind::Text,
+                text, Status::Done, ContentType::Plain, Some(self.amy),
+            ).expect("plant a block")
+        }
+
+        /// A copy of the assist: performed by the assist's internal actor, so as private as its source.
+        fn w_assist_copy(&self, assist: ContextId) -> ContextId {
+            let copy = ContextId::new();
+            let db = self.kernel.kernel_db.lock();
+            let actor = db.console_assist_for_context(assist).unwrap().map(|row| row.actor).unwrap();
+            let workspace = db.get_or_create_default_workspace(self.amy).unwrap();
+            db.insert_context_with_document(
+                &ContextRow {
+                    context_id: copy, label: Some("assist-copy".into()), system_prompt: None,
+                    context_state: ContextState::Live, created_at: now_millis() as i64,
+                    created_by: self.amy, forked_from: Some(assist), fork_kind: None, archived_at: None,
+                    workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
+                    promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
+                    senpai_ctx: None, persona: None, board_id: None,
+                },
+                workspace,
+            ).unwrap();
+            drop(db);
+            self.w_doc(copy);
+            self.kernel.kernel.drift().write().register(copy, Some("assist-copy"), Some(assist), self.amy).expect("register the copy");
+            copy
+        }
+
+        /// An ordinary model-performed context under amy's console, made by amy.
+        async fn w_ordinary(&self, owner: &KernelHandle, label: &str) -> ContextId {
+            let ctx = common::create_context(owner, label).await.expect("create the context");
+            owner.join_context(ctx, "owner-seat").await.unwrap();
+            ctx
+        }
+
+        fn w_state(&self, ctx: ContextId) -> State {
+            let blocks = self.kernel.kernel.blocks().block_snapshots(ctx).unwrap_or_default()
+                .into_iter().map(|b| (b.role, b.status, b.excluded, b.content)).collect();
+            (blocks, self.kernel.kernel_db.lock().list_turns(ctx, 100).unwrap().len())
+        }
+
+        fn w_snapshots(&self, ctx: ContextId) -> Vec<BlockSnapshot> {
+            self.kernel.kernel.blocks().block_snapshots(ctx).unwrap_or_default()
+        }
+
+        fn w_held(&self, ctx: ContextId) -> Vec<BlockSnapshot> {
+            self.w_snapshots(ctx).into_iter().filter(|b| b.is_held_drift()).collect()
+        }
+
+        fn w_principal(&self, who: &'static str) -> PrincipalId {
+            self.auth().role_for(&self.fingerprints[who]).unwrap().unwrap().0
+        }
+
+        /// Every turn the kernel has begun, in any context.
+        fn w_all_turns(&self) -> usize {
+            let db = self.kernel.kernel_db.lock();
+            db.list_all_contexts().unwrap().iter().map(|row| db.list_turns(row.context_id, 100).unwrap().len()).sum()
+        }
+    }
+
+    /// `kj <argv>` run as `who` from `ctx`: the exit code and everything it said.
+    async fn kj(handle: &KernelHandle, ctx: ContextId, argv: &[&str]) -> (i32, String) {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        match handle.execute_kj(ctx, &argv).await {
+            Ok(result) => (result.exit_code, format!("{}{}", result.stdout, result.stderr)),
+            Err(error) => (-1, error.to_string()),
+        }
+    }
+
+    async fn drain_feed(rx: &mut tokio::sync::mpsc::Receiver<FeedEvent>) -> String {
+        let mut seen = String::new();
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, rx.recv()).await {
+            seen.push_str(&format!("{event:?}\n"));
+        }
+        seen
+    }
+
+    async fn drain_firehose(rx: &mut tokio::sync::broadcast::Receiver<ServerEvent>) -> Vec<(ContextId, String)> {
+        let mut seen = Vec::new();
+        while let Ok(Ok(event)) = tokio::time::timeout(QUIET, rx.recv()).await {
+            if let ServerEvent::BlockInserted { context_id, block } = event {
+                seen.push((context_id, block.content.clone()));
+            }
+        }
+        seen
+    }
+
+    /// Whether any open ask is a drift ask for `ctx`, as the owner sees the ledger.
+    async fn drift_asks(owner: &KernelHandle, ctx: ContextId) -> Vec<kaijutsu_types::AskSummary> {
+        owner.list_asks(&AskFilter::default()).await.unwrap().asks.into_iter()
+            .filter(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(ctx)).collect()
+    }
+
+    /// A drift pushed, notified or pulled at a private assist context, or at a
+    /// copy of it, by a stranger, by the owner's non-`user` keys or by an
+    /// own-seat model connection is refused or held: whatever it does, nothing
+    /// but the owner's `user` key reads the assist (blocks, history, kj block
+    /// read, the context feed, the firehose, the asks) or anything the attempts
+    /// left in it.
+    #[test]
+    fn drift_at_a_private_assist_or_its_copy_is_refused_or_held_and_never_readable() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("MODEL-SUMMARY-LEAK-5"), text_reply("MODEL-SUMMARY-LEAK-5")]).await;
+            let assist = rig.configure_assist();
+            let secret = rig.w_plant(assist, AMBER);
+            let copy = rig.w_assist_copy(assist);
+            let copy_secret = rig.w_plant(copy, AMBER);
+            let owner = rig.session("user").await;
+            let sender = rig.w_ordinary(&owner, "sender").await;
+            let strangers = ["bob", "unknown", "mcp", "agent"];
+
+            // Taps opened before the attempts, as every stranger.
+            let mut taps = Vec::new();
+            for who in strangers {
+                let handle = rig.session(who).await;
+                let (cb, rx) = block_events_channel(256, MidiExchangeSlot::new());
+                handle.subscribe_blocks(cb).await.unwrap();
+                let (feed, feed_rx) = context_feed_channel(64);
+                handle.subscribe_context(assist, feed).await.expect("a refused subscribe looks like any other");
+                taps.push((who, handle, rx, feed_rx));
+            }
+            let (cb, mut owner_rx) = block_events_channel(256, MidiExchangeSlot::new());
+            owner.subscribe_blocks(cb).await.unwrap();
+
+            let before = [rig.w_state(assist), rig.w_state(copy), rig.w_state(sender)];
+            let known: Vec<BlockId> = [assist, copy].iter().flat_map(|c| rig.w_snapshots(*c)).map(|b| b.id).collect();
+            let mut outcomes = Vec::new();
+            for (who, handle, _, _) in &taps {
+                for target in [assist, copy] {
+                    let hex = target.to_hex();
+                    for argv in [
+                        vec!["drift", "push", hex.as_str(), SMUGGLE],
+                        vec!["drift", "notify", hex.as_str(), SMUGGLE],
+                        vec!["drift", "pull", hex.as_str(), "summarize"],
+                    ] {
+                        outcomes.push((*who, target, argv[1].to_string(), kj(handle, sender, &argv).await));
+                    }
+                }
+            }
+
+            // Each attempt was refused (nonzero) or held, never delivered open; the
+            // assist and its copy gained at most held, excluded, pending blocks.
+            for (who, target, verb, (code, said)) in &outcomes {
+                assert!(*code != 0 || said.contains("held"), "{who} {verb} into {target}: delivered open: {said}");
+                assert!(!said.contains(AMBER), "{who} {verb}: the output carried the assist: {said}");
+            }
+            for ctx in [assist, copy] {
+                for block in rig.w_snapshots(ctx) {
+                    if known.contains(&block.id) { continue }
+                    assert!(block.is_held_drift() && block.excluded, "{ctx}: an open block was written by a stranger's drift: {block:?}");
+                }
+            }
+            // A pull never carried the assist into the sender's context.
+            assert!(rig.w_snapshots(sender).iter().all(|b| !b.content.contains(AMBER) && !b.content.contains("MODEL-SUMMARY-LEAK-5")),
+                "a stranger's pull brought the assist into its own context");
+
+            // Nothing but the owner reads any of it.
+            for (who, handle, rx, feed_rx) in &mut taps {
+                for target in [assist, copy] {
+                    assert!(handle.get_blocks(target, &BlockQuery::All).await.is_err(), "{who}: get_blocks {target}");
+                    assert!(handle.get_context_history(target, 10).await.is_err(), "{who}: history {target}");
+                    assert!(!handle.list_contexts().await.unwrap().iter().any(|c| c.id == target), "{who}: listed {target}");
+                    for id in [secret, copy_secret] {
+                        let (code, said) = kj(handle, sender, &["block", "read", &id.to_key()]).await;
+                        assert!(code != 0 && !said.contains(AMBER), "{who}: block read {id:?}: {said}");
+                    }
+                }
+                rig.w_plant(assist, "after the attempts");
+                let feed = drain_feed(feed_rx).await;
+                assert!(!feed.contains(AMBER) && !feed.contains(SMUGGLE) && !feed.contains("after the attempts"), "{who}: the feed carried the assist: {feed}");
+                let seen = drain_firehose(rx).await;
+                assert!(!seen.iter().any(|(c, _)| *c == assist || *c == copy), "{who}: the firehose carried the assist or its copy: {seen:?}");
+                assert!(!seen.iter().any(|(_, t)| t.contains(AMBER)), "{who}: the firehose carried assist text");
+                let asks = handle.list_asks(&AskFilter::default()).await.unwrap().asks;
+                assert!(asks.iter().all(|a| !a.description.contains(AMBER) && !(a.origin == AskOrigin::Drift && (a.context_id == Some(assist) || a.context_id == Some(copy)))),
+                    "{who}: an ask exposes the assist or a held drift into it: {asks:?}");
+                // Semantic search, where an index exists, names neither context nor its text.
+                if let Ok(found) = handle.search_similar(AMBER, 10).await {
+                    assert!(found.iter().all(|f| f.context_id != assist && f.context_id != copy), "{who}: search found the assist");
+                }
+            }
+            // Control: the owner's user key reads all of it and it sees the live feed.
+            let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
+            assert!(blocks.iter().any(|b| b.content == AMBER));
+            assert!(owner.get_blocks(copy, &BlockQuery::All).await.unwrap().iter().any(|b| b.content == AMBER));
+            assert!(drain_firehose(&mut owner_rx).await.iter().any(|(c, _)| *c == assist), "control: the owner's firehose is live");
+            assert_eq!(rig.w_state(assist).1, before[0].1, "an attempt started a turn in the assist");
+            assert_eq!(rig.w_state(copy).1, before[1].1);
+            assert!(!rig.kernel.kernel.turn_in_flight(assist) && !rig.kernel.kernel.turn_in_flight(copy));
+        });
+    }
+
+    /// A drift into the person's root console is held for the person. Only the
+    /// owner's `user` key, over the person's own ledger path, releases it; no
+    /// other key reaches the console's input, and a drive or a ping starts
+    /// no turn there.
+    #[test]
+    fn a_console_drift_is_held_and_only_the_owners_user_key_releases_it() {
+        run_local(|| async {
+            let rig = Rig::new(vec![text_reply("NEVER-CONSUMED"), text_reply("NEVER-CONSUMED")]).await;
+            let owner = rig.session("user").await;
+            let sender = rig.w_ordinary(&owner, "sender").await;
+            let mut requested = rig.kernel.kernel.turn_flows().subscribe("turn.requested");
+            let console_hex = rig.console.to_hex();
+            let console_before = rig.w_state(rig.console);
+            let turns_before = rig.w_all_turns();
+
+            // A stranger's user key and an own-seat agent connection each drift in: held.
+            let bob = rig.session("bob").await;
+            let agent = rig.session("agent").await;
+            for (who, handle) in [("bob", &bob), ("agent", &agent)] {
+                let (code, said) = kj(handle, sender, &["drift", "push", &console_hex, &format!("{HELD}-{who}")]).await;
+                assert_eq!(code, 0, "{who}: {said}");
+                assert!(said.contains("held"), "{who}: the sender learns it is held: {said}");
+            }
+            let held = rig.w_held(rig.console);
+            assert_eq!(held.len(), 2, "{held:?}");
+            assert!(held.iter().all(|b| b.excluded), "a held drift is excluded from the model's view: {held:?}");
+            let asks = drift_asks(&owner, rig.console).await;
+            assert_eq!(asks.len(), 2, "{asks:?}");
+            assert!(requested.try_recv().is_none(), "a held drift requested a turn");
+
+            // Nobody but the owner's user key releases or dismisses it.
+            for ask in &asks {
+                for (who, handle) in [("bob", &bob), ("agent", &agent)] {
+                    for verdict in [AskVerdict::Allow, AskVerdict::Deny] {
+                        if let Ok(Ok(answered)) = handle.decide_ask(&ask.request_id, verdict, None).await {
+                            panic!("{who} {verdict:?}d a held console drift over decide_ask: {answered:?}");
+                        }
+                    }
+                    for verb in ["allow", "deny"] {
+                        let (code, said) = kj(handle, sender, &["ledger", verb, &ask.request_id]).await;
+                        assert!(code != 0, "{who} kj ledger {verb} succeeded: {said}");
+                    }
+                }
+            }
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(rig.w_held(rig.console).len(), 2, "a stranger or a non-user key settled a held drift");
+            assert_eq!(drift_asks(&owner, rig.console).await.len(), 2, "an ask was answered");
+
+            // Nobody else types into the console: edit, submit, prompt, shell, author.
+            for who in ["bob", "unknown", "mcp", "agent"] {
+                let handle = rig.session(who).await;
+                let principal = rig.w_principal(who);
+                assert!(handle.edit_input(rig.console, 0, "echo stolen", 0).await.is_err(), "{who}: edit");
+                assert!(handle.submit_input(rig.console, false).await.is_err(), "{who}: submit");
+                assert!(handle.submit_input(rig.console, true).await.is_err(), "{who}: submit shell");
+                assert!(handle.prompt("hijack", rig.console).await.is_err(), "{who}: prompt");
+                assert!(handle.shell_execute("echo stolen", rig.console, false).await.is_err(), "{who}: shell");
+                let authored = handle.author_block(&kaijutsu_client::AuthorBlock::text(rig.console, principal, Role::User, "forged")).await;
+                assert!(authored.is_err(), "{who}: author_block");
+            }
+
+            // kj drive into the console is refused for every caller, the owner's user key included; kj ping starts no turn.
+            for (who, handle) in [("user", &owner), ("agent", &agent), ("bob", &bob)] {
+                for argv in [vec!["drive", console_hex.as_str()], vec!["drive", "--prompt", "wake up", console_hex.as_str()]] {
+                    let (code, said) = kj(handle, sender, &argv).await;
+                    assert!(code != 0, "{who}: kj drive into the console was admitted: {said}");
+                }
+                let (code, said) = kj(handle, rig.console, &["drive"]).await;
+                assert!(code != 0, "{who}: a self-drive of the console was admitted: {said}");
+                let (code, said) = kj(handle, sender, &["ping", &console_hex]).await;
+                assert!(code != 0, "{who}: kj ping into the console was accepted: {said}");
+            }
+            rig.settle(rig.console).await;
+            assert!(requested.try_recv().is_none(), "a drive or ping requested a turn");
+            assert_eq!(rig.w_all_turns(), turns_before, "a turn began somewhere");
+            assert!(rig.kernel.kernel.turns_in_flight().is_empty());
+            let after = rig.w_state(rig.console);
+            assert_eq!(after.1, console_before.1);
+            assert!(after.0.iter().all(|(_, _, _, text)| !text.contains("wake up") && !text.contains("stolen") && !text.contains("hijack") && !text.contains("forged")),
+                "something other than the held drifts reached the console: {after:?}");
+
+            // The owner's user key releases one and dismisses the other; neither starts a turn.
+            let mut released = 0;
+            for (ask, verdict) in asks.iter().zip([AskVerdict::Allow, AskVerdict::Deny]) {
+                owner.decide_ask(&ask.request_id, verdict, None).await.expect("decide").expect("the owner answers its console ask");
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !rig.w_held(rig.console).is_empty() {
+                assert!(tokio::time::Instant::now() < deadline, "the owner's answers never settled the held drifts");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for block in rig.w_snapshots(rig.console) {
+                if block.content.contains(HELD) && !block.excluded { released += 1 }
+            }
+            assert_eq!(released, 1, "exactly the allowed drift is released: {:?}", rig.w_snapshots(rig.console));
+            rig.settle(rig.console).await;
+            assert!(requested.try_recv().is_none(), "the release requested a turn");
+            assert!(rig.kernel.kernel.turns_in_flight().is_empty());
+            assert_eq!(rig.w_all_turns(), turns_before);
+        });
+    }
+
+    /// The owner's own principal on a key that is not a `user` key (the role every
+    /// key has today) must not release or dismiss a held console drift: releasing
+    /// it is the person's input into the console, as typing is.
+    #[test]
+    fn the_owners_non_user_keys_cannot_release_a_held_console_drift() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let owner = rig.session("user").await;
+            let sender = rig.w_ordinary(&owner, "sender").await;
+            let agent = rig.session("agent").await;
+            let console_hex = rig.console.to_hex();
+            let mut asks = Vec::new();
+            for n in 0..4 {
+                let (code, said) = kj(&agent, sender, &["drift", "push", &console_hex, &format!("{HELD}-{n}")]).await;
+                assert_eq!(code, 0, "{said}");
+            }
+            asks.extend(drift_asks(&owner, rig.console).await);
+            assert_eq!(asks.len(), 4);
+            let mut released = Vec::new();
+            let mut ids = asks.iter();
+            for who in ["unknown", "mcp"] {
+                let handle = rig.session(who).await;
+                let ask = ids.next().unwrap();
+                if let Ok(Ok(_)) = handle.decide_ask(&ask.request_id, AskVerdict::Allow, None).await {
+                    released.push(format!("{who}: decide_ask allow"));
+                }
+                let ask = ids.next().unwrap();
+                let (code, _) = kj(&handle, sender, &["ledger", "allow", &ask.request_id]).await;
+                if code == 0 { released.push(format!("{who}: kj ledger allow")) }
+            }
+            assert!(released.is_empty(), "keys that are not the owner's user key released a held console drift: {released:?}");
+        });
+    }
+
+    /// The collaborator flow end to end: the owner's `user` key allows once, types
+    /// into the made context and gets the scripted reply, the model calls `done`,
+    /// and nothing else wakes: no turn in the console, the assist, the sender
+    /// or anywhere else, no held drift, no notification.
+    #[test]
+    fn collaborator_flow_wakes_nothing_but_the_owners_own_turn() {
+        run_local(|| async {
+            let script = vec![
+                StreamEvent::TextStart,
+                StreamEvent::TextDelta("scripted collaborator reply".into()),
+                StreamEvent::TextEnd,
+                StreamEvent::ToolUse {
+                    id: "d1".into(), name: "done".into(),
+                    input: serde_json::json!({ "status": "done", "feedback": "finished" }),
+                    signature: None,
+                },
+                done("tool_use"),
+            ];
+            let rig = Rig::new(vec![script]).await;
+            let owner = rig.session("user").await;
+            let created = rig.allow_once_collaborator(&owner).await;
+            let assist = {
+                let db = rig.kernel.kernel_db.lock();
+                assert!(db.console_assist_for_context(created).unwrap().is_none(), "the collaborator is not an assist context");
+                db.list_all_contexts().unwrap().into_iter().map(|row| row.context_id)
+                    .find(|c| db.console_assist_for_context(*c).unwrap().is_some()).expect("the assist")
+            };
+            owner.join_context(created, "owner-seat").await.unwrap();
+            let mut requested = rig.kernel.kernel.turn_flows().subscribe("turn.requested");
+            let others: Vec<ContextId> = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().into_iter()
+                .map(|row| row.context_id).filter(|c| *c != created).collect();
+            let before: Vec<State> = others.iter().map(|c| rig.w_state(*c)).collect();
+
+            owner.edit_input(created, 0, "hello scribe", 0).await.expect("the owner types");
+            owner.submit_input(created, false).await.expect("the owner submits");
+            rig.await_turn_end(created).await;
+            // Leave room for a wake that would arrive late.
+            tokio::time::sleep(QUIET).await;
+
+            let blocks = owner.get_blocks(created, &BlockQuery::All).await.unwrap();
+            assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("scripted collaborator reply")), "{blocks:?}");
+            assert!(blocks.iter().any(|b| b.kind == BlockKind::ToolCall && b.tool_name.as_deref() == Some("done")), "the model called done: {blocks:?}");
+            assert_eq!(rig.w_state(created).1, 1, "the collaborator ran exactly the owner's turn");
+            for (ctx, state) in others.iter().zip(&before) {
+                assert_eq!(&rig.w_state(*ctx), state, "context {ctx} changed after the collaborator's done");
+            }
+            assert!(!rig.kernel.kernel.turn_in_flight(rig.console) && !rig.kernel.kernel.turn_in_flight(assist));
+            assert!(rig.kernel.kernel.turns_in_flight().is_empty(), "something is still running: {:?}", rig.kernel.kernel.turns_in_flight());
+            let mut count = 0;
+            while requested.try_recv().is_some() { count += 1 }
+            assert!(count <= 1, "more than the owner's own turn was requested: {count}");
+            // No notification and no held drift exists anywhere for a notifier to wake on.
+            let all: Vec<ContextId> = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().into_iter().map(|r| r.context_id).collect();
+            for ctx in all {
+                for block in rig.w_snapshots(ctx) {
+                    assert!(block.drift_kind != Some(DriftKind::Notification), "a notification drift exists in {ctx}: {block:?}");
+                    assert!(!block.is_held_drift(), "a held drift exists in {ctx}: {block:?}");
+                }
+            }
+            assert!(owner.list_asks(&AskFilter::default()).await.unwrap().asks.iter().all(|a| a.origin != AskOrigin::Drift));
+        });
+    }
+
+    /// The Claude Code hook mirror writes under a session principal and only into
+    /// the connection's own seat. With a drift held in the person's console it
+    /// still cannot author into the console, release the drift, or answer for the person.
+    #[test]
+    fn hook_mirror_cannot_reach_a_held_console() {
+        run_local(|| async {
+            let rig = Rig::new(vec![]).await;
+            let owner = rig.session("user").await;
+            let sender = rig.w_ordinary(&owner, "sender").await;
+            let seat = rig.w_ordinary(&owner, "agent-seat").await;
+            let agent = rig.session("agent").await;
+            let session = PrincipalId::for_agent_session("mirrored-session");
+            let console_hex = rig.console.to_hex();
+            let (code, said) = kj(&agent, sender, &["drift", "push", &console_hex, HELD]).await;
+            assert_eq!(code, 0, "{said}");
+            let ask = drift_asks(&owner, rig.console).await.pop().expect("the drift is held behind an ask");
+            let console_before = rig.w_state(rig.console);
+
+            // The mirror's own seat takes its write, held drift or not.
+            agent.author_block(&kaijutsu_client::AuthorBlock::text(seat, session, Role::User, "mirrored prompt")).await
+                .expect("a session principal mirrors into its own seat");
+            // The console takes neither the session identity nor the connection's own.
+            for principal in [session, rig.w_principal("agent"), rig.amy] {
+                let said = agent.author_block(&kaijutsu_client::AuthorBlock::text(rig.console, principal, Role::User, "mirrored")).await;
+                assert!(said.is_err(), "the mirror authored into the console as {principal}");
+            }
+            // And it releases nothing.
+            for verdict in [AskVerdict::Allow, AskVerdict::Deny] {
+                if let Ok(Ok(answered)) = agent.decide_ask(&ask.request_id, verdict, None).await {
+                    panic!("the mirror's connection {verdict:?}d the held drift: {answered:?}");
+                }
+            }
+            for verb in ["allow", "deny"] {
+                let (code, said) = kj(&agent, seat, &["ledger", verb, &ask.request_id]).await;
+                assert!(code != 0, "kj ledger {verb} from the mirror's seat succeeded: {said}");
+            }
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(rig.w_state(rig.console), console_before, "the console moved");
+            assert_eq!(rig.w_held(rig.console).len(), 1, "the held drift was settled");
+            assert!(rig.w_snapshots(seat).iter().any(|b| b.content == "mirrored prompt"));
+        });
+    }
+}
