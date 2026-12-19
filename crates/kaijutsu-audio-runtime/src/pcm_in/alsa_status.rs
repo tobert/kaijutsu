@@ -18,14 +18,26 @@
 
 use alsa::pcm::{Frames, State};
 
-use super::MAX_CAPTURE_DELAY;
-
-/// How far past the caller's `now` an `htstamp` may sit before the stamp is
-/// taken to be on another clock.
+/// How far past the caller's `now` an `htstamp` may sit. The reader takes
+/// `now` right after the status, so a stamp ahead of it by more than the
+/// clock read's own cost (microseconds) is not from this clock; 1 ms is
+/// slack for coarse clocks.
 pub(crate) const MAX_FUTURE_STAMP_NS: u64 = 1_000_000;
-/// The longest a status may report between capture and the application
-/// pointer. Past this the driver is lying: the store would call it stale.
-pub(crate) const MAX_DELAY_NS: u64 = 1_000_000_000;
+/// How far behind `now` an `htstamp` may sit: the gap between the status
+/// ioctl and the clock read. On an RT reader that is microseconds, unless
+/// the thread is preempted in between; the harness stalls it for 30 ms, and
+/// the store holds a late block for 50 ms, so 50 ms is the most a gap can
+/// be without the store already calling it a stall. The bound catches a PCM
+/// that claims MONOTONIC but stamps MONOTONIC_RAW (or wall time) once the
+/// two differ by more than this: they differ by the slew accumulated since
+/// boot, e.g. 20 ppm for 40 minutes. Below that offset the two clocks agree
+/// to within what the store tolerates anyway (T = 5 ms early or late).
+pub(crate) const MAX_STAMP_BEHIND_NS: u64 = 50_000_000;
+/// The most `delay - avail` a status may carry: frames the driver holds
+/// between the wire and the pointer. snd-usb-audio can hold about 8 URBs, 8
+/// ms of full-speed audio; 20 ms is 2.5 times that. It is a time, not a
+/// number of periods, so it does not shrink with a small period.
+pub(crate) const MAX_IN_FLIGHT_NS: u64 = 20_000_000;
 
 /// The fields of one `snd_pcm_status` that `observe` reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +57,8 @@ pub(crate) struct StatusSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timebase {
     pub rate: u32,
-    /// Hardware buffer and period, in frames, as read back after setup.
+    /// Hardware buffer in frames, as read back after setup.
     pub buffer: Frames,
-    pub period: Frames,
     /// CLOCK_MONOTONIC now, in ns, read after the status.
     pub now_ns: u64,
     /// The trigger stamp of the stream we started, once known.
@@ -71,53 +82,72 @@ pub(crate) struct Observation {
 pub(crate) enum ObserveError {
     /// `htstamp` is zero: the driver or plug layer gives no timestamps.
     NoTimestamp,
-    /// `htstamp` is ahead of `now`: the stamp is on another clock.
-    WrongClock { ahead_ns: u64 },
-    /// `htstamp` is older than `MAX_CAPTURE_DELAY`.
-    Stale { age_ns: u64 },
     /// `delay` is below `avail`, or negative: not a possible pointer pair.
     DelayBelowAvail { delay: Frames, avail: Frames },
-    /// `delay` is beyond the buffer plus a period.
-    DelayBeyondBuffer { delay: Frames, limit: Frames },
-    /// `delay` is longer than `MAX_DELAY_NS` at this rate.
-    DelayTooLong { delay: Frames },
+    /// The stream is in XRUN: `delay` reads 0 and `htstamp` is the last
+    /// pointer update, so no capture time can be taken. The reader recovers
+    /// the stream in place.
+    Xrun,
+    /// The stream is in some state other than Running or XRun.
+    NotRunning { state: State },
+    /// `htstamp` is ahead of `now` by more than `MAX_FUTURE_STAMP_NS`.
+    /// One such block is a glitch: the reader drops it and counts one loss
+    /// and one gap. A run of them (the policy is the reader's) means the PCM
+    /// stamps on another clock and the stream must stop with an error.
+    StampAheadOfNow { ahead_ns: u64 },
+    /// `htstamp` is behind `now` by more than `MAX_STAMP_BEHIND_NS`. Same
+    /// contract as `StampAheadOfNow`: drop one, stop on a run.
+    StampBehindNow { behind_ns: u64 },
+    /// `avail` is beyond the hardware buffer.
+    AvailBeyondBuffer { avail: Frames, buffer: Frames },
+    /// `delay - avail` (the driver's in-flight frames) is beyond bound.
+    InFlightBeyondBound { in_flight: Frames, limit: Frames },
     /// The rate is zero, or the capture time falls before the clock's zero.
     Unrepresentable,
 }
 
 pub(crate) fn observe(snapshot: StatusSnapshot, timebase: Timebase) -> Result<Observation, ObserveError> {
+    // Only a Running stream has a pointer and a stamp that belong together.
+    // In XRUN `delay` is 0 and `htstamp` the last pointer update, which
+    // would pass every check below as a late block.
+    match snapshot.state {
+        State::Running => {}
+        State::XRun => return Err(ObserveError::Xrun),
+        state => return Err(ObserveError::NotRunning { state }),
+    }
     if snapshot.htstamp_ns == 0 {
         return Err(ObserveError::NoTimestamp);
     }
     if snapshot.htstamp_ns > timebase.now_ns {
         let ahead_ns = snapshot.htstamp_ns - timebase.now_ns;
         if ahead_ns > MAX_FUTURE_STAMP_NS {
-            return Err(ObserveError::WrongClock { ahead_ns });
+            return Err(ObserveError::StampAheadOfNow { ahead_ns });
         }
     } else {
-        let age_ns = timebase.now_ns - snapshot.htstamp_ns;
-        if age_ns > MAX_CAPTURE_DELAY.as_nanos() as u64 {
-            return Err(ObserveError::Stale { age_ns });
+        let behind_ns = timebase.now_ns - snapshot.htstamp_ns;
+        if behind_ns > MAX_STAMP_BEHIND_NS {
+            return Err(ObserveError::StampBehindNow { behind_ns });
         }
     }
     let StatusSnapshot { avail, delay, .. } = snapshot;
     if delay < avail || delay < 0 {
         return Err(ObserveError::DelayBelowAvail { delay, avail });
     }
-    let limit = timebase.buffer.saturating_add(timebase.period);
-    if delay > limit {
-        return Err(ObserveError::DelayBeyondBuffer { delay, limit });
+    if avail > timebase.buffer {
+        return Err(ObserveError::AvailBeyondBuffer { avail, buffer: timebase.buffer });
     }
     if timebase.rate == 0 {
         return Err(ObserveError::Unrepresentable);
     }
-    let delay_ns = delay as u128 * 1_000_000_000 / u128::from(timebase.rate);
-    if delay_ns > u128::from(MAX_DELAY_NS) {
-        return Err(ObserveError::DelayTooLong { delay });
+    let limit = (u128::from(timebase.rate) * u128::from(MAX_IN_FLIGHT_NS) / 1_000_000_000) as Frames;
+    let in_flight = delay - avail;
+    if in_flight > limit {
+        return Err(ObserveError::InFlightBeyondBound { in_flight, limit });
     }
-    let capture_ns = snapshot
-        .htstamp_ns
-        .checked_sub(delay_ns as u64)
+    let delay_ns = delay as u128 * 1_000_000_000 / u128::from(timebase.rate);
+    let capture_ns = u64::try_from(delay_ns)
+        .ok()
+        .and_then(|delay_ns| snapshot.htstamp_ns.checked_sub(delay_ns))
         .ok_or(ObserveError::Unrepresentable)?;
     let trigger_changed = timebase
         .expected_trigger_ns
@@ -137,7 +167,7 @@ mod tests {
     }
 
     fn base(now_ns: u64) -> Timebase {
-        Timebase { rate: RATE, buffer: 9_600, period: 240, now_ns, expected_trigger_ns: Some(1_000) }
+        Timebase { rate: RATE, buffer: 9_600, now_ns, expected_trigger_ns: Some(1_000) }
     }
 
     #[test]
@@ -166,23 +196,49 @@ mod tests {
     }
 
     #[test]
-    fn a_stamp_ahead_of_now_is_the_wrong_clock() {
+    fn a_stamp_ahead_of_now_is_refused_past_one_millisecond() {
         // Within 1 ms ahead is a stamp taken just before `now` was read.
         assert!(observe(snapshot(NOW + 1_000_000, 0, 0), base(NOW)).is_ok());
         assert_eq!(
             observe(snapshot(NOW + 1_000_001, 0, 0), base(NOW)),
-            Err(ObserveError::WrongClock { ahead_ns: 1_000_001 })
+            Err(ObserveError::StampAheadOfNow { ahead_ns: 1_000_001 })
         );
     }
 
     #[test]
-    fn a_stamp_older_than_the_delay_bound_is_stale() {
-        let stamp = NOW - MAX_CAPTURE_DELAY.as_nanos() as u64;
-        assert!(observe(snapshot(stamp, 0, 0), base(NOW)).is_ok());
+    fn a_stamp_far_behind_now_is_refused() {
+        // A stamp on MONOTONIC_RAW sits at a constant offset behind
+        // MONOTONIC; `now` is read right after the status, so a stamp this
+        // far behind is not one status-to-clock gap.
+        let edge = NOW - MAX_STAMP_BEHIND_NS;
+        assert!(observe(snapshot(edge, 0, 0), base(NOW)).is_ok());
         assert_eq!(
-            observe(snapshot(stamp - 1, 0, 0), base(NOW)),
-            Err(ObserveError::Stale { age_ns: MAX_CAPTURE_DELAY.as_nanos() as u64 + 1 })
+            observe(snapshot(edge - 1, 0, 0), base(NOW)),
+            Err(ObserveError::StampBehindNow { behind_ns: MAX_STAMP_BEHIND_NS + 1 })
         );
+        assert!(matches!(
+            observe(snapshot(NOW - 400_000_000, 0, 0), base(NOW)),
+            Err(ObserveError::StampBehindNow { .. })
+        ));
+    }
+
+    #[test]
+    fn an_xrun_status_is_refused_not_accepted_as_late() {
+        // In XRUN the kernel reports delay 0 and the last pointer update as
+        // htstamp: a fresh-looking stamp with no delay, so a wrong capture
+        // time that looks like a late block.
+        let mut status = snapshot(NOW - 3_000_000, 0, 0);
+        status.state = State::XRun;
+        assert_eq!(observe(status, base(NOW)), Err(ObserveError::Xrun));
+    }
+
+    #[test]
+    fn any_other_state_than_running_is_refused() {
+        for state in [State::Open, State::Setup, State::Prepared, State::Draining, State::Paused, State::Suspended, State::Disconnected] {
+            let mut status = snapshot(NOW - 1_000_000, 240, 240);
+            status.state = state;
+            assert_eq!(observe(status, base(NOW)), Err(ObserveError::NotRunning { state }));
+        }
     }
 
     #[test]
@@ -201,19 +257,27 @@ mod tests {
             observe(snapshot(at, 0, -1), base(NOW)),
             Err(ObserveError::DelayBelowAvail { delay: -1, avail: 0 })
         );
-        // buffer + period = 9840 is the most a status can honestly report.
-        assert!(observe(snapshot(at, 240, 9_840), base(NOW)).is_ok());
+        // The ring is the buffer: more available than that is an overrun.
+        assert!(observe(snapshot(at, 9_600, 9_600), base(NOW)).is_ok());
         assert_eq!(
-            observe(snapshot(at, 240, 9_841), base(NOW)),
-            Err(ObserveError::DelayBeyondBuffer { delay: 9_841, limit: 9_840 })
+            observe(snapshot(at, 9_601, 9_601), base(NOW)),
+            Err(ObserveError::AvailBeyondBuffer { avail: 9_601, buffer: 9_600 })
         );
-        // A buffer past 1 s makes the time bound bite before the buffer one.
-        let huge = Timebase { buffer: 200_000, ..base(NOW) };
-        assert!(observe(snapshot(at, 0, 48_000), huge).is_ok());
+        // The driver's in-flight frames are bounded in time: 20 ms is 960.
+        assert!(observe(snapshot(at, 240, 240 + 960), base(NOW)).is_ok());
         assert_eq!(
-            observe(snapshot(at, 0, 48_001), huge),
-            Err(ObserveError::DelayTooLong { delay: 48_001 })
+            observe(snapshot(at, 240, 240 + 961), base(NOW)),
+            Err(ObserveError::InFlightBeyondBound { in_flight: 961, limit: 960 })
         );
+    }
+
+    #[test]
+    fn a_full_ring_with_the_usb_driver_in_flight_delay_passes() {
+        // snd-usb-audio can hold about 8 URBs (384 frames at 48 kHz) between
+        // the wire and the pointer. A reader that fell behind with the ring
+        // nearly full reports avail at the buffer and delay above it.
+        let seen = observe(snapshot(NOW - 1_000_000, 9_600, 9_600 + 384), base(NOW)).unwrap();
+        assert_eq!(seen.capture_ns, NOW - 1_000_000 - 208_000_000);
     }
 
     #[test]

@@ -85,6 +85,9 @@ enum StepKind {
     ForwardThenDropped(Duration, u64),
     /// One block's `htstamp` reads this much later than the truth.
     ForwardStampOutlier(Duration),
+    /// One block's status is taken while the stream is in XRUN: `delay` and
+    /// `avail` read 0 and `htstamp` is the previous status's.
+    XrunStatus,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +102,13 @@ struct Scenario {
     max_wake: Duration,
     /// Bound of deterministic latency from the status read to receipt.
     max_receipt_latency: Duration,
+    /// Frames the driver holds between the wire and the pointer, as a time:
+    /// the status reports `delay = avail + in_flight` and the reader is woken
+    /// that much later (snd-usb-audio: up to about 8 ms).
+    in_flight: Duration,
+    /// A pointer that runs ahead of the truth by up to this much (a driver
+    /// that interpolates inside a period), instead of quantizing down.
+    pointer_lead: Duration,
     /// Hardware buffer in periods; the status never reports more delay than
     /// the buffer plus a period.
     buffer_periods: u64,
@@ -122,12 +132,29 @@ impl Scenario {
             max_wake: Duration::from_millis(2),
             max_receipt_latency: Duration::from_micros(500),
             buffer_periods: 40,
+            in_flight: Duration::ZERO,
+            pointer_lead: Duration::ZERO,
             drain: Duration::from_millis(5),
             retention: RETENTION,
             map_check_every: 60.0,
             duration,
             step: None,
         }
+    }
+
+    fn with_in_flight(mut self, in_flight: Duration) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
+    fn with_pointer_lead(mut self, lead: Duration) -> Self {
+        self.pointer_lead = lead;
+        self
+    }
+
+    fn with_buffer_periods(mut self, periods: u64) -> Self {
+        self.buffer_periods = periods;
+        self
     }
 
     fn with_receipt_latency(mut self, latency: Duration) -> Self {
@@ -290,6 +317,8 @@ fn simulate(scenario: Scenario) -> Report {
         pointer_granularity,
         max_wake,
         max_receipt_latency,
+        in_flight,
+        pointer_lead,
         buffer_periods,
         drain,
         retention,
@@ -339,6 +368,8 @@ fn simulate(scenario: Scenario) -> Report {
     let mut late_by_ns = 0.0f64;
     let mut status_late_by_ns = 0.0f64;
     let mut xrun_blocks = 0u64;
+    let mut xrun_status = false;
+    let mut last_status_ns = 0.0f64;
     let mut then: Option<StepKind> = None;
     let mut burst_left = 0u32;
     let mut burst_max = Duration::ZERO;
@@ -402,6 +433,7 @@ fn simulate(scenario: Scenario) -> Report {
                 }
                 StepKind::LatencyRise(d) => latency_rise_ns = d.as_nanos() as f64,
                 StepKind::ForwardStampOutlier(d) => outlier_ns = d.as_nanos() as f64,
+                StepKind::XrunStatus => xrun_status = true,
             }
             offsets.push((app_frame, true_offset_ns));
             elapsed_ns = device_frame as f64 / rate_dev * NS + true_offset_ns;
@@ -413,7 +445,13 @@ fn simulate(scenario: Scenario) -> Report {
         let start_true = t0 + elapsed_ns;
         let end_true = t0 + (device_frame + period) as f64 / rate_dev * NS + true_offset_ns;
         // One callback thread: the next status read follows the last receipt.
-        let status_true = (end_true + jitter(max_wake) + std::mem::take(&mut status_late_by_ns)).max(prev_receipt);
+        // The reader is woken when a period is readable, in_flight after the
+        // device captured it.
+        let in_flight_ns = in_flight.as_nanos() as f64;
+        let status_true = (end_true + in_flight_ns + jitter(max_wake) + std::mem::take(&mut status_late_by_ns))
+            .max(prev_receipt);
+        // `now` is read after the status and receipt latency and stalls are
+        // all counted before it: the worst case for the status-to-now bound.
         let mut readi_done = status_true + jitter(max_receipt_latency) + latency_rise_ns;
         if late_receipts > 0 {
             late_receipts -= 1;
@@ -424,12 +462,21 @@ fn simulate(scenario: Scenario) -> Report {
             readi_done += jitter(burst_max);
         }
         prev_receipt = readi_done;
-        // The pointer read at status time, quantized like a coarse driver.
-        // `avail == delay` as snd-usb-audio reports it: no transfer delay.
+        // The pointer read at status time. By default it is quantized down
+        // like a coarse driver, so a block is never stamped early; with a
+        // lead it runs ahead of the truth. The status reports the pointer
+        // as `avail` and the frames still in the driver as `delay - avail`.
+        let in_flight_frames = (in_flight_ns / NS * rate_dev).round() as u64;
         let captured = ((status_true - t0 - true_offset_ns) / NS * rate_dev).floor() as u64;
-        let hw_ptr = (captured / pointer_granularity * pointer_granularity).max(device_frame + period);
-        let mut delay_frames = (hw_ptr - device_frame) as Frames;
-        let avail_frames = delay_frames;
+        let visible = captured.saturating_sub(in_flight_frames);
+        let hw_ptr = if pointer_lead.is_zero() {
+            visible / pointer_granularity * pointer_granularity
+        } else {
+            visible + (jitter(pointer_lead) / NS * rate_dev).round() as u64
+        }
+        .max(device_frame + period);
+        let avail_frames = (hw_ptr - device_frame) as Frames;
+        let mut delay_frames = avail_frames + in_flight_frames as Frames;
         delay_frames += (extra_delay_ns / NS * f64::from(rate)).round() as Frames;
         if inverted {
             delay_frames = avail_frames - 1;
@@ -438,17 +485,24 @@ fn simulate(scenario: Scenario) -> Report {
         if xrun_blocks > 0 {
             trigger_ns = (MONO_AT_BASE_NS + status_true).round() as u64;
         }
-        let snapshot = StatusSnapshot {
+        let mut snapshot = StatusSnapshot {
             state: State::Running,
             htstamp_ns: (MONO_AT_BASE_NS + status_true + stamp_offset_ns + std::mem::take(&mut outlier_ns)).round() as u64,
             trigger_ns,
             avail: avail_frames,
             delay: delay_frames,
         };
+        if std::mem::take(&mut xrun_status) {
+            // The kernel stops updating the pointer in XRUN: delay reads 0.
+            snapshot.state = State::XRun;
+            snapshot.avail = 0;
+            snapshot.delay = 0;
+            snapshot.htstamp_ns = (MONO_AT_BASE_NS + last_status_ns).round() as u64;
+        }
+        last_status_ns = status_true;
         let timebase = Timebase {
             rate,
             buffer: (buffer_periods * period) as Frames,
-            period: period as Frames,
             now_ns: (MONO_AT_BASE_NS + readi_done).round() as u64,
             expected_trigger_ns: Some(expected_trigger_ns),
         };
@@ -1523,4 +1577,45 @@ fn a_stall_before_the_status_read_does_not_move_capture_time() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A status taken in XRUN has `delay` 0 and the last pointer update as its
+/// stamp, which looks like a fresh block with no delay. `observe` refuses
+/// it, so it is one counted loss and one gap, and the stream after it is
+/// exact.
+#[test]
+fn a_status_taken_during_an_xrun_is_one_loss_not_a_late_block() {
+    let mut failed = Vec::new();
+    for scenario in [
+        Scenario::new(0.0, Duration::from_secs(90)),
+        Scenario::new(0.0, Duration::from_secs(90)).bluebox(),
+    ] {
+        let report = simulate(scenario.with_step(Duration::from_secs(60), StepKind::XrunStatus));
+        let step = report.step.as_ref().unwrap();
+        let mut bad = commit_violations(&report);
+        if !step.detected() || report.capture_time_drops != 1 || report.gaps != 1 {
+            bad.push(format!("not one loss: {step:?}, drops {}, gaps {}", report.capture_time_drops, report.gaps));
+        }
+        if !bad.is_empty() {
+            failed.push(format!("period {}: {}", scenario.period, bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// snd-usb-audio holds frames between the wire and the pointer, so `delay`
+/// exceeds `avail` by about 8 ms even when the ring is nearly full. With a
+/// 5-period buffer and a 16 ms stall before the status the ring reaches 84%
+/// full and `delay` passes buffer + period, which a `delay <= buffer + period`
+/// check would have refused.
+#[test]
+fn driver_in_flight_delay_with_a_nearly_full_ring_is_accepted() {
+    let scenario = Scenario::new(0.0, Duration::from_secs(70))
+        .bluebox()
+        .with_buffer_periods(5)
+        .with_in_flight(Duration::from_millis(10))
+        .with_step(Duration::from_secs(60), StepKind::StallBeforeStatus(Duration::from_millis(16)));
+    assert_clean(scenario, &[coverage_violations, commit_violations, capture_bound_violations, map_violations]);
+    let steady = Scenario::new(100.0, Duration::from_secs(600)).with_in_flight(Duration::from_millis(8));
+    assert_clean(steady, &[coverage_violations, commit_violations, capture_bound_violations, map_violations]);
 }
