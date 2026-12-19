@@ -344,15 +344,14 @@ impl KjDispatcher {
                 target_ctx, after.as_ref(), content, source_ctx, source_model.clone(), drift_kind, author,
             )
         } else {
-            self.block_store().insert_drift_block_as(
+            self.block_store().insert_delivered_drift_as(
                 target_ctx,
-                None,
                 after.as_ref(),
                 content,
                 source_ctx,
                 source_model.clone(),
                 drift_kind,
-                Some(author),
+                author,
             )
         }
         .map_err(|e| format!("failed to insert drift block: {e}"))?;

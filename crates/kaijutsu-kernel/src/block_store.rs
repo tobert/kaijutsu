@@ -239,6 +239,11 @@ impl DocumentEntry {
         self.version.load(Ordering::SeqCst)
     }
 
+    /// Oplog position for the mutation held under this document's write guard.
+    fn next_accepted_seq(&self) -> u64 {
+        self.next_journal_seq.load(Ordering::SeqCst) + 1
+    }
+
     /// Increment version and record agent.
     fn touch(&self, principal_id: PrincipalId) {
         self.version.fetch_add(1, Ordering::SeqCst);
@@ -1174,7 +1179,7 @@ impl BlockStore {
             .map_err(|e| BlockStoreError::Serialization(e.to_string()))?;
         let payload_len = payload_bytes.len() as u64;
         let now = kaijutsu_types::now_millis() as i64;
-        let seq = entry.next_journal_seq.load(Ordering::SeqCst) + 1;
+        let seq = entry.next_accepted_seq();
         let count = entry.uncompacted_count.load(Ordering::SeqCst) + 1;
         let bytes = entry.uncompacted_bytes.load(Ordering::SeqCst) + payload_len;
         let stamp = now - entry.activity_stamped_at.load(Ordering::SeqCst) >= ACTIVITY_STAMP_INTERVAL_MS;
@@ -3666,7 +3671,25 @@ impl BlockStore {
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<BlockId> {
         self.insert_drift_block_inner(context_id, parent_id, after, content.into(), source_context,
-            source_model, drift_kind, principal_id, false)
+            source_model, drift_kind, principal_id, false, false)
+    }
+
+    /// Accept an addressed drift sent by a character, and record its delivery
+    /// before publishing the insert. Copied blocks and dead letters use the
+    /// ordinary insert path and never become correspondence here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_delivered_drift_as(
+        &self,
+        context_id: ContextId,
+        after: Option<&BlockId>,
+        content: impl Into<String>,
+        source_context: ContextId,
+        source_model: Option<String>,
+        drift_kind: kaijutsu_types::DriftKind,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<BlockId> {
+        self.insert_drift_block_inner(context_id, None, after, content.into(), source_context,
+            source_model, drift_kind, Some(principal_id), false, is_drift_correspondence(drift_kind))
     }
 
     /// Insert a drift block held for review: `Pending` and excluded in the
@@ -3685,7 +3708,7 @@ impl BlockStore {
         principal_id: PrincipalId,
     ) -> BlockStoreResult<BlockId> {
         self.insert_drift_block_inner(context_id, None, after, content.into(), source_context,
-            source_model, drift_kind, Some(principal_id), true)
+            source_model, drift_kind, Some(principal_id), true, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3700,8 +3723,10 @@ impl BlockStore {
         drift_kind: kaijutsu_types::DriftKind,
         principal_id: Option<PrincipalId>,
         held: bool,
+        record_delivery: bool,
     ) -> BlockStoreResult<BlockId> {
-        self.accept(context_id, |entry| {
+        let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
             let mut events = Vec::new();
             let after_id = after.cloned();
             let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
@@ -3736,8 +3761,11 @@ impl BlockStore {
                 source: OpSource::Local,
             });
 
-            Ok((ops, events, block_id))
-        })
+            Ok((ops, events, (block_id, entry.next_accepted_seq())))
+        }, |db, &(block, delivery_seq)| {
+            if record_delivery { db.record_drift_delivery(block, delivery_seq)?; }
+            Ok(())
+        }).map(|(block, _)| block)
     }
 
     /// Answer a held drift in one accepted change: a release makes it
@@ -3746,11 +3774,12 @@ impl BlockStore {
     /// released drift still `Pending` or a dismissed one included. Refuses
     /// a block that is not a held drift.
     pub fn settle_held_drift(&self, context_id: ContextId, block_id: &BlockId, release: bool) -> BlockStoreResult<()> {
-        self.accept(context_id, |entry| {
-            let held = entry.doc.get_block_snapshot(block_id).is_some_and(|b| b.is_held_drift());
-            if !held {
+        let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
+            let Some(held) = entry.doc.get_block_snapshot(block_id).filter(|b| b.is_held_drift()) else {
                 return Err(BlockStoreError::Validation(format!("block {} is not a held drift", block_id.to_key())));
-            }
+            };
+            let record_delivery = release && held.drift_kind.is_some_and(is_drift_correspondence);
             entry.doc.set_status(block_id, Status::Done)?;
             if release {
                 entry.doc.set_excluded(block_id, false)?;
@@ -3769,8 +3798,11 @@ impl BlockStore {
                     context_id, block_id: *block_id, excluded: false, version, source: OpSource::Local,
                 });
             }
-            Ok((ops, events, ()))
-        })
+            Ok((ops, events, record_delivery.then(|| entry.next_accepted_seq())))
+        }, |db, &delivery_seq| {
+            if let Some(delivery_seq) = delivery_seq { db.record_drift_delivery(*block_id, delivery_seq)?; }
+            Ok(())
+        }).map(|_| ())
     }
 
     /// Validate content and attach/update Error child blocks.
@@ -4098,6 +4130,10 @@ pub fn derive_context_live_status(statuses_in_order: &[Status]) -> Status {
             _ => Status::Pending,
         }
     }
+}
+
+fn is_drift_correspondence(kind: kaijutsu_types::DriftKind) -> bool {
+    matches!(kind, kaijutsu_types::DriftKind::Push | kaijutsu_types::DriftKind::Distill)
 }
 
 /// Snapshots for specific block IDs, in the order asked for; unknown IDs are
