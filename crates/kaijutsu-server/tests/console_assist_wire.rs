@@ -75,12 +75,13 @@ impl Rig {
         // so without this the pin check refuses it. Nothing here runs a subprocess.
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy").with_host_exec();
         // An agent's own shell asks at PreCall for a command the shipped gate does not cover.
-        common::allow_in_shipped_gate(&config, &["echo"]);
+        common::allow_in_shipped_gate(&config, &["echo", "kj context archive"]);
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let amy = kaijutsu_kernel::KernelDb::open(&db_path)
             .unwrap().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
         let bob = PrincipalId::new();
+        let scout = PrincipalId::new();
         // The ephemeral performer plays every ordinary context a test makes, so
         // its key is an agent's key for its own seat.
         let performer = kaijutsu_kernel::KernelDb::open(&db_path)
@@ -95,6 +96,10 @@ impl Rig {
             ("mcp", amy, KeyRole::SpecializedMcp),
             ("bob", bob, KeyRole::User),
             ("agent", performer, KeyRole::Unknown),
+            // A second key on the agent's character, for rotation.
+            ("agent2", performer, KeyRole::Unknown),
+            // A kohai agent, whose seat the kernel lets it create without `operator`.
+            ("scout", scout, KeyRole::Unknown),
         ] {
             let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
             let fingerprint = auth.add_key(principal, key.public_key(), Some(name)).unwrap();
@@ -115,6 +120,11 @@ impl Rig {
             db.insert_character(&CharacterRow {
                 rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: bob, name: "bob".into(), created_at: 0, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false,
+            }).unwrap();
+            db.insert_character(&CharacterRow {
+                rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: scout, name: "scout".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.insert_character(&CharacterRow {
@@ -1260,6 +1270,89 @@ mod input_authority {
         });
     }
 
+    /// The streaming `execute` door and the REPL door: each invocation takes the
+    /// shell door's rule (the owner's user key, or the connection's own seat), and
+    /// the refusal reads as a context that is not there.
+    mod streaming_and_repl_doors {
+        use super::*;
+
+        /// Join `ctx` as `who` and run on the streaming door.
+        async fn streaming(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<u64, RpcError> {
+            let key = rig.session(who).await;
+            key.join_context(ctx, who).await.expect("joining names a context, it does not run in it");
+            key.execute("echo through-the-stream").await
+        }
+
+        /// Attach as `who` and run on the REPL door.
+        async fn repl(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<String, RpcError> {
+            let key = rig.session(who).await;
+            let attached = key.repl_attach(ctx, who).await.expect("attaching runs nothing");
+            key.repl_exec(attached.repl_id, "echo through-the-repl").await.map(|reply| format!("{:?}", reply.entry))
+        }
+
+        #[test]
+        fn a_stranger_and_the_owners_non_user_keys_are_refused_on_both_doors() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let before = rig.state_of(ctx);
+                for who in ["bob", "unknown", "mcp"] {
+                    let said = said(streaming(&rig, who, ctx).await);
+                    assert!(said.contains("context not found"), "{who}: streaming: {said}");
+                    let refused = repl(&rig, who, ctx).await;
+                    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: repl: {refused:?}");
+                }
+                assert_eq!(rig.state_of(ctx), before);
+            });
+        }
+
+        #[test]
+        fn the_owners_user_key_runs_on_both_doors() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                streaming(&rig, "user", ctx).await.expect("the owner's user key runs a streaming command");
+                let entry = repl(&rig, "user", ctx).await.expect("the owner's user key runs the REPL");
+                assert!(entry.contains("through-the-repl"), "{entry}");
+            });
+        }
+
+        /// The seat is the shell door's second way in, so it is the doors' too.
+        #[test]
+        fn the_agents_own_seat_runs_on_both_doors() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "agent-seat").await;
+                streaming(&rig, "agent", ctx).await.expect("the agent's own seat runs a streaming command");
+                repl(&rig, "agent", ctx).await.expect("the agent's own seat runs the REPL");
+            });
+        }
+
+        /// The role is read on each invocation, not when the connection or the
+        /// REPL was opened.
+        #[test]
+        fn a_demotion_between_invocations_is_refused_on_both_doors() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let key = rig.session("user").await;
+                key.join_context(ctx, "user").await.unwrap();
+                let attached = key.repl_attach(ctx, "user").await.unwrap();
+                key.execute("echo first").await.expect("allowed before the demotion");
+                key.repl_exec(attached.repl_id, "echo first").await.expect("allowed before the demotion");
+                rig.set_role("user", KeyRole::Unknown);
+                let said = said(key.execute("echo second").await);
+                assert!(said.contains("context not found"), "{said}");
+                let refused = key.repl_exec(attached.repl_id, "echo second").await;
+                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{refused:?}");
+            });
+        }
+    }
+
     #[test]
     fn person_performed_console_draft_shell_branch_refuses_stranger() {
         run_local(|| async {
@@ -1603,8 +1696,19 @@ mod input_authority {
     mod execute_kj_gate {
         use super::*;
 
-        fn argv(words: &[&str]) -> Vec<String> {
+        pub(super) fn argv(words: &[&str]) -> Vec<String> {
             words.iter().map(|w| (*w).to_string()).collect()
+        }
+
+        /// The four verbs that make or end an agent's own seat, as a bridge sends
+        /// them. `archive` names `target`, or a context that does not exist.
+        pub(super) fn bootstrap_verbs(_rig: &Rig, target: Option<ContextId>) -> Vec<Vec<String>> {
+            vec![
+                argv(&["session", "attach", "--agent", "claude-code", "--session", "s1"]),
+                kaijutsu_client::context_create_argv("child", common::PERFORMER, None),
+                argv(&["character", "show", common::PERFORMER]),
+                kaijutsu_client::context_archive_argv(target.unwrap_or_else(ContextId::new)),
+            ]
         }
 
         fn label_of(rig: &Rig, ctx: ContextId) -> Option<String> {
@@ -1674,6 +1778,113 @@ mod input_authority {
                     }
                 }
                 assert_eq!(rig.state_of(ctx), before, "a quiet read left a block");
+            });
+        }
+
+        /// Stored objects are not presumed public: audio and other private media
+        /// live in the same store, and who may read a hash is a separate decision
+        /// that no verb has made. Until it is made, the CAS verbs take the gate.
+        #[test]
+        fn cas_reads_take_the_gate() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let hash = "0".repeat(32);
+                for who in ["unknown", "mcp", "bob", "agent"] {
+                    let key = rig.session(who).await;
+                    for words in [&["cas", "ls"][..], &["cas", "info", &hash][..], &["cas", "get", &hash][..]] {
+                        said(key.execute_kj_quiet(ctx, &argv(words)).await);
+                    }
+                }
+                for words in [&["cas", "ls"][..], &["cas", "info", &hash][..], &["cas", "get", &hash][..]] {
+                    let owner = amy.execute_kj_quiet(ctx, &argv(words)).await;
+                    assert!(owner.is_ok(), "the owner reads {words:?}: {owner:?}");
+                }
+            });
+        }
+
+        /// `kj <verb> --help` and `kj help <verb>` are the one read that needs no
+        /// authority: they name a verb and render its text, and run nothing.
+        #[test]
+        fn scoped_help_is_open_to_every_key_and_runs_nothing() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let label = label_of(&rig, ctx);
+                let before = rig.state_of(ctx);
+                let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
+                let target = ctx.to_hex();
+                for who in ["unknown", "mcp", "bob", "agent", "user"] {
+                    let key = rig.session(who).await;
+                    for words in [
+                        // A write verb, a destructive one and a creating one, asked for their help.
+                        argv(&["context", "rename", "taken", "--context", &target, "--help"]),
+                        argv(&["context", "archive", &target, "--confirm", "--help"]),
+                        argv(&["context", "create", "helped", "--name", "helped", "--help"]),
+                        argv(&["context", "create", "helped", "help"]),
+                        argv(&["drive", ".", "--prompt", "hijack", "--help"]),
+                        argv(&["cas", "ls", "--help"]),
+                        argv(&["help", "context"]),
+                        argv(&["help"]),
+                    ] {
+                        let said = key.execute_kj_quiet(ctx, &words).await;
+                        let said = said.unwrap_or_else(|e| panic!("{who} {words:?}: help was refused: {e}"));
+                        assert_eq!(said.exit_code, 0, "{who} {words:?}: {}{}", said.stdout, said.stderr);
+                        assert!(!said.stdout.trim().is_empty() || !said.stderr.trim().is_empty(), "{who} {words:?}: no help text");
+                    }
+                }
+                assert_eq!(label_of(&rig, ctx), label, "help renamed the context");
+                assert_eq!(rig.state_of(ctx), before, "help left a block or a turn");
+                assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), contexts, "help made or archived a context");
+                assert!(!rig.kernel.kernel_db.lock().get_context(ctx).unwrap().unwrap().is_archived(), "help archived the context");
+                assert!(rig.kernel.kernel_db.lock().list_pending_asks().unwrap().is_empty(), "help raised an ask");
+            });
+        }
+
+        /// Every top-level verb answers `--help` with its own text rather than running.
+        #[test]
+        fn every_verb_renders_its_help_for_any_key() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let key = rig.session("unknown").await;
+                let before = rig.state_of(ctx);
+                let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
+                let asks = rig.kernel.kernel_db.lock().list_pending_asks().unwrap().len();
+                let verbs: Vec<String> = kaijutsu_kernel::kj::kj_command().get_subcommands().map(|verb| verb.get_name().to_string()).collect();
+                assert!(verbs.len() > 20, "the verb list is read from the real command tree: {verbs:?}");
+                let mut not_help = Vec::new();
+                for verb in &verbs {
+                    let said = key.execute_kj_quiet(ctx, &argv(&[verb, "--help"])).await
+                        .unwrap_or_else(|e| panic!("kj {verb} --help was refused: {e}"));
+                    if said.exit_code != 0 || !said.stdout.contains("Usage") {
+                        not_help.push(format!("{verb}: exit {} {}{}", said.exit_code, said.stdout.lines().next().unwrap_or(""), said.stderr));
+                    }
+                }
+                assert!(not_help.is_empty(), "verbs whose --help did not render usage: {not_help:#?}");
+                assert_eq!(rig.state_of(ctx), before, "help left a block or a turn");
+                assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), contexts);
+                assert_eq!(rig.kernel.kernel_db.lock().list_pending_asks().unwrap().len(), asks, "help raised an ask");
+            });
+        }
+
+        /// A help request does not widen what comes with it: a flag value that
+        /// spells `help`, and a verb that merely follows a help-like word, still run
+        /// as the commands they are, and take the gate.
+        #[test]
+        fn a_value_spelled_help_is_not_a_help_request() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
+                let key = rig.session("unknown").await;
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "x", "--name", "help"])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "rename", "help", "--context", &ctx.to_hex()])).await);
+                assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), contexts);
             });
         }
 
@@ -1839,20 +2050,248 @@ mod input_authority {
             });
         }
 
-        /// HELD: an agent that is not the person's user key and does not yet perform a seat
-        /// cannot run `session attach` or `context create` from the person's console,
-        /// because no independently authenticated record ties the agent to that person.
-        /// This pins the break; it is not the wanted end state.
+        /// An agent key nobody enrolled cannot make or end its own seat from the
+        /// person's root console: nothing records that the person it names is the one
+        /// it works for. Enrollment is the operator's deliberate act.
         #[test]
-        fn held_bootstrap_from_the_root_console_is_refused() {
+        fn an_unenrolled_key_is_refused_every_bootstrap_verb() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let agent = rig.session("agent").await;
                 let before = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
-                said(agent.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "claude-code", "--session", "s1"])).await);
-                said(agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_create_argv("child", common::PERFORMER, None)).await);
-                said(agent.execute_kj_quiet(rig.console, &argv(&["session", "show", "s1"])).await);
+                for words in bootstrap_verbs(&rig, None) {
+                    said(agent.execute_kj_quiet(rig.console, &words).await);
+                }
                 assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), before, "the agent made a context");
+            });
+        }
+    }
+
+    /// An enrolled agent key may make and end its own seat under its owner's root
+    /// console, and run nothing else there.
+    mod seat_bootstrap {
+        use super::*;
+        use super::execute_kj_gate::{argv, bootstrap_verbs};
+
+        impl Rig {
+            /// The operator's act: enroll `who`'s key to `owner`.
+            fn enroll(&self, who: &'static str, owner: PrincipalId) {
+                self.auth().enroll_agent_key(&self.fingerprints[who], owner).expect("enroll the key");
+            }
+
+            /// A second person with their own root console.
+            fn second_person(&self, name: &str) -> (PrincipalId, ContextId) {
+                let db = self.kernel.kernel_db.lock();
+                let person = PrincipalId::new();
+                db.insert_character(&CharacterRow {
+                    rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                    principal_id: person, name: name.into(), created_at: 0, retired_at: None,
+                    handoff_ctx: None, root_ctx: None, root: true,
+                }).unwrap();
+                let workspace = db.get_or_create_default_workspace(person).unwrap();
+                let console = ContextId::new();
+                db.insert_context_with_document(
+                    &ContextRow {
+                        context_id: console, label: Some(format!("{name}-console")), system_prompt: None,
+                        context_state: ContextState::Live, created_at: now_millis() as i64,
+                        created_by: person, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
+                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                        demoted_at: None, paused_at: None, origin_host: None, performer: None,
+                        senpai_ctx: None, persona: None, board_id: None,
+                    },
+                    workspace,
+                ).unwrap();
+                db.write_context_character(console, person, None, None).unwrap();
+                db.set_character_root_ctx(person, Some(console)).unwrap();
+                (person, console)
+            }
+        }
+
+        fn context_count(rig: &Rig) -> usize {
+            rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len()
+        }
+
+        /// The context a successful create or attach reported.
+        fn made(result: kaijutsu_client::rpc::KjExecutionResult) -> ContextId {
+            assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
+            let id = result.data.as_ref().and_then(|data| data["context_id"].as_str()).expect("a context id");
+            ContextId::parse(id).unwrap()
+        }
+
+        #[test]
+        fn the_enrolled_key_makes_and_ends_its_own_seat_from_the_console() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                rig.enroll("scout", rig.amy);
+                let amy = rig.session("user").await;
+                let agent = rig.session("agent").await;
+                let scout = rig.session("scout").await;
+                let sheet = agent.execute_kj_quiet(rig.console, &argv(&["character", "show", common::PERFORMER])).await.expect("character show");
+                assert_eq!(sheet.exit_code, 0, "{}{}", sheet.stdout, sheet.stderr);
+                // A model's create in the person's console is held for her, as it always was:
+                // the enrollment got it past the caller gate, to the kernel's own.
+                let contexts = context_count(&rig);
+                match agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_create_argv("child", common::PERFORMER, None)).await {
+                    Err(RpcError::Refused(refusal)) => assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::Pending, "{refusal:?}"),
+                    other => panic!("the create is held for its reviewer: {other:?}"),
+                }
+                assert_eq!(context_count(&rig), contexts, "a held create made nothing");
+                let attached = made(scout.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "claude-code", "--session", "s1"])).await.expect("session attach"));
+                let scout_principal = rig.auth().role_for(&rig.fingerprints["scout"]).unwrap().unwrap().0;
+                assert_eq!(rig.kernel.kernel_db.lock().get_context(attached).unwrap().unwrap().performer, Some(scout_principal), "the new seat is the agent's own");
+                // Ending a seat runs from its parent: the console.
+                let ordinary = rig.ordinary(&amy, "an-ordinary-seat").await;
+                let result = scout.execute_kj_quiet(rig.console, &kaijutsu_client::context_archive_argv(attached)).await.expect("archive its own seat");
+                assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
+                assert!(rig.kernel.kernel_db.lock().get_context(attached).unwrap().unwrap().is_archived());
+                for ended in [ordinary] {
+                    let result = agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_archive_argv(ended)).await.expect("archive its own seat");
+                    assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
+                    assert!(rig.kernel.kernel_db.lock().get_context(ended).unwrap().unwrap().is_archived());
+                }
+            });
+        }
+
+        /// Everything else from the console stays refused: the enrollment is one
+        /// narrow grant, not the owner's authority, not a user key, not a shell.
+        #[test]
+        fn the_enrolled_key_can_do_nothing_else_from_the_console() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                let amy = rig.session("user").await;
+                let someone_elses = rig.ordinary(&amy, "not-the-agents").await;
+                let other = other_character(&rig);
+                rig.kernel.kernel_db.lock().assign_test_review_recasting(someone_elses, Some(other), None).unwrap();
+                let agent = rig.session("agent").await;
+                let own = rig.ordinary(&amy, "the-agents-own").await;
+                let contexts = context_count(&rig);
+                let before = rig.state_of(rig.console);
+                for words in [
+                    // Another character's seat, another parent, another loadout.
+                    kaijutsu_client::context_create_argv("theirs", &format!("other-{}", other.short()), None),
+                    argv(&["context", "create", common::PERFORMER, "--name", "x", "--senpai", &someone_elses.to_hex()]),
+                    argv(&["context", "create", common::PERFORMER, "--name", "x", "--parent", &someone_elses.to_hex()]),
+                    argv(&["context", "create", common::PERFORMER, "--name=x"]),
+                    argv(&["session", "attach", "--agent", "a", "--session", "s", "--character", "amy"]),
+                    argv(&["session", "attach", "--agent", "a", "--session", "s", "--subagent", "sub"]),
+                    argv(&["session", "attach", "--agent", "a", "--session", "s", "--agent", "b"]),
+                    argv(&["character", "show", "amy"]),
+                    // Ending a seat that is not its own, the console, or the owner's other contexts.
+                    kaijutsu_client::context_archive_argv(someone_elses),
+                    kaijutsu_client::context_archive_argv(rig.console),
+                    argv(&["context", "archive", &own.to_hex()]),
+                    // The rest of kj from the console.
+                    argv(&["context", "rename", "taken", "--context", &own.to_hex()]),
+                    argv(&["drift", "push", &own.to_hex(), "hello"]),
+                    argv(&["session", "list", "--cwd", "x"]),
+                    argv(&["session", "show", "--agent", "x"]),
+                    argv(&["tool", "list"]),
+                    argv(&["ledger", "list"]),
+                ] {
+                    said(agent.execute_kj_quiet(rig.console, &words).await);
+                    said(agent.execute_kj(rig.console, &words).await);
+                }
+                assert_eq!(context_count(&rig), contexts, "a refused verb made or removed a context");
+                assert!(!rig.kernel.kernel_db.lock().get_context(own).unwrap().unwrap().is_archived());
+                assert!(!rig.kernel.kernel_db.lock().get_context(someone_elses).unwrap().unwrap().is_archived());
+                // And no other door: the console is a person's, and a key is not their hands.
+                said(agent.shell_execute("echo mine", rig.console, false).await);
+                assert!(agent.edit_input(rig.console, 0, "typed", 0).await.is_err());
+                assert!(agent.submit_input(rig.console, false).await.is_err());
+                assert!(agent.prompt("hello", rig.console).await.is_err());
+                let authored = agent.author_block(&kaijutsu_client::AuthorBlock::text(rig.console, agent_principal(&rig), Role::User, "as me")).await;
+                assert!(authored.is_err(), "authoring into the person's console");
+                assert_eq!(rig.state_of(rig.console), before, "the console was touched");
+            });
+        }
+
+        /// The destination must be the enrolling owner's own root console.
+        #[test]
+        fn another_persons_console_or_a_non_console_is_refused() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                let (_, carol_console) = rig.second_person("carol");
+                let amy = rig.session("user").await;
+                let someone_elses = rig.ordinary(&amy, "not-the-agents").await;
+                let other = other_character(&rig);
+                rig.kernel.kernel_db.lock().assign_test_review_recasting(someone_elses, Some(other), None).unwrap();
+                let agent = rig.session("agent").await;
+                let contexts = context_count(&rig);
+                for destination in [carol_console, someone_elses] {
+                    for words in bootstrap_verbs(&rig, Some(destination)) {
+                        said(agent.execute_kj_quiet(destination, &words).await);
+                    }
+                }
+                assert_eq!(context_count(&rig), contexts, "a bootstrap ran under the wrong parent");
+            });
+        }
+
+        /// An enrollment names its owner: a key enrolled to carol bootstraps under
+        /// carol's console and not amy's.
+        #[test]
+        fn the_enrollment_names_which_persons_console() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let (carol, carol_console) = rig.second_person("carol");
+                rig.enroll("agent", carol);
+                let agent = rig.session("agent").await;
+                for words in bootstrap_verbs(&rig, None) {
+                    said(agent.execute_kj_quiet(rig.console, &words).await);
+                }
+                // Past the caller's gate: the kernel then finds carol's fixture console has no
+                // block document, which is not the gate's "context not found".
+                let past = said(agent.execute_kj_quiet(carol_console, &argv(&["character", "show", common::PERFORMER])).await);
+                assert!(past.contains("not materialized"), "the gate let the call through: {past}");
+            });
+        }
+
+        /// Revocation fails closed on the next call of a session already open.
+        #[test]
+        fn revocation_is_refused_on_the_next_call() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                let agent = rig.session("agent").await;
+                let show = argv(&["character", "show", common::PERFORMER]);
+                assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
+                assert!(rig.auth().revoke_agent_key(&rig.fingerprints["agent"]).unwrap());
+                said(agent.execute_kj_quiet(rig.console, &show).await);
+                said(agent.execute_kj_quiet(rig.console, &kaijutsu_client::context_create_argv("late", common::PERFORMER, None)).await);
+            });
+        }
+
+        /// Rotation: enroll the new key, revoke the old; each acts only while enrolled.
+        #[test]
+        fn rotation_moves_the_grant_to_the_new_key() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                let (old, new) = (rig.session("agent").await, rig.session("agent2").await);
+                let show = argv(&["character", "show", common::PERFORMER]);
+                said(new.execute_kj_quiet(rig.console, &show).await);
+                rig.enroll("agent2", rig.amy);
+                assert_eq!(new.execute_kj_quiet(rig.console, &show).await.expect("new key").exit_code, 0);
+                assert_eq!(old.execute_kj_quiet(rig.console, &show).await.expect("old key, not yet revoked").exit_code, 0);
+                assert!(rig.auth().revoke_agent_key(&rig.fingerprints["agent"]).unwrap());
+                said(old.execute_kj_quiet(rig.console, &show).await);
+                assert_eq!(new.execute_kj_quiet(rig.console, &show).await.expect("new key").exit_code, 0);
+            });
+        }
+
+        /// A key moved to another character is no longer the enrolled agent.
+        #[test]
+        fn a_rebound_key_is_no_longer_enrolled() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.amy);
+                let agent = rig.session("agent").await;
+                let show = argv(&["character", "show", common::PERFORMER]);
+                assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
+                rig.auth().rebind_key_with_role(rig.bob_principal(), rig.keys["agent"].public_key(), Some("moved"), KeyRole::Unknown).unwrap();
+                said(agent.execute_kj_quiet(rig.console, &show).await);
             });
         }
     }
@@ -1980,6 +2419,74 @@ mod input_authority {
                 assert!(said.as_ref().map_or(true, |r| r.exit_code != 0), "{said:?}");
                 assert_ne!(status(&rig, &asks[0]), "allowed");
             });
+        }
+
+        /// The offline `kj` is same-uid host administration, which is a different
+        /// fact from a verified `user` key. It acts as the root it names, and no
+        /// path that asks for a key holder counts it as one.
+        #[test]
+        fn the_offline_caller_is_host_admin_and_not_a_user_key() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let caller = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("amy"), None).expect("resolve the offline caller");
+                let kernel = &rig.kernel.kernel;
+                assert!(kernel.session_is_host_admin(caller.inv.session_id), "the offline session is host admin");
+                assert!(!kernel.session_holds_user_key(caller.inv.session_id), "host admin is not a user key");
+                // A session nobody registered, a model's turn or an rc script, is neither.
+                let other = kaijutsu_types::SessionId::new();
+                assert!(!kernel.session_is_host_admin(other) && !kernel.session_holds_user_key(other) && !kernel.session_acts_as_owner(other));
+                // A user-key session is not host admin.
+                kernel.register_session_user_key(other, std::sync::Arc::new(|| true));
+                assert!(kernel.session_holds_user_key(other) && !kernel.session_is_host_admin(other));
+            });
+        }
+
+        /// The one thing host administration is for here: deciding an ask offline,
+        /// as the same-uid operator who could edit the database could. A session with
+        /// neither fact still cannot.
+        #[test]
+        fn host_admin_decides_a_held_drift_and_a_bare_session_cannot() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let (asks, _) = held(&rig, &owner, 2).await;
+                let bare = kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(rig.amy, Some(rig.console), kaijutsu_types::SessionId::new()));
+                let refused = rig.kernel.kj_dispatcher.dispatch(&argv(&["ledger", "allow", &asks[0]]), &bare).await;
+                assert!(matches!(refused, kaijutsu_kernel::KjResult::Err(_)), "{refused:?}");
+                assert_eq!(status(&rig, &asks[0]), "pending");
+                let admin = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("amy"), None).unwrap();
+                let decided = rig.kernel.kj_dispatcher.dispatch(&argv(&["ledger", "allow", &asks[1]]), &admin).await;
+                assert!(matches!(decided, kaijutsu_kernel::KjResult::Ok { .. }), "{decided:?}");
+                assert_eq!(status(&rig, &asks[1]), "allowed");
+            });
+        }
+
+        /// A connection can never become host admin: the registration is made only
+        /// by the offline command. The kernel's only other mention is its definition.
+        #[test]
+        fn only_the_offline_command_registers_host_admin() {
+            fn mentions(dir: &std::path::Path, found: &mut Vec<String>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        mentions(&path, found);
+                    } else if path.extension().is_some_and(|ext| ext == "rs")
+                        && std::fs::read_to_string(&path).unwrap().contains("register_host_admin_session(")
+                    {
+                        found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            let mut found = Vec::new();
+            for krate in std::fs::read_dir(&root).unwrap() {
+                let src = krate.unwrap().path().join("src");
+                if src.is_dir() && !src.ends_with("kaijutsu-server/src/../tests") {
+                    mentions(&src, &mut found);
+                }
+            }
+            found.sort();
+            assert_eq!(found, ["kernel.rs", "offline.rs"], "a connection path registers host admin");
         }
 
         #[test]

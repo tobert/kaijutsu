@@ -8,6 +8,7 @@
 //! whose principal no longer matches the connection all refuse.
 
 use kaijutsu_kernel::Kernel;
+use kaijutsu_kernel::kj::effect::SeatBootstrap;
 use kaijutsu_kernel::kernel_db::{ConsoleRefusal, ProposalRunState};
 use kaijutsu_kernel::runtime::console_assist::{
     AssistState, DecideError, DecideReceipt, HumanOrigin, InputRefusal, OwnerUserKey, ProposalOp, ReadAs, ReadRefusal, ResultKind,
@@ -56,6 +57,21 @@ impl Reader {
             Err(error) => {
                 log::error!("console assist: could not read the key role, refusing: {error}");
                 Err(Refusal::NotUserKey)
+            }
+        }
+    }
+
+    /// The person this connection's key is enrolled to work for, as of this call:
+    /// the key has a live enrollment, is still bound to this connection's
+    /// character, and the keyring is readable. Nothing is cached, so a
+    /// revocation, a removal or a rebind shows on the next question.
+    pub(crate) fn enrolled_owner(&self) -> Option<PrincipalId> {
+        let (fingerprint, keyring) = (self.fingerprint.as_deref()?, self.keyring.as_ref()?);
+        match keyring.lock().enrolled_owner(fingerprint, self.principal) {
+            Ok(owner) => owner,
+            Err(error) => {
+                log::error!("seat bootstrap: could not read the enrollment, refusing: {error}");
+                None
             }
         }
     }
@@ -121,6 +137,41 @@ pub(crate) fn gate_input(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId
 /// own capability, gate and approval checks still run after this.
 pub(crate) fn gate_shell(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId) -> Result<(), InputRefusal> {
     gate_input(conn, kernel, ctx).or_else(|_| kernel.own_seat(ctx, conn.principal).map(|_| ()))
+}
+
+/// Gate the verbs that make or end an agent's own seat, for an agent key an
+/// operator enrolled to work for a person: the connection's key has a live
+/// enrollment naming that person, `ctx` is that person's root console, and
+/// `argv` is one of [`seat_bootstrap`]'s verbs about the caller's own
+/// character. Ending a seat also needs the target to be the caller's own seat
+/// under that person. This grants no role, no root authority and nothing a
+/// shell, a draft, a prompt or a block author needs; the kernel's own
+/// capability, gate and approval checks still run after it. Every check is read
+/// again on each call, and every failure is the same refusal.
+pub(crate) fn gate_seat_bootstrap(
+    conn: &ConnectionState, kernel: &Kernel, ctx: ContextId, argv: &[String],
+) -> Result<(), InputRefusal> {
+    let owner = Reader::of(conn).enrolled_owner().ok_or(InputRefusal)?;
+    let own_character = {
+        let db = kernel.kernel_db().lock();
+        let agent = db.get_character(conn.principal).ok().flatten().filter(|row| !row.root && row.retired_at.is_none()).ok_or(InputRefusal)?;
+        let person = db.get_character(owner).ok().flatten().filter(|row| row.root && row.retired_at.is_none()).ok_or(InputRefusal)?;
+        if db.root_console(person.principal_id).ok().flatten() != Some(ctx) {
+            return Err(InputRefusal);
+        }
+        agent.name
+    };
+    match kaijutsu_kernel::kj::effect::seat_bootstrap(argv, &own_character).ok_or(InputRefusal)? {
+        SeatBootstrap::SessionAttach | SeatBootstrap::ContextCreate | SeatBootstrap::CharacterShow | SeatBootstrap::SessionRead => Ok(()),
+        SeatBootstrap::ContextArchive { target } => {
+            let target = ContextId::parse(&target).map_err(|_| InputRefusal)?;
+            kernel.own_seat(target, conn.principal)?;
+            match kernel.kernel_db().lock().live_lineage_root(target) {
+                Ok(Some(root)) if root == owner => Ok(()),
+                _ => Err(InputRefusal),
+            }
+        }
+    }
 }
 
 /// Gate an `authorBlock` that names a session identity as the author, which a

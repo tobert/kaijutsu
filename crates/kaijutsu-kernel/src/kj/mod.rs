@@ -932,17 +932,27 @@ impl KjDispatcher {
             Ok(Some(_)) => {}
             _ => return false,
         }
+        // An agent key enrolled to the person whose root console this is spends
+        // that console's loadout, so it can make and end its own seat there. The
+        // caller gate lets such a key run nothing else in the console.
+        if let Some(owner) = self.kernel().session_enrolled_owner(caller.inv.session_id) {
+            let console = self.kernel_db().lock().root_console(owner);
+            if matches!(console, Ok(Some(console)) if console == ctx) {
+                return true;
+            }
+        }
         self.owns_with_user_key(caller, ctx)
     }
 
     /// Whether `ctx`'s live lineage root is the caller's principal, on a session
-    /// whose key is a verified `user` key now: the person's own hands.
+    /// whose key is a verified `user` key now, or the host's own offline `kj`:
+    /// the person's own hands.
     pub(crate) fn owns_with_user_key(&self, caller: &KjCaller, ctx: ContextId) -> bool {
         let owned = matches!(
             self.kernel_db().lock().live_lineage_root(ctx),
             Ok(Some(root)) if root == caller.inv.principal_id
         );
-        owned && self.kernel().session_holds_user_key(caller.inv.session_id)
+        owned && self.kernel().session_acts_as_owner(caller.inv.session_id)
     }
 
     /// Whether `ctx` has a non-empty binding row (DB fault returns `Err`).

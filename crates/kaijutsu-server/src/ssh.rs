@@ -877,7 +877,9 @@ async fn run_rpc(
     // The kernel asks this session's key role when a held drift is answered, so
     // a `kj ledger` run through any door here needs the user key as `decideAsk` does.
     let key_reader = crate::console_assist_wire::Reader::of(&connection.borrow());
+    let enrollment_reader = key_reader.clone();
     registry.kernel.kernel.register_session_user_key(session_id, Arc::new(move || key_reader.is_user_key()));
+    registry.kernel.kernel.register_session_enrollment(session_id, Arc::new(move || enrollment_reader.enrolled_owner()));
     let _forget = ForgetSessionKey { kernel: registry.kernel.kernel.clone(), session: session_id };
     // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();

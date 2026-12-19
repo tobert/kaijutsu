@@ -29,6 +29,32 @@ pub fn run_local<F: std::future::Future<Output = ()>>(f: F) {
     rt.block_on(local.run_until(f));
 }
 
+thread_local! {
+    /// The person's own `user` key for the server this test started, and its address.
+    static OWNER_KEY: std::cell::RefCell<Option<KeySource>> = const { std::cell::RefCell::new(None) };
+    static SERVER_ADDR: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
+}
+
+/// A connection as the person, for the steps of a test that observe or act as
+/// her: the bridge's key is an enrolled agent's, which may start and end its own
+/// seat and read and write nothing else in her console.
+pub async fn as_owner() -> kaijutsu_client::ActorHandle {
+    let key = OWNER_KEY.with(|slot| slot.borrow().clone()).expect("seed_mcp_character ran for this test");
+    let addr = SERVER_ADDR.with(std::cell::Cell::get).expect("a bridge connected to the server");
+    let actor = kaijutsu_client::spawn_actor(SshConfig {
+        host: addr.ip().to_string(), port: addr.port(), username: "owner".to_string(),
+        key_source: key, host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+    }, None, "mcp-e2e-owner".into(), false);
+    for _ in 0..500 {
+        match actor.whoami().await {
+            Ok(_) => return actor,
+            Err(kaijutsu_client::CallError::NotReady(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => panic!("owner connection failed: {error}"),
+        }
+    }
+    panic!("the owner's connection never became ready");
+}
+
 /// Seed the character an MCP session plays into the ephemeral kernel.db.
 ///
 /// The config's key is rebound to that character, as a deployed bridge's own
@@ -39,12 +65,24 @@ pub fn seed_mcp_character(config: &SshServerConfig) {
     // The bridge is an ordinary character now, not the root, so the `kj` verbs
     // these tests run through it, which a root runs unasked, are allowed in the gate.
     allow_in_shipped_gate(config, &["kj context archive", "kj drift push"]);
-    kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().expect("an ephemeral config has an auth db"))
-        .expect("open the ephemeral auth.db")
+    let auth = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().expect("an ephemeral config has an auth db"))
+        .expect("open the ephemeral auth.db");
+    let fingerprint = auth
         .rebind_key_with_role(principal, config.root_key().public_key(), Some("mcp session"), kaijutsu_server::KeyRole::Unknown)
         .expect("bind the bridge's key to the character it plays");
-    KernelDb::open(config.data_dir.as_ref().expect("an ephemeral config has a data dir").join("kernel.db"))
-        .expect("open the ephemeral kernel.db")
+    let kernel_db = KernelDb::open(config.data_dir.as_ref().expect("an ephemeral config has a data dir").join("kernel.db"))
+        .expect("open the ephemeral kernel.db");
+    // The operator's deliberate act, as `kaijutsu-server enroll-agent-key` does it: this
+    // bridge key works for the person whose root console it binds its sessions under.
+    let owner = kernel_db.list_characters(false).expect("list the characters").into_iter()
+        .find(|row| row.root).expect("an ephemeral kernel has a root character").principal_id;
+    auth.enroll_agent_key(&fingerprint, owner).expect("enroll the bridge's key to the person it works for");
+    // The person's own key, so a test can observe and act as her, which the bridge's key may not.
+    let owner_key = SshServerConfig::ephemeral(0).root_key();
+    auth.add_key_with_role(owner, owner_key.public_key(), Some("owner"), kaijutsu_server::KeyRole::User)
+        .expect("bind the person's own key");
+    OWNER_KEY.with(|slot| *slot.borrow_mut() = Some(KeySource::InMemory(owner_key)));
+    kernel_db
         .insert_character(&CharacterRow {
             rc_dir: Some("mcp".into()),
             console_ctx: None,
@@ -94,6 +132,7 @@ pub fn connect_mcp(server: &Server, session_id: Option<&str>) -> KaijutsuMcp {
 }
 
 pub fn connect_with(addr: SocketAddr, key_source: KeySource, session_id: Option<&str>, character: Option<&str>) -> KaijutsuMcp {
+    SERVER_ADDR.with(|slot| slot.set(Some(addr)));
     let config = SshConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -238,11 +277,11 @@ pub async fn mirrored(mcp: &KaijutsuMcp, ctx: ContextId, author: PrincipalId) ->
 
 /// The sessions the kernel has bound, as `kj session list` reports them.
 pub async fn bound_sessions(mcp: &KaijutsuMcp) -> serde_json::Value {
-    let remote = remote(mcp);
-    let contexts = remote.actor.list_contexts().await.expect("list contexts");
+    let _ = mcp;
+    let owner = as_owner().await;
+    let contexts = owner.list_contexts().await.expect("list contexts");
     let root = kaijutsu_client::choose_parent(None, &contexts).expect("one root console");
-    let result = remote
-        .actor
+    let result = owner
         .execute_kj_quiet(root.context_id, ["session", "list"].map(String::from).to_vec())
         .await
         .expect("kj session list");

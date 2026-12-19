@@ -6,6 +6,10 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Release blockers
+
+- **Who may read a CAS object is undecided.** `kj cas ls|info|get` is no longer a quiet read: a caller who does not own or perform the named context is refused like a shell, because stored objects include private media (audio). Until reads have an authority of their own, a bridge or a polling client cannot list or fetch objects from a context it does not hold. Decide the rule (by object, by the block or context that references it, or by owner) before release.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and

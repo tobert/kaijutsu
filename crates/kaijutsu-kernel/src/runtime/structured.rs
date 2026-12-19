@@ -57,6 +57,26 @@ pub async fn execute_kj(
     }
 }
 
+/// Answer `kj help` or `kj <verb> --help` (see [`crate::kj::effect::is_help_request`]):
+/// the text only. A verb's help is rendered from the parser alone, so no handler
+/// is reachable; the dispatcher's own `help` is the unfiltered text, asked of no
+/// context. It consults no loadout and no capability, raises no approval ask,
+/// writes no receipt and starts no task, whatever context the caller names.
+pub async fn help_kj(kernel: &Arc<Kernel>, argv: &[String]) -> Result<ExecutedKj, String> {
+    let text = match crate::kj::effect::render_help(argv) {
+        Some(text) => text,
+        None if crate::kj::effect::is_help_request(argv) => {
+            let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("kj dispatcher is not registered")?;
+            let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(
+                kaijutsu_types::PrincipalId::system(), None, kaijutsu_types::SessionId::new(),
+            ));
+            dispatcher.dispatch(&["help".to_string()], &caller).await.message().to_string()
+        }
+        None => return Err("not a help request".into()),
+    };
+    Ok(ExecutedKj { exit_code: 0, stdout: text, stderr: String::new(), command_block_id: None, latch: None, data: None })
+}
+
 async fn run_kj(
     kernel: &Arc<Kernel>, admission: super::admission::ContextAdmission, identity: ShellIdentity, argv: &[String], quiet: bool,
     notices: tokio::sync::mpsc::UnboundedSender<Refusal>, stop: CancellationToken,

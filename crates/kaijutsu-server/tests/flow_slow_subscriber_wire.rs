@@ -155,7 +155,9 @@ fn a_client_that_cannot_keep_up_is_told_and_disconnected() {
             .join_context(context_id, "flow-slow-subscriber-burst")
             .await
             .expect("join_context");
-        let principal = kaijutsu_types::PrincipalId::for_agent_session("flow-slow-subscriber-burst");
+        // Author as the driver's own principal: an agent-session author may write
+        // only into its own seat, and this test is about flow control, not mirrors.
+        let principal = driver.whoami().await.expect("whoami").principal_id;
         // Materialize the owned `AuthorBlock`s first so they outlive the
         // futures borrowing them across the batched `join_all` below —
         // building each `AuthorBlock` inline inside the future expression

@@ -240,6 +240,8 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
 /// The reads a caller who does not hold the named context may run quietly.
 /// An allow-list, audited verb by verb: each one writes nothing and consults
 /// no capability, loadout or senpai relation of the context the call names.
+/// `cas` is not on it: stored objects include private media, and who may read
+/// one is not decided.
 /// Everything else, including every read that lazily persists (`tool list`,
 /// `swap list`, `diff`, `roster list`, `binding show`, `context info`, `wait`,
 /// `board topics|recent|search`) or reads that context's authority (`system`,
@@ -253,7 +255,6 @@ const QUIET_READS: &[(&str, &[&str])] = &[
     ("context", &["list", "current", "log", "turns", "prompt"]),
     ("ctx", &["list", "current", "log", "turns", "prompt"]),
     ("block", &["list", "inspect", "count", "read", "render", "history", "diff", "cat", "original"]),
-    ("cas", &["ls", "info", "get"]),
     ("cache", &["list"]),
     ("watch", &["list", "show"]),
     ("search", &[]),
@@ -262,14 +263,48 @@ const QUIET_READS: &[(&str, &[&str])] = &[
     ("board", &["list", "read", "notes"]),
 ];
 
-/// Whether `argv` is a read that needs nothing from the invocation context's
-/// own authority, so a caller who does not hold that context may still run it
-/// quietly: it declares [`Effect::Read`] (an argv that does not parse is not a
-/// read) and is on the [`QUIET_READS`] allow-list.
+/// Whether `argv` only asks for help: the dispatcher's own `help` text, which
+/// names no work, or a verb's own `--help` / `-h` / trailing `help`, which the
+/// verb's parser answers before any handler runs. The test is the same parse
+/// the verbs use ([`super::parse::normalize_trailing_help`], then clap), so an
+/// argv that the parser would not stop at is not a help request: a value that
+/// spells `help` (`--name help`) runs as the command it is.
+pub fn is_help_request(argv: &[String]) -> bool {
+    // The dispatcher answers these before it looks at any verb, ignoring the rest.
+    if argv.first().is_some_and(|word| matches!(word.as_str(), "help" | "--help" | "-h")) {
+        return true;
+    }
+    let mut argv = super::parse::normalize_trailing_help(argv);
+    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
+    matches!(
+        cached_kj_args_command().try_get_matches_from(argv),
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp
+    )
+}
+
+/// The help text a help request ([`is_help_request`]) asks for, rendered from
+/// the parser alone: no dispatcher, no handler, no context. `None` for an argv
+/// that is not a help request, and for the dispatcher's own `help`, which is
+/// the dispatcher's text to render.
+pub fn render_help(argv: &[String]) -> Option<String> {
+    if argv.first().is_some_and(|word| matches!(word.as_str(), "help" | "--help" | "-h")) {
+        return None;
+    }
+    let mut argv = super::parse::normalize_trailing_help(argv);
+    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
+    match cached_kj_args_command().try_get_matches_from(argv) {
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => Some(error.render().to_string()),
+        _ => None,
+    }
+}
+
+/// Whether `argv` needs nothing from the invocation context's own authority,
+/// so a caller who does not hold that context may still run it quietly: a
+/// help request ([`is_help_request`]), or a verb that declares
+/// [`Effect::Read`] (an argv that does not parse is not a read) and is on the
+/// [`QUIET_READS`] allow-list.
 pub fn needs_no_context_authority(argv: &[String]) -> bool {
-    // The bare help text is the dispatcher's own and is not a verb, so it does
-    // not classify; it shows what a loadout exposes and changes nothing.
-    if argv.len() == 1 && argv[0] == "help" {
+    if is_help_request(argv) {
         return true;
     }
     if !matches!(classify(argv), Ok(Effect::Read)) {
@@ -282,6 +317,77 @@ pub fn needs_no_context_authority(argv: &[String]) -> bool {
     QUIET_READS.iter().any(|(allowed, leaves)| {
         allowed == verb && (leaves.is_empty() || leaf.is_some_and(|leaf| leaves.contains(&leaf.as_str())))
     })
+}
+
+/// The verbs that make or end an agent's own seat under the person it works
+/// for, and nothing else: what an enrolled agent key may run from that person's
+/// root console without holding it. Recognized from the argv alone, by an exact
+/// grammar, so a flag that would name another character, another parent or
+/// another loadout is not one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatBootstrap {
+    /// `session attach --agent A --session S [--cwd D] [--host H] [--character <self>]`.
+    SessionAttach,
+    /// `context create <self> [--name L] [--cwd D [--cwd-optional]]`.
+    ContextCreate,
+    /// `character show <self>`: the sheet that names whether the caller is a person.
+    CharacterShow,
+    /// `session show <target>` and `session list [--agent A]`: the bindings a
+    /// bridge reads to find the contexts of its own session when it ends it.
+    /// Read-only, and not limited to the caller's own bindings.
+    SessionRead,
+    /// `context archive <full id> --confirm`: ending a seat from its parent. The
+    /// caller still has to show the target is its own seat.
+    ContextArchive { target: String },
+}
+
+/// Which seat-bootstrap verb `argv` is, for a caller whose own character is
+/// `own_character`; `None` for everything else, an argv that names any other
+/// character, and every spelling this grammar does not list (`--flag=value`,
+/// repeated flags, extra positionals, a subagent attach).
+pub fn seat_bootstrap(argv: &[String], own_character: &str) -> Option<SeatBootstrap> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["session", "attach", rest @ ..] => {
+            let flags = flag_values(rest, &["--agent", "--session", "--cwd", "--host", "--character"], &[])?;
+            let has = |name: &str| flags.iter().any(|(flag, _)| *flag == name);
+            let own_only = flags.iter().all(|(flag, value)| *flag != "--character" || *value == Some(own_character));
+            (has("--agent") && has("--session") && own_only).then_some(SeatBootstrap::SessionAttach)
+        }
+        ["context" | "ctx", "create" | "new", character, rest @ ..] if *character == own_character => {
+            let flags = flag_values(rest, &["--name", "-n", "--cwd"], &["--cwd-optional"])?;
+            let has = |name: &str| flags.iter().any(|(flag, _)| *flag == name);
+            let named_once = !(has("--name") && has("-n"));
+            (named_once && (!has("--cwd-optional") || has("--cwd"))).then_some(SeatBootstrap::ContextCreate)
+        }
+        ["character", "show", character] if *character == own_character => Some(SeatBootstrap::CharacterShow),
+        ["session", "show", target] if !target.starts_with('-') => Some(SeatBootstrap::SessionRead),
+        ["session", "list", rest @ ..] => flag_values(rest, &["--agent"], &[]).map(|_| SeatBootstrap::SessionRead),
+        ["context" | "ctx", "archive", target, "--confirm"] if !target.starts_with('-') => {
+            Some(SeatBootstrap::ContextArchive { target: (*target).to_string() })
+        }
+        _ => None,
+    }
+}
+
+/// `--flag value` pairs and bare `--switch`es from exactly the listed names,
+/// each at most once; `None` on anything else.
+fn flag_values<'a>(words: &[&'a str], valued: &[&str], bare: &[&str]) -> Option<Vec<(&'a str, Option<&'a str>)>> {
+    let mut found: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        if found.iter().any(|(flag, _)| *flag == word) {
+            return None;
+        }
+        if valued.contains(&word) {
+            found.push((word, Some(words.next().filter(|value| !value.is_empty())?)));
+        } else if bare.contains(&word) {
+            found.push((word, None));
+        } else {
+            return None;
+        }
+    }
+    Some(found)
 }
 
 /// A clone of the built `kj` clap tree, built once. Constructing it from

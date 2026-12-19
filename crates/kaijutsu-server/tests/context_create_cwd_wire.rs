@@ -71,7 +71,7 @@ fn a_client_directory_the_kernel_sees_becomes_the_cwd_and_one_it_cannot_is_repor
 /// command carries `--cwd-optional`, so when Amy allows it the kernel drops
 /// the directory it cannot see and creates the context without it.
 #[test]
-#[ignore = "HELD: a model's key creating from Amy's root console is refused by executeKj until the agent bootstrap carve-out is decided (no independent parent relationship exists)"]
+#[ignore = "HELD: the key is enrolled and the create is held and allowed, but the allowed run creates nothing; the approved run does not spend the console's operator capability for the enrolled key (the cause of the empty run is not isolated)"]
 fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
     use kaijutsu_client::{CreateContextError, KeySource};
     use russh::keys::{Algorithm, PrivateKey};
@@ -83,9 +83,10 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");
         common::allow_in_shipped_gate(&config, &[]);
         let amy_key = config.root_key();
+        let auth_path = config.auth_db_path.clone().unwrap();
         let claude = kaijutsu_types::PrincipalId::new();
         let claude_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap())
+        let claude_fingerprint = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap())
             .unwrap()
             .add_key(claude, claude_key.public_key(), Some("claude"))
             .unwrap();
@@ -98,6 +99,11 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
             principal_id: claude, name: "claude".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
+
+        // The operator enrolls the model's key to the person it works for, which
+        // is what lets it create its own seat from her root console.
+        let amy_principal = kernel.kernel_db.lock().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        kaijutsu_server::AuthDb::open(auth_path).unwrap().enroll_agent_key(&claude_fingerprint, amy_principal).expect("enroll the model's key");
 
         let connect = |name: &str, key: KeySource| {
             let actor = spawn_actor(SshConfig {

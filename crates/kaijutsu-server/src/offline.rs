@@ -175,8 +175,9 @@ pub async fn run_kj(args: KjRunArgs) -> ExitCode {
 
 /// Resolve `--as`/`--context` to a [`KjCaller`]: a live root character, its
 /// reviewer unset (a root confirms its own statements), joined to its root
-/// context or the one named by `--context`.
-pub(crate) fn resolve_caller(
+/// context or the one named by `--context`. The session is registered as the
+/// host's offline administration, which is not a verified `user` key.
+pub fn resolve_caller(
     shared: &SharedKernel,
     as_character: Option<&str>,
     context: Option<&str>,
@@ -239,9 +240,11 @@ pub(crate) fn resolve_caller(
         Some(root_ctx),
         session,
     ));
-    // The host's own `kj` is the person's hands: whoever can run it can edit the
-    // key database, so the session counts as the root's verified user key.
-    shared.kernel.register_session_user_key(session, std::sync::Arc::new(|| true));
+    // The host's own `kj` is same-uid administration: whoever can run it can edit
+    // the key database and the kernel's files, so it acts as the root it names.
+    // That is a fact about the host, not a user key: nothing here registers a
+    // key, so a read that asks for a verified key holder does not count it.
+    shared.kernel.register_host_admin_session(session);
 
     if let Some(context_ref) = context {
         let resolved = kaijutsu_kernel::kj::refs::resolve_context_arg(Some(context_ref), &caller, &db)

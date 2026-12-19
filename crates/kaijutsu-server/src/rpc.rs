@@ -2177,6 +2177,11 @@ impl kernel::Server for KernelImpl {
                 };
                 // The same facade gate and shell choice as `shell_execute`:
                 // `shell` alone gives the read-only shell.
+                // Each invocation asks again, so a demotion shows on the next one.
+                if crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, started_ctx).is_err() {
+                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
+                    return Ok(());
+                }
                 let policy = match kernel.kernel.broker().check_shell_facade(&started_ctx).await {
                     Ok(policy) => policy,
                     Err(e) => {
@@ -3829,6 +3834,7 @@ impl kernel::Server for KernelImpl {
         let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
         let code = pry!(pry!(p.get_code()).to_str()).to_owned();
         let principal = self.connection.borrow().principal;
+        let connection = self.connection.clone();
         let kernel = self.kernel.clone();
         Promise::from_future(
             async move {
@@ -3839,6 +3845,12 @@ impl kernel::Server for KernelImpl {
                     .ok_or_else(|| capnp::Error::failed(format!("repl {repl_id} not found")))?;
                 if repl.principal() != principal {
                     return Err(capnp::Error::failed(format!("repl {repl_id} belongs to another principal")));
+                }
+                // The REPL follows its context across rotation, so the gate asks
+                // about the context it is bound to now, on every invocation. The
+                // reply has no refusal arm, so a refusal is a failed call.
+                if crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, repl.context_id()).is_err() {
+                    return Err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
                 }
                 let reply = repl.execute(&kernel.kernel, &code).await;
                 let mut b = results.get().init_reply();
@@ -7027,15 +7039,25 @@ async fn execute_kj_command(
     connection: &Rc<RefCell<ConnectionState>>,
     quiet: bool,
 ) -> Result<Result<ExecutedKj, kaijutsu_types::Refusal>, capnp::Error> {
+    // Help is text from the verb's parser: it names no context's state, raises no
+    // approval ask and writes nothing, so it is answered before the context is
+    // looked at, whatever context the call names.
+    if quiet && kaijutsu_kernel::kj::effect::is_help_request(argv) {
+        return kaijutsu_kernel::runtime::structured::help_kj(&kernel.kernel, argv)
+            .await.map(Ok).map_err(capnp::Error::failed);
+    }
     refuse_private_read(connection, &kernel.kernel, context_id)?;
     // A quiet read that needs nothing from this context's own authority is
     // open, as polling clients rely on. Everything else, an argv that does not
     // parse included, runs as a shell would: the owner's user key or the
     // connection's own seat. A refusal reads as a context that is not there.
+    // An enrolled agent key may also make or end its own seat from the person's
+    // root console, and only that.
     if !(quiet && kaijutsu_kernel::kj::effect::needs_no_context_authority(argv))
         && crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, context_id).is_err()
+        && crate::console_assist_wire::gate_seat_bootstrap(&connection.borrow(), &kernel.kernel, context_id, argv).is_err()
     {
-        log::debug!("executeKj refused: the connection holds neither the owner's user key nor the seat");
+        log::debug!("executeKj refused: the connection holds neither the owner's user key, the seat nor an enrolled bootstrap");
         return Ok(Err(crate::console_assist_wire::input_refusal()));
     }
     let session = connection.borrow().session_id;
@@ -7059,6 +7081,35 @@ mod kj_rpc_tests {
         ]);
         assert!(catalog.iter().all(|c| !matches!(c.argv_prefix, ["attach"] | ["context", "switch"])));
         assert_eq!(catalog[0].argv_prefix, &["help"]);
+    }
+
+    /// A help request is recognized from the argv alone, by the same parser the
+    /// verbs run on, so it can name no work. A value that spells `help` is not one.
+    #[test]
+    fn scoped_help_is_recognized_without_running_the_verb() {
+        use kaijutsu_kernel::kj::effect::{is_help_request, needs_no_context_authority};
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        for helped in [
+            &["help"][..], &["help", "context"][..], &["-h"][..], &["--help"][..],
+            &["context", "create", "--help"][..], &["context", "create", "x", "help"][..],
+            &["context", "archive", "abc", "--confirm", "--help"][..], &["cas", "ls", "-h"][..],
+            &["drive", ".", "--prompt", "p", "--help"][..],
+            // A trailing bare `help` is rewritten to `--help` by the dispatcher too.
+            &["context", "rename", "help"][..],
+        ] {
+            assert!(is_help_request(&argv(helped)), "{helped:?}");
+            assert!(needs_no_context_authority(&argv(helped)), "{helped:?}");
+        }
+        for ran in [
+            &[][..], &["context", "create", "x", "--name", "help"][..], &["context", "rename", "help", "--context", "abc"][..],
+            &["context", "archive", "abc", "--confirm"][..], &["cas", "ls"][..], &["nonsense", "--help"][..],
+        ] {
+            assert!(!is_help_request(&argv(ran)), "{ran:?}");
+        }
+        // CAS reads are not quiet: stored objects are not presumed public.
+        for cas in [&["cas", "ls"][..], &["cas", "info", "h"][..], &["cas", "get", "h"][..]] {
+            assert!(!needs_no_context_authority(&argv(cas)), "{cas:?}");
+        }
     }
 
     /// The catalog is what a client offers to run without asking: nothing in it

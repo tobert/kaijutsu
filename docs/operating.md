@@ -56,7 +56,7 @@ verifying that the service can accept turns. This overrides any current hold.
 
 Every bound key signs in as its character. A key's role decides what a person's key may do: `user` lets it type into the person's contexts (input authority, below) and approve console assist proposals on its own root console. `specialized-mcp` and `unknown` do neither. Binding a key to a root character (a person) and promoting it to `user` are therefore the significant acts.
 
-Input authority. Typing into a context (edit, submit, prompt, `authorBlock`) needs a `user` key of the person at the top of the context's senpai chain; the role is re-read from `auth.db` on every call. Shell (`shell_execute`) takes that key or the connection's own seat: the connection is the context's performer, and the context is live, not archived, not a person's console and not an assist context or copy. Own-seat shell needs no key role. Any authenticated key of the performing agent is eligible, subject to every existing capability, gate and approval check. Limiting it to `specialized-mcp` keys is possible future hardening and is not done. A hook mirror may author under its agent session identity (`PrincipalId::for_agent_session`) only into its own seat; the block's author is that session id, which no character sheet names, so mirrored text is distinguishable from a person's input.
+Input authority. Typing into a context (edit, submit, prompt, `authorBlock`) needs a `user` key of the person at the top of the context's senpai chain; the role is re-read from `auth.db` on every call. Shell (`shell_execute`, the streaming `execute` and each `replExec`, which is asked again on every invocation against the context the REPL is bound to) takes that key or the connection's own seat: the connection is the context's performer, and the context is live, not archived, not a person's console and not an assist context or copy. Own-seat shell needs no key role. Any authenticated key of the performing agent is eligible, subject to every existing capability, gate and approval check. Limiting it to `specialized-mcp` keys is possible future hardening and is not done. `kj help` and `kj <verb> --help` need neither: they render text from the verb's parser, raise no ask and write nothing. A quiet `kj cas` read is not open: stored objects are not presumed public. A hook mirror may author under its agent session identity (`PrincipalId::for_agent_session`) only into its own seat; the block's author is that session id, which no character sheet names, so mirrored text is distinguishable from a person's input.
 
 - `kaijutsu-server add-key '<file>' --as '<name>'` on a non-root character binds the key with role `unknown`, as before.
 - On a root character, `--role user|specialized-mcp|unknown` is required, also with `--rebind`. Without it the command refuses, changes nothing and lists the three roles.
@@ -77,6 +77,39 @@ Old invocations that now refuse:
 | `set-key-role <fingerprint> user` | add `--as <name>` |
 
 `kaijutsu-server init --as <name> --key <file>`, plain `add-key` to a non-root character, `set-key-role <fingerprint> unknown|specialized-mcp` and `list-keys` are unchanged. The `list-keys` table gains a RIGHTS column.
+
+### Agent key enrollment
+
+A key's role does not say which person an agent works for, and the kernel does not guess. An agent that binds its own session or makes its own context from a person's root console (the Claude Code and ACP bridges, `kjc`) needs an **enrollment**: the operator ties that one key to that one person. Nothing is enrolled by default, no old key is enrolled by being old or by name or role, and enrolling gives no role, no root authority and no way to speak as the person. Only the server CLI, run as the service's Unix user, writes enrollments; no RPC, `kj` verb or MCP tool does.
+
+An enrolled key may do exactly these from its owner's root console, and every call is checked again against `auth.db`:
+
+- `session attach` (and `session show`, `session list`, which a bridge reads to end a session), `context create <own character>`, `character show <own character>`, each naming only the agent's own character;
+- `context archive <full id> --confirm` of a seat the agent's own character performs under that person.
+
+Everything else there is refused as before: other verbs, other characters, other parents, a shell, a draft, a prompt, an authored block. A key with no enrollment is refused all of it.
+
+```bash
+kaijutsu-server enroll-agent-key 'SHA256:...' --as '<agent-name>' --owner '<root-name>'
+kaijutsu-server revoke-agent-key 'SHA256:...'
+kaijutsu-server list-keys        # RIGHTS shows "enrolled to <root-name> (own seat only)" or "not enrolled"
+```
+
+`--as` must be the character the key is bound to, and not a root; `--owner` must be a live root character. A `user` key and an already enrolled key are refused, changing nothing. The record lives in `auth.db` (table `agent_enrollments`, one row per fingerprint). The table is added when the file is opened, enrolls nothing, and an older binary still reads the file: it names its columns and ignores the table. Removing a key deletes its enrollment, `add-key --rebind` ends it, and a key moved to another character is not enrolled even if an older binary moved it.
+
+**Preflight before upgrading a host with bridges.** Without enrollment every bridge's first prompt fails with `context not found`.
+
+1. `kaijutsu-server list-keys`: note each key bound to a non-root character that a bridge uses (the MCP bridge, the ACP agent, `kjc`).
+2. Decide per key whom it works for. A key that two people share, or that you cannot attribute, stays unenrolled.
+3. `kaijutsu-server enroll-agent-key '<fingerprint>' --as '<agent-name>' --owner '<root-name>'` for each.
+4. `kaijutsu-server list-keys`: confirm each RIGHTS reads `enrolled to <root-name> (own seat only)` and nothing else changed.
+5. Start a session through each bridge and check that it binds and that ending it archives its context.
+
+**Rotation.** Bind the new key (`add-key`), enroll it, check a session through it, then `revoke-agent-key` the old one and, once nothing uses it, remove it. Revocation applies on the agent's next call; seats it already has are untouched.
+
+**Recovery.** A key enrolled to the wrong person: `revoke-agent-key`, then `enroll-agent-key` again with the right `--owner`. An agent locked out after a rebind or restore: `list-keys` shows `not enrolled`; enroll the current fingerprint. A bridge refused with `context not found` is unenrolled, enrolled to a person whose root console it is not naming, or running a verb outside the list above.
+
+Not covered: reading stored objects (`kj cas`) is not presumed public and takes the same caller gate as a shell, and who may read a hash is not yet decided.
 
 ## The macOS LaunchAgent
 

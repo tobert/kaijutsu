@@ -1041,7 +1041,7 @@ impl KjDispatcher {
         let allow = verdict == AskVerdict::Allow;
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
         let verb = if allow { "allow" } else { "deny" };
-        let user_key = self.kernel().session_holds_user_key(caller.inv.session_id);
+        let user_key = self.kernel().session_acts_as_owner(caller.inv.session_id);
         match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason, user_key) {
             Ok(answered) => {
                 let decided = if allow { "allowed" } else { "denied" };

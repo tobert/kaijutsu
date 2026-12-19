@@ -191,6 +191,37 @@ enum Command {
         #[arg(long = "as", value_name = "NAME")]
         as_name: Option<String>,
     },
+    /// Tie an agent's key to the person it works for, so that agent may make
+    /// and end its own seat under that person's root console, and nothing else.
+    /// Host-only, like every key change: no kj verb, RPC or MCP tool does it.
+    /// Nothing is enrolled by default, and no key is enrolled by being old,
+    /// by name or by its role.
+    ///
+    /// `--as` names the agent's character, which must be the one the key is
+    /// bound to and not a root; `--owner` names the person, a live root
+    /// character. Both are checked against the key before anything is written.
+    /// A `user` key is refused, and so is a key that is already enrolled:
+    /// revoke it first. To rotate, enroll the new key and revoke the old one.
+    ///
+    /// Example: `kaijutsu-server enroll-agent-key 'SHA256:...' --as '<agent-name>' --owner '<root-name>'`
+    EnrollAgentKey {
+        /// The agent key's fingerprint, as `list-keys` prints it.
+        fingerprint: String,
+        /// The agent's character, the one the key is bound to.
+        #[arg(long = "as", value_name = "NAME")]
+        as_name: String,
+        /// The person the agent works for: a live root character.
+        #[arg(long, value_name = "NAME")]
+        owner: String,
+    },
+    /// End a key's enrollment. The agent's next call from a root console is
+    /// refused; seats it already has are untouched. Host-only.
+    ///
+    /// Example: `kaijutsu-server revoke-agent-key 'SHA256:...'`
+    RevokeAgentKey {
+        /// The agent key's fingerprint, as `list-keys` prints it.
+        fingerprint: String,
+    },
     /// List every bound fingerprint with its character, role and effective
     /// rights. Every key has its character's full SSH and RPC authority; the
     /// rights column states what the role adds.
@@ -403,6 +434,8 @@ async fn async_main() -> ExitCode {
         Some(Command::SetKeyRole { fingerprint, role, as_name }) => {
             cmd_set_key_role(&fingerprint, role.into(), as_name)
         }
+        Some(Command::EnrollAgentKey { fingerprint, as_name, owner }) => cmd_enroll_agent_key(&fingerprint, &as_name, &owner),
+        Some(Command::RevokeAgentKey { fingerprint }) => cmd_revoke_agent_key(&fingerprint),
         Some(Command::ListKeys) => cmd_list_keys(),
         Some(Command::ListCharacters) => cmd_list_characters(),
         Some(Command::PairQr {
@@ -953,12 +986,105 @@ fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
 }
 
 /// The one-line form of [`effective_rights`] for the `list-keys` table.
-fn rights_summary(root: Option<bool>, role: KeyRole) -> &'static str {
-    match (root, role) {
+/// `enrolled_to` names the person an enrolled agent key works for.
+fn rights_summary(root: Option<bool>, role: KeyRole, enrolled_to: Option<&str>) -> String {
+    let base = match (root, role) {
         (Some(true), KeyRole::User) => "root; console assist",
         (Some(true), _) => "root; no assist",
         (Some(false), _) => "non-root; no assist",
         (None, _) => "no character; no assist",
+    };
+    match enrolled_to {
+        Some(owner) => format!("{base}; enrolled to {owner} (own seat only)"),
+        None => format!("{base}; not enrolled"),
+    }
+}
+
+/// Enroll an agent key to a person, offline. Every claim is checked against
+/// the key and `kernel.db` before the one write, and a failed check changes
+/// nothing.
+fn cmd_enroll_agent_key(fingerprint: &str, as_name: &str, owner_name: &str) -> ExitCode {
+    let auth_db = match AuthDb::open(AuthDb::default_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to open auth database: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(record) = (match auth_db.get_key(fingerprint) {
+        Ok(record) => record,
+        Err(e) => {
+            eprintln!("Database error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    }) else {
+        eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them");
+        return ExitCode::FAILURE;
+    };
+    let kdb = match KernelDb::open_read_only(default_kernel_db_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("could not read kernel.db to confirm the names ({e}). Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let character = |name: &str| kdb.get_character_by_name(name).ok().flatten().filter(|row| row.retired_at.is_none());
+    let Some(agent) = character(as_name) else {
+        eprintln!("no live character named '{as_name}' — `kaijutsu-server list-characters` to see who exists. Nothing was changed.");
+        return ExitCode::FAILURE;
+    };
+    if agent.principal_id != record.principal_id {
+        eprintln!("key {fingerprint} is not bound to '{as_name}'. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    if agent.root {
+        eprintln!("'{as_name}' is a root character, a person; an agent enrollment is for a non-root agent's key. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    let Some(owner) = character(owner_name).filter(|row| row.root) else {
+        eprintln!("'{owner_name}' is not a live root character (a person). Nothing was changed.");
+        return ExitCode::FAILURE;
+    };
+    match auth_db.enroll_agent_key(fingerprint, owner.principal_id) {
+        Ok(_) => {
+            println!(
+                "Key {fingerprint} ({as_name}) is enrolled to {owner_name}.\n\
+                 Rights: from {owner_name}'s root console it may start and end its own seat \
+                 (session attach, context create as '{as_name}', character show '{as_name}', archive its own seat), and nothing else.\n\
+                 It gains no role, no root authority and no ability to speak as {owner_name}. \
+                 `kaijutsu-server revoke-agent-key '{fingerprint}'` ends it on the agent's next call."
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Revoke a key's enrollment, offline.
+fn cmd_revoke_agent_key(fingerprint: &str) -> ExitCode {
+    let auth_db = match AuthDb::open(AuthDb::default_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to open auth database: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    match auth_db.revoke_agent_key(fingerprint) {
+        Ok(true) => {
+            println!("Key {fingerprint} is no longer enrolled. Its next call from a root console is refused.");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("key {fingerprint} is not enrolled — `kaijutsu-server list-keys` shows each key's enrollment. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Failed to revoke: {}", e);
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1096,27 +1222,37 @@ fn cmd_list_keys() -> ExitCode {
     };
 
     println!(
-        "{:<16} {:<12} {:<16} {:<48} {:<24} COMMENT",
+        "{:<16} {:<12} {:<16} {:<48} {:<60} COMMENT",
         "CHARACTER", "TYPE", "ROLE", "FINGERPRINT", "RIGHTS"
     );
-    println!("{}", "-".repeat(132));
+    println!("{}", "-".repeat(168));
 
     for key in keys {
         let comment = key.comment.as_deref().unwrap_or("");
         let row = row_for(key.principal_id);
+        // A live enrollment: stored, and still for the principal the key is bound to.
+        let enrolled_to = match auth_db.enrolled_owner(&key.fingerprint, key.principal_id) {
+            Ok(Some(owner)) => Some(row_for(owner).map(|row| row.name).unwrap_or_else(|| owner.short())),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("Failed to read the enrollment of {}: {}", key.fingerprint, e);
+                return ExitCode::FAILURE;
+            }
+        };
         println!(
-            "{:<16} {:<12} {:<16} {:<48} {:<24} {}",
+            "{:<16} {:<12} {:<16} {:<48} {:<60} {}",
             row.as_ref().map(|row| row.name.clone()).unwrap_or_else(|| key.principal_id.short()),
             key.key_type,
             key.role.as_str(),
             key.fingerprint,
-            rights_summary(row.as_ref().map(|row| row.root), key.role),
+            rights_summary(row.as_ref().map(|row| row.root), key.role, enrolled_to.as_deref()),
             comment
         );
     }
     println!(
         "\nEvery key signs in as its character with that character's full SSH and RPC authority. \
-         RIGHTS names what the role adds: console assist approval, for role user on a root character."
+         RIGHTS names what the role adds: console assist approval, for role user on a root character, \
+         and whether an agent key is enrolled to a person for its own seat."
     );
 
     ExitCode::SUCCESS
