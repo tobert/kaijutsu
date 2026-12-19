@@ -210,6 +210,20 @@ impl Scenario {
         self
     }
 
+    /// The shape audiod asks of a device: 48 kHz stereo, 240-frame periods
+    /// (5 ms) in a 40-period buffer (200 ms), USB pointer moves of 1 ms.
+    /// Retention is short so a debug run stays cheap at 200 blocks a second.
+    fn production(mut self) -> Self {
+        self.rate = 48_000;
+        self.channels = 2;
+        self.period = 240;
+        self.pointer_granularity = 48;
+        self.buffer_periods = 40;
+        self.retention = Duration::from_secs(5);
+        self.map_check_every = 10.0;
+        self
+    }
+
     /// The bluebox as seen through ALSA's plug layer: 44.1 kHz stereo,
     /// 221-frame periods (5 ms) in the 40-period buffer audiod asks for,
     /// USB pointer moves of 1 ms.
@@ -859,6 +873,12 @@ fn map_violations(r: &Report) -> Vec<String> {
 }
 
 /// Every committed block's time stays within the scenario's bound of truth.
+/// Blind spot: `capture_time_at_frame` returns the store's model time, so a
+/// block committed out of a held run (pcm_history.rs, `ingest_block_at`'s
+/// late-run path) is reported at the model's time, not at the mistimed time
+/// it was observed at. A mistimed held-run commit shows up in
+/// `capture_bound_violations` (observed time against truth) and in the map
+/// checks, not here.
 fn commit_violations(r: &Report) -> Vec<String> {
     let mut out = Vec::new();
     if r.commit_checks == 0 {
@@ -965,13 +985,14 @@ fn assert_step_detected(kind: StepKind) {
 }
 
 fn assert_step_detected_with(kind: StepKind, small_periods: bool, drift: Duration) {
+    assert_step_detected_shaped(kind, if small_periods { Scenario::small_periods } else { |s| s }, drift);
+}
+
+fn assert_step_detected_shaped(kind: StepKind, shape: fn(Scenario) -> Scenario, drift: Duration) {
     let mut missed = Vec::new();
     let mut seen = Vec::new();
     for device_ppm in DRIFTS {
-        let mut scenario = Scenario::new(device_ppm, drift).with_step(drift, kind);
-        if small_periods {
-            scenario = scenario.small_periods();
-        }
+        let mut scenario = shape(Scenario::new(device_ppm, drift)).with_step(drift, kind);
         // The final keep window reaches back across the step.
         scenario.duration = drift + Duration::from_secs_f64(scenario.keep_seconds() / 2.0);
         let report = simulate(scenario);
@@ -1628,4 +1649,82 @@ fn driver_in_flight_delay_with_a_nearly_full_ring_is_accepted() {
     assert_clean(scenario, &[coverage_violations, commit_violations, capture_bound_violations, map_violations]);
     let steady = Scenario::new(100.0, Duration::from_secs(600)).with_in_flight(Duration::from_millis(8));
     assert_clean(steady, &[coverage_violations, commit_violations, capture_bound_violations, map_violations]);
+}
+
+/// The shape audiod asks of a device: 5 ms periods in a 200 ms buffer. Every
+/// stall, burst, drift and step case here must run against the real buffer,
+/// not a larger one, so a refusal at 200 ms shows up as a failure.
+#[test]
+fn production_shape_stalls_bursts_and_drift_stay_clean() {
+    let mut failed = Vec::new();
+    let at = Duration::from_secs(60);
+    let stalls = [
+        StepKind::Stall(Duration::from_millis(10)),
+        StepKind::Stall(Duration::from_millis(30)),
+        StepKind::StallBeforeStatus(Duration::from_millis(10)),
+        StepKind::StallBeforeStatus(Duration::from_millis(30)),
+        StepKind::StallBeforeStatus(Duration::from_millis(100)),
+        StepKind::DoubleStall(Duration::from_millis(10)),
+        StepKind::Stalls(40, Duration::from_millis(3)),
+        StepKind::JitterBurst { blocks: 50, max: Duration::from_millis(4) },
+        StepKind::LatencyRise(Duration::from_millis(3)),
+    ];
+    for kind in stalls {
+        let report = simulate(Scenario::new(100.0, Duration::from_secs(70)).production().with_step(at, kind));
+        let bad: Vec<String> = [coverage_violations(&report), commit_violations(&report), capture_bound_violations(&report)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !bad.is_empty() {
+            failed.push(format!("{kind:?}: {}", bad.join("; ")));
+        }
+    }
+    for ppm in DRIFTS {
+        let report = simulate(Scenario::new(ppm, Duration::from_secs(300)).production());
+        let bad: Vec<String> = [coverage_violations(&report), commit_violations(&report), map_violations(&report)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !bad.is_empty() {
+            failed.push(format!("drift {ppm:+} ppm: {}", bad.join("; ")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn production_shape_step_negatives_hold() {
+    for kind in [StepKind::DroppedBlocks(1), StepKind::SilentForward(STEP), StepKind::Backward(STEP)] {
+        assert_step_detected_shaped(kind, Scenario::production, Duration::from_secs(30));
+    }
+}
+
+/// A driver that interpolates its pointer inside a period reports it ahead of
+/// the truth, so blocks are stamped early (the other cases only round down).
+/// Within 1 ms the store takes the spread as it does any jitter: no gap, no
+/// rejection, the model sits about 1 ms early (commit error 1.0 ms against
+/// the 2 ms bound; the early check is 5 ms, so 4 ms of margin).
+#[test]
+fn a_pointer_leading_by_a_millisecond_is_absorbed() {
+    for scenario in [
+        Scenario::new(100.0, Duration::from_secs(600)),
+        Scenario::new(-100.0, Duration::from_secs(300)).bluebox(),
+        Scenario::new(0.0, Duration::from_secs(300)).production(),
+        Scenario::new(0.0, Duration::from_secs(120)).small_periods(),
+    ] {
+        assert_clean(
+            scenario.with_pointer_lead(Duration::from_millis(1)),
+            &[coverage_violations, capture_bound_violations, commit_violations, map_violations],
+        );
+    }
+}
+
+/// The edge of that margin: a 6 ms lead spreads blocks past the store's 5 ms
+/// early check and splits coverage (observed on 1024-frame periods: about 155
+/// gaps in 600 s). A real lead near this would need the pointer corrected, not
+/// the bound raised.
+#[test]
+fn a_pointer_leading_past_the_early_check_splits_coverage() {
+    let report = simulate(Scenario::new(0.0, Duration::from_secs(600)).with_pointer_lead(Duration::from_millis(6)));
+    assert!(report.gaps > 0 && report.backward_rejections > 0, "{report:#?}");
 }

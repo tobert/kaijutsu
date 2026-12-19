@@ -13,7 +13,8 @@
 //! `observe` is pure: it takes the values from one status call and the
 //! stream's fixed parameters, so it is tested without a device.
 //!
-//! Wired in by the capture reader; until then only tests call it.
+//! Wired in by the capture reader; until then only tests call it. Remove the
+//! `allow(dead_code)` when the reader lands (commit 5).
 #![allow(dead_code)]
 
 use std::time::{Duration, Instant};
