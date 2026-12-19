@@ -61,6 +61,10 @@ struct Rig {
     keys: HashMap<&'static str, Arc<PrivateKey>>,
     fingerprints: HashMap<&'static str, String>,
     _clients: std::cell::RefCell<Vec<RpcClient>>,
+    /// The task running the server, and the config it runs on, so a test can
+    /// stop it and boot another over the same state directory ([`Rig::reopen`]).
+    server: Option<tokio::task::JoinHandle<()>>,
+    config: SshServerConfig,
 }
 
 impl Rig {
@@ -105,7 +109,8 @@ impl Rig {
         drop(auth);
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_local(async move {
+        let booted = config.clone();
+        let server = tokio::task::spawn_local(async move {
             SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
         });
         let kernel = rx.await.unwrap();
@@ -147,7 +152,27 @@ impl Rig {
         };
         let mock = MockClient::new("").with_scripted_stream(script);
         kernel.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
-        Rig { addr, kernel, auth_path, amy, console, keys, fingerprints, _clients: Default::default() }
+        Rig { addr, kernel, auth_path, amy, console, keys, fingerprints, _clients: Default::default(), server: Some(server), config: booted }
+    }
+
+    /// Stop this server and boot another over the same state directory, as a
+    /// restart does: the kernel, its block store and every connection are new,
+    /// and only `kernel.db` and `auth.db` carry over. The assist model is not
+    /// registered again.
+    async fn reopen(&mut self) {
+        self.kernel.kernel.stop_runtime_worker();
+        let task = self.server.take().expect("a running server");
+        task.abort();
+        let _ = task.await;
+        self._clients.borrow_mut().clear();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.addr = listener.local_addr().unwrap();
+        let config = self.config.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.server = Some(tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        }));
+        self.kernel = rx.await.expect("the reopened server boots");
     }
 
     /// Make amy's assist child with the scripted model, as the bootstrap
@@ -2221,6 +2246,141 @@ mod wake_combined {
                 assert!(w.rig.kernel.kernel.turns_in_flight().is_empty());
                 assert_eq!(w.rig.w_held(w.rig.console).len(), 1, "the pending drift is still held, once");
                 let _ = &w.agent;
+            });
+        }
+
+        /// The owner answers the pending drift's ask and the answer is in the
+        /// ledger, but nothing settles the block: the approval worker is
+        /// stopped first, as it is when the kernel stops between the answer
+        /// and the settling. The block stays `Pending` and held.
+        async fn answered_but_unsettled(w: &World, verdict: AskVerdict) {
+            w.rig.kernel.kernel.stop_runtime_worker();
+            // The worker checks for its stop before each scan, which runs at least once a second.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            w.owner.decide_ask(&w.pending_ask, verdict, None).await.expect("decide").expect("the owner answers");
+            let status = w.rig.kernel.kernel_db.lock().get_approval(&w.pending_ask).unwrap().expect("the ask").status;
+            assert_eq!(status.to_string(), if verdict == AskVerdict::Allow { "allowed" } else { "denied" }, "the ledger holds the answer");
+            tokio::time::sleep(QUIET).await;
+            let held = w.rig.w_held(w.rig.console);
+            assert!(held.len() == 1 && held[0].id == w.pending, "nothing settled the answered drift: {held:?}");
+        }
+
+        /// What a non-owner reads of the console, over every wire read, plus a feed
+        /// opened now and a block it asks for by id.
+        async fn stranger_reads(w: &World, who: &'static str, handle: &KernelHandle) -> String {
+            let mut said = read_everywhere(w, who, handle).await;
+            let (observer, mut feed) = context_feed_channel(256);
+            handle.subscribe_context(w.rig.console, observer).await.unwrap();
+            said += &drain_feed(&mut feed).await;
+            let (cb, mut rx) = block_events_channel(256, MidiExchangeSlot::new());
+            handle.subscribe_blocks(cb).await.unwrap();
+            said += &format!("{:?}", drain_firehose(&mut rx).await);
+            said
+        }
+
+        /// The ledger says the ask was allowed, and the drift is not yet settled
+        /// (the worker never ran, or the kernel stopped between the two). The
+        /// body stays private to every non-owner on every wire read until the
+        /// block is actually released. Falsified by `is_held_private` trusting
+        /// an allowed ask without looking at the block's `Pending` status.
+        #[test]
+        fn an_allowed_ask_does_not_expose_a_drift_the_kernel_has_not_released() {
+            run_local(|| async {
+                let w = world().await;
+                answered_but_unsettled(&w, AskVerdict::Allow).await;
+                for who in STRANGERS {
+                    let handle = w.rig.session(who).await;
+                    let said = stranger_reads(&w, who, &handle).await;
+                    assert!(leaks(&said).is_empty(), "{who} read a drift that was allowed but not settled: {:?}", leaks(&said));
+                    let blocks = handle.get_blocks(w.rig.console, &BlockQuery::ByIds(vec![w.pending, w.rejected])).await.unwrap();
+                    assert!(blocks.iter().all(|b| b.content == HELD_PLACEHOLDER), "{who}: {blocks:?}");
+                }
+                assert!(contexts_with_bodies(&w.rig, w.sender).is_empty(), "an unsettled body was copied elsewhere");
+                // The person's own key still reads it, as before the answer.
+                let blocks = w.owner.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                assert!(blocks.iter().any(|b| b.content == PENDING), "the owner reads their own drift");
+            });
+        }
+
+        /// Reads of the reopened console, as `bob` (a stranger's `user` key).
+        async fn bob_sees(rig: &Rig) -> Vec<BlockSnapshot> {
+            rig.session("bob").await.get_blocks(rig.console, &BlockQuery::All).await.unwrap()
+        }
+
+        /// The answered-but-unsettled drift across a full restart: a new server
+        /// and kernel boot over the same state directory (`Rig::reopen`), the
+        /// worker finds the answer in the ledger, and the drift is released
+        /// exactly once: one block, one status change, visible by ordinary
+        /// rules, and nothing changes on later scans or a second reconciliation.
+        #[test]
+        fn a_restart_settles_an_allowed_unsettled_drift_exactly_once() {
+            run_local(|| async {
+                let mut w = world().await;
+                answered_but_unsettled(&w, AskVerdict::Allow).await;
+                assert!(!seen(&bob_sees(&w.rig).await).contains(PENDING), "private before the restart");
+                let blocks_before = w.rig.w_snapshots(w.rig.console).len();
+
+                w.rig.reopen().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while !w.rig.w_held(w.rig.console).is_empty() {
+                    assert!(tokio::time::Instant::now() < deadline, "the reopened kernel never settled the allowed drift");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let released: Vec<_> = w.rig.w_snapshots(w.rig.console).into_iter().filter(|b| b.id == w.pending).collect();
+                assert!(released.len() == 1 && !released[0].excluded && released[0].status == kaijutsu_types::Status::Done, "{released:?}");
+                for who in ["bob", "unknown", "mcp", "agent"] {
+                    let blocks = w.rig.session(who).await.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
+                    assert_eq!(blocks.iter().filter(|b| b.content == PENDING).count(), 1, "{who}: ordinary, once");
+                    assert!(!seen(&blocks).contains(REJECTED), "{who}: the rejected body stays private");
+                }
+
+                // Settled once: later scans, a second reconciliation and a second
+                // answer neither add a block nor publish another change.
+                let version = w.rig.kernel.kernel.blocks().version(w.rig.console).unwrap();
+                let reconciled = kaijutsu_kernel::kj::drift::reconcile_root_held_drifts(&w.rig.kernel.kernel).unwrap();
+                assert_eq!(reconciled, 0, "nothing held is left to dismiss");
+                assert!(w.rig.kernel.kernel.blocks().settle_held_drift(w.rig.console, &w.pending, true).is_err(), "a settled drift was settled again");
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(w.rig.kernel.kernel.blocks().version(w.rig.console).unwrap(), version, "a second settlement published a change");
+                assert_eq!(w.rig.w_snapshots(w.rig.console).len(), blocks_before, "a block was duplicated");
+                assert!(w.rig.kernel.kernel_db.lock().undelivered_answers().unwrap().iter().all(|a| a.request_id != w.pending_ask),
+                    "the answer is spent");
+                let again = w.rig.session("user").await.decide_ask(&w.pending_ask, AskVerdict::Allow, None).await;
+                assert!(!matches!(again, Ok(Ok(_))), "a second release was accepted: {again:?}");
+            });
+        }
+
+        /// A denied answer given while no worker ran stays private before and
+        /// after a full restart, and nothing releases it.
+        #[test]
+        fn a_restart_keeps_a_denied_unsettled_drift_private_and_releases_nothing() {
+            run_local(|| async {
+                let mut w = world().await;
+                answered_but_unsettled(&w, AskVerdict::Deny).await;
+                for who in STRANGERS {
+                    let handle = w.rig.session(who).await;
+                    let said = stranger_reads(&w, who, &handle).await;
+                    assert!(leaks(&said).is_empty(), "{who} read a denied, unsettled body: {:?}", leaks(&said));
+                }
+                let blocks_before = w.rig.w_snapshots(w.rig.console).len();
+
+                w.rig.reopen().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while !w.rig.w_held(w.rig.console).is_empty() {
+                    assert!(tokio::time::Instant::now() < deadline, "the reopened kernel never settled the denied drift");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let dismissed = w.rig.w_snapshots(w.rig.console).into_iter().find(|b| b.id == w.pending).expect("kept in the log");
+                assert!(dismissed.excluded && dismissed.status == kaijutsu_types::Status::Done, "dismissed, not released: {dismissed:?}");
+                assert_eq!(w.rig.w_snapshots(w.rig.console).len(), blocks_before);
+                for who in STRANGERS {
+                    let handle = w.rig.session(who).await;
+                    let said = stranger_reads(&w, who, &handle).await;
+                    assert!(leaks(&said).is_empty(), "{who} read a denied body after the restart: {:?}", leaks(&said));
+                    let blocks = handle.get_blocks(w.rig.console, &BlockQuery::ByIds(vec![w.pending, w.rejected])).await.unwrap();
+                    assert!(blocks.iter().all(|b| b.content == HELD_PLACEHOLDER), "{who}: {blocks:?}");
+                }
+                assert!(w.rig.kernel.kernel.turns_in_flight().is_empty());
             });
         }
 

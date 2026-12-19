@@ -1074,6 +1074,11 @@ pub(super) mod mock {
             self.seen.lock().unwrap().len()
         }
 
+        /// Every request received, whole: method, path, headers and body.
+        pub(crate) fn everything(&self) -> String {
+            self.seen.lock().unwrap().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join("\n")
+        }
+
         /// Answer each `POST /council/v2/decisions` with `f` of its body.
         pub(crate) fn on_decide(&self, f: impl Fn(&str) -> Reply + Send + 'static) {
             *self.decide.lock().unwrap() = Some(Box::new(f));
@@ -1360,6 +1365,63 @@ mod tests {
             let request: gogi_proto::decision::DecisionRequest = serde_json::from_str(body).unwrap();
             reply(200, super::super::gate::test_support::answer(&request, &[[-0.01, -5.0, -6.0]]).to_string())
         });
+    }
+
+    /// A council context that is a person's console holds a pending drift and
+    /// a rejected one. Everything this kernel sends the council server about
+    /// it (the seat build, the decision, every header) carries neither body,
+    /// though the person's ordinary turn goes through. The mock server records
+    /// every request whole, so it stands where the request leaves the kernel.
+    ///
+    /// Two layers keep a held body out: `block_snapshots_without_held` and
+    /// the projection's own exclusion and status filter. Falsified only when
+    /// both give way: with `prepare_labels` reading `block_snapshots` and the
+    /// projection showing excluded and unfinished blocks, the bodies are sent.
+    #[tokio::test]
+    async fn a_decision_sends_no_pending_or_rejected_held_drift() {
+        use kaijutsu_types::{ContentType, PrincipalId};
+        const PENDING: &str = "COUNCIL-PENDING-BODY-1";
+        const REJECTED: &str = "COUNCIL-REJECTED-BODY-2";
+        const RELEASED: &str = "COUNCIL-RELEASED-BODY-3";
+        const ORDINARY: &str = "COUNCIL-ORDINARY-TURN-4";
+        let r = rig_on(serve_pinning().await).await;
+        let owner = PrincipalId::new();
+        // Only a character's council context reads drifts; this one is also a console.
+        let console = live_context(&r.kernel, "council-console");
+        let blocks = r.kernel.blocks();
+        {
+            let db = r.kernel.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: owner,
+                name: "council-owner".into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+            }).unwrap();
+            db.set_character_root_ctx(owner, Some(console)).unwrap();
+        }
+        blocks.insert_block_as(console, None, blocks.last_block_id(console).as_ref(), kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, ORDINARY, kaijutsu_types::Status::Done, ContentType::Plain, Some(owner)).unwrap();
+        let source = live_context(&r.kernel, "council-sender");
+        let sender = PrincipalId::new();
+        let held = |text: &str| blocks.insert_held_drift_block_as(
+            console, blocks.last_block_id(console).as_ref(), text, source, None, kaijutsu_types::DriftKind::Push, sender).unwrap();
+        let (pending, rejected, released) = (held(PENDING), held(REJECTED), held(RELEASED));
+        blocks.settle_held_drift(console, &rejected, false).unwrap();
+        blocks.settle_held_drift(console, &released, true).unwrap();
+        assert!(blocks.is_held_private_block(console, &pending) && blocks.is_held_private_block(console, &rejected));
+        assert!(!blocks.is_held_private_block(console, &released));
+
+        decide_allow(&r);
+        let labels = vec!["council-console".to_string()];
+        let p = r.kernel.council_sync()
+            .prepare_labels(&r.kernel, &r.council, &r.spec.name, &labels, None, &[], far(), &SlotWaits::default())
+            .await.expect("prepared");
+        let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
+        super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), Vec::new())
+            .await.expect("answered");
+
+        let sent = r.mock.everything();
+        assert!(!r.mock.builds().is_empty() && !r.mock.bodies("/council/v2/decisions").is_empty(), "the server was asked: {sent}");
+        assert!(sent.contains(ORDINARY) && sent.contains(RELEASED), "the person's ordinary turn and a released drift are sent: {sent}");
+        assert!(!sent.contains(PENDING) && !sent.contains(REJECTED), "a held body was sent to the council server: {sent}");
     }
 
     /// A decision names the context it judges as its session, and carries

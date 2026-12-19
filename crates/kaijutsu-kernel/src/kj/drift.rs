@@ -1804,6 +1804,146 @@ mod tests {
         assert!(!drift.excluded, "{drift:?}");
     }
 
+    /// Whether anyone but the console's owner may read `block`'s body in `kernel`.
+    fn strangers_read(kernel: &crate::Kernel, console: kaijutsu_types::ContextId, block: &kaijutsu_types::BlockId) -> Vec<&'static str> {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs};
+        let snapshot = kernel.blocks().get_block_snapshot(console, block).unwrap().expect("the block");
+        let readers: [(&'static str, ReadAs); 4] = [
+            ("another person's user key", ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(PrincipalId::new()))),
+            ("the assist", ReadAs::KernelAssist(console)),
+            ("a delegated guardian", ReadAs::DelegatedGuardian),
+            ("anyone else", ReadAs::Other),
+        ];
+        readers.iter().filter(|(_, as_)| kernel.may_read_held(console, &snapshot, as_)).map(|(who, _)| *who).collect()
+    }
+
+    /// The answer is in the ledger and the kernel restarts before settling it.
+    /// The new kernel has loaded nothing and its worker has not run: the body
+    /// is private to every non-owner, and the generic readers see nothing.
+    /// Once the worker settles it, the body has ordinary visibility, and a
+    /// second settlement or a reconciliation changes nothing. Falsified by
+    /// `is_held_private` trusting an `allowed` ask over the block's `Pending`
+    /// status.
+    #[tokio::test]
+    async fn a_restarted_kernel_keeps_an_allowed_drift_private_until_it_settles_it_once() {
+        let h = root_house().await;
+        let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("answered before the stop")], &seat(h.lane, h.coder)).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+        let ask = drift_ask(&h.d);
+        let block = drift_in(&h.d, h.console).id;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        assert!(answered.is_ok(), "{}", answered.message());
+        assert!(h.d.kernel_db().lock().drift_block_released(&block).unwrap(), "the ledger says released");
+
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = restarted(&h.d, dir.path()).await;
+        kernel.blocks().load_one_from_db(h.console).unwrap();
+        assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0, "an answered, unsettled drift is left for its answer");
+        assert!(kernel.blocks().get_block_snapshot(h.console, &block).unwrap().unwrap().is_held_drift());
+        assert!(kernel.blocks().is_held_private_block(h.console, &block), "allowed in the ledger is not released");
+        assert_eq!(strangers_read(&kernel, h.console, &block), Vec::<&str>::new());
+        assert!(kernel.blocks().block_snapshots_without_held(h.console).unwrap().iter().all(|b| b.id != block));
+        assert!(kernel.blocks().non_draft_snapshots(h.console).unwrap().iter().all(|b| b.id != block));
+
+        kernel.start_approval_delivery().unwrap();
+        let drift = settled_in(&kernel, h.console, block).await;
+        assert!(!drift.excluded && drift.status == kaijutsu_types::Status::Done, "{drift:?}");
+        assert!(!kernel.blocks().is_held_private_block(h.console, &block), "settled, so ordinary");
+        assert_eq!(strangers_read(&kernel, h.console, &block).len(), 4, "ordinary reads are not gated");
+        let version = kernel.blocks().version(h.console).unwrap();
+        let count = kernel.blocks().block_snapshots(h.console).unwrap().len();
+
+        settle_drift_answer(&kernel, &ask.request_id, true).unwrap();
+        assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0);
+        assert!(kernel.blocks().settle_held_drift(h.console, &block, true).is_err(), "a settled drift is not settled again");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(kernel.blocks().version(h.console).unwrap(), version, "a second settlement published a change");
+        assert_eq!(kernel.blocks().block_snapshots(h.console).unwrap().len(), count, "a block was duplicated");
+        assert!(!kernel.blocks().is_held_private_block(h.console, &block));
+    }
+
+    /// A denied answer the kernel restarts before settling: private before,
+    /// dismissed (not released) by the new worker, and private after.
+    #[tokio::test]
+    async fn a_restarted_kernel_dismisses_a_denied_drift_and_releases_nothing() {
+        let h = root_house().await;
+        let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("denied before the stop")], &seat(h.lane, h.coder)).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+        let ask = drift_ask(&h.d);
+        let block = drift_in(&h.d, h.console).id;
+        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        assert!(answered.is_ok(), "{}", answered.message());
+
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = restarted(&h.d, dir.path()).await;
+        kernel.blocks().load_one_from_db(h.console).unwrap();
+        assert!(kernel.blocks().is_held_private_block(h.console, &block));
+        assert_eq!(strangers_read(&kernel, h.console, &block), Vec::<&str>::new());
+
+        kernel.start_approval_delivery().unwrap();
+        let drift = settled_in(&kernel, h.console, block).await;
+        assert!(drift.excluded && drift.status == kaijutsu_types::Status::Done, "dismissed, kept: {drift:?}");
+        assert!(kernel.blocks().is_held_private_block(h.console, &block), "a dismissal stays private");
+        assert_eq!(strangers_read(&kernel, h.console, &block), Vec::<&str>::new());
+        assert!(!kernel.kernel_db().lock().drift_block_released(&block).unwrap());
+        assert!(kernel.blocks().block_snapshots_without_held(h.console).unwrap().iter().all(|b| b.id != block));
+    }
+
+    /// Settlement runs from many places at once (the worker's scan, a retry,
+    /// the reconciliation): several threads settle the same allowed answer
+    /// while a reader watches the block. The drift is released once, exactly
+    /// one block carries it, a second settlement and a reconciliation change
+    /// nothing, and the reader never sees it private again after it was not.
+    /// Falsified by `settle_held_drift` accepting a block that is not held.
+    #[tokio::test]
+    async fn concurrent_and_repeated_settlements_release_a_drift_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let h = root_house().await;
+        let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("settled by many")], &seat(h.lane, h.coder)).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+        let ask = drift_ask(&h.d);
+        let block = drift_in(&h.d, h.console).id;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        assert!(answered.is_ok(), "{}", answered.message());
+        let before = h.d.block_store().block_snapshots(h.console).unwrap().len();
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let kernel = h.d.kernel().clone();
+        let watcher = {
+            let (kernel, done) = (kernel.clone(), done.clone());
+            let console = h.console;
+            std::thread::spawn(move || {
+                let mut seen = vec![];
+                while !done.load(Ordering::SeqCst) {
+                    let private = kernel.blocks().is_held_private_block(console, &block);
+                    if seen.last() != Some(&private) { seen.push(private); }
+                }
+                let private = kernel.blocks().is_held_private_block(console, &block);
+                if seen.last() != Some(&private) { seen.push(private); }
+                seen
+            })
+        };
+        let settlers: Vec<_> = (0..6).map(|_| {
+            let (kernel, request) = (kernel.clone(), ask.request_id.clone());
+            std::thread::spawn(move || settle_drift_answer(&kernel, &request, true))
+        }).collect();
+        let results: Vec<_> = settlers.into_iter().map(|t| t.join().unwrap()).collect();
+        done.store(true, Ordering::SeqCst);
+        let seen = watcher.join().unwrap();
+        assert!(results.iter().any(Result::is_ok), "one settlement wins: {results:?}");
+        assert!(seen == [true, false] || seen == [false], "the drift never turned private again after its release: {seen:?}");
+
+        let drift = h.d.block_store().get_block_snapshot(h.console, &block).unwrap().unwrap();
+        assert!(!drift.excluded && drift.status == kaijutsu_types::Status::Done, "{drift:?}");
+        let version = h.d.block_store().version(h.console).unwrap();
+        settle_drift_answer(&kernel, &ask.request_id, true).unwrap();
+        assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0);
+        assert!(h.d.block_store().settle_held_drift(h.console, &block, true).is_err());
+        assert_eq!(h.d.block_store().version(h.console).unwrap(), version, "a repeat published a change");
+        assert_eq!(h.d.block_store().block_snapshots(h.console).unwrap().len(), before, "a block was duplicated");
+        assert_eq!(h.d.block_store().block_snapshots(h.console).unwrap().iter().filter(|b| b.id == block).count(), 1);
+    }
+
     /// A held drift with no ask (the kernel stopped between the block's
     /// insert and its ask), or whose ask closed unanswered, is dismissed at
     /// start; one with an open ask is left held.
