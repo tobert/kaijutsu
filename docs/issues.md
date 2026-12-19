@@ -60,6 +60,21 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   (rubato, already in the tree via `beat-this`) or render (`rustysynth`),
   cached in CAS by source hash plus target format so a clip converts once.
   audiod then refuses or counts, rather than converts, a mismatched cue.
+- **House verbs are authorized per seat, and two entries skip a gate.**
+  Found while opening PCM keep (Kaibo review, 2026-12-19). `verb_restrictions`
+  reads the addressed context's binding, not the caller's, so any
+  authenticated principal that knows a house context's id can run a house verb
+  there through `executeKj`, `shellExecute`, `execute` or `replExec`. `replExec`
+  runs kaish with no `shell_pre_call_hooks`, so the REPL skips the shell gate's
+  ask tier; `executeKj` skips the facade check `shellExecute` applies. The
+  design calls capabilities focus, not security (`docs/instrument-design.md`),
+  but the gate's ask tier is meant to see every statement. Decide whether the
+  REPL should meet the gate and `executeKj` the facade.
+- **Only Gemini hears a kept PCM window.** A published `audio/wav` reaches a
+  model as an Asset-role media block through the context's `audio` slot, and
+  only a provider that reads waveform audio sends the bytes; others get a
+  marker. A listening player needs a Gemini model (or audio-capable local
+  model) in that slot.
 - **Keep-job limits are shared by every caller.** Eight active and 32 total
   `kj audio keep` jobs are counted across all callers: one caller's keeps can
   refuse another's, and its refusal says how many are active. A new keep

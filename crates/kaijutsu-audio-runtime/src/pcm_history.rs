@@ -866,7 +866,7 @@ impl PcmHistoryStore {
         serde_json::json!({
             "state": state,
             "mime": PCM_WAV_MIME,
-            "export_scope": "explicit kj audio keep only; PCM publication is held closed pending verified peer authorization; no automatic uploads or disk recording",
+            "export_scope": "explicit kj audio keep only; no automatic uploads or disk recording",
             "supported_sample_formats": ["i16", "f32"],
             "supported_sample_rates_hz": [PCM_MIN_RATE, kaijutsu_audio::PCM_MAX_RATE],
             "supported_channels": [1, kaijutsu_audio::PCM_MAX_CHANNELS],

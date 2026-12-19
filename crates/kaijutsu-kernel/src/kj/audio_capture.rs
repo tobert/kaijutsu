@@ -122,20 +122,30 @@ async fn invoke(kernel: &Kernel, node: &str, instance: &str, action: &str, param
 }
 
 
-/// Production jobs are MIDI while PCM publication is held closed. The expected
-/// MIME comes from the server-owned job state, never from the peer reply.
+/// The server-owned MIME for a keep source: `pcm:` sources publish WAV,
+/// everything else MIDI history. Fixed when the job is created; the peer's
+/// reply never chooses it.
+fn mime_for_source(source: &str) -> &'static str {
+    if source.starts_with("pcm:") { kaijutsu_audio::PCM_WAV_MIME } else { kaijutsu_audio::MIDI_HISTORY_MIME }
+}
+
+/// The expected MIME comes from the server-owned job state, never from the
+/// peer reply.
 fn expected_mime(job: &Job) -> Result<&'static str, String> {
     match job.state.lock().mime {
-        Some(mime) if mime == kaijutsu_audio::MIDI_HISTORY_MIME => Ok(mime),
-        _ => Err("audio keep has no server-owned MIDI MIME type".into()),
+        Some(mime) if ALLOWED_MIMES.contains(&mime) => Ok(mime),
+        _ => Err("audio keep has no server-owned MIME type".into()),
     }
 }
 
-/// Legacy wire5 daemons omit `mime`; accept that omission. Any explicit field
-/// must match the server-owned expected MIME, and malformed fields are refused.
+/// Legacy wire5 daemons omit `mime` on MIDI keeps; accept that omission
+/// there only. No legacy daemon can produce a PCM take, so a WAV keep must
+/// declare its MIME. Any explicit field must match the server-owned expected
+/// MIME, and malformed fields are refused.
 fn validate_mime(value: &Value, expected: &str) -> Result<(), String> {
     match value.get("mime") {
-        None => Ok(()),
+        None if expected == kaijutsu_audio::MIDI_HISTORY_MIME => Ok(()),
+        None => Err(format!("audio keep reply omits its MIME type; expected '{expected}'")),
         Some(Value::String(mime)) if mime == expected => Ok(()),
         Some(Value::String(mime)) => Err(format!(
             "audio keep MIME '{mime}' does not match expected '{expected}'"
@@ -195,11 +205,11 @@ impl KjDispatcher {
     }
 
     pub(super) async fn audio_keep(&self, node: String, source: String, generation: Uuid, seconds: u32, caller: &KjCaller) -> KjResult {
-        // PCM publication is held closed until keep authorization is enforced
-        // at every peer entry. Refuse at kernel entry before selecting a peer
-        // or allocating staging, so old/custom peers and job slots stay clean.
-        if source.starts_with("pcm:") {
-            return KjResult::Err("PCM keep export is disabled pending verified peer authorization".into());
+        // Every route to a node's keep commands is this house verb: the
+        // generic peer invoke was retired with wire 5 (docs/devlog.md). A keep
+        // with no joined context would skip the house gate, so refuse it.
+        if caller.inv.context_id.is_none() {
+            return KjResult::Err("kj audio keep needs a joined context".into());
         }
         let mut owners = vec![caller.inv.actor_id];
         if caller.inv.principal_id != caller.inv.actor_id { owners.push(caller.inv.principal_id); }
@@ -208,7 +218,7 @@ impl KjDispatcher {
             let id = Uuid::new_v4();
             let path = new_staging(self.kernel()).await?;
             let job = Arc::new(Job { id, node, instance, owners, path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()), state: Mutex::new(State {
-                phase: "reserving", bytes: 0, hash: None, error: None, mime: Some(kaijutsu_audio::MIDI_HISTORY_MIME), protocol_error: false,
+                phase: "reserving", bytes: 0, hash: None, error: None, mime: Some(mime_for_source(&source)), protocol_error: false,
             }), operation: tokio::sync::Mutex::new(()), cancel_poller: Mutex::new(CancelPollerState::default()) });
             if let Err(e) = self.audio_keeps.insert(job.clone()) { cleanup(&job.path.lock())?; return Err(e); }
             Ok(job)
@@ -754,7 +764,7 @@ mod tests {
     /// session with no context: a reconnect is a new session, never a new owner.
     fn caller_as(actor: PrincipalId, requester: PrincipalId) -> crate::kj::KjCaller {
         crate::kj::KjCaller::new(
-            crate::invocation::Invocation::new(requester, None, kaijutsu_types::SessionId::new()).with_actor(actor, None),
+            crate::invocation::Invocation::new(requester, Some(kaijutsu_types::ContextId::new()), kaijutsu_types::SessionId::new()).with_actor(actor, None),
         )
     }
 
@@ -878,20 +888,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pcm_keep_is_rejected_at_kernel_entry_before_jobs_or_peer_call() {
+    async fn a_keep_with_no_joined_context_is_refused_before_any_peer_call() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
         let person = PrincipalId::new();
+        let caller = crate::kj::KjCaller::new(
+            crate::invocation::Invocation::new(person, None, kaijutsu_types::SessionId::new()).with_actor(person, None),
+        );
+        let refused = d.audio_keep("audio/test".into(), "pcm:bluebox:0".into(), Uuid::new_v4(), 1, &caller).await;
+        assert!(refused.message().contains("joined context"), "{}", refused.message());
+        assert!(receiver.try_recv().is_err(), "no peer call without a context");
+        assert!(d.audio_keeps.0.lock().is_empty(), "no job slot either");
+    }
+
+    #[tokio::test]
+    async fn a_pcm_keep_publishes_wav_to_cas_and_releases() {
+        use kaijutsu_cas::ContentStore;
+        let payload = b"RIFF....WAVEfmt test take".to_vec();
+        let hash = kaijutsu_cas::ContentHash::from_data(&payload);
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon_payload = payload.clone();
+        let daemon_hash = hash.to_string();
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            assert_eq!(params["source"], "pcm:bluebox:0");
+            let id = params["id"].as_str().unwrap().to_string();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploading", "bytes": daemon_payload.len(), "mime": kaijutsu_audio::PCM_WAV_MIME,
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_status");
+            std::fs::write(&upload_path, &daemon_payload).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": id, "state": "uploaded", "bytes": daemon_payload.len(), "mime": kaijutsu_audio::PCM_WAV_MIME,
+                "hash": daemon_hash, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_release");
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id": id, "state": "released", "mime": kaijutsu_audio::PCM_WAV_MIME})).unwrap())).unwrap();
+        });
+        let person = PrincipalId::new();
         let caller = caller_as(person, person);
-        for _ in 0..(MAX_ACTIVE * 2) {
-            let refused = d.audio_keep("audio/test".into(), "pcm:mic".into(), Uuid::new_v4(), 1, &caller).await;
-            assert!(!refused.is_ok(), "PCM keep must be refused while held: {refused:?}");
-            assert!(refused.message().contains("disabled"), "{}", refused.message());
+        let kept = d.audio_keep("audio/test".into(), "pcm:bluebox:0".into(), Uuid::new_v4(), 10, &caller).await;
+        assert!(kept.is_ok(), "PCM keep must be accepted: {kept:?}");
+        let id: Uuid = match &kept { KjResult::Ok { data: Some(view), .. } => view["id"].as_str().unwrap().parse().unwrap(), _ => unreachable!() };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let value: Value = serde_json::from_str(d.audio_keep_status(id, &caller).message()).unwrap();
+            if value["state"] == "complete" { break; }
+            assert!(std::time::Instant::now() < deadline, "PCM keep did not complete: {value}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(receiver.try_recv().is_err(), "held PCM keep must not invoke even an old/custom peer");
-        assert!(d.audio_keeps.0.lock().is_empty(), "rejected PCM keeps must not occupy job slots");
+        daemon.await.unwrap();
+        assert_eq!(d.kernel().cas().inspect(&hash).unwrap().unwrap().mime_type, kaijutsu_audio::PCM_WAV_MIME);
+        assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn pcm_sources_get_a_server_owned_wav_mime() {
+        assert_eq!(mime_for_source("pcm:bluebox:0"), kaijutsu_audio::PCM_WAV_MIME);
+        assert_eq!(mime_for_source("24:0"), kaijutsu_audio::MIDI_HISTORY_MIME);
+        // A WAV keep must declare its MIME; only legacy MIDI may omit it.
+        assert!(validate_mime(&json!({}), kaijutsu_audio::PCM_WAV_MIME).is_err());
+        assert!(validate_mime(&json!({}), kaijutsu_audio::MIDI_HISTORY_MIME).is_ok());
+        assert!(validate_mime(&json!({"mime": kaijutsu_audio::MIDI_HISTORY_MIME}), kaijutsu_audio::PCM_WAV_MIME).is_err());
+        assert!(validate_mime(&json!({"mime": kaijutsu_audio::PCM_WAV_MIME}), kaijutsu_audio::PCM_WAV_MIME).is_ok());
     }
 
     #[tokio::test]

@@ -957,7 +957,7 @@ pub(crate) fn spawn_music_input(
                 retention_seconds = limits.retention.as_secs(),
                 source_bytes = limits.source_bytes,
                 artifact_max_bytes = limits.artifact_bytes,
-                "music input opened for bounded RAM capture; PCM publication held closed pending verified peer authorization, no automatic uploads"
+                "music input opened for bounded RAM capture; published only by explicit kj audio keep, no automatic uploads"
             );
             let local_origin = Instant::now();
             let epoch_origin_ns = clock.now_ns();

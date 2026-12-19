@@ -49,11 +49,10 @@ enum AudioCommand {
         node: String,
     },
     /// Protect recent MIDI or PCM in daemon RAM, then upload it to kernel CAS.
-    /// MIDI uploads a JSON history artifact; a `pcm:` source would upload an
-    /// original-rate `audio/wav` artifact with a manifest chunk, but PCM
-    /// publication is held closed pending verified peer authorization and is
-    /// refused rather than staged. PCM windows longer than the format allows
-    /// in 16 MiB are refused, not truncated.
+    /// MIDI uploads a JSON history artifact; a `pcm:` source uploads an
+    /// original-rate `audio/wav` artifact with a manifest chunk. A node
+    /// started with --hold-pcm-keep refuses PCM. PCM windows longer than the
+    /// format allows in 16 MiB are refused, not truncated.
     Keep {
         /// Connected audio node, audio/<host>, such as audio/moltar.
         #[arg(long)]
@@ -1073,6 +1072,10 @@ mod tests {
         ].iter().map(|s| s.to_string()).collect();
         let refused = d.dispatch(&argv, &worker).await;
         assert!(refused.message().contains("not part of this context's work"), "{refused:?}");
+        // PCM is gated the same way, before peer selection or staging.
+        let pcm_argv: Vec<String> = argv.iter().map(|a| if a == "24:0" { "pcm:bluebox:0".to_string() } else { a.clone() }).collect();
+        let refused = d.dispatch(&pcm_argv, &worker).await;
+        assert!(refused.message().contains("not part of this context's work"), "{refused:?}");
         let devices = d.dispatch(&["audio".into(), "devices".into(), "--node".into(), "audio/test".into()], &worker).await;
         assert!(devices.message().contains("not part of this context's work"), "{devices:?}");
 
@@ -1081,6 +1084,8 @@ mod tests {
         binding.grant(Capability::House);
         d.kernel_db().lock().upsert_context_binding(house_ctx, &binding).unwrap();
         let house = caller_with_context(house_ctx);
+        let reached = d.dispatch(&pcm_argv, &house).await;
+        assert!(reached.message().contains("connected instances"), "a house seat reaches peer selection for PCM: {reached:?}");
         let reached = d.dispatch(&argv, &house).await;
         assert!(!reached.is_ok(), "no audio peer is connected: {reached:?}");
         assert!(reached.message().contains("connected instances"), "{reached:?}");

@@ -48,13 +48,18 @@ struct Cli {
     output: Option<String>,
     /// Capture the inputs matching PATTERN, in place of audio.toml's
     /// `pcm.inputs.include`. Repeatable. Each input retains at most 60 s /
-    /// 16 MiB in daemon RAM; PCM publication is held closed pending verified
-    /// peer authorization, with no automatic uploads or disk recording.
+    /// 16 MiB in daemon RAM; nothing leaves the node except a window an
+    /// explicit `kj audio keep` asks for (no automatic uploads or disk
+    /// recording).
     #[arg(long = "music-input", value_name = "PATTERN", conflicts_with = "no_music_input")]
     music_input: Vec<String>,
     /// Capture no PCM input, whatever audio.toml says.
     #[arg(long)]
     no_music_input: bool,
+    /// Refuse `kj audio keep` of PCM sources on this node; MIDI keeps and
+    /// in-RAM capture continue.
+    #[arg(long)]
+    hold_pcm_keep: bool,
     /// Never open devices matching PATTERN, for input or output, in addition
     /// to audio.toml's exclusions. Repeatable.
     #[arg(long, value_name = "PATTERN")]
@@ -157,7 +162,8 @@ async fn run(cli: Cli) -> Result<()> {
     // pinger has learned about the kernel's clock.
     let clock = actor.clock_handle();
     let mut engine = Engine::start(actor, ssh.clone(), context, options.clone()).map_err(anyhow::Error::msg)?;
-    let capture = kaijutsu_audio_runtime::CaptureControl::new(&engine, ssh.clone(), node, instance);
+    let mut capture = kaijutsu_audio_runtime::CaptureControl::new(&engine, ssh.clone(), node, instance);
+    if cli.hold_pcm_keep { capture = capture.hold_pcm_keep(); }
     tracing::info!(host = ssh.host, port = ssh.port, ?context, ?options, "audio node running; kernel drives playback");
     let mut health = tokio::time::interval(Duration::from_millis(100));
     let stopped = shutdown_signal();
@@ -178,6 +184,7 @@ async fn run(cli: Cli) -> Result<()> {
                             "music_inputs": options.music_inputs,
                             "music_input_enabled": options.pcm_inputs,
                             "exclude": options.exclude,
+                            "pcm_keep": !cli.hold_pcm_keep,
                             "rt_priority_requested": options.rt_priority,
                             "clock": clock.snapshot(),
                         })).map_err(|e| e.to_string())

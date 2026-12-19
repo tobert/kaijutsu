@@ -1088,3 +1088,34 @@ fake-producer sample comparison through prepare and CAS publication.
 PCM capture is opt-in by exact input name or id (`--music-input`); no default
 input is opened and no automatic upload occurs. Offline tests cover the fixes;
 physical input and deployment remain unverified.
+
+## audiod follows the rack; PCM keep opens (December 19)
+
+Amy switches the rack off every night and moves devices around. audiod
+exited when a named device was missing (7,577 systemd restarts overnight),
+stopped on output loss and never reopened an input. Amy asked for a daemon
+that connects to every device it is interested in, with a denylist, and
+follows them as they come and go. A device supervisor now reads
+`/proc/asound` every 0.5 s, keys devices by card id (`bluebox:0`), and keeps
+the `audio.toml` policy's inputs and output open, reopening on error, stall,
+replug or renumbering (docs/audio-io.md). Amy's principle: audiod is
+sympathetic to the hardware (native rate, exact device behaviour) and the
+kernel is smart, so media conversion belongs in the kernel.
+
+The bluebox taught the hardware lesson. With plain `arecord`/`aplay`,
+starting playback while its capture ran wedged capture until a power cycle at
+44.1 kHz and dropped the box off USB at 48 kHz; capture started during
+playback was fine. The Dec 18 "VIA hub" wedge was most likely this ordering.
+audiod now starts a card's playback before its capture and runs USB devices
+at their native rate from the card's stream file.
+
+PCM keep was held closed on Dec 16 because the generic peer invoke bypassed
+the CLI gates. That path was retired with wire 5 on Dec 17, and a review
+(Kaibo, DeepSeek) found no other route to a node's keep commands than the
+house-gated `kj audio keep`. Publication now opens: the kernel fixes a
+`pcm:` job's MIME as `audio/wav` at creation and refuses a WAV reply that
+omits it, refuses a keep with no joined context, and still verifies length
+and hash; a node can hold PCM closed with `--hold-pcm-keep`. Left open in
+docs/issues.md: house verbs are authorized per seat, not per caller, and the
+REPL entry skips the shell gate. Both apply to every house verb, MIDI keep
+included.

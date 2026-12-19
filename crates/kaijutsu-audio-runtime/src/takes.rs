@@ -102,8 +102,11 @@ pub struct CaptureControl {
     instance: String,
     /// Read at keep time so the artifact carries the clock offset its window stamps used.
     clock: kaijutsu_client::KernelClockHandle,
-    /// PCM publication is held closed until keep authorization is enforced at
-    /// every authenticated peer entry. No public option enables it yet.
+    /// PCM keeps are published unless this node was started with
+    /// `--hold-pcm-keep`. Keep requests reach a node only through the
+    /// kernel's house-gated `kj audio keep` (the generic peer invoke was
+    /// retired with wire 5), and the kernel verifies length, hash and a
+    /// server-owned MIME before anything enters CAS.
     pcm_keep_enabled: bool,
 }
 
@@ -118,8 +121,14 @@ impl CaptureControl {
             node,
             instance,
             clock: engine.clock.clone(),
-            pcm_keep_enabled: false,
+            pcm_keep_enabled: true,
         }
+    }
+
+    /// Refuse PCM keeps on this node (`--hold-pcm-keep`); MIDI keeps continue.
+    pub fn hold_pcm_keep(mut self) -> Self {
+        self.pcm_keep_enabled = false;
+        self
     }
 
     pub fn shutdown(&self) {
@@ -164,7 +173,7 @@ impl CaptureControl {
                         if take.status.state != "failed" { return Err("only a failed upload can be retried".into()); }
                         if path == take.request.upload_path { return Err("retry requires a fresh staging path".into()); }
                         if take.request.source.starts_with("pcm:") && !self.pcm_keep_enabled {
-                            return Err("PCM keep export is disabled pending verified peer authorization".into());
+                            return Err("PCM keep export is disabled on this node (--hold-pcm-keep)".into());
                         }
                         take.request.upload_path = path.to_string();
                         take.status.upload_path = path.to_string();
@@ -210,7 +219,7 @@ impl CaptureControl {
     async fn keep(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
         if request.source.starts_with("pcm:") {
             if !self.pcm_keep_enabled {
-                return Err("PCM keep export is disabled pending verified peer authorization".into());
+                return Err("PCM keep export is disabled on this node (--hold-pcm-keep)".into());
             }
         } else if self.observation.is_none() {
             return Err("MIDI is disabled".into());
@@ -657,7 +666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pcm_keep_and_retry_fail_closed_by_default() {
+    async fn pcm_keep_and_retry_are_refused_while_held() {
         let control = controller();
         let request = KeepRequest {
             id: Uuid::new_v4(),

@@ -147,18 +147,22 @@ gate. Workers without `house` are refused even on direct dispatch.
 with `state`, `export_scope`, `keep_available`, supported formats,
 retention/byte budgets and per-source `format`, `generation`,
 `covered_seconds`, `max_keep_seconds`, loss counters and errors. MIDI keeps
-upload JSON (`application/vnd.kaijutsu.midi-history+json`). PCM keeps would
+upload JSON (`application/vnd.kaijutsu.midi-history+json`). PCM keeps
 upload an original-rate, original-channel/sample-format WAV (`audio/wav`) with
 a trailing `KJPC` JSON manifest chunk carrying window frames, start/end epoch,
 time map (manifest version 2 adds the fitted `drift_ppb`), clock snapshot and
 loss counters; 16 MiB is the whole artifact limit,
 so a format that cannot fit the requested duration is refused with its
-supported maximum rather than truncated. PCM publication is held closed
-(`keep_available: false`) until keep authorization is enforced at every
-authenticated peer entry. Kernel `kj audio keep` rejects `pcm:` at entry
-before selecting a peer, creating staging, or consuming a job slot, and the
-daemon also refuses `keep`/`keep_retry` before reserving or staging for
-old/custom peers. Peer acknowledgement errors remain ambiguous: lost replies,
+supported maximum rather than truncated (10 s of 48 kHz stereo f32 is about
+3.8 MB). A keep request reaches a node only through the kernel's
+`AudioNodeCommands` capability, sent by the house-gated `kj audio keep`; the
+generic peer invoke that once bypassed the CLI gates was retired with wire 5.
+The kernel refuses a keep with no joined context (which would skip the house
+gate), fixes the artifact's MIME from the source when it creates the job
+(`pcm:` is `audio/wav`, else MIDI history), refuses a WAV reply that omits or
+changes it (only legacy MIDI replies may omit it), and verifies length and
+hash before CAS. A node started with `--hold-pcm-keep` refuses PCM keeps
+(`keep_available: false`) before reserving or staging. Peer acknowledgement errors remain ambiguous: lost replies,
 transport/decode failures and refusal strings all preserve the reserved
 staging/job for status reconciliation or explicit cancellation, preserving
 existing MIDI recovery behavior.
