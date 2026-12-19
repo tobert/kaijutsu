@@ -3473,7 +3473,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
 
         let result = d
@@ -3522,7 +3522,7 @@ mod tests {
         let requester = PrincipalId::new();
         let performer = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), requester);
-        let c = caller_with_context(ctx).with_actor(performer, None);
+        let c = performer_caller_as(&d, ctx, performer).with_actor(performer, None);
         assert_ne!(c.inv.principal_id, c.inv.actor_id, "test needs a distinct requester/performer");
 
         let result = d
@@ -3555,7 +3555,7 @@ mod tests {
     async fn block_create_explicit_content_type() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("typed"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
         let result = d.dispatch(&[
             s("block"), s("create"), s("--role"), s("system"), s("--kind"), s("text"),
             s("--content-type"), s("text/markdown"), s("--content"), s("--literal\n\n"),
@@ -3580,7 +3580,7 @@ mod tests {
     async fn block_create_turn_scoped_marks_a_system_notification() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("tale"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
         let result = d.dispatch(&[
             s("block"), s("create"), s("--role"), s("system"), s("--kind"), s("notification"),
             s("--turn-scoped"), s("--content"), s("Stay in the scene."),
@@ -3609,7 +3609,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
 
         let result = d
@@ -3637,7 +3637,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
 
         let result = d
@@ -3661,7 +3661,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(
@@ -3682,7 +3682,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(
@@ -3703,7 +3703,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
 
         // First block as the parent.
@@ -3812,7 +3812,7 @@ mod tests {
     async fn block_create_refuses_png_bytes_declared_as_jpeg() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("img"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
         let hash = d.kernel().cas().store(TEST_REAL_PNG, "image/png").expect("cas store");
 
         let result = d.dispatch(&[
@@ -3831,7 +3831,7 @@ mod tests {
     async fn block_create_refuses_text_bytes_declared_as_png() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("img"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
         let hash = d
             .kernel()
             .cas()
@@ -3853,7 +3853,7 @@ mod tests {
     async fn block_create_accepts_genuine_png_and_jpeg() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("img"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
 
         let png_hash = d.kernel().cas().store(TEST_REAL_PNG, "image/png").expect("cas store");
         let result = d.dispatch(&[
@@ -3880,7 +3880,7 @@ mod tests {
     async fn block_create_checks_audio_against_the_cas_record() {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("aud"), PrincipalId::new());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(&d, ctx);
         let wav = d.kernel().cas().store(b"RIFFfakewav", "audio/wav").expect("cas store");
         let ogg = d.kernel().cas().store(b"OggSfake", "audio/ogg").expect("cas store");
 
@@ -3925,7 +3925,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_text_block(&d, ctx, "x");
         // Confirm starting state is Done (from insert_block_as default).
         let before = d
@@ -3962,7 +3962,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_text_block(&d, ctx, "x");
 
         let short = super::short_key(&bid);
@@ -4064,7 +4064,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_text_block(&d, ctx, "one");
         insert_text_block(&d, ctx, "two");
         d.dispatch(&[s("block"), s("status"), bid.to_key(), s("waiting")], &c)
@@ -4152,7 +4152,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let text_id = insert_text_block(&d, ctx, "hello");
         let wav1 = d.kernel().cas().store(b"RIFF1", "audio/wav").unwrap();
         let wav2 = d.kernel().cas().store(b"RIFF2", "audio/wav").unwrap();
@@ -4205,7 +4205,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_text_block(&d, ctx, "x");
 
         let result = d
@@ -4232,7 +4232,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_text_block(&d, ctx, "x");
 
         for (name, expected) in [
@@ -4268,7 +4268,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "first\nthird");
 
@@ -4304,7 +4304,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // 4 lines so we have something to drop.
         let bid = insert_text_block(&d, ctx, "a\nb\nc\nd");
@@ -4341,7 +4341,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "untouched");
 
@@ -4377,7 +4377,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "alpha\nbeta\ngamma");
 
@@ -4425,7 +4425,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // Line 0 is 10 chars but 16 bytes — a byte offset for line 1 (16)
         // happens to equal the whole content's CHAR length (16), so the buggy
@@ -4469,7 +4469,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // Line 0 is 6 chars but 18 bytes; whole content is 8 chars, 20 bytes.
         // The buggy byte offset for line 1 (19) exceeds the CHAR length (8) —
@@ -4511,7 +4511,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // Content is 24 chars; the buggy byte range for line 1 is 16..26 —
         // 26 > 24 trips PositionOutOfBounds on a valid delete.
@@ -4552,7 +4552,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // Line 0 is 11 chars / 15 bytes. The buggy byte range for line 1 is
         // 15..19; char length is 19, so bounds PASS and chars 15..19 — which
@@ -4600,7 +4600,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "改善 ✅\nstale\nkeep");
 
@@ -4639,7 +4639,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "old\nstale\nkeep");
 
@@ -4679,7 +4679,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "actual content");
 
@@ -4724,7 +4724,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // 3 lines → append position is line=4 (`line_count + 1`).
         let bid = insert_text_block(&d, ctx, "a\nb\nc");
@@ -4791,7 +4791,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "hello");
 
@@ -4827,7 +4827,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let (bid, hash) = insert_cas_asset_block(&d, ctx, TEST_REAL_PNG, "image/png", None);
 
@@ -4860,7 +4860,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "abc");
 
@@ -4885,7 +4885,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(
@@ -4911,7 +4911,7 @@ mod tests {
         let ctx_a = register_context_with_doc(&d, Some("ctx-a"), principal);
         let ctx_b = register_context_with_doc(&d, Some("ctx-b"), principal);
         let bid = insert_text_block(&d, ctx_b, "hello");
-        let mut c = caller_with_context(ctx_a);
+        let mut c = performer_caller(&d, ctx_a);
         c.inv.principal_id = principal;
 
         let short = super::short_key(&bid);
@@ -5333,7 +5333,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         // Stored at version 0 — a stale parser — so the report has a real
         // old→new transition to show.
@@ -5392,7 +5392,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let mut c = caller_with_context(ctx);
+        let mut c = performer_caller(&d, ctx);
         c.inv.principal_id = principal;
         let bid = insert_projected_block(
             &d,

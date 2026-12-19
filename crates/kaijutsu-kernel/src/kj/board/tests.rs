@@ -2681,8 +2681,10 @@ async fn a_kept_board_draft_is_typable_by_requester_and_performer_only() {
     binding.grant(Capability::Editor);
     let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &binding);
     let requester = caller_as(alice_id, Some(alice_ctx));
-    let performer_id = PrincipalId::new();
-    let performer = requester.clone().with_actor(performer_id, None);
+    // The performer plays its own context, from which it spends its own loadout.
+    let performer_id = create_character(&d, "alice-performer", false).await;
+    let performer_ctx = register_bound_context(&d, "performer-ctx", performer_id, Some(root_ctx), &binding);
+    let performer = caller_as(alice_id, Some(performer_ctx)).with_actor(performer_id, None);
     let outsider = PrincipalId::new();
     let stranger = KjCaller::new(crate::invocation::Invocation::new(outsider, Some(alice_ctx), SessionId::new()));
 

@@ -161,6 +161,7 @@ mod tests {
         kernel.vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\n").await.unwrap();
         let requester = crate::kj::test_helpers::root_character(&dispatcher);
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured-lifetime"), None, requester);
+        dispatcher.kernel_db().lock().update_performer(context, Some(requester)).unwrap();
         kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
         (dispatcher, ShellIdentity { requester, performer: requester, reviewer: None,
             context, session: kaijutsu_types::SessionId::new() })
@@ -295,6 +296,7 @@ mod tests {
         let requester = PrincipalId::new();
         let performer = PrincipalId::new();
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured"), None, requester);
+        dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
         kernel.blocks().create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
         let content = "literal $(echo unexpected); $HOME `echo unexpected` \"quotes\" \\ end";
         let argv: Vec<String> = ["block", "create", "--role", "user", "--kind", "text", "--content", content]

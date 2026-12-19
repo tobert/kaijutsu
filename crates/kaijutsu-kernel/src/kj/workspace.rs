@@ -372,7 +372,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("workspace"), s("create"), s("alpha-ws")], &c).await;
         d.dispatch(&[s("workspace"), s("create"), s("beta-ws")], &c).await;
@@ -417,7 +417,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(
@@ -448,7 +448,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(
@@ -484,7 +484,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("workspace"), s("create"), s("ws3")], &c)
             .await;
@@ -518,7 +518,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("workspace"), s("create"), s("ws4")], &c)
             .await;
@@ -554,7 +554,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         d.dispatch(&[s("workspace"), s("create"), s("ws6")], &c)
             .await;
 

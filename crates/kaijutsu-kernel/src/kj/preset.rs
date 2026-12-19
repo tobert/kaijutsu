@@ -261,7 +261,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("preset"), s("save"), s("fast")], &c).await;
         d.dispatch(&[s("preset"), s("save"), s("slow")], &c).await;
@@ -297,7 +297,7 @@ mod tests {
     async fn preset_save_rejects_reserved_label() {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("ctx"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(&[s("preset"), s("save"), s("window")], &c)
             .await;
@@ -323,7 +323,7 @@ mod tests {
         use crate::kj::KjResult;
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("ctx"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         // The test dispatcher doesn't run the rpc init hook, so they start absent.
         let before = d.dispatch(&[s("preset"), s("list")], &c).await;
@@ -354,7 +354,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(&[s("preset"), s("save"), s("fast"), s("--desc"), s("Fast preset")], &c)
@@ -396,7 +396,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("preset"), s("save"), s("p"), s("--desc"), s("first")], &c).await;
         let result = d.dispatch(&[s("preset"), s("save"), s("p"), s("--desc"), s("second")], &c).await;
@@ -426,7 +426,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("preset"), s("save"), s("doomed")], &c).await;
 

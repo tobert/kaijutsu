@@ -1966,7 +1966,7 @@ esac
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let caller = caller_with_context(src);
+        let caller = performer_caller(&d, src);
         for content in ["one", "two", "three"] {
             let r = d
                 .dispatch(
@@ -2008,7 +2008,7 @@ esac
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let caller = caller_with_context(src);
+        let caller = performer_caller(&d, src);
         for content in ["one", "two"] {
             d.dispatch(&argv(&["drift", "push", "--stage", "dst", content]), &caller)
                 .await;
@@ -3654,7 +3654,10 @@ esac
         assert!(!pending.is_ok(), "a cross-context rotation while the signoff is held is refused: {}", pending.message());
         assert!(pending.message().contains("already has a rotation"),
             "the pending rotation is named: {}", pending.message());
-        let outsider = caller_with_context(rot);
+        // An outsider performs a context of its own with a full loadout, so only the
+        // rotation's own authority rule can refuse it.
+        let outsider_ctx = register_context(&d, Some("outsider"), None, PrincipalId::new());
+        let outsider = performer_caller(&d, outsider_ctx);
         let refused = d.dispatch(&argv(&["context", "rotate", &rot.to_hex()]), &outsider).await;
         assert!(!refused.is_ok(), "a caller with no authority may not rotate: {}", refused.message());
         assert!(!refused.message().contains("already has a rotation"),
@@ -4225,7 +4228,7 @@ esac
                 d.block_store()
                     .create_document(dst, crate::DocumentKind::Conversation, None)
                     .unwrap();
-                let caller = caller_with_context(src);
+                let caller = performer_caller(&d, src);
                 let r = d
                     .dispatch(&argv(&["drift", "push", "--stage", "wired-dst", "hello"]), &caller)
                     .await;

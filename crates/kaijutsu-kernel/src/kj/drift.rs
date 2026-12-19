@@ -1452,7 +1452,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let _dst = register_context(&d, Some("dst"), None, principal);
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d
             .dispatch(
                 &[
@@ -1489,7 +1489,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("dst"), s("hello from src")], &c)
             .await;
@@ -1532,7 +1532,7 @@ mod tests {
         let lease = turns.begin(dst);
         turns.open_ingress(dst, lease.id(), lease.interrupt());
 
-        let result = d.dispatch(&[s("drift"), s("push"), s("dst"), s("mid-turn finding")], &caller_with_context(src)).await;
+        let result = d.dispatch(&[s("drift"), s("push"), s("dst"), s("mid-turn finding")], &performer_caller(&d, src)).await;
         assert!(result.is_ok(), "push failed: {}", result.message());
         let drift = d.block_store().block_snapshots(dst).unwrap().into_iter()
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift).expect("drift block");
@@ -1719,7 +1719,6 @@ mod tests {
     async fn only_a_contexts_performer_or_verified_owner_spends_its_loadout() {
         use crate::mcp::{Capability, ContextToolBinding};
         let h = root_house().await;
-        h.d.enforce_context_authority_for_test();
         let mut loadout = ContextToolBinding::new();
         loadout.grant(Capability::Operator);
         h.d.kernel_db().lock().upsert_context_binding(h.lane, &loadout).unwrap();
@@ -1747,7 +1746,6 @@ mod tests {
     async fn naming_a_context_lends_neither_its_loadout_nor_its_seat() {
         use crate::mcp::{Capability, ContextToolBinding};
         let h = root_house().await;
-        h.d.enforce_context_authority_for_test();
         let mut loadout = ContextToolBinding::new();
         loadout.grant(Capability::Operator);
         loadout.grant(Capability::Drive);
@@ -2042,7 +2040,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let sender = caller_with_context(src);
+        let sender = performer_caller(&d, src);
         assert_ne!(
             sender.inv.principal_id,
             d.block_store().principal_id(),
@@ -2081,7 +2079,7 @@ mod tests {
             .unwrap();
 
         let performer = PrincipalId::new();
-        let sender = caller_with_context(src).with_actor(performer, None);
+        let sender = performer_caller_as(&d, src, performer).with_actor(performer, None);
         assert_ne!(
             sender.inv.principal_id, sender.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -2128,9 +2126,9 @@ mod tests {
             .unwrap();
 
         // Two principals sharing one context: one stages, the other flushes.
-        let stager = caller_with_context(src);
-        let mut flusher = caller_with_context(src);
-        flusher.inv.context_id = stager.inv.context_id;
+        let stager = performer_caller(&d, src);
+        // The flusher is the control plane, a different principal and actor.
+        let flusher = crate::kj::KjCaller { privileged: true, ..caller_with_context(src) };
         assert_ne!(
             stager.inv.principal_id, flusher.inv.principal_id,
             "fixture must use two distinct principals or the assertion is vacuous"
@@ -2182,7 +2180,7 @@ mod tests {
             .unwrap();
 
         let performer = PrincipalId::new();
-        let stager = caller_with_context(src).with_actor(performer, None);
+        let stager = performer_caller_as(&d, src, performer).with_actor(performer, None);
         assert_ne!(
             stager.inv.principal_id, stager.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -2236,7 +2234,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d
             .dispatch(
                 &[s("drift"), s("push"), s("--stage"), s("dst"), s("later")],
@@ -2282,7 +2280,7 @@ mod tests {
         // No document on the target — insertion cannot succeed.
         let _dst = register_context(&d, Some("nodoc"), None, principal);
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("nodoc"), s("precious")], &c)
             .await;
@@ -2322,7 +2320,7 @@ mod tests {
         let dst = register_context(&d, Some("perf-fail-dst"), None, owner);
 
         let performer = PrincipalId::new();
-        let c = caller_with_context(src).with_actor(performer, None);
+        let c = performer_caller_as(&d, src, performer).with_actor(performer, None);
         assert_ne!(
             c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -2378,7 +2376,7 @@ mod tests {
             .create_document(parent, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(child);
+        let c = performer_caller(&d, child);
         let result = d
             .dispatch(&[s("drift"), s("push"), s(".parent"), s("upward")], &c)
             .await;
@@ -2406,7 +2404,7 @@ mod tests {
             .create_document(me, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(me);
+        let c = performer_caller(&d, me);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("."), s("note to self")], &c)
             .await;
@@ -2426,7 +2424,7 @@ mod tests {
         d.block_store()
             .create_document(target, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         c.cancel.cancel();
 
         let result = d.dispatch(
@@ -2456,7 +2454,7 @@ mod tests {
         let source = register_context(&d, Some("rc-fault-drift-source"), None, principal);
         let target = register_context(&d, Some("rc-fault-drift-target"), None, principal);
         d.block_store().create_document(target, crate::DocumentKind::Conversation, None).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
             AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
             _ => Authorization::Allow,
@@ -2487,7 +2485,7 @@ mod tests {
         let _a = register_context(&d, Some("cc-proj-aaaa"), None, principal);
         let _b = register_context(&d, Some("cc-proj-bbbb"), None, principal);
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("cc-proj"), s("hi")], &c)
             .await;
@@ -2526,7 +2524,7 @@ mod tests {
             .unwrap();
         d.kernel_db().lock().archive_context(target).unwrap();
 
-        let c = caller_with_context(pusher);
+        let c = performer_caller(&d, pusher);
         // Address it by full UUID — the path that bypasses the active-context
         // filter and is therefore the one that must be gated here.
         let result = d
@@ -2561,7 +2559,7 @@ mod tests {
             .unwrap();
         d.kernel_db().lock().conclude_context(target).unwrap();
 
-        let c = caller_with_context(pusher);
+        let c = performer_caller(&d, pusher);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("target"), s("hi")], &c)
             .await;
@@ -2594,7 +2592,7 @@ mod tests {
             .unwrap();
         d.kernel_db().lock().archive_context(target).unwrap();
 
-        let c = caller_with_context(pusher);
+        let c = performer_caller(&d, pusher);
         let result = d
             .dispatch(
                 &[s("drift"), s("push"), s("--stage"), target.to_hex(), s("hi")],
@@ -2627,7 +2625,7 @@ mod tests {
             .create_document(target, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(pusher);
+        let c = performer_caller(&d, pusher);
         let staged = d
             .dispatch(
                 &[s("drift"), s("push"), s("--stage"), s("target"), s("hi")],
@@ -2661,7 +2659,7 @@ mod tests {
         let src = register_context(&d, Some("a"), None, principal);
         let _dst = register_context(&d, Some("b"), None, principal);
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         d.dispatch(&[s("drift"), s("push"), s("--stage"), s("b"), s("content")], &c)
             .await;
 
@@ -2680,7 +2678,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("lonely"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("drift"), s("flush")], &c).await;
         assert!(result.is_ok());
         assert!(result.message().contains("nothing to flush"));
@@ -2698,7 +2696,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         d.dispatch(
             &[
                 s("drift"),
@@ -2725,7 +2723,7 @@ mod tests {
         let src = register_context(&d, Some("sender"), None, principal);
         let dst = register_context(&d, Some("receiver"), None, principal);
         d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         d.dispatch(&[s("drift"), s("push"), s("--stage"), s("receiver"), s("staged finding")], &c).await;
         let turns = d.kernel().turns();
         let lease = turns.begin(dst);
@@ -2757,7 +2755,7 @@ mod tests {
             "kj block create --role system --kind notification --content flush-before-cancel; sleep 10",
         )
         .await;
-        let caller = caller_with_context(src);
+        let caller = performer_caller(&d, src);
         for content in ["first-delivery", "unattempted-delivery"] {
             let staged = d.dispatch(
                 &[s("drift"), s("push"), s("--stage"), s("cancel-flush-target"), s(content)],
@@ -2809,7 +2807,7 @@ mod tests {
         let src = register_context(&d, Some("rc-fault-flush-source"), None, principal);
         let dst = register_context(&d, Some("rc-fault-flush-target"), None, principal);
         d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
-        let caller = caller_with_context(src);
+        let caller = performer_caller(&d, src);
         for content in ["first-delivery", "unattempted-delivery"] {
             let staged = d.dispatch(
                 &[s("drift"), s("push"), s("--stage"), s("rc-fault-flush-target"), s(content)], &caller,
@@ -2873,7 +2871,7 @@ mod tests {
         }
 
         // Stage a deliverable item so flush proceeds past the empty-staging guard.
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         d.dispatch(&[s("drift"), s("push"), s("--stage"), s("dst"), s("ok")], &c)
             .await;
         let result = d.dispatch(&[s("drift"), s("flush")], &c).await;
@@ -2931,7 +2929,7 @@ mod tests {
             assert!(router.queue().is_empty(), "nothing may remain staged");
         }
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let result = d.dispatch(&[s("drift"), s("flush")], &c).await;
         assert!(result.is_ok(), "flush: {}", result.message());
         assert!(
@@ -2996,7 +2994,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
 
         // Push + flush is what writes the edge.
         let push = d
@@ -3057,7 +3055,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
         let push = d
             .dispatch(
                 &[s("drift"), s("push"), s("--stage"), s("dst"), s("finding")],
@@ -3173,7 +3171,7 @@ mod tests {
             .create_document(dst, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(dst);
+        let c = performer_caller(&d, dst);
         let result = d.dispatch(&[s("drift"), s("pull"), s("src-ctx")], &c).await;
         assert!(!result.is_ok());
         assert!(
@@ -3189,7 +3187,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("self-ctx"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(&[s("drift"), s("pull"), s("self-ctx")], &c)
             .await;
@@ -3236,7 +3234,7 @@ mod tests {
             Arc::new(Provider::Mock(MockClient::new("PULL-SUMMARY"))),
         );
 
-        let c = caller_with_context(dest);
+        let c = performer_caller(&d, dest);
         let result = d
             .dispatch(&[s("drift"), s("pull"), s("source")], &c)
             .await;
@@ -3294,7 +3292,7 @@ mod tests {
         );
 
         let performer = PrincipalId::new();
-        let c = caller_with_context(dest).with_actor(performer, None);
+        let c = performer_caller_as(&d, dest, performer).with_actor(performer, None);
         assert_ne!(
             c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -3354,7 +3352,7 @@ mod tests {
             reg.register("cheap", Arc::new(Provider::Mock(MockClient::new("CHEAP-DISTILL"))));
         }
 
-        let c = caller_with_context(dest);
+        let c = performer_caller(&d, dest);
         let result = d.dispatch(&[s("drift"), s("pull"), s("source")], &c).await;
         assert!(result.is_ok(), "pull failed: {}", result.message());
         let blocks = d.block_store().block_snapshots(dest).unwrap();
@@ -3388,7 +3386,7 @@ mod tests {
             .unwrap();
         d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(MockClient::new("MUST-NOT-RUN"))));
 
-        let c = caller_with_context(dest);
+        let c = performer_caller(&d, dest);
         let result = d.dispatch(&[s("drift"), s("pull"), s("source")], &c).await;
         assert!(!result.is_ok(), "a pull with no distill slot must refuse");
         let msg = result.message();
@@ -3659,7 +3657,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("orphan"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("drift"), s("merge")], &c).await;
         assert!(!result.is_ok());
         assert!(
@@ -3684,7 +3682,7 @@ mod tests {
             .create_document(child, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(child);
+        let c = performer_caller(&d, child);
         let result = d.dispatch(&[s("drift"), s("merge")], &c).await;
         assert!(!result.is_ok());
         assert!(
@@ -3707,7 +3705,7 @@ mod tests {
         d.block_store().create_document(child, crate::DocumentKind::Conversation, None).unwrap();
         d.kernel_db().lock().archive_context(parent).unwrap();
 
-        let result = d.dispatch(&[s("drift"), s("merge")], &caller_with_context(child)).await;
+        let result = d.dispatch(&[s("drift"), s("merge")], &performer_caller(&d, child)).await;
         assert!(!result.is_ok(), "an archived target must refuse a merge");
         assert!(result.message().contains("archived"), "msg: {}", result.message());
         let blocks = d.block_store().block_snapshots(parent).unwrap();
@@ -3791,7 +3789,7 @@ mod tests {
         mock_distiller(&d, "PULL-SUMMARY").await;
 
         let argv = [s("drift"), s("pull"), s("order-source")];
-        let offered = offered_while_drift_rc_runs(&d, dest, &argv, &caller_with_context(dest)).await;
+        let offered = offered_while_drift_rc_runs(&d, dest, &argv, &performer_caller(&d, dest)).await;
         assert!(offered.is_empty(), "the drift was offered before its rc ran: {offered:?}");
     }
 
@@ -3814,7 +3812,7 @@ mod tests {
         mock_distiller(&d, "MERGE-SUMMARY").await;
 
         let argv = [s("drift"), s("merge")];
-        let offered = offered_while_drift_rc_runs(&d, parent, &argv, &caller_with_context(child)).await;
+        let offered = offered_while_drift_rc_runs(&d, parent, &argv, &performer_caller(&d, child)).await;
         assert!(offered.is_empty(), "the drift was offered before its rc ran: {offered:?}");
     }
 
@@ -3826,7 +3824,7 @@ mod tests {
         let src = register_context(&d, Some("order-sender"), None, principal);
         let dst = register_context(&d, Some("order-receiver"), None, principal);
         d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
-        let caller = caller_with_context(src);
+        let caller = performer_caller(&d, src);
         let staged = d.dispatch(&[s("drift"), s("push"), s("--stage"), s("order-receiver"), s("staged")], &caller).await;
         assert!(staged.is_ok(), "stage failed: {}", staged.message());
 
@@ -3872,7 +3870,7 @@ mod tests {
             Arc::new(Provider::Mock(MockClient::new("MERGE-SUMMARY"))),
         );
 
-        let c = caller_with_context(child);
+        let c = performer_caller(&d, child);
         let result = d.dispatch(&[s("drift"), s("merge")], &c).await;
         assert!(result.is_ok(), "drift merge failed: {}", result.message());
 
@@ -3928,7 +3926,7 @@ mod tests {
         );
 
         let performer = PrincipalId::new();
-        let c = caller_with_context(child).with_actor(performer, None);
+        let c = performer_caller_as(&d, child, performer).with_actor(performer, None);
         assert_ne!(
             c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -3958,7 +3956,7 @@ mod tests {
         let ctx = register_context(&d, Some("x"), None, principal);
         let _dst = register_context(&d, Some("y"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("drift"), s("push"), s("y")], &c).await;
         assert!(!result.is_ok());
         assert!(
@@ -3975,7 +3973,7 @@ mod tests {
         let ctx = register_context(&d, Some("x"), None, principal);
         let _dst = register_context(&d, Some("y"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("drift"), s("push"), s("y")], &c).await;
         assert!(!result.is_ok());
         assert!(
@@ -3997,7 +3995,7 @@ mod tests {
             .create_document(ctx, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("dst"), s("--summarize")], &c)
             .await;
@@ -4017,7 +4015,7 @@ mod tests {
         let src = register_context(&d, Some("sender"), None, principal);
         let dst_no_doc = register_context(&d, Some("nodoc"), None, principal);
 
-        let c = caller_with_context(src);
+        let c = performer_caller(&d, src);
 
         // Stage to a context WITHOUT a document — insertion will fail at flush
         d.dispatch(

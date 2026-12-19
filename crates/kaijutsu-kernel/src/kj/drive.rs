@@ -60,8 +60,6 @@ impl KjDispatcher {
         // performs, not one the caller merely names as its own.
         let performs_target = self.kernel_db().lock().get_context(target)
             .ok().flatten().is_some_and(|row| row.performer == Some(caller.inv.actor_id));
-        let performs_target = performs_target
-            || (self.context_authority_is_lenient() && Some(target) == caller.inv.context_id);
         // The person who owns the target, on her verified user key, drives it too.
         if caller.privileged || performs_target || self.owns_with_user_key(caller, target)
             || self.require_cap(caller, crate::mcp::Capability::Operator, verb).is_ok()
@@ -354,7 +352,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("drive")], &c).await;
@@ -384,7 +382,7 @@ mod tests {
         seed_with_block(&d, ctx, principal);
         let mut observer = d.kernel().turn_flows().subscribe("turn.requested");
         d.kernel().shutdown_runtime_worker().await.unwrap();
-        let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("drive")], &performer_caller(&d, ctx)).await;
         assert!(!result.is_ok(), "an observer accepted work for a stopped executor");
         assert!(result.message().contains("shut down"), "{}", result.message());
         assert!(observer.try_recv().is_none(), "rejected work is not announced as accepted");
@@ -397,7 +395,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("unobserved"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("drive")], &performer_caller(&d, ctx)).await;
         assert!(result.is_ok(), "runtime admission should not need observers: {}", result.message());
         d.kernel().shutdown_runtime_worker().await.unwrap();
         assert!(!d.kernel().turn_in_flight(ctx));
@@ -421,7 +419,7 @@ mod tests {
         seed_with_block(&d, gone, principal);
         d.kernel_db().lock().archive_context(gone).unwrap();
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         // Address it by full UUID — the path that bypasses the active-context
         // filter and is therefore the one that must be gated here.
         let result = d.dispatch(&[s("drive"), gone.to_hex()], &c).await;
@@ -442,7 +440,7 @@ mod tests {
         seed_with_block(&d, done, principal);
         d.kernel_db().lock().conclude_context(done).unwrap();
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d.dispatch(&[s("drive"), s("done")], &c).await;
         assert!(!result.is_ok(), "concluded context must not be drivable");
         assert!(
@@ -468,7 +466,7 @@ mod tests {
             .update_context_state(curating, kaijutsu_types::ContextState::Staging)
             .unwrap();
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d.dispatch(&[s("drive"), s("curating")], &c).await;
         assert!(!result.is_ok(), "staging context must not be drivable");
         assert!(
@@ -486,7 +484,7 @@ mod tests {
         let other = register_context(&d, Some("other"), None, principal);
         seed_with_block(&d, here, principal);
         seed_with_block(&d, other, principal);
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("drive"), s("other")], &c).await;
@@ -510,7 +508,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("drive"), s("--prompt"), s("go")], &c).await;
@@ -533,7 +531,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let before = d.block_store().block_snapshots(ctx).unwrap().len();
@@ -581,11 +579,11 @@ mod tests {
         let (bare, prompted) = (watched("bare"), watched("prompted"));
         d.kernel_db().lock().record_path_event("/h/a", true, 1, true).unwrap();
 
-        let result = d.dispatch(&[s("drive")], &caller_with_context(bare)).await;
+        let result = d.dispatch(&[s("drive")], &performer_caller(&d, bare)).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
         assert_eq!(d.kernel_db().lock().pending_watches(bare).unwrap().len(), 1, "no prompt, no delivery");
 
-        let result = d.dispatch(&[s("drive"), s("--prompt"), s("go")], &caller_with_context(prompted)).await;
+        let result = d.dispatch(&[s("drive"), s("--prompt"), s("go")], &performer_caller(&d, prompted)).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
         let blocks = d.block_store().block_snapshots(prompted).unwrap();
         let at = blocks.iter().position(|b| b.content == "go").unwrap();
@@ -604,7 +602,7 @@ mod tests {
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
         let banto = PrincipalId::new();
-        let c = caller_with_context(ctx).with_actor(banto, None);
+        let c = performer_caller_as(&d, ctx, banto).with_actor(banto, None);
         assert_ne!(c.inv.principal_id, c.inv.actor_id, "fixture needs a performer distinct from the requester");
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
@@ -696,7 +694,8 @@ mod tests {
             crate::mcp::ContextToolBinding::with_instances(vec![crate::mcp::InstanceId::new("drive.probe")])).await.unwrap();
         crate::mcp::loaded::load_every_bound_tool(d.kernel(), lane).await;
 
-        let mut caller = caller_with_context(lane).with_actor(banto, Some(amy));
+        let banto_seat = register_context(&d, Some("banto-seat"), None, banto);
+        let mut caller = performer_caller_as(&d, banto_seat, banto).with_actor(banto, Some(amy));
         caller.inv.principal_id = amy;
         let result = d.dispatch(&[s("drive"), s("lane"), s("--prompt"), s("look")], &caller).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
@@ -722,7 +721,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let before = d.block_store().block_snapshots(ctx).unwrap().len();
@@ -738,7 +737,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("drive")], &c).await;
@@ -762,7 +761,7 @@ mod tests {
         let principal = PrincipalId::new();
         // Context with no document/blocks at all.
         let ctx = register_context(&d, Some("empty"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         // A subscriber exists, so failure must come from the no-blocks guard,
         // not from the no-driver path.
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -786,7 +785,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         d.kernel().shutdown_runtime_worker().await.unwrap();
 
         let result = d.dispatch(&[s("drive")], &c).await;
@@ -824,7 +823,7 @@ mod tests {
         binding.grant(crate::mcp::Capability::House);
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         // A subscriber exists, so a pass would actually publish — isolate the gate.
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
@@ -863,7 +862,7 @@ mod tests {
         binding.grant(crate::mcp::Capability::House);
         binding.grant(crate::mcp::Capability::Drive);
         d.kernel_db().lock().upsert_context_binding(kohai, &binding).unwrap();
-        let c = caller_with_context(kohai);
+        let c = performer_caller(&d, kohai);
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         for reachable in [".senpai", "up", "."] {
@@ -905,7 +904,7 @@ mod tests {
         binding.grant(crate::mcp::Capability::Drive);
         binding.grant(crate::mcp::Capability::Senpai);
         d.kernel_db().lock().upsert_context_binding(senpai, &binding).unwrap();
-        let c = caller_with_context(senpai);
+        let c = performer_caller(&d, senpai);
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         for reachable in [".", ".senpai", "worker"] {
@@ -928,7 +927,7 @@ mod tests {
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::Drive);
         d.kernel_db().lock().upsert_context_binding(me, &binding).unwrap();
-        let c = caller_with_context(me);
+        let c = performer_caller(&d, me);
         let result = d.dispatch(&[s("drive"), s("other")], &c).await;
         assert!(!result.is_ok() && result.message().contains("direct kohai"), "{}", result.message());
         let help = d.dispatch(&[s("drive"), s("--help")], &c).await;
@@ -951,7 +950,7 @@ mod tests {
         d.kernel_db().lock().upsert_context_binding(kohai, &binding).unwrap();
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
-        let result = d.dispatch(&[s("drive"), s(".senpai")], &caller_with_context(kohai)).await;
+        let result = d.dispatch(&[s("drive"), s(".senpai")], &performer_caller(&d, kohai)).await;
         assert!(result.is_ok(), "kohai with drive should drive .senpai without house: {}", result.message());
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
@@ -969,7 +968,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("warm"), None, principal);
         seed_with_block(&d, ctx, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let running = d.kernel().turns().begin(ctx);
@@ -1021,7 +1020,7 @@ mod tests {
             vec![crate::mcp::InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE)])).await.unwrap();
         crate::mcp::loaded::load_every_bound_tool(d.kernel(), ctx).await;
 
-        let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("drive")], &performer_caller(&d, ctx)).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1049,7 +1048,7 @@ mod tests {
         crate::kj::test_helpers::install_rc_script_file(&d, "/config/rc/kohai/done/S10-note.kai",
             "kj block create --role system --kind text --content \"verb:$KJ_DONE_STATUS\"").await;
 
-        let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("drive")], &performer_caller(&d, ctx)).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1080,7 +1079,7 @@ mod tests {
         }
         let mut observer = d.kernel().turn_flows().subscribe("turn.requested");
         let before = d.block_store().block_snapshots(ctx).unwrap().len();
-        let result = d.dispatch(&[s("drive"), s("--prompt"), s("try again")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("drive"), s("--prompt"), s("try again")], &performer_caller(&d, ctx)).await;
         assert!(!result.is_ok(), "a refused context must not be driven");
         assert!(result.message().contains("declined") && result.message().contains("prompt"), "{}", result.message());
         assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), before, "no seed was written");
