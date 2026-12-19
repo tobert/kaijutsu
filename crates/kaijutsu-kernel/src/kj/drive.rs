@@ -56,7 +56,14 @@ impl KjDispatcher {
         target: kaijutsu_types::ContextId,
         verb: &str,
     ) -> Result<(), KjResult> {
-        if caller.privileged || Some(target) == caller.inv.context_id
+        // A seat drives itself: the target is a context this caller's actor
+        // performs, not one the caller merely names as its own.
+        let performs_target = self.kernel_db().lock().get_context(target)
+            .ok().flatten().is_some_and(|row| row.performer == Some(caller.inv.actor_id));
+        let performs_target = performs_target
+            || (self.context_authority_is_lenient() && Some(target) == caller.inv.context_id);
+        // The person who owns the target, on her verified user key, drives it too.
+        if caller.privileged || performs_target || self.owns_with_user_key(caller, target)
             || self.require_cap(caller, crate::mcp::Capability::Operator, verb).is_ok()
         {
             return Ok(());

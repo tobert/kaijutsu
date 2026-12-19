@@ -2383,7 +2383,9 @@ impl KjDispatcher {
             if let Some(what) = &what {
                 return refuse(format!("{what}, and only the console or a person may {verb} it"));
             }
-            if caller.inv.context_id == Some(target_id) || row.performer == Some(caller.inv.actor_id) {
+            if row.performer == Some(caller.inv.actor_id)
+                || (self.context_authority_is_lenient() && caller.inv.context_id == Some(target_id))
+            {
                 return refuse(format!(
                     "{name} is this context or one its performer plays, and no performer may {verb} its own context. \
                      To have it done, ask the console: `kj drift push console '<request>'`"

@@ -1712,6 +1712,69 @@ mod tests {
         assert!(answered.is_ok(), "{}", answered.message());
     }
 
+    /// A loadout is spent by the context's performer, or by the person who owns
+    /// it on her verified user key. A caller that only names the context holds
+    /// neither, however much the context's loadout holds.
+    #[tokio::test]
+    async fn only_a_contexts_performer_or_verified_owner_spends_its_loadout() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        let h = root_house().await;
+        h.d.enforce_context_authority_for_test();
+        let mut loadout = ContextToolBinding::new();
+        loadout.grant(Capability::Operator);
+        h.d.kernel_db().lock().upsert_context_binding(h.lane, &loadout).unwrap();
+        let stranger = PrincipalId::new();
+        let spend = |who: &crate::kj::KjCaller| h.d.require_cap(who, Capability::Operator, "test").is_ok();
+
+        assert!(spend(&seat(h.lane, h.coder)), "the performer spends its own loadout");
+        assert!(!spend(&seat(h.lane, stranger)), "a stranger naming the context spends nothing");
+        assert!(!spend(&seat(h.lane, h.rootbot)), "another character naming it spends nothing");
+        let mut keyless = seat(h.lane, h.amy);
+        keyless.inv.principal_id = h.amy;
+        assert!(!spend(&keyless), "the owner without a verified user key spends nothing");
+        assert!(spend(&human_seat(&h.d, h.lane, h.amy)), "the owner on her user key spends it");
+        let mut elsewhere = human_seat(&h.d, h.lane, stranger);
+        elsewhere.inv.principal_id = stranger;
+        assert!(!spend(&elsewhere), "a user key of someone who does not own it spends nothing");
+        // The named context must exist.
+        assert!(!spend(&seat(kaijutsu_types::ContextId::new(), h.coder)));
+    }
+
+    /// Naming a context that holds `operator` lends it to no one: `kj context archive`
+    /// run by a stranger from there archives nothing, and `kj interrupt .` is no
+    /// shortcut for a caller who does not play the context.
+    #[tokio::test]
+    async fn naming_a_context_lends_neither_its_loadout_nor_its_seat() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        let h = root_house().await;
+        h.d.enforce_context_authority_for_test();
+        let mut loadout = ContextToolBinding::new();
+        loadout.grant(Capability::Operator);
+        loadout.grant(Capability::Drive);
+        h.d.kernel_db().lock().upsert_context_binding(h.lane, &loadout).unwrap();
+        let victim = register_context(&h.d, Some("victim"), Some(h.lane), h.coder);
+        let stranger = PrincipalId::new();
+
+        let archive = [s("context"), s("archive"), victim.to_hex(), s("--confirm")];
+        let lent = h.d.dispatch(&archive, &seat(h.lane, stranger)).await;
+        assert!(!lent.is_ok(), "a stranger archived a context with a borrowed operator: {}", lent.message());
+        assert!(!h.d.kernel_db().lock().get_context(victim).unwrap().unwrap().is_archived());
+
+        for verb in ["interrupt", "drive"] {
+            let named = h.d.dispatch(&[s(verb), s(".")], &seat(h.lane, stranger)).await;
+            assert!(!named.is_ok() && named.message().contains("not one this caller performs"), "{verb}: {}", named.message());
+        }
+        // The performer still drives its own seat, and the owner on her key may too.
+        let own = h.d.require_drive_scope(&seat(h.lane, h.coder), h.lane, "drive");
+        assert!(own.is_ok(), "the performer drives itself");
+        let owner = h.d.require_drive_scope(&human_seat(&h.d, h.lane, h.amy), h.lane, "drive");
+        assert!(owner.is_ok(), "the owner on her user key drives it");
+        let mut keyless = seat(h.lane, h.amy);
+        keyless.inv.principal_id = h.amy;
+        let keyless = h.d.require_drive_scope(&keyless, h.lane, "interrupt");
+        assert!(keyless.is_err(), "the owner's principal without the user key drives nothing");
+    }
+
     /// An answer given while no worker runs (a restart between the answer
     /// and its settling) is settled when the worker starts: a held drift
     /// has no caller to retry, so the backlog does not skip it.
