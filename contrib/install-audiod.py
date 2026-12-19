@@ -125,7 +125,7 @@ def main():
         raise RuntimeError("MIDI sequencer unavailable: grant this user access to /dev/snd/seq, or pass --no-midi; no device permissions were changed")
     user_home = Path.home()
     key = (args.key or user_home / ".ssh" / f"kaijutsu-audio-{socket.gethostname()}").expanduser().absolute()
-    destination = user_home / ".local/bin/kaijutsu-audiod"
+    destination = user_home / "bin/kaijutsu-audiod"
     config = Path(os.environ.get("XDG_CONFIG_HOME", str(user_home / ".config")))
     if not config.is_absolute():
         raise RuntimeError("XDG_CONFIG_HOME must be an absolute path")

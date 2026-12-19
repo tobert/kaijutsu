@@ -824,6 +824,16 @@ fn monotonic_raw_ns() -> Option<i64> {
 pub(crate) struct PcmInputHandle {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    /// While the open runs: its result channel and when it started.
+    opening: Option<(std::sync::mpsc::Receiver<Result<(), String>>, Instant)>,
+}
+
+/// Where an input's open stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenState {
+    Opening,
+    Open,
+    Failed(String),
 }
 
 impl PcmInputHandle {
@@ -832,7 +842,39 @@ impl PcmInputHandle {
         self.join.as_ref().is_none_or(|join| join.is_finished())
     }
 
+    /// Poll the open without blocking. An open still running after
+    /// [`OPEN_TIMEOUT`] fails; its thread is told to stop and left to exit
+    /// when ALSA returns, releasing the device and the watch.
+    pub(crate) fn open_state(&mut self, now: Instant) -> OpenState {
+        let Some((rx, started)) = &self.opening else { return OpenState::Open };
+        let state = match rx.try_recv() {
+            Ok(Ok(())) => OpenState::Open,
+            Ok(Err(error)) => OpenState::Failed(error),
+            Err(std::sync::mpsc::TryRecvError::Empty) if now.saturating_duration_since(*started) >= OPEN_TIMEOUT => {
+                OpenState::Failed(format!("did not open within {} s", OPEN_TIMEOUT.as_secs()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return OpenState::Opening,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => OpenState::Failed("the input worker exited while opening".into()),
+        };
+        self.opening = None;
+        if let OpenState::Failed(_) = state {
+            self.detach();
+        }
+        state
+    }
+
+    /// Stop without waiting: for a worker that may be blocked in an open.
+    fn detach(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join = None;
+    }
+
     pub(crate) fn shutdown(&mut self) {
+        if self.opening.take().is_some() {
+            // An open may be blocked in ALSA; joining would block with it.
+            self.detach();
+            return;
+        }
         self.stop.store(true, Ordering::Relaxed);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -863,10 +905,10 @@ fn finish_stopped_capture(
 /// device that is half-enumerated can hold ALSA's open for seconds.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Open the input with cpal id `name` on its own owner thread and retain it
-/// under `address`. Readiness is sent only after the watch is registered and
-/// the stream is playing. An open that outlasts [`OPEN_TIMEOUT`] fails; its
-/// thread is told to stop and exits once the open returns.
+/// Start opening the input with cpal id `name` on its own owner thread,
+/// retained under `address`, and return at once; poll
+/// [`PcmInputHandle::open_state`]. Readiness is reported only after the watch
+/// is registered and the stream is playing.
 pub(crate) fn spawn_music_input(
     address: String,
     name: String,
@@ -878,7 +920,6 @@ pub(crate) fn spawn_music_input(
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
-    let device = name.clone();
     let join = std::thread::Builder::new()
         .name("kaijutsu-pcm-in".into())
         .spawn(move || {
@@ -1026,17 +1067,10 @@ pub(crate) fn spawn_music_input(
             finish_stopped_capture(&mut store, &address, now, stop_error, false);
         })
         .map_err(|error| error.to_string())?;
-    match ready_rx.recv_timeout(OPEN_TIMEOUT) {
-        Ok(result) => result?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            stop.store(true, Ordering::Relaxed);
-            return Err(format!("music input '{device}' did not open within {} s", OPEN_TIMEOUT.as_secs()));
-        }
-        Err(error) => return Err(format!("music input worker stopped before ready: {error}")),
-    }
     Ok(PcmInputHandle {
         stop,
         join: Some(join),
+        opening: Some((ready_rx, Instant::now())),
     })
 }
 

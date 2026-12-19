@@ -31,6 +31,7 @@ fn output_waits(output: &crate::audio_sched::OutputStatus, endpoint: &PcmEndpoin
         && output.device.as_deref().and_then(|key| key.rsplit_once(':')).is_some_and(|(card, _)| card == endpoint.card_id)
 }
 use crate::pcm_history::{PcmHistoryStore, PcmSourceState};
+pub(crate) use crate::pcm_in::OpenState;
 
 /// How often the listing is read. A rack switched on is playing within about
 /// this long plus the device's own open time.
@@ -42,15 +43,22 @@ pub(crate) const REOPEN_STALLED_AFTER: Duration = Duration::from_secs(3);
 
 /// A running input capture.
 pub(crate) trait InputWorker: Send {
+    /// Poll the open; the supervisor never blocks on one.
+    fn open_state(&mut self, now: Instant) -> OpenState;
     /// The worker has exited (its stream errored).
     fn finished(&self) -> bool;
     fn shutdown(&mut self);
 }
 
 impl InputWorker for crate::pcm_in::PcmInputHandle {
+    fn open_state(&mut self, now: Instant) -> OpenState { crate::pcm_in::PcmInputHandle::open_state(self, now) }
     fn finished(&self) -> bool { crate::pcm_in::PcmInputHandle::finished(self) }
     fn shutdown(&mut self) { crate::pcm_in::PcmInputHandle::shutdown(self) }
 }
+
+/// Reopens without a single frame after which an input is reported wedged:
+/// some USB devices stop capturing until power-cycled, and no reopen helps.
+pub(crate) const WEDGED_AFTER: u32 = 3;
 
 /// Opens `endpoint` and retains it under the address given.
 pub(crate) type InputOpener =
@@ -64,11 +72,41 @@ pub(crate) fn input_address(endpoint: &PcmEndpoint) -> String {
 struct InputSlot {
     endpoint: PcmEndpoint,
     worker: Option<Box<dyn InputWorker>>,
-    /// When the current worker opened.
+    /// When the current worker's open completed; `None` while it opens.
     opened_at: Option<Instant>,
+    /// Reopens for no first frame since the input last delivered.
+    silent_reopens: u32,
     attempts: u32,
     retry_at: Instant,
     error: Option<String>,
+}
+
+impl InputSlot {
+    /// Poll an open in progress. True once it is open; false while it opens
+    /// or after it failed, which drops the worker and backs off.
+    fn poll_open(&mut self, key: &str, now: Instant) -> bool {
+        let Some(worker) = &mut self.worker else { return false };
+        match worker.open_state(now) {
+            OpenState::Opening => false,
+            OpenState::Open => {
+                tracing::info!(device = key, id = self.endpoint.cpal_id(), "music input open");
+                self.opened_at = Some(now);
+                self.error = None;
+                true
+            }
+            OpenState::Failed(error) => {
+                self.worker = None;
+                self.attempts = self.attempts.saturating_add(1);
+                let delay = reopen_delay(self.attempts);
+                self.retry_at = now + delay;
+                if self.attempts == 1 || self.attempts.is_multiple_of(5) {
+                    tracing::warn!(device = key, attempts = self.attempts, retry_in_ms = delay.as_millis() as u64, "music input {key}: {error}");
+                }
+                self.error = Some(error);
+                false
+            }
+        }
+    }
 }
 
 /// Where the policy came from, for inventory.
@@ -227,7 +265,7 @@ impl DeviceSupervisor {
 
         for (key, endpoint) in wanted {
             let slot = self.inputs.entry(key.clone()).or_insert_with(|| InputSlot {
-                endpoint: endpoint.clone(), worker: None, opened_at: None, attempts: 0, retry_at: now, error: None,
+                endpoint: endpoint.clone(), worker: None, opened_at: None, silent_reopens: 0, attempts: 0, retry_at: now, error: None,
             });
             if slot.endpoint != *endpoint {
                 // Same card, new index: the open stream is on the old one.
@@ -249,15 +287,23 @@ impl DeviceSupervisor {
                 }
                 continue;
             }
+            if slot.worker.is_some() && slot.opened_at.is_none() && !slot.poll_open(&key, now) {
+                continue;
+            }
             if let Some(worker) = &mut slot.worker {
                 let health = self.pcm.lock().expect("PCM observation lock poisoned").source_health(&address, now);
+                let mut silent = false;
                 let failed = if worker.finished() {
                     Some(health.and_then(|h| h.error).unwrap_or_else(|| "capture stopped".into()))
                 } else {
                     match health {
                         Some(h) if matches!(h.state, PcmSourceState::Stalled | PcmSourceState::NoFirstFrame)
-                            && h.idle >= REOPEN_STALLED_AFTER => Some(h.error.unwrap_or_else(|| "not delivering".into())),
+                            && h.idle >= REOPEN_STALLED_AFTER => {
+                            silent = h.state == PcmSourceState::NoFirstFrame;
+                            Some(h.error.unwrap_or_else(|| "not delivering".into()))
+                        }
                         Some(h) if h.state == PcmSourceState::Flowing => {
+                            slot.silent_reopens = 0;
                             // An input that dies soon after it opens keeps
                             // backing off; one that stayed up starts over.
                             if slot.opened_at.is_some_and(|at| now.saturating_duration_since(at) >= STABLE_AFTER) {
@@ -269,7 +315,14 @@ impl DeviceSupervisor {
                     }
                 };
                 if let Some(error) = failed {
-                    tracing::warn!(device = key, "music input failed: {error}; reopening");
+                    if silent {
+                        slot.silent_reopens = slot.silent_reopens.saturating_add(1);
+                    }
+                    if slot.silent_reopens == WEDGED_AFTER {
+                        tracing::error!(device = key, "music input {key} has delivered no frames after {WEDGED_AFTER} reopens; it may need a power cycle");
+                    } else if slot.silent_reopens < WEDGED_AFTER {
+                        tracing::warn!(device = key, "music input failed: {error}; reopening");
+                    }
                     let mut worker = slot.worker.take().expect("worker present");
                     worker.shutdown();
                     slot.attempts = slot.attempts.saturating_add(1);
@@ -281,10 +334,10 @@ impl DeviceSupervisor {
             if slot.worker.is_none() && now >= slot.retry_at {
                 match (self.open_input)(endpoint, &address) {
                     Ok(worker) => {
-                        tracing::info!(device = key, id = endpoint.cpal_id(), "music input open");
+                        // Opening: polled now, and by later steps until it settles.
                         slot.worker = Some(worker);
-                        slot.opened_at = Some(now);
-                        slot.error = None;
+                        slot.opened_at = None;
+                        slot.poll_open(&key, now);
                     }
                     Err(error) => {
                         slot.attempts = slot.attempts.saturating_add(1);
@@ -324,6 +377,8 @@ impl DeviceSupervisor {
                 playback: endpoint.playback,
                 input,
                 input_state: slot.map(|s| match (&s.worker, &s.error) {
+                    _ if s.silent_reopens >= WEDGED_AFTER && s.opened_at.is_none() => "wedged",
+                    (Some(_), _) if s.opened_at.is_none() => "opening",
                     (Some(_), _) => "open",
                     _ if output_waits(&output, &s.endpoint) => "waiting for output",
                     (None, Some(_)) => "retrying",
@@ -333,6 +388,9 @@ impl DeviceSupervisor {
                 input_error: slot.and_then(|s| match (&s.worker, &s.error) {
                     (None, _) if output_waits(&output, &s.endpoint) => output.error.as_ref()
                         .map(|e| format!("waiting for this card's output, which failed: {e}")),
+                    (_, error) if s.silent_reopens >= WEDGED_AFTER => Some(format!(
+                        "no frames after {} reopens ({}); power-cycle the device",
+                        s.silent_reopens, error.as_deref().unwrap_or("not delivering"))),
                     (_, error) => error.clone(),
                 }),
                 output: chosen.as_deref() == Some(key.as_str()),
@@ -401,8 +459,9 @@ mod tests {
     fn rack_on() -> Vec<PcmEndpoint> { parse_asound(CARDS, PCM) }
     fn rack_off() -> Vec<PcmEndpoint> { rack_on().into_iter().filter(|e| e.card_id != "bluebox").collect() }
 
-    struct FakeWorker { finished: Arc<AtomicBool>, shut: Arc<AtomicBool> }
+    struct FakeWorker { finished: Arc<AtomicBool>, shut: Arc<AtomicBool>, open: Arc<Mutex<OpenState>> }
     impl InputWorker for FakeWorker {
+        fn open_state(&mut self, _now: Instant) -> OpenState { self.open.lock().unwrap().clone() }
         fn finished(&self) -> bool { self.finished.load(Ordering::SeqCst) }
         fn shutdown(&mut self) { self.shut.store(true, Ordering::SeqCst); }
     }
@@ -412,8 +471,10 @@ mod tests {
 
     /// Records opens; refuses while `refuse` is set; hands out each worker's
     /// `finished` and `shut` flags.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct Opens {
+        /// What each new worker's open reports until a test changes it.
+        open: Arc<Mutex<OpenState>>,
         refuse: Arc<AtomicBool>,
         log: Arc<Mutex<Vec<Opened>>>,
     }
@@ -427,11 +488,18 @@ mod tests {
                 }
                 let (finished, shut) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
                 opens.log.lock().unwrap().push((endpoint.cpal_id(), address.to_string(), finished.clone(), shut.clone()));
-                Ok(Box::new(FakeWorker { finished, shut }) as Box<dyn InputWorker>)
+                Ok(Box::new(FakeWorker { finished, shut, open: opens.open.clone() }) as Box<dyn InputWorker>)
             })
         }
         fn count(&self) -> usize { self.log.lock().unwrap().len() }
+        fn set_open(&self, state: OpenState) { *self.open.lock().unwrap() = state; }
         fn last(&self) -> Opened { self.log.lock().unwrap().last().unwrap().clone() }
+    }
+
+    impl Default for Opens {
+        fn default() -> Self {
+            Self { open: Arc::new(Mutex::new(OpenState::Open)), refuse: Default::default(), log: Default::default() }
+        }
     }
 
     struct Rig {
@@ -687,6 +755,51 @@ mod tests {
         r.sup.step(Ok(rack_on()), Instant::now());
         let opened: Vec<String> = r.opens.log.lock().unwrap().iter().map(|o| o.1.clone()).collect();
         assert_eq!(opened, ["pcm:Generic_1:0"], "the onboard input opens; the bluebox's waits for its output");
+    }
+
+    #[test]
+    fn a_slow_open_blocks_nothing_and_a_failed_one_backs_off() {
+        let mut r = rig(Some("[pcm.inputs]\ninclude = [\"*\"]\n"));
+        r.opens.set_open(OpenState::Opening);
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        assert_eq!(r.opens.count(), 2, "both inputs start opening in one step");
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("opening"));
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 2, "an open in progress is polled, not restarted");
+        r.opens.set_open(OpenState::Failed("did not open within 5 s".into()));
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
+        let report = r.report.lock().unwrap().clone();
+        let bluebox = device(&report, "bluebox:0");
+        assert_eq!(bluebox.input_state, Some("retrying"));
+        assert_eq!(bluebox.input_error.as_deref(), Some("did not open within 5 s"));
+        r.opens.set_open(OpenState::Open);
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2 + reopen_delay(1));
+        assert_eq!(r.opens.count(), 4);
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("open"));
+    }
+
+    #[test]
+    fn an_input_that_never_delivers_is_reported_wedged() {
+        let mut r = rig(Some(""));
+        let format = kaijutsu_audio::PcmFormat { sample_rate: 48_000, channels: 2, sample_format: kaijutsu_audio::PcmSampleFormat::F32 };
+        let mut now = Instant::now();
+        for _ in 0..WEDGED_AFTER {
+            r.sup.step(Ok(rack_on()), now);
+            {
+                let mut store = r.pcm.lock().unwrap();
+                let _ = store.watch_started("pcm:bluebox:0", format, now);
+                store.note_stream_playing("pcm:bluebox:0", now);
+            }
+            now += REOPEN_STALLED_AFTER + Duration::from_millis(1);
+            r.sup.step(Ok(rack_on()), now);
+            r.pcm.lock().unwrap().watch_stopped("pcm:bluebox:0", now, None);
+            now += reopen_delay(WEDGED_AFTER) + Duration::from_millis(1);
+        }
+        let report = r.report.lock().unwrap().clone();
+        let bluebox = device(&report, "bluebox:0");
+        assert_eq!(bluebox.input_state, Some("wedged"), "{report:?}");
+        assert!(bluebox.input_error.as_deref().is_some_and(|e| e.contains("power-cycle")), "{report:?}");
     }
 
     #[test]

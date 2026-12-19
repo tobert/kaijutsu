@@ -71,8 +71,13 @@ restart.
   errors, or that delivers no frames for 3 s, is closed and reopened as a new
   generation. The backoff starts over only after a device has stayed open for
   10 s, so one that opens and dies at once is retried less and less often.
-  An open that takes over 5 s is abandoned and retried. A failed read of the
-  listing changes nothing that is open. An input that vanishes from the listing or that the policy drops
+  Opens never block the supervisor: each runs on its device's own thread and
+  is polled every pass, so one slow USB device cannot hold up the others. An
+  open that takes over 5 s is abandoned and retried. An input that has been
+  reopened 3 times without delivering a single frame is reported `wedged`,
+  with an error saying to power-cycle the device, and keeps being retried at
+  the capped backoff. A failed read of the listing changes nothing that is
+  open. An input that vanishes from the listing or that the policy drops
   is closed at once; its retained history stays until its slot is needed. The
   output is opened on a short-lived thread at normal priority, so neither a
   slow open nor a real-time cpal worker can stall the scheduler. A lost output
@@ -106,9 +111,10 @@ restart.
   (`pending`, `default` or the config path) and any refusal, each device
   present with its key, driver, directions, input verdict (`included by
   'usb-audio'`, `excluded by 'hdmi'`, `not included`) and, when wanted,
-  `input_state` (`open`, `opening`, `retrying`, `waiting for output`) with
-  attempts and the last error, and `output` with `state` (`none`,
-  `waiting`, `opening`, `open`, `retrying`),
+  `input_state` (`open`, `opening`, `retrying`, `waiting for output`,
+  `wedged`) with attempts and the last error, and `output` with `state`
+  (`none`, `waiting`, `opening`, `open`, `retrying`), the open stream's
+  `format` (`sample_rate`, `channels`, `sample_format`),
   `device`, `opens`, `attempts`, `error` and `dropped_cues`.
 
 ## PCM samples and clips

@@ -4,7 +4,7 @@ After=network.target sound.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/kaijutsu-audiod --host localhost --rt-priority 20
+ExecStart=%h/bin/kaijutsu-audiod --host localhost --rt-priority 20
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

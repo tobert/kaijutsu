@@ -115,11 +115,23 @@ pub(crate) struct OutputStatus {
     pub error: Option<String>,
     /// Cues dropped because no output was open when they came due.
     pub dropped_cues: u64,
+    /// The open stream's format, for a producer that prepares media to
+    /// match it; `None` while no stream is open or a test device says none.
+    pub format: Option<OutputFormat>,
+}
+
+/// An open output stream's format.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct OutputFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// cpal's name for the sample format the stream runs in: `f32`, `i16`.
+    pub sample_format: String,
 }
 
 impl Default for OutputStatus {
     fn default() -> Self {
-        Self { state: "none", device: None, opens: 0, attempts: 0, error: None, dropped_cues: 0 }
+        Self { state: "none", device: None, opens: 0, attempts: 0, error: None, dropped_cues: 0, format: None }
     }
 }
 
@@ -192,10 +204,18 @@ impl OutputControl {
 /// with no device behind it.
 pub(crate) trait OutputDevice: Send {
     fn mixer(&self) -> &rodio::mixer::Mixer;
+    fn format(&self) -> Option<OutputFormat> { None }
 }
 
-impl OutputDevice for MixerDeviceSink {
-    fn mixer(&self) -> &rodio::mixer::Mixer { MixerDeviceSink::mixer(self) }
+/// A device stream and the format it was opened in.
+struct OpenedSink {
+    sink: MixerDeviceSink,
+    format: Option<OutputFormat>,
+}
+
+impl OutputDevice for OpenedSink {
+    fn mixer(&self) -> &rodio::mixer::Mixer { self.sink.mixer() }
+    fn format(&self) -> Option<OutputFormat> { self.format.clone() }
 }
 
 /// Where one open stream reports errors. A fresh pair per open, so a dying
@@ -269,10 +289,16 @@ fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn Ou
         OutputTarget::System => (host.default_output_device().ok_or("no system audio output")?, crate::devices::PREFERRED_RATE),
     };
     let mut builder = DeviceSinkBuilder::from_device(device.clone()).map_err(|e| e.to_string())?;
+    let mut format = None;
     if let Ok(default) = device.default_output_config() {
         let ranges = device.supported_output_configs().map(|r| r.collect::<Vec<_>>()).unwrap_or_default();
         let config = crate::devices::choose_config(ranges, default.clone(), rate).ok_or_else(|| format!(
             "audio output {} offers no f32 or i16 config at {rate} Hz (default {default:?})", target.key()))?;
+        format = Some(OutputFormat {
+            sample_rate: config.sample_rate(),
+            channels: config.channels(),
+            sample_format: config.sample_format().to_string(),
+        });
         builder = builder.with_supported_config(&config);
     }
     let sink = builder
@@ -286,7 +312,7 @@ fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn Ou
     // scheduler; rodio's own drop notice goes to stderr.
     let mut sink = sink;
     sink.log_on_drop(false);
-    Ok(Box::new(sink))
+    Ok(Box::new(OpenedSink { sink, format }))
 }
 
 // ── Backdating (mirrors midi.rs::backdate_events, collapsed to one sound) ──
@@ -537,6 +563,7 @@ impl Supervised {
         }
         if let Some((_, errors, mut reporter)) = self.output.take() {
             self.control.set_open(None);
+            self.control.update(|s| s.format = None);
             if !errors.failed() { reporter.finish(Instant::now()); }
             // The card's inputs may have reopened while this stream played:
             // its next open waits for the supervisor to clear it again. A
@@ -608,11 +635,12 @@ impl Supervised {
                     let key = self.target.as_ref().map(OutputTarget::key).unwrap_or_default();
                     tracing::info!(output = key, "audio output open");
                     let reporter = TallyReporter::new("audio output stream", errors.tally.clone());
+                    let format = device.format();
                     self.output = Some((device, errors, reporter));
                     self.control.set_open(self.target.clone());
                     self.opened_at = Some(now);
                     // `attempts` stays until the stream proves stable.
-                    self.control.update(|s| { s.state = "open"; s.opens += 1; s.error = None; });
+                    self.control.update(|s| { s.state = "open"; s.opens += 1; s.error = None; s.format = format; });
                 }
                 Ok(Err(error)) => {
                     self.opening = None;
@@ -1171,6 +1199,9 @@ mod tests {
 
     impl OutputDevice for FakeDevice {
         fn mixer(&self) -> &rodio::mixer::Mixer { &self.mixer }
+        fn format(&self) -> Option<OutputFormat> {
+            Some(OutputFormat { sample_rate: 48_000, channels: 2, sample_format: "f32".into() })
+        }
     }
 
     /// An opener that refuses while `refuse` is above zero and hands each
@@ -1247,6 +1278,11 @@ mod tests {
         step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
         assert_eq!(control.status().state, "open");
         assert_eq!(control.status().device.as_deref(), Some("bluebox:0"));
+        assert_eq!(control.status().format.map(|f| (f.sample_rate, f.channels)), Some((48_000, 2)),
+            "inventory says what format to prepare media in");
+        control.want(None);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert_eq!(control.status().format, None);
     }
 
     #[test]

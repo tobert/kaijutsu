@@ -50,17 +50,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give
   audio characters an rc directory (or let the installer name one).
-- **One slow input open stalls audiod's device supervisor.** An input open
-  runs on the supervisor's thread and may take up to its 5 s timeout, so a
-  wedged USB card delays every other device's reconcile (and the output's
-  retarget) by that long, and shutdown waits for it. Poll input readiness
-  instead of blocking, as the output's opener does.
 - **Render cue media at the node's native format, in the kernel.** audiod
   should stay sympathetic to its hardware: open each device at its native
   config (48 kHz preferred) and play bytes untouched. Today rodio's mixer
   resamples every cue to the output stream's rate inside audiod, on the
-  playback path. Instead, report the output's rate, channels and format in
-  inventory (inputs already report theirs) and have the kernel prepare
+  playback path. Inventory now reports the open output's `format` (inputs
+  already report theirs); have the kernel prepare
   each cue for its target node on a worker: decode (symphonia), resample
   (rubato, already in the tree via `beat-this`) or render (`rustysynth`),
   cached in CAS by source hash plus target format so a clip converts once.

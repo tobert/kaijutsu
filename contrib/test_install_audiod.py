@@ -73,7 +73,7 @@ class InstallerTests(unittest.TestCase):
                  patch.object(installer, "run") as run, \
                  patch("builtins.print"):
                 installer.main()
-            self.assertEqual((root / ".local/bin/kaijutsu-audiod").read_text(), "test binary")
+            self.assertEqual((root / "bin/kaijutsu-audiod").read_text(), "test binary")
             self.assertEqual(next(unit.parent.glob("*.bak")).read_text(), "old unit")
             self.assertIn('"--host" "zorak"', unit.read_text())
             run.assert_any_call(["systemctl", "--user", "restart", installer.UNIT])
