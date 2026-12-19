@@ -420,11 +420,20 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<kaijutsu_types::BlockId, String> {
         if let Some(id) = kaijutsu_types::BlockId::from_key(id_str) {
+            // A block of a private context reads as a block that is not there.
+            if super::refs::gate_block_context(&self.kernel_db().lock(), caller, id.context_id).is_err() {
+                return Err(format!("block not found: {id_str}"));
+            }
             if self.blocks.get(id.context_id)
                 .and_then(|entry| entry.doc.get_block_header(&id))
                 .is_some_and(|header| header.status == Status::Draft)
             {
                 return Err(format!("block not found: {id_str}"));
+            }
+            // A held drift's body is private to its person's user key, which
+            // kj does not hold: say where to read it rather than nothing.
+            if self.blocks.is_held_private_block(id.context_id, &id) {
+                return Err(format!("block {id_str}: {}", crate::runtime::console_assist::HELD_KJ_NOTE));
             }
             return Ok(id);
         }
@@ -480,6 +489,9 @@ impl KjDispatcher {
             .map(|b| b.id)
             .collect();
         match matches.len() {
+            0 if self.blocks.block_snapshots(ctx_id).is_ok_and(|all| all.iter().any(|b| {
+                b.id.seq == seq && b.id.principal_id.matches_short(prefix) && self.blocks.is_held_private_block(ctx_id, &b.id)
+            })) => Err(format!("block {id_str}: {}", crate::runtime::console_assist::HELD_KJ_NOTE)),
             0 => Err(format!(
                 "no block matches '{id_str}' in context {} (short ids resolve against -c/\
                  --context, defaulting to the caller's current context — pass -c to target \

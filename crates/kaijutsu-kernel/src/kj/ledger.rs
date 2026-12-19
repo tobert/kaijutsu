@@ -542,10 +542,15 @@ impl KjDispatcher {
             None => None,
         };
 
+        let origin = match origin.map(|o| crate::ledger_view::ask_origin(o.to_ledger())) {
+            Some(None) => return KjResult::Err("kj ledger list: that origin is not listed here".into()),
+            Some(Some(origin)) => Some(origin),
+            None => None,
+        };
         let filter = AskFilter {
             view: if history { AskView::History } else { AskView::Queue },
             status: status.map(|s| crate::kj::gate::ask_status(s.to_ledger())),
-            origin: origin.map(|o| crate::ledger_view::ask_origin(o.to_ledger())),
+            origin,
             since_ms,
             limit: if answerable_only { None } else { Some(limit) },
         };
@@ -633,6 +638,11 @@ impl KjDispatcher {
                     .collect(),
             )
         };
+        let mut rows = rows;
+        for row in &mut rows {
+            // A drift ask states the drift's text; kj holds no key that reads a held body.
+            self.kernel().conceal_ask_body_for_kj(row);
+        }
         if rows.is_empty() {
             let msg = if is_default_pending {
                 "(no pending approvals)"
@@ -708,6 +718,8 @@ impl KjDispatcher {
             };
             (detail, signal_rows, completion_notification, denial_reason)
         };
+        let mut detail = detail;
+        self.kernel().conceal_ask_body_for_kj(&mut detail.summary);
         let ask = &detail.summary;
         let result_review = if ask.origin == AskOrigin::HookResult {
             let Some(context) = ask.context_id else {
@@ -961,6 +973,9 @@ impl KjDispatcher {
         let _guard = span.enter();
         let result = {
             let db = self.kernel_db.lock();
+            if let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller.inv.actor_id, caller.inv.context_id) {
+                return KjResult::Err(format!("kj ledger: {message}"));
+            }
             approval_ledger::decide::cancel(db.conn_for_ledger(), request_id, caller.inv.actor_id.as_bytes())
         };
         match result {
@@ -1034,7 +1049,8 @@ impl KjDispatcher {
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
         let verb = if allow { "allow" } else { "deny" };
         match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason) {
-            Ok(answered) => {
+            Ok(mut answered) => {
+                self.kernel().conceal_ask_body_for_kj(&mut answered.summary);
                 let decided = if allow { "allowed" } else { "denied" };
                 let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
                 let mut data = serde_json::json!({
@@ -1635,6 +1651,9 @@ impl KjDispatcher {
             let request_id = request_id.expect("checked above: request_id is Some without --auto-allow");
             let result = {
                 let db = self.kernel_db.lock();
+                if let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller.inv.actor_id, caller.inv.context_id) {
+                    return KjResult::Err(format!("kj ledger signal add: {message}"));
+                }
                 approval_ledger::ask::add_signal(db.conn_for_ledger(), request_id, &sig)
             };
             match result {
@@ -1706,6 +1725,7 @@ fn decide_ask_with_reason(
     let result = {
         let db = db_handle.lock();
         let conn = db.conn_for_ledger();
+        let answerer_id = answerer;
         let principal = answerer.as_bytes();
         let context = answerer_context.map(|c| c.as_bytes().to_vec());
         let answerer = approval_ledger::decide::Answerer { principal, context: context.as_deref() };
@@ -1716,6 +1736,11 @@ fn decide_ask_with_reason(
             Err(e) => return Err(refused(e)),
         };
         record_ask_identity(&span, &row.principal_id, row.actor_id.as_deref(), row.reviewer_id.as_deref(), &row.context_id);
+        if row.origin == Origin::ConsoleAssist
+            && let Some(message) = console_assist_refusal(conn, request_id, answerer_id, answerer_context)
+        {
+            return Err(failure(AskAnswerFailureKind::NotReviewer, message));
+        }
         if remember.is_some() && matches!(row.origin, Origin::Drift | Origin::Refusal | Origin::Board) {
             return Err(failure(AskAnswerFailureKind::Refused, format!(
                 "ask {request_id} is a {} ask, answered one at a time; no rule \
@@ -1877,6 +1902,11 @@ pub fn escalate_ask(
             Ok(None) => return Err(not_found(request_id)),
             Err(e) => return Err(failure(AskAnswerFailureKind::Refused, format!("could not read ask '{request_id}': {e}"))),
         };
+        if row.origin == Origin::ConsoleAssist
+            && let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller, None)
+        {
+            return Err(failure(AskAnswerFailureKind::NotReviewer, message));
+        }
         let ask_context = ContextId::try_from_slice(&row.context_id);
         let root_authority = match ask_context.map(|context| db.live_lineage_root(context)) {
             Some(Ok(root)) => root,
@@ -2036,6 +2066,28 @@ fn context_is_archived(db: &crate::kernel_db::KernelDb, context: ContextId, requ
         .map_err(|e| failure(AskAnswerFailureKind::Refused, format!(
             "could not read the context of ask '{request_id}': {e}"
         )))
+}
+
+/// The refusal every `kj ledger` route and the `decideAsk` RPC give a console
+/// assist proposal: its owner decides it in the console and nowhere else.
+const CONSOLE_PROPOSAL_REFUSAL: &str = "a console proposal is decided only by its owner in the console";
+
+/// If `request_id` is a console assist ask, record the attempt in
+/// `approval_refusals` and return the refusal text; the ask stays as it was.
+fn console_assist_refusal(
+    conn: &Connection, request_id: &str, who: PrincipalId, context: Option<ContextId>,
+) -> Option<String> {
+    let row = approval_ledger::ask::get_approval(conn, request_id).ok().flatten()?;
+    if row.origin != Origin::ConsoleAssist {
+        return None;
+    }
+    let context = context.map(|c| c.as_bytes().to_vec());
+    if let Err(e) = approval_ledger::decide::record_refusal(
+        conn, request_id, "console_assist_owner_only", Some(who.as_bytes()), context.as_deref(),
+    ) {
+        tracing::warn!(ask = %request_id, "could not record the console proposal refusal: {e}");
+    }
+    Some(format!("ask {request_id}: {CONSOLE_PROPOSAL_REFUSAL}; it is still open"))
 }
 
 fn failure(kind: AskAnswerFailureKind, message: impl Into<String>) -> AskAnswerFailure {
@@ -2400,6 +2452,12 @@ mod tests {
 
         let spans = Spans::default();
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
+        // While tracing knows one dispatcher it reads a callsite's interest
+        // from the registering thread's default alone, so a callsite another
+        // test registered first stays disabled here. A second dispatcher ends
+        // that mode, and the rebuild counts this one.
+        let _every_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::callsite::rebuild_interest_cache();
         let d = test_dispatcher().await;
         let requester = kaijutsu_types::PrincipalId::new();
         let actor = kaijutsu_types::PrincipalId::new();
@@ -2469,6 +2527,71 @@ mod tests {
             .dispatch(&[s("ledger"), s("allow"), s(&request_id)], &answering_seat())
             .await;
         assert!(allowed.is_ok(), "a peer seat must still be able to answer: {allowed:?}");
+    }
+
+    /// The owner is the proposal's reviewer, so the ledger's own checks would
+    /// let `kj ledger allow` through; only the origin guard stops it.
+    #[tokio::test]
+    async fn every_ledger_route_refuses_a_console_proposal_and_leaves_it_pending() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let owner = c.inv.actor_id;
+        let (console, assist) = (
+            register_context(&d, Some("console-ctx"), None, owner),
+            register_context(&d, Some("assist-ctx"), None, owner),
+        );
+        let request_id = {
+            let db = d.kernel_db.lock();
+            let actor = db.ensure_internal_actor(owner).unwrap();
+            db.register_console_assist(assist, owner, console, actor).unwrap();
+            db.create_console_proposal(assist, "create_collaborator", &serde_json::json!({"template": "t", "label": "l"}), "make l").unwrap()
+        };
+        let refusal = "decided only by its owner in the console";
+        let mut unrefused = Vec::new();
+
+        for argv in [
+            vec![s("ledger"), s("allow"), s(&request_id)],
+            vec![s("ledger"), s("deny"), s(&request_id)],
+            vec![s("ledger"), s("cancel"), s(&request_id)],
+            vec![s("ledger"), s("escalate"), s(&request_id)],
+            signal_add_argv("make l", &["--request-id", &request_id]),
+        ] {
+            let result = d.dispatch(&argv, &c).await;
+            if result.is_ok() || !result.message().contains(refusal) {
+                unrefused.push(format!("{argv:?}: {result:?}"));
+            }
+        }
+        // The RPC path shares `decide_ask`.
+        match decide_ask(d.kernel(), owner, None, &request_id, AskVerdict::Allow, None) {
+            Err(failure) if failure.message.contains(refusal) => {}
+            other => unrefused.push(format!("decide_ask: {other:?}")),
+        }
+        assert!(unrefused.is_empty(), "routes that did not refuse: {unrefused:#?}");
+
+        let db = d.kernel_db.lock();
+        let conn = db.conn_for_ledger();
+        let row = approval_ledger::ask::get_approval(conn, &request_id).unwrap().unwrap();
+        assert_eq!(row.status, approval_ledger::types::ApprovalStatus::Pending);
+        assert!(approval_ledger::ask::list_signals(conn, &request_id).unwrap().is_empty());
+        let reasons: Vec<_> = approval_ledger::ask::list_refusals(conn, &request_id).unwrap()
+            .into_iter().map(|r| r.reason).collect();
+        assert_eq!(reasons, vec!["console_assist_owner_only"; 6], "each attempt is on the record");
+        assert_eq!(db.console_proposal(&request_id).unwrap().unwrap().run_state, crate::kernel_db::ProposalRunState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn kj_context_create_cannot_name_an_internal_actor() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let actor_name = {
+            let db = d.kernel_db.lock();
+            let actor = db.ensure_internal_actor(c.inv.actor_id).unwrap();
+            db.get_character(actor).unwrap().unwrap().name
+        };
+        let result = d.dispatch(&[s("context"), s("create"), s(&actor_name), s("--name"), s("sneaky")], &c).await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(result.message().contains("no character named"), "{}", result.message());
+        assert!(d.kernel_db.lock().find_context_by_label("sneaky").unwrap().is_none());
     }
 
     #[tokio::test]

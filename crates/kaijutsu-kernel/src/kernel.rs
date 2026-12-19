@@ -778,7 +778,7 @@ impl Kernel {
     ) -> crate::mcp::McpResult<()> {
         use crate::mcp::servers::{
             BlockToolsServer, BuiltinBindingsServer, BuiltinHooksServer, BuiltinResourcesServer,
-            BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
+            BuiltinConsoleServer, BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
             notes::BuiltinNotesServer,
         };
         use crate::mcp::servers::bindings_builtin::KERNEL_TOOLS_URI;
@@ -833,6 +833,11 @@ impl Kernel {
         // Opt-in: `*` does not cover `builtin.turn`.
         self.broker
             .register_silently(Arc::new(BuiltinTurnServer::new().with_kernel_db(kernel_db.clone())), InstancePolicy::for_kernel(self))
+            .await?;
+
+        // Opt-in: `*` does not cover `builtin.console`.
+        self.broker
+            .register_silently(Arc::new(BuiltinConsoleServer::new(kernel_db.clone(), self.vfs.clone())), InstancePolicy::for_kernel(self))
             .await?;
 
         // Weak<Broker> avoids Arc cycles (broker owns instances).
@@ -952,12 +957,34 @@ impl Kernel {
     /// Interrupt a context: record the durable interrupt before stopping the
     /// turn so a racing shell completion cannot auto-resume. Does not overwrite
     /// `signed_off_at`.
+    ///
+    /// A console assist context is stopped first, in one transaction that
+    /// abandons its undecided proposals, so no interrupt of one (this method
+    /// is the RPC path too) leaves a proposal an owner could still allow.
     pub fn interrupt_context(
         &self,
         context_id: kaijutsu_types::ContextId,
         immediate: bool,
         by: kaijutsu_types::PrincipalId,
     ) -> Result<InterruptOutcome, String> {
+        self.interrupt_context_reporting_stop(context_id, immediate, by).map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::interrupt_context`], also returning what stopping the console
+    /// assist did when `context_id` is one.
+    pub(crate) fn interrupt_context_reporting_stop(
+        &self,
+        context_id: kaijutsu_types::ContextId,
+        immediate: bool,
+        by: kaijutsu_types::PrincipalId,
+    ) -> Result<(InterruptOutcome, Option<crate::kernel_db::StoppedAssist>), String> {
+        let stopped = {
+            let db = self.kernel_db().lock();
+            match db.console_assist_for_context(context_id).map_err(|e| e.to_string())? {
+                Some(_) => Some(db.stop_console_assist(context_id).map_err(|e| e.to_string())?),
+                None => None,
+            }
+        };
         let now = kaijutsu_types::now_millis() as i64;
         let continuation_closed = self
             .kernel_db()
@@ -965,7 +992,7 @@ impl Kernel {
             .record_continuation_interrupt(context_id, by, now)
             .map_err(|e| e.to_string())?;
         let turn_interrupted = self.turn_state.interrupt(context_id, immediate);
-        Ok(InterruptOutcome { turn_interrupted, continuation_closed })
+        Ok((InterruptOutcome { turn_interrupted, continuation_closed }, stopped))
     }
 
     /// Softly interrupt a context as [`Self::interrupt_context`] does, but
@@ -1244,6 +1271,90 @@ impl Kernel {
         self.council_sync.serve(self);
         let kernel = self.clone();
         tokio::spawn(async move { crate::council::sync::build_seats(&kernel).await });
+    }
+
+    /// Whether `ctx` may be read as `as_`; see
+    /// [`crate::runtime::console_assist::may_read_context`].
+    pub fn may_read_context(
+        &self, ctx: kaijutsu_types::ContextId, as_: &crate::runtime::console_assist::ReadAs,
+    ) -> Result<(), crate::runtime::console_assist::ReadRefusal> {
+        crate::runtime::console_assist::may_read_context(&self.kernel_db().lock(), ctx, as_)
+    }
+
+    /// Whether the body of `block` of `ctx` may be read as `as_`; see
+    /// [`crate::runtime::console_assist::may_read_held`].
+    pub fn may_read_held(
+        &self, ctx: kaijutsu_types::ContextId, block: &kaijutsu_types::BlockSnapshot,
+        as_: &crate::runtime::console_assist::ReadAs,
+    ) -> bool {
+        !crate::runtime::console_assist::is_held_candidate(block)
+            || crate::runtime::console_assist::may_read_held(&self.kernel_db().lock(), ctx, block, as_)
+    }
+
+    /// Replace the body of each held console drift in `blocks` that `as_`
+    /// may not read with a placeholder. Cheap when no block is a candidate.
+    pub fn withhold_held_bodies(
+        &self, ctx: kaijutsu_types::ContextId, blocks: &mut [kaijutsu_types::BlockSnapshot],
+        as_: &crate::runtime::console_assist::ReadAs,
+    ) {
+        for block in blocks.iter_mut() {
+            if !self.may_read_held(ctx, block, as_) {
+                crate::runtime::console_assist::withhold_body(block);
+            }
+        }
+    }
+
+    /// Withhold a drift ask's copy of its body from a reader who may not read
+    /// the held drift block it carries: an ask for a drift into a console
+    /// states the drift's text in its description. The first line (the sender
+    /// and kind) stays. An ask whose block cannot be found or read is
+    /// withheld; one whose block was released, or is not a private held drift,
+    /// is left as it is.
+    pub fn conceal_ask_body(
+        &self, ask: &mut kaijutsu_types::AskSummary, as_: &crate::runtime::console_assist::ReadAs,
+    ) {
+        if ask.origin != kaijutsu_types::AskOrigin::Drift {
+            return;
+        }
+        let readable = (|| {
+            let block = self.kernel_db().lock().approval_drift_block(&ask.request_id).ok().flatten()?;
+            if !self.blocks().contains(block.context_id) {
+                self.blocks().load_one_from_db(block.context_id).ok()?;
+            }
+            let snapshot = self.blocks().get_block_snapshot(block.context_id, &block).ok().flatten()?;
+            Some(self.may_read_held(block.context_id, &snapshot, as_))
+        })()
+        .unwrap_or(false);
+        if !readable {
+            let header = ask.description.lines().next().unwrap_or("");
+            ask.description = format!("{header}\n{}", crate::runtime::console_assist::HELD_PLACEHOLDER);
+        }
+    }
+
+    /// [`Self::conceal_ask_body`] for `kj`, which holds no user key: the
+    /// placeholder says where the body can be read.
+    pub fn conceal_ask_body_for_kj(&self, ask: &mut kaijutsu_types::AskSummary) {
+        use crate::runtime::console_assist::{HELD_KJ_PLACEHOLDER, HELD_PLACEHOLDER, ReadAs};
+        self.conceal_ask_body(ask, &ReadAs::Other);
+        if let Some(header) = ask.description.strip_suffix(HELD_PLACEHOLDER) {
+            ask.description = format!("{header}{HELD_KJ_PLACEHOLDER}");
+        }
+    }
+
+    /// Whether the person behind `key` may type into `ctx`; see
+    /// [`crate::runtime::console_assist::may_input`].
+    pub fn may_input(
+        &self, ctx: kaijutsu_types::ContextId, key: &crate::runtime::console_assist::OwnerUserKey,
+    ) -> Result<(), crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::may_input(&self.kernel_db().lock(), ctx, key)
+    }
+
+    /// Whether `principal` performs `ctx` itself; see
+    /// [`crate::runtime::console_assist::own_seat`].
+    pub fn own_seat(
+        &self, ctx: kaijutsu_types::ContextId, principal: kaijutsu_types::PrincipalId,
+    ) -> Result<crate::runtime::console_assist::OwnSeat, crate::runtime::console_assist::InputRefusal> {
+        crate::runtime::console_assist::own_seat(&self.kernel_db().lock(), ctx, principal)
     }
 
     pub fn kernel_db(&self) -> &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>> {

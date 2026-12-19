@@ -430,10 +430,13 @@ pub struct AskListFilter {
 }
 
 /// Run `filter` against `approvals` and return `(rows, total_matching_count)`.
+/// Console assist asks are never included.
 pub fn list_asks_filtered(conn: &Connection, filter: &AskListFilter) -> Result<(Vec<ApprovalRow>, i64)> {
     use rusqlite::types::Value;
 
-    let mut where_sql = Vec::new();
+    // A console assist proposal is decided and shown only through the console
+    // entry; no generic listing carries one, whoever the reviewer is.
+    let mut where_sql = vec!["origin != 'console_assist'".to_string()];
     let mut params: Vec<Value> = Vec::new();
 
     if !filter.statuses.is_empty() {
@@ -901,14 +904,15 @@ pub struct UndeliveredAnswer {
 }
 
 /// Unredeemed human answers for the resume driver, oldest first.
-/// Excludes `hook_result` (owned by retained execution) and `auto_reason IS NOT NULL`.
+/// Excludes `hook_result` (owned by retained execution), `console_assist`
+/// (decided and run only by the console entry), and `auto_reason IS NOT NULL`.
 /// Does not claim rows; cleared only on redemption.
 pub fn undelivered_answers(conn: &Connection) -> Result<Vec<UndeliveredAnswer>> {
     let mut q = conn.prepare(
         "SELECT request_id, context_id, principal_id, status, description, origin FROM approvals
          WHERE (status IN ('allowed', 'denied') OR (status = 'abandoned' AND decided_option = 'cancel'))
            AND auto_reason IS NULL
-           AND origin != 'hook_result'
+           AND origin NOT IN ('hook_result', 'console_assist')
            AND request_id NOT IN (SELECT request_id FROM approval_redemptions)
          ORDER BY created_at ASC",
     )?;
@@ -1928,6 +1932,26 @@ mod tests {
                 .is_none(),
             "and one it refuses must not be reported"
         );
+    }
+
+    /// A console proposal is decided and run only by the console entry, so
+    /// the approval worker must never be told its answer landed.
+    #[test]
+    fn undelivered_answers_omits_an_allowed_console_assist_ask() {
+        let conn = open_memory();
+        let mut ask = minimal_ask();
+        ask.origin = Origin::ConsoleAssist;
+        let id = create_ask(&conn, &ask).unwrap();
+        crate::decide::decide(&conn, &id, crate::decide::DecideInput { allow: true, ..Default::default() }).unwrap();
+        let denied = create_ask(&conn, &ask).unwrap();
+        crate::decide::decide(&conn, &denied, crate::decide::DecideInput { allow: false, ..Default::default() }).unwrap();
+        assert!(undelivered_answers(&conn).unwrap().is_empty());
+
+        // A shell-gate answer in the same table is still offered.
+        let shell = create_ask(&conn, &minimal_ask()).unwrap();
+        crate::decide::decide(&conn, &shell, crate::decide::DecideInput { allow: true, ..Default::default() }).unwrap();
+        let ids: Vec<_> = undelivered_answers(&conn).unwrap().into_iter().map(|a| a.request_id).collect();
+        assert_eq!(ids, vec![shell]);
     }
 
     /// Falsified by dropping the `NOT IN approval_redemptions` clause: the

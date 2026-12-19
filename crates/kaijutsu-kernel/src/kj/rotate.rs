@@ -404,7 +404,9 @@ impl KjDispatcher {
     pub(super) async fn context_rotate(&self, ctx_ref: Option<&str>, migrate: Option<&[String]>, compact: Option<usize>, handoff: Option<&str>, caller: &KjCaller) -> KjResult {
         let (predecessor, character, handoff_owner) = {
             let db = self.kernel_db().lock();
-            let id = match super::refs::resolve_context_arg(ctx_ref, caller, &db) {
+            // Control verb: it reads no content, and an assist context refuses it
+            // itself, so the name resolves without the private-context read gate.
+            let id = match super::refs::resolve_context_arg_from(ctx_ref, caller.inv.context_id, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
             };
@@ -426,6 +428,16 @@ impl KjDispatcher {
         let name = predecessor.label.clone().unwrap_or_else(|| predecessor.context_id.short());
         if predecessor.is_archived() {
             return KjResult::Err(format!("kj context rotate: {name} is archived; rotate a live context"));
+        }
+        // A successor would perform as the same internal actor. Its create
+        // lifecycle cannot run (the actor has no rc directory), so the
+        // rotation would build a successor and archive it. Refuse first.
+        match self.kernel_db().lock().context_performed_by_internal_actor(predecessor.context_id) {
+            Ok(false) => {}
+            Ok(true) => return KjResult::Err(format!(
+                "kj context rotate: {name} is a console assist context; it is not rotated. Stop it and submit again"
+            )),
+            Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
         }
         // A successor would re-copy the character's current model; refuse
         // before anything is written.

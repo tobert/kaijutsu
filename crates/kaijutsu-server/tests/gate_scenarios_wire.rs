@@ -157,6 +157,8 @@ impl Seat {
         let context = create_context(&performer_kj, label).await.unwrap();
         let reviewer_context = create_context(&reviewer_kj, &format!("{label}-review")).await.unwrap();
         server.kernel_db.lock().assign_test_review_recasting(context, Some(performer), Some(reviewer)).unwrap();
+        // The reviewer answers from its own seat: a character runs shell in the context it performs.
+        server.kernel_db.lock().assign_test_review_recasting(reviewer_context, Some(reviewer), None).unwrap();
         performer_kj.join_context(context, label).await.unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let cd = common::shell_exec_wait(&performer_kj, &format!("cd {}", workspace.path().display()), context).await;

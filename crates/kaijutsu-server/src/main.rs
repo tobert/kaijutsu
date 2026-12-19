@@ -14,6 +14,7 @@ use kaijutsu_server::config_mounts::ConfigMounts;
 use kaijutsu_server::constants::DEFAULT_SSH_PORT;
 use kaijutsu_server::offline::{KjRunArgs, run_kj};
 use kaijutsu_server::rpc::kernel_data_dir;
+use kaijutsu_server::auth_db::KeyRole;
 use kaijutsu_server::{AuthDb, SshServer, SshServerConfig};
 use russh::keys::ssh_key::{self, HashAlg};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -29,8 +30,8 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server --port 2222                                  run on port 2222\n    \
         kaijutsu-server bootstrap                                    before the first start\n    \
         kaijutsu-server init --as amy --key ~/.ssh/id_ed25519.pub    the root alone, no model\n    \
-        kaijutsu-server add-key ~/.ssh/id_ed25519.pub --as amy --rebind\n    \
-        kaijutsu-server list-keys\n    \
+        kaijutsu-server add-key ~/.ssh/kohai.pub --as kohai          bind a key to a non-root character\n    \
+        kaijutsu-server list-keys                                    keys, their principals and effective rights\n    \
         kaijutsu-server list-characters\n    \
         kaijutsu-server pair-qr --host 100.64.0.10 --as console\n    \
         kaijutsu-server rc reseed                                    install anything missing\n    \
@@ -93,6 +94,24 @@ struct PathArgs {
     port: u16,
 }
 
+/// The roles an operator may assign; `unknown` is what no assignment leaves.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum KeyRoleArg {
+    User,
+    SpecializedMcp,
+    Unknown,
+}
+
+impl From<KeyRoleArg> for kaijutsu_server::auth_db::KeyRole {
+    fn from(arg: KeyRoleArg) -> Self {
+        match arg {
+            KeyRoleArg::User => Self::User,
+            KeyRoleArg::SpecializedMcp => Self::SpecializedMcp,
+            KeyRoleArg::Unknown => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create the human console, bind its key and seed missing model characters.
@@ -121,17 +140,60 @@ enum Command {
     },
     /// Bind a public key to an existing character. Never mints one — its
     /// principal id must already exist (`kj character create <name>`).
+    ///
+    /// Every key has the full SSH and RPC authority of the character it is
+    /// bound to; the role adds only console assist approval. Binding to a
+    /// root character (a person) therefore needs an explicit `--role`.
+    /// `--role user` also needs `--fingerprint` equal to the key's own
+    /// fingerprint, which `ssh-keygen -lf <file>` prints. Nothing is changed
+    /// when a check fails. Without `--role`, a non-root character's key is
+    /// bound with role `unknown`.
+    ///
+    /// Example: `kaijutsu-server add-key /work/example/new.pub --as '<root-name>' --role user --fingerprint 'SHA256:...'`
     AddKey {
         /// The public key file to bind, in OpenSSH format.
         pubkey_file: String,
-        /// The character to bind the key to.
+        /// The character to bind the key to. Required.
         #[arg(long = "as", value_name = "NAME")]
         as_name: String,
         /// Move an already-bound key to this character instead of refusing.
+        /// A rebind resets the role to `unknown` unless `--role` is given.
         #[arg(long)]
         rebind: bool,
+        /// What the key is for: `user` (a person's own key; may approve
+        /// console assist proposals), `specialized-mcp` (a key handed to one
+        /// bridge or tool; approves nothing) or `unknown` (unclassified;
+        /// approves nothing). Required when `--as` names a root character.
+        #[arg(long, value_enum)]
+        role: Option<KeyRoleArg>,
+        /// The key's SHA256 fingerprint, as `ssh-keygen -lf <file>` prints
+        /// it. Required with `--role user`; must equal the fingerprint of
+        /// the key file, or nothing is changed.
+        #[arg(long, value_name = "SHA256:...")]
+        fingerprint: Option<String>,
     },
-    /// List every bound fingerprint.
+    /// Set the role of an already-bound key, by fingerprint. Host-only: no
+    /// kj verb or RPC changes a role, so a session cannot promote its own key.
+    ///
+    /// Setting `user` also needs `--as <name>`, the character the key is bound
+    /// to; a different name changes nothing. Setting `specialized-mcp` or
+    /// `unknown` needs no `--as`.
+    ///
+    /// Example: `kaijutsu-server set-key-role 'SHA256:...' user --as '<root-name>'`
+    SetKeyRole {
+        /// The key's fingerprint, as `list-keys` prints it.
+        fingerprint: String,
+        /// The role to set.
+        #[arg(value_enum)]
+        role: KeyRoleArg,
+        /// The character the key is bound to. Required for `user`; when
+        /// given, it must match the key's current binding.
+        #[arg(long = "as", value_name = "NAME")]
+        as_name: Option<String>,
+    },
+    /// List every bound fingerprint with its character, role and effective
+    /// rights. Every key has its character's full SSH and RPC authority; the
+    /// rights column states what the role adds.
     ListKeys,
     /// List characters from kernel.db, read-only. Works with the service
     /// stopped — the lockout-recovery path.
@@ -335,8 +397,11 @@ async fn async_main() -> ExitCode {
             }
         }
         Some(Command::Init { as_name, key }) => cmd_init(as_name, key),
-        Some(Command::AddKey { pubkey_file, as_name, rebind }) => {
-            cmd_add_key(pubkey_file, as_name, rebind)
+        Some(Command::AddKey { pubkey_file, as_name, rebind, role, fingerprint }) => {
+            cmd_add_key(pubkey_file, as_name, rebind, role.map(Into::into), fingerprint)
+        }
+        Some(Command::SetKeyRole { fingerprint, role, as_name }) => {
+            cmd_set_key_role(&fingerprint, role.into(), as_name)
         }
         Some(Command::ListKeys) => cmd_list_keys(),
         Some(Command::ListCharacters) => cmd_list_characters(),
@@ -703,11 +768,14 @@ fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
         Ok(report) => {
             let character = if report.changed_character { "is now" } else { "was already" };
             let key = if report.bound_key { "bound" } else { "was already bound" };
+            let role = kaijutsu_server::auth_db::KeyRole::Unknown;
             println!(
                 "{name} ({}) {character} the root character; key {} {key} to it.\n\
+                 {}\n\
                  Start the server; it creates the root context '{name}'.",
                 report.character.principal_id.short(),
                 report.fingerprint,
+                effective_rights(&name, Some(true), role),
             );
             ExitCode::SUCCESS
         }
@@ -719,7 +787,9 @@ fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
 }
 
 /// Bind a public key to an existing character (`docs/character.md`).
-fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
+fn cmd_add_key(
+    key_file: String, character: String, rebind: bool, role: Option<KeyRole>, given_fingerprint: Option<String>,
+) -> ExitCode {
     // Expand path (handle ~)
     let key_path: PathBuf = shellexpand::tilde(&key_file).as_ref().into();
 
@@ -770,6 +840,13 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
         }
     };
 
+    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    // Every refusal below happens before auth.db is opened for a write.
+    if let Err(message) = check_enrollment(&character, role, given_fingerprint.as_deref(), &fingerprint, &key_file) {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
+
     // Open auth.db for the write.
     let auth_db = match AuthDb::open(AuthDb::default_path()) {
         Ok(db) => db,
@@ -779,7 +856,6 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
         }
     };
 
-    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     let existing = match auth_db.get_key(&fingerprint) {
         Ok(existing) => existing,
         Err(e) => {
@@ -800,12 +876,18 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        match auth_db.rebind_key(character.principal_id, &key, comment.as_deref()) {
+        match auth_db.rebind_key_with_role(
+            character.principal_id,
+            &key,
+            comment.as_deref(),
+            role.unwrap_or(KeyRole::Unknown),
+        ) {
             Ok(fp) => {
                 println!(
-                    "Moved key {fp} to {} ({})",
+                    "Moved key {fp} to {} ({})\n{}",
                     character.name,
-                    character.principal_id.short()
+                    character.principal_id.short(),
+                    effective_rights(&character.name, Some(character.root), role.unwrap_or(KeyRole::Unknown)),
                 );
                 ExitCode::SUCCESS
             }
@@ -815,12 +897,17 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
             }
         }
     } else {
-        match auth_db.add_key(character.principal_id, &key, comment.as_deref()) {
+        let added = match role {
+            Some(role) => auth_db.add_key_with_role(character.principal_id, &key, comment.as_deref(), role),
+            None => auth_db.add_key(character.principal_id, &key, comment.as_deref()),
+        };
+        match added {
             Ok(fp) => {
                 println!(
-                    "Bound key {fp} to {} ({})",
+                    "Bound key {fp} to {} ({})\n{}",
                     character.name,
-                    character.principal_id.short()
+                    character.principal_id.short(),
+                    effective_rights(&character.name, Some(character.root), role.unwrap_or(KeyRole::Unknown)),
                 );
                 ExitCode::SUCCESS
             }
@@ -828,6 +915,149 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
                 eprintln!("Failed to add key: {}", e);
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+/// What a key's binding and role grant, worded from the code that enforces
+/// them: any bound key signs in as its principal and has that character's
+/// SSH and RPC authority (`auth_db.rs`); the role only changes console assist
+/// approval, which `console_assist_wire::verified_user` allows for `user`
+/// alone and `gate_console` limits to the principal's own root console
+/// (`KernelDb::root_console`). No other code reads the role. `root` is `None`
+/// when the character is not in `kernel.db`.
+fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
+    let binding = match root {
+        Some(true) => format!(
+            "Rights: signs in as '{name}', a root character, with its full SSH and RPC authority, including its root console."
+        ),
+        Some(false) => format!(
+            "Rights: signs in as '{name}', which is not a root character, with that character's SSH and RPC authority."
+        ),
+        None => format!("Rights: signs in as '{name}' with that principal's SSH and RPC authority; kernel.db has no such character."),
+    };
+    let role_note = match (role, root) {
+        (KeyRole::User, Some(true)) => format!("Role user: may also approve console assist proposals on {name}'s root console."),
+        (KeyRole::User, _) => format!(
+            "Role user: console assist approval applies only to a root character's own console, so it adds nothing here."
+        ),
+        (KeyRole::SpecializedMcp, _) => {
+            "Role specialized-mcp: approves no console assist proposals; it is a label and adds no authority.".to_string()
+        }
+        (KeyRole::Unknown, Some(true)) => {
+            "Role unknown: approves no console assist proposals, but the key is still a full key for this root character.".to_string()
+        }
+        (KeyRole::Unknown, _) => "Role unknown: approves no console assist proposals.".to_string(),
+    };
+    format!("{binding}\n{role_note}")
+}
+
+/// The one-line form of [`effective_rights`] for the `list-keys` table.
+fn rights_summary(root: Option<bool>, role: KeyRole) -> &'static str {
+    match (root, role) {
+        (Some(true), KeyRole::User) => "root; console assist",
+        (Some(true), _) => "root; no assist",
+        (Some(false), _) => "non-root; no assist",
+        (None, _) => "no character; no assist",
+    }
+}
+
+/// The refusals `add-key` makes before it writes: a root principal needs an
+/// explicit role, `--role user` needs the key's own fingerprint, and a given
+/// fingerprint must equal the key file's.
+fn check_enrollment(
+    character: &kaijutsu_kernel::kernel_db::CharacterRow, role: Option<KeyRole>, given: Option<&str>, actual: &str,
+    key_file: &str,
+) -> Result<(), String> {
+    if character.root && role.is_none() {
+        return Err(format!(
+            "'{}' is a root character: a key bound to it has that person's full SSH and RPC authority. \
+             Nothing was changed. Choose the key's role explicitly with --role:\n  \
+             user             a person's own key; may approve console assist proposals on the root console\n  \
+             specialized-mcp  a key handed to one bridge or tool; approves nothing\n  \
+             unknown          unclassified; approves nothing, yet still a full key for this root character\n\
+             The user role also needs --fingerprint, the key's own SHA256 fingerprint.",
+            character.name
+        ));
+    }
+    if let Some(given) = given
+        && given != actual
+    {
+        return Err(format!(
+            "--fingerprint {given} is not the fingerprint of {key_file}. Nothing was changed."
+        ));
+    }
+    if role == Some(KeyRole::User) && given.is_none() {
+        return Err(format!(
+            "--role user needs --fingerprint <SHA256:...>, the fingerprint of {key_file} \
+             (`ssh-keygen -lf '{key_file}'` prints it). Nothing was changed."
+        ));
+    }
+    Ok(())
+}
+
+/// Set a bound key's role, offline. Refuses a fingerprint no key has; `user`
+/// needs `--as` naming the character the key is bound to.
+fn cmd_set_key_role(fingerprint: &str, role: KeyRole, as_name: Option<String>) -> ExitCode {
+    let auth_db = match AuthDb::open(AuthDb::default_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to open auth database: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let record = match auth_db.get_key(fingerprint) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("Database error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    if role == KeyRole::User && as_name.is_none() {
+        eprintln!(
+            "setting role user needs --as <name>, the character key {fingerprint} is bound to \
+             (`kaijutsu-server list-keys` shows it). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    let kdb = KernelDb::open_read_only(default_kernel_db_path()).ok();
+    let bound = kdb.as_ref().and_then(|db| db.get_character(record.principal_id).ok().flatten());
+    if let Some(name) = &as_name {
+        match &bound {
+            Some(row) if &row.name == name => {}
+            Some(row) => {
+                eprintln!("key {fingerprint} is bound to '{}', not '{name}'. Nothing was changed.", row.name);
+                return ExitCode::FAILURE;
+            }
+            None => {
+                eprintln!(
+                    "could not confirm '{name}': kernel.db has no character for key {fingerprint}'s principal. Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match auth_db.set_key_role(fingerprint, role) {
+        Ok(true) => {
+            let name = bound.as_ref().map(|row| row.name.clone()).unwrap_or_else(|| record.principal_id.short());
+            println!(
+                "Key {fingerprint} is now role {}\n{}",
+                role.as_str(),
+                effective_rights(&name, bound.as_ref().map(|row| row.root), role)
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Failed to set key role: {}", e);
+            ExitCode::FAILURE
         }
     }
 }
@@ -861,29 +1091,33 @@ fn cmd_list_keys() -> ExitCode {
     }
 
     let kdb = KernelDb::open_read_only(default_kernel_db_path()).ok();
-    let name_for = |id: kaijutsu_types::PrincipalId| -> String {
-        kdb.as_ref()
-            .and_then(|db| db.get_character(id).ok().flatten())
-            .map(|row| row.name)
-            .unwrap_or_else(|| id.short())
+    let row_for = |id: kaijutsu_types::PrincipalId| {
+        kdb.as_ref().and_then(|db| db.get_character(id).ok().flatten())
     };
 
     println!(
-        "{:<16} {:<12} {:<48} COMMENT",
-        "CHARACTER", "TYPE", "FINGERPRINT"
+        "{:<16} {:<12} {:<16} {:<48} {:<24} COMMENT",
+        "CHARACTER", "TYPE", "ROLE", "FINGERPRINT", "RIGHTS"
     );
-    println!("{}", "-".repeat(90));
+    println!("{}", "-".repeat(132));
 
     for key in keys {
         let comment = key.comment.as_deref().unwrap_or("");
+        let row = row_for(key.principal_id);
         println!(
-            "{:<16} {:<12} {:<48} {}",
-            name_for(key.principal_id),
+            "{:<16} {:<12} {:<16} {:<48} {:<24} {}",
+            row.as_ref().map(|row| row.name.clone()).unwrap_or_else(|| key.principal_id.short()),
             key.key_type,
+            key.role.as_str(),
             key.fingerprint,
+            rights_summary(row.as_ref().map(|row| row.root), key.role),
             comment
         );
     }
+    println!(
+        "\nEvery key signs in as its character with that character's full SSH and RPC authority. \
+         RIGHTS names what the role adds: console assist approval, for role user on a root character."
+    );
 
     ExitCode::SUCCESS
 }
@@ -1170,7 +1404,7 @@ fn cmd_pair_qr(
             print!("{qr}");
             println!("\nURI:         {uri}");
             println!("Host key:    {fingerprint}");
-            println!("Enroll step: on the mobile app, copy its public key and run `kaijutsu-server add-key --as '{as_name}' <file>`");
+            println!("Enroll step: on the mobile app, copy its public key and bind it with `kaijutsu-server add-key '<file>' --as '{as_name}'`; a root character also needs --role, see `kaijutsu-server add-key --help`");
             ExitCode::SUCCESS
         }
         Err(e) => {

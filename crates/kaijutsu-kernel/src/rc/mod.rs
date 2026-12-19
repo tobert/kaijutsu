@@ -259,6 +259,22 @@ fn verb_is_wired(verb: &str) -> bool {
     RC_VERBS.contains(&verb)
 }
 
+/// The words that open the error of a create lifecycle refused for
+/// [`ExpectedCreate`], and of `kj context create` refused before any write.
+pub(crate) const STALE_TEMPLATE: &str = "stale template";
+
+/// What a caller reviewed about a `create` lifecycle before asking for it: the
+/// performer, its rc directory, and the `(script file name, sha256 of its
+/// content)` list that directory held. The lifecycle checks the scripts it
+/// loaded against this before it runs any of them, so a script added, removed
+/// or edited after the review runs nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExpectedCreate {
+    pub performer: PrincipalId,
+    pub rc_dir: String,
+    pub scripts: Vec<(String, String)>,
+}
+
 /// Facts captured for one lifecycle run. Extra variables are scoped to this run.
 pub struct RcInvocation<'a> {
     pub verb: &'a str,
@@ -335,6 +351,22 @@ pub async fn run(
     invocation: RcInvocation<'_>,
     caller: &KjCaller,
 ) -> Result<(), String> {
+    run_expecting(dispatcher, invocation, caller, None).await
+}
+
+/// [`run`] for a lifecycle someone reviewed: with `expect`, no script runs
+/// unless the performer, the rc directory and the scripts loaded are exactly
+/// the reviewed ones ([`ExpectedCreate`]).
+#[tracing::instrument(
+    skip(dispatcher, invocation, caller, expect),
+    fields(verb = %invocation.verb, ctx = %invocation.admission.context().short(), rc_depth = caller.inv.rc_depth),
+)]
+pub(crate) async fn run_expecting(
+    dispatcher: &KjDispatcher,
+    invocation: RcInvocation<'_>,
+    caller: &KjCaller,
+    expect: Option<&ExpectedCreate>,
+) -> Result<(), String> {
     let mut invocation = invocation;
     let verb = invocation.verb;
     let new_id = invocation.admission.context();
@@ -343,6 +375,16 @@ pub async fn run(
     }
 
     dispatcher.kernel().rc_settlements().retry_pending()?;
+
+    // An internal actor's contexts run no rc verb, whatever its character
+    // row names for an rc directory: the assist context is made and driven
+    // by `console_assist` alone.
+    if dispatcher.kernel_db().lock().context_performed_by_internal_actor(new_id)
+        .map_err(|e| format!("rc lifecycle: {e}"))?
+    {
+        tracing::debug!(context = %new_id, verb, "rc lifecycle skipped for a console assist context");
+        return Ok(());
+    }
 
     // Lifecycle diagnostics belong to the context creator. Commands inside
     // scripts author their blocks as the invoking performer.
@@ -382,7 +424,7 @@ pub async fn run(
             .map_err(|error| format!("rc lifecycle {verb}: could not record admission: {error}"))?
     };
     let mut guard = RunGuard::new(dispatcher, run_id.clone());
-    let result = run_lifecycle(dispatcher, &invocation, caller, resolved, owner, &run_id).await;
+    let result = run_lifecycle(dispatcher, &invocation, caller, resolved, owner, &run_id, expect).await;
     let outcome = result.as_ref().copied().unwrap_or(RcOutcome::Failed);
     let settled = guard.finish(outcome);
     match (result, settled) {
@@ -425,6 +467,7 @@ async fn run_lifecycle(
     resolved: Result<Option<(String, String)>, String>,
     owner: PrincipalId,
     run_id: &str,
+    expect: Option<&ExpectedCreate>,
 ) -> Result<RcOutcome, String> {
     let verb = invocation.verb;
     let new_id = invocation.admission.context();
@@ -450,11 +493,34 @@ async fn run_lifecycle(
         _ = invocation.cancel.cancelled() => {
             return Err(format!("rc lifecycle {verb} cancelled during script discovery"));
         }
-        scripts = load_scripts(dispatcher, rc_dir, verb) => scripts,
+        scripts = load_scripts(dispatcher.kernel().vfs(), rc_dir, verb) => scripts,
     } {
         Ok(s) => s,
         Err(e) => return fail_before_scripts(dispatcher, new_id, &paths::rc_dir(rc_dir, verb), e, owner),
     };
+
+    // The scripts compared here are the bytes that run below: this check and
+    // the loop that runs them share one loaded list.
+    if let Some(expected) = expect {
+        let performer = dispatcher.kernel_db().lock().get_context(new_id)
+            .map_err(|e| format!("rc lifecycle: {e}"))?.and_then(|row| row.performer);
+        let loaded = script_pin(&scripts);
+        let stale = if performer != Some(expected.performer) {
+            Some("the context's performer is not the one reviewed".to_string())
+        } else if rc_dir != expected.rc_dir {
+            Some(format!("the performer's rc directory is '{rc_dir}', reviewed as '{}'", expected.rc_dir))
+        } else if loaded != expected.scripts {
+            Some(format!("the scripts in '{rc_dir}/create' differ from the ones reviewed"))
+        } else {
+            None
+        };
+        if let Some(why) = stale {
+            return fail_before_scripts(
+                dispatcher, new_id, &paths::rc_dir(rc_dir, verb),
+                format!("{STALE_TEMPLATE}: {why}; no create script ran"), owner,
+            );
+        }
+    }
 
     // The count records the snapshotted source set before execution. Readers
     // compare it with begun script rows to distinguish an early stop from a
@@ -555,14 +621,13 @@ async fn run_lifecycle(
 /// read failure on a present file returns an error; it cannot mean an empty
 /// lifecycle.
 async fn load_scripts(
-    dispatcher: &KjDispatcher,
+    vfs: &crate::vfs::MountTable,
     rc_dir: &str,
     verb: &str,
 ) -> Result<Vec<RcScript>, String> {
     use crate::vfs::{VfsError, VfsOps};
 
     let dir = paths::rc_dir(rc_dir, verb);
-    let vfs = dispatcher.kernel().vfs();
     let entries = match vfs.readdir(std::path::Path::new(&dir)).await {
         Ok(e) => e,
         // Directory absent → no scripts for this (rc_dir, verb).
@@ -617,6 +682,25 @@ async fn load_scripts(
         });
     }
     Ok(scripts)
+}
+
+/// `(file name, sha256 of content)` for each loaded script, in run order.
+fn script_pin(scripts: &[RcScript]) -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+    scripts.iter().map(|script| (
+        script.path.rsplit('/').next().unwrap_or(&script.path).to_string(),
+        format!("{:x}", Sha256::digest(script.content.as_bytes())),
+    )).collect()
+}
+
+/// The create scripts `rc_dir` would run now, as `(file name, sha256)` in run
+/// order, read the way the lifecycle reads them ([`load_scripts`]): through
+/// the VFS, following links.
+pub(crate) async fn create_script_pin(
+    vfs: &crate::vfs::MountTable,
+    rc_dir: &str,
+) -> Result<Vec<(String, String)>, String> {
+    Ok(script_pin(&load_scripts(vfs, rc_dir, VERB_CREATE).await?))
 }
 
 /// Whether `(rc_dir, "create")`'s rc bucket lists at least one

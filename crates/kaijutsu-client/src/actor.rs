@@ -112,6 +112,10 @@ pub enum CallError {
     Shutdown,
 }
 
+/// What a console assist call returns when the call itself completed: the
+/// value, or the assist being unavailable on this connection.
+pub type AssistReply<T> = Result<T, crate::console_assist::Unavailable>;
+
 /// Why the actor declined to serve a call. Returned inside `CallError::NotReady`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum NotReadyReason {
@@ -459,6 +463,24 @@ enum RpcCommand {
         to: Option<kaijutsu_types::PrincipalId>,
         reply: oneshot::Sender<Result<crate::rpc::AskAnswer, CallError>>,
     },
+    ConsoleAssistStatus {
+        console: ContextId,
+        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::AssistState>, CallError>>,
+    },
+    ConsoleAssistSubmit {
+        console: ContextId,
+        text: String,
+        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Submitted>>, CallError>>,
+    },
+    ConsoleAssistDecide {
+        ask_id: String,
+        allow: bool,
+        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Decided>>, CallError>>,
+    },
+    ConsoleAssistStop {
+        console: ContextId,
+        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Stopped>>, CallError>>,
+    },
 
     // ── Kernel-hosted kaish REPL (Ctrl+Z) ────────────────────────────────
     ReplAttach {
@@ -750,6 +772,10 @@ impl RpcCommand {
             Self::GetAsk { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::DecideAsk { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::EscalateAsk { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ConsoleAssistStatus { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ConsoleAssistSubmit { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ConsoleAssistDecide { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ConsoleAssistStop { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplAttach { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplExec { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplInterrupt { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1465,6 +1491,44 @@ impl ActorHandle {
         remember: Option<kaijutsu_types::Remember>,
     ) -> Result<crate::rpc::AskAnswer, CallError> {
         self.send(|reply| RpcCommand::DecideAsk { request_id, verdict, remember, reply }).await
+    }
+
+    /// The owner's console assist state. The inner `Err` is the assist being
+    /// unavailable (an old kernel, or an answer this client cannot decode);
+    /// report it as unavailable and never fall back to another path. On
+    /// demand only: nothing here runs on connect or reconnect.
+    #[tracing::instrument(skip(self))]
+    pub async fn console_assist_status(&self, console: ContextId) -> Result<AssistReply<crate::console_assist::AssistState>, CallError> {
+        self.send(|reply| RpcCommand::ConsoleAssistStatus { console, reply }).await
+    }
+
+    /// Start one assisted turn. See [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self, text))]
+    pub async fn console_assist_submit(
+        &self,
+        console: ContextId,
+        text: String,
+    ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Submitted>>, CallError> {
+        self.send(|reply| RpcCommand::ConsoleAssistSubmit { console, text, reply }).await
+    }
+
+    /// Allow or deny a proposal. See [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self))]
+    pub async fn console_assist_decide(
+        &self,
+        ask_id: String,
+        allow: bool,
+    ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Decided>>, CallError> {
+        self.send(|reply| RpcCommand::ConsoleAssistDecide { ask_id, allow, reply }).await
+    }
+
+    /// Stop the assist. See [`Self::console_assist_status`].
+    #[tracing::instrument(skip(self))]
+    pub async fn console_assist_stop(
+        &self,
+        console: ContextId,
+    ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Stopped>>, CallError> {
+        self.send(|reply| RpcCommand::ConsoleAssistStop { console, reply }).await
     }
 
     /// Reassign a pending ask; naming yourself takes it over.
@@ -3703,6 +3767,18 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::EscalateAsk { request_id, to, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.escalate_ask(&request_id, to));
+        }
+        RpcCommand::ConsoleAssistStatus { console, reply } => {
+            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_status(console)));
+        }
+        RpcCommand::ConsoleAssistSubmit { console, text, reply } => {
+            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_submit(console, &text)));
+        }
+        RpcCommand::ConsoleAssistDecide { ask_id, allow, reply } => {
+            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_decide(&ask_id, allow)));
+        }
+        RpcCommand::ConsoleAssistStop { console, reply } => {
+            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_stop(console)));
         }
         RpcCommand::ReplAttach { context_id, client_label, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.repl_attach(context_id, &client_label));

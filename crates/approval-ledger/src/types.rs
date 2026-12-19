@@ -64,6 +64,10 @@ pub enum Origin {
     /// A held post on a curated board waits for the board's reviewer;
     /// approval releases the post block and never executes source.
     Board,
+    /// A console assist model proposed one typed operation; only the
+    /// owning person decides it, through the console entry, and the ledger
+    /// worker never delivers or resumes it.
+    ConsoleAssist,
 }
 
 impl Origin {
@@ -76,6 +80,7 @@ impl Origin {
             Self::Drift => "drift",
             Self::Refusal => "refusal",
             Self::Board => "board",
+            Self::ConsoleAssist => "console_assist",
         }
     }
 }
@@ -746,7 +751,7 @@ mod tests {
         for v in [PairOwner::Turn, PairOwner::Session] {
             assert_eq!(PairOwner::from_str(v.as_str()).unwrap(), v);
         }
-        for v in [Origin::Hook, Origin::ShellGate, Origin::KjVerb, Origin::Drift, Origin::Refusal, Origin::Board] {
+        for v in [Origin::Hook, Origin::ShellGate, Origin::KjVerb, Origin::Drift, Origin::Refusal, Origin::Board, Origin::ConsoleAssist] {
             assert_eq!(Origin::from_str(v.as_str()).unwrap(), v);
         }
         for v in [

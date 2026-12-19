@@ -67,6 +67,7 @@ async fn drive_turn_with(provider: Provider, kernel: Arc<Kernel>) -> (SharedBloc
         turn_lease,
         TurnOrigin::Autonomous,
         None,
+        false,
     )
     .await;
 

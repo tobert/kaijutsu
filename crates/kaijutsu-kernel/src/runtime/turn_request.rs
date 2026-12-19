@@ -119,6 +119,9 @@ impl Kernel {
     ) -> Result<TurnAdmission, String> {
         assert_eq!(admission.context(), request.context_id, "admission belongs to its request");
         self.client_placement_hold(request.context_id)?;
+        // A request, a wake or a resume never starts a console assist turn;
+        // the refusal comes before a lease or a startup exists to write an error.
+        super::console_assist::assist_hold(self, request.context_id)?;
         self.refusal_hold(request.context_id)?;
         // The lease begins under the database guard, as the admission mint
         // does in `prompt::submit`, so both stay ordered against archive.
@@ -143,6 +146,7 @@ impl Kernel {
         let admitted = queue_startup(self, StartupRequest {
             admission, lease, request: accepted, origin: TurnOrigin::Autonomous,
             tool_ctx: None, session: SessionId::new(), submit: None, joins_live_turn: false,
+            human: None,
         }, Some(ready), slot);
         if let Err(error) = admitted {
             if let Some((id, timeline)) = score { timeline.lock().cancel(id); }
@@ -168,6 +172,11 @@ pub(crate) struct StartupRequest {
     /// Submitted input, which joins the context's running turn when that
     /// turn accepts it (`TurnState::offer_input`) instead of starting one.
     pub joins_live_turn: bool,
+    /// The proof that a person deliberately asked for this turn in their own
+    /// console assist context. Only `console_assist::submit` supplies one;
+    /// every other start passes `None` and a console assist context refuses it
+    /// (`turn_identity::resolve_for_context`).
+    pub human: Option<super::console_assist::HumanAdmission>,
 }
 
 pub(crate) fn queue_startup(
@@ -185,7 +194,7 @@ pub(crate) fn queue_startup(
     let host = kernel.clone();
     let span = tracing::Span::current();
     slot.spawn(move |stop| async move {
-        let StartupRequest { admission, lease, request, origin, tool_ctx, session, submit, joins_live_turn } = accepted;
+        let StartupRequest { admission, lease, request, origin, tool_ctx, session, submit, joins_live_turn, human } = accepted;
         let turn_id = lease.id();
         let interrupt = lease.interrupt();
         let cancel = interrupt.cancel.clone();
@@ -238,7 +247,7 @@ pub(crate) fn queue_startup(
                     _ = cancel.cancelled() => Err("turn cancelled before model startup".into()),
                     result = spawn_admitted_turn(&host, request.context_id,
                         &request.after_block_id, tool_ctx, request.principal_id, origin,
-                        request.continuation_epoch, lease, admission) => result,
+                        request.continuation_epoch, lease, admission, human.as_ref()) => result,
                 }
             }).catch_unwind();
             tokio::pin!(startup);
@@ -458,7 +467,7 @@ mod tests {
             origin: TurnOrigin::Interactive, tool_ctx: None, session: caller.inv.session_id,
             submit: Some((crate::rc::SubmitInfo { input_block: input, edge_block: None,
                 edge_shown: None, log_tail: None, turn_live: false }, caller)),
-            joins_live_turn: false,
+            joins_live_turn: false, human: None,
         }, None, slot).unwrap().await.unwrap();
         kernel.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
 

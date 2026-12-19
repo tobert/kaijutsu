@@ -127,10 +127,12 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// Builtin instances `*` never covers; an rc directory grants them by name.
 /// `builtin.turn` offers `done`, which changes how a turn ends.
 /// `builtin.notes` grants access to a performer's track notes.
+/// `builtin.console` is a console assist context's `propose` tool; only
+/// the assist's own binding names it.
 /// `builtin.monty` is the Monty lab's guest. It is listed in every build,
 /// including those without the lab, so that a stored `*` grant, revocation
 /// or authority ceiling means the same thing in every binary.
-pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty"];
+pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty", "builtin.console"];
 
 /// Instances a fork's child does not inherit; rc or a person grants them by
 /// name to each context. `builtin.monty` runs in-process Python (see
@@ -1193,6 +1195,20 @@ mod tests {
         assert!(!Capability::AllInstances.covers(&Capability::ContextServers));
         assert!(!Capability::ContextServers.covers(&Capability::AllInstances));
         assert!(!Capability::ContextServers.covers_in(&Capability::Instance(InstanceId::new("builtin.file")), Some(me)));
+    }
+
+    /// Falsified by dropping `builtin.console` from [`OPT_IN_INSTANCES`]: `*`
+    /// would then grant every ordinary context the assist's `propose`.
+    #[test]
+    fn star_does_not_grant_the_console_assist_instance() {
+        let mut star = ContextToolBinding::new();
+        star.grant(Capability::AllInstances);
+        let console = InstanceId::new("builtin.console");
+        assert!(!star.is_allowed(&console) && !star.allows_tool(&console, "propose"));
+        assert!(star.is_allowed(&InstanceId::new("builtin.file")), "`*` still covers an ordinary instance");
+        let mut named = ContextToolBinding::new();
+        named.grant(Capability::Instance(console.clone()));
+        assert!(named.allows_tool(&console, "propose"), "naming it grants it");
     }
 
     /// Falsified by a revocation of `context-servers` that leaves the

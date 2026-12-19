@@ -51,7 +51,10 @@ use self::probe::{LOOP_THREAD, ProbePanic, TASK_PANIC, panic_unwinds_the_loop};
 use self::seat::{land_draft_edit, remember_view};
 use self::signals::StopSignals;
 use self::surfaces::{attach_editor_peer, land_editor_answer, open_kj_diff};
-use self::terminal::{KITTY_GRAPHICS_ACTIVE, KITTY_REQUESTED, TermLock, enter_terminal, leave_terminal, spawn_key_reader};
+use self::terminal::{KITTY_GRAPHICS_ACTIVE, KITTY_REQUESTED};
+/// The terminal handling the console host shares, so it takes and gives back
+/// the screen exactly as the ordinary seat does.
+pub(crate) use self::terminal::{TermLock, enter_terminal, leave_terminal, spawn_key_reader};
 
 /// Refresh cadence for rank, cache figures, and pending ask count.
 const REFRESH: Duration = Duration::from_secs(5);

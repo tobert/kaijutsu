@@ -17,6 +17,7 @@ use regex::Regex;
 
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
+use crate::runtime::console_assist::{ReadAs, may_read_context};
 use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
@@ -90,8 +91,18 @@ impl KjDispatcher {
         // otherwise scope is just the caller's current context.
         let context_ids: Vec<ContextId> = if parsed.all {
             let db = self.kernel_db().lock();
+            // `--all` leaves out every context this caller may not read, so
+            // nothing of a private one is matched, counted or quoted.
             match db.list_active_contexts() {
-                Ok(rows) => rows.into_iter().map(|r| r.context_id).collect(),
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| r.context_id)
+                    .filter(|id| {
+                        let turn = caller.inv.context_id == Some(*id) && db.is_internal_actor(caller.inv.principal_id).unwrap_or(false);
+                        let as_ = if turn { ReadAs::KernelAssist(*id) } else { ReadAs::Other };
+                        may_read_context(&db, *id, &as_).is_ok()
+                    })
+                    .collect(),
                 Err(e) => {
                     return KjResult::Err(format!("kj search: list_active_contexts: {e}"));
                 }

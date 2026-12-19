@@ -605,6 +605,7 @@ pub(super) async fn spawn_admitted_turn(
     continuation_epoch: Option<i64>,
     turn_lease: TurnLease,
     context_admission: super::admission::ContextAdmission,
+    human: Option<&super::console_assist::HumanAdmission>,
 ) -> Result<(), String> {
     debug_assert_eq!(context_admission.context(), context_id);
     let documents = kernel.blocks().clone();
@@ -614,7 +615,7 @@ pub(super) async fn spawn_admitted_turn(
 
     // A startup error is returned, not recorded here: `queue_startup`
     // records every startup failure once (`turn_request::report_failure`).
-    let (identity, review) = super::turn_identity::resolve_for_context(&kernel_arc, context_id).await?;
+    let (identity, review) = super::turn_identity::resolve_for_context(&kernel_arc, context_id, human).await?;
     let performer = {
         let db = kernel_db.lock();
         let character = |principal_id: PrincipalId| -> Result<crate::CharacterIdentity, String> {
@@ -832,6 +833,9 @@ pub(super) async fn spawn_admitted_turn(
     // Queue admission and this function's return must stay in the same poll.
     // Startup owns refusal; the queued stream owns its terminal event.
     let record_db = kernel_db.clone();
+    // A console assist turn runs on one inference per step and nothing more
+    // (`process_llm_stream`); the admission proves which turn that is.
+    let assist = human.is_some();
     let accepted = kernel.spawn_runtime_task(move |stop| async move {
         let cancel = interrupt.clone();
         let run = process_llm_stream(
@@ -840,7 +844,7 @@ pub(super) async fn spawn_admitted_turn(
             tunables, conversation_cache, user_principal_id,
             Some(TurnProvenance { performer, reviewer, review_source: review.source }),
             tool_ctx, interrupt, turn_lease, origin,
-            continuation_epoch,
+            continuation_epoch, assist,
         );
         tokio::pin!(run);
         tokio::select! {
@@ -1892,6 +1896,10 @@ async fn process_llm_stream(
     // id, not at spawn racing the model.
     origin: TurnOrigin,
     continuation_epoch: Option<i64>,
+    // A console assist turn takes no automatic inference beyond what its
+    // tool calls need: no retry, no ceiling or pause continuation, no done
+    // nudge and no follow-up turn. A failure ends the turn with its error.
+    assist: bool,
 ) {
     let turn_id = turn_lease.id();
     let records_turn = provenance.is_some();
@@ -1919,7 +1927,7 @@ async fn process_llm_stream(
             provider, documents.clone(), context_id, model_name, kernel.clone(), kernel_db.clone(),
             tools, after_block_id, system_prompt, max_output_tokens, context_window, stream_timeouts, tunables,
             conversation_cache, user_principal_id, provenance, tool_ctx, interrupt, origin,
-            continuation_epoch, &mut *mailbox, &turn_lease,
+            continuation_epoch, assist, &mut *mailbox, &turn_lease,
         ))).catch_unwind().await;
         let pending = kernel.turns().close_ingress(context_id, turn_id);
         let stopped = turn_lease.interrupt().cancel.is_cancelled()
@@ -2020,7 +2028,11 @@ async fn process_llm_stream(
             if let Some((rotation, _settled)) = rotation {
                 settle_rotation(&kernel, rotation).await;
             }
-            if let Some(panic) = wake_undelivered_input(&kernel, &documents, context_id, undelivered).await {
+            // An assist turn restarts nothing: input it never delivered waits
+            // for the person's next assisted submit.
+            if !assist
+                && let Some(panic) = wake_undelivered_input(&kernel, &documents, context_id, undelivered).await
+            {
                 cleanup_panic.get_or_insert(panic);
             }
             if let Some(panic) = cleanup_panic { std::panic::resume_unwind(panic); }
@@ -2093,6 +2105,7 @@ async fn run_llm_stream(
     // id, not at spawn racing the model.
     origin: TurnOrigin,
     continuation_epoch: Option<i64>,
+    assist: bool,
     mailbox: &mut crate::ConversationMailbox,
     turn_lease: &TurnLease,
 ) -> Result<TurnFlow, StreamFailure> {
@@ -2248,6 +2261,8 @@ async fn run_llm_stream(
     let mut done_nudges: u32 = 0;
     // Max retries for transient LLM provider failures (network blips, rate limits)
     const MAX_LLM_RETRIES: u32 = 2;
+    // An assist turn sends each request once: a failure is the turn's end.
+    let max_retries = if assist { 0 } else { MAX_LLM_RETRIES };
     // Transient mid-stream cuts sent again so far, against `MAX_LLM_RETRIES`.
     let mut stream_retries: u32 = 0;
 
@@ -2436,7 +2451,7 @@ async fn run_llm_stream(
                         }
                         break s;
                     }
-                    Err(e) if attempt <= MAX_LLM_RETRIES
+                    Err(e) if attempt <= max_retries
                         && !signoff_call
                         && retry_disposition(&e) == RetryDisposition::Transient => {
                         let delay = retry_delay(attempt);
@@ -2875,7 +2890,7 @@ async fn run_llm_stream(
                     // Retry transient mid-stream errors only before any block is written.
                     if last_block_id == attempt_start_block
                         && !signoff_call
-                        && stream_retries < MAX_LLM_RETRIES
+                        && stream_retries < max_retries
                         && err.kind.retry_disposition() == RetryDisposition::Transient
                         && tokio::time::Instant::now() < total_deadline.deadline()
                     {
@@ -2979,7 +2994,7 @@ async fn run_llm_stream(
             // A paused reply resumes when the same request goes again with
             // the reply last and nothing after it.
             if paused && !interrupt.cancel.is_cancelled() {
-                if pause_continuations < MAX_PAUSE_CONTINUATIONS {
+                if !assist && pause_continuations < MAX_PAUSE_CONTINUATIONS {
                     pause_continuations += 1;
                     tracing::info!(%context_id, continuation = pause_continuations, limit = MAX_PAUSE_CONTINUATIONS,
                         "the provider paused its reply inside a hosted tool; resuming it");
@@ -3039,7 +3054,7 @@ async fn run_llm_stream(
             // Continue after output-ceiling truncation up to `MAX_OUTPUT_CEILING_CONTINUATIONS`
             // (skipped if a beat is waiting or an interrupt is pending).
             let stop = CeilingStop {
-                ceiling: output_ceiling_hit,
+                ceiling: output_ceiling_hit && !assist,
                 continuations_spent: ceiling_continuations,
                 timed_delivery: turn_lease.owes_timed_delivery(),
                 cancelled: interrupt.cancel.is_cancelled(),
@@ -3103,7 +3118,7 @@ async fn run_llm_stream(
             // answers it. The other guards are the ceiling's: no notice for
             // an inference that will not run. Input pending here rides with
             // the notice.
-            if runs_to_done && !output_ceiling_hit && done_nudges < MAX_DONE_NUDGES
+            if runs_to_done && !assist && !output_ceiling_hit && done_nudges < MAX_DONE_NUDGES
                 && !stop.timed_delivery && !stop.cancelled && !stop.stopping_after_turn
             {
                 done_nudges += 1;
@@ -3180,6 +3195,18 @@ async fn run_llm_stream(
                 None => (visible.to_owned(), None),
             }
         };
+        // `propose` calls of a console assist: a successful one ends the turn
+        // below, like `done`. The call is matched by the instance and tool it
+        // resolves to, so a qualified visible name still counts.
+        let propose_calls: Vec<String> = tool_calls.iter()
+            .filter(|pending| pending.unparsed.is_none())
+            .filter(|pending| {
+                let (tool, instance) = resolve_tool(&pending.name);
+                tool == super::console_assist::PROPOSE_TOOL
+                    && instance.is_some_and(|instance| instance.as_str() == super::console_assist::ASSIST_INSTANCE)
+            })
+            .map(|pending| pending.id.clone())
+            .collect();
         let mut file_turns: std::collections::HashMap<(Option<crate::mcp::InstanceId>, std::path::PathBuf), tokio::sync::oneshot::Receiver<()>> =
             std::collections::HashMap::new();
         let file_order: Vec<_> = tool_calls.iter().map(|pending| {
@@ -3262,6 +3289,12 @@ async fn run_llm_stream(
         let done = done_report.is_some()
             && !tool_results.iter().any(|result| matches!(result, ContentBlock::ToolResult { is_error: true, .. }));
 
+        // A `propose` that succeeded left a proposal for the owner. Whatever
+        // else the batch did, the turn ends after it: the next step is the
+        // owner's decision, not another inference.
+        let proposed = tool_results.iter().any(|result| matches!(result,
+            ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if propose_calls.contains(tool_use_id)));
+
         // Add user message with tool results
         messages.push(LlmMessage::tool_results(tool_results));
 
@@ -3303,6 +3336,10 @@ async fn run_llm_stream(
             if let Some(report) = done_report {
                 turn_lease.record_done(report);
             }
+            break;
+        }
+        if proposed {
+            tracing::info!(%context_id, "The console assist proposed; the turn ends");
             break;
         }
         // Input that arrived during this round joins here, after its

@@ -81,7 +81,9 @@ pub(crate) enum HeldAskEnd {
 
 impl KernelDb {
     /// Abandon every ask that has not reached a terminal state, once at
-    /// kernel cold start. Returns how many rows moved.
+    /// kernel cold start. Returns how many rows moved. The same pass stops
+    /// every console assist and turns each proposal still `running` into
+    /// `unknown`, so no allowed proposal runs after a restart.
     ///
     /// The public face of `approval_ledger::decide::abandon_unresolved_on_restart`
     /// for callers outside this crate: the ledger's whole API borrows a
@@ -93,10 +95,11 @@ impl KernelDb {
     /// condition without claiming execution never occurred: result reviews
     /// follow execution. See `docs/gate-resume.md`.
     pub fn abandon_unresolved_asks_on_restart(&self, reason: &str) -> KernelDbResult<usize> {
-        Ok(approval_ledger::decide::abandon_unresolved_on_restart(
-            self.conn_for_ledger(),
-            reason,
-        )?)
+        self.in_immediate_transaction(|db| {
+            let swept = approval_ledger::decide::abandon_unresolved_on_restart(db.conn_for_ledger(), reason)?;
+            db.settle_console_assists_on_restart()?;
+            Ok(swept)
+        })
     }
 
     /// Link the ask's original pair and retain its execution receipt together.
@@ -362,6 +365,21 @@ impl KernelDb {
     pub(crate) fn approval_for_drift_block(&self, block: &BlockId) -> KernelDbResult<Option<String>> {
         Ok(self.conn.query_row("SELECT request_id FROM approval_drift_blocks WHERE block_id=?1",
             [block.to_key()], |row| row.get(0)).optional()?)
+    }
+
+    /// Whether the drift ask recorded with this held drift block was allowed.
+    /// `false` for a dismissed, expired, abandoned or cancelled ask, an ask
+    /// still open, and a block no ask records (a legacy row).
+    ///
+    /// An answer is terminal (`approvals_decided_is_immutable`) and is
+    /// committed before the block is settled, so a settled block always agrees
+    /// with it: an `allowed` ask released the block, any other ending
+    /// dismissed it.
+    pub(crate) fn drift_block_released(&self, block: &BlockId) -> KernelDbResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT a.status = 'allowed' FROM approval_drift_blocks d
+             JOIN approvals a ON a.request_id = d.request_id WHERE d.block_id = ?1",
+            [block.to_key()], |row| row.get::<_, bool>(0)).optional()?.unwrap_or(false))
     }
 
     /// The refused turn recorded with a refusal ask.

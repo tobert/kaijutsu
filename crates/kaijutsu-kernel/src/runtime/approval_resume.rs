@@ -977,7 +977,9 @@ pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<(), String> {
         .map_err(|error| format!("could not read approval backlog: {error}"))?
         .into_iter().filter(|answer| !matches!(
             answer.origin,
-            approval_ledger::types::Origin::Drift | approval_ledger::types::Origin::Board
+            approval_ledger::types::Origin::Drift
+                | approval_ledger::types::Origin::Board
+                | approval_ledger::types::Origin::ConsoleAssist
         ))
         .map(|answer| answer.request_id).collect();
     let owner = Arc::downgrade(kernel);
@@ -1045,6 +1047,12 @@ async fn run_delivery(
         for answer in answers {
             if stop.is_cancelled() { return; }
             if woken.contains(&answer.request_id) {
+                continue;
+            }
+            // The ledger query already leaves a console proposal out. The
+            // console entry alone decides and runs one; nothing here may seed
+            // or resume a context for it.
+            if answer.origin == approval_ledger::types::Origin::ConsoleAssist {
                 continue;
             }
             if delivered_this_scan >= DELIVERY_CAP_PER_SCAN {

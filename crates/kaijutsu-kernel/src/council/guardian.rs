@@ -536,7 +536,7 @@ pub(crate) async fn evidence(
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
     let blocks = kernel
         .blocks()
-        .block_snapshots(context)
+        .block_snapshots_without_held(context)
         .map_err(|e| format!("the {noun} could not read the context's transcript: {e}"))?;
     let (performer, senpai, names) = {
         let db = kernel.kernel_db().lock();
@@ -1000,6 +1000,72 @@ mod tests {
             .err()
             .expect("a file past the budget must miss even when the cut splits a character");
         assert!(cause.contains("house_rules_tokens") && cause.contains("/work/AGENTS.md"), "{cause}");
+    }
+
+    /// What the guardian's model is sent about a console holding a pending and
+    /// a rejected drift: in the system prompt, the user message (policy, house
+    /// rules, transcript, the planned action) and the returned record, no body
+    /// of either, though the person's ordinary turn is there. The recording
+    /// provider stands where the request leaves the kernel.
+    ///
+    /// Two layers keep a held body out: `block_snapshots_without_held` and the
+    /// transcript's own exclusion and status filter. Falsified only when both
+    /// give way: with `evidence` reading `block_snapshots` and `entry` showing
+    /// excluded and unfinished blocks, the bodies reach the provider.
+    #[tokio::test]
+    async fn the_judges_request_carries_no_pending_or_rejected_held_drift() {
+        use crate::kernel_db::CharacterRow;
+        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
+        use crate::llm::{MockClient, Provider};
+        use kaijutsu_types::{ContentType, DriftKind};
+        const PENDING: &str = "GUARDIAN-PENDING-BODY-1";
+        const REJECTED: &str = "GUARDIAN-REJECTED-BODY-2";
+        const ORDINARY: &str = "GUARDIAN-ORDINARY-TURN-3";
+        let d = test_dispatcher_rc().await;
+        let owner = PrincipalId::new();
+        let console = register_context(&d, Some("guardian-console"), None, owner);
+        let source = register_context(&d, Some("guardian-sender"), None, owner);
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&CharacterRow {
+                rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: owner,
+                name: "guardian-owner".into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+            }).unwrap();
+            db.set_character_root_ctx(owner, Some(console)).unwrap();
+        }
+        let blocks = d.block_store();
+        blocks.create_document(console, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.insert_block_as(console, None, None, Role::User, BlockKind::Text, ORDINARY, Status::Done, ContentType::Plain, Some(owner)).unwrap();
+        let sender = PrincipalId::new();
+        let held = |text: &str| blocks.insert_held_drift_block_as(
+            console, blocks.last_block_id(console).as_ref(), text, source, None, DriftKind::Push, sender).unwrap();
+        let (pending, rejected) = (held(PENDING), held(REJECTED));
+        blocks.settle_held_drift(console, &rejected, false).unwrap();
+        assert!(blocks.is_held_private_block(console, &pending) && blocks.is_held_private_block(console, &rejected),
+            "the setup holds one pending and one rejected drift");
+
+        let (mock, sent) = MockClient::new("not an assessment").recording_sent_messages();
+        let (mock, systems) = mock.recording_sent_systems();
+        d.kernel().llm().write().await.register("mock", std::sync::Arc::new(Provider::Mock(mock)));
+        let resolved = crate::model_resolution::ResolvedGuardian {
+            guardian_id: PrincipalId::system(),
+            guardian_name: "mock/mock-model".into(),
+            source: crate::model_resolution::GuardianSource::Context,
+            backend: "mock".into(),
+            backend_kind: crate::llm::BackendKind::Mock,
+            backend_url: None,
+            model: "mock-model".into(),
+            max_tokens: Some(256),
+            tunables: crate::llm::SlotTunables::default(),
+        };
+        let config = crate::kj::gate_policy::GuardianConfig::default();
+        let judged = judge(d.kernel(), &resolved, &config, console, &serde_json::json!({"cmd": "ls"}), &[]).await;
+
+        let outbound = format!("{:?}{:?}", sent.lock(), systems.lock());
+        assert!(outbound.contains(ORDINARY), "the request carries the person's ordinary turn: {outbound}");
+        assert!(!outbound.contains(PENDING) && !outbound.contains(REJECTED), "a held body reached the model: {outbound}");
+        let record = format!("{judged:?}");
+        assert!(!record.contains(PENDING) && !record.contains(REJECTED), "a held body is in the judged record: {record}");
     }
 
     #[tokio::test]

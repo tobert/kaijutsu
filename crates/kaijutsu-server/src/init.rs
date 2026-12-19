@@ -46,7 +46,8 @@ pub fn init_root(
         return Err(format!(
             "this kernel already has a root character ({}). Connect as it and run \
              `kj character create {name} --root`, then bind a key with \
-             `kaijutsu-server add-key <pubkey-file> --as {name}`",
+             `kaijutsu-server add-key <pubkey-file> --as {name} --role <role>` \
+             (see `kaijutsu-server add-key --help`)",
             other_roots.join(", ")
         ));
     }
@@ -78,7 +79,7 @@ pub fn init_root(
             .unwrap_or_else(|| owner.short());
         return Err(format!(
             "key {fingerprint} is bound to {owner_name}. Use another key, or move it \
-             after init with `kaijutsu-server add-key <pubkey-file> --as {name} --rebind`"
+             after init with `kaijutsu-server add-key <pubkey-file> --as {name} --rebind --role <role>`"
         ));
     }
 
@@ -154,5 +155,9 @@ mod tests {
         let stored = kernel_db.get_character_by_name("amy").unwrap().unwrap();
         assert!(stored.root);
         assert_eq!(stored.rc_dir.as_deref(), Some("person"));
+        // Initialising the root never classifies its key: `user` is an explicit
+        // `set-key-role` or `add-key --role` decision.
+        let role = auth_db.role_for(&report.fingerprint).unwrap().unwrap().1;
+        assert_eq!(role, crate::auth_db::KeyRole::Unknown);
     }
 }

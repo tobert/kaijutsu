@@ -77,7 +77,7 @@ pub async fn submit(
     // client-driven context, so the input is refused before it commits.
     // Startup checks again for the race.
     kernel.client_placement_hold(context)?;
-    super::turn_identity::resolve_for_context(kernel, context).await?;
+    super::turn_identity::resolve_for_context(kernel, context, None).await?;
     let documents = kernel.blocks();
     let (after_block_id, tool_ctx, submit) = match source {
         PromptSource::Text { content } => {
@@ -153,7 +153,7 @@ pub async fn submit(
     };
     match queue_startup(kernel, StartupRequest {
         admission, lease, request: request.clone(), origin, tool_ctx, session, submit,
-        joins_live_turn: true,
+        joins_live_turn: true, human: None,
     }, None, slot) {
         Ok(startup) => watch_startup(kernel, turn_id, request, origin, startup),
         Err(error) => {
@@ -191,7 +191,7 @@ pub(crate) fn follow_up(
     };
     let startup = queue_startup(kernel, StartupRequest {
         admission, lease, request: request.clone(), origin, tool_ctx: None, session,
-        submit: None, joins_live_turn: false,
+        submit: None, joins_live_turn: false, human: None,
     }, None, slot)?;
     watch_startup(kernel, turn_id, request, origin, startup);
     Ok(())

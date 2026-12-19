@@ -127,11 +127,38 @@ impl KjDispatcher {
 
         let target = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(target_ref, caller, &db) {
+            // Control verb: it reads no content, and an assist context refuses it
+            // itself, so the name resolves without the private-context read gate.
+            match refs::resolve_context_arg_from(target_ref, caller.inv.context_id, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drive: {e}")),
             }
         };
+
+        // A console (either a person's root console or a legacy model console)
+        // is never driven: no privileged rc lifecycle, operator, self-drive or
+        // `--if-idle` bypasses this. Refuse before the scope rule or any write.
+        {
+            let db = self.kernel_db().lock();
+            let facts = match db.context_facts(target) {
+                Ok(facts) => facts,
+                Err(crate::kernel_db::KernelDbError::NotFound(_)) => {
+                    return KjResult::Err(format!("kj drive: context {} not found", target.short()));
+                }
+                Err(e) => return KjResult::Err(format!(
+                    "kj drive: could not read context {}: {e}", target.short()
+                )),
+            };
+            if facts.is_root_console || facts.is_console {
+                let name = db.get_context(target).ok().flatten()
+                    .and_then(|row| row.label)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or_else(|| target.short());
+                return KjResult::Err(format!(
+                    "kj drive: '{name}' is a console and cannot be driven; a console runs only explicit human input"
+                ));
+            }
+        }
 
         if let Err(denied) = self.require_drive_scope(caller, target, "drive") {
             return denied;
@@ -1147,5 +1174,95 @@ mod tests {
         }
         assert_eq!(d.block_store().block_snapshots(lane).unwrap().len(), before, "no seed was written");
         assert!(sub.try_recv().is_none(), "no turn was requested");
+    }
+
+    /// Both console pointers, each performed by a model so the refusal is
+    /// the console rule rather than the person rule.
+    struct ConsoleFixture {
+        d: crate::kj::KjDispatcher,
+        amy: PrincipalId,
+        root_console: kaijutsu_types::ContextId,
+        legacy_console: kaijutsu_types::ContextId,
+        lane: kaijutsu_types::ContextId,
+    }
+
+    async fn console_fixture() -> ConsoleFixture {
+        let d = test_dispatcher().await;
+        let amy = test_reviewer_principal();
+        let model = PrincipalId::new();
+        let coder = PrincipalId::new();
+        {
+            let db = d.kernel_db().lock();
+            for (principal_id, name) in [(model, "drive-console-model"), (coder, "drive-lane-coder")] {
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                    principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                }).unwrap();
+            }
+        }
+        let root_console = register_context(&d, Some("human-root-console"), None, amy);
+        let legacy_console = register_context(&d, Some("legacy-model-console"), Some(root_console), amy);
+        let lane = register_context(&d, Some("drive-lane"), Some(root_console), amy);
+        {
+            let db = d.kernel_db().lock();
+            db.assign_test_review(root_console, Some(model), None).unwrap();
+            db.assign_test_review(legacy_console, Some(model), None).unwrap();
+            db.assign_test_review(lane, Some(coder), Some(amy)).unwrap();
+            db.set_character_root_ctx(amy, Some(root_console)).unwrap();
+            db.set_character_console_ctx(amy, Some(legacy_console)).unwrap();
+        }
+        for ctx in [root_console, legacy_console, lane] {
+            seed_with_block(&d, ctx, amy);
+        }
+        ConsoleFixture { d, amy, root_console, legacy_console, lane }
+    }
+
+    /// A console is not driven — neither a root character's `root_ctx` console
+    /// nor a legacy `console_ctx` one — even by a privileged caller or when it
+    /// targets itself, and the refusal leaves no seed and starts no turn.
+    #[tokio::test]
+    async fn drive_refuses_both_console_kinds_before_writes_even_privileged() {
+        let f = console_fixture().await;
+        let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
+        let external = KjCaller { privileged: true, ..caller_with_context(f.lane) };
+        for console in [f.root_console, f.legacy_console] {
+            let before = f.d.block_store().block_snapshots(console).unwrap().len();
+            let self_caller = KjCaller { privileged: true, ..caller_with_context(console) };
+            let explicit = [s("drive"), s(&console.to_hex()), s("--if-idle"), s("--prompt"), s("wake")];
+            for (argv, caller) in [
+                (explicit.to_vec(), &external),
+                (vec![s("drive"), s("--if-idle"), s("--prompt"), s("wake")], &self_caller),
+            ] {
+                let result = f.d.dispatch(&argv, caller).await;
+                assert!(!result.is_ok(), "console {console:?} must refuse drive: {}", result.message());
+                assert!(result.message().contains("console"), "{}", result.message());
+                assert_eq!(f.d.block_store().block_snapshots(console).unwrap().len(), before, "no seed may be written");
+                assert!(requested.try_recv().is_none(), "no turn may be requested");
+            }
+        }
+    }
+
+    /// The console refusal is only on the target: a human console can still
+    /// drive a model context, and an ordinary context can still self-drive.
+    #[tokio::test]
+    async fn drive_still_allows_human_console_as_sender_and_normal_self_ticks() {
+        let f = console_fixture().await;
+        let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
+        let human_base = caller_with_context(f.root_console);
+        let human = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: f.amy, actor_id: f.amy, ..human_base.inv.clone() },
+            ..human_base
+        };
+        let drove = f.d.dispatch(&[s("drive"), s("drive-lane"), s("--if-idle"), s("--prompt"), s("hi")], &human).await;
+        assert!(drove.is_ok(), "human console must still drive a model lane: {}", drove.message());
+        assert_eq!(accepted(&drove), true);
+        assert!(requested.try_recv().is_some(), "the model lane takes the turn");
+
+        let normal = register_context(&f.d, Some("normal-tick"), None, f.amy);
+        seed_with_block(&f.d, normal, f.amy);
+        let tick = KjCaller { privileged: true, ..caller_with_context(normal) };
+        let drove = f.d.dispatch(&[s("drive"), s("--if-idle"), s("--prompt"), s("tick")], &tick).await;
+        assert!(drove.is_ok(), "ordinary self tick must still drive: {}", drove.message());
+        assert_eq!(accepted(&drove), true);
+        f.d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 }

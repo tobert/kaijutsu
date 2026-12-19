@@ -444,6 +444,19 @@ impl Broker {
         *self.kj_dispatcher.write().await = Some(Arc::downgrade(dispatcher));
     }
 
+    /// Detach the database, as a bare broker has none.
+    #[cfg(test)]
+    pub(crate) async fn detach_db_for_test(&self) {
+        *self.db.write().await = None;
+    }
+
+    /// Whether a database is attached. Without one `cached_binding` returns a
+    /// stored binding with no ceiling, so a caller whose safety is the
+    /// ceiling (a console assist) must check this first.
+    pub async fn has_db(&self) -> bool {
+        self.db.read().await.is_some()
+    }
+
     /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
     pub async fn kj_dispatcher(&self) -> Option<Arc<crate::kj::KjDispatcher>> {
         self.kj_dispatcher
@@ -1712,6 +1725,16 @@ impl Broker {
                 .cloned()
                 .ok_or_else(|| McpError::InstanceNotFound(params.instance.clone()))?
         };
+
+        // `builtin.console` exists only for a console assist, whose binding is
+        // safe because the database clamps it (`attach_ceiling`). Without a
+        // database the stored binding comes back unclamped, so refuse.
+        if params.instance.as_str() == crate::runtime::console_assist::ASSIST_INSTANCE && !self.has_db().await {
+            return Err(McpError::BindingUnavailable {
+                context,
+                reason: "the broker has no database, so the console assist's binding cannot be clamped".into(),
+            });
+        }
 
         // Warm cache + surface DB faults before enforcing the context's binding.
         self.binding_checked(&context).await?;

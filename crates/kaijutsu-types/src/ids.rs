@@ -289,6 +289,16 @@ impl PrincipalId {
             session_key.as_bytes(),
         ))
     }
+
+    /// Whether this id has the shape [`Self::for_agent_session`] gives: a v5
+    /// id that is not one of the kernel's own well-known principals. The
+    /// shape is all that can be known, because the derivation does not
+    /// invert. A person or a character is never this shape: those ids are
+    /// minted by `new()`, a v7. A server uses it to tell a mirrored session
+    /// identity from a principal that speaks for someone.
+    pub fn is_agent_session_shaped(&self) -> bool {
+        self.0.get_version_num() == 5 && *self != Self::system() && *self != Self::beat()
+    }
 }
 
 // ── Prefix resolution ───────────────────────────────────────────────────────

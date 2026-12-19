@@ -107,6 +107,7 @@ async fn drive_turn_with_tool_call(kernel: Arc<Kernel>) -> (SharedBlockStore, Co
         turn_lease,
         TurnOrigin::Autonomous,
         None,
+        false,
     )
     .await;
 

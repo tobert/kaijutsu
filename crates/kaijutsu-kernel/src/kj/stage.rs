@@ -75,7 +75,7 @@ impl KjDispatcher {
             }
         };
 
-        let context_id = match caller.require_context() {
+        let context_id = match self.require_readable_context(caller) {
             Ok(id) => id,
             Err(e) => return e,
         };

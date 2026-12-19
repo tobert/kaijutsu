@@ -59,6 +59,7 @@ async fn drive_turn(
         turn_lease,
         TurnOrigin::Autonomous,
         None,
+        false,
     )
     .await;
 }

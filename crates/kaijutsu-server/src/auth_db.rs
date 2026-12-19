@@ -19,6 +19,40 @@ pub struct AuthDb {
     _temp_dir: Option<tempfile::TempDir>,
 }
 
+/// What a key is for. Only a [`KeyRole::User`] key may approve console assist
+/// proposals; the role is set offline on the host and never by an RPC or a
+/// `kj` verb, so a session cannot promote its own key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRole {
+    /// A person's own key; may drive console assist.
+    User,
+    /// A key handed to a bridge or tool (an MCP seat) for one purpose.
+    SpecializedMcp,
+    /// Not classified. Every key bound without a role, and every key after a
+    /// rebind, is this.
+    Unknown,
+}
+
+impl KeyRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::SpecializedMcp => "specialized_mcp",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses the stored spelling and the CLI's `specialized-mcp`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "user" => Some(Self::User),
+            "specialized_mcp" | "specialized-mcp" => Some(Self::SpecializedMcp),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
 /// An SSH public key record (DB columns not on the resolved principal).
 #[derive(Debug, Clone)]
 pub struct SshKeyRecord {
@@ -29,6 +63,7 @@ pub struct SshKeyRecord {
     pub comment: Option<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    pub role: KeyRole,
 }
 
 const SCHEMA: &str = r#"
@@ -45,9 +80,16 @@ CREATE TABLE IF NOT EXISTS credentials (
     key_blob BLOB NOT NULL,
     comment TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    last_used_at INTEGER
+    last_used_at INTEGER,
+    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'unknown'))
 );
 "#;
+
+/// Adds `credentials.role` to a file written before roles existed. Existing
+/// keys read back as `unknown`, and an older binary still reads the file
+/// because every query names its columns.
+const ADD_ROLE_COLUMN: &str = "ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown' \
+     CHECK (role IN ('user', 'specialized_mcp', 'unknown'))";
 
 impl AuthDb {
     /// Use WAL mode so `add-key` against a running server does not fail with
@@ -61,6 +103,23 @@ impl AuthDb {
         Ok(())
     }
 
+    /// `CREATE TABLE IF NOT EXISTS` leaves a pre-role `credentials` table as
+    /// it was, so add the column when `PRAGMA table_info` does not list it.
+    fn ensure_role_column(conn: &Connection) -> SqliteResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(credentials)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get("name")?;
+            if name == "role" {
+                return Ok(());
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        conn.execute(ADD_ROLE_COLUMN, [])?;
+        Ok(())
+    }
+
     /// Open or create an auth database at the given path.
     pub fn open<P: AsRef<Path>>(path: P) -> SqliteResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -69,6 +128,7 @@ impl AuthDb {
         let conn = Connection::open(path)?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        Self::ensure_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: None,
@@ -83,6 +143,7 @@ impl AuthDb {
         let conn = Connection::open(dir.path().join("auth.db"))?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
+        Self::ensure_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: Some(dir),
@@ -118,6 +179,52 @@ impl AuthDb {
         } else {
             Ok(None)
         }
+    }
+
+    /// [`authenticate`](Self::authenticate) plus the key's role, read in the
+    /// same statement.
+    pub fn authenticate_with_role(&self, fingerprint: &str) -> SqliteResult<Option<(PrincipalId, KeyRole)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT principal_id, role FROM credentials WHERE fingerprint = ?1")?;
+        let mut rows = stmt.query(params![fingerprint])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let id_bytes: Vec<u8> = row.get(0)?;
+        let id = PrincipalId::try_from_slice(&id_bytes).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Blob,
+                "invalid PrincipalId bytes".into(),
+            )
+        })?;
+        let role: String = row.get(1)?;
+        let role = KeyRole::parse(&role).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("unknown key role '{role}'").into(),
+            )
+        })?;
+        Ok(Some((id, role)))
+    }
+
+    /// The role and principal now stored for `fingerprint`; `None` when the
+    /// key is not bound. Callers that gate an action on a role read it here
+    /// at the time of the action rather than caching it.
+    pub fn role_for(&self, fingerprint: &str) -> SqliteResult<Option<(PrincipalId, KeyRole)>> {
+        self.authenticate_with_role(fingerprint)
+    }
+
+    /// Set a bound key's role. Returns whether the key exists. Host-only: the
+    /// offline CLI is the only caller.
+    pub fn set_key_role(&self, fingerprint: &str, role: KeyRole) -> SqliteResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE credentials SET role = ?2 WHERE fingerprint = ?1",
+            params![fingerprint, role.as_str()],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Update last_used_at for a key (call after successful auth).
@@ -216,35 +323,18 @@ impl AuthDb {
         key: &ssh_key::PublicKey,
         comment: Option<&str>,
     ) -> SqliteResult<String> {
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let key_type = key.algorithm().to_string();
-        let key_blob = key.to_bytes().map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e)))
-        })?;
-
-        self.ensure_principal_row(principal_id)?;
-        self.conn.execute(
-            "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, comment)
-             VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5)",
-            params![
-                fingerprint,
-                principal_id.as_bytes().as_slice(),
-                key_type,
-                key_blob,
-                comment
-            ],
-        )?;
-        Ok(fingerprint)
+        self.add_key_with_role(principal_id, key, comment, KeyRole::Unknown)
     }
 
-    /// Move an already-bound key to a different principal — the deliberate
-    /// counterpart to `add_key`'s refusal. Resets `last_used_at`: the key is
-    /// now a fresh binding, and its prior use belonged to the old principal.
-    pub fn rebind_key(
+    /// Bind a key to an existing `principal_id` with `role` in one
+    /// transaction, so a failure leaves neither the key nor a principal row.
+    /// Errors, changing nothing, if the fingerprint is already bound.
+    pub fn add_key_with_role(
         &self,
         principal_id: PrincipalId,
         key: &ssh_key::PublicKey,
         comment: Option<&str>,
+        role: KeyRole,
     ) -> SqliteResult<String> {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let key_type = key.algorithm().to_string();
@@ -252,31 +342,82 @@ impl AuthDb {
             rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e)))
         })?;
 
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_principal_row(principal_id)?;
         self.conn.execute(
-            "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, comment, last_used_at)
-             VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5, NULL)
-             ON CONFLICT(fingerprint) DO UPDATE SET
-                 principal_id = excluded.principal_id,
-                 key_type = excluded.key_type,
-                 key_blob = excluded.key_blob,
-                 comment = excluded.comment,
-                 last_used_at = NULL",
+            "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, comment, role)
+             VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5, ?6)",
             params![
                 fingerprint,
                 principal_id.as_bytes().as_slice(),
                 key_type,
                 key_blob,
-                comment
+                comment,
+                role.as_str()
             ],
         )?;
+        tx.commit()?;
+        Ok(fingerprint)
+    }
+
+    /// Move an already-bound key to a different principal — the deliberate
+    /// counterpart to `add_key`'s refusal. Resets `last_used_at`: the key is
+    /// now a fresh binding, and its prior use belonged to the old principal.
+    /// The role resets to unknown for the same reason: a rebind is a new trust
+    /// decision.
+    pub fn rebind_key(
+        &self,
+        principal_id: PrincipalId,
+        key: &ssh_key::PublicKey,
+        comment: Option<&str>,
+    ) -> SqliteResult<String> {
+        self.rebind_key_with_role(principal_id, key, comment, KeyRole::Unknown)
+    }
+
+    /// [`rebind_key`](Self::rebind_key) that sets `role` in the same
+    /// transaction instead of resetting it to unknown.
+    pub fn rebind_key_with_role(
+        &self,
+        principal_id: PrincipalId,
+        key: &ssh_key::PublicKey,
+        comment: Option<&str>,
+        role: KeyRole,
+    ) -> SqliteResult<String> {
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let key_type = key.algorithm().to_string();
+        let key_blob = key.to_bytes().map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e)))
+        })?;
+
+        let tx = self.conn.unchecked_transaction()?;
+        self.ensure_principal_row(principal_id)?;
+        self.conn.execute(
+            "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, comment, last_used_at, role)
+             VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5, NULL, ?6)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+                 principal_id = excluded.principal_id,
+                 key_type = excluded.key_type,
+                 key_blob = excluded.key_blob,
+                 comment = excluded.comment,
+                 last_used_at = NULL,
+                 role = excluded.role",
+            params![
+                fingerprint,
+                principal_id.as_bytes().as_slice(),
+                key_type,
+                key_blob,
+                comment,
+                role.as_str()
+            ],
+        )?;
+        tx.commit()?;
         Ok(fingerprint)
     }
 
     /// List all keys for a principal.
     pub fn list_keys(&self, principal_id: PrincipalId) -> SqliteResult<Vec<SshKeyRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at
+            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at, role
              FROM credentials WHERE principal_id = ?1 ORDER BY created_at",
         )?;
 
@@ -289,7 +430,7 @@ impl AuthDb {
     /// a character's name is the caller's job (`kernel.db`, not this file).
     pub fn list_all_keys(&self) -> SqliteResult<Vec<SshKeyRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at
+            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at, role
              FROM credentials ORDER BY principal_id, created_at",
         )?;
 
@@ -310,7 +451,7 @@ impl AuthDb {
     /// already-bound fingerprint by name rather than a raw constraint error.
     pub fn get_key(&self, fingerprint: &str) -> SqliteResult<Option<SshKeyRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at
+            "SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at, role
              FROM credentials WHERE fingerprint = ?1",
         )?;
 
@@ -324,7 +465,7 @@ impl AuthDb {
 }
 
 /// Extract an `SshKeyRecord` from a row with columns (fingerprint,
-/// principal_id, key_type, key_blob, comment, created_at, last_used_at).
+/// principal_id, key_type, key_blob, comment, created_at, last_used_at, role).
 fn row_to_key(row: &rusqlite::Row<'_>) -> SqliteResult<SshKeyRecord> {
     let pid_bytes: Vec<u8> = row.get(1)?;
     let principal_id = PrincipalId::try_from_slice(&pid_bytes).ok_or_else(|| {
@@ -342,6 +483,16 @@ fn row_to_key(row: &rusqlite::Row<'_>) -> SqliteResult<SshKeyRecord> {
         comment: row.get(4)?,
         created_at: row.get(5)?,
         last_used_at: row.get(6)?,
+        role: {
+            let role: String = row.get(7)?;
+            KeyRole::parse(&role).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    format!("unknown key role '{role}'").into(),
+                )
+            })?
+        },
     })
 }
 
@@ -474,6 +625,224 @@ mod tests {
         assert!(rebound.last_used_at.is_none(), "a fresh binding has no prior use");
 
         assert_eq!(db.list_all_keys().unwrap().len(), 1);
+    }
+
+    /// The DDL before `credentials.role` existed.
+    const PRE_ROLE_SCHEMA: &str = r#"
+        CREATE TABLE principals (
+            id BLOB NOT NULL PRIMARY KEY,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE TABLE credentials (
+            fingerprint TEXT NOT NULL PRIMARY KEY,
+            principal_id BLOB NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'ssh_key',
+            key_type TEXT NOT NULL,
+            key_blob BLOB NOT NULL,
+            comment TEXT,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            last_used_at INTEGER
+        );
+    "#;
+
+    fn fp(key: &ssh_key::PublicKey) -> String {
+        key.fingerprint(HashAlg::Sha256).to_string()
+    }
+
+    #[test]
+    fn a_pre_role_file_reopens_with_every_key_unknown_and_nothing_else_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let key = make_test_key();
+        let principal = PrincipalId::new();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(PRE_ROLE_SCHEMA).unwrap();
+            conn.execute("INSERT INTO principals (id) VALUES (?1)", params![principal.as_bytes().as_slice()]).unwrap();
+            conn.execute(
+                "INSERT INTO credentials (fingerprint, principal_id, key_type, key_blob, comment, last_used_at)
+                 VALUES (?1, ?2, 'ssh-ed25519', ?3, 'old@host', 7)",
+                params![fp(&key), principal.as_bytes().as_slice(), key.to_bytes().unwrap()],
+            ).unwrap();
+        }
+        // Opening twice also proves the guarded ALTER does not run again.
+        drop(AuthDb::open(&path).unwrap());
+        let db = AuthDb::open(&path).unwrap();
+        assert_eq!(db.authenticate_with_role(&fp(&key)).unwrap(), Some((principal, KeyRole::Unknown)));
+        let record = db.get_key(&fp(&key)).unwrap().unwrap();
+        assert_eq!(record.comment.as_deref(), Some("old@host"));
+        assert_eq!(record.last_used_at, Some(7));
+        assert_eq!(record.key_blob, key.to_bytes().unwrap());
+        assert_eq!(db.list_all_keys().unwrap().len(), 1);
+        // The CHECK came with the ALTER: a role outside the set is refused.
+        let bad = db.conn.execute("UPDATE credentials SET role = 'root'", []);
+        assert!(bad.is_err(), "the role CHECK must survive the ALTER path");
+    }
+
+    #[test]
+    fn add_key_defaults_to_unknown_and_set_key_role_changes_only_that_key() {
+        let db = AuthDb::temporary().unwrap();
+        let principal = PrincipalId::new();
+        let (a, b) = (make_test_key(), make_test_key());
+        db.add_key(principal, &a, None).unwrap();
+        db.add_key(principal, &b, None).unwrap();
+        assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::Unknown)));
+
+        assert!(db.set_key_role(&fp(&a), KeyRole::User).unwrap());
+        assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::User)));
+        assert_eq!(db.role_for(&fp(&b)).unwrap(), Some((principal, KeyRole::Unknown)));
+        assert!(db.set_key_role(&fp(&a), KeyRole::SpecializedMcp).unwrap());
+        assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::SpecializedMcp)));
+        assert!(!db.set_key_role("SHA256:nobody", KeyRole::User).unwrap(), "an unbound key has no role to set");
+        assert_eq!(db.role_for("SHA256:nobody").unwrap(), None);
+        // `authenticate` keeps answering with the principal alone.
+        assert_eq!(db.authenticate(&fp(&a)).unwrap(), Some(principal));
+    }
+
+    #[test]
+    fn rebinding_a_key_resets_its_role_to_unknown() {
+        let db = AuthDb::temporary().unwrap();
+        let key = make_test_key();
+        let (first, second) = (PrincipalId::new(), PrincipalId::new());
+        db.add_key(first, &key, None).unwrap();
+        db.set_key_role(&fp(&key), KeyRole::User).unwrap();
+        db.rebind_key(second, &key, None).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((second, KeyRole::Unknown)));
+        // Rebinding to the same principal is still a new trust decision.
+        db.set_key_role(&fp(&key), KeyRole::User).unwrap();
+        db.rebind_key(second, &key, None).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((second, KeyRole::Unknown)));
+    }
+
+    /// Every field of every credential row, for byte-level before/after checks.
+    fn snapshot(db: &AuthDb) -> Vec<(String, Vec<u8>, String, Vec<u8>, Option<String>, Option<i64>, String)> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT fingerprint, principal_id, key_type, key_blob, comment, last_used_at, role
+                 FROM credentials ORDER BY fingerprint",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    fn principal_count(db: &AuthDb) -> i64 {
+        db.conn.query_row("SELECT COUNT(*) FROM principals", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn add_key_with_role_binds_key_and_role_together() {
+        let db = AuthDb::temporary().unwrap();
+        let (key, principal) = (make_test_key(), PrincipalId::new());
+        db.add_key_with_role(principal, &key, Some("laptop"), KeyRole::User).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((principal, KeyRole::User)));
+    }
+
+    /// A key that is already bound is an error and changes nothing: not its
+    /// principal, role, comment, blob or `last_used_at`, and no new principal row.
+    #[test]
+    fn add_key_with_role_on_a_bound_fingerprint_errors_and_leaves_rows_identical() {
+        let db = AuthDb::temporary().unwrap();
+        let (key, first, second) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        db.add_key(first, &key, Some("original")).unwrap();
+        db.update_last_used(&fp(&key)).unwrap();
+        let (rows, principals) = (snapshot(&db), principal_count(&db));
+
+        assert!(db.add_key_with_role(second, &key, Some("other"), KeyRole::User).is_err());
+        assert_eq!(snapshot(&db), rows);
+        assert_eq!(principal_count(&db), principals, "the failed bind left a principal row");
+    }
+
+    /// The principal row and the credential are one transaction: when the
+    /// credential insert aborts, the principal row does not survive.
+    /// Falsified by dropping the transaction in `add_key_with_role`.
+    #[test]
+    fn add_key_with_role_is_all_or_nothing() {
+        let db = AuthDb::temporary().unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER refuse_credential BEFORE INSERT ON credentials
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        let before = principal_count(&db);
+        let err = db.add_key_with_role(PrincipalId::new(), &make_test_key(), None, KeyRole::User);
+        assert!(err.is_err());
+        assert_eq!(principal_count(&db), before, "a half-written bind left a principal row");
+        assert!(snapshot(&db).is_empty());
+    }
+
+    /// Same, for the rebind path. Falsified by dropping its transaction.
+    #[test]
+    fn rebind_key_with_role_is_all_or_nothing() {
+        let db = AuthDb::temporary().unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER refuse_credential BEFORE INSERT ON credentials
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        let before = principal_count(&db);
+        assert!(db.rebind_key_with_role(PrincipalId::new(), &make_test_key(), None, KeyRole::User).is_err());
+        assert_eq!(principal_count(&db), before);
+    }
+
+    #[test]
+    fn rebind_key_with_role_moves_the_key_and_sets_the_role_in_one_step() {
+        let db = AuthDb::temporary().unwrap();
+        let (key, first, second) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        db.add_key_with_role(first, &key, None, KeyRole::User).unwrap();
+        db.rebind_key_with_role(second, &key, None, KeyRole::SpecializedMcp).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((second, KeyRole::SpecializedMcp)));
+        // Without a role the rebind resets it, as `rebind_key` always has.
+        db.rebind_key(first, &key, None).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((first, KeyRole::Unknown)));
+    }
+
+    /// Plain `add_key` is insert-only: it never replaces a row, never moves a
+    /// key to another principal, never changes a role, and a new key is unknown.
+    #[test]
+    fn plain_add_key_is_insert_only_and_always_unknown() {
+        let db = AuthDb::temporary().unwrap();
+        let (key, first, second) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        db.add_key(first, &key, Some("original")).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((first, KeyRole::Unknown)));
+        db.set_key_role(&fp(&key), KeyRole::User).unwrap();
+        db.update_last_used(&fp(&key)).unwrap();
+        let (rows, principals) = (snapshot(&db), principal_count(&db));
+
+        assert!(db.add_key(second, &key, Some("hijack")).is_err());
+        assert!(db.add_key(first, &key, None).is_err());
+        assert_eq!(snapshot(&db), rows, "a refused add_key changed a row");
+        assert_eq!(principal_count(&db), principals);
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((first, KeyRole::User)));
+    }
+
+    /// Nothing promotes to `user` implicitly: a plain bind and a rebind both
+    /// land on unknown, even when the key held `user` before.
+    #[test]
+    fn no_implicit_path_yields_the_user_role() {
+        let db = AuthDb::temporary().unwrap();
+        let (a, b, principal) = (make_test_key(), make_test_key(), PrincipalId::new());
+        db.add_key(principal, &a, None).unwrap();
+        assert_eq!(db.role_for(&fp(&a)).unwrap().unwrap().1, KeyRole::Unknown);
+        db.add_key_with_role(principal, &b, None, KeyRole::User).unwrap();
+        db.rebind_key(PrincipalId::new(), &b, None).unwrap();
+        assert_eq!(db.role_for(&fp(&b)).unwrap().unwrap().1, KeyRole::Unknown);
+    }
+
+    #[test]
+    fn key_role_spellings_round_trip() {
+        for role in [KeyRole::User, KeyRole::SpecializedMcp, KeyRole::Unknown] {
+            assert_eq!(KeyRole::parse(role.as_str()), Some(role));
+        }
+        assert_eq!(KeyRole::parse("specialized-mcp"), Some(KeyRole::SpecializedMcp));
+        assert_eq!(KeyRole::parse("admin"), None);
     }
 
     #[test]

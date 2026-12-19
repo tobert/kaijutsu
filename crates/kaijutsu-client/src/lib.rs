@@ -6,6 +6,7 @@
 pub mod actor;
 pub mod ask_arming;
 pub mod colon;
+pub mod console_assist;
 pub mod constants;
 pub mod context_create;
 pub mod context_feed;

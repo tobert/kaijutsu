@@ -1206,6 +1206,27 @@ impl KjDispatcher {
         client_session: Option<&ClientSession>,
         caller: &KjCaller,
     ) -> KjResult {
+        self.context_create_expecting(label, parent, senpai, character, cwd_optional, config, client_session, caller, None).await
+    }
+
+    /// [`Self::context_create`] for a template someone reviewed. With
+    /// `expect`, the create refuses before any write when the character no
+    /// longer resolves to the reviewed performer and rc directory, and the rc
+    /// create lifecycle runs no script unless the scripts it loads are the
+    /// reviewed ones (`rc::ExpectedCreate`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn context_create_expecting(
+        &self,
+        label: Option<&str>,
+        parent: Option<&str>,
+        senpai: Option<&str>,
+        character: &str,
+        cwd_optional: bool,
+        config: ContextConfigArgs,
+        client_session: Option<&ClientSession>,
+        caller: &KjCaller,
+        expect: Option<&crate::rc::ExpectedCreate>,
+    ) -> KjResult {
         let mut cfg: ContextConfig = config.into();
         let label_named = label.is_some();
 
@@ -1252,6 +1273,14 @@ impl KjDispatcher {
                 Ok(dir) => dir,
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             };
+            if let Some(expected) = expect
+                && (sheet.principal_id != expected.performer || rc_dir != expected.rc_dir)
+            {
+                return KjResult::Err(format!(
+                    "kj context create: {}: '{character}' is no longer the reviewed character or rc directory; nothing was created",
+                    crate::rc::STALE_TEMPLATE
+                ));
+            }
             (sheet.principal_id, label, rc_dir)
         };
         // Without operator, supervisors create only kohai. Live root
@@ -1514,13 +1543,14 @@ impl KjDispatcher {
         // failures retain their Error blocks. Lifecycle bookkeeping faults
         // report the committed state; retained settlement retries without
         // running source. Rebind only repairs a missing loadout.
-        let lifecycle = crate::rc::run(
+        let lifecycle = crate::rc::run_expecting(
             self,
             crate::rc::RcInvocation {
                 parent: parent_id,
                 ..crate::rc::RcInvocation::new("create", &admission, &caller.cancel)
             },
             caller,
+            expect,
         )
             .await;
 

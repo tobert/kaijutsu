@@ -435,6 +435,13 @@ impl KjDispatcher {
             return denied;
         }
 
+        // A private context is forked only by the assist turn itself.
+        if let Some(source) = caller.inv.context_id
+            && let Err(e) = super::refs::gate_block_context(&self.kernel_db().lock(), caller, source)
+        {
+            return KjResult::Err(format!("kj fork: {e}"));
+        }
+
         if let Some(source) = caller.inv.context_id {
             match self.kernel_db().lock().is_root_console(source) {
                 Ok(false) => {}

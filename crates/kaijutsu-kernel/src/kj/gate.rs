@@ -132,6 +132,7 @@ pub(crate) fn statement_digest(origin: Origin, rendered: &str) -> String {
         Origin::Drift => format!("drift:v1:{rendered}"),
         Origin::Refusal => format!("refusal:v1:{rendered}"),
         Origin::Board => format!("board:v1:{rendered}"),
+        Origin::ConsoleAssist => format!("console-assist:v1:{rendered}"),
     }
 }
 
