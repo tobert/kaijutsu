@@ -34,16 +34,32 @@ pub struct PcmEndpoint {
     pub device_name: String,
     pub playback: bool,
     pub capture: bool,
+    /// The hardware's own rates per direction, inclusive ranges, from a USB
+    /// card's `stream<N>` file. Empty when the kernel does not say (onboard
+    /// codecs have no such file).
+    pub playback_rates: Vec<(u32, u32)>,
+    pub capture_rates: Vec<(u32, u32)>,
 }
 
 impl PcmEndpoint {
+    /// The rate to run playback at: see [`native_rate`].
+    pub fn playback_rate(&self) -> u32 {
+        native_rate(&self.playback_rates)
+    }
+
+    /// The rate to run capture at: see [`native_rate`].
+    pub fn capture_rate(&self) -> u32 {
+        native_rate(&self.capture_rates)
+    }
+
     /// The stable name: `<card id>:<device>`.
     pub fn key(&self) -> String {
         format!("{}:{}", self.card_id, self.device)
     }
 
-    /// The cpal id to open now. `plughw` converts format and rate in ALSA, so
-    /// the device's own config is used as is; it does not share the device.
+    /// The cpal id to open now. `plughw` converts sample format (and rate, if
+    /// asked for one the hardware lacks) in ALSA; it does not share the
+    /// device. audiod asks for a native rate, so only the format converts.
     pub fn cpal_id(&self) -> String {
         format!("alsa:plughw:CARD={},DEV={}", self.card_index, self.device)
     }
@@ -127,9 +143,53 @@ pub fn parse_asound(cards: &str, pcm: &str) -> Vec<PcmEndpoint> {
             device_name,
             playback,
             capture,
+            playback_rates: Vec::new(),
+            capture_rates: Vec::new(),
         });
     }
     endpoints
+}
+
+/// Inclusive rate ranges.
+pub type RateRanges = Vec<(u32, u32)>;
+
+/// Parse a USB card's `/proc/asound/card<N>/stream<D>`: the `Rates:` lines
+/// under `Playback:` and `Capture:`, either a list (`44100, 48000`) or a
+/// range (`8000 - 96000 (continuous)`). Returns (playback, capture).
+pub fn parse_stream_rates(stream: &str) -> (RateRanges, RateRanges) {
+    let (mut playback, mut capture) = (Vec::new(), Vec::new());
+    let mut section: Option<bool> = None;
+    for line in stream.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Playback:") { section = Some(true); continue; }
+        if trimmed.starts_with("Capture:") { section = Some(false); continue; }
+        let Some(rates) = trimmed.strip_prefix("Rates:") else { continue };
+        let Some(playback_section) = section else { continue };
+        let rates = rates.split('(').next().unwrap_or_default();
+        let parsed: Vec<(u32, u32)> = if let Some((lo, hi)) = rates.split_once(" - ") {
+            match (lo.trim().parse(), hi.trim().parse()) {
+                (Ok(lo), Ok(hi)) => vec![(lo, hi)],
+                _ => Vec::new(),
+            }
+        } else {
+            rates.split(',').filter_map(|r| r.trim().parse().ok()).map(|r| (r, r)).collect()
+        };
+        if playback_section { playback.extend(parsed) } else { capture.extend(parsed) }
+    }
+    (playback, capture)
+}
+
+/// The rate to ask of a device: [`PREFERRED_RATE`] when its native rates
+/// include it or are unknown; otherwise the native rate nearest it, so the
+/// hardware runs as it is and ALSA never resamples.
+pub fn native_rate(rates: &[(u32, u32)]) -> u32 {
+    if rates.is_empty() || rates.iter().any(|&(lo, hi)| lo <= PREFERRED_RATE && PREFERRED_RATE <= hi) {
+        return PREFERRED_RATE;
+    }
+    rates.iter()
+        .map(|&(lo, hi)| if hi < PREFERRED_RATE { hi } else { lo })
+        .min_by_key(|r| r.abs_diff(PREFERRED_RATE))
+        .unwrap_or(PREFERRED_RATE)
 }
 
 /// The PCM devices present now. Off Linux there is no listing, so nothing is
@@ -139,8 +199,17 @@ pub fn scan() -> Result<Vec<PcmEndpoint>, String> {
     {
         let cards = std::fs::read_to_string("/proc/asound/cards");
         let pcm = std::fs::read_to_string("/proc/asound/pcm");
+        let with_rates = |mut endpoints: Vec<PcmEndpoint>| {
+            for endpoint in &mut endpoints {
+                let path = format!("/proc/asound/card{}/stream{}", endpoint.card_index, endpoint.device);
+                if let Ok(stream) = std::fs::read_to_string(path) {
+                    (endpoint.playback_rates, endpoint.capture_rates) = parse_stream_rates(&stream);
+                }
+            }
+            endpoints
+        };
         match (cards, pcm) {
-            (Ok(cards), Ok(pcm)) => Ok(parse_asound(&cards, &pcm)),
+            (Ok(cards), Ok(pcm)) => Ok(with_rates(parse_asound(&cards, &pcm))),
             // With no card at all, ALSA may not create the pcm file.
             (Ok(cards), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(parse_asound(&cards, "")),
             (Ok(_), Err(e)) => Err(format!("cannot read /proc/asound/pcm: {e}")),
@@ -297,24 +366,33 @@ impl MidiExclude {
 /// spaceghost, 2026-12-19.
 pub const PREFERRED_RATE: u32 = 48_000;
 
-/// Pick a stream config from what a device supports: [`PREFERRED_RATE`] when
-/// any range offers it, at the default config's channel count if possible,
-/// preferring f32 then i16 samples (the formats PCM capture decodes); else
-/// the device's default config.
+/// The sample formats audiod opens streams in: PCM capture decodes these
+/// two, and `plughw` converts the hardware's own format to them.
+pub const STREAM_FORMATS: &[cpal::SampleFormat] = &[cpal::SampleFormat::F32, cpal::SampleFormat::I16];
+
+/// The most channels a stream is opened with (the PCM history's limit).
+pub const MAX_STREAM_CHANNELS: u16 = 8;
+
+/// Pick a stream config at `rate` from what a device offers: f32 then i16,
+/// the default config's channel count if offered, else the fewest channels
+/// above it, never more than [`MAX_STREAM_CHANNELS`]. With no such range,
+/// the device's default config if its format is usable; else `None`.
 pub fn choose_config(
     supported: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
     default: cpal::SupportedStreamConfig,
-) -> cpal::SupportedStreamConfig {
-    let format_rank = |f: cpal::SampleFormat| match f {
-        cpal::SampleFormat::F32 => 0,
-        cpal::SampleFormat::I16 => 1,
-        _ => 2,
-    };
+    rate: u32,
+) -> Option<cpal::SupportedStreamConfig> {
+    let format_rank = |f: cpal::SampleFormat| STREAM_FORMATS.iter().position(|&s| s == f);
     supported.into_iter()
-        .filter(|range| range.min_sample_rate() <= PREFERRED_RATE && PREFERRED_RATE <= range.max_sample_rate())
-        .min_by_key(|range| (range.channels() != default.channels(), format_rank(range.sample_format())))
-        .and_then(|range| range.try_with_sample_rate(PREFERRED_RATE))
-        .unwrap_or(default)
+        .filter(|range| range.min_sample_rate() <= rate && rate <= range.max_sample_rate())
+        .filter(|range| range.channels() <= MAX_STREAM_CHANNELS && format_rank(range.sample_format()).is_some())
+        .min_by_key(|range| (
+            range.channels() != default.channels(),
+            range.channels().abs_diff(default.channels()),
+            format_rank(range.sample_format()),
+        ))
+        .and_then(|range| range.try_with_sample_rate(rate))
+        .or_else(|| (STREAM_FORMATS.contains(&default.sample_format()) && default.channels() <= MAX_STREAM_CHANNELS).then_some(default))
 }
 
 /// Where cues sound.
@@ -450,20 +528,49 @@ mod tests {
     }
 
     #[test]
-    fn configs_prefer_48k_at_the_default_channel_count() {
+    fn configs_take_the_rate_asked_in_a_usable_format() {
         use cpal::SampleFormat::{F32, I16, I32};
         let default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, I32);
-        // The bluebox through plughw: 1-32 channels, 4 kHz-768 kHz, every format.
-        let plug = [range(2, 4_000, 768_000, I32), range(2, 4_000, 768_000, I16), range(2, 4_000, 768_000, F32), range(1, 4_000, 768_000, F32)];
-        let chosen = choose_config(plug, default.clone());
+        // The bluebox through plughw: every rate, every format, 1-32 channels.
+        let plug = [range(2, 4_000, 768_000, I32), range(2, 4_000, 768_000, I16), range(2, 4_000, 768_000, F32),
+            range(1, 4_000, 768_000, F32), range(32, 4_000, 768_000, F32)];
+        let chosen = choose_config(plug, default.clone(), 48_000).unwrap();
         assert_eq!((chosen.sample_rate(), chosen.channels(), chosen.sample_format()), (48_000, 2, F32));
-        // A device without 48 kHz keeps its default.
-        let only_44 = [range(2, 44_100, 44_100, F32)];
-        assert_eq!(choose_config(only_44, default.clone()), default);
-        // 48 kHz at another channel count beats no 48 kHz at all.
-        let mono_48 = [range(2, 44_100, 44_100, F32), range(1, 48_000, 48_000, I16)];
-        let chosen = choose_config(mono_48, default);
-        assert_eq!((chosen.sample_rate(), chosen.channels()), (48_000, 1));
+        let chosen = choose_config(plug, default.clone(), 44_100).unwrap();
+        assert_eq!(chosen.sample_rate(), 44_100, "the rate asked, not a preference");
+        // Only an unusable format at the rate: fall back to nothing usable.
+        assert!(choose_config([range(2, 48_000, 48_000, I32)], default.clone(), 48_000).is_none());
+        // Too many channels is never chosen.
+        assert!(choose_config([range(32, 48_000, 48_000, F32)], default, 48_000).is_none());
+        // A usable default stands in when no range offers the rate.
+        let f32_default = cpal::SupportedStreamConfig::new(2, 44_100, cpal::SupportedBufferSize::Unknown, F32);
+        assert_eq!(choose_config([range(2, 44_100, 44_100, F32)], f32_default.clone(), 48_000), Some(f32_default));
+    }
+
+    #[test]
+    fn native_rates_come_from_the_usb_stream_file() {
+        let stream = "1010music 1010music bluebox at usb-0000:16:00.0-1, full speed : USB Audio
+
+Playback:
+  Status: Stop
+  Interface 1
+    Altset 1
+    Format: S32_LE
+    Channels: 2
+    Rates: 44100, 48000
+
+Capture:
+  Status: Stop
+  Interface 2
+    Rates: 8000 - 96000 (continuous)
+";
+        let (playback, capture) = parse_stream_rates(stream);
+        assert_eq!(playback, [(44_100, 44_100), (48_000, 48_000)]);
+        assert_eq!(capture, [(8_000, 96_000)]);
+        assert_eq!(native_rate(&playback), 48_000);
+        assert_eq!(native_rate(&[(44_100, 44_100)]), 44_100, "a 44.1-only device runs at 44.1");
+        assert_eq!(native_rate(&[(96_000, 192_000)]), 96_000);
+        assert_eq!(native_rate(&[]), PREFERRED_RATE, "unknown: ask for 48 kHz");
     }
 
     #[test]

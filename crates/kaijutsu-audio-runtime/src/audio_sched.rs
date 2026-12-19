@@ -87,12 +87,14 @@ impl AudioSchedulerHandle {
 pub(crate) struct OutputControl {
     desired: std::sync::Mutex<Option<OutputTarget>>,
     status: std::sync::Mutex<OutputStatus>,
-    /// The supervisor has closed every input on the wanted output's card.
+    /// The output whose card the supervisor has cleared of open inputs.
     /// Some USB interfaces fail when playback starts while their capture
     /// runs (the bluebox wedges or drops off the bus), so a device output is
-    /// opened only once its card is clear. The scheduler resets this whenever
-    /// it drops a stream; the supervisor sets it after closing those inputs.
-    card_clear: AtomicBool,
+    /// opened only when this names it exactly. The grant names its target so
+    /// it can never be spent on another card. The scheduler withdraws it when
+    /// it drops that target's stream (inputs may have reopened meanwhile);
+    /// `want` withdraws it when the target changes.
+    cleared_for: std::sync::Mutex<Option<OutputTarget>>,
     /// Exactly what is open now, card index included.
     open: std::sync::Mutex<Option<OutputTarget>>,
 }
@@ -123,25 +125,31 @@ impl Default for OutputStatus {
 
 impl OutputControl {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { desired: Default::default(), status: Default::default(), card_clear: AtomicBool::new(false), open: Default::default() })
+        Arc::new(Self { desired: Default::default(), status: Default::default(), cleared_for: Default::default(), open: Default::default() })
     }
 
     /// Ask for `target`. Asking for the output already wanted changes nothing.
     pub(crate) fn want(&self, target: Option<OutputTarget>) {
         let mut desired = self.desired.lock().expect("output control lock poisoned");
         if *desired != target {
-            self.card_clear.store(false, AtomicOrdering::Release);
+            *self.cleared_for.lock().expect("output control lock poisoned") = None;
             *desired = target;
         }
     }
 
-    /// The supervisor has closed the inputs on the wanted output's card.
-    pub(crate) fn set_card_clear(&self) {
-        self.card_clear.store(true, AtomicOrdering::Release);
+    /// The supervisor has closed the inputs on `target`'s card.
+    pub(crate) fn set_card_clear(&self, target: OutputTarget) {
+        *self.cleared_for.lock().expect("output control lock poisoned") = Some(target);
     }
 
-    pub(crate) fn card_clear(&self) -> bool {
-        self.card_clear.load(AtomicOrdering::Acquire)
+    /// `target`'s card is clear for its playback to start.
+    pub(crate) fn card_clear_for(&self, target: &OutputTarget) -> bool {
+        self.cleared_for.lock().expect("output control lock poisoned").as_ref() == Some(target)
+    }
+
+    fn withdraw_clear(&self, target: &OutputTarget) {
+        let mut cleared = self.cleared_for.lock().expect("output control lock poisoned");
+        if cleared.as_ref() == Some(target) { *cleared = None; }
     }
 
     /// `target` itself is open (same card index), so the inputs on its card
@@ -250,19 +258,22 @@ pub(crate) fn reopen_delay(attempts: u32) -> Duration {
 fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn OutputDevice>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
-    let device = match target {
+    let (device, rate) = match target {
         OutputTarget::Device(endpoint) => {
             let id = endpoint.cpal_id();
-            host.output_devices().map_err(|e| e.to_string())?
+            let device = host.output_devices().map_err(|e| e.to_string())?
                 .find(|d| d.id().is_ok_and(|found| found.to_string() == id))
-                .ok_or_else(|| format!("audio output {} ({id}) is not listed", endpoint.key()))?
+                .ok_or_else(|| format!("audio output {} ({id}) is not listed", endpoint.key()))?;
+            (device, endpoint.playback_rate())
         }
-        OutputTarget::System => host.default_output_device().ok_or("no system audio output")?,
+        OutputTarget::System => (host.default_output_device().ok_or("no system audio output")?, crate::devices::PREFERRED_RATE),
     };
     let mut builder = DeviceSinkBuilder::from_device(device.clone()).map_err(|e| e.to_string())?;
     if let Ok(default) = device.default_output_config() {
         let ranges = device.supported_output_configs().map(|r| r.collect::<Vec<_>>()).unwrap_or_default();
-        builder = builder.with_supported_config(&crate::devices::choose_config(ranges, default));
+        let config = crate::devices::choose_config(ranges, default.clone(), rate).ok_or_else(|| format!(
+            "audio output {} offers no f32 or i16 config at {rate} Hz (default {default:?})", target.key()))?;
+        builder = builder.with_supported_config(&config);
     }
     let sink = builder
         .with_error_callback(move |error| {
@@ -528,8 +539,9 @@ impl Supervised {
             self.control.set_open(None);
             if !errors.failed() { reporter.finish(Instant::now()); }
             // The card's inputs may have reopened while this stream played:
-            // the next open waits for the supervisor to clear it again.
-            self.control.card_clear.store(false, AtomicOrdering::Release);
+            // its next open waits for the supervisor to clear it again. A
+            // grant for a new target stands.
+            if let Some(target) = &self.target { self.control.withdraw_clear(target); }
         }
         self.opened_at = None;
     }
@@ -609,7 +621,7 @@ impl Supervised {
             }
         }
         let card_ready = match &self.target {
-            Some(OutputTarget::Device(_)) => self.control.card_clear(),
+            Some(target @ OutputTarget::Device(_)) => self.control.card_clear_for(target),
             _ => true,
         };
         if self.output.is_none() && self.opening.is_none() && now >= self.retry_at && !card_ready {
@@ -1207,7 +1219,7 @@ mod tests {
         while !done(out) {
             assert!(Instant::now() < give_up, "supervision did not settle: {:?}", out.control.status());
             // The supervisor's half: the card has no inputs open.
-            out.control.set_card_clear();
+            if let Some(target) = out.control.wanted() { out.control.set_card_clear(target); }
             out.step(Instant::now(), pending, &mut live, dropped);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1218,6 +1230,7 @@ mod tests {
             card_index: index, card_id: "bluebox".into(), driver: "USB-Audio".into(),
             card_name: "1010music bluebox".into(), long_name: String::new(), device: 0,
             device_name: "USB Audio".into(), playback: true, capture: true,
+            playback_rates: vec![(44_100, 44_100), (48_000, 48_000)], capture_rates: vec![(44_100, 44_100), (48_000, 48_000)],
         })
     }
 
@@ -1377,7 +1390,7 @@ mod tests {
         };
         let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
         let start = Instant::now();
-        control.set_card_clear();
+        control.set_card_clear(bluebox(6));
         out.step(start, &mut pending, &mut Vec::new(), &mut dropped);
         assert!(out.opening.is_some());
         out.step(start + Duration::from_secs(1), &mut pending, &mut Vec::new(), &mut dropped);
@@ -1411,6 +1424,37 @@ mod tests {
         // The system output shares no card with an input.
         control.want(Some(OutputTarget::System));
         step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+    }
+
+    #[test]
+    fn a_clear_granted_for_another_card_is_not_spent() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        // The supervisor moved on and cleared a different card.
+        control.set_card_clear(bluebox(7));
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert_eq!(fake.opens(), 0, "the bluebox at index 6 was not cleared");
+        assert!(out.opening.is_none());
+    }
+
+    #[test]
+    fn a_retarget_keeps_the_new_targets_clear() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        // The supervisor wants index 7 and clears it in the same step,
+        // before the scheduler drops the index-6 stream.
+        control.want(Some(bluebox(7)));
+        control.set_card_clear(bluebox(7));
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.opening.is_some(), "the new target opens without waiting another supervisor tick");
     }
 
     #[test]

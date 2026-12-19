@@ -534,7 +534,9 @@ struct OpenedInput {
     sample_format: cpal::SampleFormat,
 }
 
-fn open_named_input(name: &str) -> Result<OpenedInput, String> {
+/// Open the input with cpal id or name `name` at `rate`, the hardware's own
+/// rate (see [`crate::devices::native_rate`]).
+fn open_named_input(name: &str, rate: u32) -> Result<OpenedInput, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     if name.trim().is_empty() {
         return Err("--music-input requires a non-empty exact device name or id".into());
@@ -560,16 +562,16 @@ fn open_named_input(name: &str) -> Result<OpenedInput, String> {
     })?;
     let supported = crate::devices::choose_config(
         device.supported_input_configs().map(|ranges| ranges.collect::<Vec<_>>()).unwrap_or_default(),
-        default,
-    );
+        default.clone(),
+        rate,
+    ).ok_or_else(|| format!(
+        "music input '{name}' offers no i16 or f32 config at {rate} Hz with at most {} channels (default {default:?})",
+        crate::devices::MAX_STREAM_CHANNELS,
+    ))?;
     let sample_format = match supported.sample_format() {
         cpal::SampleFormat::I16 => PcmSampleFormat::I16,
         cpal::SampleFormat::F32 => PcmSampleFormat::F32,
-        other => {
-            return Err(format!(
-                "music input '{name}' default sample format {other:?} is not supported; supported formats are i16 and f32 (no automatic fallback)"
-            ));
-        }
+        other => unreachable!("choose_config returns only i16 or f32, not {other:?}"),
     };
     let format = PcmFormat {
         sample_rate: supported.sample_rate(),
@@ -868,6 +870,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) fn spawn_music_input(
     address: String,
     name: String,
+    rate: u32,
     clock: KernelClockHandle,
     pcm: Arc<Mutex<PcmHistoryStore>>,
 ) -> Result<PcmInputHandle, String> {
@@ -879,7 +882,7 @@ pub(crate) fn spawn_music_input(
     let join = std::thread::Builder::new()
         .name("kaijutsu-pcm-in".into())
         .spawn(move || {
-            let opened = match open_named_input(&name) {
+            let opened = match open_named_input(&name, rate) {
                 Ok(opened) => opened,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));

@@ -124,7 +124,7 @@ impl Engine {
                 let clock_for_inputs = actor.clock_handle();
                 let input_pcm = worker_pcm.clone();
                 let open_input: crate::device_supervisor::InputOpener = Box::new(move |endpoint, address| {
-                    crate::pcm_in::spawn_music_input(address.to_string(), endpoint.cpal_id(), clock_for_inputs.clone(), input_pcm.clone())
+                    crate::pcm_in::spawn_music_input(address.to_string(), endpoint.cpal_id(), endpoint.capture_rate(), clock_for_inputs.clone(), input_pcm.clone())
                         .map(|handle| Box::new(handle) as Box<dyn crate::device_supervisor::InputWorker>)
                 });
                 let supervisor = crate::device_supervisor::DeviceSupervisor::new(

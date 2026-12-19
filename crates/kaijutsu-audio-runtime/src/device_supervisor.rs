@@ -207,12 +207,10 @@ impl DeviceSupervisor {
         }
         // A card's playback starts before its capture: inputs on the output's
         // card wait for the output to be open, and are closed while it is not.
-        let output_card = self.output.as_ref().and_then(|o| match o.wanted() {
-            Some(target @ OutputTarget::Device(_)) => Some((target.clone(), o.is_open(&target))),
-            _ => None,
-        }).and_then(|(target, open)| match target {
-            OutputTarget::Device(endpoint) => Some((endpoint.card_id, open)),
-            OutputTarget::System => None,
+        let output_card = self.output.as_ref().and_then(|o| {
+            let target = o.wanted()?;
+            let OutputTarget::Device(endpoint) = &target else { return None };
+            Some((endpoint.card_id.clone(), o.is_open(&target), target))
         });
         let wanted: BTreeMap<String, &PcmEndpoint> =
             policy.wanted_inputs(&present).into_iter().map(|e| (e.key(), e)).collect();
@@ -242,7 +240,7 @@ impl DeviceSupervisor {
                 slot.retry_at = now;
             }
             let address = input_address(endpoint);
-            let output_first = output_card.as_ref().is_some_and(|(card, open)| *card == endpoint.card_id && !open);
+            let output_first = output_card.as_ref().is_some_and(|(card, open, _)| *card == endpoint.card_id && !open);
             if output_first {
                 if let Some(mut worker) = slot.worker.take() {
                     tracing::info!(device = key, "music input closed while its card's output opens");
@@ -300,10 +298,10 @@ impl DeviceSupervisor {
                 }
             }
         }
-        if let (Some(output), Some((card, false))) = (&self.output, &output_card)
+        if let (Some(output), Some((card, false, target))) = (&self.output, &output_card)
             && !self.inputs.values().any(|slot| slot.worker.is_some() && slot.endpoint.card_id == *card)
         {
-            output.set_card_clear();
+            output.set_card_clear(target.clone());
         }
         self.publish(Some(&policy), &present, source, policy_error, scan_error);
     }
@@ -332,7 +330,11 @@ impl DeviceSupervisor {
                     (None, None) => "opening",
                 }),
                 input_attempts: slot.map(|s| s.attempts).filter(|n| *n > 0),
-                input_error: slot.and_then(|s| s.error.clone()),
+                input_error: slot.and_then(|s| match (&s.worker, &s.error) {
+                    (None, _) if output_waits(&output, &s.endpoint) => output.error.as_ref()
+                        .map(|e| format!("waiting for this card's output, which failed: {e}")),
+                    (_, error) => error.clone(),
+                }),
                 output: chosen.as_deref() == Some(key.as_str()),
                 key,
             }
@@ -480,7 +482,7 @@ mod tests {
         assert_eq!(r.opens.count(), 0, "the onboard codec is not included by default");
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
         assert_eq!(r.opens.count(), 0, "the bluebox's playback must start before its capture");
-        assert!(r.output.card_clear(), "the scheduler may open the output");
+        assert!(r.output.card_clear_for(&r.output.wanted().unwrap()), "the scheduler may open the output");
         r.output.mark_open_for_test();
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
         assert_eq!(r.opens.count(), 1);
@@ -660,7 +662,7 @@ mod tests {
         r.output.set_state_for_test("waiting");
         r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
         assert!(shut.load(Ordering::SeqCst), "capture closes so playback can start first");
-        assert!(r.output.card_clear());
+        assert!(r.output.card_clear_for(&r.output.wanted().unwrap()));
         assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("waiting for output"));
     }
 

@@ -80,11 +80,13 @@ restart.
   stream, and is reopened with the same backoff. Cues that come due with no
   output open are dropped and counted. The DJ, MIDI and inputs keep running
   through any of this.
-- **Native config.** Inputs and outputs open at 48 kHz whenever the device
-  offers it, at the device's default channel count, with f32 samples
-  (`plughw` converts the sample format in ALSA, not the rate); otherwise at
-  the device's default config. Rack gear and USB interfaces commonly run at
-  48 kHz and resample anything else; the bluebox plays only 48 kHz files.
+- **Native config.** A USB card's own rates come from
+  `/proc/asound/card<N>/stream<D>` (read, never opened). Each direction runs
+  at 48 kHz when the hardware offers it, else at its native rate nearest 48
+  kHz; with no stream file (onboard codecs) audiod asks for 48 kHz. Streams
+  open through `plughw` in f32 or i16 at the default channel count (at most
+  8), so ALSA converts only the sample format, never the rate. Rack gear
+  commonly runs at 48 kHz natively; the bluebox plays only 48 kHz files.
   audiod stays close to the hardware; converting cue media belongs in the
   kernel (see `docs/issues.md`).
 - **Playback before capture, per card.** When the chosen output is on the
@@ -95,7 +97,11 @@ restart.
   44.1 kHz and dropped the box off USB at 48 kHz; capture started during
   playback, and playback stopping during capture, were fine. Inputs on
   other cards are not held. The output state `waiting` means the card is
-  not clear yet, and such an input reports `waiting for output`.
+  not clear yet, and such an input reports `waiting for output`, with the
+  output's error if it is failing to open: an input on a card whose output
+  never opens stays closed, because starting that output later would kill
+  it. The `system` output is not ordered: it may reach any card through the
+  sound server, which then owns the card anyway.
 - **Inventory.** `kj audio devices` includes `devices`: the policy's source
   (`pending`, `default` or the config path) and any refusal, each device
   present with its key, driver, directions, input verdict (`included by
