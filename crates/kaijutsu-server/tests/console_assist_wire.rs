@@ -21,13 +21,22 @@ use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
 use kaijutsu_kernel::runtime::console_assist::{HumanOrigin, OP_CREATE_COLLABORATOR, ensure_child};
 use kaijutsu_server::auth_db::KeyRole;
 use kaijutsu_server::{AuthDb, SharedKernel, SshServer, SshServerConfig};
-use kaijutsu_types::{AskFilter, BackendId, ContextId, ContextState, PrincipalId, now_millis};
+use kaijutsu_types::{AskFilter, BackendId, BlockKind, BlockQuery, ContextId, ContextState, PrincipalId, Role, now_millis};
 use russh::keys::{Algorithm, PrivateKey};
 
 const TEMPLATE: &str = "helper-template";
 
 fn done(reason: &str) -> StreamEvent {
     StreamEvent::Done { stop_reason: Some(reason.into()), input_tokens: None, output_tokens: None, extra: None }
+}
+
+fn text_reply(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextStart,
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::TextEnd,
+        StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(1), output_tokens: Some(1), extra: None },
+    ]
 }
 
 /// A reply that proposes a collaborator and so ends the turn.
@@ -186,13 +195,17 @@ impl Rig {
     /// A pending proposal for the current epoch, made the way `propose` makes it:
     /// with the template's pin in the payload.
     async fn proposal(&self, assist: ContextId, label: &str) -> String {
+        self.proposal_from(assist, label, TEMPLATE).await
+    }
+
+    async fn proposal_from(&self, assist: ContextId, label: &str, template: &str) -> String {
         let payload = kaijutsu_kernel::runtime::console_assist::pinned_collaborator_payload_for_test(
-            self.kernel.kernel.vfs(), &self.kernel.kernel_db, label, TEMPLATE,
+            self.kernel.kernel.vfs(), &self.kernel.kernel_db, label, template,
         ).await.expect("pin the template");
         let db = self.kernel.kernel_db.lock();
         db.create_console_proposal(
             assist, OP_CREATE_COLLABORATOR, &payload,
-            &format!("Create a context '{label}' performed by '{TEMPLATE}', answering to your console. It gets no prompt and starts no turn."),
+            &format!("Create a context '{label}' performed by '{template}', answering to your console. It gets no prompt and starts no turn."),
         ).unwrap()
     }
 
@@ -983,4 +996,79 @@ mod read_gate {
             assert!(!feed_ended(&seen));
         });
     }
+}
+
+/// A character running the shipped `collaborator` rc directory, with the
+/// scripted model, so a person's submit to it runs a turn.
+const COLLABORATOR_TEMPLATE: &str = "collab-template";
+
+impl Rig {
+    fn install_collaborator_template(&self) {
+        let principal = PrincipalId::new();
+        let db = self.kernel.kernel_db.lock();
+        db.insert_character(&CharacterRow {
+            rc_dir: Some("collaborator".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: principal, name: COLLABORATOR_TEMPLATE.into(), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false,
+        }).unwrap();
+        let backend = db.upsert_backend(&BackendRow {
+            backend_id: BackendId::new(), name: "mock".into(), kind: "mock".into(), base_url: None,
+            api_key_env: None, api_key_file: None, key_optional: true, request_timeout_secs: None,
+            idle_timeout_secs: None, max_concurrent: None, created_at: 0, created_by: PrincipalId::system(),
+        }).unwrap();
+        db.set_character_model(&CharacterModelRow {
+            principal_id: principal, backend_id: backend.backend_id, model: "mock-model".into(),
+            max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
+            thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
+            replay_phase: None,
+        }).unwrap();
+    }
+
+    /// The owner allows once and gets a collaborator made from the shipped
+    /// `collaborator` template. No operator grant is made anywhere.
+    async fn allow_once_collaborator(&self, owner: &KernelHandle) -> ContextId {
+        self.install_collaborator_template();
+        let assist = self.configure_assist();
+        let ask = self.proposal_from(assist, "scribe", COLLABORATOR_TEMPLATE).await;
+        let allowed = done_of(owner.console_assist_decide(&ask, true).await);
+        assert_eq!(allowed.outcome, ProposalOutcome::Done, "{}", allowed.detail);
+        allowed.created_ctx.expect("an allow names the context it made")
+    }
+
+    async fn await_turn_end(&self, ctx: ContextId) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.kernel.kernel.turn_in_flight(ctx) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the collaborator turn never ended");
+    }
+}
+
+/// The owner's ordinary seat types into and submits to a collaborator made by
+/// allow-once, with no operator grant, and a turn runs on the scripted model.
+/// The model's tools are still exactly `done` (the kernel test pins the bound
+/// and offered sets); here the person path alone is shown to work.
+#[test]
+fn the_owner_submits_to_a_collaborator_made_by_allow_once_with_no_grant() {
+    run_local(|| async {
+        let rig = Rig::new(vec![text_reply("collaborator reply")]).await;
+        let owner = rig.session("user").await;
+        let created = rig.allow_once_collaborator(&owner).await;
+        owner.join_context(created, "owner-seat").await.unwrap();
+
+        owner.edit_input(created, 0, "hello scribe", 0).await.expect("the owner types into the collaborator's draft");
+        assert_eq!(owner.get_input_state(created).await.unwrap().content, "hello scribe");
+        owner.submit_input(created, false).await.expect("the owner submits to the collaborator");
+        rig.await_turn_end(created).await;
+
+        let blocks = owner.get_blocks(created, &BlockQuery::All).await.unwrap();
+        assert!(
+            blocks.iter().any(|b| b.role == Role::User && b.kind == BlockKind::Text && b.content == "hello scribe"),
+            "the submitted prompt is in the context: {blocks:?}",
+        );
+        assert!(
+            blocks.iter().any(|b| b.role == Role::Model && b.content.contains("collaborator reply")),
+            "the scripted model answered: {blocks:?}",
+        );
+    });
 }
