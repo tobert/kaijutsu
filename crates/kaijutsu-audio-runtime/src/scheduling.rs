@@ -1,5 +1,17 @@
 //! Optional priority for musical timing threads.
 
+/// Put the calling thread back on the normal policy. A thread spawned from a
+/// real-time thread inherits its policy; device opens and the workers they
+/// spawn must not.
+pub(crate) fn normal_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        let param = libc::sched_param { sched_priority: 0 };
+        // Failure leaves the inherited policy; there is nothing better to do.
+        unsafe { libc::sched_setscheduler(0, libc::SCHED_OTHER, &param) };
+    }
+}
+
 pub(crate) fn set_priority(priority: u8) -> Result<(), String> {
     if priority == 0 {
         return Ok(());

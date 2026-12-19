@@ -95,6 +95,7 @@ fn mime_for_source(source: &str) -> &'static str {
 pub struct CaptureControl {
     observation: Option<Arc<Mutex<crate::observer::Observation>>>,
     pcm: Arc<Mutex<crate::pcm_history::PcmHistoryStore>>,
+    devices: Arc<Mutex<crate::device_supervisor::DevicesReport>>,
     ssh: kaijutsu_client::SshConfig,
     pool: Arc<Mutex<Pool>>,
     node: String,
@@ -111,6 +112,7 @@ impl CaptureControl {
         Self {
             observation: engine.observation.clone(),
             pcm: engine.pcm.clone(),
+            devices: engine.devices.clone(),
             ssh,
             pool: Arc::new(Mutex::new(Pool::default())),
             node,
@@ -138,6 +140,8 @@ impl CaptureControl {
                     .inventory_json(std::time::Instant::now());
                 pcm["keep_available"] = self.pcm_keep_enabled.into();
                 inventory["pcm"] = pcm;
+                let devices = self.devices.lock().expect("devices report lock poisoned").clone();
+                inventory["devices"] = serde_json::to_value(devices).map_err(|e| e.to_string())?;
                 inventory["node"] = self.node.clone().into();
                 inventory["instance"] = self.instance.clone().into();
                 inventory
@@ -518,6 +522,7 @@ mod tests {
         CaptureControl {
             observation: None,
             pcm: Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default())),
+            devices: Default::default(),
             ssh: kaijutsu_client::SshConfig::default(),
             pool: Arc::new(Mutex::new(Pool::default())),
             node: "audio/test".into(),

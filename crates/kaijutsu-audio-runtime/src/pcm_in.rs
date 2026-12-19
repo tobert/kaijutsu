@@ -473,7 +473,7 @@ impl HealthWatch {
             PcmSourceState::NoFirstFrame | PcmSourceState::Stalled => tracing::error!(
                 source,
                 idle_ms = health.idle.as_millis() as u64,
-                "music input {}; capture left running, restart the audio node if the device does not recover",
+                "music input {}; reopening it if it does not recover",
                 health.error.as_deref().unwrap_or("not delivering")
             ),
             PcmSourceState::Flowing if previous != PcmSourceState::Starting => tracing::info!(
@@ -525,24 +525,6 @@ pub(crate) fn match_device(
             ))
         }
     }
-}
-
-pub fn list_music_inputs() -> Result<Vec<String>, String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    cpal::default_host()
-        .input_devices()
-        .map_err(|error| error.to_string())?
-        .map(|device| {
-            let name = device
-                .description()
-                .map(|description| description.name().to_string())
-                .map_err(|error| error.to_string())?;
-            match device.id() {
-                Ok(id) => Ok(format!("{id}\t{name}")),
-                Err(_) => Ok(name),
-            }
-        })
-        .collect()
 }
 
 struct OpenedInput {
@@ -839,6 +821,11 @@ pub(crate) struct PcmInputHandle {
 }
 
 impl PcmInputHandle {
+    /// The worker has exited: the stream errored and capture stopped.
+    pub(crate) fn finished(&self) -> bool {
+        self.join.as_ref().is_none_or(|join| join.is_finished())
+    }
+
     pub(crate) fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(join) = self.join.take() {
@@ -866,9 +853,16 @@ fn finish_stopped_capture(
     store.watch_stopped(address, now, error);
 }
 
-/// Open one explicitly named input on its own owner thread. Readiness is sent
-/// only after the watch is registered and the stream is playing.
+/// How long an open may take before the supervisor gives up on it. A USB
+/// device that is half-enumerated can hold ALSA's open for seconds.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Open the input with cpal id `name` on its own owner thread and retain it
+/// under `address`. Readiness is sent only after the watch is registered and
+/// the stream is playing. An open that outlasts [`OPEN_TIMEOUT`] fails; its
+/// thread is told to stop and exits once the open returns.
 pub(crate) fn spawn_music_input(
+    address: String,
     name: String,
     clock: KernelClockHandle,
     pcm: Arc<Mutex<PcmHistoryStore>>,
@@ -877,7 +871,7 @@ pub(crate) fn spawn_music_input(
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
-    let address = format!("pcm:{name}");
+    let device = name.clone();
     let join = std::thread::Builder::new()
         .name("kaijutsu-pcm-in".into())
         .spawn(move || {
@@ -888,6 +882,9 @@ pub(crate) fn spawn_music_input(
                     return;
                 }
             };
+            if worker_stop.load(Ordering::Relaxed) {
+                return;
+            }
             let format = opened.format;
             let parts = match PcmCaptureQueue::split(format) {
                 Ok(parts) => parts,
@@ -1017,9 +1014,14 @@ pub(crate) fn spawn_music_input(
             finish_stopped_capture(&mut store, &address, now, stop_error, false);
         })
         .map_err(|error| error.to_string())?;
-    ready_rx
-        .recv()
-        .map_err(|error| format!("music input worker stopped before ready: {error}"))??;
+    match ready_rx.recv_timeout(OPEN_TIMEOUT) {
+        Ok(result) => result?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            stop.store(true, Ordering::Relaxed);
+            return Err(format!("music input '{device}' did not open within {} s", OPEN_TIMEOUT.as_secs()));
+        }
+        Err(error) => return Err(format!("music input worker stopped before ready: {error}")),
+    }
     Ok(PcmInputHandle {
         stop,
         join: Some(join),

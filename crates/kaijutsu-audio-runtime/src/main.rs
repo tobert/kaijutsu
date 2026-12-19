@@ -7,7 +7,15 @@ use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Debug, Parser)]
-#[command(name = "kaijutsu-audiod", version, about = "Play kernel cues, report local MIDI, and optionally retain named PCM inputs over SSH")]
+#[command(name = "kaijutsu-audiod", version, about = "Play kernel cues, report local MIDI, and retain PCM inputs over SSH",
+    long_about = "Play kernel cues, report local MIDI, and retain PCM inputs over SSH.\n\n\
+Devices may come and go while audiod runs. It reads the sound-card listing every 0.5 s, opens \
+what the device policy selects, and reopens a device that fails, stalls, or returns under a new \
+card number. The policy is audio.toml in the kernel's client config: /config/client/<host>/audio.toml, \
+then /config/client/default/audio.toml, reread every 5 s. Without one, USB audio inputs are \
+captured and cues play through the system output. Device patterns are case-insensitive \
+substrings of a device's key (<card id>:<device>, e.g. bluebox:0), card id, driver, card name \
+or device name; `*` matches all. --list-devices shows the keys.")]
 struct Cli {
     /// Kernel SSH host.
     #[arg(long, default_value = "localhost")]
@@ -28,28 +36,32 @@ struct Cli {
     /// reports. Omit to disable both. Attach it to a track before capturing.
     #[arg(long)]
     context: Option<String>,
-    /// Disable PCM output; MIDI remains enabled on Linux.
+    /// Disable PCM output; MIDI and inputs remain enabled on Linux.
     #[arg(long, conflicts_with = "output")]
     no_audio: bool,
     /// Disable MIDI input, output, discovery and exchanges.
     #[arg(long, conflicts_with = "context")]
     no_midi: bool,
-    /// Exact PCM output device name; defaults to the system output.
-    #[arg(long)]
+    /// Play through the first present device matching PATTERN (or `system`),
+    /// in place of audio.toml's `pcm.output.prefer`.
+    #[arg(long, value_name = "PATTERN")]
     output: Option<String>,
-    /// List local PCM output names and exit without connecting.
-    #[arg(long)]
-    list_outputs: bool,
-    /// Explicitly open a named local PCM input for bounded RAM capture.
-    /// No default input is opened. Retains at most 60 s / 16 MiB per source
-    /// in daemon RAM. PCM publication is held closed pending verified peer
-    /// authorization; no automatic uploads or disk recording. Repeat to watch
-    /// multiple exact device names/ids.
-    #[arg(long = "music-input", value_name = "DEVICE")]
+    /// Capture the inputs matching PATTERN, in place of audio.toml's
+    /// `pcm.inputs.include`. Repeatable. Each input retains at most 60 s /
+    /// 16 MiB in daemon RAM; PCM publication is held closed pending verified
+    /// peer authorization, with no automatic uploads or disk recording.
+    #[arg(long = "music-input", value_name = "PATTERN", conflicts_with = "no_music_input")]
     music_input: Vec<String>,
-    /// List local PCM input ids and names and exit without opening capture.
+    /// Capture no PCM input, whatever audio.toml says.
     #[arg(long)]
-    list_music_inputs: bool,
+    no_music_input: bool,
+    /// Never open devices matching PATTERN, for input or output, in addition
+    /// to audio.toml's exclusions. Repeatable.
+    #[arg(long, value_name = "PATTERN")]
+    exclude: Vec<String>,
+    /// List the PCM devices present, with their keys, and exit without connecting.
+    #[arg(long, visible_aliases = ["list-outputs", "list-music-inputs"])]
+    list_devices: bool,
     /// Request Linux SCHED_RR priority for timing threads (1–99).
     /// Zero keeps the inherited policy. Permission failure warns and continues.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=99))]
@@ -65,12 +77,16 @@ fn main() -> Result<()> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
         .init();
-    if cli.list_outputs {
-        for name in kaijutsu_audio_runtime::output_names().map_err(anyhow::Error::msg)? { println!("{name}"); }
-        return Ok(());
-    }
-    if cli.list_music_inputs {
-        for name in kaijutsu_audio_runtime::list_music_inputs().map_err(anyhow::Error::msg)? { println!("{name}"); }
+    if cli.list_devices {
+        for endpoint in kaijutsu_audio_runtime::devices::scan().map_err(anyhow::Error::msg)? {
+            let direction = match (endpoint.capture, endpoint.playback) {
+                (true, true) => "in+out",
+                (true, false) => "in",
+                (false, true) => "out",
+                (false, false) => "-",
+            };
+            println!("{}\t{direction}\t{}\t{}", endpoint.key(), endpoint.driver, endpoint.display());
+        }
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -91,10 +107,12 @@ async fn run(cli: Cli) -> Result<()> {
         rt_priority: cli.rt_priority,
         config_client: None,
         node: node.clone(),
+        pcm_inputs: !cli.no_music_input,
         music_inputs: cli.music_input,
+        exclude: cli.exclude,
     };
-    if !options.audio && !options.midi && options.music_inputs.is_empty() {
-        bail!("enable audio, MIDI, or an explicit --music-input");
+    if !options.audio && !options.midi && !options.pcm_inputs {
+        bail!("enable audio, MIDI or music inputs");
     }
     if cli.context.is_some() && !options.midi { bail!("MIDI capture requires a Linux MIDI backend"); }
     let ssh = SshConfig {
@@ -158,6 +176,8 @@ async fn run(cli: Cli) -> Result<()> {
                             "audio": options.audio, "midi": options.midi,
                             "output": options.output, "context": context.map(|id| id.to_string()),
                             "music_inputs": options.music_inputs,
+                            "music_input_enabled": options.pcm_inputs,
+                            "exclude": options.exclude,
                             "rt_priority_requested": options.rt_priority,
                             "clock": clock.snapshot(),
                         })).map_err(|e| e.to_string())
@@ -205,16 +225,19 @@ mod tests {
     }
 
     #[test]
-    fn music_input_is_explicit_and_repeatable() {
+    fn device_pins_are_repeatable_and_inputs_can_be_turned_off() {
         let defaults = Cli::try_parse_from(["kaijutsu-audiod"]).unwrap();
-        assert!(defaults.music_input.is_empty());
-        assert!(!defaults.list_music_inputs);
+        assert!(defaults.music_input.is_empty() && defaults.exclude.is_empty());
+        assert!(!defaults.no_music_input && !defaults.list_devices);
         let cli = Cli::try_parse_from([
             "kaijutsu-audiod", "--no-audio", "--no-midi",
-            "--music-input", "Mic A", "--music-input", "alsa:foo",
+            "--music-input", "bluebox", "--music-input", "usb-audio",
+            "--exclude", "keystep", "--exclude", "hdmi",
             "--list-music-inputs",
         ]).unwrap();
-        assert_eq!(cli.music_input, vec!["Mic A".to_string(), "alsa:foo".to_string()]);
-        assert!(cli.list_music_inputs);
+        assert_eq!(cli.music_input, ["bluebox", "usb-audio"]);
+        assert_eq!(cli.exclude, ["keystep", "hdmi"]);
+        assert!(cli.list_devices, "the old listing flags still list");
+        assert!(Cli::try_parse_from(["kaijutsu-audiod", "--music-input", "x", "--no-music-input"]).is_err());
     }
 }

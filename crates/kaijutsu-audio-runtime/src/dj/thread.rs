@@ -369,10 +369,6 @@ async fn run_loop<H, F, M>(
     let mut future_stamps = FutureStampGate::default();
 
     loop {
-        if sinks.audio.as_ref().is_some_and(|audio| audio.failed()) {
-            warn!("audio scheduler lost its output; stopping the DJ");
-            break;
-        }
         let now = Instant::now();
         // Aim the timer at whichever arrives first: next beat entering the horizon,
         // `next_stale_deadline` (so slow tempos still fall back promptly), or
@@ -646,7 +642,9 @@ pub(crate) struct DjHandle {
 }
 
 impl DjHandle {
-    pub fn start(options: &crate::Options) -> Result<Self, String> {
+    /// `output` is where the device supervisor says cues should sound; the
+    /// DJ keeps running whether or not that output is open.
+    pub(crate) fn start(options: &crate::Options, output: std::sync::Arc<crate::audio_sched::OutputControl>) -> Result<Self, String> {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (pulse_tx, pulse_rx) = crossbeam_channel::bounded(1);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -655,7 +653,7 @@ impl DjHandle {
             let result: Result<(), String> = (|| {
                 let midi = MidiSink::open(options.midi)?;
                 let (audio, audio_join) = if options.audio {
-                    let (handle, join) = crate::audio_sched::spawn(options.output.clone(), options.rt_priority)?;
+                    let (handle, join) = crate::audio_sched::spawn(output, options.rt_priority)?;
                     (Some(handle), Some(join))
                 } else { (None, None) };
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()

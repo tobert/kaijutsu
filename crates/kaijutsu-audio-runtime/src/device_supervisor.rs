@@ -1,0 +1,520 @@
+//! Keeps the policy's PCM devices open as they come and go.
+//!
+//! Every [`SCAN_INTERVAL`] the supervisor reads the sound-card listing and
+//! reconciles it against [`DevicePolicy`]:
+//!
+//! - a wanted input that is present and closed is opened, and retried with
+//!   backoff while it refuses;
+//! - an open input whose stream errored, or that has delivered nothing for
+//!   [`REOPEN_STALLED_AFTER`], is closed and reopened as a new generation;
+//! - an input that vanished from the listing, or that the policy no longer
+//!   wants, is closed;
+//! - a card that came back under a new index is reopened at that index;
+//! - the output the policy prefers among those present is handed to the
+//!   scheduler, which opens and reopens it ([`crate::audio_sched`]).
+//!
+//! Until the first policy arrives nothing is opened, so a device the policy
+//! excludes is never opened briefly at start.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::audio_sched::{OutputControl, reopen_delay};
+use crate::devices::{DevicePolicy, PcmEndpoint};
+use crate::pcm_history::{PcmHistoryStore, PcmSourceState};
+
+/// How often the listing is read. A rack switched on is playing within about
+/// this long plus the device's own open time.
+pub(crate) const SCAN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// An input with no frames for this long is reopened. Longer than the
+/// health watch's 1 s stall bound, so a short hiccup only logs.
+pub(crate) const REOPEN_STALLED_AFTER: Duration = Duration::from_secs(3);
+
+/// A running input capture.
+pub(crate) trait InputWorker: Send {
+    /// The worker has exited (its stream errored).
+    fn finished(&self) -> bool;
+    fn shutdown(&mut self);
+}
+
+impl InputWorker for crate::pcm_in::PcmInputHandle {
+    fn finished(&self) -> bool { crate::pcm_in::PcmInputHandle::finished(self) }
+    fn shutdown(&mut self) { crate::pcm_in::PcmInputHandle::shutdown(self) }
+}
+
+/// Opens `endpoint` and retains it under the address given.
+pub(crate) type InputOpener =
+    Box<dyn FnMut(&PcmEndpoint, &str) -> Result<Box<dyn InputWorker>, String> + Send>;
+
+/// The PCM store address of an endpoint's capture: `pcm:<card id>:<device>`.
+pub(crate) fn input_address(endpoint: &PcmEndpoint) -> String {
+    format!("pcm:{}", endpoint.key())
+}
+
+struct InputSlot {
+    endpoint: PcmEndpoint,
+    worker: Option<Box<dyn InputWorker>>,
+    attempts: u32,
+    retry_at: Instant,
+    error: Option<String>,
+}
+
+/// Where the policy came from, for inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PolicySource {
+    /// Not read yet: nothing is opened.
+    Pending,
+    /// No `audio.toml` exists; the built-in defaults apply.
+    Default,
+    /// Read from this config path.
+    Config(String),
+}
+
+/// One device in the inventory's `devices` list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct DeviceReport {
+    pub key: String,
+    pub name: String,
+    pub driver: String,
+    pub capture: bool,
+    pub playback: bool,
+    /// Why the input is or is not captured: `included by '<pattern>'`,
+    /// `excluded by '<pattern>'`, `not included`, `no capture`.
+    pub input: String,
+    /// `open`, `opening`, `retrying` or `closed`; absent when not wanted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_attempts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_error: Option<String>,
+    /// This is the output the policy chose.
+    pub output: bool,
+}
+
+/// The supervisor's view, published for inventory each step.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DevicesReport {
+    pub policy: PolicySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    pub devices: Vec<DeviceReport>,
+    pub output: crate::audio_sched::OutputStatus,
+}
+
+impl Default for DevicesReport {
+    fn default() -> Self {
+        Self { policy: PolicySource::Pending, policy_error: None, scan_error: None, devices: Vec::new(), output: Default::default() }
+    }
+}
+
+/// The policy as last read, shared between the config reader and the
+/// supervisor. A read that fails to parse keeps the previous policy.
+pub(crate) struct PolicySlot {
+    inner: Mutex<(Option<DevicePolicy>, PolicySource, Option<String>)>,
+}
+
+impl PolicySlot {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new((None, PolicySource::Pending, None)) })
+    }
+
+    pub(crate) fn set(&self, policy: DevicePolicy, source: PolicySource) {
+        *self.inner.lock().expect("policy lock poisoned") = (Some(policy), source, None);
+    }
+
+    /// Record a bad `audio.toml` without dropping the policy in force.
+    pub(crate) fn refuse(&self, error: String) {
+        self.inner.lock().expect("policy lock poisoned").2 = Some(error);
+    }
+
+    fn get(&self) -> (Option<DevicePolicy>, PolicySource, Option<String>) {
+        self.inner.lock().expect("policy lock poisoned").clone()
+    }
+}
+
+pub(crate) struct DeviceSupervisor {
+    policy: Arc<PolicySlot>,
+    pcm: Arc<Mutex<PcmHistoryStore>>,
+    /// `None` when playback is disabled.
+    output: Option<Arc<OutputControl>>,
+    open_input: InputOpener,
+    inputs: BTreeMap<String, InputSlot>,
+    report: Arc<Mutex<DevicesReport>>,
+}
+
+impl DeviceSupervisor {
+    pub(crate) fn new(
+        policy: Arc<PolicySlot>,
+        pcm: Arc<Mutex<PcmHistoryStore>>,
+        output: Option<Arc<OutputControl>>,
+        open_input: InputOpener,
+        report: Arc<Mutex<DevicesReport>>,
+    ) -> Self {
+        Self { policy, pcm, output, open_input, inputs: BTreeMap::new(), report }
+    }
+
+    /// One reconcile against the listing just read.
+    pub(crate) fn step(&mut self, listing: Result<Vec<PcmEndpoint>, String>, now: Instant) {
+        let (policy, source, policy_error) = self.policy.get();
+        let (present, scan_error) = match listing {
+            Ok(present) => (present, None),
+            // Keep what is open: a failed read says nothing about the devices.
+            Err(error) => (self.inputs.values().map(|slot| slot.endpoint.clone()).collect(), Some(error)),
+        };
+        let Some(policy) = policy else {
+            self.publish(None, &present, source, policy_error, scan_error);
+            return;
+        };
+        if let Some(output) = &self.output {
+            output.want(policy.choose_output(&present));
+        }
+        let wanted: BTreeMap<String, &PcmEndpoint> =
+            policy.wanted_inputs(&present).into_iter().map(|e| (e.key(), e)).collect();
+
+        let gone: Vec<String> = self.inputs.keys().filter(|key| !wanted.contains_key(*key)).cloned().collect();
+        for key in gone {
+            let mut slot = self.inputs.remove(&key).expect("key listed");
+            if let Some(mut worker) = slot.worker.take() {
+                let why = if present.iter().any(|e| e.key() == key) { "no longer wanted" } else { "device gone" };
+                tracing::info!(device = key, "music input closed: {why}");
+                worker.shutdown();
+            }
+        }
+
+        for (key, endpoint) in wanted {
+            let slot = self.inputs.entry(key.clone()).or_insert_with(|| InputSlot {
+                endpoint: endpoint.clone(), worker: None, attempts: 0, retry_at: now, error: None,
+            });
+            if slot.endpoint != *endpoint {
+                // Same card, new index: the open stream is on the old one.
+                if let Some(mut worker) = slot.worker.take() {
+                    tracing::info!(device = key, from = slot.endpoint.card_index, to = endpoint.card_index, "music input card renumbered; reopening");
+                    worker.shutdown();
+                }
+                slot.endpoint = endpoint.clone();
+                slot.attempts = 0;
+                slot.retry_at = now;
+            }
+            let address = input_address(endpoint);
+            if let Some(worker) = &mut slot.worker {
+                let health = self.pcm.lock().expect("PCM observation lock poisoned").source_health(&address, now);
+                let failed = if worker.finished() {
+                    Some(health.and_then(|h| h.error).unwrap_or_else(|| "capture stopped".into()))
+                } else {
+                    match health {
+                        Some(h) if matches!(h.state, PcmSourceState::Stalled | PcmSourceState::NoFirstFrame)
+                            && h.idle >= REOPEN_STALLED_AFTER => Some(h.error.unwrap_or_else(|| "not delivering".into())),
+                        Some(h) if h.state == PcmSourceState::Flowing => {
+                            slot.attempts = 0;
+                            slot.error = None;
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(error) = failed {
+                    tracing::warn!(device = key, "music input failed: {error}; reopening");
+                    let mut worker = slot.worker.take().expect("worker present");
+                    worker.shutdown();
+                    slot.attempts = slot.attempts.saturating_add(1);
+                    slot.retry_at = now + reopen_delay(slot.attempts);
+                    slot.error = Some(error);
+                }
+            }
+            if slot.worker.is_none() && now >= slot.retry_at {
+                match (self.open_input)(endpoint, &address) {
+                    Ok(worker) => {
+                        tracing::info!(device = key, id = endpoint.cpal_id(), "music input open");
+                        slot.worker = Some(worker);
+                    }
+                    Err(error) => {
+                        slot.attempts = slot.attempts.saturating_add(1);
+                        let delay = reopen_delay(slot.attempts);
+                        slot.retry_at = now + delay;
+                        if slot.attempts == 1 || slot.attempts.is_multiple_of(5) {
+                            tracing::warn!(device = key, attempts = slot.attempts, retry_in_ms = delay.as_millis() as u64, "{error}");
+                        }
+                        slot.error = Some(error);
+                    }
+                }
+            }
+        }
+        self.publish(Some(&policy), &present, source, policy_error, scan_error);
+    }
+
+    fn publish(&self, policy: Option<&DevicePolicy>, present: &[PcmEndpoint], source: PolicySource, policy_error: Option<String>, scan_error: Option<String>) {
+        let output = self.output.as_ref().map(|o| o.status()).unwrap_or_default();
+        let chosen = self.output.as_ref().and_then(|o| o.wanted()).map(|t| t.key());
+        let devices = present.iter().map(|endpoint| {
+            let key = endpoint.key();
+            let input = match policy.map(|p| p.input_verdict(endpoint)) {
+                None => "policy pending".to_string(),
+                Some(Ok(pattern)) => format!("included by '{pattern}'"),
+                Some(Err(why)) => why,
+            };
+            let slot = self.inputs.get(&key);
+            DeviceReport {
+                name: endpoint.display(),
+                driver: endpoint.driver.clone(),
+                capture: endpoint.capture,
+                playback: endpoint.playback,
+                input,
+                input_state: slot.map(|s| match (&s.worker, &s.error) {
+                    (Some(_), _) => "open",
+                    (None, Some(_)) => "retrying",
+                    (None, None) => "opening",
+                }),
+                input_attempts: slot.map(|s| s.attempts).filter(|n| *n > 0),
+                input_error: slot.and_then(|s| s.error.clone()),
+                output: chosen.as_deref() == Some(key.as_str()),
+                key,
+            }
+        }).collect();
+        *self.report.lock().expect("devices report lock poisoned") =
+            DevicesReport { policy: source, policy_error, scan_error, devices, output };
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        for (_, mut slot) in std::mem::take(&mut self.inputs) {
+            if let Some(mut worker) = slot.worker.take() { worker.shutdown(); }
+        }
+        if let Some(output) = &self.output { output.want(None); }
+    }
+}
+
+/// Run the supervisor on its own thread until `stop` is set.
+pub(crate) fn spawn(
+    mut supervisor: DeviceSupervisor,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new().name("kaijutsu-audio-devices".into()).spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            supervisor.step(crate::devices::scan(), Instant::now());
+            std::thread::sleep(SCAN_INTERVAL);
+        }
+        supervisor.shutdown();
+    }).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::parse_asound;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CARDS: &str = " 3 [Generic_1      ]: HDA-Intel - HD-Audio Generic
+                      HD-Audio Generic at 0xde180000 irq 158
+ 6 [bluebox        ]: USB-Audio - 1010music bluebox
+                      1010music 1010music bluebox at usb-0000:16:00.0-1, full speed
+";
+    const PCM: &str = "03-00: ALC1220 Analog : ALC1220 Analog : playback 1 : capture 1
+06-00: USB Audio : USB Audio : playback 1 : capture 1
+";
+
+    fn rack_on() -> Vec<PcmEndpoint> { parse_asound(CARDS, PCM) }
+    fn rack_off() -> Vec<PcmEndpoint> { rack_on().into_iter().filter(|e| e.card_id != "bluebox").collect() }
+
+    struct FakeWorker { finished: Arc<AtomicBool>, shut: Arc<AtomicBool> }
+    impl InputWorker for FakeWorker {
+        fn finished(&self) -> bool { self.finished.load(Ordering::SeqCst) }
+        fn shutdown(&mut self) { self.shut.store(true, Ordering::SeqCst); }
+    }
+
+    /// cpal id, address, and the worker's `finished` and `shut` flags.
+    type Opened = (String, String, Arc<AtomicBool>, Arc<AtomicBool>);
+
+    /// Records opens; refuses while `refuse` is set; hands out each worker's
+    /// `finished` and `shut` flags.
+    #[derive(Clone, Default)]
+    struct Opens {
+        refuse: Arc<AtomicBool>,
+        log: Arc<Mutex<Vec<Opened>>>,
+    }
+
+    impl Opens {
+        fn opener(&self) -> InputOpener {
+            let opens = self.clone();
+            Box::new(move |endpoint: &PcmEndpoint, address: &str| {
+                if opens.refuse.load(Ordering::SeqCst) {
+                    return Err(format!("{} busy", endpoint.key()));
+                }
+                let (finished, shut) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+                opens.log.lock().unwrap().push((endpoint.cpal_id(), address.to_string(), finished.clone(), shut.clone()));
+                Ok(Box::new(FakeWorker { finished, shut }) as Box<dyn InputWorker>)
+            })
+        }
+        fn count(&self) -> usize { self.log.lock().unwrap().len() }
+        fn last(&self) -> Opened { self.log.lock().unwrap().last().unwrap().clone() }
+    }
+
+    struct Rig {
+        sup: DeviceSupervisor,
+        opens: Opens,
+        policy: Arc<PolicySlot>,
+        output: Arc<OutputControl>,
+        report: Arc<Mutex<DevicesReport>>,
+        pcm: Arc<Mutex<PcmHistoryStore>>,
+    }
+
+    fn rig(policy: Option<&str>) -> Rig {
+        let opens = Opens::default();
+        let slot = PolicySlot::new();
+        if let Some(body) = policy {
+            slot.set(DevicePolicy::parse(body).unwrap(), PolicySource::Config("/config/client/default/audio.toml".into()));
+        }
+        let output = OutputControl::new();
+        let report = Arc::new(Mutex::new(DevicesReport::default()));
+        let pcm = Arc::new(Mutex::new(PcmHistoryStore::default()));
+        let sup = DeviceSupervisor::new(slot.clone(), pcm.clone(), Some(output.clone()), opens.opener(), report.clone());
+        Rig { sup, opens, policy: slot, output, report, pcm }
+    }
+
+    fn device<'a>(report: &'a DevicesReport, key: &str) -> &'a DeviceReport {
+        report.devices.iter().find(|d| d.key == key).unwrap()
+    }
+
+    #[test]
+    fn nothing_opens_before_the_policy_is_read() {
+        let mut r = rig(None);
+        r.sup.step(Ok(rack_on()), Instant::now());
+        assert_eq!(r.opens.count(), 0);
+        assert_eq!(r.output.status().device, None);
+        let report = r.report.lock().unwrap().clone();
+        assert_eq!(report.policy, PolicySource::Pending);
+        assert_eq!(device(&report, "bluebox:0").input, "policy pending");
+        r.policy.set(DevicePolicy::default(), PolicySource::Default);
+        r.sup.step(Ok(rack_on()), Instant::now());
+        assert_eq!(r.opens.count(), 1);
+    }
+
+    #[test]
+    fn starting_with_the_rack_off_then_switching_it_on() {
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_off()), t0);
+        assert_eq!(r.opens.count(), 0, "the onboard codec is not included by default");
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 1);
+        let (id, address, _, _) = r.opens.last();
+        assert_eq!(id, "alsa:plughw:CARD=6,DEV=0");
+        assert_eq!(address, "pcm:bluebox:0");
+        let report = r.report.lock().unwrap().clone();
+        let bluebox = device(&report, "bluebox:0");
+        assert_eq!(bluebox.input, "included by 'usb-audio'");
+        assert_eq!(bluebox.input_state, Some("open"));
+        assert!(bluebox.output, "the preferred output is wanted from the scheduler");
+        assert_eq!(device(&report, "Generic_1:0").input, "not included");
+    }
+
+    #[test]
+    fn switching_the_rack_off_closes_the_input_and_releases_the_output() {
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, _, shut) = r.opens.last();
+        assert_eq!(r.output.wanted().map(|t| t.key()), Some("bluebox:0".into()));
+        r.sup.step(Ok(rack_off()), t0 + SCAN_INTERVAL);
+        assert!(shut.load(Ordering::SeqCst));
+        assert_eq!(r.output.wanted(), None, "no listed preference is present, so nothing sounds");
+        // Back on: opened again at once, with no backoff left over.
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
+        assert_eq!(r.opens.count(), 2);
+    }
+
+    #[test]
+    fn a_renumbered_card_is_reopened_at_its_new_index() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, _, first_shut) = r.opens.last();
+        let moved = parse_asound(&CARDS.replace(" 6 [bluebox", " 7 [bluebox"), &PCM.replace("06-00", "07-00"));
+        r.sup.step(Ok(moved), t0 + SCAN_INTERVAL);
+        assert!(first_shut.load(Ordering::SeqCst));
+        let (id, address, _, _) = r.opens.last();
+        assert_eq!((id.as_str(), address.as_str()), ("alsa:plughw:CARD=7,DEV=0", "pcm:bluebox:0"));
+    }
+
+    #[test]
+    fn a_refused_open_is_retried_with_backoff() {
+        let mut r = rig(Some(""));
+        r.opens.refuse.store(true, Ordering::SeqCst);
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let report = r.report.lock().unwrap().clone();
+        let bluebox = device(&report, "bluebox:0");
+        assert_eq!(bluebox.input_state, Some("retrying"));
+        assert_eq!(bluebox.input_error.as_deref(), Some("bluebox:0 busy"));
+        assert_eq!(bluebox.input_attempts, Some(1));
+        r.opens.refuse.store(false, Ordering::SeqCst);
+        r.sup.step(Ok(rack_on()), t0 + Duration::from_millis(100));
+        assert_eq!(r.opens.count(), 0, "still inside the backoff");
+        r.sup.step(Ok(rack_on()), t0 + reopen_delay(1));
+        assert_eq!(r.opens.count(), 1);
+    }
+
+    #[test]
+    fn a_stream_that_errored_is_reopened() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, finished, _) = r.opens.last();
+        finished.store(true, Ordering::SeqCst);
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 1, "the reopen waits out its backoff");
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("retrying"));
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL + reopen_delay(1));
+        assert_eq!(r.opens.count(), 2);
+    }
+
+    #[test]
+    fn a_stalled_stream_is_reopened_after_the_bound() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        // The fake worker registers no watch; stand in for the real one.
+        let format = kaijutsu_audio::PcmFormat { sample_rate: 48_000, channels: 2, sample_format: kaijutsu_audio::PcmSampleFormat::F32 };
+        {
+            let mut store = r.pcm.lock().unwrap();
+            store.watch_started("pcm:bluebox:0", format, t0).unwrap();
+            store.note_stream_playing("pcm:bluebox:0", t0);
+        }
+        r.sup.step(Ok(rack_on()), t0 + Duration::from_secs(2) + Duration::from_millis(500));
+        assert_eq!(r.opens.count(), 1, "no first frame yet, but under the reopen bound");
+        let (_, _, _, shut) = r.opens.last();
+        r.sup.step(Ok(rack_on()), t0 + REOPEN_STALLED_AFTER + Duration::from_millis(1));
+        assert!(shut.load(Ordering::SeqCst));
+        let report = r.report.lock().unwrap().clone();
+        assert!(device(&report, "bluebox:0").input_error.as_deref().is_some_and(|e| e.contains("no frames")), "{report:?}");
+    }
+
+    #[test]
+    fn a_policy_change_closes_what_it_now_excludes() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, _, shut) = r.opens.last();
+        r.policy.set(DevicePolicy::parse("[pcm.inputs]\nexclude = [\"bluebox\"]\n").unwrap(), PolicySource::Default);
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert!(shut.load(Ordering::SeqCst));
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input, "excluded by 'bluebox'");
+    }
+
+    #[test]
+    fn a_failed_listing_read_keeps_what_is_open() {
+        let mut r = rig(Some(""));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        let (_, _, _, shut) = r.opens.last();
+        r.sup.step(Err("cannot read /proc/asound/cards".into()), t0 + SCAN_INTERVAL);
+        assert!(!shut.load(Ordering::SeqCst));
+        assert!(r.report.lock().unwrap().scan_error.is_some());
+    }
+}

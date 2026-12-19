@@ -413,6 +413,17 @@ impl PcmHistoryStore {
             return Err(format!("PCM source '{address}' is already being watched"));
         }
         if !self.sources.contains_key(address) && self.sources.len() >= self.limits.max_sources {
+            // Devices come and go. A stopped source keeps its history until
+            // its slot is needed; the one stopped longest gives it up first.
+            let oldest_stopped = self.sources.values()
+                .filter(|source| !source.listening)
+                .min_by_key(|source| source.last_observed)
+                .map(|source| source.address.clone());
+            if let Some(evicted) = oldest_stopped {
+                self.sources.remove(&evicted);
+            }
+        }
+        if !self.sources.contains_key(address) && self.sources.len() >= self.limits.max_sources {
             return Err(format!(
                 "PCM history source limit {} reached; {address} is not retained",
                 self.limits.max_sources
@@ -1212,6 +1223,20 @@ mod tests {
         .unwrap()
         .watch_started("pcm:music", fmt, now)
         .is_err());
+    }
+
+    #[test]
+    fn a_new_source_takes_the_slot_of_the_one_stopped_longest() {
+        let now = Instant::now();
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits { max_sources: 2, ..PcmHistoryLimits::default() }).unwrap();
+        store.watch_started("pcm:a", format(8_000), now).unwrap();
+        store.watch_started("pcm:b", format(8_000), now).unwrap();
+        assert!(store.watch_started("pcm:c", format(8_000), now).is_err(), "both slots are listening");
+        store.watch_stopped("pcm:a", now + Duration::from_millis(1), None);
+        store.watch_stopped("pcm:b", now + Duration::from_millis(2), None);
+        store.watch_started("pcm:c", format(8_000), now + Duration::from_millis(3)).unwrap();
+        assert!(store.generation("pcm:a").is_none(), "the older stopped source gave up its slot");
+        assert!(store.generation("pcm:b").is_some(), "the newer stopped source keeps its history");
     }
 
     #[test]

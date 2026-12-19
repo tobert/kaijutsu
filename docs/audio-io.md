@@ -16,6 +16,64 @@ Kaijutsu keeps kernel coordination, model execution, and hardware timing separat
 - **Pinned buffer pools:** Audio buffer memory is pre-allocated and pinned so real-time audio callbacks do not allocate.
 - **`kj audio`:** Inspects audio node status, routing graphs, buffer latencies, and device health.
 
+## Devices: discovery, policy and supervision
+
+Devices come and go while `kaijutsu-audiod` runs: a rack switched off at night,
+a cable moved, a card renumbered by a replug. The daemon follows them without a
+restart.
+
+- **Discovery.** Every 0.5 s the daemon reads `/proc/asound/cards` and
+  `/proc/asound/pcm`. Reading them opens no device. A device's key is
+  `<card id>:<device>` (`bluebox:0`), which survives renumbering; the card's
+  current index is looked up at each open. `kaijutsu-audiod --list-devices`
+  prints the keys.
+- **Policy.** `audio.toml` is read from the kernel's client config,
+  `/config/client/<host>/audio.toml` first, then
+  `/config/client/default/audio.toml`, every 5 s, so an edit applies within
+  seconds. A file that does not parse is refused and the policy in force
+  stays. Without a file the built-in defaults apply. Nothing opens until the
+  first read, so an excluded device is never opened briefly at start.
+
+  ```toml
+  [pcm.inputs]
+  include = ["usb-audio"]   # default: USB audio cards; ["*"] for all
+  exclude = []              # wins over include
+
+  [pcm.output]
+  prefer = ["bluebox", "system"]   # first present wins; default ["system"]
+  exclude = []
+
+  [midi]
+  exclude = []              # reserved; MIDI ports are not filtered yet
+  ```
+
+  A pattern is a case-insensitive substring of the key, card id, driver
+  (`usb-audio`, `hda-intel`), card name, long name or device name; `*` matches
+  all. `system` in `prefer` is the system default output (PipeWire, Pulse or
+  ALSA `default`). When no `prefer` entry is present, nothing sounds. Onboard
+  codecs are not inputs by default: the desktop's sound server usually owns
+  them, and capture would take the desk microphone.
+  `--output`, `--music-input` and `--no-music-input` pin the output or the
+  inputs for one process in place of the file; `--exclude` adds exclusions.
+- **Supervision.** The daemon opens each wanted input that is present, and
+  retries a refused open after 0.5 s, doubling to 10 s. An input whose stream
+  errors, or that delivers no frames for 3 s, is closed and reopened as a new
+  generation. An input that vanishes from the listing or that the policy drops
+  is closed at once; its retained history stays until its slot is needed. The
+  output is opened on a short-lived thread at normal priority, so neither a
+  slow open nor a real-time cpal worker can stall the scheduler. A lost output
+  drops its pending and sounding cues, because they would be late on the next
+  stream, and is reopened with the same backoff. Cues that come due with no
+  output open are dropped and counted. The DJ, MIDI and inputs keep running
+  through any of this.
+- **Inventory.** `kj audio devices` includes `devices`: the policy's source
+  (`pending`, `default` or the config path) and any refusal, each device
+  present with its key, driver, directions, input verdict (`included by
+  'usb-audio'`, `excluded by 'hdmi'`, `not included`) and, when wanted,
+  `input_state` (`open`, `opening`, `retrying`) with attempts and the last
+  error, and `output` with `state` (`none`, `opening`, `open`, `retrying`),
+  `device`, `opens`, `attempts`, `error` and `dropped_cues`.
+
 ## PCM samples and clips
 
 - **`audio/wav` over CAS:** Rendered audio payloads use `audio/wav`, passed across the MIME-keyed cue seam as CAS content hashes.
@@ -36,8 +94,9 @@ Kaijutsu keeps kernel coordination, model execution, and hardware timing separat
 ## Retained MIDI and PCM keep
 
 `kaijutsu-audiod` can retain a bounded rolling history per input and publish a
-requested window to kernel CAS on explicit `kj audio keep` only. No input is
-opened by default, no automatic upload or disk recording happens, and keep is a
+requested window to kernel CAS on explicit `kj audio keep` only. Inputs are
+those the device policy selects (USB audio by default), no automatic upload or
+disk recording happens, and keep is a
 `write` house verb governed by the caller's existing `house` grant and shell
 gate. Workers without `house` are refused even on direct dispatch.
 
@@ -61,9 +120,8 @@ transport/decode failures and refusal strings all preserve the reserved
 staging/job for status reconciliation or explicit cancellation, preserving
 existing MIDI recovery behavior.
 
-PCM inputs are opt-in with `--music-input '<exact name or id>'` (repeatable;
-`--list-music-inputs` lists candidates). Selection is exact, ambiguous or
-missing names fail, and the default input device is never used. The daemon
+PCM inputs follow the device policy above; each is retained under
+`pcm:<key>` (`pcm:bluebox:0`). The default input device is never used. The daemon
 uses the device's default input config only when its sample format is `i16` or
 `f32` and its rate/channels fit 8 kHz–192 kHz / 1–8 channels; anything else
 fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
@@ -85,14 +143,15 @@ no longer looks healthy:
 A block counts as delivered when the worker drains it, even if the history then
 rejects it; rejected or dropped blocks show in `lost`, `gaps` and the logs, not
 in `state`. `idle_ms` is the time since the last block (since start when none arrived).
-The first `error` of any source rolls up into `pcm.error`. These states are
-visibility only: capture is not reopened, ended or restarted, and `lost` and
-`gaps` still count only what the queue and clock model observed. Each
+The first `error` of any source rolls up into `pcm.error`. The device
+supervisor reopens a source `stopped` by an error, or `no_first_frame` or
+`stalled` for 3 s, as a new generation; `lost` and `gaps` still count only
+what the queue and clock model observed. Each
 transition into `no_first_frame` or `stalled` logs one ERROR line, and a return
 to `flowing` logs one INFO line. Example source entry:
 
 ```json
-{"address":"pcm:alsa:plughw:CARD=6,DEV=0","listening":true,"state":"stalled",
+{"address":"pcm:bluebox:0","listening":true,"state":"stalled",
  "idle_ms":49197,"head_age_ms":49197,"covered_seconds":0.02,"lost":0,"gaps":0,
  "error":"no frames for 49197 ms"}
 ```
@@ -101,7 +160,7 @@ Stream-error callbacks only count. cpal calls the output error callback on
 every failed poll (a USB disconnect gave 12-23k lines in a second), so the
 callback counts, keeps the first error and sets the failed flag; the owning
 thread logs one ERROR with the first error's text, then at most one WARN count
-per 5 s, and a final count when the output scheduler exits on the failure. The
+per 5 s, and a final count when it drops the failed stream to reopen it. The
 input error callback does the same and its text is now in the stop reason.
 Repeating per-block rejections, queue overruns and failed inventory snapshots log the first
 occurrence, then once per 5 s with `held_back`, the count withheld.

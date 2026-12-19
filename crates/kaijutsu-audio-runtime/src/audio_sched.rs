@@ -1,5 +1,6 @@
 //! PCM decoding, trim/gain and playback on a dedicated device thread.
-//! Missing or failed output is an explicit runtime error.
+//! The output is supervised: a lost or missing device is reopened when it
+//! returns, and cues that come due without an output are dropped and counted.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -12,6 +13,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, decoder
 use tracing::warn;
 
 use kaijutsu_audio::{REF_STALE_MAX, StampAge, stamp_age};
+use crate::devices::OutputTarget;
 use crate::log_gate::{ErrorTally, TallyReporter};
 
 /// One command the scheduler thread understands. Bevy systems never
@@ -44,11 +46,9 @@ pub(crate) enum SchedulerCmd {
 /// detail this module can change freely.
 pub(crate) struct AudioSchedulerHandle {
     tx: Sender<SchedulerCmd>,
-    failed: Arc<AtomicBool>,
 }
 
 impl AudioSchedulerHandle {
-    pub(crate) fn failed(&self) -> bool { self.failed.load(AtomicOrdering::Relaxed) }
     /// Play-now parity: decode + append immediately, no trim, no gain.
     pub(crate) fn play_now(&self, bytes: Vec<u8>) {
         // A closed receiver only means the scheduler thread is gone (app
@@ -81,97 +81,138 @@ impl AudioSchedulerHandle {
     }
 }
 
-/// Open the selected output on its owning thread before reporting readiness.
-pub(crate) fn spawn(output_name: Option<String>, priority: u8) -> Result<(AudioSchedulerHandle, std::thread::JoinHandle<Result<(), String>>), String> {
+/// The output the device supervisor wants, and what the scheduler made of it.
+/// The supervisor writes `desired`; the scheduler thread alone opens, drops
+/// and reports the stream.
+pub(crate) struct OutputControl {
+    desired: std::sync::Mutex<Option<OutputTarget>>,
+    status: std::sync::Mutex<OutputStatus>,
+}
+
+/// How the output stands, for inventory and logs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct OutputStatus {
+    /// `none` (no preferred output present), `opening`, `open` or `retrying`.
+    pub state: &'static str,
+    /// The stable name of the output wanted now: `system` or `<card id>:<device>`.
+    pub device: Option<String>,
+    /// Streams opened since start; each loss and reopen adds one.
+    pub opens: u64,
+    /// Failed opens of the current output since it last opened.
+    pub attempts: u32,
+    /// The last open failure or stream error.
+    pub error: Option<String>,
+    /// Cues dropped because no output was open when they came due.
+    pub dropped_cues: u64,
+}
+
+impl Default for OutputStatus {
+    fn default() -> Self {
+        Self { state: "none", device: None, opens: 0, attempts: 0, error: None, dropped_cues: 0 }
+    }
+}
+
+impl OutputControl {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { desired: Default::default(), status: Default::default() })
+    }
+
+    /// Ask for `target`. Asking for the output already wanted changes nothing.
+    pub(crate) fn want(&self, target: Option<OutputTarget>) {
+        *self.desired.lock().expect("output control lock poisoned") = target;
+    }
+
+    pub(crate) fn wanted(&self) -> Option<OutputTarget> {
+        self.desired.lock().expect("output control lock poisoned").clone()
+    }
+
+    pub(crate) fn status(&self) -> OutputStatus {
+        self.status.lock().expect("output control lock poisoned").clone()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut OutputStatus)) {
+        f(&mut self.status.lock().expect("output control lock poisoned"));
+    }
+}
+
+/// An open output: anything with a mixer to play into. Tests use a mixer
+/// with no device behind it.
+pub(crate) trait OutputDevice: Send {
+    fn mixer(&self) -> &rodio::mixer::Mixer;
+}
+
+impl OutputDevice for MixerDeviceSink {
+    fn mixer(&self) -> &rodio::mixer::Mixer { MixerDeviceSink::mixer(self) }
+}
+
+/// Where one open stream reports errors. A fresh pair per open, so a dying
+/// stream's late errors never mark its replacement failed.
+#[derive(Clone)]
+pub(crate) struct StreamErrors {
+    failed: Arc<AtomicBool>,
+    tally: Arc<ErrorTally<cpal::StreamError>>,
+}
+
+impl StreamErrors {
+    fn new() -> Self { Self { failed: Arc::new(AtomicBool::new(false)), tally: Arc::new(ErrorTally::new()) } }
+    fn failed(&self) -> bool { self.failed.load(AtomicOrdering::Acquire) }
+}
+
+/// Opens one output. It runs on a short-lived thread, so a slow ALSA open
+/// never stalls the scheduler and the stream's worker never inherits the
+/// scheduler's real-time priority.
+pub(crate) type OutputOpener =
+    Arc<dyn Fn(&OutputTarget, StreamErrors) -> Result<Box<dyn OutputDevice>, String> + Send + Sync>;
+
+/// Start the scheduler. It plays through whatever `control` asks for, and
+/// keeps running with no output: cues that come due then are dropped and counted.
+pub(crate) fn spawn(control: Arc<OutputControl>, priority: u8) -> Result<(AudioSchedulerHandle, std::thread::JoinHandle<Result<(), String>>), String> {
+    spawn_with(control, priority, Arc::new(open_output))
+}
+
+pub(crate) fn spawn_with(control: Arc<OutputControl>, priority: u8, opener: OutputOpener) -> Result<(AudioSchedulerHandle, std::thread::JoinHandle<Result<(), String>>), String> {
     let (tx, rx) = unbounded();
-    let failed = Arc::new(AtomicBool::new(false));
-    let worker_failed = failed.clone();
-    let tally = Arc::new(ErrorTally::new());
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let join = std::thread::Builder::new()
         .name("kaijutsu-audio-sched".into())
         .spawn(move || {
-            let initialized = open_output(output_name.as_deref(), worker_failed.clone(), tally.clone());
-            match initialized {
-                Ok(output) => {
-                    if let Err(e) = crate::scheduling::set_priority(priority) {
-                        warn!("{e}; continuing at the current scheduling priority");
-                    }
-                    let _ = ready_tx.send(Ok(()));
-                    run(rx, output, worker_failed, TallyReporter::new("audio output stream", tally))
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.clone()));
-                    Err(e)
-                }
+            if let Err(e) = crate::scheduling::set_priority(priority) {
+                warn!("{e}; continuing at the current scheduling priority");
             }
+            run(rx, control, opener)
         }).map_err(|e| e.to_string())?;
-    ready_rx.recv().map_err(|e| e.to_string())??;
-    Ok((AudioSchedulerHandle { tx, failed }, join))
+    Ok((AudioSchedulerHandle { tx }, join))
 }
 
-fn open_output(name: Option<&str>, failed: Arc<AtomicBool>, tally: Arc<ErrorTally<cpal::StreamError>>) -> Result<MixerDeviceSink, String> {
+/// First retry after a failed open or a lost stream; doubles up to
+/// [`REOPEN_MAX`]. Short, because a rack device that was just switched on
+/// often refuses its first open.
+const REOPEN_MIN: Duration = Duration::from_millis(500);
+const REOPEN_MAX: Duration = Duration::from_secs(10);
+
+pub(crate) fn reopen_delay(attempts: u32) -> Duration {
+    REOPEN_MIN.saturating_mul(1u32 << attempts.min(5)).min(REOPEN_MAX)
+}
+
+fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn OutputDevice>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
-    let device = match name {
-        Some(name) => {
-            let devices: Vec<_> = host.output_devices().map_err(|e| e.to_string())?.collect();
-            let mut id_matches = devices
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.id().is_ok_and(|id| id.to_string() == name))
-                .map(|(i, _)| i);
-            if let Some(idx) = id_matches.next() {
-                if id_matches.next().is_some() {
-                    return Err(format!("audio output id '{name}' is ambiguous"));
-                }
-                devices.into_iter().nth(idx).expect("index in bounds")
-            } else {
-                let mut name_matches: Vec<usize> = devices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| d.description().is_ok_and(|description| description.name() == name))
-                    .map(|(i, _)| i)
-                    .collect();
-                match name_matches.len() {
-                    0 => return Err(format!("audio output '{name}' not found; run --list-outputs")),
-                    1 => devices.into_iter().nth(name_matches.remove(0)).expect("index in bounds"),
-                    _ => {
-                        let ids: Vec<String> = name_matches
-                            .iter()
-                            .filter_map(|&i| devices[i].id().ok().map(|id| id.to_string()))
-                            .collect();
-                        return Err(format!(
-                            "audio output '{name}' is ambiguous ({} matches); select one by id via --list-outputs: {}",
-                            name_matches.len(),
-                            ids.join(", ")
-                        ));
-                    }
-                }
-            }
+    let device = match target {
+        OutputTarget::Device(endpoint) => {
+            let id = endpoint.cpal_id();
+            host.output_devices().map_err(|e| e.to_string())?
+                .find(|d| d.id().is_ok_and(|found| found.to_string() == id))
+                .ok_or_else(|| format!("audio output {} ({id}) is not listed", endpoint.key()))?
         }
-        None => host.default_output_device().ok_or("no default audio output; select --output or use --no-audio")?,
+        OutputTarget::System => host.default_output_device().ok_or("no system audio output")?,
     };
-    DeviceSinkBuilder::from_device(device).map_err(|e| e.to_string())?
+    let sink = DeviceSinkBuilder::from_device(device).map_err(|e| e.to_string())?
         .with_error_callback(move |error| {
             // cpal calls this on every failed poll: count only, the owner logs.
-            tally.record(error);
-            failed.store(true, AtomicOrdering::Release);
+            errors.tally.record(error);
+            errors.failed.store(true, AtomicOrdering::Release);
         })
-        .open_stream().map_err(|e| format!("cannot open audio output: {e}"))
-}
-
-pub fn output_names() -> Result<Vec<String>, String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    cpal::default_host().output_devices().map_err(|e| e.to_string())?
-        .map(|device| {
-            let name = device.description().map(|d| d.name().to_string()).map_err(|e| e.to_string())?;
-            match device.id() {
-                Ok(id) => Ok(format!("{id}\t{name}")),
-                Err(_) => Ok(name),
-            }
-        })
-        .collect()
+        .open_stream().map_err(|e| format!("cannot open audio output {}: {e}", target.key()))?;
+    Ok(Box::new(sink))
 }
 
 // ── Backdating (mirrors midi.rs::backdate_events, collapsed to one sound) ──
@@ -321,14 +362,12 @@ fn build_source(
 
 // ── The thread body ─────────────────────────────────────────────────────
 
-/// Build (or fail to build) a player against the shared mixer, append
-/// `source` through it, and track it in `live` for [`handle_cmd`]'s `Flush`
-/// arm to stop later. `output: None` (no device) degrades silently past this
-/// point — warned once at [`run`]'s startup, not per-cue. `Player::connect_new`
-/// is infallible (unlike 0.20's `Sink::try_new`), so there is no error arm
-/// here anymore.
-fn fire(source: BoxedSource, output: Option<&MixerDeviceSink>, live: &mut Vec<Player>) {
+/// Play `source` through the open output, tracked in `live` so `Flush` can
+/// stop it. With no output the cue is dropped and counted: it does not wait
+/// for a device, because a cue played after its time is a wrong note.
+fn fire(source: BoxedSource, output: Option<&dyn OutputDevice>, live: &mut Vec<Player>, dropped: &mut u64) {
     let Some(device) = output else {
+        *dropped += 1;
         return;
     };
     let player = Player::connect_new(device.mixer());
@@ -341,14 +380,15 @@ fn fire(source: BoxedSource, output: Option<&MixerDeviceSink>, live: &mut Vec<Pl
 /// rodio's device-dependent bits unless `output` is `Some`.
 fn handle_cmd(
     cmd: SchedulerCmd,
-    output: Option<&MixerDeviceSink>,
+    output: Option<&dyn OutputDevice>,
     pending: &mut BinaryHeap<Scheduled<BoxedSource>>,
     live: &mut Vec<Player>,
     next_seq: &mut u64,
+    dropped: &mut u64,
 ) {
     match cmd {
         SchedulerCmd::PlayNow { bytes } => match build_source(bytes, None, None, 0.0) {
-            Ok(source) => fire(source, output, live),
+            Ok(source) => fire(source, output, live, dropped),
             Err(e) => warn!("kaijutsu-audio-sched: play-now decode failed, dropping the cue: {e}"),
         },
         SchedulerCmd::PlayAt {
@@ -364,7 +404,7 @@ fn handle_cmd(
                         // Already due (a zero backdated lead, or a CAS fetch
                         // that ran past its original deadline) — fire now
                         // rather than round-trip the heap for nothing.
-                        fire(source, output, live);
+                        fire(source, output, live, dropped);
                     } else {
                         *next_seq += 1;
                         pending.push(Scheduled {
@@ -388,54 +428,168 @@ fn handle_cmd(
     }
 }
 
-/// The scheduler thread's whole life. Builds the output stream once
-/// (degrading to a device-less "drain but never sound" mode on failure),
-/// then loops: sleep until the next command OR the earliest pending
-/// deadline, whichever comes first. `rx.recv_timeout` IS the
-/// sleep-until-deadline wait — a fresh command wakes it early with no
-/// separate unpark to wire up, and a timeout means it's time to fire
-/// whatever's ready.
-fn run(
-    rx: Receiver<SchedulerCmd>,
-    output: MixerDeviceSink,
-    failed: Arc<AtomicBool>,
-    mut errors: TallyReporter<cpal::StreamError>,
-) -> Result<(), String> {
-    let output = Some(output);
+type OpenResult = Result<(Box<dyn OutputDevice>, StreamErrors), String>;
+
+/// The open stream and the attempt to replace it. Owned by the scheduler
+/// thread; the opener thread only builds a stream and hands it back.
+struct Supervised {
+    control: Arc<OutputControl>,
+    opener: OutputOpener,
+    /// The output being played or opened. `None` until the supervisor asks.
+    target: Option<OutputTarget>,
+    output: Option<(Box<dyn OutputDevice>, StreamErrors, TallyReporter<cpal::StreamError>)>,
+    opening: Option<Receiver<OpenResult>>,
+    retry_at: Instant,
+    attempts: u32,
+    dropped_reported: u64,
+}
+
+impl Supervised {
+    fn device(&self) -> Option<&dyn OutputDevice> {
+        self.output.as_ref().map(|(device, _, _)| device.as_ref())
+    }
+
+    /// Drop the stream and every cue that was meant for it. After an outage
+    /// the pending cues are past due; firing them on reopen would play a
+    /// burst of stale notes.
+    fn close(&mut self, pending: &mut BinaryHeap<Scheduled<BoxedSource>>, live: &mut Vec<Player>, dropped: &mut u64) {
+        *dropped += pending.len() as u64;
+        pending.clear();
+        for player in live.drain(..) {
+            player.stop();
+        }
+        if let Some((_, _, mut errors)) = self.output.take() {
+            errors.finish(Instant::now());
+        }
+    }
+
+    /// One supervision step: notice a lost stream or a new target, collect
+    /// a finished open, start the next one when its backoff has passed.
+    fn step(&mut self, now: Instant, pending: &mut BinaryHeap<Scheduled<BoxedSource>>, live: &mut Vec<Player>, dropped: &mut u64) {
+        if let Some((_, errors, reporter)) = &mut self.output {
+            reporter.poll(now);
+            if errors.failed() {
+                let cause = errors.tally.take_first().map_or_else(|| "unknown error".into(), |e| e.to_string());
+                let key = self.target.as_ref().map(OutputTarget::key).unwrap_or_default();
+                tracing::error!(output = key, "audio output lost: {cause}; reopening when it returns");
+                self.close(pending, live, dropped);
+                self.attempts = 0;
+                self.retry_at = now + REOPEN_MIN;
+                self.control.update(|s| { s.state = "retrying"; s.error = Some(cause); });
+            }
+        }
+        let wanted = self.control.wanted();
+        if wanted != self.target {
+            if let Some(old) = &self.target {
+                tracing::info!(from = old.key(), to = wanted.as_ref().map(OutputTarget::key), "audio output changing");
+            }
+            self.close(pending, live, dropped);
+            // An open in flight is for the old target; its result is dropped.
+            self.opening = None;
+            self.target = wanted;
+            self.attempts = 0;
+            self.retry_at = now;
+            let device = self.target.as_ref().map(OutputTarget::key);
+            let state = if self.target.is_some() { "opening" } else { "none" };
+            self.control.update(|s| { s.state = state; s.device = device; s.attempts = 0; s.error = None; });
+        }
+        if let Some(rx) = &self.opening {
+            match rx.try_recv() {
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.opening = None;
+                    self.failed_open(now, "output opener thread died".into());
+                }
+                Ok(Ok((device, errors))) => {
+                    self.opening = None;
+                    let key = self.target.as_ref().map(OutputTarget::key).unwrap_or_default();
+                    tracing::info!(output = key, "audio output open");
+                    let reporter = TallyReporter::new("audio output stream", errors.tally.clone());
+                    self.output = Some((device, errors, reporter));
+                    self.attempts = 0;
+                    self.control.update(|s| { s.state = "open"; s.opens += 1; s.attempts = 0; s.error = None; });
+                }
+                Ok(Err(error)) => {
+                    self.opening = None;
+                    self.failed_open(now, error);
+                }
+            }
+        }
+        if self.output.is_none() && self.opening.is_none() && now >= self.retry_at
+            && let Some(target) = self.target.clone()
+        {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let opener = self.opener.clone();
+            let spawned = std::thread::Builder::new().name("kaijutsu-audio-open".into()).spawn(move || {
+                crate::scheduling::normal_priority();
+                let errors = StreamErrors::new();
+                let _ = tx.send(opener(&target, errors.clone()).map(|device| (device, errors)));
+            });
+            match spawned {
+                Ok(_) => self.opening = Some(rx),
+                Err(e) => self.failed_open(now, format!("cannot start the output opener: {e}")),
+            }
+        }
+        if *dropped != self.dropped_reported {
+            if self.dropped_reported == 0 || *dropped / 100 != self.dropped_reported / 100 {
+                tracing::warn!(dropped = *dropped, "audio cues dropped while no output was open");
+            }
+            self.dropped_reported = *dropped;
+            let total = *dropped;
+            self.control.update(|s| s.dropped_cues = total);
+        }
+    }
+
+    fn failed_open(&mut self, now: Instant, error: String) {
+        self.attempts = self.attempts.saturating_add(1);
+        let delay = reopen_delay(self.attempts);
+        self.retry_at = now + delay;
+        // The first failure and every fifth after it: a device that stays
+        // busy for minutes logs a line a minute, not one per retry.
+        if self.attempts == 1 || self.attempts.is_multiple_of(5) {
+            tracing::warn!(attempts = self.attempts, retry_in_ms = delay.as_millis() as u64, "{error}");
+        }
+        let attempts = self.attempts;
+        self.control.update(|s| { s.state = "retrying"; s.attempts = attempts; s.error = Some(error); });
+    }
+}
+
+/// The scheduler thread's whole life: sleep until the next command or the
+/// earliest pending deadline, fire what is due, and keep the output open.
+/// `rx.recv_timeout` is the sleep; it wakes at least every 100 ms so a lost
+/// stream or a new target is noticed promptly.
+fn run(rx: Receiver<SchedulerCmd>, control: Arc<OutputControl>, opener: OutputOpener) -> Result<(), String> {
     let mut pending: BinaryHeap<Scheduled<BoxedSource>> = BinaryHeap::new();
     let mut live: Vec<Player> = Vec::new();
     let mut next_seq: u64 = 0;
+    let mut dropped: u64 = 0;
+    let mut out = Supervised {
+        control, opener, target: None, output: None, opening: None,
+        retry_at: Instant::now(), attempts: 0, dropped_reported: 0,
+    };
 
     loop {
-        errors.poll(Instant::now());
-        if failed.load(AtomicOrdering::Acquire) {
-            errors.finish(Instant::now());
-            return Err("audio output stream failed; restart the audio node after restoring the device".into()); }
+        out.step(Instant::now(), &mut pending, &mut live, &mut dropped);
         // Opportunistic pruning: cheap, and keeps `live` from growing
         // unbounded across a long session.
         live.retain(|p| !p.empty());
 
-        let cmd = match pending.peek() {
-            None => match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(cmd) => cmd,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            },
-            Some(top) => {
-                let wait = top.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100));
-                match rx.recv_timeout(wait) {
-                    Ok(cmd) => cmd,
-                    Err(RecvTimeoutError::Timeout) => {
-                        for source in drain_ready(&mut pending, Instant::now()) {
-                            fire(source, output.as_ref(), &mut live);
-                        }
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        let wait = match pending.peek() {
+            None => Duration::from_millis(100),
+            Some(top) => top.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)),
+        };
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => handle_cmd(cmd, out.device(), &mut pending, &mut live, &mut next_seq, &mut dropped),
+            Err(RecvTimeoutError::Timeout) => {
+                for source in drain_ready(&mut pending, Instant::now()) {
+                    fire(source, out.device(), &mut live, &mut dropped);
                 }
             }
-        };
-        handle_cmd(cmd, output.as_ref(), &mut pending, &mut live, &mut next_seq);
+            Err(RecvTimeoutError::Disconnected) => {
+                out.close(&mut pending, &mut live, &mut dropped);
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -444,7 +598,7 @@ fn run(
 #[cfg(test)]
 pub(crate) fn test_handle() -> (AudioSchedulerHandle, Receiver<SchedulerCmd>) {
     let (tx, rx) = unbounded();
-    (AudioSchedulerHandle { tx, failed: Arc::new(AtomicBool::new(false)) }, rx)
+    (AudioSchedulerHandle { tx }, rx)
 }
 
 /// A real, decodable WAV for tests: 100 ms of a 440 Hz sine, mono 16-bit PCM
@@ -751,6 +905,7 @@ mod tests {
             &mut pending,
             &mut live,
             &mut seq,
+            &mut 0,
         );
         assert!(pending.is_empty());
         assert!(
@@ -778,6 +933,7 @@ mod tests {
             &mut pending,
             &mut live,
             &mut seq,
+            &mut 0,
         );
         assert_eq!(
             pending.len(),
@@ -805,6 +961,7 @@ mod tests {
             &mut pending,
             &mut live,
             &mut seq,
+            &mut 0,
         );
         assert!(
             pending.is_empty(),
@@ -832,10 +989,11 @@ mod tests {
                 &mut pending,
                 &mut live,
                 &mut seq,
+                &mut 0,
             );
         }
         assert_eq!(pending.len(), 2);
-        handle_cmd(SchedulerCmd::Flush, None, &mut pending, &mut live, &mut seq);
+        handle_cmd(SchedulerCmd::Flush, None, &mut pending, &mut live, &mut seq, &mut 0);
         assert!(pending.is_empty(), "flush drops every pending sound");
         assert!(
             live.is_empty(),
@@ -856,6 +1014,7 @@ mod tests {
             &mut pending,
             &mut live,
             &mut seq,
+            &mut 0,
         );
         assert!(
             pending.is_empty(),
@@ -874,7 +1033,10 @@ mod tests {
     #[ignore = "needs a real audio output device; run manually (e.g. on the zorak runner)"]
     fn live_scheduler_thread_plays_and_flushes_without_panicking() {
         let bytes = test_wav_bytes();
-        let (handle, join) = spawn(None, 0).unwrap();
+        let control = OutputControl::new();
+        control.want(Some(OutputTarget::System));
+        let (handle, join) = spawn(control, 0).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         handle.play_now(bytes.clone());
         handle.play_at(
             bytes,
@@ -888,5 +1050,172 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(handle);
         join.join().unwrap().unwrap();
+    }
+
+    // ── Output supervision, with a fake opener ─────────────────────────────
+
+    struct FakeDevice { mixer: rodio::mixer::Mixer, _source: rodio::mixer::MixerSource }
+
+    impl OutputDevice for FakeDevice {
+        fn mixer(&self) -> &rodio::mixer::Mixer { &self.mixer }
+    }
+
+    /// An opener that refuses while `refuse` is above zero and hands each
+    /// opened stream's error flag to the test.
+    #[derive(Clone, Default)]
+    struct FakeOpener {
+        refuse: Arc<std::sync::atomic::AtomicU32>,
+        opened: Arc<std::sync::Mutex<Vec<(String, StreamErrors)>>>,
+    }
+
+    impl FakeOpener {
+        fn opener(&self) -> OutputOpener {
+            let fake = self.clone();
+            Arc::new(move |target: &OutputTarget, errors: StreamErrors| {
+                if fake.refuse.load(AtomicOrdering::SeqCst) > 0 {
+                    fake.refuse.fetch_sub(1, AtomicOrdering::SeqCst);
+                    return Err(format!("{} is busy", target.key()));
+                }
+                fake.opened.lock().unwrap().push((target.key(), errors));
+                let (mixer, source) = rodio::mixer::mixer(
+                    std::num::NonZero::new(2).unwrap(), std::num::NonZero::new(48_000).unwrap());
+                Ok(Box::new(FakeDevice { mixer, _source: source }) as Box<dyn OutputDevice>)
+            })
+        }
+        fn opens(&self) -> usize { self.opened.lock().unwrap().len() }
+        fn fail_last(&self) {
+            let opened = self.opened.lock().unwrap();
+            let (_, errors) = opened.last().unwrap();
+            errors.tally.record(cpal::StreamError::DeviceNotAvailable);
+            errors.failed.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    fn supervised(fake: &FakeOpener, control: Arc<OutputControl>) -> Supervised {
+        Supervised {
+            control, opener: fake.opener(), target: None, output: None, opening: None,
+            retry_at: Instant::now(), attempts: 0, dropped_reported: 0,
+        }
+    }
+
+    /// Step until `done` holds, as the run loop would; the opener runs on its
+    /// own thread, so give it real time.
+    fn step_until(out: &mut Supervised, pending: &mut BinaryHeap<Scheduled<BoxedSource>>, dropped: &mut u64, done: impl Fn(&Supervised) -> bool) {
+        let mut live = Vec::new();
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !done(out) {
+            assert!(Instant::now() < give_up, "supervision did not settle: {:?}", out.control.status());
+            out.step(Instant::now(), pending, &mut live, dropped);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn bluebox(index: u32) -> OutputTarget {
+        OutputTarget::Device(crate::devices::PcmEndpoint {
+            card_index: index, card_id: "bluebox".into(), driver: "USB-Audio".into(),
+            card_name: "1010music bluebox".into(), long_name: String::new(), device: 0,
+            device_name: "USB Audio".into(), playback: true, capture: true,
+        })
+    }
+
+    #[test]
+    fn nothing_opens_until_an_output_is_wanted() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        for _ in 0..3 { out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped); }
+        assert_eq!(fake.opens(), 0);
+        assert_eq!(control.status().state, "none");
+        control.want(Some(bluebox(6)));
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        assert_eq!(control.status().state, "open");
+        assert_eq!(control.status().device.as_deref(), Some("bluebox:0"));
+    }
+
+    #[test]
+    fn a_lost_stream_drops_its_cues_and_reopens() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        let mut seq = 0;
+        handle_cmd(SchedulerCmd::PlayAt {
+            bytes: test_wav_bytes(), deadline: Instant::now() + Duration::from_secs(60),
+            src_offset: None, src_len: None, gain_db: 0.0,
+        }, out.device(), &mut pending, &mut Vec::new(), &mut seq, &mut dropped);
+        assert_eq!(pending.len(), 1);
+
+        fake.fail_last();
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.output.is_none());
+        assert!(pending.is_empty(), "a cue meant for the lost stream must not fire on the next one");
+        assert_eq!(dropped, 1);
+        let status = control.status();
+        assert_eq!(status.state, "retrying");
+        assert!(status.error.as_deref().is_some_and(|e| !e.is_empty()));
+
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        assert_eq!(fake.opens(), 2);
+        assert_eq!(control.status().opens, 2);
+        assert_eq!(control.status().dropped_cues, 1);
+    }
+
+    #[test]
+    fn refused_opens_back_off_and_are_retried() {
+        let fake = FakeOpener::default();
+        fake.refuse.store(2, AtomicOrdering::SeqCst);
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.attempts == 1 && o.opening.is_none());
+        assert_eq!(control.status().state, "retrying");
+        assert_eq!(control.status().error.as_deref(), Some("bluebox:0 is busy"));
+        assert!(out.retry_at > Instant::now(), "the retry waits out its backoff");
+        // Skip the backoff rather than sleep through it.
+        out.retry_at = Instant::now();
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.attempts == 2 && o.opening.is_none());
+        out.retry_at = Instant::now();
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        assert_eq!(control.status().attempts, 0);
+        assert_eq!(control.status().error, None);
+    }
+
+    #[test]
+    fn a_renumbered_card_is_reopened_and_an_unwanted_output_closed() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        control.want(Some(bluebox(6)));
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped) = (BinaryHeap::new(), 0);
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some());
+        control.want(Some(bluebox(7)));
+        step_until(&mut out, &mut pending, &mut dropped, |o| o.output.is_some() && fake.opens() == 2);
+        control.want(None);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert!(out.output.is_none());
+        assert_eq!(control.status().state, "none");
+    }
+
+    #[test]
+    fn cues_with_no_output_are_counted_not_queued_forever() {
+        let fake = FakeOpener::default();
+        let control = OutputControl::new();
+        let mut out = supervised(&fake, control.clone());
+        let (mut pending, mut dropped, mut seq) = (BinaryHeap::new(), 0, 0);
+        handle_cmd(SchedulerCmd::PlayNow { bytes: test_wav_bytes() }, out.device(), &mut pending, &mut Vec::new(), &mut seq, &mut dropped);
+        out.step(Instant::now(), &mut pending, &mut Vec::new(), &mut dropped);
+        assert_eq!(control.status().dropped_cues, 1);
+    }
+
+    #[test]
+    fn reopen_delay_doubles_to_a_cap() {
+        assert_eq!(reopen_delay(0), Duration::from_millis(500));
+        assert_eq!(reopen_delay(1), Duration::from_secs(1));
+        assert_eq!(reopen_delay(3), Duration::from_secs(4));
+        assert_eq!(reopen_delay(30), REOPEN_MAX);
     }
 }

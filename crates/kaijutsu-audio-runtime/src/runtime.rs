@@ -24,14 +24,38 @@ use crate::midi_presence::{MidiPortTopology, BACKEND, DEVICES_DIR, MAX_PROFILES,
 pub struct Options {
     pub audio: bool,
     pub midi: bool,
+    /// Pin the output to this pattern, overriding `audio.toml`'s `prefer`.
     pub output: Option<String>,
     pub rt_priority: u8,
     /// Optional client config layer before the shared metronome default.
     pub config_client: Option<String>,
     /// Peer nick (e.g. `"audio/moltar"`) sent in `reportAudioInventory`; empty disables reporting.
     pub node: String,
-    /// Explicitly named local PCM inputs. Empty means no input is opened.
+    /// Capture the PCM inputs the device policy selects.
+    pub pcm_inputs: bool,
+    /// Pin the input include patterns, overriding `audio.toml`'s. Empty
+    /// leaves them to the policy.
     pub music_inputs: Vec<String>,
+    /// Exclude patterns added to the policy's, for inputs and output.
+    pub exclude: Vec<String>,
+}
+
+impl Options {
+    /// Apply this process's pins to a policy read from config.
+    pub(crate) fn pin(&self, mut policy: crate::devices::DevicePolicy) -> crate::devices::DevicePolicy {
+        if let Some(output) = &self.output {
+            policy.pcm.output.prefer = Some(vec![output.clone()]);
+        }
+        if !self.music_inputs.is_empty() {
+            policy.pcm.inputs.include = Some(self.music_inputs.clone());
+        }
+        if !self.pcm_inputs {
+            policy.pcm.inputs.include = Some(Vec::new());
+        }
+        policy.pcm.inputs.exclude.extend(self.exclude.iter().cloned());
+        policy.pcm.output.exclude.extend(self.exclude.iter().cloned());
+        policy
+    }
 }
 
 impl Default for Options {
@@ -43,7 +67,9 @@ impl Default for Options {
             rt_priority: 0,
             config_client: None,
             node: String::new(),
+            pcm_inputs: true,
             music_inputs: Vec::new(),
+            exclude: Vec::new(),
         }
     }
 }
@@ -55,6 +81,8 @@ pub struct Engine {
     pub pulses: crossbeam_channel::Receiver<crate::dj::DjPulse>,
     pub(crate) observation: Option<Arc<std::sync::Mutex<Observation>>>,
     pub(crate) pcm: Arc<std::sync::Mutex<PcmHistoryStore>>,
+    /// The device supervisor's last view, for inventory.
+    pub(crate) devices: Arc<std::sync::Mutex<crate::device_supervisor::DevicesReport>>,
     /// Node model of the kernel's clock for stamps and reports outside the runtime thread.
     pub(crate) clock: kaijutsu_client::KernelClockHandle,
 }
@@ -63,8 +91,8 @@ impl Engine {
     /// Start local I/O. With no context, capture and external clock reports
     /// are disabled; playback and device presence remain active.
     pub fn start(actor: ActorHandle, ssh: SshConfig, context: Option<ContextId>, options: Options) -> Result<Self, String> {
-        if !options.audio && !options.midi && options.music_inputs.is_empty() {
-            return Err("enable audio, MIDI, or an explicit --music-input".into());
+        if !options.audio && !options.midi && !options.pcm_inputs {
+            return Err("enable audio, MIDI or music inputs".into());
         }
         if options.output.is_some() && !options.audio {
             return Err("an output device requires audio playback".into());
@@ -79,28 +107,42 @@ impl Engine {
         let clock = actor.clock_handle();
         let pcm = Arc::new(std::sync::Mutex::new(PcmHistoryStore::default()));
         let worker_pcm = pcm.clone();
+        let devices = Arc::new(std::sync::Mutex::new(crate::device_supervisor::DevicesReport::default()));
+        let worker_devices = devices.clone();
         let join = std::thread::Builder::new().name("kaijutsu-audio-node".into()).spawn(move || {
             let result = (|| {
                 let _ownership = Ownership::acquire(&lock_path())?;
-                let mut pcm_inputs = Vec::new();
-                for name in &options.music_inputs {
-                    pcm_inputs.push(crate::pcm_in::spawn_music_input(
-                        name.clone(),
-                        actor.clock_handle(),
-                        worker_pcm.clone(),
-                    )?);
-                }
-                let mut dj = DjHandle::start(&options)?;
+                // The supervisor owns every PCM device. It opens nothing
+                // until `serve` has read the policy.
+                let output = crate::audio_sched::OutputControl::new();
+                let policy = crate::device_supervisor::PolicySlot::new();
+                let clock_for_inputs = actor.clock_handle();
+                let input_pcm = worker_pcm.clone();
+                let open_input: crate::device_supervisor::InputOpener = Box::new(move |endpoint, address| {
+                    crate::pcm_in::spawn_music_input(address.to_string(), endpoint.cpal_id(), clock_for_inputs.clone(), input_pcm.clone())
+                        .map(|handle| Box::new(handle) as Box<dyn crate::device_supervisor::InputWorker>)
+                });
+                let supervisor = crate::device_supervisor::DeviceSupervisor::new(
+                    policy.clone(), worker_pcm.clone(), options.audio.then(|| output.clone()), open_input, worker_devices,
+                );
+                let supervisor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let supervisor_join = crate::device_supervisor::spawn(supervisor, supervisor_stop.clone())?;
+                let stop_supervisor = move || {
+                    supervisor_stop.store(true, Ordering::Relaxed);
+                    if supervisor_join.join().is_err() { tracing::error!("device supervisor panicked"); }
+                };
+                let mut dj = match DjHandle::start(&options, output) {
+                    Ok(dj) => dj,
+                    Err(e) => { stop_supervisor(); return Err(e); }
+                };
                 let ear = if options.midi { Some(Observer::start(crate::midi_in::spawn_capture_thread(options.rt_priority, actor.clock_handle())?, context.is_some())?) } else { None };
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
                 dj.ctl_tx.send(DjCtl::ActorReady { handle: actor.clone(), ssh_config: ssh, generation: 0 })
                     .map_err(|e| e.to_string())?;
                 let _ = ready_tx.send(Ok((dj.pulse_rx.clone(), ear.as_ref().map(|ear| ear.shared.clone()))));
-                let result = rt.block_on(serve(&actor, context, ear, &mut dj, stop_rx, &options));
+                let result = rt.block_on(serve(&actor, context, ear, &mut dj, stop_rx, &options, &policy));
                 actor.midi_exchange().clear();
-                for input in &mut pcm_inputs {
-                    input.shutdown();
-                }
+                stop_supervisor();
                 let stopped = dj.shutdown();
                 result.and(stopped)
             })();
@@ -111,7 +153,7 @@ impl Engine {
             result
         }).map_err(|e| e.to_string())?;
         let (pulses, observation) = ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { stop, join: Some(join), pulses, observation, pcm, clock })
+        Ok(Self { stop, join: Some(join), pulses, observation, pcm, devices, clock })
     }
 
     pub fn is_finished(&self) -> bool {
@@ -203,7 +245,42 @@ async fn fetch_profiles(actor: &ActorHandle) -> Result<Vec<DeviceMatch>, String>
     Ok(profiles)
 }
 
-async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Observer>, dj: &mut DjHandle, mut stop: watch::Receiver<bool>, options: &Options) -> Result<(), String> {
+/// Where `audio.toml` is read from, most specific first: this host's client
+/// layer, then the shared default. The first readable, non-empty file wins.
+fn policy_paths(options: &Options) -> Vec<String> {
+    let mut layers: Vec<Option<String>> = Vec::new();
+    if let Some(client) = &options.config_client { layers.push(Some(client.clone())); }
+    let host = sink_host();
+    if !host.is_empty() && options.config_client.as_deref() != Some(host.as_str()) { layers.push(Some(host)); }
+    layers.push(None);
+    layers.iter().map(|client| kaijutsu_types::paths::client_config_path(client.as_deref(), crate::devices::POLICY_FILE)).collect()
+}
+
+/// Read the device policy. A layer the kernel answers with an error is
+/// treated as absent; a transport failure keeps the policy in force.
+async fn refresh_policy(actor: &ActorHandle, options: &Options, slot: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
+    use crate::device_supervisor::PolicySource;
+    for path in policy_paths(options) {
+        match actor.get_config(path.clone()).await {
+            Ok(body) if !body.trim().is_empty() => {
+                match crate::devices::DevicePolicy::parse(&body) {
+                    Ok(policy) => slot.set(options.pin(policy), PolicySource::Config(path)),
+                    Err(e) => {
+                        tracing::warn!("{path}: {e}; keeping the device policy in force");
+                        slot.refuse(format!("{path}: {e}"));
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) | Err(kaijutsu_client::CallError::Rpc(_) | kaijutsu_client::CallError::Vfs { .. }) => {}
+            Err(e) => return Err(format!("device policy unavailable: {e}")),
+        }
+    }
+    slot.set(options.pin(crate::devices::DevicePolicy::default()), PolicySource::Default);
+    Ok(())
+}
+
+async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Observer>, dj: &mut DjHandle, mut stop: watch::Receiver<bool>, options: &Options, policy: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
     let midi = options.midi;
     let routes = Arc::new(RwLock::new(BTreeMap::new()));
     let _exchange = if midi {
@@ -297,6 +374,7 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
             }
             if last_metronome_fetch.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true) {
                 last_metronome_fetch = Some(std::time::Instant::now());
+                refresh_policy(actor, options, policy).await?;
                 let mut loaded = false;
                 let layers = options.config_client.as_deref().map(Some).into_iter().chain(std::iter::once(None));
                 for client in layers {

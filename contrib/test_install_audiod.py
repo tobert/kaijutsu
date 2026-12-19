@@ -106,20 +106,20 @@ class InstallerTests(unittest.TestCase):
             unit = root / "config/systemd/user" / installer.UNIT
             return (unit.read_text() if unit.exists() else None), code
 
-    def test_music_input_is_repeatable_and_quoted(self):
-        ids = ["alsa:plughw:CARD=6,DEV=0", "Mic A"]
-        unit, code = self.run_main(["--no-midi", "--music-input", ids[0], "--music-input", ids[1]])
+    def test_music_input_pins_are_repeatable_and_quoted(self):
+        patterns = ["bluebox", "Mic A"]
+        unit, code = self.run_main(["--no-midi", "--music-input", patterns[0], "--music-input", patterns[1]])
         self.assertIsNone(code)
-        self.assertIn('"--music-input" "alsa:plughw:CARD=6,DEV=0" "--music-input" "Mic A"', unit)
+        self.assertIn('"--music-input" "bluebox" "--music-input" "Mic A"', unit)
 
-    def test_pcm_input_only_daemon_needs_a_music_input(self):
-        unit, code = self.run_main(["--no-audio", "--no-midi", "--music-input", "alsa:x"])
-        self.assertIsNone(code)
-        self.assertIn('"--no-audio" "--no-midi" "--music-input" "alsa:x"', unit)
+    def test_an_input_only_daemon_follows_the_device_policy(self):
         unit, code = self.run_main(["--no-audio", "--no-midi"])
+        self.assertIsNone(code)
+        self.assertIn('"--no-audio" "--no-midi"', unit)
+        self.assertNotIn("--music-input", unit)
+        unit, code = self.run_main(["--no-audio", "--output", "bluebox"])
         self.assertEqual(code, 2)
         self.assertIsNone(unit)
-
 
 if __name__ == "__main__":
     unittest.main()

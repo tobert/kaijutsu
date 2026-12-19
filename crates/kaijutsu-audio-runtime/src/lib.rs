@@ -1,6 +1,8 @@
 //! Hardware I/O and musical scheduling, independent of any user interface.
 
 mod audio_sched;
+pub mod devices;
+mod device_supervisor;
 pub mod dj;
 mod inventory_report;
 mod log_gate;
@@ -20,8 +22,6 @@ mod pcm_in;
 
 pub use runtime::{Engine, Options};
 pub use takes::CaptureControl;
-pub use audio_sched::output_names;
-pub use pcm_in::list_music_inputs;
 
 #[cfg(test)]
 mod tests {
@@ -31,5 +31,6 @@ mod tests {
         assert!(options.audio);
         assert_eq!(options.rt_priority, 0);
         assert!(options.music_inputs.is_empty());
+        assert!(options.pcm_inputs, "inputs follow the device policy by default");
     }
 }
