@@ -2383,9 +2383,7 @@ impl KjDispatcher {
             if let Some(what) = &what {
                 return refuse(format!("{what}, and only the console or a person may {verb} it"));
             }
-            if row.performer == Some(caller.inv.actor_id)
-                || (self.context_authority_is_lenient() && caller.inv.context_id == Some(target_id))
-            {
+            if row.performer == Some(caller.inv.actor_id) {
                 return refuse(format!(
                     "{name} is this context or one its performer plays, and no performer may {verb} its own context. \
                      To have it done, ask the console: `kj drift push console '<request>'`"
@@ -3253,7 +3251,9 @@ pub(crate) mod tests {
                 [amy.as_bytes().as_slice()],
             ).unwrap();
         }
-        let lead_caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new()));
+        // The test is the egress authority a senpai holder has, not a loadout: the
+        // holder performs nothing here, so the control plane runs the verb for it.
+        let lead_caller = crate::kj::KjCaller { privileged: true, ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new())) };
         let assign = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &lead_caller).await;
         assert!(assign.is_ok(), "{}", assign.message());
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
@@ -4737,7 +4737,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d
             .dispatch(&[s("context"), s("hydrate"), s("--window"), s("5")], &c)
@@ -4762,7 +4762,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("hydra2"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let r = d.dispatch(&[s("context"), s("hydrate")], &c).await;
         assert!(!r.is_ok(), "bare hydrate must error (no --window, no --clear)");
         assert!(r.message().contains("--window"), "got: {}", r.message());
@@ -4792,7 +4792,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d
             .dispatch(&[s("context"), s("hydrate"), s("--window"), s("0")], &c)
@@ -4829,7 +4829,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         // Parseable BlockId, but never inserted into this context.
         let phantom = kaijutsu_types::BlockId::new(ctx, PrincipalId::new(), 9999).to_key();
@@ -4909,7 +4909,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("oldname"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(&[s("context"), s("rename"), s("newname")], &c)
             .await;
@@ -4938,7 +4938,7 @@ pub(crate) mod tests {
         let home = register_context(&d, Some("home"), None, principal);
         let _other = register_context(&d, Some("scratchpad"), None, principal);
 
-        let c = caller_with_context(home);
+        let c = performer_caller(&d, home);
         let result = d
             .dispatch(
                 &[s("context"), s("rename"), s("workbench"), s("--context"), s("scratchpad")],
@@ -4962,7 +4962,7 @@ pub(crate) mod tests {
         let a = register_context(&d, Some("alpha"), None, principal);
         let _b = register_context(&d, Some("beta"), None, principal);
 
-        let c = caller_with_context(a);
+        let c = performer_caller(&d, a);
         let result = d
             .dispatch(&[s("context"), s("rename"), s("beta")], &c)
             .await;
@@ -5114,7 +5114,7 @@ pub(crate) mod tests {
         let ctx = register_context(&d, Some("risingstar"), None, principal);
         let steward = register_context(&d, Some("steward"), None, principal);
 
-        let c = caller_with_context(steward);
+        let c = performer_caller(&d, steward);
         let result = d
             .dispatch(&[s("context"), s("promote"), s("risingstar")], &c)
             .await;
@@ -5146,7 +5146,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("falling"), None, principal);
         let steward = register_context(&d, Some("steward"), None, principal);
-        let mut c = caller_with_context(steward);
+        let mut c = performer_caller(&d, steward);
 
         d.dispatch(&[s("context"), s("promote"), s("falling")], &c)
             .await;
@@ -5875,7 +5875,7 @@ pub(crate) mod tests {
     async fn context_promote_surfaces_the_ring_full_error() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
-        let c = caller_with_context(register_context(&d, Some("steward"), None, principal));
+        let c = performer_caller(&d, register_context(&d, Some("steward"), None, principal));
 
         for i in 0..10 {
             register_context(&d, Some(&format!("seat-{i}")), None, principal);
@@ -6070,7 +6070,7 @@ pub(crate) mod tests {
         let ctx = register_context(&d, Some("target"), None, principal);
         mount_scratch_work(&d).await;
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--cwd"), s("/scratch/work")],
@@ -6111,7 +6111,7 @@ pub(crate) mod tests {
         let d = wired_dispatcher().await;
         let ctx = register_context(&d, Some("target"), None, PrincipalId::new());
         mount_scratch_work(&d).await;
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         for path in ["/scratch/missing", "/scratch/file", "scratch/work"] {
             let result = d.dispatch(&[s("context"), s("set"), s("."), s("--cwd"), s(path)], &c).await;
             assert!(!result.is_ok(), "set --cwd {path} must refuse: {}", result.message());
@@ -6226,7 +6226,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[
@@ -6262,7 +6262,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("FIRST=1"), s("--env"), s("SECOND=2")],
@@ -6291,7 +6291,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("NOEQUALS")],
@@ -6322,7 +6322,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("1BAD=x")],
@@ -6358,7 +6358,7 @@ pub(crate) mod tests {
             db.set_context_env(ctx, "FOO", "bar").unwrap();
         }
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("unset"), s("."), s("--env"), s("FOO")],
@@ -6887,14 +6887,14 @@ pub(crate) mod tests {
             .unwrap();
         d.kernel_db().lock().seed_test_slots(principal, "mock", "mock-model", &["model"]).unwrap();
 
-        let result = d.dispatch(&[s("context"), s("info")], &caller_with_context(early)).await;
+        let result = d.dispatch(&[s("context"), s("info")], &performer_caller(&d, early)).await;
         let KjResult::Ok { data: Some(v), .. } = &result else { panic!("{result:?}") };
         let line = v["model_absent"].as_str().expect("a reason");
         assert!(line.contains("early-ctx") && line.contains("made before"), "{line}");
         assert!(line.contains("`kj context rotate 'early-ctx'`"), "{line}");
         assert!(!line.contains("kj character model set"), "the character has a model: {line}");
 
-        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &caller_with_context(early)).await;
+        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &performer_caller(&d, early)).await;
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("made before"), "{msg}");
@@ -6928,7 +6928,7 @@ pub(crate) mod tests {
             ).unwrap();
             db.get_character(principal).unwrap().unwrap().name
         };
-        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &caller_with_context(source)).await;
+        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &performer_caller(&d, source)).await;
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("has no max_tokens"), "{msg}");

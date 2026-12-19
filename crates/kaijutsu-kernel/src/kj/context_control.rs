@@ -240,7 +240,7 @@ mod tests {
     async fn run(d: &crate::kj::KjDispatcher, ctx: kaijutsu_types::ContextId, args: &[&str]) -> crate::kj::KjResult {
         let mut argv = vec![s("context"), s("control")];
         argv.extend(args.iter().map(|a| s(a)));
-        d.dispatch(&argv, &caller_with_context(ctx)).await
+        d.dispatch(&argv, &performer_caller(d, ctx)).await
     }
 
     #[tokio::test]
@@ -323,7 +323,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("ctl-info"), None, PrincipalId::new());
         run(&d, ctx, &["add", &id('a'), "--op", "ablate", "--strength", "1"]).await;
-        let info = d.dispatch(&[s("context"), s("info")], &caller_with_context(ctx)).await;
+        let info = d.dispatch(&[s("context"), s("info")], &performer_caller(&d, ctx)).await;
         assert!(info.is_ok(), "{}", info.message());
         assert!(info.message().contains("Control:") && info.message().contains(&id('a')), "{}", info.message());
         let crate::kj::KjResult::Ok { data: Some(data), .. } = &info else { panic!("{info:?}") };

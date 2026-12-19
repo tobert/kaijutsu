@@ -1321,7 +1321,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("branch")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
         assert!(
@@ -1379,7 +1379,7 @@ mod tests {
         let drop_id = insert_text(&d, source, principal, "DROPME");
         insert_text(&d, source, principal, "keep2");
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[s("fork"), s("--name"), s("repaired"), s("--exclude"), s(&drop_id.to_key())],
@@ -1489,7 +1489,7 @@ mod tests {
         insert_snapshot(&d, source, image);
         insert_text(&d, source, model, "the file is all Bs");
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("lean"), s("--drop"), s("images,tool_results,thinking")], &c)
             .await;
@@ -1533,7 +1533,7 @@ mod tests {
 
         // The child reads the original back with the command its stub names.
         let read = d
-            .dispatch(&[s("block"), s("read"), s(&big_result.to_key()), s("--no-line-numbers")], &caller_with_context(child))
+            .dispatch(&[s("block"), s("read"), s(&big_result.to_key()), s("--no-line-numbers")], &performer_caller(&d, child))
             .await;
         assert!(read.is_ok() && read.message().contains(&stdout), "the child reads the original: {}", read.message());
 
@@ -1571,7 +1571,7 @@ mod tests {
         insert_snapshot(&d, source, thinking(500, "LATE THOUGHT"));
         insert_tool_pair(&d, source, model, "shell", "ok", Some("ok"));
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("lean"), s("--drop"), s("thinking")], &c).await;
         assert!(result.is_ok(), "{}", result.message());
         let child = d.kernel_db().lock().find_context_by_label("lean").unwrap().unwrap().context_id;
@@ -1608,7 +1608,7 @@ mod tests {
         let (_, shot) = insert_tool_pair(&d, source, model, "screenshot", &big, None);
         let (_, shell) = insert_tool_pair(&d, source, model, "shell", &big, None);
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("lean"), s("--drop"), s("mcp:shots")], &c).await;
         assert!(result.is_ok(), "fork --drop failed: {}", result.message());
         let child = d.kernel_db().lock().find_context_by_label("lean").unwrap().unwrap().context_id;
@@ -1649,7 +1649,7 @@ mod tests {
         insert_text(&d, source, principal, "real");
         let phantom = kaijutsu_types::BlockId::new(source, PrincipalId::new(), 9999).to_key();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--exclude"), s(&phantom)], &c)
             .await;
@@ -1730,7 +1730,7 @@ mod tests {
             loaded_set(&d.block_store().block_snapshots(ctx).unwrap()).iter()
                 .map(|(i, t)| format!("{}:{t}", i.as_str())).collect()
         };
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
 
         let r = d.dispatch(&[s("fork"), s("--name"), s("born"), s("--preset"), s("spawn")], &c).await;
         assert!(r.is_ok(), "{}", r.message());
@@ -1750,7 +1750,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("born"), s("--preset"), s("spawn")], &c)
             .await;
@@ -1776,7 +1776,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("whole"), s("--preset"), s("full")], &c)
             .await;
@@ -1797,7 +1797,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("head"), s("--include"), s("0:2")], &c)
             .await;
@@ -1853,7 +1853,7 @@ mod tests {
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
         let call = d.block_store().insert_tool_call(source, None, None, "shell", serde_json::json!({}), None).unwrap();
         d.block_store().arm_accept_fault(1);
-        let result = d.dispatch(&[s("fork"), s("--name"), s("failed-child")], &caller_with_context(source)).await;
+        let result = d.dispatch(&[s("fork"), s("--name"), s("failed-child")], &performer_caller(&d, source)).await;
         assert!(!result.is_ok());
         assert!(result.message().contains("could not close interrupted work"), "{}", result.message());
         assert!(result.message().contains("injected acceptance refusal"), "{}", result.message());
@@ -1877,7 +1877,7 @@ mod tests {
             .unwrap();
         d.block_store().set_status(source, &call_id, Status::Waiting).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -1931,7 +1931,7 @@ mod tests {
         let pc = ordered_contents(&d, source);
         assert_eq!(pc.len(), 7, "source ordering: {pc:?}");
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("paired"), s("--include"), s("0:3")], &c)
             .await;
@@ -1988,7 +1988,7 @@ mod tests {
         insert_role_text(&d, source, principal, Role::Model, "m1");
         assert_eq!(ordered_contents(&d, source).len(), 4);
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("midsnap"), s("--include"), s("3:4")], &c)
             .await;
@@ -2024,7 +2024,7 @@ mod tests {
         insert_role_text(&d, source, principal, Role::Model, "m1");
         assert_eq!(ordered_contents(&d, source).len(), 4);
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("aligned"), s("--include"), s("2:4")], &c)
             .await;
@@ -2051,7 +2051,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("notched"), s("--exclude"), s("1:4")], &c)
             .await;
@@ -2075,7 +2075,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, _pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[s("fork"), s("--include"), s("0:3"), s("--exclude"), s("1:2")],
@@ -2103,7 +2103,7 @@ mod tests {
         // must contradict the include.
         let key2 = d.block_store().block_snapshots(source).unwrap()[2].id.to_key();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[s("fork"), s("--include"), s("0:4"), s("--exclude"), s(&key2)],
@@ -2127,7 +2127,7 @@ mod tests {
         let (source, pc) = source_with_five(&d, principal).await;
         let key4 = d.block_store().block_snapshots(source).unwrap()[4].id.to_key();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[s("fork"), s("--name"), s("ok"), s("--include"), s("0:3"), s("--exclude"), s(&key4)],
@@ -2151,7 +2151,7 @@ mod tests {
         let principal = PrincipalId::new();
         let (source, _pc) = source_with_five(&d, principal).await;
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--preset"), s("window")], &c)
             .await;
@@ -2177,7 +2177,7 @@ mod tests {
         let marker = d.block_store().block_snapshots(source).unwrap()[0].id;
         d.kernel_db().lock().set_hydration_policy(source, marker, 1).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("win"), s("--preset"), s("window")], &c)
             .await;
@@ -2213,7 +2213,7 @@ mod tests {
         let marker = d.block_store().block_snapshots(source).unwrap()[2].id;
         d.kernel_db().lock().set_hydration_policy(source, marker, 3).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("kid")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -2271,7 +2271,7 @@ mod tests {
             );
         }
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("kid")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -2324,7 +2324,7 @@ mod tests {
             "precondition: parent has no track attachment"
         );
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("plain-kid")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -2346,7 +2346,7 @@ mod tests {
         let marker = d.block_store().block_snapshots(source).unwrap()[0].id;
         d.kernel_db().lock().set_hydration_policy(source, marker, 2).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("born"), s("--preset"), s("spawn")], &c)
             .await;
@@ -2372,7 +2372,7 @@ mod tests {
         let marker = d.block_store().block_snapshots(source).unwrap()[1].id;
         d.kernel_db().lock().set_hydration_policy(source, marker, 2).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("win"), s("--preset"), s("window")], &c)
             .await;
@@ -2400,7 +2400,7 @@ mod tests {
         let marker = d.block_store().block_snapshots(source).unwrap()[0].id;
         d.kernel_db().lock().set_hydration_policy(source, marker, 2).unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("tailonly"), s("--include"), s("2:end")], &c)
             .await;
@@ -2423,7 +2423,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let (source, _pc) = source_with_five(&d, principal).await;
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let full = d.dispatch(&[s("fork"), s("--name"), s("whole")], &c).await;
         assert!(full.is_ok(), "{}", full.message());
         assert!(!full.message().contains("tokens"), "{}", full.message());
@@ -2442,7 +2442,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
         assert!(result.message().contains("forked to"));
@@ -2457,7 +2457,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[
@@ -2490,7 +2490,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
         let performer = PrincipalId::new();
-        let c = caller_with_context(source).with_actor(performer, None);
+        let c = performer_caller_as(&d, source, performer).with_actor(performer, None);
 
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("dir-fork-child")], &c)
@@ -2518,7 +2518,7 @@ mod tests {
             db.set_context_senpai(source, Some(top)).unwrap();
         }
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
 
         let result = d.dispatch(&[s("fork"), s("--name"), s("senpai-fork-child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
@@ -2544,7 +2544,7 @@ mod tests {
         d.block_store().create_document(root, crate::DocumentKind::Conversation, None).unwrap();
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
         for argv in [vec![s("fork"), s("--name"), s("root-fork")], vec![s("fork"), s("--compact"), s("--name"), s("root-compact")]] {
-            let result = d.dispatch(&argv, &caller_with_context(root)).await;
+            let result = d.dispatch(&argv, &performer_caller(&d, root)).await;
             assert!(!result.is_ok(), "{argv:?} forked a root console");
             assert!(result.message().contains("root console") && result.message().contains("kj context rotate"), "{}", result.message());
         }
@@ -2568,7 +2568,7 @@ mod tests {
         }
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
         setup_compact_source(&d, source, principal).await;
-        let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("senpai-compact-child")], &caller_with_context(source)).await;
+        let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("senpai-compact-child")], &performer_caller(&d, source)).await;
         assert!(result.is_ok(), "{}", result.message());
         let child = child_id(&d, "senpai-compact-child");
         let db = d.kernel_db().lock();
@@ -2587,7 +2587,7 @@ mod tests {
             .unwrap();
 
         let performer = PrincipalId::new();
-        let c = caller_with_context(source).with_actor(performer, None);
+        let c = performer_caller_as(&d, source, performer).with_actor(performer, None);
         assert_ne!(
             c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -2658,7 +2658,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[s("fork"), s("--compact"), s("--name"), s("compacted")],
@@ -2703,7 +2703,7 @@ mod tests {
             db.add_context_egress(source, "127.0.0.1").unwrap();
         }
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -2750,7 +2750,7 @@ mod tests {
             .unwrap();
         }
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(
                 &[
@@ -2784,7 +2784,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let before = d.kernel_db().lock().list_active_contexts().unwrap().len();
         for argv in [
             vec![s("fork"), s("--name"), s("lost"), s("--pwd"), s("/no/such/dir")],
@@ -2810,7 +2810,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut source_cwd_is_root = false;
         for (label, pwd, warned) in [
             ("named", Some("/"), true),
@@ -2857,7 +2857,7 @@ mod tests {
         d.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
             context_id: source, cwd: Some("/scratch/gone".into()), updated_at: 0,
         }).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let before = d.kernel_db().lock().list_active_contexts().unwrap().len();
         for argv in [
             vec![s("fork"), s("--name"), s("lost")],
@@ -2907,7 +2907,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         match &result {
             super::super::KjResult::Ok { data, message, .. } => {
@@ -2933,7 +2933,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--name"), s("child"), s("--switch")], &c)
             .await;
@@ -2954,7 +2954,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d
@@ -2997,7 +2997,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         c.cancel.cancel();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
@@ -3032,7 +3032,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("rc-fault-parent"), None, principal);
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
         d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
             AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
@@ -3059,7 +3059,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
@@ -3078,7 +3078,7 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d
@@ -3161,7 +3161,7 @@ mod tests {
             db.update_workspace(source, Some(ws_id)).unwrap();
         }
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
 
@@ -3189,7 +3189,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().update_performer(source, Some(character_id)).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
 
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
@@ -3228,7 +3228,7 @@ mod tests {
                 setup_compact_source(&d, source, principal).await;
             }
             argv.extend([s("--name"), s(name)]);
-            let result = d.dispatch(&argv, &caller_with_context(source)).await;
+            let result = d.dispatch(&argv, &performer_caller(&d, source)).await;
             assert!(result.is_ok(), "{name}: {}", result.message());
             let child = child_id(&d, name);
             let db = d.kernel_db().lock();
@@ -3257,7 +3257,8 @@ mod tests {
         d.block_store()
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
-        let c = caller_with_context(source);
+        // Nobody performs the source, so no caller performs it: the control plane forks it.
+        let c = crate::kj::KjCaller { privileged: true, ..caller_with_context(source) };
 
         let result = d.dispatch(&[s("fork"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "fork failed: {}", result.message());
@@ -3350,7 +3351,7 @@ mod tests {
             "bar 7 still fails", Status::Error, Some(1), None, Some(principal),
             Some("call-score".to_string())).unwrap();
         let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")],
-            &caller_with_context(source)).await;
+            &performer_caller(&d, source)).await;
         assert!(result.is_ok(), "{}", result.message());
         let child = d.kernel_db().lock().find_context_by_label("child").unwrap().unwrap();
         assert_eq!(child.performer, d.kernel_db().lock().get_context(source).unwrap().unwrap().performer, "the fork continues the source's performance");
@@ -3369,7 +3370,7 @@ mod tests {
         assert!(summary_position < request_position, "native recent evidence follows the handoff");
 
         let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("grandchild")],
-            &caller_with_context(child.context_id)).await;
+            &performer_caller(&d, child.context_id)).await;
         assert!(result.is_ok(), "{}", result.message());
         let child = d.kernel_db().lock().find_context_by_label("grandchild").unwrap().unwrap();
         let blocks = d.block_store().get(child.context_id).unwrap().doc.blocks_ordered();
@@ -3391,7 +3392,7 @@ mod tests {
         setup_compact_source(&d, source, principal).await;
         d.kernel().llm().write().await.register("mock", std::sync::Arc::new(
             Provider::Mock(MockClient::new("stale summary").with_delay(std::time::Duration::from_secs(1)))));
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let args = [s("fork"), s("--compact"), s("--name"), s("stale-child")];
         let (result, ()) = tokio::join!(d.dispatch(&args, &c), async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -3428,7 +3429,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d
@@ -3466,7 +3467,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("fork"), s("--compact")], &c).await;
@@ -3492,7 +3493,7 @@ mod tests {
         setup_compact_source(&d, source, requester).await;
 
         let performer = PrincipalId::new();
-        let c = caller_with_context(source).with_actor(performer, None);
+        let c = performer_caller_as(&d, source, performer).with_actor(performer, None);
         assert_ne!(
             c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
@@ -3549,7 +3550,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
 
         let result = d
             .dispatch(&[s("fork"), s("--compact"), s("--switch")], &c)
@@ -3585,7 +3586,7 @@ mod tests {
         // The pre-existing context that owns the label.
         let taken = register_context(&d, Some("taken"), None, principal);
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let before = d.kernel_db().lock().list_active_contexts().unwrap().len();
         let result = d
             .dispatch(&[s("fork"), s("--compact"), s("--name"), s("taken")], &c)
@@ -3620,7 +3621,7 @@ mod tests {
         insert_text(&d, source, principal, "some content"); // non-empty source
         register_context(&d, Some("taken"), None, principal);
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d
             .dispatch(&[s("fork"), s("--compact"), s("--name"), s("taken")], &c)
             .await;
@@ -3668,7 +3669,7 @@ mod tests {
             reg.register("distillbackend", Arc::new(Provider::Mock(MockClient::new("DISTILL-ANSWER"))));
         }
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &c).await;
         assert!(result.is_ok(), "compact fork failed: {}", result.message());
 
@@ -3694,7 +3695,7 @@ mod tests {
         d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(MockClient::new("MUST-NOT-RUN"))));
 
         let before = d.kernel_db().lock().list_active_contexts().unwrap().len();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &c).await;
         assert!(!result.is_ok(), "a compact fork with no distill slot must refuse");
         let msg = result.message();
@@ -3735,7 +3736,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         assert_ne!(
             c.inv.principal_id,
             d.block_store().principal_id(),
@@ -3769,7 +3770,7 @@ mod tests {
             .create_document(source, crate::DocumentKind::Conversation, None)
             .unwrap();
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         assert_ne!(
             c.inv.principal_id,
             d.block_store().principal_id(),
@@ -3818,7 +3819,7 @@ mod tests {
             Arc::new(Provider::Mock(MockClient::new("DISTILL-SEED"))),
         );
 
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         assert_ne!(
             c.inv.principal_id,
             d.block_store().principal_id(),

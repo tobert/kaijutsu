@@ -380,12 +380,6 @@ pub struct KjDispatcher {
     /// lifecycle, which no database lock can.
     session_attach: tokio::sync::Mutex<()>,
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
-    /// Unit tests build callers that only name a context. They run with the
-    /// loadout of any context open to any caller, which is not what a
-    /// connection gets; a test of the rule itself turns this off with
-    /// [`KjDispatcher::enforce_context_authority_for_test`].
-    #[cfg(test)]
-    lenient_context_authority: std::sync::atomic::AtomicBool,
 }
 
 impl KjDispatcher {
@@ -485,29 +479,7 @@ impl KjDispatcher {
                 ping::DEFAULT_PING_RATE_LIMIT,
                 ping::DEFAULT_PING_RATE_WINDOW_MS,
             )),
-            #[cfg(test)]
-            lenient_context_authority: std::sync::atomic::AtomicBool::new(true),
         }
-    }
-
-    /// Whether this dispatcher is a unit-test one that skips the rule; always
-    /// false outside tests.
-    pub(crate) fn context_authority_is_lenient(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.lenient_context_authority.load(std::sync::atomic::Ordering::Relaxed)
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
-    /// Hold callers to the rule that only a context's performer or its
-    /// verified owner spends its loadout, which unit-test callers skip.
-    #[cfg(test)]
-    pub(crate) fn enforce_context_authority_for_test(&self) {
-        self.lenient_context_authority.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sliding-window rate limiter for `open` boards.
@@ -924,9 +896,6 @@ impl KjDispatcher {
     /// `ctx`, or `ctx`'s live lineage root is the caller's principal on a
     /// session whose key is a verified `user` key. A read that fails reads as no.
     pub(crate) fn holds_context_authority(&self, caller: &KjCaller, ctx: ContextId) -> bool {
-        if self.context_authority_is_lenient() {
-            return true;
-        }
         match self.kernel_db().lock().get_context(ctx) {
             Ok(Some(row)) if row.performer == Some(caller.inv.actor_id) => return true,
             Ok(Some(_)) => {}
@@ -1791,6 +1760,48 @@ pub(crate) mod test_helpers {
         KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(context_id), kaijutsu_types::SessionId::new()).with_actor(principal_id, Some(test_reviewer_principal())))
     }
 
+    /// A non-privileged caller whose actor performs `context`, so the context's
+    /// loadout is its own to spend. A context with no performer gets a fresh one;
+    /// the caller is that performer, as [`caller_with_context`] makes its
+    /// requester its actor.
+    pub fn performer_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
+        let existing = dispatcher.kernel_db().lock().get_context(context).unwrap().map(|row| row.performer);
+        match existing {
+            Some(Some(performer)) => as_performer(caller_with_context(context), performer),
+            Some(None) => {
+                let performer = PrincipalId::new();
+                perform(dispatcher, context, performer);
+                as_performer(caller_with_context(context), performer)
+            }
+            None => caller_with_context(context),
+        }
+    }
+
+    /// Like [`performer_caller`], with `performer` as the character that performs
+    /// `context`, for tests that need to know the performer's identity.
+    pub fn performer_caller_as(dispatcher: &KjDispatcher, context: ContextId, performer: PrincipalId) -> KjCaller {
+        perform(dispatcher, context, performer);
+        let mut caller = caller_with_context(context);
+        caller.inv.actor_id = performer;
+        caller
+    }
+
+    /// Make `performer` perform `context`, keeping a senpai it was given since it
+    /// was registered: the fixture writes the performance under the registered intent.
+    fn perform(dispatcher: &KjDispatcher, context: ContextId, performer: PrincipalId) {
+        let db = dispatcher.kernel_db().lock();
+        if let Some(senpai) = db.get_context(context).unwrap().and_then(|row| row.senpai_ctx) {
+            db.note_senpai_intent(context, Some(senpai)).unwrap();
+        }
+        db.update_performer(context, Some(performer)).unwrap();
+    }
+
+    fn as_performer(mut caller: KjCaller, performer: PrincipalId) -> KjCaller {
+        caller.inv.principal_id = performer;
+        caller.inv.actor_id = performer;
+        caller
+    }
+
     /// A normal gate caller whose context exists under `amy`'s root context,
     /// so its asks resolve `amy` as reviewer through the walk.
     pub fn registered_caller(dispatcher: &KjDispatcher) -> KjCaller {
@@ -2156,7 +2167,7 @@ mod require_cap_outcome_tests {
             .poison_context_binding_detail_table_for_test()
             .expect("poison the binding detail table");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("authorization unavailable"),
             "a DB read failure should say so: {msg}"
@@ -2182,7 +2193,7 @@ mod require_cap_outcome_tests {
             .delete_context_binding(ctx)
             .expect("delete the binding row");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(msg.contains("no loadout"), "should name the state: {msg}");
         assert!(
             msg.contains("'operator' capability"),
@@ -2213,7 +2224,7 @@ mod require_cap_outcome_tests {
             .upsert_context_binding(ctx, &ContextToolBinding::new())
             .expect("write an empty binding");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("empty loadout") && msg.contains("kj context rebind"),
             "an empty loadout is the same outcome as none: {msg}"
@@ -2234,7 +2245,7 @@ mod require_cap_outcome_tests {
             .upsert_context_binding(ctx, &binding)
             .expect("write a narrow binding");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("lacks the 'operator' capability"),
             "should still name the missing capability: {msg}"
@@ -2256,7 +2267,7 @@ mod require_cap_outcome_tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("granted"), None, PrincipalId::new());
         assert!(
-            d.require_cap(&caller_with_context(ctx), Capability::Operator, "test")
+            d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test")
                 .is_ok(),
             "register_context grants operator"
         );
@@ -2497,7 +2508,7 @@ mod house_verb_tests {
     fn caller_bound(d: &KjDispatcher, label: &str, binding: &ContextToolBinding) -> KjCaller {
         let ctx = register_context(d, Some(label), None, PrincipalId::new());
         d.kernel_db().lock().upsert_context_binding(ctx, binding).unwrap();
-        caller_with_context(ctx)
+        performer_caller(d, ctx)
     }
 
     fn house_binding() -> ContextToolBinding {

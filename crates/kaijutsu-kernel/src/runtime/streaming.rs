@@ -136,6 +136,7 @@ mod tests {
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("streaming-owner"), None, requester);
         kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
         let performer = crate::kj::test_helpers::root_character(&dispatcher);
+        dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
         (dispatcher, ShellIdentity { requester, performer, reviewer: None,
             context, session: kaijutsu_types::SessionId::new() })
     }
