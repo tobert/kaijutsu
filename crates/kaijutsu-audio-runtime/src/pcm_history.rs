@@ -229,6 +229,10 @@ pub struct PcmHistoryLimits {
     pub artifact_bytes: usize,
 }
 
+/// How far past the read head a window's end may ask: the head lags capture
+/// by up to a period plus the drain interval.
+pub(crate) const WINDOW_END_SLACK: Duration = Duration::from_millis(500);
+
 /// Bytes a second of the busiest stream budgeted for: 48 kHz, stereo, f32.
 const BUDGET_BYTES_PER_SECOND: usize = 48_000 * 2 * 4;
 
@@ -735,6 +739,36 @@ impl PcmHistoryStore {
         seconds: f64,
         now: Instant,
     ) -> Result<PcmSnapshot, String> {
+        self.keep_window(address, generation, seconds, None, now)
+    }
+
+    /// Keep the frames captured in `[start, end)` on the local clock, counted
+    /// back from the read head at the source's fitted rate. An end up to
+    /// [`WINDOW_END_SLACK`] after the head (the head lags capture by about a
+    /// period) is taken as the head.
+    pub fn keep_between(
+        &mut self,
+        address: &str,
+        generation: Uuid,
+        start: Instant,
+        end: Instant,
+        now: Instant,
+    ) -> Result<PcmSnapshot, String> {
+        if end <= start {
+            return Err("PCM window must end after it starts".into());
+        }
+        let seconds = end.duration_since(start).as_secs_f64();
+        self.keep_window(address, generation, seconds, Some(end), now)
+    }
+
+    fn keep_window(
+        &mut self,
+        address: &str,
+        generation: Uuid,
+        seconds: f64,
+        end: Option<Instant>,
+        now: Instant,
+    ) -> Result<PcmSnapshot, String> {
         if !seconds.is_finite() || seconds <= 0.0 {
             return Err("PCM window seconds must be greater than zero".into());
         }
@@ -799,7 +833,23 @@ impl PcmHistoryStore {
                 self.limits.artifact_bytes, source.format.sample_rate
             ));
         }
-        let end_frame = head.frame;
+        let end_frame = match end {
+            None => head.frame,
+            Some(end) if end >= head.at => {
+                if end.duration_since(head.at) > WINDOW_END_SLACK {
+                    return Err("PCM window ends after the latest captured audio".into());
+                }
+                head.frame
+            }
+            Some(end) => {
+                let back = head.at.duration_since(end).as_secs_f64();
+                let rate = f64::from(source.format.sample_rate)
+                    * (1.0 + source.clock.as_ref().map_or(0, CaptureClock::drift_ppb) as f64 / 1e9);
+                head.frame
+                    .checked_sub((back * rate).round() as u64)
+                    .ok_or("PCM window ends before the captured stream")?
+            }
+        };
         let start_frame = end_frame
             .checked_sub(frames)
             .ok_or("PCM window starts before the captured stream")?;
@@ -819,7 +869,7 @@ impl PcmHistoryStore {
         // own map runs at the nominal rate from its segment's first block.
         let drift_ppb = source.clock.as_ref().map_or(0, CaptureClock::drift_ppb);
         if let Some(head_epoch_ns) = source.head_epoch_ns {
-            window.time_map = kaijutsu_audio::PcmTimeMap::new(source.format.sample_rate, end_frame, head_epoch_ns)
+            window.time_map = kaijutsu_audio::PcmTimeMap::new(source.format.sample_rate, head.frame, head_epoch_ns)
                 .and_then(|map| map.with_drift_ppb(drift_ppb))
                 .map_err(|error| error.to_string())?
                 .rebase(start_frame);
@@ -1147,6 +1197,42 @@ mod tests {
             .keep("pcm:music", new, 0.001, now + Duration::from_millis(500))
             .unwrap_err()
             .contains("read head"));
+    }
+
+    #[test]
+    fn keep_between_takes_a_past_window_counted_back_from_the_head() {
+        let rate = 8_000u32;
+        let mut store = PcmHistoryStore::new(PcmHistoryLimits::for_retention(Duration::from_secs(60))).unwrap();
+        let base = Instant::now() - Duration::from_secs(13);
+        let generation = store.watch_started("pcm:music", format(rate), base).unwrap();
+        // One impulse a second, 100 frames in, sized by the second it marks.
+        let total = 12u64;
+        let mut frame = 0u64;
+        while frame < total * u64::from(rate) {
+            let mut samples = vec![0.0f32; 400];
+            for second in 0..total {
+                let impulse = second * u64::from(rate) + 100;
+                if impulse >= frame && impulse < frame + 400 {
+                    samples[(impulse - frame) as usize] = (second + 1) as f32 / 16.0;
+                }
+            }
+            let observed = base + Duration::from_nanos((frame as u128 * 1_000_000_000 / u128::from(rate)) as u64);
+            store.ingest_block("pcm:music", frame, 1_000_000_000 + frame * 1_000_000_000 / u64::from(rate), observed, PcmSamples::F32(samples)).unwrap();
+            frame += 400;
+        }
+        let head = store.head("pcm:music").unwrap();
+        // Seconds 7 and 8 of the stream: 5 s to 3 s before the head.
+        let snapshot = store.keep_between("pcm:music", generation, head.at - Duration::from_secs(5), head.at - Duration::from_secs(3), head.at).unwrap();
+        assert_eq!(snapshot.window.frames(), 2 * u64::from(rate));
+        let PcmSamples::F32(samples) = &snapshot.window.samples else { panic!("f32 window") };
+        let impulses: Vec<(usize, f32)> = samples.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(i, v)| (i, *v)).collect();
+        assert_eq!(impulses, [(100, 8.0 / 16.0), (8_100, 9.0 / 16.0)], "the window holds seconds 7 and 8");
+        // An end just past the head is the head; far past it is refused.
+        assert!(store.keep_between("pcm:music", generation, head.at - Duration::from_secs(1), head.at + Duration::from_millis(100), head.at).is_ok());
+        assert!(store.keep_between("pcm:music", generation, head.at - Duration::from_secs(1), head.at + Duration::from_secs(2), head.at)
+            .unwrap_err().contains("after the latest"));
+        // Before the retained stream: refused, not padded.
+        assert!(store.keep_between("pcm:music", generation, head.at - Duration::from_secs(30), head.at - Duration::from_secs(20), head.at).is_err());
     }
 
     #[test]

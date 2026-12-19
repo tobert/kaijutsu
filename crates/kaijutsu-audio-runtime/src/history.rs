@@ -207,12 +207,25 @@ impl HistoryStore {
         if !seconds.is_finite() || seconds <= 0.0 || seconds > self.limits.retention.as_secs_f64() {
             return Err(format!("MIDI window seconds must be greater than zero and at most {}", self.limits.retention.as_secs_f64()));
         }
+        let start = now.checked_sub(Duration::from_secs_f64(seconds)).ok_or("MIDI window starts before local time")?;
+        self.keep_between(address, generation, start, now, now)
+    }
+
+    /// Keep the events received in `[start, end)` on the local clock. `now`
+    /// is the read head: the window may not end after it.
+    pub fn keep_between(&mut self, address: &str, generation: Uuid, start: Instant, end: Instant, now: Instant) -> Result<HistoryWindow, String> {
+        if end <= start { return Err("MIDI window must end after it starts".into()); }
+        if end > now { return Err("MIDI window ends after the latest received MIDI".into()); }
+        let seconds = end.duration_since(start).as_secs_f64();
+        if seconds > self.limits.retention.as_secs_f64() {
+            return Err(format!("MIDI window of {seconds:.1}s is longer than the {}s retained", self.limits.retention.as_secs()));
+        }
         self.prune(now);
         let source = self.sources.get(address).ok_or("unknown MIDI history source")?;
         if source.generation != generation { return Err("MIDI history generation changed; inspect inventory again".into()); }
         if !source.listening { return Err("MIDI history source stopped; relative live windows are unavailable".into()); }
-        let start = now.checked_sub(Duration::from_secs_f64(seconds)).ok_or("MIDI window starts before local time")?;
         if start < source.coverage_start { return Err("MIDI window has incomplete coverage: expired, not yet watched, or input loss".into()); }
+        let now = end;
         let selected: Vec<_> = source.events.iter().filter(|e| e.at >= start && e.at < now).collect();
         let bytes: usize = selected.iter().map(|e| e.bytes).sum();
         if bytes > self.limits.keep_bytes { return Err("MIDI snapshot byte limit exceeded".into()); }
@@ -274,6 +287,23 @@ mod tests {
         let generation = store.inventory(now)[0].generation;
         store.mark_loss(now + Duration::from_secs(1));
         assert!(store.keep("24:0", generation, 1.0, now + Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn keep_between_takes_events_in_a_past_window() {
+        let now = Instant::now();
+        let mut store = HistoryStore::new(HistoryLimits::for_retention(Duration::from_secs(600))).unwrap();
+        store.reconcile(&[port()], now).unwrap();
+        let generation = store.inventory(now)[0].generation;
+        for (second, note) in [(1u64, 60u8), (3, 62), (5, 64)] {
+            store.ingest(CaptureEvent { source: "24:0".into(), epoch_ns: second, bytes: vec![0x90, note, 100] }, now + Duration::from_secs(second)).unwrap();
+        }
+        let head = now + Duration::from_secs(6);
+        let window = store.keep_between("24:0", generation, now + Duration::from_secs(2), now + Duration::from_secs(4), head).unwrap();
+        assert_eq!(window.events.iter().map(|e| e.bytes[1]).collect::<Vec<_>>(), [62]);
+        assert!((window.seconds - 2.0).abs() < 1e-9);
+        assert!(store.keep_between("24:0", generation, now + Duration::from_secs(5), now + Duration::from_secs(7), head).unwrap_err().contains("after the latest"));
+        assert!(store.keep_between("24:0", generation, now + Duration::from_secs(4), now + Duration::from_secs(2), head).is_err());
     }
 
     #[test]

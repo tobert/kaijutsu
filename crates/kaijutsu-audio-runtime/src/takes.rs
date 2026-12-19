@@ -21,6 +21,31 @@ pub(crate) struct KeepRequest {
     pub generation: Uuid,
     pub seconds: u32,
     pub upload_path: String,
+    /// An absolute window on the kernel clock, so a snapshot takes the same
+    /// moment from every source. Absent: the `seconds` before the head.
+    #[serde(default)]
+    pub window: Option<KeepWindow>,
+}
+
+/// `[start, end)` in kernel epoch nanoseconds.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeepWindow {
+    pub start_epoch_ns: u64,
+    pub end_epoch_ns: u64,
+}
+
+/// The longest window one keep may name (a snapshot splits longer ones).
+const MAX_WINDOW_SECONDS: u64 = 3600;
+
+/// The local instant of kernel epoch `epoch_ns`, given that `captured_at`
+/// was `kernel_now_ns` on the kernel clock.
+fn local_instant(captured_at: std::time::Instant, kernel_now_ns: u64, epoch_ns: u64) -> Option<std::time::Instant> {
+    if epoch_ns <= kernel_now_ns {
+        captured_at.checked_sub(std::time::Duration::from_nanos(kernel_now_ns - epoch_ns))
+    } else {
+        captured_at.checked_add(std::time::Duration::from_nanos(epoch_ns - kernel_now_ns))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -274,11 +299,25 @@ impl CaptureControl {
         let instance = self.instance.clone();
         let clock = self.clock.snapshot();
         tokio::task::spawn_blocking(move || {
+            let captured_at = std::time::Instant::now();
+            let kernel_now_ns = kernel_now_from_snapshot(kaijutsu_client::local_epoch_ns(), &clock);
             let (window, epoch) = {
                 let mut observation = observation.lock().expect("MIDI observation lock poisoned");
                 let (head, epoch) = observation.head.ok_or("MIDI input has not reported a complete read head")?;
                 if head.elapsed() > std::time::Duration::from_secs(1) { return Err("MIDI read head is stale; input may not be keeping up".into()); }
-                let window = observation.history.keep(&selection.source, selection.generation, selection.seconds as f64, head)?;
+                let window = match selection.window {
+                    None => observation.history.keep(&selection.source, selection.generation, selection.seconds as f64, head)?,
+                    Some(window) => {
+                        let start = local_instant(captured_at, kernel_now_ns, window.start_epoch_ns)
+                            .ok_or("MIDI window start is outside the local clock")?;
+                        // The watermark head lags by up to its interval: an end
+                        // just past it is the head.
+                        let end = local_instant(captured_at, kernel_now_ns, window.end_epoch_ns)
+                            .ok_or("MIDI window end is outside the local clock")?;
+                        let end = if end > head && end.duration_since(head) <= crate::pcm_history::WINDOW_END_SLACK { head } else { end };
+                        observation.history.keep_between(&selection.source, selection.generation, start, end, head)?
+                    }
+                };
                 (window, epoch)
             };
             #[derive(Serialize)]
@@ -287,8 +326,12 @@ impl CaptureControl {
                 window_end_ns: u64, window_start_ns: u64, clock: kaijutsu_audio::ClockSnapshot,
                 window: crate::history::HistoryWindow,
             }
+            let (window_start_ns, window_end_ns) = match selection.window {
+                Some(w) => (w.start_epoch_ns, w.end_epoch_ns),
+                None => (epoch.saturating_sub(selection.seconds as u64 * 1_000_000_000), epoch),
+            };
             let artifact = Artifact { v: 1, kind: "midi-history", request_id: selection.id, node, instance,
-                window_end_ns: epoch, window_start_ns: epoch.saturating_sub(selection.seconds as u64 * 1_000_000_000), clock, window };
+                window_end_ns, window_start_ns, clock, window };
             let mut writer = LimitedWriter(Vec::new());
             serde_json::to_writer(&mut writer, &artifact).map_err(|e| e.to_string())?;
             Ok::<Arc<[u8]>, String>(writer.0.into())
@@ -320,12 +363,16 @@ impl CaptureControl {
                 if store.head_is_stale(&selection.source, captured_at) {
                     return Err("PCM read head is stale; input may not be keeping up".into());
                 }
-                let snapshot = store.keep(
-                    &selection.source,
-                    selection.generation,
-                    f64::from(selection.seconds),
-                    head.at,
-                )?;
+                let snapshot = match selection.window {
+                    None => store.keep(&selection.source, selection.generation, f64::from(selection.seconds), head.at)?,
+                    Some(window) => {
+                        let start = local_instant(captured_at, kernel_now_ns, window.start_epoch_ns)
+                            .ok_or("PCM window start is outside the local clock")?;
+                        let end = local_instant(captured_at, kernel_now_ns, window.end_epoch_ns)
+                            .ok_or("PCM window end is outside the local clock")?;
+                        store.keep_between(&selection.source, selection.generation, start, end, captured_at)?
+                    }
+                };
                 (snapshot, head.at)
             };
             remap_window_to_kernel_time(&mut snapshot.window, head_at, captured_at, kernel_now_ns, snapshot.drift_ppb);
@@ -464,7 +511,16 @@ fn encode_pcm_artifact(
 }
 
 fn validate_request(request: &KeepRequest) -> Result<(), String> {
-    if !(1..=60).contains(&request.seconds) { return Err("keep seconds must be 1–60".into()); }
+    match request.window {
+        None if !(1..=60).contains(&request.seconds) => return Err("keep seconds must be 1–60".into()),
+        None => {}
+        Some(window) => {
+            if window.end_epoch_ns <= window.start_epoch_ns { return Err("keep window must end after it starts".into()); }
+            if window.end_epoch_ns - window.start_epoch_ns > MAX_WINDOW_SECONDS * 1_000_000_000 {
+                return Err(format!("keep window is longer than {MAX_WINDOW_SECONDS} s"));
+            }
+        }
+    }
     if request.source.len() > 256 { return Err("source address is too long".into()); }
     validate_path(&request.upload_path)
 }
@@ -494,7 +550,32 @@ mod tests {
     use super::*;
     fn request() -> KeepRequest {
         KeepRequest { id: Uuid::new_v4(), source: "24:0".into(), generation: Uuid::new_v4(), seconds: 10,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()) }
+            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()), window: None }
+    }
+
+    #[test]
+    fn a_window_request_is_validated_and_may_exceed_sixty_seconds() {
+        let mut request = request();
+        request.seconds = 300;
+        assert!(validate_request(&request).is_err(), "a relative keep stays at most 60 s");
+        request.window = Some(KeepWindow { start_epoch_ns: 1_000_000_000, end_epoch_ns: 301_000_000_000 });
+        validate_request(&request).unwrap();
+        request.window = Some(KeepWindow { start_epoch_ns: 5, end_epoch_ns: 5 });
+        assert!(validate_request(&request).is_err());
+        request.window = Some(KeepWindow { start_epoch_ns: 0, end_epoch_ns: (MAX_WINDOW_SECONDS + 1) * 1_000_000_000 });
+        assert!(validate_request(&request).is_err());
+        let parsed: KeepRequest = serde_json::from_value(serde_json::json!({
+            "id": request.id, "source": "pcm:bluebox:0", "generation": request.generation, "seconds": 10,
+            "upload_path": request.upload_path, "window": {"start_epoch_ns": 1, "end_epoch_ns": 2},
+        })).unwrap();
+        assert_eq!(parsed.window, Some(KeepWindow { start_epoch_ns: 1, end_epoch_ns: 2 }));
+    }
+
+    #[test]
+    fn local_instant_maps_kernel_epochs_both_ways() {
+        let at = std::time::Instant::now();
+        assert_eq!(local_instant(at, 10_000_000_000, 9_000_000_000), Some(at - std::time::Duration::from_secs(1)));
+        assert_eq!(local_instant(at, 10_000_000_000, 10_500_000_000), Some(at + std::time::Duration::from_millis(500)));
     }
 
     #[test]
@@ -640,6 +721,7 @@ mod tests {
                 generation: Uuid::new_v4(),
                 seconds: 1,
                 upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+                window: None,
             };
             let params = serde_json::to_vec(&serde_json::json!({
                 "id": request.id,
@@ -658,6 +740,7 @@ mod tests {
             generation: Uuid::new_v4(),
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         assert!(
             control.pool.lock().unwrap().reserve(pcm_request).unwrap(),
@@ -674,6 +757,7 @@ mod tests {
             generation: Uuid::new_v4(),
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let params = serde_json::to_vec(&serde_json::json!({
             "id": request.id,
@@ -692,6 +776,7 @@ mod tests {
             generation: Uuid::new_v4(),
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         control.pool.lock().unwrap().reserve(retry_request.clone()).unwrap();
         control
@@ -726,6 +811,7 @@ mod tests {
             generation: Uuid::new_v4(),
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let params = serde_json::to_vec(&serde_json::json!({
             "id": request.id,
@@ -865,6 +951,7 @@ mod tests {
             generation,
             seconds: 8,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let store_arc = Arc::new(Mutex::new(store));
         let mut control = controller();
@@ -960,6 +1047,7 @@ mod tests {
             generation,
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let error = control.prepare_pcm(&selection).await.unwrap_err();
         assert!(error.contains("stale"), "{error}");
@@ -1037,6 +1125,7 @@ mod tests {
             generation,
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let wav = control.prepare_pcm(&selection).await.unwrap();
         let parsed = parse_pcm_wav(&wav).unwrap();
@@ -1102,6 +1191,7 @@ mod tests {
             generation,
             seconds: 1,
             upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            window: None,
         };
         let error = control.prepare_pcm(&selection).await.unwrap_err();
         assert!(error.contains("future"), "{error}");
