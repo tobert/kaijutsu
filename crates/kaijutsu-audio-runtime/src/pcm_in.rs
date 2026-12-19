@@ -826,6 +826,11 @@ pub(crate) struct PcmInputHandle {
     join: Option<JoinHandle<()>>,
     /// While the open runs: its result channel and when it started.
     opening: Option<(std::sync::mpsc::Receiver<Result<(), String>>, Instant)>,
+    /// The open failed; repeated polls keep saying so.
+    failed: Option<String>,
+    /// Told to stop without being joined: its thread may still be inside an
+    /// ALSA open. `finished` reports when it has really exited.
+    detached: bool,
 }
 
 /// Where an input's open stands.
@@ -846,6 +851,7 @@ impl PcmInputHandle {
     /// [`OPEN_TIMEOUT`] fails; its thread is told to stop and left to exit
     /// when ALSA returns, releasing the device and the watch.
     pub(crate) fn open_state(&mut self, now: Instant) -> OpenState {
+        if let Some(error) = &self.failed { return OpenState::Failed(error.clone()) }
         let Some((rx, started)) = &self.opening else { return OpenState::Open };
         let state = match rx.try_recv() {
             Ok(Ok(())) => OpenState::Open,
@@ -857,7 +863,8 @@ impl PcmInputHandle {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => OpenState::Failed("the input worker exited while opening".into()),
         };
         self.opening = None;
-        if let OpenState::Failed(_) = state {
+        if let OpenState::Failed(error) = &state {
+            self.failed = Some(error.clone());
             self.detach();
         }
         state
@@ -866,12 +873,13 @@ impl PcmInputHandle {
     /// Stop without waiting: for a worker that may be blocked in an open.
     fn detach(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.join = None;
+        self.detached = true;
     }
 
     pub(crate) fn shutdown(&mut self) {
-        if self.opening.take().is_some() {
+        if self.opening.take().is_some() || self.detached {
             // An open may be blocked in ALSA; joining would block with it.
+            // The join handle stays so `finished` can tell when it exits.
             self.detach();
             return;
         }
@@ -1071,7 +1079,33 @@ pub(crate) fn spawn_music_input(
         stop,
         join: Some(join),
         opening: Some((ready_rx, Instant::now())),
+        failed: None,
+        detached: false,
     })
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_out_open_stays_failed_and_detached() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        // A thread stuck in its open until told to stop.
+        let join = std::thread::spawn(move || while !worker_stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(1)) });
+        let started = Instant::now();
+        let mut handle = PcmInputHandle { stop: stop.clone(), join: Some(join), opening: Some((rx, started)), failed: None, detached: false };
+        assert_eq!(handle.open_state(started), OpenState::Opening);
+        let later = started + OPEN_TIMEOUT;
+        assert!(matches!(handle.open_state(later), OpenState::Failed(_)));
+        assert!(matches!(handle.open_state(later), OpenState::Failed(_)), "a second poll must not read as open");
+        assert!(stop.load(Ordering::Relaxed), "the stuck thread is told to stop");
+        handle.shutdown(); // never joins a detached thread
+        let give_up = Instant::now() + Duration::from_secs(2);
+        while !handle.finished() { assert!(Instant::now() < give_up); std::thread::sleep(Duration::from_millis(1)); }
+    }
 }
 
 #[cfg(test)]

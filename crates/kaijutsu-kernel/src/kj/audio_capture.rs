@@ -297,7 +297,11 @@ impl KjDispatcher {
                     job.error("audio cancel replied with a different keep id".into());
                     return result(job.view());
                 }
-                if let Err(error) = expected.and_then(|expected| validate_mime(&value, expected)) {
+                // A daemon that no longer knows the id answers `cancelled`
+                // with nothing protected and no MIME (it cannot know the
+                // source); nothing can be published from that, so accept it.
+                let nothing_held = value["state"] == "cancelled" && value["protection"] == "none" && value.get("mime").is_none();
+                if let Err(error) = expected.and_then(|expected| if nothing_held { Ok(()) } else { validate_mime(&value, expected) }) {
                     job.error(error);
                     return result(job.view());
                 }
@@ -506,6 +510,15 @@ fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected:
     if count != bytes { return Err("audio upload is incomplete".into()); }
     let actual = kaijutsu_cas::ContentHash::from_data(&data);
     if actual.as_str() != expected { return Err("audio upload hash mismatch; protected take was not released".into()); }
+    if mime == kaijutsu_audio::PCM_WAV_MIME {
+        // The hash proves the bytes arrived intact, not that they are a PCM
+        // take: check the WAV structure and its KJPC manifest before CAS.
+        let parsed = kaijutsu_audio::parse_pcm_wav(&data).map_err(|e| format!("audio upload is not a PCM WAV: {e}"))?;
+        let manifest: Value = parsed.manifest.as_deref().map(serde_json::from_slice).transpose()
+            .map_err(|e| format!("audio upload's KJPC manifest is not JSON: {e}"))?
+            .ok_or("audio upload has no KJPC manifest")?;
+        if manifest["kind"] != "pcm-wav" { return Err("audio upload's manifest is not a pcm-wav take".into()); }
+    }
     let stored = cas.store(&data, mime).map_err(|e| e.to_string())?;
     if stored.as_str() != expected { return Err("audio upload hash changed during acceptance".into()); }
     Ok(stored.to_string())
@@ -903,10 +916,51 @@ mod tests {
         assert!(d.audio_keeps.0.lock().is_empty(), "no job slot either");
     }
 
+    /// A minimal PCM take: 48 kHz mono i16, four frames, and a KJPC chunk.
+    fn test_pcm_wav(manifest: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        body.extend_from_slice(&1u16.to_le_bytes()); // mono
+        body.extend_from_slice(&48_000u32.to_le_bytes());
+        body.extend_from_slice(&96_000u32.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&16u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 1, 0, 2, 0, 3, 0]);
+        body.extend_from_slice(b"KJPC");
+        body.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        body.extend_from_slice(manifest);
+        if manifest.len() % 2 == 1 { body.push(0); }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&body);
+        wav
+    }
+
+    #[test]
+    fn a_pcm_upload_must_be_a_wav_with_a_pcm_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = kaijutsu_cas::FileStore::at_path(dir.path().join("cas"));
+        let check = |bytes: &[u8]| {
+            let path = dir.path().join("take.wav");
+            std::fs::write(&path, bytes).unwrap();
+            let hash = kaijutsu_cas::ContentHash::from_data(bytes).to_string();
+            accept_file(&cas, &path, bytes.len() as u64, &hash, kaijutsu_audio::PCM_WAV_MIME)
+        };
+        assert!(check(&test_pcm_wav(br#"{"kind":"pcm-wav"}"#)).is_ok());
+        assert!(check(b"not a wav at all").unwrap_err().contains("not a PCM WAV"));
+        assert!(check(&test_pcm_wav(br#"{"kind":"midi"}"#)).unwrap_err().contains("not a pcm-wav"));
+        assert!(check(&test_pcm_wav(b"{oops")).unwrap_err().contains("not JSON"));
+    }
+
     #[tokio::test]
     async fn a_pcm_keep_publishes_wav_to_cas_and_releases() {
         use kaijutsu_cas::ContentStore;
-        let payload = b"RIFF....WAVEfmt test take".to_vec();
+        let payload = test_pcm_wav(br#"{"kind":"pcm-wav","v":1}"#);
         let hash = kaijutsu_cas::ContentHash::from_data(&payload);
         let d = crate::kj::test_helpers::test_dispatcher().await;
         d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;

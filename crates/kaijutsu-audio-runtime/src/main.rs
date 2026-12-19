@@ -246,5 +246,7 @@ mod tests {
         assert_eq!(cli.exclude, ["keystep", "hdmi"]);
         assert!(cli.list_devices, "the old listing flags still list");
         assert!(Cli::try_parse_from(["kaijutsu-audiod", "--music-input", "x", "--no-music-input"]).is_err());
+        assert!(!defaults.hold_pcm_keep, "PCM keep is published unless a node holds it");
+        assert!(Cli::try_parse_from(["kaijutsu-audiod", "--hold-pcm-keep"]).unwrap().hold_pcm_keep);
     }
 }

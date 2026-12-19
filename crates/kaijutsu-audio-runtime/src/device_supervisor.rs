@@ -83,8 +83,8 @@ struct InputSlot {
 
 impl InputSlot {
     /// Poll an open in progress. True once it is open; false while it opens
-    /// or after it failed, which drops the worker and backs off.
-    fn poll_open(&mut self, key: &str, now: Instant) -> bool {
+    /// or after it failed, which moves the worker to `draining` and backs off.
+    fn poll_open(&mut self, key: &str, now: Instant, draining: &mut Draining) -> bool {
         let Some(worker) = &mut self.worker else { return false };
         match worker.open_state(now) {
             OpenState::Opening => false,
@@ -95,7 +95,9 @@ impl InputSlot {
                 true
             }
             OpenState::Failed(error) => {
-                self.worker = None;
+                if let Some(worker) = self.worker.take() {
+                    drain(draining, &self.endpoint.card_id, worker);
+                }
                 self.attempts = self.attempts.saturating_add(1);
                 let delay = reopen_delay(self.attempts);
                 self.retry_at = now + delay;
@@ -106,6 +108,19 @@ impl InputSlot {
                 false
             }
         }
+    }
+}
+
+/// Workers told to stop but not yet exited, by card. A timed-out open is
+/// detached, not joined, so its thread may still be inside ALSA and could
+/// still take the device; its card is not clear for playback until it exits.
+type Draining = Vec<(String, Box<dyn InputWorker>)>;
+
+/// Stop `worker`; keep it in `draining` until its thread has exited.
+fn drain(draining: &mut Draining, card: &str, mut worker: Box<dyn InputWorker>) {
+    worker.shutdown();
+    if !worker.finished() {
+        draining.push((card.to_string(), worker));
     }
 }
 
@@ -211,6 +226,7 @@ pub(crate) struct DeviceSupervisor {
     output: Option<Arc<OutputControl>>,
     open_input: InputOpener,
     inputs: BTreeMap<String, InputSlot>,
+    draining: Draining,
     report: Arc<Mutex<DevicesReport>>,
 }
 
@@ -222,12 +238,13 @@ impl DeviceSupervisor {
         open_input: InputOpener,
         report: Arc<Mutex<DevicesReport>>,
     ) -> Self {
-        Self { policy, pcm, output, open_input, inputs: BTreeMap::new(), report }
+        Self { policy, pcm, output, open_input, inputs: BTreeMap::new(), draining: Vec::new(), report }
     }
 
     /// One reconcile against the listing just read.
     pub(crate) fn step(&mut self, listing: Result<Vec<PcmEndpoint>, String>, now: Instant) {
         let (policy, source, policy_error) = self.policy.get();
+        self.draining.retain(|(_, worker)| !worker.finished());
         let (present, scan_error) = match listing {
             Ok(present) => (present, None),
             // Keep what is open: a failed read says nothing about the devices.
@@ -256,10 +273,10 @@ impl DeviceSupervisor {
         let gone: Vec<String> = self.inputs.keys().filter(|key| !wanted.contains_key(*key)).cloned().collect();
         for key in gone {
             let mut slot = self.inputs.remove(&key).expect("key listed");
-            if let Some(mut worker) = slot.worker.take() {
+            if let Some(worker) = slot.worker.take() {
                 let why = if present.iter().any(|e| e.key() == key) { "no longer wanted" } else { "device gone" };
                 tracing::info!(device = key, "music input closed: {why}");
-                worker.shutdown();
+                drain(&mut self.draining, &slot.endpoint.card_id, worker);
             }
         }
 
@@ -269,9 +286,9 @@ impl DeviceSupervisor {
             });
             if slot.endpoint != *endpoint {
                 // Same card, new index: the open stream is on the old one.
-                if let Some(mut worker) = slot.worker.take() {
+                if let Some(worker) = slot.worker.take() {
                     tracing::info!(device = key, from = slot.endpoint.card_index, to = endpoint.card_index, "music input card renumbered; reopening");
-                    worker.shutdown();
+                    drain(&mut self.draining, &slot.endpoint.card_id, worker);
                 }
                 slot.endpoint = endpoint.clone();
                 slot.attempts = 0;
@@ -280,14 +297,14 @@ impl DeviceSupervisor {
             let address = input_address(endpoint);
             let output_first = output_card.as_ref().is_some_and(|(card, open, _)| *card == endpoint.card_id && !open);
             if output_first {
-                if let Some(mut worker) = slot.worker.take() {
+                if let Some(worker) = slot.worker.take() {
                     tracing::info!(device = key, "music input closed while its card's output opens");
-                    worker.shutdown();
+                    drain(&mut self.draining, &slot.endpoint.card_id, worker);
                     slot.opened_at = None;
                 }
                 continue;
             }
-            if slot.worker.is_some() && slot.opened_at.is_none() && !slot.poll_open(&key, now) {
+            if slot.worker.is_some() && slot.opened_at.is_none() && !slot.poll_open(&key, now, &mut self.draining) {
                 continue;
             }
             if let Some(worker) = &mut slot.worker {
@@ -323,8 +340,8 @@ impl DeviceSupervisor {
                     } else if slot.silent_reopens < WEDGED_AFTER {
                         tracing::warn!(device = key, "music input failed: {error}; reopening");
                     }
-                    let mut worker = slot.worker.take().expect("worker present");
-                    worker.shutdown();
+                    let worker = slot.worker.take().expect("worker present");
+                    drain(&mut self.draining, &slot.endpoint.card_id, worker);
                     slot.attempts = slot.attempts.saturating_add(1);
                     slot.retry_at = now + reopen_delay(slot.attempts);
                     slot.error = Some(error);
@@ -337,7 +354,7 @@ impl DeviceSupervisor {
                         // Opening: polled now, and by later steps until it settles.
                         slot.worker = Some(worker);
                         slot.opened_at = None;
-                        slot.poll_open(&key, now);
+                        slot.poll_open(&key, now, &mut self.draining);
                     }
                     Err(error) => {
                         slot.attempts = slot.attempts.saturating_add(1);
@@ -353,6 +370,7 @@ impl DeviceSupervisor {
         }
         if let (Some(output), Some((card, false, target))) = (&self.output, &output_card)
             && !self.inputs.values().any(|slot| slot.worker.is_some() && slot.endpoint.card_id == *card)
+            && !self.draining.iter().any(|(draining, _)| draining == card)
         {
             output.set_card_clear(target.clone());
         }
@@ -463,7 +481,8 @@ mod tests {
     impl InputWorker for FakeWorker {
         fn open_state(&mut self, _now: Instant) -> OpenState { self.open.lock().unwrap().clone() }
         fn finished(&self) -> bool { self.finished.load(Ordering::SeqCst) }
-        fn shutdown(&mut self) { self.shut.store(true, Ordering::SeqCst); }
+        // A fake thread exits as soon as it is told to stop.
+        fn shutdown(&mut self) { self.shut.store(true, Ordering::SeqCst); self.finished.store(true, Ordering::SeqCst); }
     }
 
     /// cpal id, address, and the worker's `finished` and `shut` flags.
@@ -747,6 +766,34 @@ mod tests {
         let moved = parse_asound(&CARDS.replace(" 6 [bluebox", " 7 [bluebox"), &PCM.replace("06-00", "07-00"));
         r.sup.step(Ok(moved), t0 + SCAN_INTERVAL);
         assert_eq!(r.opens.count(), 1, "capture at the new index waits for playback there");
+    }
+
+    #[test]
+    fn a_detached_open_on_the_output_card_holds_the_clear_until_it_exits() {
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"bluebox\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0);
+        // The output is lost; the input's thread ignores the stop (stuck in
+        // an ALSA open), so it drains instead of exiting.
+        let (_, _, finished, shut) = r.opens.last();
+        r.sup.draining.clear();
+        r.output.set_state_for_test("waiting");
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert!(shut.load(Ordering::SeqCst));
+        finished.store(false, Ordering::SeqCst);
+        // Put it back as a still-running detached worker.
+        r.sup.draining.push(("bluebox".into(), Box::new(FakeWorker {
+            finished: finished.clone(), shut: shut.clone(), open: Arc::new(Mutex::new(OpenState::Open)),
+        })));
+        r.output.want(None);
+        r.output.want(Some(OutputTarget::Device(rack_on().into_iter().find(|e| e.card_id == "bluebox").unwrap())));
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
+        assert!(!r.output.card_clear_for(&r.output.wanted().unwrap()), "the stuck open could still take the card");
+        finished.store(true, Ordering::SeqCst);
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 3);
+        assert!(r.output.card_clear_for(&r.output.wanted().unwrap()));
     }
 
     #[test]
