@@ -61,7 +61,13 @@ impl PcmEndpoint {
     /// asked for one the hardware lacks) in ALSA; it does not share the
     /// device. audiod asks for a native rate, so only the format converts.
     pub fn cpal_id(&self) -> String {
-        format!("alsa:plughw:CARD={},DEV={}", self.card_index, self.device)
+        format!("alsa:{}", self.alsa_pcm_name())
+    }
+
+    /// The ALSA PCM name to open now, which is `cpal_id` without cpal's
+    /// `alsa:` prefix. Capture opens it through the `alsa` crate directly.
+    pub fn alsa_pcm_name(&self) -> String {
+        format!("plughw:CARD={},DEV={}", self.card_index, self.device)
     }
 
     /// A display name: `1010music bluebox, USB Audio`.
@@ -489,6 +495,7 @@ mod tests {
         let bluebox = all.iter().find(|e| e.card_id == "bluebox").unwrap();
         assert_eq!(bluebox.key(), "bluebox:0");
         assert_eq!(bluebox.cpal_id(), "alsa:plughw:CARD=6,DEV=0");
+        assert_eq!(bluebox.alsa_pcm_name(), "plughw:CARD=6,DEV=0");
         assert_eq!(bluebox.driver, "USB-Audio");
         assert_eq!(bluebox.card_name, "1010music bluebox");
         assert!(bluebox.long_name.contains("usb-0000:16:00.0-1"));
@@ -508,6 +515,7 @@ mod tests {
         let bluebox = moved.iter().find(|e| e.card_id == "bluebox").unwrap();
         assert_eq!(bluebox.key(), "bluebox:0");
         assert_eq!(bluebox.cpal_id(), "alsa:plughw:CARD=7,DEV=0");
+        assert_eq!(bluebox.alsa_pcm_name(), "plughw:CARD=7,DEV=0", "the name follows the renumbered card");
     }
 
     #[test]

@@ -1109,6 +1109,8 @@ mod handle_tests {
 }
 
 #[cfg(target_os = "linux")]
+mod alsa_params;
+#[cfg(target_os = "linux")]
 mod alsa_status;
 #[cfg(all(test, target_os = "linux"))]
 mod clock_tests;
