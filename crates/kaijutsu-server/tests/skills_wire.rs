@@ -199,6 +199,37 @@ fn authorized_context_lists_and_reads_skills_over_the_wire() {
 }
 
 #[test]
+fn skills_catalog_rejects_agent_writes_but_accepts_the_persons_user_key() {
+    use kaijutsu_client::{RpcClient, SshClient};
+    run_local(|| async {
+        let server = start(&[("inspect", INSPECT_DOC)]).await;
+        let owner = server.actor("owner").await;
+        owner.join_context(server.root_console(&owner).await).await.unwrap();
+        let edited = INSPECT_DOC.replace("carefully", "attentive");
+        for who in ["performer", "owner"] {
+            let mut ssh = SshClient::new(SshConfig {
+                host: server.addr.ip().to_string(), port: server.addr.port(), username: who.into(),
+                key_source: KeySource::InMemory(server.keys[who].clone()),
+                host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+            });
+            let channel = ssh.connect().await.unwrap();
+            let mut client = RpcClient::new(channel.into_stream()).await.unwrap();
+            client.retain_ssh_session(ssh);
+            let (kernel, _) = client.bind_kernel().await.unwrap();
+            let result = kernel.vfs_write("/config/skills/inspect/SKILL.md", 0, edited.as_bytes()).await;
+            if who == "performer" {
+                let error = result.expect_err("an agent must not overwrite curated guidance");
+                assert!(error.to_string().contains("config-writes.toml"), "{error}");
+                assert_eq!(owner.read_skill("inspect").await.unwrap(), INSPECT_DOC);
+            } else {
+                result.expect("the person can update curated guidance");
+                assert_eq!(owner.read_skill("inspect").await.unwrap(), edited);
+            }
+        }
+    });
+}
+
+#[test]
 fn skill_calls_require_a_joined_active_authorized_context() {
     run_local(|| async {
         let server = start(&[("inspect", INSPECT_DOC)]).await;
@@ -223,6 +254,16 @@ fn skill_calls_require_a_joined_active_authorized_context() {
             .read_skill("kj://skills/inspect/SKILL.md")
             .await
             .expect_err("an unrelated principal must not read");
+        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+
+        // A live user key alone does not grant ownership of another lineage.
+        let fingerprint = server.keys["outsider"].public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let auth = AuthDb::open(&server.auth_path).unwrap();
+        assert!(auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap());
+        drop(auth);
+        let denied = outsider.list_skills().await.expect_err("unrelated user key cannot list skills");
+        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+        let denied = outsider.read_skill("inspect").await.expect_err("unrelated user key cannot read skills");
         assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
 
         let system = server.actor("system").await;
