@@ -13,7 +13,7 @@ use alsa::pcm::{AudioTstampType, Format, Frames, HwParams, TstampType, Access};
 use alsa::{Direction, ValueOr, PCM};
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat};
 
-use super::alsa_params::{choose_capture_params, verify_sw_params};
+use super::alsa_params::{choose_capture_params, match_running_playback, parse_playback_geometry, verify_sw_params};
 use super::alsa_status::{MonotonicNs, StatusSnapshot};
 use super::capture::OpenedCapture;
 use super::reader::{CapturePcm, Errno};
@@ -70,12 +70,42 @@ impl CapturePcm for AlsaPcm {
 }
 
 impl AlsaPcm {
+    /// Everything the driver kept, for hardware-test output.
+    #[cfg(test)]
+    pub(crate) fn dump(&self) -> String {
+        let hw = self.pcm.hw_params_current().map(|hw| {
+            format!(
+                "access={:?} format={:?} channels={:?} rate={:?} period={:?} buffer={:?} periods={:?}",
+                hw.get_access(), hw.get_format(), hw.get_channels(), hw.get_rate(),
+                hw.get_period_size(), hw.get_buffer_size(), hw.get_periods()
+            )
+        });
+        let sw = self.pcm.sw_params_current().map(|sw| {
+            format!(
+                "avail_min={:?} start={:?} stop={:?} boundary={:?} tstamp_mode={:?} tstamp_type={:?}",
+                sw.get_avail_min(), sw.get_start_threshold(), sw.get_stop_threshold(), sw.get_boundary(),
+                sw.get_tstamp_mode(), sw.get_tstamp_type()
+            )
+        });
+        format!("hw: {hw:?}\nsw: {sw:?}\nstate: {}", self.pcm.state_raw())
+    }
+
     /// The timestamp mode and type the driver kept, for hardware tests.
     #[cfg(test)]
     pub(crate) fn tstamp(&self) -> Result<(bool, TstampType), String> {
         let sw = self.pcm.sw_params_current().map_err(|error| error.to_string())?;
         Ok((sw.get_tstamp_mode().map_err(|e| e.to_string())?, sw.get_tstamp_type().map_err(|e| e.to_string())?))
     }
+}
+
+/// The geometry of a playback stream already open on the card `name` names,
+/// if `name` spells the card by index (`plughw:CARD=6,DEV=0`). Read-only: a
+/// /proc read opens nothing.
+fn running_playback_geometry(name: &str) -> Option<(Frames, Frames)> {
+    let field = |key: &str| name.split([':', ',']).find_map(|part| part.strip_prefix(key)?.parse::<u32>().ok());
+    let (card, device) = (field("CARD=")?, field("DEV=").unwrap_or(0));
+    let text = std::fs::read_to_string(format!("/proc/asound/card{card}/pcm{device}p/sub0/hw_params")).ok()?;
+    parse_playback_geometry(&text)
 }
 
 /// Open `name` for capture at its `native_rate` and configure it. The stream
@@ -113,6 +143,11 @@ fn configure(pcm: &PCM, name: &str, native_rate: u32) -> Result<(PcmFormat, Fram
         );
         let chosen = choose_capture_params(&formats, channels, rates, native_rate)
             .map_err(|error| format!("music input '{name}': {error}"))?;
+        let playback = running_playback_geometry(name);
+        let chosen = match_running_playback(chosen, playback);
+        if let Some((period, buffer)) = playback {
+            tracing::info!(device = name, period, buffer, "playback is open on this card; capture takes its period and buffer");
+        }
         hw.set_format(chosen.format).map_err(fail("cannot set the sample format"))?;
         hw.set_channels(chosen.channels).map_err(fail("cannot set the channel count"))?;
         hw.set_rate(chosen.rate, ValueOr::Nearest).map_err(fail("cannot set the rate"))?;

@@ -68,6 +68,27 @@ pub(crate) fn choose_capture_params(
     Ok(CaptureParams { format, channels, rate: native_rate, period, buffer: period * BUFFER_PERIODS })
 }
 
+/// The period and buffer of a playback stream already open on the card, read
+/// from `/proc/asound/card<N>/pcm<D>p/sub0/hw_params`. `None` when the text
+/// says "closed" or has no geometry.
+pub(crate) fn parse_playback_geometry(hw_params: &str) -> Option<(Frames, Frames)> {
+    let field = |key: &str| {
+        hw_params.lines().find_map(|line| line.strip_prefix(key)?.trim().parse::<Frames>().ok()).filter(|v| *v > 0)
+    };
+    Some((field("period_size:")?, field("buffer_size:")?))
+}
+
+/// Capture next to a running playback stream takes the playback's period and
+/// buffer. Live evidence: cpal's capture (period 241, buffer 482) coexists
+/// with running playback on the bluebox, while a 240/9600 request wedged the
+/// device until it was power-cycled.
+pub(crate) fn match_running_playback(chosen: CaptureParams, playback: Option<(Frames, Frames)>) -> CaptureParams {
+    match playback {
+        Some((period, buffer)) => CaptureParams { period, buffer, ..chosen },
+        None => chosen,
+    }
+}
+
 /// Check the software parameters read back after setting them: capture
 /// timestamps must be on and on CLOCK_MONOTONIC, the clock `observe` and the
 /// store assume. Anything else would stamp blocks on a clock they are not
@@ -127,6 +148,25 @@ mod tests {
         assert_eq!((at(48_000).period, at(48_000).buffer), (240, 9_600));
         assert_eq!((at(44_100).period, at(44_100).buffer), (220, 8_800));
         assert_eq!((at(96_000).period, at(96_000).buffer), (480, 19_200));
+    }
+
+    const PLAYBACK_OPEN: &str = "access: MMAP_INTERLEAVED\nformat: S32_LE\nsubformat: STD\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 241\nbuffer_size: 482\n";
+
+    #[test]
+    fn a_running_playbacks_geometry_is_read_from_proc() {
+        assert_eq!(parse_playback_geometry(PLAYBACK_OPEN), Some((241, 482)));
+        assert_eq!(parse_playback_geometry("closed\n"), None);
+        assert_eq!(parse_playback_geometry(""), None);
+        assert_eq!(parse_playback_geometry("period_size: 241\n"), None, "both or neither");
+    }
+
+    #[test]
+    fn capture_beside_running_playback_takes_its_period_and_buffer() {
+        let chosen = choose_capture_params(&ALL, (2, 2), (8_000, 96_000), 48_000).unwrap();
+        let beside = match_running_playback(chosen, Some((241, 482)));
+        assert_eq!((beside.period, beside.buffer), (241, 482));
+        assert_eq!((beside.format, beside.channels, beside.rate), (chosen.format, chosen.channels, chosen.rate));
+        assert_eq!(match_running_playback(chosen, None), chosen, "alone, the requested geometry stands");
     }
 
     #[test]

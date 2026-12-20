@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use alsa::pcm::{State, TstampType};
 
 use super::alsa_pcm::{open_capture, AlsaPcm};
-use super::alsa_status::{MonotonicNs, StatusSnapshot};
+use super::alsa_status::{observe, MonotonicNs, StatusSnapshot, Timebase, TriggerWatch};
 use super::capture::take_origin;
 use super::reader::{CapturePcm, Errno, Reader, ReaderConfig, ReaderCounters, Step};
 use super::{PcmCaptureConsumer, PcmCaptureQueue, QueueDrainer};
@@ -26,6 +26,11 @@ use crate::pcm_history::PcmHistoryStore;
 
 
 const ADDRESS: &str = "pcm:hardware";
+
+/// Print the open's tracing lines (hardware parameters, warnings) to stderr.
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).try_init();
+}
 
 fn device() -> String {
     std::env::var("KAIJUTSU_TEST_PCM").expect("set KAIJUTSU_TEST_PCM, e.g. plughw:CARD=bluebox,DEV=0")
@@ -48,13 +53,23 @@ struct Probe {
     last_capture_ns: Option<i64>,
     /// First running status's capture time less the trigger stamp.
     first_capture_minus_trigger_ns: Option<i64>,
+    /// The first 20 statuses of any state, with when they were read and what
+    /// `observe` made of them.
+    first_statuses: Vec<String>,
+    /// Every status `observe` refused: index, state, age, avail, the error.
+    refusals: Vec<String>,
+    statuses: u64,
+    buffer: i64,
+    watch: TriggerWatch,
+    started: Instant,
 }
 
 impl Probe {
-    fn new(inner: AlsaPcm, rate: u32) -> Self {
+    fn new(inner: AlsaPcm, rate: u32, buffer: i64) -> Self {
         Self {
             inner, rate, stamp_age_ns: Vec::new(), delay: Vec::new(), avail: Vec::new(),
             capture_step_ns: Vec::new(), last_capture_ns: None, first_capture_minus_trigger_ns: None,
+            first_statuses: Vec::new(), refusals: Vec::new(), statuses: 0, buffer, watch: TriggerWatch::new(), started: Instant::now(),
         }
     }
 }
@@ -66,7 +81,21 @@ impl CapturePcm for Probe {
 
     fn status(&mut self) -> Result<StatusSnapshot, Errno> {
         let status = self.inner.status()?;
-        let now = MonotonicNs::now().unwrap().as_nanos() as i64;
+        let now_mono = MonotonicNs::now().unwrap();
+        let now = now_mono.as_nanos() as i64;
+        let verdict = observe(status, Timebase { rate: self.rate, buffer: self.buffer, now: now_mono }, &mut self.watch);
+        let line = format!(
+            "#{} t={:.1}ms {:?} age={}ns avail={} delay={} trigger_age={}ns -> {:?}",
+            self.statuses, self.started.elapsed().as_secs_f64() * 1e3, status.state, now - status.htstamp.as_nanos() as i64,
+            status.avail, status.delay, now - status.trigger.as_nanos() as i64, verdict
+        );
+        if self.first_statuses.len() < 20 {
+            self.first_statuses.push(line.clone());
+        }
+        if verdict.is_err() {
+            self.refusals.push(line);
+        }
+        self.statuses += 1;
         if status.state == State::Running {
             self.stamp_age_ns.push(now - status.htstamp.as_nanos() as i64);
             self.delay.push(status.delay);
@@ -119,11 +148,15 @@ struct Live {
     store: PcmHistoryStore,
     drainer: QueueDrainer,
     generation: uuid::Uuid,
+    /// Quarantines and restarts the reader reported, with when and where.
+    events: Vec<String>,
+    started: Instant,
 }
 
 impl Live {
     fn open() -> Self {
         let opened = open_capture(&device(), native_rate()).expect("open the capture device");
+        println!("{}", opened.pcm.dump());
         let (mode, kind) = opened.pcm.tstamp().unwrap();
         assert!(mode && kind == TstampType::Monotonic, "tstamp reads back {mode} {kind:?}");
         let format = opened.format;
@@ -135,8 +168,9 @@ impl Live {
         let mut store = PcmHistoryStore::default();
         let generation = store.watch_started(ADDRESS, format, Instant::now()).unwrap();
         Self {
-            reader, pcm: Probe::new(opened.pcm, native_rate()), consumer: parts.consumer, counters, store,
+            reader, pcm: Probe::new(opened.pcm, native_rate(), opened.buffer), consumer: parts.consumer, counters, store,
             drainer: QueueDrainer::new(ADDRESS.into(), format), generation,
+            events: Vec::new(), started: Instant::now(),
         }
     }
 
@@ -149,13 +183,35 @@ impl Live {
         let mut clock = || MonotonicNs::now().unwrap();
         let end = Instant::now() + duration;
         while Instant::now() < end {
-            match self.reader.pump(&mut self.pcm, &mut clock) {
-                Step::Stopped(reason) => panic!("the reader stopped: {reason:?}"),
+            let step = self.reader.pump(&mut self.pcm, &mut clock);
+            match step {
+                Step::Stopped(reason) => {
+                    self.report();
+                    panic!("the reader stopped: {reason:?}");
+                }
                 Step::Recovering => std::thread::sleep(Duration::from_millis(1)),
-                Step::Idle | Step::Read { .. } | Step::Quarantined { .. } | Step::Recovered => {}
+                Step::Quarantined { .. } | Step::Recovered if self.events.len() < 40 => self.events.push(format!(
+                    "t={:.1}ms {step:?} frame_cursor={}", self.started.elapsed().as_secs_f64() * 1e3, self.reader.frame_cursor()
+                )),
+                _ => {}
             }
             self.drainer.drain(&mut self.consumer, &mut self.store, Instant::now());
         }
+    }
+
+    /// Everything useful for working out a failure; call before asserting.
+    fn report(&mut self) {
+        let counters = &self.counters;
+        println!(
+            "counters: xruns={} suspends={} refused_blocks={} quarantined_frames={} estimated_lost_frames={} stop_code={} stop_errno={}",
+            counters.xruns(), counters.suspends(), counters.refused_blocks(), counters.quarantined_frames(),
+            counters.estimated_lost_frames(), counters.stop_code(), counters.stop_errno()
+        );
+        println!("frame_cursor={} statuses={}", self.reader.frame_cursor(), self.pcm.statuses);
+        println!("first statuses:\n  {}", self.pcm.first_statuses.join("\n  "));
+        println!("refused statuses ({}):\n  {}", self.pcm.refusals.len(), self.pcm.refusals.iter().take(20).cloned().collect::<Vec<_>>().join("\n  "));
+        println!("reader events:\n  {}", self.events.join("\n  "));
+        println!("{}", self.pcm.inner.dump());
     }
 
     fn status(&mut self) -> crate::pcm_history::PcmSourceStatus {
@@ -166,10 +222,12 @@ impl Live {
 #[test]
 #[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
 fn hardware_open_and_read_for_ten_seconds() {
+    init_tracing();
     let mut live = Live::open();
     live.start();
     live.run(Duration::from_secs(10));
     let status = live.status();
+    live.report();
     println!("{status:#?}");
     describe("now - htstamp (ns)", &mut live.pcm.stamp_age_ns.clone());
     describe("delay (frames)", &mut live.pcm.delay.clone());
@@ -192,11 +250,13 @@ fn hardware_open_and_read_for_ten_seconds() {
 fn hardware_sleep_20ms_after_start_leaves_no_gap() {
     // The late first receipt that split coverage under cpal (ba588c967),
     // on the real device.
+    init_tracing();
     let mut live = Live::open();
     live.start();
     std::thread::sleep(Duration::from_millis(20));
     live.run(Duration::from_secs(3));
     let status = live.status();
+    live.report();
     println!("{status:#?}");
     println!("first capture - trigger (ns): {:?}", live.pcm.first_capture_minus_trigger_ns);
     assert_eq!(status.gaps, 0, "a late first read must not split coverage");
@@ -207,15 +267,18 @@ fn hardware_sleep_20ms_after_start_leaves_no_gap() {
 #[test]
 #[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
 fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
+    init_tracing();
     let mut live = Live::open();
     live.start();
     live.run(Duration::from_secs(1));
     let before = live.status();
+    live.report();
     assert_eq!(before.gaps, 0);
     // The buffer holds 200 ms; 400 ms overruns it.
     std::thread::sleep(Duration::from_millis(400));
     live.run(Duration::from_secs(2));
     let after = live.status();
+    live.report();
     println!("{after:#?} xruns={} estimated_lost={}", live.counters.xruns(), live.counters.estimated_lost_frames());
     assert_eq!(live.counters.xruns(), 1, "one xrun episode");
     assert_eq!(after.generation, live.generation, "recovered in place: the generation does not change");
@@ -228,6 +291,12 @@ fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
 fn hardware_ten_open_close_cycles_with_output_open() {
     use crate::audio_sched::{open_output, StreamErrors};
     use crate::devices::{scan, OutputTarget};
+    // Opening capture beside running playback wedged the bluebox until it was
+    // power-cycled (2026-12-19). Do not run this without meaning to.
+    assert!(
+        std::env::var("KAIJUTSU_TEST_PCM_WITH_OUTPUT").is_ok_and(|value| value == "1"),
+        "refusing: this opens capture beside running playback, which once wedged the device; set KAIJUTSU_TEST_PCM_WITH_OUTPUT=1 to run it"
+    );
     // Playback opens first, as audiod orders them; it stays open throughout.
     let name = device();
     let endpoint = scan()
@@ -237,9 +306,19 @@ fn hardware_ten_open_close_cycles_with_output_open() {
         .unwrap_or_else(|| panic!("no sound card matches {name}"));
     let _output = open_output(&OutputTarget::Device(endpoint), StreamErrors::new()).expect("open the output");
     for cycle in 0..10 {
-        let mut live = Live::open();
+        init_tracing();
+    let mut live = Live::open();
         live.start();
-        live.run(Duration::from_millis(500));
+        // Sample the stream's own view every 100 ms, so a stream that never
+        // delivers still says what state it is in.
+        for tick in 0..5 {
+            live.run(Duration::from_millis(100));
+            match live.pcm.inner.status() {
+                Ok(s) => println!("cycle {cycle} +{}ms: state={:?} avail={} delay={} trigger={:?}", (tick + 1) * 100, s.state, s.avail, s.delay, s.trigger),
+                Err(errno) => println!("cycle {cycle} +{}ms: status errno {}", (tick + 1) * 100, errno.0),
+            }
+        }
+        live.report();
         let status = live.status();
         println!("cycle {cycle}: gaps={} covered={:.2}s refused={}", status.gaps, status.covered_seconds, live.counters.refused_blocks());
         assert_eq!(live.counters.refused_blocks(), 0, "cycle {cycle}: a block was refused");
