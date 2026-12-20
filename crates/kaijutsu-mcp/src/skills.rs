@@ -237,7 +237,8 @@ impl crate::KaijutsuMcp {
         Ok(GetSkillResult::new(manifest_for(&entry)))
     }
 
-    /// Read full SKILL.md bytes through the connected typed client only.
+    /// The kernel validates every catalog entry in the same scan that selects
+    /// this document. A separate list RPC would check a different snapshot.
     pub(crate) async fn read_skill_resource(&self, uri: &str) -> Result<String, McpError> {
         if parse_skill_uri(uri).is_none() {
             return Err(McpError::invalid_params(

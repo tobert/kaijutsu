@@ -163,6 +163,23 @@ mod tests {
     }
 
     #[test]
+    fn direct_read_revalidates_siblings_without_relying_on_a_prior_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = SkillCatalog::new(root.path().to_owned());
+        for slug in ["inspect", "other"] {
+            let dir = root.path().join(slug);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), DOC).unwrap();
+        }
+        // The second entry claims the first entry's name.
+        let uri = "kj://skills/inspect/SKILL.md";
+        assert!(catalog.read(uri).is_err());
+        assert!(catalog.list().is_err());
+        fs::write(root.path().join("other/SKILL.md"), DOC.replace("inspect", "other")).unwrap();
+        assert_eq!(catalog.read(uri).unwrap(), DOC);
+    }
+
+    #[test]
     fn neither_directory_nor_file_links_can_publish_outside_text() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
