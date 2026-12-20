@@ -13,6 +13,10 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **The deploy tools stop on the first upgrade across input authority.** `contrib/deploy_check.py after` and `contrib/deploy-macos.py` probe with `kjc` after the new server starts, and every key is still role `unknown`, so the probe fails with `context not found` and the hold stays. The operator sets roles by hand ([operating.md](operating.md#agent-key-enrollment)). Have `prepare` and the macOS preview report when the running kernel has no key roles, and name the step.
 - **A held drift dismissed with no ask row is private only while its context is a console.** `is_held_private` (`runtime/console_assist.rs`) lets the drift's ask decide first; `reconcile_root_held_drifts` and a failed `open_drift_ask` (`kj/drift.rs`) dismiss without recording an ask, so after a rotation or `--no-console` such a body reads as ordinary. It needs a marker that tells an ask-less dismissal from a released drift a person later excluded.
 - **`kj wait <console>` cursors run over the redacted log.** A held drift released after a newer visible block sits before the returned cursor, so a `--since` pager does not see it, and a held drift no longer anchors turn detection (`kj/wait.rs`). `approval_drift_blocks` has no index on `block_id`, and each excluded drift costs one lookup per snapshot read.
+- **`session attach` returns another agent's live binding.** With an existing live binding the handler returns it without asking whose it is (`kj/session.rs`, the early return before the create path), so an enrolled agent that knows another agent's session id reads that seat's context id, label, parent and senpai. The wire grammar admits the argv. Refuse there unless `binding_is_own`, with a test.
+- **A resumed approval carries no key.** `runtime/approval_resume.rs` runs the held command with a synthetic session and `performer: ask.actor`. A person's own held command that contains a house or senpai verb is no longer admitted from the context's binding, since the caller neither performs the context nor presents a `user` key. Untested. Decide whether a resumed run re-reads `auth.db`, as an enrolled create does.
+- **The session mirror's subagent attach is refused from a `claude` session seat.** That seat's binding has no house verbs (`assets/defaults/rc/claude/create/S10-binding.kai`), so `kj session attach --subagent` fails the verb gate. No test covers it; the end-to-end test uses the `mcp` character.
+- **Worker verbs are not gated by caller in the kernel.** `block`, `drift`, `context list` and the like run on a context the caller only names. For an enrolled key the wire gate alone enforces "everything else refused".
 - **A held create's enrollment is checked by agent, not by key.** An approved create resumes after its asker's connection is gone, so the kernel asks `auth.db` whether any key bound to that agent is enrolled to that person (`AuthDb::agent_enrolled_to`), not whether the asking key still is. With two enrolled keys on one agent and person, revoking one does not stop a create the other's ask left held. Record the asking key's fingerprint on the ask to make it exact. `session list` and `session show` narrow to an agent's own bindings only for an enrolled key in the person's console; an agent in its own seat still reads every binding.
 
 ## Peer roster and audio nodes
@@ -67,19 +71,14 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   native rate and rodio resamples each cue at the sink. Open: a shared
   kernel helper (symphonia decode, rubato resample) so consumers stop
   each carrying their own, and a measure of its cost on the workers.
-- **House verbs are authorized per seat, and `executeKj` skips the facade.**
-  Found while opening PCM keep (Kaibo review, 2026-12-19). `verb_restrictions`
-  reads the addressed context's binding, not the caller's, so any
-  authenticated principal that knows a house context's id can run a house verb
-  there through `executeKj`, `shellExecute` or `execute`.
-  `executeKj` skips the facade check `shellExecute` applies. The design calls
-  capabilities focus, not security (`docs/instrument-design.md`). Decide
-  whether `executeKj` should meet the facade. The REPL now meets the shell's
-  `PreCall` hooks (`docs/operating.md`, "Input authority"), but not `PostCall`
-  hooks or the facade check, and it writes no shell-operation receipt. Its
-  reply has no refusal arm, so an ask fails the call and its approval runs the
-  statement in the context's shell rather than the REPL. Decide whether
-  `replExec` should carry a refusal like `shellSubmit` and run through
+- **`executeKj` skips the facade, and the REPL skips part of the shell path.**
+  `executeKj` skips the facade check `shellExecute` applies; decide whether it
+  should meet it. The REPL meets the shell's `PreCall` hooks
+  (`docs/operating.md`, "Input authority"), but not `PostCall` hooks or the
+  facade check, and it writes no shell-operation receipt. Its reply has no
+  refusal arm, so an ask fails the call and its approval runs the statement in
+  the context's shell rather than the REPL. Decide whether `replExec` should
+  carry a refusal like `shellSubmit` and run through
   `command::run_without_blocks`.
 - **A REPL's `kj` keeps the session that opened it.** `build_session` fixes the
   REPL's `ShellIdentity.session` to the opening connection, and `kj` checks
@@ -88,13 +87,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   but `kj ledger allow` in the REPL sees a closed session and refuses
   (inferred from the code, not reproduced). Decide whether a REPL takes the
   attaching connection's session.
-- **Two entries skip a gate.**
-  Found while opening PCM keep (Kaibo review, 2026-12-19). `replExec`
-  runs kaish with no `shell_pre_call_hooks`, so the REPL skips the shell gate's
-  ask tier; `executeKj` skips the facade check `shellExecute` applies. The
-  design calls capabilities focus, not security (`docs/instrument-design.md`),
-  but the gate's ask tier is meant to see every statement. Decide whether the
-  REPL should meet the gate and `executeKj` the facade.
 - **Why a mismatched period wedges the bluebox is not established.** A 240/9600
   capture beside 241/482 playback wedged it (2026-12-19); 241/9640 beside the
   same playback ran clean for 60 s, so capture now matches playback's period and
