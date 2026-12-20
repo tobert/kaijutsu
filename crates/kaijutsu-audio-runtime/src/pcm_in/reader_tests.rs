@@ -1000,3 +1000,53 @@ fn a_resume_that_says_ok_while_still_suspended_stops_instead_of_spinning() {
     assert_eq!(stopped, Some(StopReason::RecoveryFailed));
     assert!(rig.fake.resumes <= RECOVERY_ATTEMPTS + 1, "{} resumes", rig.fake.resumes);
 }
+
+#[test]
+fn an_xrun_during_a_restarts_warm_up_is_a_new_counted_episode() {
+    // Hardware (2026-12-19 deploy): warmups ran ahead of xruns, because an xrun
+    // after a restart's good statuses but before its warm-up ended was taken
+    // for the same episode: not counted, not toward the storm bound.
+    let mut rig = Rig::warming();
+    for i in 0..150 {
+        jitter_step(&mut rig, i);
+    }
+    rig.fake.inject_xrun();
+    let mut i = 150;
+    while !matches!(jitter_step(&mut rig, i), Step::Recovered) {
+        i += 1;
+        assert!(i < 400);
+    }
+    assert_eq!(rig.counters.xruns(), 1);
+    // Good statuses inside the new warm-up, then another overrun.
+    for j in 0..30 {
+        jitter_step(&mut rig, 1000 + j);
+    }
+    assert!(rig.counters.warming());
+    assert_eq!(rig.counters.xruns(), 1);
+    rig.fake.inject_xrun();
+    for j in 0..5 {
+        jitter_step(&mut rig, 2000 + j);
+    }
+    assert_eq!(rig.counters.xruns(), 2, "a second overrun in the warm-up is its own episode");
+    assert_eq!(rig.counters.xruns_in_warmup(), 1);
+}
+
+#[test]
+fn six_xruns_inside_warm_ups_stop_the_reader_for_a_reopen() {
+    let mut rig = Rig::warming();
+    for i in 0..150 {
+        jitter_step(&mut rig, i);
+    }
+    let mut stopped = None;
+    'outer: for round in 0..12u32 {
+        rig.fake.inject_xrun();
+        for j in 0..40 {
+            if let Step::Stopped(reason) = jitter_step(&mut rig, 3000 + round * 100 + j) {
+                stopped = Some(reason);
+                break 'outer;
+            }
+        }
+    }
+    assert_eq!(stopped, Some(StopReason::XrunStorm));
+    assert!(rig.counters.xruns() >= 6);
+}

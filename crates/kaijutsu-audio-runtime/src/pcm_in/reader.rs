@@ -171,6 +171,9 @@ pub(crate) struct ReaderCounters {
     warmup_skipped_frames: AtomicU64,
     warmup_skipped_ns: AtomicU64,
     warmup_last_ns: AtomicU64,
+    xruns_in_warmup: AtomicU64,
+    avail_max: AtomicU64,
+    status_gap_max_ns: AtomicU64,
 }
 
 impl ReaderCounters {
@@ -203,6 +206,20 @@ impl ReaderCounters {
     /// this phase.
     pub(crate) fn warming(&self) -> bool {
         self.warming.load(Ordering::Acquire)
+    }
+    /// Xrun episodes that began while a warm-up was running.
+    pub(crate) fn xruns_in_warmup(&self) -> u64 {
+        self.xruns_in_warmup.load(Ordering::Relaxed)
+    }
+    /// The most frames any good status reported ready: how close the stream
+    /// came to overrunning the hardware buffer.
+    pub(crate) fn avail_max(&self) -> u64 {
+        self.avail_max.load(Ordering::Relaxed)
+    }
+    /// The longest gap between two consecutive statuses (a late wake or a
+    /// slow device).
+    pub(crate) fn status_gap_max_ns(&self) -> u64 {
+        self.status_gap_max_ns.load(Ordering::Relaxed)
     }
     /// Warm-ups begun: the first, plus one per restart.
     pub(crate) fn warmups(&self) -> u64 {
@@ -273,6 +290,10 @@ pub(crate) struct Reader {
     /// A resume succeeded and the next pump's one status decides whether the
     /// stream came back Prepared (and must be started) or Running.
     check_prepared: bool,
+    /// A restart has not yet been followed by a good status: another error
+    /// now is the same episode. Warm-up statuses count as good.
+    restart_unconfirmed: bool,
+    last_status_at: Option<u64>,
     /// Suspends in a row with no good status between.
     suspend_streak: u32,
     consecutive_refusals: u32,
@@ -320,6 +341,8 @@ impl Reader {
             recovery_attempts: 0,
             resuming: None,
             check_prepared: false,
+            restart_unconfirmed: false,
+            last_status_at: None,
             suspend_streak: 0,
             consecutive_refusals: 0,
             quarantined: 0,
@@ -504,6 +527,13 @@ impl Reader {
         };
         self.consecutive_refusals = 0;
         self.suspend_streak = 0;
+        // A good status confirms the last restart; later errors are new.
+        self.restart_unconfirmed = false;
+        self.recovery_attempts = 0;
+        self.counters.avail_max.fetch_max(avail.max(0) as u64, Ordering::Relaxed);
+        if let Some(last) = self.last_status_at.replace(now.as_nanos()) {
+            self.counters.status_gap_max_ns.fetch_max(now.as_nanos().saturating_sub(last), Ordering::Relaxed);
+        }
         if trigger_changed && !self.warm.active && self.config.warmup {
             // A restart we did not make: the transient was seen after every
             // restart we did make, so expect it again.
@@ -644,7 +674,7 @@ impl Reader {
         pcm: &mut P,
         clock: &mut impl FnMut() -> MonotonicNs,
     ) -> Step {
-        if self.pending_resync {
+        if self.restart_unconfirmed {
             self.recovery_attempts += 1;
             if self.recovery_attempts >= RECOVERY_ATTEMPTS {
                 return self.stopped(StopReason::RecoveryFailed);
@@ -652,6 +682,9 @@ impl Reader {
         } else {
             let at = clock().as_nanos();
             self.counters.xruns.fetch_add(1, Ordering::Relaxed);
+            if self.warm.active {
+                self.counters.xruns_in_warmup.fetch_add(1, Ordering::Relaxed);
+            }
             let slot = self.xrun_episodes % XRUN_ESCALATE_COUNT;
             let fifth_back = self.xrun_times_ns[slot];
             let storm = self.xrun_episodes >= XRUN_ESCALATE_COUNT
@@ -664,6 +697,7 @@ impl Reader {
             self.recovery_attempts = 0;
         }
         self.pending_resync = true;
+        self.restart_unconfirmed = true;
         self.restart(pcm)
     }
 
