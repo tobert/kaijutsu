@@ -235,7 +235,7 @@ impl KjDispatcher {
         KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(rows))
     }
 
-    pub(super) fn board_read(
+    pub(crate) fn board_read(
         &self,
         topic_ref: &str,
         tail: usize,

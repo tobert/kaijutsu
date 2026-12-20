@@ -30,6 +30,44 @@ pub struct DocSnapshotRow {
 }
 
 impl KernelDb {
+    /// Record a delivery in the same transaction as its insert or release.
+    pub(crate) fn record_drift_delivery(&self, block: BlockId, delivery_seq: u64) -> KernelDbResult<()> {
+        let integer = |n| i64::try_from(n).map_err(|_| KernelDbError::Corrupt("drift delivery sequence exceeds SQLite's range".into()));
+        self.conn.execute(
+            "INSERT INTO drift_deliveries (context_id, sender, delivery_seq, block_seq) VALUES (?1, ?2, ?3, ?4)",
+            params![blob_param(block.context_id.as_bytes()), blob_param(block.principal_id.as_bytes()), integer(delivery_seq)?, integer(block.seq)?],
+        )?;
+        Ok(())
+    }
+
+    /// Current high-water mark for new waits. Empty correspondence starts at zero.
+    pub(crate) fn drift_delivery_head(&self, context: ContextId, sender: PrincipalId) -> KernelDbResult<u64> {
+        let version: i64 = self.conn.query_row(
+            "SELECT coalesce(max(delivery_seq), 0) FROM drift_deliveries WHERE context_id = ?1 AND sender = ?2",
+            params![blob_param(context.as_bytes()), blob_param(sender.as_bytes())], |row| row.get(0),
+        )?;
+        u64::try_from(version).map_err(|_| KernelDbError::Corrupt("negative drift delivery sequence".into()))
+    }
+
+    /// Ordered candidates; the block store still owns current visibility.
+    pub(crate) fn drift_deliveries_after(
+        &self, context: ContextId, sender: PrincipalId, after: u64,
+    ) -> KernelDbResult<Vec<(u64, BlockId)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT delivery_seq, block_seq FROM drift_deliveries
+             WHERE context_id = ?1 AND sender = ?2 AND delivery_seq > ?3 ORDER BY delivery_seq LIMIT 64",
+        )?;
+        let after = i64::try_from(after).map_err(|_| KernelDbError::Corrupt("drift cursor exceeds SQLite's range".into()))?;
+        let rows = stmt.query_map(params![blob_param(context.as_bytes()), blob_param(sender.as_bytes()), after], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (version, seq) = row?;
+            let unsigned = |n| u64::try_from(n).map_err(|_| KernelDbError::Corrupt("negative drift delivery sequence".into()));
+            Ok((unsigned(version)?, BlockId::new(context, sender, unsigned(seq)?)))
+        }).collect()
+    }
+
     /// Insert a new document.
     pub fn insert_document(&self, row: &DocumentRow) -> KernelDbResult<()> {
         Self::write_document(&self.conn, row)

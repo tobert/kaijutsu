@@ -352,6 +352,16 @@ CREATE TABLE IF NOT EXISTS oplog (
     FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
+-- Accepted incoming correspondence, in delivery rather than insertion order.
+-- Held items enter here only when released. No text is copied into this index.
+CREATE TABLE IF NOT EXISTS drift_deliveries (
+    context_id  BLOB    NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    sender      BLOB    NOT NULL,
+    delivery_seq INTEGER NOT NULL CHECK (delivery_seq > 0),
+    block_seq   INTEGER NOT NULL CHECK (block_seq >= 0),
+    PRIMARY KEY (context_id, sender, delivery_seq)
+) WITHOUT ROWID;
+
 -- ── Ingest Provenance (docs/ansi-and-beyond.md) ─────────────────
 -- The byte-for-byte original an ingest transform consumed to produce a
 -- block's content (today: 'ansi-strip'). Kernel-side only — never rides the

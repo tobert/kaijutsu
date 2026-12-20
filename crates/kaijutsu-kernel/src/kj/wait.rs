@@ -11,8 +11,13 @@
 //! The tail is a window over the durable log. `--since` advances a caller-owned
 //! cursor; readers do not consume one another's results.
 
+use std::time::Duration;
+
 use clap::{Parser, ValueEnum};
-use kaijutsu_types::{BlockKind, BlockSnapshot, ContentType, Role};
+use kaijutsu_types::{BlockKind, BlockSnapshot, ContentType, Role, Status};
+use tokio::time::Instant;
+
+use crate::flows::{BlockFlow, FlowRecv};
 
 use super::effect::{Classify, Effect};
 use super::refs;
@@ -74,7 +79,7 @@ impl TailFilter {
 #[derive(Parser, Debug)]
 #[command(
     name = "wait",
-    about = "Wait for a context to finish its accepted turns, a shell operation, an ask decision, or a kaish job.",
+    about = "Wait for a turn, shell operation, ask, kaish job, incoming drift, or board post.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -88,7 +93,16 @@ pub(crate) struct WaitArgs {
     /// Wait for this process-local kaish job in the target context.
     #[arg(long, conflicts_with_all = ["operation", "ask", "since"])]
     job: Option<u64>,
-    /// Report only blocks after this one.
+    /// Wait for a visible drift from this character in your current context.
+    #[arg(long, conflicts_with_all = ["operation", "ask", "job", "topic", "target", "max_blocks", "max_bytes", "include"])]
+    from: Option<String>,
+    /// Wait for posts in this board topic.
+    #[arg(long, conflicts_with_all = ["operation", "ask", "job", "since", "target", "max_blocks", "max_bytes", "include"])]
+    topic: Option<String>,
+    /// With `--topic`, report posts after this post number (defaults to 0).
+    #[arg(long, requires = "topic", conflicts_with_all = ["from", "operation", "ask", "job", "since", "target", "max_blocks", "max_bytes", "include"])]
+    after: Option<usize>,
+    /// Report only blocks after this block ID, or resume `--from` from its returned cursor.
     #[arg(long)]
     since: Option<String>,
     /// Stop waiting after this long and report status `running` with current observations (`120`, `90s`, `20m`, `2h`, `7d`).
@@ -274,6 +288,18 @@ impl KjDispatcher {
             }
         };
 
+        if parsed.from.is_some() || parsed.topic.is_some() {
+            let Some(deadline) = Instant::now().checked_add(Duration::from_secs(parsed.timeout)) else {
+                return KjResult::Err("kj wait: --timeout is too large".into());
+            };
+            if let Some(sender) = parsed.from.as_deref() {
+                return self.wait_for_drift(sender, parsed.since.as_deref(), deadline, caller).await;
+            }
+            if let Some(topic) = parsed.topic.as_deref() {
+                return self.wait_for_topic(topic, parsed.after, deadline, caller).await;
+            }
+        }
+
         let target = {
             let db = self.kernel_db().lock();
             match refs::resolve_context_arg(parsed.target.as_deref(), caller, &db) {
@@ -389,6 +415,108 @@ impl KjDispatcher {
                     if context_id == target => Some(("failed", error, None)),
                 _ => continue,
             };
+        }
+    }
+
+    /// A fresh waiter takes the current version as its floor. A delivery after
+    /// that read but before subscribe is still in the first durable scan.
+    async fn wait_for_drift(&self, sender_name: &str, since: Option<&str>, deadline: Instant, caller: &KjCaller) -> KjResult {
+        let context = match caller.require_context() {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let not_owned = || KjResult::Err("kj wait: --from requires a context you perform or own".into());
+        if !self.holds_context_authority(caller, context) {
+            return not_owned();
+        }
+        let character = self.kernel_db().lock().get_character_by_name(sender_name);
+        let sender = match character {
+            Ok(Some(character)) => character.principal_id,
+            Ok(None) => return KjResult::Err(format!("kj wait: no character named {sender_name:?}")),
+            Err(error) => return KjResult::Err(format!("kj wait: {error}")),
+        };
+        let head = match self.kernel_db().lock().drift_delivery_head(context, sender) {
+            Ok(head) => head,
+            Err(error) => return KjResult::Err(format!("kj wait: {error}")),
+        };
+        let prefix = format!("drift-v1:{}:{}:", context.to_hex(), sender.to_hex());
+        let cursor = |version| format!("{prefix}{version}");
+        let mut after = match since {
+            None => head,
+            Some(since) => match since.strip_prefix(&prefix).and_then(|s| s.parse::<u64>().ok()) {
+                Some(version) if version <= head => version,
+                _ => return KjResult::Err("kj wait: --since must be a drift cursor for this context and sender".into()),
+            },
+        };
+        let subscribe = || self.kernel().block_flows().subscribe_filtered("block.*", move |event| {
+            event.context_id() == context && match event {
+                BlockFlow::Inserted { block, .. } => block.id.principal_id == sender && block.kind == BlockKind::Drift,
+                BlockFlow::StatusChanged { block_id, status: Status::Done, .. } => block_id.principal_id == sender,
+                _ => false,
+            }
+        });
+        let mut sub = subscribe();
+        let timeout = |after| {
+            let cursor = cursor(after);
+            KjResult::ok_ephemeral_with_data(format!("No drift from {sender_name}; cursor: {cursor}"), ContentType::Plain,
+                serde_json::json!({"kind":"drift", "status":"timeout", "sender":sender_name, "cursor":cursor}))
+        };
+        let cancelled = || KjResult::Err("kj wait: cancelled".into());
+        loop {
+            if caller.cancel.is_cancelled() {
+                return cancelled();
+            }
+            let candidates = self.kernel_db().lock().drift_deliveries_after(context, sender, after);
+            let candidates = match candidates {
+                Ok(rows) => rows,
+                Err(error) => return KjResult::Err(format!("kj wait: {error}")),
+            };
+            let more = !candidates.is_empty();
+            if more && !self.blocks.contains(context)
+                && let Err(error) = self.blocks.load_one_from_db(context) {
+                return KjResult::Err(format!("kj wait: {error}"));
+            }
+            for (version, id) in candidates {
+                if caller.cancel.is_cancelled() {
+                    return cancelled();
+                }
+                let block = match self.blocks.get_block_snapshot(context, &id) {
+                    Ok(block) => block,
+                    Err(error) => return KjResult::Err(format!("kj wait: {error}")),
+                };
+                after = version;
+                let Some(block) = block.filter(|b| b.kind == BlockKind::Drift && b.status == Status::Done
+                    && !b.excluded && !b.ephemeral) else { continue; };
+                // Ownership can change while the waiter is parked.
+                if !self.holds_context_authority(caller, context) {
+                    return not_owned();
+                }
+                let cursor = cursor(after);
+                return KjResult::ok_ephemeral_with_data(
+                    format!("Drift from {sender_name} — cursor: {cursor}\n\n{}", block.content), ContentType::Plain,
+                    serde_json::json!({"kind":"drift", "status":"delivered", "sender":sender_name,
+                        "cursor":cursor, "block_id":id.to_key(), "body":block.content}),
+                );
+            }
+            if Instant::now() >= deadline {
+                return timeout(after);
+            }
+            if more {
+                // Catch-up scans bounded pages, and yields between them so the
+                // cancellation owner can run even after a large hidden prefix.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = caller.cancel.cancelled() => return cancelled(),
+                _ = tokio::time::sleep_until(deadline) => return timeout(after),
+                event = sub.recv_event() => match event {
+                    Some(FlowRecv::Message(_)) => {},
+                    Some(FlowRecv::Terminated(_)) => sub = subscribe(),
+                    None => return KjResult::Err("kj wait: block flow closed".into()),
+                },
+            }
         }
     }
 
@@ -618,6 +746,158 @@ mod tests {
         assert!(WaitArgs::try_parse_from(["--job", "1", "--since", "block"]).is_err());
     }
 
+    #[test]
+    fn correspondence_wait_uses_a_character_and_its_own_cursor() {
+        let parsed = WaitArgs::try_parse_from(["--from", "sender", "--since", "cursor", "--timeout", "4m"]).unwrap();
+        assert_eq!(parsed.from.as_deref(), Some("sender"));
+        assert_eq!(parsed.since.as_deref(), Some("cursor"));
+        assert_eq!(parsed.timeout, 240);
+        for selector in ["--operation", "--ask", "--job"] {
+            assert!(WaitArgs::try_parse_from(["--from", "sender", selector, "1"]).is_err());
+        }
+        assert!(WaitArgs::try_parse_from(["--from", "sender", "other-context"]).is_err());
+        assert!(WaitArgs::try_parse_from(["--from", "sender", "--topic", "owner/board/topic"]).is_err());
+        assert!(WaitArgs::try_parse_from(["--from", "sender", "--after", "0"]).is_err());
+        assert!(WaitArgs::try_parse_from(["--topic", "owner/board/topic", "--since", "cursor"]).is_err());
+        let topic = WaitArgs::try_parse_from(["--topic", "owner/board/topic", "--after", "7"]).unwrap();
+        assert_eq!(topic.after, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_correspondence_wait_reports_timeout_with_a_cursor() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("waiter"), None, PrincipalId::new());
+        let help = d.dispatch(&[s("wait"), s("--help")], &caller_with_context(ctx)).await;
+        for flag in ["--from", "--since", "--timeout", "--topic", "--after"] {
+            assert!(help.message().contains(flag), "{}", help.message());
+        }
+        let r = d.dispatch(&[s("wait"), s("--from"), s(TEST_PERFORMER), s("--timeout"), s("0")],
+            &performer_caller(&d, ctx)).await;
+        let data = data_of(&r);
+        assert_eq!(data["status"], "timeout");
+        assert!(data["cursor"].is_string());
+        assert!(data.get("body").is_none());
+    }
+
+    fn drift_wait(cursor: Option<&str>, timeout: &str) -> Vec<String> {
+        let mut args = vec![s("wait"), s("--from"), s(TEST_PERFORMER), s("--timeout"), s(timeout)];
+        if let Some(cursor) = cursor { args.extend([s("--since"), s(cursor)]); }
+        args
+    }
+
+    fn drift_fixture(d: &KjDispatcher) -> (ContextId, ContextId, PrincipalId, KjCaller) {
+        let sender = seed_test_performer(&d.kernel_db().lock());
+        let source = register_context(d, Some("source"), None, sender);
+        let target = register_context(d, Some("target"), None, PrincipalId::new());
+        seed(d, target, sender, &[]);
+        (source, target, sender, performer_caller(d, target))
+    }
+
+    #[tokio::test]
+    async fn drift_wait_resumes_between_calls_without_consuming_and_matches_the_author() {
+        let d = test_dispatcher().await;
+        let (source, target, sender, receiver) = drift_fixture(&d);
+        let no_cursor = d.dispatch(&drift_wait(None, "0"), &receiver).await;
+        let start = data_of(&no_cursor);
+        let cursor = start["cursor"].as_str().unwrap();
+        let other = PrincipalId::new();
+        let impostor_source = register_context(&d, Some("other-source"), None, other);
+        let impostor = performer_caller_as(&d, impostor_source, other);
+        let author = performer_caller_as(&d, source, sender);
+        let send = [s("drift"), s("push"), s("target"), s("body with a newline\nand more")];
+        let imitation = d.dispatch(&[s("drift"), s("push"), s("target"), s(TEST_PERFORMER)], &impostor).await;
+        assert!(imitation.is_ok(), "{}", imitation.message());
+        let skip = d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await;
+        assert_eq!(data_of(&skip)["cursor"], cursor);
+        assert_eq!(data_of(&skip)["status"], "timeout");
+        let pushed = d.dispatch(&send, &author).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+        let resumed = d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await;
+        let data = data_of(&resumed);
+        assert_eq!(data["body"], send[3]);
+        assert!(resumed.message().ends_with(&send[3]));
+        assert_eq!(data_of(&d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await), data);
+        assert_eq!(data_of(&d.dispatch(&drift_wait(data["cursor"].as_str(), "0"), &receiver).await)["status"], "timeout");
+        assert_eq!(data_of(&d.dispatch(&drift_wait(None, "0"), &receiver).await)["status"], "timeout");
+        assert!(!d.dispatch(&drift_wait(Some(cursor), "0"), &author).await.is_ok());
+        let outsider = d.dispatch(&drift_wait(Some(cursor), "0"), &caller_with_context(target)).await;
+        assert_eq!(outsider.message(), "kj wait: --from requires a context you perform or own");
+        assert!(!d.kernel().turn_in_flight(target));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drift_wait_receives_after_subscription_and_recovers_a_flow_gap() {
+        for overflow in [false, true] {
+            let d = test_dispatcher_with_block_flows(4).await;
+            let (source, target, sender, receiver) = drift_fixture(&d);
+            let args = drift_wait(None, "4m");
+            let mut wait = std::pin::pin!(d.dispatch(&args, &receiver));
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+            if overflow {
+                let flows = d.kernel().block_flows();
+                for version in 1..=(flows.capacity() as u64 + 1) {
+                    flows.publish(BlockFlow::StatusChanged {
+                        context_id: target, block_id: BlockId::new(target, sender, 1),
+                        status: Status::Done, version, source: crate::flows::OpSource::Local,
+                    });
+                }
+            }
+            d.block_store().insert_delivered_drift_as(target, None, "after subscribe", source, None,
+                kaijutsu_types::DriftKind::Push, sender).unwrap();
+            assert_eq!(data_of(&wait.await)["body"], "after subscribe");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drift_wait_times_out_and_cancels_without_leaving_a_subscriber() {
+        let d = test_dispatcher().await;
+        let (_, _, _, receiver) = drift_fixture(&d);
+        let flows = d.kernel().block_flows();
+        let before = flows.topic_subscribers("block.inserted");
+        let args = drift_wait(None, "4m");
+        let mut wait = std::pin::pin!(d.dispatch(&args, &receiver));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(flows.topic_subscribers("block.inserted"), before + 1);
+        receiver.cancel.cancel();
+        assert_eq!(wait.await.message(), "kj wait: cancelled");
+        assert_eq!(flows.topic_subscribers("block.inserted"), before);
+
+        let receiver = performer_caller(&d, receiver.inv.context_id.unwrap());
+        let began = Instant::now();
+        let timeout = d.dispatch(&args, &receiver).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(240));
+        assert!(timeout.message().starts_with("No drift from "));
+        assert_eq!(data_of(&timeout)["status"], "timeout");
+        assert_eq!(flows.topic_subscribers("block.inserted"), before);
+    }
+
+    #[tokio::test]
+    async fn drift_wait_only_reports_delivered_and_currently_visible_blocks() {
+        use kaijutsu_types::DriftKind;
+        let d = test_dispatcher().await;
+        let (source, target, sender, receiver) = drift_fixture(&d);
+        let store = d.block_store();
+        let start = data_of(&d.dispatch(&drift_wait(None, "0"), &receiver).await);
+        let held = store.insert_held_drift_block_as(target, None, "late release", source, None, DriftKind::Push, sender).unwrap();
+        let denied = store.insert_held_drift_block_as(target, None, "rejected", source, None, DriftKind::Push, sender).unwrap();
+        store.settle_held_drift(target, &denied, false).unwrap();
+        store.insert_drift_block_as(target, None, None, "copied/internal", source, None, DriftKind::Push, Some(sender)).unwrap();
+        let hidden = store.insert_delivered_drift_as(target, None, "curated out", source, None, DriftKind::Push, sender).unwrap();
+        store.set_excluded(target, &hidden, true).unwrap();
+        store.insert_delivered_drift_as(target, None, "notification", source, None, DriftKind::Notification, sender).unwrap();
+        store.insert_delivered_drift_as(target, None, "visible now", source, None, DriftKind::Push, sender).unwrap();
+        let first = data_of(&d.dispatch(&drift_wait(start["cursor"].as_str(), "0"), &receiver).await);
+        assert_eq!(first["body"], "visible now");
+        let waiting = d.dispatch(&drift_wait(first["cursor"].as_str(), "0"), &receiver).await;
+        assert!(data_of(&waiting).get("body").is_none());
+        // Release order, not insertion order, determines what resumes next.
+        store.settle_held_drift(target, &held, true).unwrap();
+        store.evict_for_test(target);
+        let released = data_of(&d.dispatch(&drift_wait(first["cursor"].as_str(), "0"), &receiver).await);
+        assert_eq!(released["body"], "late release");
+        assert_eq!(released["block_id"], held.to_key());
+    }
+
     fn s(v: &str) -> String {
         v.to_string()
     }
@@ -629,7 +909,7 @@ mod tests {
             other => panic!("expected structured data, got: {}", other.message()),
         }
     }
-    use kaijutsu_types::{BlockId, ContextId, PrincipalId, Status};
+    use kaijutsu_types::{BlockId, ContextId, PrincipalId};
 
     /// A snapshot with just the fields the wait predicates read.
     fn snap(role: Role, kind: BlockKind, status: Status, content: &str) -> BlockSnapshot {

@@ -164,6 +164,18 @@ blocks:
   waits for accepted turns, a background shell `--operation`, an `--ask`
   decision, or a kaish `--job`, returning the newest blocks and a `cursor` for
   the next wait (`status: idle | ask | running`).
+- **Incoming drift.** `kj wait --from '<character>' --timeout 4m` reads the
+  next visible drift push from that character in the current context. It
+  neither wakes a context nor consumes the message. Without `--since`, it
+  starts at the current delivery position, not in history. Pass the returned
+  `cursor` back with `--since` to include messages delivered between calls.
+  A matching result has the body and cursor; a timeout has only a receipt
+  and cursor. Use a cursor with the same context and character, including
+  when retrying a timeout. Held pushes count only when actually released;
+  rejected, excluded, and private blocks are not returned. The delivery
+  index starts empty on upgrade; it does not infer delivery from old blocks.
+  Do not use a blocking wait over MCP where cancelling the shell interrupts
+  the joined context rather than just the wait.
 - **Claude Code peers (`kj cc`).** A bound `kaijutsu-mcp` session attaches in
   the peer registry as `mcp/<label>`. With `cc` or `house`, `kj cc list`
   reads Claude Code's local session files (`~/.claude/sessions/`). Use the

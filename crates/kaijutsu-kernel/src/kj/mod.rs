@@ -20,6 +20,7 @@ pub mod binding;
 pub mod ledger;
 pub mod block;
 pub mod board;
+mod wait_topic;
 pub mod cache;
 pub mod cas;
 pub mod cc;
@@ -1426,7 +1427,12 @@ pub(crate) mod test_helpers {
     /// failure), so it binds nothing, and the boot-refusal path must say so
     /// loudly rather than serve an inert root.
     pub async fn test_dispatcher_no_root_bucket() -> KjDispatcher {
-        test_dispatcher_configured_ex(kaijutsu_types::TimeoutPolicy::default(), Some("person")).await
+        test_dispatcher_configured_ex(kaijutsu_types::TimeoutPolicy::default(), Some("person"), None).await
+    }
+
+    /// Share the block publisher's bus with the kernel, as the server does.
+    pub async fn test_dispatcher_with_block_flows(capacity: usize) -> KjDispatcher {
+        test_dispatcher_configured_ex(kaijutsu_types::TimeoutPolicy::default(), None, Some(capacity)).await
     }
 
     /// Occupy every worker-pool thread with a task that blocks its thread, so
@@ -1452,7 +1458,7 @@ pub(crate) mod test_helpers {
     async fn test_dispatcher_configured(
         policy: kaijutsu_types::TimeoutPolicy,
     ) -> KjDispatcher {
-        test_dispatcher_configured_ex(policy, None).await
+        test_dispatcher_configured_ex(policy, None, None).await
     }
 
     /// Like [`test_dispatcher_configured`], but when `strip_rc_bucket` names
@@ -1464,6 +1470,7 @@ pub(crate) mod test_helpers {
     async fn test_dispatcher_configured_ex(
         policy: kaijutsu_types::TimeoutPolicy,
         strip_rc_bucket: Option<&str>,
+        block_flow_capacity: Option<usize>,
     ) -> KjDispatcher {
         let drift = shared_drift_router();
         let kernel_db = Arc::new(parking_lot::Mutex::new(
@@ -1486,7 +1493,13 @@ pub(crate) mod test_helpers {
             seed_test_performer(&db);
         }
         let workspace = kernel_db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
-        let blocks = shared_block_store_with_db(kernel_db.clone(), workspace, PrincipalId::system());
+        let block_flows = block_flow_capacity.map(crate::flows::shared_block_flow_bus);
+        let blocks = match &block_flows {
+            Some(flows) => Arc::new(crate::block_store::BlockStore::with_db_and_flows(
+                kernel_db.clone(), workspace, PrincipalId::system(), flows.clone(),
+            )),
+            None => shared_block_store_with_db(kernel_db.clone(), workspace, PrincipalId::system()),
+        };
         // One throwaway root holds BOTH the kernel data_dir and the seeded
         // /config/rc tree, so the kernel's cleanup guard removes them together when
         // the dispatcher (and its kernel) drops — no leaked `/tmp` dirs across
@@ -1502,12 +1515,11 @@ pub(crate) mod test_helpers {
             std::fs::remove_dir_all(rc_tmp.join(bucket))
                 .expect("remove rc bucket for test");
         }
-        let kernel = Arc::new(
-            Kernel::new("test", &kernel_data, blocks.clone(), kernel_db.clone())
-                .await
-                .with_timeouts(policy)
-                .with_temp_cleanup(root.clone()),
-        );
+        let kernel = match block_flows {
+            Some(flows) => Kernel::with_flows(KernelId::new(), "test", flows, &kernel_data, blocks.clone(), kernel_db.clone()).await,
+            None => Kernel::new("test", &kernel_data, blocks.clone(), kernel_db.clone()).await,
+        };
+        let kernel = Arc::new(kernel.with_timeouts(policy).with_temp_cleanup(root.clone()));
         // Rc uses real host files; every accepted block mutation is journaled.
         kernel
             .mount(RC_ROOT, crate::vfs::LocalBackend::new(&rc_tmp))
