@@ -214,6 +214,10 @@ where
     };
     let started = startup("setting its priority").and_then(|first| {
         match first {
+            Startup::Priority(Ok(())) if rt_priority == 0 => tracing::warn!(
+                source = %address,
+                "music input reader runs without real-time priority (--rt-priority 0); a scheduling stall longer than the buffer (about 200 ms) would lose audio"
+            ),
             Startup::Priority(Ok(())) => {}
             Startup::Priority(Err(error)) => {
                 tracing::warn!(source = %address, "{error}; continuing at the current scheduling priority");
@@ -476,6 +480,33 @@ mod tests {
         let warning = lines.iter().find(|line| line.contains("WARN") && line.contains("RT priority")).unwrap_or_else(|| panic!("no warning: {lines:#?}"));
         assert!(warning.contains("continuing at the current scheduling priority"), "{warning}");
         assert!(closed.load(Ordering::SeqCst), "the PCM is closed when the owner returns");
+    }
+
+    #[test]
+    fn a_reader_without_rt_priority_says_so_once_at_open() {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = Owner {
+            address: ADDRESS.into(),
+            name: "fake".into(),
+            clock: KernelClockHandle::new(),
+            store: Arc::new(Mutex::new(PcmHistoryStore::default())),
+            rt_priority: 0,
+            stop: stop.clone(),
+            ready: ready_tx,
+        };
+        let stopper = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let _ = ready_rx.recv_timeout(Duration::from_secs(3));
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        let lines = captured_lines(|| run_owner(owner, opener(ThreadFake::new(Arc::new(AtomicBool::new(false))))));
+        stopper.join().unwrap();
+        let warnings: Vec<_> = lines.iter().filter(|line| line.contains("without real-time priority")).collect();
+        assert_eq!(warnings.len(), 1, "{lines:#?}");
+        assert!(warnings[0].contains("WARN"));
     }
 
     #[test]
