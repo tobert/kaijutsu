@@ -482,7 +482,7 @@ impl Classify for PriceArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::{caller_with_context, performer_caller, register_context, test_caller, test_dispatcher};
+    use super::super::test_helpers::{performer_caller, register_context, test_caller, test_dispatcher};
     use super::*;
     use kaijutsu_types::PrincipalId;
 

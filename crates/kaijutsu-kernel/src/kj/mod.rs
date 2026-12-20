@@ -603,12 +603,11 @@ impl KjDispatcher {
 
         // House and senpai verbs are refused here, before any handler (or the
         // destructive-verb latch) runs.
-        // An enrolled agent key bootstraps its own seat with `session` and
-        // `character show` from a console whose loadout it does not hold;
-        // those handlers narrow it to that one seat (`enrolled_bootstrap`).
-        let enrolled_seat_verb = matches!(house::canonical_verb(cmd), "session" | "character")
-            && self.enrolled_bootstrap(caller).is_some();
-        if (house::is_house_verb(cmd) || house::is_senpai_verb(cmd)) && !enrolled_seat_verb {
+        // An enrolled agent key bootstraps its own seat from a console whose
+        // loadout it does not hold, with exactly the `session` and
+        // `character show` shapes the wire admits (`effect::seat_bootstrap`);
+        // the handlers narrow it to that one seat (`enrolled_bootstrap`).
+        if (house::is_house_verb(cmd) || house::is_senpai_verb(cmd)) && !self.is_enrolled_seat_bootstrap(argv, caller) {
             match self.verb_restrictions(caller) {
                 Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
                     "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
@@ -962,6 +961,17 @@ impl KjDispatcher {
             owner,
             console,
         })
+    }
+
+    /// Whether `argv` is a senpai-verb shape of an enrolled agent key's own-seat
+    /// bootstrap: `session attach`, `session list`, `session show`, or
+    /// `character show` of its own character, as [`effect::seat_bootstrap`]
+    /// reads them. Asked only of a house or senpai verb.
+    fn is_enrolled_seat_bootstrap(&self, argv: &[String], caller: &KjCaller) -> bool {
+        self.enrolled_bootstrap(caller).is_some_and(|bootstrap| matches!(
+            effect::seat_bootstrap(argv, &bootstrap.agent_name),
+            Some(effect::SeatBootstrap::SessionAttach | effect::SeatBootstrap::SessionRead | effect::SeatBootstrap::CharacterShow)
+        ))
     }
 
     /// Whether `ctx`'s live lineage root is the caller's principal, on a session

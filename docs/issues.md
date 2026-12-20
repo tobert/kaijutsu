@@ -88,6 +88,13 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   but `kj ledger allow` in the REPL sees a closed session and refuses
   (inferred from the code, not reproduced). Decide whether a REPL takes the
   attaching connection's session.
+- **Two entries skip a gate.**
+  Found while opening PCM keep (Kaibo review, 2026-12-19). `replExec`
+  runs kaish with no `shell_pre_call_hooks`, so the REPL skips the shell gate's
+  ask tier; `executeKj` skips the facade check `shellExecute` applies. The
+  design calls capabilities focus, not security (`docs/instrument-design.md`),
+  but the gate's ask tier is meant to see every statement. Decide whether the
+  REPL should meet the gate and `executeKj` the facade.
 - **Why a mismatched period wedges the bluebox is not established.** A 240/9600
   capture beside 241/482 playback wedged it (2026-12-19); 241/9640 beside the
   same playback ran clean for 60 s, so capture now matches playback's period and

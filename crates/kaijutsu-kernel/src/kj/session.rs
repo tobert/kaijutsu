@@ -1958,4 +1958,29 @@ mod tests {
             assert!(shown.is_ok(), "show {target}: {}", shown.message());
         }
     }
+
+    /// The verb gate lets an enrolled key through with the seat-bootstrap
+    /// shapes only (`effect::seat_bootstrap`): its own character sheet, not the
+    /// person's, another agent's or the list of characters, and no other house
+    /// or senpai verb.
+    #[tokio::test]
+    async fn an_enrolled_agent_reads_only_its_own_character_sheet() {
+        let e = enrolled().await;
+        let _ = character(&e.d, "bystander", "kohai");
+        let person = e.d.kernel_db().lock().get_character(e.amy.inv.actor_id).unwrap().unwrap().name;
+        let own = e.d.dispatch(&argv(&["character", "show", "enrolled-agent"]), &e.agent).await;
+        assert!(own.is_ok(), "{}", own.message());
+        for words in [
+            vec!["character", "show", person.as_str()],
+            vec!["character", "show", "bystander"],
+            vec!["character", "list"],
+            vec!["character", "list", "--all"],
+            vec!["ledger", "list"],
+            vec!["rc", "list"],
+        ] {
+            let result = e.d.dispatch(&argv(&words), &e.agent).await;
+            assert!(!result.is_ok() && result.message().contains("not part of this context's work"), "{words:?}: {}", result.message());
+        }
+        assert!(e.d.dispatch(&argv(&["character", "list"]), &e.amy).await.is_ok(), "the person's own view is whole");
+    }
 }
