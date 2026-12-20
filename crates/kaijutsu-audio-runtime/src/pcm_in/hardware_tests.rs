@@ -7,6 +7,18 @@
 //!   cargo test -p kaijutsu-audio-runtime --lib hardware_ -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
+//! Run them in BOTH profiles. A release build once read every status as zeros
+//! (alsa-rs wrote through a pointer derived from `&self`; the optimizer assumed
+//! the buffer unchanged) while every debug run passed; capture now owns its
+//! status buffer, and these tests are the only check that a status read in the
+//! optimized build is real. The release command adds `--release`:
+//!
+//! ```text
+//! KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0 nice -n 19 \
+//!   cargo test --release -p kaijutsu-audio-runtime --lib hardware_open_and_read hardware_sleep \
+//!   -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
 //! `KAIJUTSU_TEST_RATE` (default 48000) is the device's native rate. The
 //! reader runs on the test thread at normal priority; what these tests check
 //! is the ALSA timestamps and recovery, not the RT scheduling.
