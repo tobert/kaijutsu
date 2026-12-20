@@ -128,7 +128,7 @@ impl CapturePcm for Probe {
         if self.first_statuses.len() < 20 {
             self.first_statuses.push(line.clone());
         }
-        if verdict.is_err() {
+        if verdict.is_err() && self.refusals.len() < 1000 {
             self.refusals.push(line);
         }
         self.statuses += 1;
@@ -200,7 +200,7 @@ impl Live {
         let parts = PcmCaptureQueue::split(format).unwrap();
         let counters = Arc::new(ReaderCounters::default());
         let origin = take_origin().unwrap();
-        let config = ReaderConfig { format, buffer: opened.buffer, origin, epoch_origin_ns: 1_000_000_000_000 };
+        let config = ReaderConfig { format, buffer: opened.buffer, origin, epoch_origin_ns: 1_000_000_000_000, warmup: true };
         let now_cell = std::rc::Rc::new(std::cell::Cell::new(0));
         let reader = Reader::new(parts.producer, config, counters.clone(), Arc::new(AtomicBool::new(false)));
         let mut store = PcmHistoryStore::default();
@@ -249,6 +249,11 @@ impl Live {
             "counters: xruns={} suspends={} refused_blocks={} quarantined_frames={} estimated_lost_frames={} stop_code={} stop_errno={}",
             counters.xruns(), counters.suspends(), counters.refused_blocks(), counters.quarantined_frames(),
             counters.estimated_lost_frames(), counters.stop_code(), counters.stop_errno()
+        );
+        println!(
+            "warm-up: warmups={} warming={} took_ms={} skipped_frames={} skipped_audio_ms={}",
+            counters.warmups(), counters.warming(), counters.warmup_last_ns() / 1_000_000,
+            counters.warmup_skipped_frames(), counters.warmup_skipped_ns() / 1_000_000
         );
         println!("frame_cursor={} statuses={}", self.reader.frame_cursor(), self.pcm.statuses);
         if let Some(last) = self.pcm.timings.last_mut()
@@ -328,8 +333,11 @@ fn hardware_open_and_read_for_ten_seconds() {
         live.pcm.stamp_age_ns.iter().copied().min().expect("statuses were read"),
         live.pcm.stamp_age_ns.iter().copied().max().unwrap(),
     );
-    assert!(min >= 0 && max <= 5_000_000, "every block needs 0 <= now - htstamp <= 5 ms, saw {min}..{max} ns");
-    assert_eq!(status.gaps, 0, "no gaps in ten seconds");
+    // htstamp may sit up to 1 ms ahead of `now`, which is observe's allowance.
+    assert!(min >= -1_000_000 && max <= 5_000_000, "every status needs -1 ms <= now - htstamp <= 5 ms, saw {min}..{max} ns");
+    assert!(!status.warming && live.counters.warmups() == 1, "one warm-up, finished");
+    assert!(live.counters.warmup_last_ns() < 1_500_000_000, "settled well inside the timeout");
+    assert_eq!(status.gaps, 0, "no gap after warm-up");
     assert_eq!((live.counters.xruns(), live.counters.refused_blocks()), (0, 0));
     let drift = status.drift_ppm.expect("ten seconds fit a rate");
     assert!(drift.abs() <= 200.0, "fitted rate is {drift} ppm from nominal");
@@ -344,14 +352,15 @@ fn hardware_sleep_20ms_after_start_leaves_no_gap() {
     let mut live = Live::open();
     live.start();
     std::thread::sleep(Duration::from_millis(20));
-    live.run(Duration::from_secs(3));
+    live.run(Duration::from_secs(4));
     let status = live.status();
     live.report();
     println!("{status:#?}");
     println!("first capture - trigger (ns): {:?}", live.pcm.first_capture_minus_trigger_ns);
     assert_eq!(status.gaps, 0, "a late first read must not split coverage");
     assert_eq!((live.counters.xruns(), live.counters.refused_blocks()), (0, 0));
-    assert!(status.covered_seconds > 2.5, "{status:?}");
+    assert!(!status.warming && live.counters.warmups() == 1, "one warm-up, finished");
+    assert!(status.covered_seconds > 2.5, "3 s after warm-up: {status:?}");
 }
 
 #[test]
@@ -360,7 +369,7 @@ fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
     init_tracing();
     let mut live = Live::open();
     live.start();
-    live.run(Duration::from_secs(1));
+    live.run(Duration::from_secs(2));
     let before = live.status();
     live.report();
     assert_eq!(before.gaps, 0);
@@ -371,6 +380,8 @@ fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
     live.report();
     println!("{after:#?} xruns={} estimated_lost={}", live.counters.xruns(), live.counters.estimated_lost_frames());
     assert_eq!(live.counters.xruns(), 1, "one xrun episode");
+    assert_eq!(live.counters.warmups(), 2, "the restart warmed up again");
+    assert!(!after.warming, "and finished");
     assert_eq!(after.generation, live.generation, "recovered in place: the generation does not change");
     assert_eq!(after.gaps, 1, "one gap");
     assert!(after.head_frame > before.head_frame, "flowing again");
@@ -401,7 +412,7 @@ fn hardware_ten_open_close_cycles_with_output_open() {
         live.start();
         // Sample the stream's own view every 100 ms, so a stream that never
         // delivers still says what state it is in.
-        for tick in 0..5 {
+        for tick in 0..12 {
             live.run(Duration::from_millis(100));
             match live.pcm.inner.status() {
                 Ok(s) => println!("cycle {cycle} +{}ms: state={:?} avail={} delay={} trigger={:?}", (tick + 1) * 100, s.state, s.avail, s.delay, s.trigger),
@@ -414,6 +425,7 @@ fn hardware_ten_open_close_cycles_with_output_open() {
         assert_eq!(live.counters.refused_blocks(), 0, "cycle {cycle}: a block was refused");
         assert_eq!((status.gaps, live.counters.xruns()), (0, 0), "cycle {cycle}");
         assert!(status.covered_seconds > 0.3, "cycle {cycle}: {status:?}");
+        assert!(!status.warming, "cycle {cycle}: still warming at 1.2 s");
         // Dropping `live` closes the PCM before the next cycle opens it.
     }
 }

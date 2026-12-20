@@ -101,7 +101,7 @@ impl FakePcm {
         self.trigger.map_or(0, |t| {
             let age = (self.clock.get() - t) as f64;
             let frames = match self.fast_start {
-                Some((factor, window)) => age.min(window as f64) * factor + (age - window as f64).max(0.0),
+                Some((factor, window)) => age.min(window as f64) * factor + (age - window as f64).max(0.0) * 1.000033,
                 None => age,
             };
             (frames * RATE as f64 / 1e9) as i64
@@ -240,6 +240,15 @@ struct Rig {
 impl Rig {
     /// A reader on a started stream at synthetic time 0.
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// A reader that warms up before committing, as production does.
+    fn warming() -> Self {
+        Self::build(true)
+    }
+
+    fn build(warmup: bool) -> Self {
         let clock = Rc::new(Cell::new(MONO0));
         let mut fake = FakePcm::new(clock.clone());
         fake.start().unwrap();
@@ -253,6 +262,7 @@ impl Rig {
             buffer: BUFFER,
             origin: Origin::new(base, MonotonicNs::from_nanos(MONO0)),
             epoch_origin_ns: 1_000_000_000_000,
+            warmup,
         };
         let reader = Reader::new(parts.producer, config, counters.clone(), stop.clone());
         Self { clock, fake, reader, consumer: parts.consumer, counters, stop, base }
@@ -846,4 +856,93 @@ fn start_up_a_stream_that_runs_fast_for_a_quarter_second_is_rejected_by_the_stor
     let mut rig = Rig::new();
     rig.steps(120);
     assert_eq!(start_up_loss(&mut rig), (0, 0));
+}
+
+/// The hardware trace shape: 49 frames/ms for 300 ms, then 48 with +33 ppm.
+/// Steps jitter by +-40 us around 5 ms.
+fn jitter_step(rig: &mut Rig, i: u32) -> Step {
+    let jitter = [0i64, 40_000, 0, -40_000][(i % 4) as usize];
+    rig.clock.set((rig.clock.get() as i64 + 5 * MS as i64 + jitter) as u64);
+    rig.pump()
+}
+
+#[test]
+fn warm_up_discards_the_fast_start_and_nothing_reaches_the_store_early() {
+    let mut rig = Rig::warming();
+    rig.fake.fast_start = Some((1.0208, 300 * MS));
+    let mut steps = Vec::new();
+    for i in 0..300 {
+        steps.push(jitter_step(&mut rig, i));
+        if i < 100 {
+            assert!(rig.consumer.is_empty(), "step {i}: committed audio while warming");
+        }
+    }
+    let first_read = steps.iter().position(|s| matches!(s, Step::Read { .. })).expect("it settles");
+    assert!(steps[..first_read].iter().all(|s| matches!(s, Step::Skipped { .. } | Step::Idle)));
+    let at_ms = (first_read as u64 + 1) * 5;
+    assert!((450..=900).contains(&at_ms), "settled at {at_ms} ms");
+    let c = rig.counters.clone();
+    assert_eq!((c.warmups(), c.warming()), (1, false));
+    let skipped_ms = c.warmup_skipped_ns() / 1_000_000;
+    assert!(skipped_ms > 300 + 6, "the flush and the settling time were skipped: {skipped_ms} ms");
+    assert!(c.warmup_skipped_frames().abs_diff(c.warmup_skipped_ns() * 48 / 1_000_000) <= 50);
+    assert!(c.warmup_last_ns() > 400 * MS && c.warmup_last_ns() < 900 * MS);
+    let (mut store, mut drainer, _) = rig.store();
+    rig.drain(&mut store, &mut drainer);
+    let status = store.inventory(rig.base + Duration::from_nanos(rig.elapsed_ns())).remove(0);
+    assert_eq!((status.gaps, status.lost_frames), (0, 0), "red without warm-up: the earlier 1-gap test");
+    let blocks = rig.pop_all();
+    assert!(blocks.is_empty(), "drained above");
+    assert!(frames_of(&steps) > 0 && c.refused_blocks() == 0 && c.xruns() == 0);
+}
+
+#[test]
+fn a_stream_that_never_settles_times_out_with_a_distinct_stop() {
+    let mut rig = Rig::warming();
+    rig.fake.fast_start = Some((1.0208, 1_000_000 * MS));
+    let mut stopped = None;
+    for i in 0..400 {
+        if let Step::Stopped(reason) = jitter_step(&mut rig, i) {
+            stopped = Some((reason, rig.elapsed_ns()));
+            break;
+        }
+        assert!(rig.consumer.is_empty());
+    }
+    let (reason, at) = stopped.expect("warm-up must time out");
+    assert_eq!(reason, StopReason::WarmupTimeout);
+    assert!((1_500 * MS..1_560 * MS).contains(&at), "at {} ms", at / MS);
+    assert_eq!(rig.counters.stop_code(), 7);
+    assert!(rig.counters.warming(), "never finished");
+    assert!(rig.counters.warmup_skipped_frames() > 0);
+}
+
+#[test]
+fn every_restart_warms_up_again_and_records_one_gap() {
+    let mut rig = Rig::warming();
+    for i in 0..150 {
+        jitter_step(&mut rig, i);
+    }
+    assert_eq!((rig.counters.warmups(), rig.counters.warming()), (1, false));
+    let before = rig.fake.starts;
+    rig.fake.inject_xrun();
+    let mut reads_while_warming = 0;
+    let mut recovered = false;
+    for i in 0..200 {
+        match jitter_step(&mut rig, i) {
+            Step::Recovered => recovered = true,
+            Step::Read { .. } if rig.counters.warming() => reads_while_warming += 1,
+            _ => {}
+        }
+        if recovered && !rig.counters.warming() {
+            break;
+        }
+    }
+    assert!(recovered && rig.fake.starts == before + 1);
+    assert_eq!((rig.counters.xruns(), rig.counters.warmups(), rig.counters.warming()), (1, 2, false));
+    assert_eq!(reads_while_warming, 0);
+    rig.steps(20);
+    let (mut store, mut drainer, _) = rig.store();
+    rig.drain(&mut store, &mut drainer);
+    let status = store.inventory(rig.base + Duration::from_nanos(rig.elapsed_ns())).remove(0);
+    assert_eq!(status.gaps, 1, "one gap for the whole restart: {status:?}");
 }

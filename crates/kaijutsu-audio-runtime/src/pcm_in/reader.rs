@@ -42,6 +42,32 @@ pub(crate) const RECOVERY_ATTEMPTS: u32 = 3;
 /// reader falls back to prepare and start.
 pub(crate) const RESUME_ATTEMPTS: u32 = 100;
 
+/// Warm-up. After the stream starts, and again after every restart, the
+/// reader reads frames out and discards them until frame position keeps pace
+/// with capture time, because the bluebox flushed about 6.8 ms of
+/// pre-buffered audio at 49 frames/ms (+20,900 ppm) for its first 300 ms, and
+/// those frames are older than their stamps say (inference from three
+/// hardware traces). Committing them put frame position 5 ms ahead of capture
+/// time and the store rejected a block.
+///
+/// Stable means: over the last `WARMUP_SPAN_NS` of capture time, frames
+/// advanced within `WARMUP_PPM` of the nominal rate, for `WARMUP_STABLE_RUN`
+/// statuses in a row. Against the traces: the transient runs at +20,900 ppm
+/// (21 times the limit); the transition window's 200 ms span reads +2,400 ppm
+/// at worst, so it fails; settled 100 ms windows reach -549 and +628 ppm (one
+/// packet of quantization or jitter), which a 200 ms span halves or cancels.
+/// 200 ppm over 100 ms is under one frame and is not usable as a rule.
+pub(crate) const WARMUP_SPAN_NS: u64 = 200_000_000;
+pub(crate) const WARMUP_PPM: f64 = 1000.0;
+pub(crate) const WARMUP_STABLE_RUN: u32 = 5;
+/// A stream that has not settled this long after its first status stops with
+/// `StopReason::WarmupTimeout`, and the supervisor reopens it. The traces
+/// settle by 400 ms (stable detected near 650 ms); 1.5 s is over twice that
+/// and still under the store's 2 s first-frame timeout, so the distinct stop
+/// arrives before the generic "no frames" error.
+pub(crate) const WARMUP_TIMEOUT_NS: u64 = 1_500_000_000;
+const WARMUP_SAMPLES: usize = 256;
+
 /// An errno from the PCM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Errno(pub i32);
@@ -86,6 +112,8 @@ pub(crate) enum StopReason {
     XrunStorm,
     /// `RECOVERY_ATTEMPTS` restarts without one good status.
     RecoveryFailed,
+    /// The stream did not settle within `WARMUP_TIMEOUT_NS`.
+    WarmupTimeout,
 }
 
 impl StopReason {
@@ -97,6 +125,7 @@ impl StopReason {
             StopReason::Refusals(_) => 4,
             StopReason::XrunStorm => 5,
             StopReason::RecoveryFailed => 6,
+            StopReason::WarmupTimeout => 7,
         }
     }
 }
@@ -112,6 +141,8 @@ pub(crate) enum Step {
     Quarantined { frames: u64 },
     /// The stream was restarted; a gap is recorded at the next good status.
     Recovered,
+    /// Warming up: this many frames were read and discarded, uncommitted.
+    Skipped { frames: u64 },
     /// The device is still waking from suspend; call again after ~1 ms.
     Recovering,
     Stopped(StopReason),
@@ -128,6 +159,11 @@ pub(crate) struct ReaderCounters {
     estimated_lost_frames: AtomicU64,
     stop_code: AtomicU32,
     stop_errno: AtomicI32,
+    warming: AtomicBool,
+    warmups: AtomicU64,
+    warmup_skipped_frames: AtomicU64,
+    warmup_skipped_ns: AtomicU64,
+    warmup_last_ns: AtomicU64,
 }
 
 impl ReaderCounters {
@@ -156,6 +192,26 @@ impl ReaderCounters {
     pub(crate) fn stop_errno(&self) -> i32 {
         self.stop_errno.load(Ordering::Relaxed)
     }
+    /// The reader is discarding a transient and has committed nothing in
+    /// this phase.
+    pub(crate) fn warming(&self) -> bool {
+        self.warming.load(Ordering::Acquire)
+    }
+    /// Warm-ups begun: the first, plus one per restart.
+    pub(crate) fn warmups(&self) -> u64 {
+        self.warmups.load(Ordering::Relaxed)
+    }
+    pub(crate) fn warmup_skipped_frames(&self) -> u64 {
+        self.warmup_skipped_frames.load(Ordering::Relaxed)
+    }
+    /// Audio time those frames span.
+    pub(crate) fn warmup_skipped_ns(&self) -> u64 {
+        self.warmup_skipped_ns.load(Ordering::Relaxed)
+    }
+    /// Wall time the last finished warm-up took, first status to exit.
+    pub(crate) fn warmup_last_ns(&self) -> u64 {
+        self.warmup_last_ns.load(Ordering::Relaxed)
+    }
 }
 
 /// The reader thread's loop: pump until the reader stops. The caller starts
@@ -168,7 +224,7 @@ pub(crate) fn run<P: CapturePcm>(reader: &mut Reader, pcm: &mut P) -> StopReason
         match reader.pump(pcm, &mut clock) {
             Step::Stopped(reason) => return reason,
             Step::Recovering => std::thread::sleep(Duration::from_millis(1)),
-            Step::Idle | Step::Read { .. } | Step::Quarantined { .. } | Step::Recovered => {}
+            Step::Idle | Step::Read { .. } | Step::Skipped { .. } | Step::Quarantined { .. } | Step::Recovered => {}
         }
     }
 }
@@ -182,6 +238,9 @@ pub(crate) struct ReaderConfig {
     pub origin: Origin,
     /// Kernel-epoch nanoseconds when `origin` was taken.
     pub epoch_origin_ns: u64,
+    /// Discard the stream's start-up transient before committing audio, now
+    /// and after every restart. Tests of the other paths turn it off.
+    pub warmup: bool,
 }
 
 pub(crate) struct Reader {
@@ -209,6 +268,20 @@ pub(crate) struct Reader {
     quarantined: u64,
     xrun_times_ns: [u64; XRUN_ESCALATE_COUNT],
     xrun_episodes: usize,
+    warm: Warmup,
+}
+
+/// The rate evidence of one warm-up: `(capture ns, frames read)` per status.
+struct Warmup {
+    active: bool,
+    /// `now` at the first status of this warm-up.
+    started: Option<MonotonicNs>,
+    samples: [(u64, u64); WARMUP_SAMPLES],
+    next: usize,
+    len: usize,
+    /// Frames read out in this warm-up so far.
+    frames: u64,
+    stable_run: u32,
 }
 
 impl Reader {
@@ -220,7 +293,7 @@ impl Reader {
     ) -> Self {
         let frame_bytes = config.format.frame_bytes();
         let frames_per_slot = (SLOT_BYTES / frame_bytes) as u64;
-        Self {
+        let mut reader = Self {
             producer,
             counters,
             stop,
@@ -238,7 +311,48 @@ impl Reader {
             quarantined: 0,
             xrun_times_ns: [0; XRUN_ESCALATE_COUNT],
             xrun_episodes: 0,
+            warm: Warmup { active: false, started: None, samples: [(0, 0); WARMUP_SAMPLES], next: 0, len: 0, frames: 0, stable_run: 0 },
+        };
+        if reader.config.warmup {
+            reader.begin_warmup();
         }
+        reader
+    }
+
+    /// Start (or restart) a warm-up: nothing is committed until the rate
+    /// settles. Called for the first start and every restart.
+    fn begin_warmup(&mut self) {
+        self.warm = Warmup { active: true, started: None, samples: [(0, 0); WARMUP_SAMPLES], next: 0, len: 0, frames: 0, stable_run: 0 };
+        self.counters.warmups.fetch_add(1, Ordering::Relaxed);
+        self.counters.warming.store(true, Ordering::Release);
+    }
+
+    /// Record this status and say whether the stream has settled.
+    fn warmup_settled(&mut self, capture: MonotonicNs) -> bool {
+        let cap = capture.as_nanos();
+        let frames = self.warm.frames;
+        let warm = &mut self.warm;
+        warm.samples[warm.next] = (cap, frames);
+        warm.next = (warm.next + 1) % WARMUP_SAMPLES;
+        warm.len = (warm.len + 1).min(WARMUP_SAMPLES);
+        // The newest earlier sample at least one span back.
+        let mut reference = None;
+        for age in 1..warm.len {
+            let (c, f) = warm.samples[(warm.next + WARMUP_SAMPLES - 1 - age) % WARMUP_SAMPLES];
+            if cap.saturating_sub(c) >= WARMUP_SPAN_NS {
+                reference = Some((c, f));
+                break;
+            }
+        }
+        let Some((c, f)) = reference else {
+            warm.stable_run = 0;
+            return false;
+        };
+        let audio_s = (frames - f) as f64 / f64::from(self.config.format.sample_rate);
+        let clock_s = (cap - c) as f64 / 1e9;
+        let ppm = (audio_s / clock_s - 1.0) * 1e6;
+        warm.stable_run = if ppm.abs() <= WARMUP_PPM { warm.stable_run + 1 } else { 0 };
+        warm.stable_run >= WARMUP_STABLE_RUN
     }
 
     #[cfg(test)]
@@ -288,7 +402,7 @@ impl Reader {
         let now = clock();
         let timebase = Timebase { rate: self.config.format.sample_rate, buffer: self.config.buffer, now };
         match observe(snapshot, timebase, &mut self.trigger) {
-            Ok(observation) => self.accept(pcm, clock, snapshot.avail, observation.capture, observation.trigger_changed),
+            Ok(observation) => self.accept(pcm, clock, snapshot.avail, observation.capture, observation.trigger_changed, now),
             Err(ObserveError::Xrun) => self.recover_xrun(pcm, clock),
             Err(ObserveError::NotRunning { state: State::Suspended }) => self.begin_suspend(pcm),
             Err(ObserveError::NotRunning { state: State::Disconnected }) => {
@@ -355,11 +469,32 @@ impl Reader {
         avail: Frames,
         capture: MonotonicNs,
         trigger_changed: bool,
+        now: MonotonicNs,
     ) -> Step {
         let Some(first_at) = self.config.origin.instant_at(capture) else {
             return self.refuse(pcm, avail, ObserveError::Unrepresentable);
         };
         self.consecutive_refusals = 0;
+        if trigger_changed && !self.warm.active && self.config.warmup {
+            // A restart we did not make: the device may flush again.
+            self.begin_warmup();
+            self.pending_resync = true;
+        }
+        if self.warm.active {
+            let started = *self.warm.started.get_or_insert(now);
+            let waited = now.as_nanos().saturating_sub(started.as_nanos());
+            if waited > WARMUP_TIMEOUT_NS {
+                return self.stopped(StopReason::WarmupTimeout);
+            }
+            // Refused frames inside a warm-up are part of it, not a loss.
+            self.quarantined = 0;
+            if !self.warmup_settled(capture) {
+                return self.warm_skip(pcm, clock, avail);
+            }
+            self.warm.active = false;
+            self.counters.warmup_last_ns.store(waited, Ordering::Relaxed);
+            self.counters.warming.store(false, Ordering::Release);
+        }
         self.flush_quarantine();
         if self.pending_resync || trigger_changed {
             // The stream restarted: the frames between the last one read and
@@ -407,6 +542,34 @@ impl Reader {
         }
         self.next_capture_ns = Some(capture.as_nanos() + self.frames_ns(done));
         if done == 0 { Step::Idle } else { Step::Read { frames: done } }
+    }
+
+    /// Warming up: read what is ready and throw it away, uncommitted.
+    fn warm_skip<P: CapturePcm>(
+        &mut self,
+        pcm: &mut P,
+        clock: &mut impl FnMut() -> MonotonicNs,
+        avail: Frames,
+    ) -> Step {
+        let mut remaining = avail.clamp(0, self.config.buffer) as u64;
+        let mut skipped = 0u64;
+        while remaining > 0 {
+            let want = remaining.min(self.frames_per_slot) as usize;
+            match pcm.read(&mut self.buf[..want * self.frame_bytes]) {
+                Ok(0) => break,
+                Ok(got) => {
+                    let got = got.min(want) as u64;
+                    skipped += got;
+                    remaining -= got;
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(errno) => return self.on_errno(pcm, clock, "read", errno),
+            }
+        }
+        self.warm.frames += skipped;
+        self.counters.warmup_skipped_frames.fetch_add(skipped, Ordering::Relaxed);
+        self.counters.warmup_skipped_ns.fetch_add(self.frames_ns(skipped), Ordering::Relaxed);
+        Step::Skipped { frames: skipped }
     }
 
     /// A status `observe` refused: read what is ready out of the ring and
@@ -478,6 +641,9 @@ impl Reader {
         if let Err(errno) = pcm.start() {
             return self.stopped(StopReason::Io { op: "start", errno });
         }
+        if self.config.warmup {
+            self.begin_warmup();
+        }
         Step::Recovered
     }
 
@@ -495,6 +661,9 @@ impl Reader {
                 self.resuming = None;
                 self.pending_resync = true;
                 self.recovery_attempts = 0;
+                if self.config.warmup {
+                    self.begin_warmup();
+                }
                 // Some drivers resume into Prepared, not Running. A Prepared
                 // capture stream never wakes `wait`, so the reader would sit
                 // idle forever: start it. A status error is left for the

@@ -97,14 +97,27 @@ pub(super) fn take_origin() -> Result<Origin, String> {
 struct CounterLog {
     gate: RateGate,
     last: (u64, u64, u64),
+    /// Warm-ups already reported as finished.
+    warm_logged: u64,
 }
 
 impl CounterLog {
     fn new() -> Self {
-        Self { gate: RateGate::new(REPEAT_INTERVAL), last: (0, 0, 0) }
+        Self { gate: RateGate::new(REPEAT_INTERVAL), last: (0, 0, 0), warm_logged: 0 }
     }
 
     fn poll(&mut self, address: &str, counters: &ReaderCounters, now: Instant) {
+        if !counters.warming() && counters.warmups() > self.warm_logged {
+            self.warm_logged = counters.warmups();
+            tracing::info!(
+                source = %address,
+                warmups = counters.warmups(),
+                took_ms = counters.warmup_last_ns() / 1_000_000,
+                skipped_frames = counters.warmup_skipped_frames(),
+                skipped_audio_ms = counters.warmup_skipped_ns() / 1_000_000,
+                "music input warm-up finished; skipped frames were not committed"
+            );
+        }
         let seen = (counters.xruns(), counters.suspends(), counters.refused_blocks());
         if seen == self.last {
             return;
@@ -177,7 +190,7 @@ where
     };
     let epoch_origin_ns = clock.now_ns();
     let counters = Arc::new(ReaderCounters::default());
-    let mut reader = Reader::new(producer, ReaderConfig { format, buffer, origin, epoch_origin_ns }, counters.clone(), stop.clone());
+    let mut reader = Reader::new(producer, ReaderConfig { format, buffer, origin, epoch_origin_ns, warmup: true }, counters.clone(), stop.clone());
     let (startup_tx, startup_rx) = mpsc::channel();
     let mut pcm = pcm;
     let spawned = std::thread::Builder::new().name("kaijutsu-pcm-rd".into()).spawn(move || {
@@ -236,6 +249,7 @@ where
         {
             let mut store = store.lock().expect("PCM observation lock poisoned");
             drainer.drain(&mut consumer, &mut store, now);
+            store.note_warmup(&address, counters.warming(), counters.warmup_skipped_frames());
             health.observe(&store, now);
         }
         counter_log.poll(&address, &counters, now);

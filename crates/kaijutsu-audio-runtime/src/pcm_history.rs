@@ -350,6 +350,11 @@ pub struct PcmSourceStatus {
     pub drift_ppm: Option<f64>,
     pub drift_clamped: bool,
     pub stamp_clock: PcmStampClock,
+    /// The capture reader is discarding a start-up (or post-restart) transient
+    /// and has committed nothing yet in this phase.
+    pub warming: bool,
+    /// Frames the reader has discarded in warm-ups, all restarts included.
+    pub warmup_skipped_frames: u64,
     pub error: Option<String>,
 }
 
@@ -384,6 +389,8 @@ struct PcmSource {
     /// restart the fit but do not clear it.
     drift_clamped: bool,
     stamp: PcmStampState,
+    warming: bool,
+    warmup_skipped_frames: u64,
     lost: u64,
     error: Option<String>,
 }
@@ -488,6 +495,8 @@ impl PcmHistoryStore {
                 last_end_at: None,
                 drift_clamped: false,
                 stamp: PcmStampState::default(),
+                warming: false,
+                warmup_skipped_frames: 0,
                 lost: 0,
                 error: None,
             },
@@ -533,6 +542,15 @@ impl PcmHistoryStore {
     pub(crate) fn note_stamp_state(&mut self, address: &str, stamp: PcmStampState) {
         if let Some(source) = self.sources.get_mut(address) {
             source.stamp = stamp;
+        }
+    }
+
+    /// The capture reader's warm-up state, from its counters. While warming
+    /// no block has been committed in this phase, so no coverage is claimed.
+    pub(crate) fn note_warmup(&mut self, address: &str, warming: bool, skipped_frames: u64) {
+        if let Some(source) = self.sources.get_mut(address) {
+            source.warming = warming;
+            source.warmup_skipped_frames = skipped_frames;
         }
     }
 
@@ -940,6 +958,8 @@ impl PcmHistoryStore {
                         .map(|clock| clock.drift_ppb() as f64 / 1e3),
                     drift_clamped: source.drift_clamped,
                     stamp_clock: source.stamp.clock,
+                    warming: source.warming,
+                    warmup_skipped_frames: source.warmup_skipped_frames,
                     error: source
                         .error
                         .clone()
