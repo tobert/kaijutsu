@@ -1200,7 +1200,22 @@ convert its whole loadout, and an SFTP read has no placement to look up.
 Each read writes a `cas_reads` row (character, requester, context, object,
 route, allowed) under the database lock before anything is returned, and a read
 whose row cannot be written fails. The routes recorded are `kj cas`, `kj block
-cat` of a CAS-backed block, a kaish read of a `/v/cas` file, and an SFTP open of
-one. A telemetry span was rejected as the record because it cannot fail the read.
+cat` of a CAS-backed block, the media-type filters of `kj block list` and `kj
+block cat --latest`, a kaish read of a `/v/cas` file, an SFTP open of one, and a
+read of one through the RPC `Vfs` capability. Review found that last route
+missing from the first build: the app fetches stored media with `vfs_read_all`,
+not SFTP, so its reads had no row and ignored the switch. The client reads in
+chunks, and each `Vfs` capability keeps the objects it has admitted: a read at
+offset 0, or of an object not yet admitted, writes a row, so starting past byte 0
+cannot skip it, and the chunks that continue an object write none but still read
+the switch. A path names an object if it does either as resolved over the whole
+path or as the mount table routes it: the table matches `/v/cas` as a string
+prefix and `CasFs` stops `..` at its root, so `/v/cas/../<ab>/<hash>` read bytes
+while the first check saw no object. A media-type
+filter writes one row per command naming no object, as `kj cas ls` does; one row
+per stored object inspected would grow with every listing of a media-heavy
+context. `kj cas info` stopped printing the object's host path once every key
+could run it. A telemetry span was rejected as the record because it cannot fail
+the read.
 `kj cas log` reads the rows back by character and by object; what is not yet
 recorded or watched is in `issues.md`.

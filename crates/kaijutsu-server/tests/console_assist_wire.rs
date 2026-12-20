@@ -1983,6 +1983,46 @@ mod input_authority {
             });
         }
 
+        /// The app fetches stored objects through the `Vfs` capability. That read
+        /// is open to an agent's key, recorded once per object, follows the
+        /// switch, and does not happen when it cannot be recorded.
+        #[test]
+        fn vfs_reads_of_stored_objects_are_recorded_and_follow_the_switch() {
+            run_local(|| async {
+                use kaijutsu_cas::ContentStore;
+                let rig = Rig::new(vec![]).await;
+                // Larger than one client chunk, so the read takes several requests.
+                let body: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
+                let stored = rig.kernel.kernel.cas().store(&body, "audio/wav").unwrap();
+                let hash = stored.to_string();
+                let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, stored.prefix());
+                let performer = rig.kernel.kernel_db.lock().get_character_by_name(common::PERFORMER).unwrap().unwrap().principal_id;
+                let agent = rig.session("agent").await;
+                let rows = || rig.kernel.kernel_db.lock().cas_reads(None, Some(&hash), 100).unwrap();
+
+                assert_eq!(agent.vfs_read_all(&path).await.expect("an agent's key reads a stored object"), body);
+                let recorded = rows();
+                assert_eq!(recorded.len(), 1, "one record for one object read in chunks: {recorded:?}");
+                assert!(recorded[0].allowed && recorded[0].route == "rpc vfs" && recorded[0].performer == performer, "{recorded:?}");
+
+                rig.kernel.kernel_db.lock().set_character_reads_cas(performer, false).unwrap();
+                let refused = agent.vfs_read_all(&path).await.expect_err("read with reads off");
+                assert!(matches!(refused, RpcError::Vfs { kind: kaijutsu_types::VfsErrorKind::PermissionDenied, .. }), "{refused:?}");
+                let recorded = rows();
+                assert_eq!(recorded.len(), 2, "{recorded:?}");
+                assert!(!recorded[0].allowed && recorded[0].route == "rpc vfs", "the refusal is recorded: {recorded:?}");
+
+                rig.kernel.kernel_db.lock().set_character_reads_cas(performer, true).unwrap();
+                let db_path = rig.config.data_dir.as_ref().unwrap().join("kernel.db");
+                rusqlite::Connection::open(&db_path).unwrap().execute_batch(
+                    "CREATE TRIGGER fail_cas_read BEFORE INSERT ON cas_reads BEGIN SELECT RAISE(ABORT, 'injected record fault'); END;",
+                ).unwrap();
+                let failed = agent.vfs_read_all(&path).await.expect_err("an unrecorded read");
+                assert!(failed.to_string().contains("not recorded"), "{failed}");
+                assert_eq!(rows().len(), 2, "nothing was recorded, and nothing read");
+            });
+        }
+
         /// `kj <verb> --help` and `kj help <verb>` are the one read that needs no
         /// authority: they name a verb and render its text, and run nothing.
         #[test]

@@ -11,7 +11,7 @@ use kaijutsu_kernel::runtime::structured::ExecutedKj;
 
 use kaijutsu_kernel::runtime::context_shell::{ShellIdentity, ShellPolicy};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -2318,7 +2318,10 @@ impl kernel::Server for KernelImpl {
         _params: kernel::VfsParams,
         mut results: kernel::VfsResults,
     ) -> Promise<(), capnp::Error> {
-        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone());
+        let conn = self.connection.borrow();
+        let session = Some((conn.session_id, conn.session_contexts.clone()));
+        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session);
+        drop(conn);
         results.get().set_vfs(capnp_rpc::new_client(vfs_impl));
         Promise::ok(())
     }
@@ -8855,13 +8858,59 @@ mod background_wire_tests {
 
 // --- VFS Implementation ---
 
+/// The `Vfs` capability one connection holds. A read of a `/v/cas` object is
+/// admitted and recorded against the connection's principal
+/// (`docs/operating.md`, "Stored objects").
 struct VfsImpl {
     kernel: Arc<Kernel>,
+    principal: PrincipalId,
+    /// The connection's session, for the context its reads are made from.
+    session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
+    /// Objects this capability has admitted. The client reads an object in
+    /// chunks; a read at offset 0, or of an object not in this set, is admitted
+    /// and recorded, and the chunks that continue it are not.
+    admitted: RefCell<HashSet<String>>,
 }
 
 impl VfsImpl {
-    fn new(kernel: Arc<Kernel>) -> Self {
-        Self { kernel }
+    fn new(
+        kernel: Arc<Kernel>,
+        principal: PrincipalId,
+        session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
+    ) -> Self {
+        Self { kernel, principal, session, admitted: RefCell::default() }
+    }
+
+    /// Admit a read of `path` at `offset` when it names a stored object:
+    /// one record for each read of a whole object, not one per chunk.
+    fn admit_cas_read(&self, path: &Path, offset: u64) -> Result<(), kaijutsu_kernel::kernel_db::CasReadStop> {
+        use kaijutsu_kernel::kernel_db::{CasRead, CasReadRoute};
+        use kaijutsu_kernel::runtime::context_engine::SessionContextExt;
+        let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(()) };
+        let hash = hash.to_string();
+        if offset != 0 && self.admitted.borrow().contains(&hash) {
+            // A continuing chunk is not recorded again, but the switch is read
+            // each time: reads turned off mid-object are decided and recorded below.
+            let reads = self.kernel.kernel_db().lock().character_reads_cas(self.principal);
+            if matches!(reads, Ok(None | Some(true))) {
+                return Ok(());
+            }
+        }
+        let read = CasRead {
+            requester: self.principal,
+            performer: self.principal,
+            context: self.session.as_ref().and_then(|(id, contexts)| contexts.current(id)),
+            hash: Some(&hash),
+            route: CasReadRoute::RpcVfs,
+        };
+        let admitted = self.kernel.kernel_db().lock().cas_read_allowed(&read);
+        // A refused or unrecorded read forgets an earlier admission, so the
+        // chunks after it are checked again.
+        match admitted {
+            Ok(()) => self.admitted.borrow_mut().insert(hash),
+            Err(_) => self.admitted.borrow_mut().remove(&hash),
+        };
+        admitted
     }
 }
 
@@ -8974,6 +9023,15 @@ impl vfs::Server for VfsImpl {
         };
         let offset = params.get_offset();
         let size = params.get_size();
+        match self.admit_cas_read(Path::new(&path), offset) {
+            Ok(()) => {}
+            Err(kaijutsu_kernel::kernel_db::CasReadStop::Refused(why)) => {
+                log::info!("vfs read of {path} refused: {why}");
+                results.get().set_error(VfsErrorKind::PermissionDenied);
+                return Promise::ok(());
+            }
+            Err(stop) => return Promise::err(capnp::Error::failed(format!("{path}: {stop}"))),
+        }
         let kernel = self.kernel.clone();
 
         Promise::from_future(async move {
@@ -9176,7 +9234,7 @@ mod vfs_getattr_generation_tests {
                     "a write must stamp a non-zero generation"
                 );
 
-                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone()));
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), PrincipalId::new(), None));
 
                 let wire_gen_1 = wire_generation(&client, "/scratch/a.txt").await;
                 assert_eq!(
@@ -9202,6 +9260,81 @@ mod vfs_getattr_generation_tests {
                     wire_gen_3, wire_gen_2,
                     "generation must advance after a write"
                 );
+            })
+            .await;
+    }
+
+    async fn wire_read_kind(client: &vfs::Client, path: &str, offset: u64, size: u32) -> (VfsErrorKind, Vec<u8>) {
+        let mut request = client.read_request();
+        request.get().set_path(path);
+        request.get().set_offset(offset);
+        request.get().set_size(size);
+        let response = request.send().promise.await.expect("read over the wire");
+        let reply = response.get().expect("read results");
+        (reply.get_error().expect("a known error kind"), reply.get_data().expect("data").to_vec())
+    }
+
+    async fn wire_read(client: &vfs::Client, path: &str, offset: u64, size: u32) -> Vec<u8> {
+        let (kind, data) = wire_read_kind(client, path, offset, size).await;
+        assert!(matches!(kind, VfsErrorKind::Ok), "read {path} at {offset} was refused");
+        data
+    }
+
+    /// The client reads in chunks. A read at offset 0, or the first read of an
+    /// object this capability has not admitted, is recorded; the chunks that
+    /// continue an admitted object are not. Starting past byte 0 does not skip
+    /// the record.
+    #[tokio::test]
+    async fn a_stored_object_read_in_chunks_is_recorded_once_per_read() {
+        use kaijutsu_cas::ContentStore;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("vfs-cas-read-test").await);
+                kernel.mount(paths::CAS_ROOT, kaijutsu_kernel::vfs::CasFs::new(kernel.cas().clone())).await;
+                let hash = kernel.cas().store(b"0123456789", "application/octet-stream").unwrap();
+                let path = format!("{}/{}/{hash}", paths::CAS_ROOT, hash.prefix());
+                let reader = PrincipalId::new();
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None));
+                let rows = || kernel.kernel_db().lock().cas_reads(Some(reader), None, 100).unwrap();
+
+                assert_eq!(wire_read(&client, &path, 4, 4).await, b"4567");
+                assert_eq!(rows().len(), 1, "a read that starts past byte 0 is recorded");
+                assert_eq!(wire_read(&client, &path, 8, 4).await, b"89");
+                assert_eq!(wire_read(&client, &path, 10, 4).await, b"");
+                assert_eq!(rows().len(), 1, "continuation chunks record nothing more");
+                assert_eq!(wire_read(&client, &path, 0, 4).await, b"0123");
+                assert_eq!(wire_read(&client, &path, 4, 4).await, b"4567");
+                assert_eq!(rows().len(), 2, "reading from the start again is another read");
+
+                // `..` that the mount table clamps at `/v/cas` still names the object.
+                let dotted = format!("{}/../{}/{hash}", paths::CAS_ROOT, hash.prefix());
+                let fresh: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None));
+                assert_eq!(wire_read(&fresh, &dotted, 2, 4).await, b"2345");
+                assert_eq!(rows().len(), 3, "a dotted spelling is recorded");
+                let recorded = rows();
+                assert!(recorded.iter().all(|r| r.allowed && r.route == "rpc vfs" && r.hash.as_deref() == Some(hash.to_string().as_str())
+                    && r.requester == reader && r.performer == reader && r.context.is_none()), "{recorded:?}");
+
+                // A path that is not a stored object records nothing.
+                kernel.mount("/scratch", MemoryBackend::new()).await;
+                kernel.create(Path::new("/scratch/a.txt"), 0o644).await.expect("create");
+                kernel.write(Path::new("/scratch/a.txt"), 0, b"hello").await.expect("write");
+                assert_eq!(wire_read(&client, "/scratch/a.txt", 0, 5).await, b"hello");
+                assert_eq!(rows().len(), 3);
+
+                // Reads turned off: a chunk that continues an admitted object is
+                // refused, and so is the next read from the start.
+                kernel.kernel_db().lock().insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                    principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                    root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+                }).unwrap();
+                kernel.kernel_db().lock().set_character_reads_cas(reader, false).unwrap();
+                for offset in [4, 0] {
+                    let (kind, data) = wire_read_kind(&client, &path, offset, 4).await;
+                    assert!(matches!(kind, VfsErrorKind::PermissionDenied) && data.is_empty(), "read at {offset} with reads off");
+                }
+                let refused: Vec<_> = rows().iter().filter(|r| !r.allowed).map(|r| r.route.clone()).collect();
+                assert_eq!(refused, ["rpc vfs", "rpc vfs"]);
             })
             .await;
     }

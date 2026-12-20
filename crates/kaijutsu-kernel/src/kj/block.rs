@@ -569,6 +569,11 @@ impl KjDispatcher {
             Ok(v) => v,
             Err(e) => return KjResult::Err(e),
         };
+        if matches!(ctf, Some(ContentTypeFilter::Mime(_))) {
+            if let Err(stop) = self.admit_mime_scan(&snapshots, caller) {
+                return KjResult::Err(format!("kj block list: {stop}"));
+            }
+        }
 
         let mut filtered: Vec<_> = snapshots
             .iter()
@@ -959,6 +964,23 @@ impl KjDispatcher {
     /// is `Plain`); for a literal-content block, the block's own declared
     /// content_type mime. `None` for a dangling CAS hash — never silently
     /// treated as a match.
+    /// Admit the stored-object metadata a mime filter reads: one record per
+    /// command, naming no object, as a listing does. A scan over no stored
+    /// object reads nothing and records nothing.
+    fn admit_mime_scan(&self, snapshots: &[kaijutsu_types::BlockSnapshot], caller: &KjCaller) -> Result<(), crate::kernel_db::CasReadStop> {
+        if !snapshots.iter().any(|b| self.block_cas_hash(b).is_some()) {
+            return Ok(());
+        }
+        let read = crate::kernel_db::CasRead {
+            requester: caller.inv.principal_id,
+            performer: caller.inv.actor_id,
+            context: caller.inv.context_id,
+            hash: None,
+            route: crate::kernel_db::CasReadRoute::KjBlockMime,
+        };
+        self.kernel_db().lock().cas_read_allowed(&read)
+    }
+
     fn block_resolved_mime(&self, snap: &kaijutsu_types::BlockSnapshot) -> Option<String> {
         match self.block_cas_hash(snap) {
             Some(hash) => self
@@ -1023,6 +1045,9 @@ impl KjDispatcher {
                     Ok(s) => s,
                     Err(e) => return KjResult::Err(format!("kj block cat --latest: {e}")),
                 };
+                if let Err(stop) = self.admit_mime_scan(&snapshots, caller) {
+                    return KjResult::Err(format!("kj block cat --latest: {stop}"));
+                }
                 // Newest-first scan over timeline order (see doc comment);
                 // stops at the first match, so a dangling-hash sibling before
                 // the match is never resolved needlessly.
@@ -3376,6 +3401,49 @@ mod tests {
         let reads = d.kernel_db().lock().cas_reads(Some(c.inv.actor_id), None, 10).unwrap();
         let seen: Vec<_> = reads.iter().map(|r| (r.route.as_str(), r.hash.clone(), r.context, r.allowed)).collect();
         assert_eq!(seen, [("kj block cat", Some(hash.to_string()), Some(ctx), true)]);
+    }
+
+    /// A mime filter reads the media type of the stored objects behind a
+    /// context's blocks. It is recorded once per command, naming no object, and
+    /// follows the switch: with reads off, neither `block list --content-type`
+    /// nor `block cat --latest` reveals a match.
+    #[tokio::test]
+    async fn a_mime_filter_over_stored_objects_is_recorded_and_follows_the_switch() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_doc(&d, Some("c"), PrincipalId::new());
+        let (midi, _) = insert_cas_asset_block(&d, ctx, b"MThd one", "audio/midi", None);
+        insert_cas_asset_block(&d, ctx, b"MThd two", "audio/midi", Some(midi));
+        let c = caller_with_context(ctx);
+        let reader = c.inv.actor_id;
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
+            root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+        }).unwrap();
+        let list = [s("block"), s("list"), s("--content-type"), s("audio/midi")];
+        let latest = [s("block"), s("cat"), s("--latest"), s("audio/midi")];
+        let reads = || d.kernel_db().lock().cas_reads(Some(reader), None, 10).unwrap();
+
+        let listed = d.dispatch(&list, &c).await;
+        assert!(listed.is_ok() && format!("{listed:?}").contains(&midi.to_key()), "{listed:?}");
+        let seen: Vec<_> = reads().iter().map(|r| (r.route.clone(), r.hash.clone(), r.context, r.allowed)).collect();
+        assert_eq!(seen, [("kj block mime".to_string(), None, Some(ctx), true)], "one record for two stored objects");
+
+        d.kernel_db().lock().set_character_reads_cas(reader, false).unwrap();
+        for words in [&list[..], &latest[..]] {
+            let refused = d.dispatch(words, &c).await;
+            assert!(!refused.is_ok(), "{words:?} answered with reads off: {refused:?}");
+            assert!(refused.message().contains("'reader' does not read stored objects"), "{words:?}: {}", refused.message());
+            assert!(!format!("{refused:?}").contains(&midi.to_key()), "{words:?} revealed a match: {refused:?}");
+        }
+        let refusals: Vec<_> = reads().iter().filter(|r| !r.allowed).map(|r| r.route.clone()).collect();
+        assert_eq!(refusals, ["kj block mime", "kj block mime"]);
+
+        // A filter over a context with no stored object reads none and records nothing.
+        let plain = register_context_with_doc(&d, Some("plain"), PrincipalId::new());
+        insert_text_block(&d, plain, "just text");
+        let other = caller_with_context(plain);
+        assert!(d.dispatch(&list, &other).await.is_ok());
+        assert_eq!(d.kernel_db().lock().cas_reads(Some(other.inv.actor_id), None, 10).unwrap(), []);
     }
 
     #[tokio::test]

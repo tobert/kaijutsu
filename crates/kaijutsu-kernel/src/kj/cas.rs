@@ -308,9 +308,6 @@ impl KjDispatcher {
                     format!("mime:  {}", r.mime_type),
                     format!("size:  {} bytes", r.size_bytes),
                 ];
-                if let Some(path) = r.local_path {
-                    lines.push(format!("path:  {}", path));
-                }
                 KjResult::ok_ephemeral(lines.join("\n"), ContentType::Plain)
             }
             Ok(None) => KjResult::Err(format!("kj cas info: not found: {}", hash)),
@@ -832,6 +829,20 @@ mod tests {
     /// A character reads an object from a context it neither owns nor
     /// performs, and each read leaves one record naming it, the object, the
     /// route and the context.
+    #[tokio::test]
+    async fn cas_info_does_not_name_the_host_path() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let hash = stored(&d, "where it lives is the host's business").await;
+        let parsed: kaijutsu_cas::ContentHash = hash.parse().unwrap();
+        let on_disk = d.kernel().cas().inspect(&parsed).unwrap().unwrap().local_path.expect("a file store records its path");
+        for caller in [acting_as(seed_character(&d, "reader"), ContextId::new()), person()] {
+            let info = d.dispatch(&words(&["cas", "info", &hash]), &caller).await;
+            assert!(info.is_ok(), "{info:?}");
+            assert!(info.message().contains(&hash) && !format!("{info:?}").contains(&on_disk), "{info:?}");
+        }
+    }
+
     #[tokio::test]
     async fn any_character_reads_objects_and_each_read_is_recorded() {
         let d = Arc::new(test_dispatcher().await);

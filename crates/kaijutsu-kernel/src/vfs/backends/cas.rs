@@ -131,16 +131,36 @@ impl CasFs {
     }
 }
 
-/// The object an absolute VFS path names under `/v/cas`
-/// (`/v/cas/<ab>/<full-hash>`, shard matching the hash), after `.` and `..`
-/// are resolved lexically; `None` for anything else, a shard directory or
+/// The object a VFS path names under `/v/cas` (`/v/cas/<ab>/<full-hash>`,
+/// shard matching the hash); `None` for anything else, a shard directory or
 /// the mount root included. Read routes that know their caller use this to
 /// decide and record a read before the bytes leave (`docs/operating.md`,
 /// "Stored objects").
+///
+/// A path names an object if either reading of it does: with `.` and `..`
+/// resolved over the whole path, or as `MountTable` routes it, which matches
+/// `/v/cas` as a string prefix of the path as given and hands the rest to
+/// [`CasFs`], whose `..` stops at the mount root. `/v/cas/../<ab>/<hash>`
+/// reads an object only by the second, so checking one alone would let a
+/// spelling skip the record.
 pub fn object_at(path: &Path) -> Option<ContentHash> {
-    let segs = CasFs::segments(path);
     let root = CasFs::segments(Path::new(kaijutsu_types::paths::CAS_ROOT));
-    let [shard, leaf] = segs.strip_prefix(root.as_slice())? else { return None };
+    let lexical = CasFs::segments(path);
+    let text = path.to_string_lossy();
+    let absolute = if text.starts_with('/') { text.into_owned() } else { format!("/{text}") };
+    let mounted = absolute
+        .strip_prefix(kaijutsu_types::paths::CAS_ROOT)
+        .filter(|rest| rest.starts_with('/'))
+        .map(|rest| CasFs::segments(Path::new(rest)));
+    lexical
+        .strip_prefix(root.as_slice())
+        .and_then(object_named)
+        .or_else(|| mounted.as_deref().and_then(object_named))
+}
+
+/// The object `[<ab>, <full-hash>]` names, shard matching the hash.
+fn object_named(segs: &[String]) -> Option<ContentHash> {
+    let [shard, leaf] = segs else { return None };
     let hash = ContentHash::from_str_checked(leaf).ok()?;
     (is_two_hex(shard) && hash.prefix() == shard.as_str()).then_some(hash)
 }
@@ -356,6 +376,18 @@ mod tests {
         assert_eq!(object_at(p(&format!("/v/cas/{other}/{hash}"))), None, "the shard must match the hash");
         assert_eq!(object_at(p(&format!("/tmp/{}/{hash}", hash.prefix()))), None);
         assert_eq!(object_at(p(&format!("{leaf}/more"))), None);
+        // Spellings the mount table routes to the object although `..`
+        // leaves `/v/cas` when resolved over the whole path.
+        for spelling in [
+            format!("/v/cas/../{}/{hash}", hash.prefix()),
+            format!("/v/cas/./../{}/{hash}", hash.prefix()),
+            format!("/v/cas/{}/../../{}/{hash}", hash.prefix(), hash.prefix()),
+            format!("v/cas/../{}/{hash}", hash.prefix()),
+            format!("/v/cas//{}/{hash}/", hash.prefix()),
+        ] {
+            assert_eq!(object_at(p(&spelling)), Some(hash.clone()), "{spelling}");
+        }
+        assert_eq!(object_at(p(&format!("/v/cassette/{}/{hash}", hash.prefix()))), None);
     }
 
     #[tokio::test]

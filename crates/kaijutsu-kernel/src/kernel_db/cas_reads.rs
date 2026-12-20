@@ -2,8 +2,11 @@
 //!
 //! Any character may read the content-addressed store; `characters.reads_cas`
 //! turns that off for one character. Every read through a caller-facing route
-//! leaves one `cas_reads` row, allowed or refused, written before the bytes or
-//! metadata go back to the caller.
+//! ([`CasReadRoute`]: `kj`, kaish, SFTP and the RPC `Vfs` capability) leaves
+//! one `cas_reads` row, allowed or refused, written before the bytes or
+//! metadata go back to the caller. A route that reads in pieces records once
+//! per object, not once per piece; a media-type filter over many blocks
+//! records once per command.
 
 use super::*;
 
@@ -23,6 +26,12 @@ pub enum CasReadRoute {
     Shell,
     /// An SFTP open of a `/v/cas` object for reading.
     Sftp,
+    /// A read of a `/v/cas` object through the RPC `Vfs` capability, which is
+    /// how the app fetches stored media.
+    RpcVfs,
+    /// The media type of a block's stored object, read to filter
+    /// `kj block list --content-type` or pick `kj block cat --latest`.
+    KjBlockMime,
 }
 
 impl CasReadRoute {
@@ -34,6 +43,8 @@ impl CasReadRoute {
             Self::KjBlockCat => "kj block cat",
             Self::Shell => "shell",
             Self::Sftp => "sftp",
+            Self::RpcVfs => "rpc vfs",
+            Self::KjBlockMime => "kj block mime",
         }
     }
 }
@@ -45,7 +56,8 @@ pub struct CasRead<'a> {
     pub requester: PrincipalId,
     /// The character whose `reads_cas` decides the read.
     pub performer: PrincipalId,
-    /// The context the read was made from; `None` for SFTP, which names none.
+    /// The context the read was made from; `None` for SFTP, which names none,
+    /// and for an RPC `Vfs` read on a connection that has joined no context.
     pub context: Option<ContextId>,
     /// The object read; `None` for a listing.
     pub hash: Option<&'a str>,
@@ -145,13 +157,10 @@ impl KernelDb {
         hash: Option<&str>,
         limit: usize,
     ) -> KernelDbResult<Vec<CasReadRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, read_at, performer, requester, context_id, hash, route, allowed FROM cas_reads
-             WHERE (?1 IS NULL OR performer = ?1) AND (?2 IS NULL OR hash = ?2)
-             ORDER BY id DESC LIMIT ?3",
-        )?;
+        let (sql, bound) = cas_reads_query(performer, hash, limit);
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![performer.as_ref().map(|p| blob_param(p.as_bytes())), hash, limit as i64],
+            rusqlite::params_from_iter(bound),
             |r| {
                 Ok(CasReadRow {
                     id: r.get(0)?,
@@ -167,6 +176,31 @@ impl KernelDb {
         )?;
         Ok(rows.collect::<SqliteResult<_>>()?)
     }
+}
+
+/// The `cas_reads` query for the filters given. Only a present filter enters
+/// the `WHERE` clause, so SQLite can search `idx_cas_reads_performer` or
+/// `idx_cas_reads_hash`; an `(?1 IS NULL OR performer = ?1)` form scans the table.
+fn cas_reads_query(performer: Option<PrincipalId>, hash: Option<&str>, limit: usize) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut filters = Vec::new();
+    let mut bound = Vec::new();
+    if let Some(performer) = performer {
+        bound.push(Value::Blob(performer.as_bytes().to_vec()));
+        filters.push(format!("performer = ?{}", bound.len()));
+    }
+    if let Some(hash) = hash {
+        bound.push(Value::Text(hash.to_string()));
+        filters.push(format!("hash = ?{}", bound.len()));
+    }
+    let mut sql = String::from("SELECT id, read_at, performer, requester, context_id, hash, route, allowed FROM cas_reads");
+    if !filters.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&filters.join(" AND "));
+    }
+    bound.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    sql.push_str(&format!(" ORDER BY id DESC LIMIT ?{}", bound.len()));
+    (sql, bound)
 }
 
 #[cfg(test)]
@@ -213,5 +247,28 @@ mod tests {
         assert_eq!(of_h1.iter().map(|r| r.performer).collect::<Vec<_>>(), [b, a]);
         assert_eq!(db.cas_reads(Some(b), Some("h2"), 10).unwrap(), []);
         assert_eq!(db.cas_reads(None, None, 2).unwrap().len(), 2, "the limit holds");
+    }
+
+    /// "What did this character read" and "who read this object" search
+    /// their index rather than scanning every read.
+    #[test]
+    fn each_filter_searches_its_index() {
+        let db = KernelDb::temporary().unwrap();
+        let plan = |performer: Option<PrincipalId>, hash: Option<&str>| {
+            let (sql, bound) = cas_reads_query(performer, hash, 10);
+            let mut stmt = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<SqliteResult<_>>()
+                .unwrap();
+            details.join("; ")
+        };
+        let by_character = plan(Some(PrincipalId::new()), None);
+        assert!(by_character.contains("idx_cas_reads_performer"), "{by_character}");
+        let by_object = plan(None, Some("h1"));
+        assert!(by_object.contains("idx_cas_reads_hash"), "{by_object}");
+        let by_both = plan(Some(PrincipalId::new()), Some("h1"));
+        assert!(by_both.contains("USING INDEX idx_cas_reads_"), "{by_both}");
     }
 }
