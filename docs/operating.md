@@ -56,7 +56,7 @@ verifying that the service can accept turns. This overrides any current hold.
 
 ## Host key administration
 
-`kaijutsu-server add-key`, `set-key-role`, `list-keys` and `init` edit `auth.db` as the service's own Unix user, with no server RPC. They are the person's path for enrolling keys, and they work while the service runs. `init` also writes `kernel.db`, so run it with the service stopped. Same-uid access to `auth.db` is trusted, so the checks below make a wrong enrollment deliberate; they do not stop a local user who can edit the file.
+`kaijutsu-server add-key`, `set-key-role`, `remove-key`, `list-keys` and `init` edit `auth.db` as the service's own Unix user, with no server RPC. They are the person's path for enrolling keys, and they work while the service runs. `init` also writes `kernel.db`, so run it with the service stopped. Same-uid access to `auth.db` is trusted, so the checks below make a wrong enrollment deliberate; they do not stop a local user who can edit the file.
 
 Every bound key signs in as its character. A key's role decides what a person's key may do: `user` lets it type into the person's contexts (input authority, below) and approve console assist proposals on its own root console. `specialized-mcp` and `unknown` do neither. Binding a key to a root character (a person) and promoting it to `user` are therefore the significant acts.
 
@@ -66,6 +66,7 @@ Input authority. Typing into a context (edit, submit, prompt, `authorBlock`) nee
 - On a root character, `--role user|specialized-mcp|unknown` is required, also with `--rebind`. Without it the command refuses, changes nothing and lists the three roles.
 - `--role user` also needs `--fingerprint 'SHA256:...'`, equal to the key file's fingerprint (`ssh-keygen -lf '<file>'`). A given `--fingerprint` that does not match refuses for any role.
 - `kaijutsu-server set-key-role 'SHA256:...' user --as '<name>'` needs `--as` equal to the key's bound character. Setting `specialized-mcp` or `unknown` needs nothing.
+- `kaijutsu-server remove-key 'SHA256:...'` deletes that one key and its agent enrollment. The fingerprint must match exactly: no pattern, comment or character name selects a key. An unknown fingerprint fails and changes nothing. It prints the key's character, role and comment, and warns when it was the last `user` key of a root character. The character is kept, and a connection already signed in with the key stays up until it ends.
 - `add-key`, `set-key-role` and `list-keys` print each key's effective rights. `init` binds its key to a new or promoted root with role `unknown` and prints the same line: the key is a full key for that root and cannot approve console assist until `set-key-role ... user --as` is run. `init` stays two flags so first-run and recovery remain scriptable.
 
 Enroll a person's dedicated console key:
