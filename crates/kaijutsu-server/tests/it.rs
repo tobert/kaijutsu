@@ -74,6 +74,7 @@ mod sftp_adapter;
 mod sftp_transport;
 mod share_adapter;
 mod shell_interruption_wire;
+mod skills_seed;
 mod timeline_commitment_wire;
 mod toolie_engineer_wire;
 mod toolie_shell_wire;
