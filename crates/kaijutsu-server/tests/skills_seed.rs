@@ -150,6 +150,69 @@ fn skills_reseed_never_follows_symlinks_out_of_the_tree() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_skill());
 }
 
+#[test]
+fn skills_root_symlink_is_refused_without_touching_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let root = tmp.path().join("skills");
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+    let (ok, stdout, stderr) = skills_cmd(&root, &["--force"]);
+    assert!(!ok, "reseed must refuse a symlinked skills root: stdout={stdout} stderr={stderr}");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "root link target must stay untouched");
+
+    let (ok, stdout, stderr) = skills_cmd(&root, &["--diff"]);
+    assert!(!ok, "diff must refuse a symlinked skills root: stdout={stdout} stderr={stderr}");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "diff must not touch the root link target");
+    assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_symlink(), "the link stays where it is");
+}
+
+#[test]
+fn skills_dot_keep_sentinel_is_never_read_through_a_symlink() {
+    // A symlinked skill directory cannot borrow a .keep sentinel from outside
+    // the tree to suppress reseeding, and diff reports it only as a type change.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("skills");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("SKILL.md"), "outside sentinel\n").unwrap();
+    std::fs::write(outside.join("SKILL.md.keep"), "").unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("review-by-counterexample")).unwrap();
+
+    let (ok, stdout, stderr) = skills_cmd(&root, &[]);
+    assert!(ok, "plain reseed over symlinked skill dir failed: {stderr}");
+    assert!(stdout.contains("review-by-counterexample"), "{stdout}");
+    assert!(!stdout.contains("have a .keep file"), "must not read .keep through the symlinked parent: {stdout}");
+    assert_eq!(std::fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside sentinel\n");
+
+    let (ok, stdout, stderr) = skills_cmd(&root, &["--diff"]);
+    assert!(ok, "diff of symlinked skill dir failed: {stderr}");
+    assert!(stdout.contains("parent review-by-counterexample/ is a symlink"), "{stdout}");
+    assert!(!stdout.contains("== local-only"), "symlink parent must not also be local-only: {stdout}");
+
+    let (ok, stdout, stderr) = skills_cmd(&root, &["--force"]);
+    assert!(ok, "force reseed over symlinked skill dir failed: {stderr}");
+    assert!(!stdout.contains("have a .keep file"), "outside sentinel must not keep the link: {stdout}");
+    assert_eq!(std::fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside sentinel\n");
+    let file = root.join(SKILL_REL);
+    assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_skill());
+
+    // A sentinel that is itself a symlink inside the real skill directory is
+    // an existence marker only and is never followed.
+    let sentinel_target = tmp.path().join("sentinel-target");
+    std::fs::write(&sentinel_target, "keep marker target\n").unwrap();
+    std::fs::write(&file, "edited\n").unwrap();
+    std::os::unix::fs::symlink(&sentinel_target, root.join("review-by-counterexample/SKILL.md.keep")).unwrap();
+    let (ok, stdout, stderr) = skills_cmd(&root, &["--force"]);
+    assert!(ok, "force reseed with sentinel symlink failed: {stderr}");
+    assert!(stdout.contains("have a .keep file"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n", "sentinel keeps the edit");
+    assert_eq!(std::fs::read_to_string(&sentinel_target).unwrap(), "keep marker target\n");
+}
+
 #[tokio::test]
 async fn skills_mount_boot_seeds_and_reads_the_default_catalog() {
     let config_root = tempfile::tempdir().unwrap();

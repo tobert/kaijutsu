@@ -11,17 +11,23 @@
 //! installs missing defaults on a fresh tree; `kaijutsu-server skills reseed`
 //! installs missing defaults, names files that differ from their default and
 //! leaves them alone, and `--force` explicitly replaces them. `--diff` only
-//! reads. Reseeding never follows a symlink out of the skills root and writes
-//! no scripts or grants.
+//! reads. Every path component below the skills root is opened fd-relative
+//! with `O_NOFOLLOW`; reseeding never follows a symlink out of the tree, never
+//! accepts a symlinked root, and bounds every installed-file read to 64 KiB.
 
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 
 use include_dir::{include_dir, Dir, DirEntry};
+use rustix::fd::OwnedFd;
+use rustix::io::Errno;
 
 /// Largest shipped skill file accepted. The skill reader refuses anything
 /// above this size.
 pub const MAX_SKILL_BYTES: usize = 64 * 1024;
+
+const SKILL_FILE: &str = "SKILL.md";
+const KEEP_FILE: &str = "SKILL.md.keep";
 
 /// The embedded `/config/skills` seed tree, a 1:1 mirror of
 /// `assets/defaults/skills/`.
@@ -103,26 +109,107 @@ pub fn seed_files() -> Vec<(String, &'static str)> {
 pub fn seed_body(canonical_path: &str) -> Option<&'static str> {
     let rel = skills_relpath(canonical_path)?;
     let (slug, file) = rel.split_once('/')?;
-    if file != "SKILL.md" || !valid_slug(slug) {
+    if file != SKILL_FILE || !valid_slug(slug) {
         return None;
     }
     SKILLS_SEED_DIR.get_file(rel).and_then(|f| f.contents_utf8())
 }
 
-/// True if `<rel>.keep` exists beside a seed path: the player owns that entry,
-/// whether they edited it, replaced it with a link, or removed it.
-fn is_kept(root: &Path, rel: &str) -> bool {
-    std::fs::symlink_metadata(root.join(format!("{rel}.keep"))).is_ok()
+/// Open the skills root itself as a real directory: a symlinked root is
+/// refused, never followed. `Ok(None)` only when the root is absent.
+fn open_root_nofollow(root: &Path) -> std::io::Result<Option<OwnedFd>> {
+    use rustix::fs::{Mode, OFlags, open};
+    match open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(std::io::Error::from(e)),
+    }
 }
 
-/// Write a new regular file without following a symlink or replacing one that
-/// appeared concurrently. The caller has already removed any forced target.
-fn write_new_skill(dest: &Path, content: &str) -> std::io::Result<()> {
+/// Open one skill directory below `parent` without following a link.
+fn open_dir_nofollow(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Open one regular file below `parent` without following a link or blocking
+/// on a special file.
+fn open_file_nofollow(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+}
+
+/// Read at most `limit` bytes from `fd`; `None` means the file is larger.
+/// The read is bounded even when the installed file is unbounded.
+fn read_bounded(fd: OwnedFd, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut file = std::fs::File::from(fd);
+    let mut buf = Vec::new();
+    file.by_ref().take((limit as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
+/// The link target next to `parent`, read without following it.
+fn link_target(parent: &OwnedFd, name: &str) -> std::io::Result<String> {
+    use rustix::fs::readlinkat;
+    let target = readlinkat(parent, name, Vec::new()).map_err(std::io::Error::from)?;
+    Ok(String::from_utf8_lossy(target.as_bytes()).into_owned())
+}
+
+/// True if `<dir>/SKILL.md.keep` exists. `statat` does not follow the sentinel
+/// itself, and the parent directory fd is already known not to be a link.
+fn has_keep(dir: &OwnedFd) -> std::io::Result<bool> {
+    use rustix::fs::{AtFlags, statat};
+    match statat(dir, KEEP_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(std::io::Error::from(e)),
+    }
+}
+
+/// Create one slug directory relative to the root fd, then open it without
+/// following a link.
+fn make_slug_dir(root: &OwnedFd, slug: &str) -> std::io::Result<OwnedFd> {
+    use rustix::fs::{Mode, mkdirat};
+    match mkdirat(root, slug, Mode::from_raw_mode(0o755)) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => {}
+        Err(e) => return Err(std::io::Error::from(e)),
+    }
+    open_dir_nofollow(root, slug).map_err(std::io::Error::from)
+}
+
+/// Write a new regular file into an open directory without following a link
+/// or replacing one that appeared concurrently.
+fn write_new_skill_at(dir: &OwnedFd, name: &str, content: &str) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)?;
+    let fd = openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREAT | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map_err(std::io::Error::from)?;
+    let mut file = std::fs::File::from(fd);
     file.write_all(content.as_bytes())
 }
 
@@ -153,90 +240,105 @@ pub struct SkillsSeedReport {
 /// this on a fresh tree, so a file removed from a live tree is not resurrected
 /// by an ordinary boot). It still compares each existing entry and names the
 /// ones that differ in [`SkillsSeedReport::diverged`]. With `force` a file
-/// whose content differs is replaced and a removed one comes back. A
-/// symlinked skill directory or `SKILL.md` is never followed; `force` removes
-/// the link itself and writes a real directory/file under the root.
+/// whose content differs is replaced and a removed one comes back. The root
+/// itself and every component below it is opened without following symlinks;
+/// `force` removes a link itself rather than writing through it.
 ///
 /// A seed path with `<path>.keep` beside it is left exactly as it is, present,
 /// edited, or absent, with or without `force`, and named in
-/// [`SkillsSeedReport::kept`].
+/// [`SkillsSeedReport::kept`]. The sentinel is checked through the opened
+/// skill-directory fd, so a symlinked skill directory cannot supply one.
 pub fn reseed_skills_files(root: &Path, force: bool) -> std::io::Result<SkillsSeedReport> {
+    use rustix::fs::{AtFlags, Mode, mkdirat, unlinkat};
+
     let mut report = SkillsSeedReport::default();
+    let root_fd = match open_root_nofollow(root)? {
+        Some(fd) => fd,
+        None => {
+            std::fs::create_dir_all(root)?;
+            open_root_nofollow(root)?.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!("{} could not be opened after creation", root.display()),
+                )
+            })?
+        }
+    };
     for (path, content) in seed_files() {
         let Some(rel) = skills_relpath(&path) else { continue };
         let Some((slug, _)) = rel.split_once('/') else { continue };
-        if is_kept(root, rel) {
+        let dir = match open_dir_nofollow(&root_fd, slug) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                let dir = make_slug_dir(&root_fd, slug)?;
+                report.written += 1;
+                write_new_skill_at(&dir, SKILL_FILE, content)?;
+                continue;
+            }
+            Err(Errno::LOOP) | Err(Errno::NOTDIR) => {
+                if !force {
+                    report.diverged.push(rel.to_string());
+                    continue;
+                }
+                unlinkat(&root_fd, slug, AtFlags::empty()).map_err(std::io::Error::from)?;
+                mkdirat(&root_fd, slug, Mode::from_raw_mode(0o755))
+                    .map_err(std::io::Error::from)?;
+                let dir = open_dir_nofollow(&root_fd, slug).map_err(std::io::Error::from)?;
+                report.replaced += 1;
+                write_new_skill_at(&dir, SKILL_FILE, content)?;
+                continue;
+            }
+            Err(e) => return Err(std::io::Error::from(e)),
+        };
+        if has_keep(&dir)? {
             report.kept.push(rel.to_string());
             continue;
         }
-        let dir = root.join(slug);
-        let dest = dir.join("SKILL.md");
-
-        match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                // A symlink or non-directory standing where the skill
-                // directory belongs is never followed.
-                if !force {
-                    report.diverged.push(rel.to_string());
-                    continue;
+        match open_file_nofollow(&dir, SKILL_FILE) {
+            Ok(fd) => {
+                let stat = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                    != rustix::fs::FileType::RegularFile
+                {
+                    if !force {
+                        report.diverged.push(rel.to_string());
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("{} is not a regular file", root.join(rel).display()),
+                    ));
                 }
-                std::fs::remove_file(&dir)?;
-                std::fs::create_dir_all(&dir)?;
-                report.replaced += 1;
-                write_new_skill(&dest, content)?;
-                continue;
+                match read_bounded(fd, MAX_SKILL_BYTES)? {
+                    Some(bytes) if bytes == content.as_bytes() => {
+                        report.unchanged += 1;
+                    }
+                    _ => {
+                        if !force {
+                            report.diverged.push(rel.to_string());
+                            continue;
+                        }
+                        unlinkat(&dir, SKILL_FILE, AtFlags::empty())
+                            .map_err(std::io::Error::from)?;
+                        report.replaced += 1;
+                        write_new_skill_at(&dir, SKILL_FILE, content)?;
+                    }
+                }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                std::fs::create_dir_all(&dir)?;
+            Err(Errno::NOENT) => {
                 report.written += 1;
-                write_new_skill(&dest, content)?;
-                continue;
+                write_new_skill_at(&dir, SKILL_FILE, content)?;
             }
-            Err(e) => return Err(e),
-        }
-
-        match std::fs::symlink_metadata(&dest) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Err(Errno::LOOP) | Err(Errno::NOTDIR) => {
                 if !force {
                     report.diverged.push(rel.to_string());
                     continue;
                 }
-                std::fs::remove_file(&dest)?;
+                unlinkat(&dir, SKILL_FILE, AtFlags::empty()).map_err(std::io::Error::from)?;
                 report.replaced += 1;
-                write_new_skill(&dest, content)?;
+                write_new_skill_at(&dir, SKILL_FILE, content)?;
             }
-            Ok(meta) if meta.is_file() => {
-                let matches = std::fs::read(&dest)
-                    .map(|got| got == content.as_bytes())
-                    .unwrap_or(false);
-                if matches {
-                    report.unchanged += 1;
-                    continue;
-                }
-                if !force {
-                    report.diverged.push(rel.to_string());
-                    continue;
-                }
-                std::fs::remove_file(&dest)?;
-                report.replaced += 1;
-                write_new_skill(&dest, content)?;
-            }
-            Ok(_) => {
-                if !force {
-                    report.diverged.push(rel.to_string());
-                    continue;
-                }
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("{} is not a regular file", dest.display()),
-                ));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                report.written += 1;
-                write_new_skill(&dest, content)?;
-            }
-            Err(e) => return Err(e),
+            Err(e) => return Err(std::io::Error::from(e)),
         }
     }
     report.diverged.sort();
@@ -270,7 +372,7 @@ pub struct SkillsTypeChange {
 
 /// How an installed skills tree differs from the embedded defaults, from
 /// [`diff_skills_tree`]. Nothing here was written; every installed path was
-/// read with `symlink_metadata` first and no symlink was followed.
+/// opened fd-relative with `O_NOFOLLOW` and reads are bounded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SkillsDiffReport {
     /// False when the skills root itself is absent; every shipped path is then missing.
@@ -293,25 +395,20 @@ pub struct SkillsDiffReport {
 }
 
 /// Compare the installed skills tree at `root` with the embedded seeds and
-/// write nothing: no directory is created, and no symlink is followed (a
-/// symlinked skill directory is reported, not entered). A missing `root`
-/// reports every shipped path missing.
+/// write nothing: no directory is created, no symlink is followed (a
+/// symlinked root is refused; a symlinked child is reported, not entered),
+/// and installed files are read through a 64 KiB bound.
 pub fn diff_skills_tree(root: &Path) -> std::io::Result<SkillsDiffReport> {
     use std::collections::BTreeSet;
 
     let mut report = SkillsDiffReport::default();
-    match std::fs::metadata(root) {
-        Ok(m) if m.is_dir() => report.root_exists = true,
-        Ok(_) => {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("{} is not a directory", root.display()),
-            ));
+    let root_fd = match open_root_nofollow(root)? {
+        Some(fd) => {
+            report.root_exists = true;
+            Some(fd)
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
+        None => None,
+    };
     let seeds = seed_files();
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     let unified = |rel: &str, old: Option<&str>, new: &str| -> std::io::Result<String> {
@@ -338,143 +435,170 @@ pub fn diff_skills_tree(root: &Path) -> std::io::Result<SkillsDiffReport> {
     for (path, content) in &seeds {
         let Some(rel) = skills_relpath(path) else { continue };
         claimed.insert(rel.to_string());
-        let kept = is_kept(root, rel);
         let Some((slug, _)) = rel.split_once('/') else { continue };
-        let dir = root.join(slug);
-        let dir_meta = match std::fs::symlink_metadata(&dir) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let Some(root_fd) = &root_fd else {
+            report.missing.push(SkillsDiffFile {
+                path: rel.to_string(),
+                diff: unified(rel, None, content)?,
+            });
+            continue;
         };
-        if let Some(meta) = &dir_meta {
-            if meta.file_type().is_symlink() {
-                let t = std::fs::read_link(&dir)?.to_string_lossy().into_owned();
-                report.type_changes.push(SkillsTypeChange {
-                    path: rel.to_string(),
-                    shipped: "regular file".to_string(),
-                    installed: format!("parent {slug}/ is a symlink -> {t}; not followed"),
-                    kept,
-                });
-                continue;
-            }
-            if !meta.is_dir() {
-                report.type_changes.push(SkillsTypeChange {
-                    path: rel.to_string(),
-                    shipped: "regular file".to_string(),
-                    installed: format!("parent {slug} is not a directory"),
-                    kept,
-                });
-                continue;
-            }
-        }
-        let meta = if dir_meta.is_none() {
-            None
-        } else {
-            match std::fs::symlink_metadata(root.join(rel)) {
-                Ok(m) => Some(m),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            }
-        };
-        let Some(meta) = meta else {
-            if kept {
-                report.absent_kept.push(rel.to_string());
-            } else {
+        let dir = match open_dir_nofollow(root_fd, slug) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
                 report.missing.push(SkillsDiffFile {
                     path: rel.to_string(),
                     diff: unified(rel, None, content)?,
                 });
+                continue;
             }
-            continue;
+            Err(Errno::LOOP) | Err(Errno::NOTDIR) => {
+                let installed = match link_target(root_fd, slug) {
+                    Ok(t) => format!("parent {slug}/ is a symlink -> {t}; not followed"),
+                    Err(_) => format!("parent {slug} is not a directory"),
+                };
+                report.type_changes.push(SkillsTypeChange {
+                    path: rel.to_string(),
+                    shipped: "regular file".to_string(),
+                    installed,
+                    kept: false,
+                });
+                continue;
+            }
+            Err(e) => return Err(std::io::Error::from(e)),
         };
-
-        let dest = root.join(rel);
-        if meta.file_type().is_symlink() {
-            let t = std::fs::read_link(&dest)?.to_string_lossy().into_owned();
-            let esc = if link_escapes(rel, &t) {
-                " (target escapes the skills root; not read)"
-            } else {
-                ""
-            };
-            report.type_changes.push(SkillsTypeChange {
-                path: rel.to_string(),
-                shipped: "regular file".to_string(),
-                installed: format!("symlink -> {t}{esc}"),
-                kept,
-            });
-            continue;
-        }
-        if meta.is_dir() {
-            report.type_changes.push(SkillsTypeChange {
-                path: rel.to_string(),
-                shipped: "regular file".to_string(),
-                installed: "directory".to_string(),
-                kept,
-            });
-            continue;
-        }
-        if !meta.is_file() {
-            report.type_changes.push(SkillsTypeChange {
-                path: rel.to_string(),
-                shipped: "regular file".to_string(),
-                installed: "special file".to_string(),
-                kept,
-            });
-            continue;
-        }
-        let bytes = std::fs::read(&dest)?;
-        match String::from_utf8(bytes) {
-            Ok(got) if got == *content => report.unchanged += 1,
-            Ok(got) => {
-                let file = SkillsDiffFile {
-                    path: rel.to_string(),
-                    diff: unified(rel, Some(&got), content)?,
-                };
-                if kept {
-                    report.kept_differs.push(file);
-                } else {
-                    report.differs.push(file);
+        let kept = has_keep(&dir)?;
+        match open_file_nofollow(&dir, SKILL_FILE) {
+            Ok(fd) => {
+                let stat = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+                let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                if kind != rustix::fs::FileType::RegularFile {
+                    let installed = if kind == rustix::fs::FileType::Directory {
+                        "directory"
+                    } else {
+                        "special file"
+                    };
+                    report.type_changes.push(SkillsTypeChange {
+                        path: rel.to_string(),
+                        shipped: "regular file".to_string(),
+                        installed: installed.to_string(),
+                        kept,
+                    });
+                    continue;
+                }
+                match read_bounded(fd, MAX_SKILL_BYTES)? {
+                    None => {
+                        let file = SkillsDiffFile {
+                            path: rel.to_string(),
+                            diff: "installed file exceeds 64 KiB; no diff shown\n".to_string(),
+                        };
+                        if kept {
+                            report.kept_differs.push(file);
+                        } else {
+                            report.differs.push(file);
+                        }
+                    }
+                    Some(bytes) => match String::from_utf8(bytes) {
+                        Ok(got) if got == *content => report.unchanged += 1,
+                        Ok(got) => {
+                            let file = SkillsDiffFile {
+                                path: rel.to_string(),
+                                diff: unified(rel, Some(&got), content)?,
+                            };
+                            if kept {
+                                report.kept_differs.push(file);
+                            } else {
+                                report.differs.push(file);
+                            }
+                        }
+                        Err(_) => {
+                            let file = SkillsDiffFile {
+                                path: rel.to_string(),
+                                diff: "installed file is not valid UTF-8; no diff shown\n"
+                                    .to_string(),
+                            };
+                            if kept {
+                                report.kept_differs.push(file);
+                            } else {
+                                report.differs.push(file);
+                            }
+                        }
+                    },
                 }
             }
-            Err(_) => {
-                let file = SkillsDiffFile {
-                    path: rel.to_string(),
-                    diff: "installed file is not valid UTF-8; no diff shown\n".to_string(),
-                };
+            Err(Errno::NOENT) => {
                 if kept {
-                    report.kept_differs.push(file);
+                    report.absent_kept.push(rel.to_string());
                 } else {
-                    report.differs.push(file);
+                    report.missing.push(SkillsDiffFile {
+                        path: rel.to_string(),
+                        diff: unified(rel, None, content)?,
+                    });
                 }
             }
+            Err(Errno::LOOP) | Err(Errno::NOTDIR) => {
+                let installed = match link_target(&dir, SKILL_FILE) {
+                    Ok(t) => {
+                        let esc = if link_escapes(rel, &t) {
+                            " (target escapes the skills root; not read)"
+                        } else {
+                            ""
+                        };
+                        format!("symlink -> {t}{esc}")
+                    }
+                    Err(_) => "not a regular file".to_string(),
+                };
+                report.type_changes.push(SkillsTypeChange {
+                    path: rel.to_string(),
+                    shipped: "regular file".to_string(),
+                    installed,
+                    kept,
+                });
+            }
+            Err(e) => return Err(std::io::Error::from(e)),
         }
     }
 
     fn walk(
-        root: &Path,
+        dir: &OwnedFd,
         rel: &str,
         claimed: &std::collections::BTreeSet<String>,
         out: &mut Vec<String>,
     ) -> std::io::Result<()> {
-        let mut names: Vec<String> = std::fs::read_dir(root.join(rel))?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<std::io::Result<_>>()?;
+        use rustix::fs::{AtFlags, Dir, FileType, statat};
+        let mut names: Vec<String> = Vec::new();
+        for entry in Dir::read_from(dir).map_err(std::io::Error::from)? {
+            let entry = entry.map_err(std::io::Error::from)?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
         names.sort();
         for name in names {
-            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            let meta = std::fs::symlink_metadata(root.join(&child))?;
-            if meta.is_dir() {
-                walk(root, &child, claimed, out)?;
-            } else if claimed.contains(&child)
+            let child = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let stat = statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(std::io::Error::from)?;
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            if kind == FileType::Directory {
+                let sub = open_dir_nofollow(dir, name.as_str()).map_err(std::io::Error::from)?;
+                walk(&sub, &child, claimed, out)?;
+                continue;
+            }
+            // A non-directory standing where a shipped skill's parent belongs
+            // was already reported as that seed's type change; do not list it
+            // a second time as local-only.
+            if claimed.contains(&child)
                 || child
                     .strip_suffix(".keep")
                     .is_some_and(|base| claimed.contains(base))
+                || claimed.iter().any(|c| c.starts_with(&format!("{child}/")))
             {
                 continue;
-            } else if meta.file_type().is_symlink() {
-                let t = std::fs::read_link(root.join(&child))?
-                    .to_string_lossy()
-                    .into_owned();
+            }
+            if kind == FileType::Symlink {
+                let t = link_target(dir, name.as_str())?;
                 let esc = if link_escapes(&child, &t) {
                     " (target escapes the skills root)"
                 } else {
@@ -487,8 +611,8 @@ pub fn diff_skills_tree(root: &Path) -> std::io::Result<SkillsDiffReport> {
         }
         Ok(())
     }
-    if report.root_exists {
-        walk(root, "", &claimed, &mut report.local_only)?;
+    if let Some(root_fd) = &root_fd {
+        walk(root_fd, "", &claimed, &mut report.local_only)?;
     }
     Ok(report)
 }
