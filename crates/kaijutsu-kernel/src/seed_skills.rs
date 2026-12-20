@@ -205,7 +205,7 @@ fn write_new_skill_at(dir: &OwnedFd, name: &str, content: &str) -> std::io::Resu
     let fd = openat(
         dir,
         name,
-        OFlags::WRONLY | OFlags::CREAT | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o644),
     )
     .map_err(std::io::Error::from)?;
@@ -569,7 +569,14 @@ pub fn diff_skills_tree(root: &Path) -> std::io::Result<SkillsDiffReport> {
         let mut names: Vec<String> = Vec::new();
         for entry in Dir::read_from(dir).map_err(std::io::Error::from)? {
             let entry = entry.map_err(std::io::Error::from)?;
-            names.push(entry.file_name().to_string_lossy().into_owned());
+            // Unlike std::fs::read_dir, rustix returns both dot entries.
+            // Never recurse into the current directory or its parent.
+            let name = entry.file_name().to_str().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 skills entry")
+            })?;
+            if !matches!(name, "." | "..") {
+                names.push(name.to_owned());
+            }
         }
         names.sort();
         for name in names {
