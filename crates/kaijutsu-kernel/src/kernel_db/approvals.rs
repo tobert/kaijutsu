@@ -367,6 +367,16 @@ impl KernelDb {
             [block.to_key()], |row| row.get(0)).optional()?)
     }
 
+    /// Whether the drift ask recorded with this held drift block was allowed:
+    /// `None` when no ask records the block (it was never held), `Some(false)`
+    /// for any other ending or a still open ask.
+    pub(crate) fn drift_block_release(&self, block: &BlockId) -> KernelDbResult<Option<bool>> {
+        Ok(self.conn.query_row(
+            "SELECT a.status = 'allowed' FROM approval_drift_blocks d
+             JOIN approvals a ON a.request_id = d.request_id WHERE d.block_id = ?1",
+            [block.to_key()], |row| row.get::<_, bool>(0)).optional()?)
+    }
+
     /// Whether the drift ask recorded with this held drift block was allowed.
     /// `false` for a dismissed, expired, abandoned or cancelled ask, an ask
     /// still open, and a block no ask records (a legacy row).
@@ -376,10 +386,7 @@ impl KernelDb {
     /// with it: an `allowed` ask released the block, any other ending
     /// dismissed it.
     pub(crate) fn drift_block_released(&self, block: &BlockId) -> KernelDbResult<bool> {
-        Ok(self.conn.query_row(
-            "SELECT a.status = 'allowed' FROM approval_drift_blocks d
-             JOIN approvals a ON a.request_id = d.request_id WHERE d.block_id = ?1",
-            [block.to_key()], |row| row.get::<_, bool>(0)).optional()?.unwrap_or(false))
+        Ok(self.drift_block_release(block)?.unwrap_or(false))
     }
 
     /// The refused turn recorded with a refusal ask.

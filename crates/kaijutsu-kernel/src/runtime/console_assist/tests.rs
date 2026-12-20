@@ -2146,6 +2146,140 @@ mod held_privacy {
         assert_eq!(snapshot(&rig, &held.released).content, format!("{RELEASED} more"));
     }
 
+    /// Everything `kj wait` says, text and structured data, in one string.
+    fn said(result: &KjResult) -> String {
+        match result {
+            KjResult::Ok { message, data, .. } => format!("{message}\n{}", data.as_ref().map(|d| d.to_string()).unwrap_or_default()),
+            other => other.message().to_string(),
+        }
+    }
+
+    /// `kj wait <console> --include all` is read by its owner and by a
+    /// stranger; neither sees a pending or dismissed body, in the message or
+    /// in `.data`, and the released one reads as before.
+    #[tokio::test]
+    async fn kj_wait_tail_carries_no_held_body() {
+        let rig = Rig::new(vec![]).await;
+        plant(&rig);
+        let stranger = register_context(&rig.d, Some("stranger"), None, PrincipalId::new());
+        let target = rig.console.to_hex();
+        for (who, caller) in [("owner", caller_with_context(rig.console)), ("stranger", caller_with_context(stranger))] {
+            let result = rig.d.dispatch(&[s("wait"), target.clone(), s("--include"), s("all"), s("--timeout"), s("0")], &caller).await;
+            let text = said(&result);
+            assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{who}: {text}");
+            assert!(text.contains(RELEASED), "{who}: the released drift is ordinary: {text}");
+        }
+    }
+
+    /// `kj wait --ask` on a drift ask states no drift body in `.data.state` or
+    /// the message, whatever the ask's state; a released one is still redacted
+    /// only where its block is private.
+    #[tokio::test]
+    async fn kj_wait_ask_states_no_held_body() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let owner = caller_with_context(rig.console);
+        for (id, body) in [(&held.pending, PENDING), (&held.rejected, REJECTED)] {
+            let ask = rig.d.kernel_db().lock().approval_for_drift_block(id).unwrap().unwrap();
+            let result = rig.d.dispatch(&[s("wait"), s("--ask"), ask, s("--timeout"), s("0")], &owner).await;
+            assert!(result.is_ok(), "{}", result.message());
+            let text = said(&result);
+            assert!(!text.contains(body), "{text}");
+            assert!(text.contains(crate::runtime::console_assist::HELD_KJ_PLACEHOLDER), "{text}");
+        }
+        let ask = rig.d.kernel_db().lock().approval_for_drift_block(&held.released).unwrap().unwrap();
+        let result = rig.d.dispatch(&[s("wait"), s("--ask"), ask, s("--timeout"), s("0")], &owner).await;
+        assert!(said(&result).contains(RELEASED), "a released drift's ask is ordinary: {}", said(&result));
+    }
+
+    /// A context wait that ends on a held-drift ask the waiter reviews
+    /// redacts the ask's description.
+    #[tokio::test]
+    async fn a_context_wait_ending_on_a_drift_ask_redacts_it() {
+        let rig = Rig::new(vec![]).await;
+        let source = register_context(&rig.d, Some("sender"), Some(rig.console), PrincipalId::new());
+        let blocks = rig.kernel().blocks();
+        blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
+        let held = blocks.insert_held_drift_block_as(rig.console, None, PENDING, source, None, kaijutsu_types::DriftKind::Push, PrincipalId::new()).unwrap();
+        let owner = caller_with_context(rig.console);
+        // The ask names the waiter as its reviewer, as the lane's ask names a director.
+        {
+            let mut ask = held_ask_for(&rig, &held, source, owner.inv.actor_id);
+            ask.reviewer_id = owner.inv.actor_id.as_bytes().to_vec();
+            let db = rig.d.kernel_db().lock();
+            db.create_approval_ask_recorded(&ask, false, |conn, request| {
+                crate::kernel_db::record_approval_drift_block(conn, request, &held)
+            }).unwrap();
+        }
+        let result = rig.d.dispatch(&[s("wait"), s("--timeout"), s("5")], &owner).await;
+        let text = said(&result);
+        assert!(text.contains("ask for you"), "the wait ended on the ask: {text}");
+        assert!(!text.contains(PENDING), "{text}");
+    }
+
+    fn held_ask_for(rig: &Rig, _block: &BlockId, source: ContextId, reviewer: PrincipalId) -> approval_ledger::types::NewAsk {
+        let sender = PrincipalId::new();
+        approval_ledger::types::NewAsk {
+            context_id: rig.console.as_bytes().to_vec(),
+            actor_id: sender.as_bytes().to_vec(),
+            reviewer_id: reviewer.as_bytes().to_vec(),
+            principal_id: sender.as_bytes().to_vec(),
+            origin: approval_ledger::types::Origin::Drift,
+            instance: Some("builtin.kj".into()),
+            tool: Some("drift".into()),
+            hook_id: None,
+            description: format!("push drift from {source}:\n{PENDING}"),
+            statements: vec![], authorized_label: None, rc_run_id: None, expires_at: None,
+            options: vec![], signals: vec![], cwd: None, exec_source: None, exec_stdin: None,
+            continuation_epoch: None, env: vec![],
+        }
+    }
+
+    /// A dismissed drift stays private after its console is no longer one
+    /// (`--no-console`), and an allowed ask whose block is still pending stays
+    /// private: the decision comes first, the block settles after.
+    #[tokio::test]
+    async fn a_dismissed_drift_stays_private_when_its_context_stops_being_a_console() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        let allowed_unsettled = {
+            let blocks = rig.kernel().blocks();
+            let id = blocks.insert_held_drift_block_as(rig.console, blocks.last_block_id(rig.console).as_ref(), "ALLOWED-UNSETTLED-BODY", held.source, None, DriftKind::Push, PrincipalId::new()).unwrap();
+            open_ask(&rig, &id, held.source, "ALLOWED-UNSETTLED-BODY", Some(true));
+            id
+        };
+        rig.d.kernel_db().lock().set_character_root_ctx(rig.owner, None).unwrap();
+        {
+            let db = rig.d.kernel_db().lock();
+            let facts = db.context_facts(rig.console).unwrap();
+            assert!(!facts.is_root_console && !facts.is_console, "the context is no longer a console");
+            for (what, id) in [("dismissed", &held.rejected), ("allowed but unsettled", &allowed_unsettled), ("pending", &held.pending)] {
+                assert!(is_held_private(Some(&db), rig.console, &snapshot(&rig, id)), "{what}");
+            }
+            assert!(!is_held_private(Some(&db), rig.console, &snapshot(&rig, &held.released)), "released stays ordinary");
+        }
+        let owner = caller_with_context(rig.console);
+        let mut text = String::new();
+        let ask = rig.d.kernel_db().lock().approval_for_drift_block(&held.rejected).unwrap().unwrap();
+        text += &rig.d.dispatch(&[s("ledger"), s("show"), ask], &owner).await.message();
+        text += &rig.d.dispatch(&[s("block"), s("read"), held.rejected.to_key()], &owner).await.message();
+        text += &rig.d.dispatch(&[s("block"), s("list"), s("-c"), rig.console.to_hex()], &owner).await.message();
+        assert!(!text.contains(REJECTED) && !text.contains("ALLOWED-UNSETTLED-BODY"), "{text}");
+    }
+
+    /// The ledger read fails closed: with the table gone a dismissed drift is
+    /// private even in a context that is no longer a console.
+    #[tokio::test]
+    async fn an_unreadable_ledger_withholds_a_dismissed_drift_outside_a_console() {
+        let rig = Rig::new(vec![]).await;
+        let held = plant(&rig);
+        rig.d.kernel_db().lock().set_character_root_ctx(rig.owner, None).unwrap();
+        let block = snapshot(&rig, &held.rejected);
+        let mut db = rig.d.kernel_db().lock();
+        db.conn_for_test_mut().execute_batch("ALTER TABLE approval_drift_blocks RENAME TO approval_drift_blocks_gone").unwrap();
+        assert!(is_held_private(Some(&db), rig.console, &block));
+    }
+
     /// A transcript that leaves the kernel, such as a council judge's, carries
     /// no pending or dismissed body, and the released one as before.
     #[tokio::test]

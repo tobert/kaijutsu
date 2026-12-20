@@ -251,10 +251,11 @@ pub fn is_held_candidate(block: &kaijutsu_types::BlockSnapshot) -> bool {
 ///
 /// A dismissed drift looks the same as a released one an owner later excluded
 /// with `kj stage exclude`, so the drift's ask tells them apart: an `allowed`
-/// ask ([`KernelDb::drift_block_released`]) means the person released it, and
-/// it stays ordinary and can be included again. Any other ending, and a row no
-/// ask records, is private. A drift is only excluded `Done` outside a console
-/// by a person's curation, which stays ordinary. `db` is `None` for a store
+/// ask ([`KernelDb::drift_block_release`]) means the person released it, and
+/// it stays ordinary and can be included again. Any other ending is private,
+/// whatever the context is now. A drift no ask records (a legacy row) is
+/// private only while its context is a console. A drift is only excluded
+/// `Done` outside a console by a person's curation, which stays ordinary. `db` is `None` for a store
 /// with no database, which has no consoles; a database error counts as private.
 pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_types::BlockSnapshot) -> bool {
     if block.kind != BlockKind::Drift {
@@ -267,14 +268,19 @@ pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_t
         return false;
     }
     let Some(db) = db else { return false };
+    // A row means the drift was held, a fact that outlives the console: after
+    // rotation, archive or `--no-console` the context is no longer a console
+    // but its dismissed drift stays private.
+    match db.drift_block_release(&block.id) {
+        Ok(Some(released)) => return !released,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%ctx, %error, "held drift privacy: could not read the drift's ask, withholding");
+            return true;
+        }
+    }
     match db.context_facts(ctx) {
-        Ok(facts) if facts.is_root_console || facts.is_console => match db.drift_block_released(&block.id) {
-            Ok(released) => !released,
-            Err(error) => {
-                tracing::error!(%ctx, %error, "held drift privacy: could not read the drift's ask, withholding");
-                true
-            }
-        },
+        Ok(facts) if facts.is_root_console || facts.is_console => true,
         Ok(_) => false,
         Err(error) => {
             tracing::error!(%ctx, %error, "held drift privacy: could not classify a context, withholding");

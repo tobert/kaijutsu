@@ -2014,6 +2014,28 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     store.create_document(f.root, crate::DocumentKind::Conversation, None).unwrap();
     store.insert_from_snapshot_as(f.root, BlockSnapshot::text(BlockId::new(f.root, f.amy, 0), None, Role::User, "hello"), None, Some(f.amy)).unwrap();
     let held = store.insert_held_drift_block_as(f.root, store.last_block_id(f.root).as_ref(), DISMISSED, source, None, DriftKind::Push, f.coder).unwrap();
+    // The ask a real delivery records with its held block, answered "dismiss".
+    {
+        let db = f.d.kernel_db().lock();
+        let ask = approval_ledger::types::NewAsk {
+            context_id: f.root.as_bytes().to_vec(), actor_id: f.coder.as_bytes().to_vec(),
+            reviewer_id: f.amy.as_bytes().to_vec(), principal_id: f.coder.as_bytes().to_vec(),
+            origin: approval_ledger::types::Origin::Drift, instance: None, tool: None, hook_id: None,
+            description: format!("push drift from {source}:\n{DISMISSED}"), statements: vec![],
+            authorized_label: None, rc_run_id: None, expires_at: None, options: vec![], signals: vec![],
+            cwd: None, exec_source: None, exec_stdin: None, continuation_epoch: None, env: vec![],
+        };
+        let request = db.create_approval_ask_recorded(&ask, false, |conn, request| {
+            crate::kernel_db::record_approval_drift_block(conn, request, &held)
+        }).unwrap();
+        approval_ledger::decide::decide(db.conn_for_ledger(), &request, approval_ledger::decide::DecideInput {
+            allow: false,
+            decided_by: Some(approval_ledger::decide::Answerer { principal: f.amy.as_bytes().as_slice(), context: None }),
+            ..Default::default()
+        }).unwrap();
+        // Spent, as the approval worker does when it settles the block.
+        db.conn_for_ledger().execute("INSERT INTO approval_redemptions (request_id) VALUES (?1)", [&request]).unwrap();
+    }
     store.settle_held_drift(f.root, &held, false).unwrap();
     assert!(store.is_held_private_block(f.root, &held), "the dismissed drift is private in a console");
     recording_mock(&f).await;
@@ -2036,6 +2058,12 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
             assert!(!block.content.contains(PENDING) && !block.content.contains(DISMISSED), "{copy}: {block:?}");
         }
     }
+    // The predecessor is no longer anyone's console, but its dismissed drift
+    // was held and stays private to every kj reader.
+    assert!(!f.d.kernel_db().lock().context_facts(f.root).unwrap().is_root_console, "the rotation moved the console off the predecessor");
+    assert!(store.is_held_private_block(f.root, &held), "the dismissed drift stays private after the console rotated");
+    let read = f.d.dispatch(&[s("block"), s("read"), held.to_key()], &rotation_caller(f.root, f.amy)).await;
+    assert!(!read.message().contains(DISMISSED), "{}", read.message());
 }
 
 #[test]

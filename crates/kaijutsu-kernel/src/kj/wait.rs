@@ -329,7 +329,9 @@ impl KjDispatcher {
         let mut bus_open = true;
 
         loop {
-            let blocks = match self.blocks.block_snapshots(target) {
+            // Held console drifts are redacted for every kj caller, the owner
+            // included; drafts stay so turn detection reads the live log.
+            let blocks = match self.blocks.block_snapshots_without_held(target) {
                 Ok(b) => b,
                 Err(e) => return KjResult::Err(format!("kj wait: {e}")),
             };
@@ -534,7 +536,13 @@ impl KjDispatcher {
                     Ok(_) => return KjResult::Err(format!("kj wait: ask {id} not found in context {context_id}")),
                     Err(e) => return KjResult::Err(format!("kj wait: {e}")),
                 };
-                ("ask", id.clone(), row.status.is_terminal(), serde_json::json!(row))
+                let description = match self.concealed_ask_description(&row) {
+                    Ok(description) => description,
+                    Err(e) => return KjResult::Err(format!("kj wait: {e}")),
+                };
+                let mut state = serde_json::json!(row);
+                state["description"] = serde_json::json!(description);
+                ("ask", id.clone(), row.status.is_terminal(), state)
             } else if let Some(id) = &args.operation {
                 let state = match self.kernel().shell_operations().get(id, context_id) {
                     Ok(Some(state)) => state,
@@ -604,6 +612,15 @@ impl KjDispatcher {
             .min_by_key(|row| row.created_at))
     }
 
+    /// The ask's description as kj may show it: a drift ask states the held
+    /// drift's text, which no kj caller reads. An ask that cannot be summarized
+    /// is an error rather than shown whole.
+    fn concealed_ask_description(&self, row: &approval_ledger::types::ApprovalRow) -> Result<String, String> {
+        let mut summary = crate::ledger_view::summary(&self.kernel_db().lock(), row)?;
+        self.kernel().conceal_ask_body_for_kj(&mut summary);
+        Ok(summary.description)
+    }
+
     /// A context wait that ended on an ask the waiter reviews: the usual
     /// report plus the ask and the two commands that act on it.
     fn ask_report(
@@ -611,12 +628,16 @@ impl KjDispatcher {
         parsed: &WaitArgs, ask: approval_ledger::types::ApprovalRow, started: std::time::Instant,
     ) -> KjResult {
         let id = ask.request_id.clone();
-        let description = ask.description.lines().next().unwrap_or("").to_string();
+        let full_description = match self.concealed_ask_description(&ask) {
+            Ok(description) => description,
+            Err(e) => return KjResult::Err(format!("kj wait: {e}")),
+        };
+        let description = full_description.lines().next().unwrap_or("").to_string();
         let report = self.wait_report(target, blocks, since_idx, parsed, "ask",
             Some(format!("{id}: {description}")), None, "ledger", started);
         let KjResult::Ok { message, content_type, ephemeral, data } = report else { return report };
         let mut data = data.expect("wait_report always carries data");
-        data["ask"] = serde_json::json!({ "request_id": id, "description": ask.description });
+        data["ask"] = serde_json::json!({ "request_id": id, "description": full_description });
         KjResult::Ok {
             message: format!("{message}\nask for you: kj ledger show '{id}', then kj ledger allow '{id}' or kj ledger deny '{id}'"),
             content_type, ephemeral, data: Some(data),
@@ -890,12 +911,18 @@ mod tests {
         assert_eq!(first["body"], "visible now");
         let waiting = d.dispatch(&drift_wait(first["cursor"].as_str(), "0"), &receiver).await;
         assert!(data_of(&waiting).get("body").is_none());
+        // Neither the held nor the dismissed body reaches the text or the data before release.
+        let said = format!("{}\n{}", waiting.message(), data_of(&waiting));
+        assert!(!said.contains("late release") && !said.contains("rejected"), "{said}");
         // Release order, not insertion order, determines what resumes next.
         store.settle_held_drift(target, &held, true).unwrap();
         store.evict_for_test(target);
         let released = data_of(&d.dispatch(&drift_wait(first["cursor"].as_str(), "0"), &receiver).await);
         assert_eq!(released["body"], "late release");
         assert_eq!(released["block_id"], held.to_key());
+        // It is delivered once: resuming from the new cursor does not repeat it.
+        let again = d.dispatch(&drift_wait(released["cursor"].as_str(), "0"), &receiver).await;
+        assert!(data_of(&again).get("body").is_none(), "{}", again.message());
     }
 
     fn s(v: &str) -> String {
