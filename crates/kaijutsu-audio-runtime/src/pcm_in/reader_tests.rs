@@ -70,6 +70,9 @@ struct FakePcm {
     /// The next this-many statuses carry a stamp 60 ms behind now.
     stale_next: u32,
     statuses: u32,
+    /// The stream delivers frames this much faster than real time for the
+    /// first `fast_start_ns` of its life, then at the nominal rate.
+    fast_start: Option<(f64, u64)>,
     prepares: u32,
     starts: u32,
     resumes: u32,
@@ -84,7 +87,7 @@ impl FakePcm {
             wait_errs: VecDeque::new(), status_errs: VecDeque::new(), read_errs: VecDeque::new(),
             prepare_results: VecDeque::new(), start_results: VecDeque::new(),
             resume_results: VecDeque::new(), resume_always: None, resume_leaves_prepared: false, on_prepare: None,
-            waits: Vec::new(), log: None, wake_always: false, read_cap: None, restamp_trigger_at: None, stale_next: 0, statuses: 0, prepares: 0, starts: 0, resumes: 0,
+            waits: Vec::new(), log: None, wake_always: false, read_cap: None, restamp_trigger_at: None, stale_next: 0, statuses: 0, fast_start: None, prepares: 0, starts: 0, resumes: 0,
         }
     }
 
@@ -95,7 +98,14 @@ impl FakePcm {
     }
 
     fn produced(&self) -> i64 {
-        self.trigger.map_or(0, |t| ((self.clock.get() - t) as u128 * RATE as u128 / 1_000_000_000) as i64)
+        self.trigger.map_or(0, |t| {
+            let age = (self.clock.get() - t) as f64;
+            let frames = match self.fast_start {
+                Some((factor, window)) => age.min(window as f64) * factor + (age - window as f64).max(0.0),
+                None => age,
+            };
+            (frames * RATE as f64 / 1e9) as i64
+        })
     }
 
     fn avail(&mut self) -> i64 {
@@ -813,4 +823,27 @@ fn start_up_after_a_20_ms_sleep_a_refused_first_status_would_lose_960_not_245() 
     assert!(matches!(rig.pump(), Step::Quarantined { frames: 960 }));
     rig.steps(6);
     assert_eq!(start_up_loss(&mut rig), (1, 960));
+}
+
+#[test]
+fn start_up_a_stream_that_runs_fast_for_a_quarter_second_is_rejected_by_the_store_once() {
+    // Hardware run 2 (2026-12-19): for about the first 0.25 s the bluebox
+    // delivered 49 frames per ms (2.1% fast; frames ran 2.1 ms ahead of the
+    // status clock per 100 ms), then 48. The statuses were fresh and
+    // consistent (clock age in microseconds); the pair is not at fault.
+    // Frame position drifts 5 ms against capture time by 0.25 s, the store's
+    // early bound, and it rejects one block: one gap, one block lost.
+    let mut rig = Rig::new();
+    rig.fake.fast_start = Some((1.0208, 250 * MS));
+    rig.steps(120);
+    let (gaps, lost) = start_up_loss(&mut rig);
+    assert_eq!(rig.counters.refused_blocks(), 0, "the reader sees nothing wrong");
+    assert_eq!((rig.counters.xruns(), rig.counters.estimated_lost_frames()), (0, 0));
+    assert_eq!(gaps, 1, "one rejection at the 5 ms bound");
+    assert!((240..=500).contains(&lost), "one block: {lost} frames");
+
+    // Control: the same run at the nominal rate has no gap.
+    let mut rig = Rig::new();
+    rig.steps(120);
+    assert_eq!(start_up_loss(&mut rig), (0, 0));
 }

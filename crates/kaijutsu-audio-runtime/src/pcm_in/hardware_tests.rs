@@ -81,6 +81,8 @@ struct Timing {
     /// The `now` handed to `observe`.
     now: u64,
     htstamp: u64,
+    avail: i64,
+    delay: i64,
 }
 
 impl Probe {
@@ -113,7 +115,7 @@ impl CapturePcm for Probe {
         let status = self.inner.status()?;
         let post = MonotonicNs::now().unwrap().as_nanos();
         if self.timings.len() < self.timings.capacity() {
-            self.timings.push(Timing { wake: self.wake_ns, pre, post, now: 0, htstamp: status.htstamp.as_nanos() });
+            self.timings.push(Timing { wake: self.wake_ns, pre, post, now: 0, htstamp: status.htstamp.as_nanos(), avail: status.avail, delay: status.delay });
         }
         let now_mono = MonotonicNs::now().unwrap();
         let now = now_mono.as_nanos() as i64;
@@ -261,10 +263,45 @@ impl Live {
         describe("status call duration (ns)", &mut split(|t| t.post as i64 - t.pre as i64));
         describe("status end -> now for observe (ns)", &mut split(|t| t.now as i64 - t.post as i64));
         describe("clock age, now - htstamp (ns)", &mut split(|t| t.now as i64 - t.htstamp as i64));
+        self.rate_series();
         println!("first statuses:\n  {}", self.pcm.first_statuses.join("\n  "));
         println!("refused statuses ({}):\n  {}", self.pcm.refusals.len(), self.pcm.refusals.iter().take(20).cloned().collect::<Vec<_>>().join("\n  "));
         println!("reader events:\n  {}", self.events.join("\n  "));
         println!("{}", self.pcm.inner.dump());
+    }
+
+    /// Frame position against capture time, per 100 ms window: how far the
+    /// frames have run ahead of the status clock (a positive `ahead` that
+    /// grows is a stream faster than its stamps; the store rejects at 5 ms)
+    /// and the rate over the window against 48 kHz. The first 4 s only.
+    fn rate_series(&self) {
+        let rate = f64::from(native_rate());
+        let t0 = self.pcm.timings.first().map_or(0, |t| t.pre);
+        let (mut frames, mut first): (f64, Option<(f64, f64)>) = (0.0, None);
+        let mut window = (0u64, 0usize, 0i64, (0.0f64, 0.0f64));
+        println!("rate series: window_start_ms statuses mean_avail window_ppm ahead_ms (cumulative)");
+        for t in &self.pcm.timings {
+            let capture = t.htstamp as f64 - t.delay as f64 * 1e9 / rate;
+            let (c0, f0) = *first.get_or_insert((capture, frames));
+            let ahead = (frames - f0) / rate * 1e3 - (capture - c0) / 1e6;
+            let ms = (t.pre - t0) / 1_000_000;
+            if ms >= 4_000 {
+                break;
+            }
+            if ms / 100 != window.0 && window.1 > 0 {
+                let (n, sum, (cf, cc)) = (window.1, window.2, window.3);
+                let ppm = if capture > cc { ((frames - cf) / rate / ((capture - cc) / 1e9) - 1.0) * 1e6 } else { 0.0 };
+                println!("  {:>5} {n:>3} {:>6.0} {ppm:>8.0} {ahead:>7.2}", window.0 * 100, sum as f64 / n as f64);
+                window = (ms / 100, 0, 0, (frames, capture));
+            }
+            if window.1 == 0 {
+                window.0 = ms / 100;
+                window.3 = (frames, capture);
+            }
+            window.1 += 1;
+            window.2 += t.avail;
+            frames += t.avail as f64;
+        }
     }
 
     fn status(&mut self) -> crate::pcm_history::PcmSourceStatus {
