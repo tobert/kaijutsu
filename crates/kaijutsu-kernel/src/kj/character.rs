@@ -80,7 +80,8 @@ enum CharacterCommand {
         name: String,
     },
     /// Update a character's sheet: whether it is a root, its rc directory,
-    /// and a root's console. Name at least one option.
+    /// a root's console, pings, its guardian, and whether it reads stored
+    /// objects. Name at least one option.
     Set {
         /// The character to update.
         name: String,
@@ -128,6 +129,14 @@ enum CharacterCommand {
         /// Clear this character's default guardian character.
         #[arg(long = "no-guardian", conflicts_with = "guardian")]
         no_guardian: bool,
+        /// Let this character read stored objects (`kj cas get|info|ls`,
+        /// `/v/cas`). On by default. Only a person changes it.
+        #[arg(long, conflicts_with = "no_cas")]
+        cas: bool,
+        /// Refuse this character's reads of stored objects. Each refused read
+        /// is still recorded (`kj cas log`). Only a person changes it.
+        #[arg(long = "no-cas", conflicts_with = "cas")]
+        no_cas: bool,
     },
     /// The model a character runs. A context copies it when it is made, so a
     /// change reaches a running context at `kj context rotate`.
@@ -212,8 +221,8 @@ impl KjDispatcher {
             }
             CharacterCommand::List { all, json } => self.character_list(all, json),
             CharacterCommand::Show { name } => self.character_show(&name),
-            CharacterCommand::Set { name, root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian } => {
-                let change = SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian };
+            CharacterCommand::Set { name, root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian, cas, no_cas } => {
+                let change = SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian, cas, no_cas };
                 self.character_set(&name, change, caller).await
             }
             CharacterCommand::Model(cmd) => self.character_model(cmd),
@@ -907,13 +916,19 @@ impl KjDispatcher {
                     Ok(v) => v,
                     Err(e) => return KjResult::Err(format!("kj character show: {e}")),
                 };
+                let reads_cas = match db.character_reads_cas(row.principal_id) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return KjResult::Err(format!("kj character show: {} has no sheet", row.name)),
+                    Err(e) => return KjResult::Err(format!("kj character show: {e}")),
+                };
                 let mut text = format!(
-                    "Character:       {}\nID:              {}\nRoot:            {}\nPings:           {}\n\
+                    "Character:       {}\nID:              {}\nRoot:            {}\nPings:           {}\nCAS reads:       {}\n\
                      RC dir:          {}\nModel:           {}\nSlots:           {}\nCreated:         {}\nRetired:         {}",
                     row.name,
                     row.principal_id.to_hex(),
                     if row.root { "yes" } else { "no" },
                     if accepts_pings { "yes" } else { "no" },
+                    if reads_cas { "yes" } else { "no" },
                     match row.rc_dir.as_deref().filter(|dir| !dir.is_empty()) {
                         Some(dir) => dir.to_string(),
                         None => format!("- (unset: kj character set '{}' --rc '<dir>')", row.name),
@@ -979,6 +994,7 @@ impl KjDispatcher {
                 }
                 let mut data = character_to_json(&row);
                 data["accepts_pings"] = serde_json::json!(accepts_pings);
+                data["reads_cas"] = serde_json::json!(reads_cas);
                 data["guardian"] = serde_json::json!(guardian_name);
                 data["guarding"] = serde_json::json!({ "characters": guarding_chars, "contexts": guarding_ctxs });
                 data["migration_notes"] = serde_json::Value::Array(
@@ -1013,14 +1029,28 @@ impl KjDispatcher {
     /// is checked before anything commits (`docs/character.md`, "The type
     /// melts into the character").
     async fn character_set(&self, name: &str, change: SetChange, caller: &KjCaller) -> KjResult {
-        let SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian } = change;
+        let SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian, cas, no_cas } = change;
         let rc_dir = rc_dir.as_deref();
         let change_rc_dir_named = rc_dir.is_some();
-        if !root && !no_root && rc_dir.is_none() && console.is_none() && !no_console && !pings && !no_pings && guardian.is_none() && !no_guardian {
+        if !root && !no_root && rc_dir.is_none() && console.is_none() && !no_console && !pings && !no_pings && guardian.is_none() && !no_guardian && !cas && !no_cas {
             return KjResult::Err(
-                "kj character set: specify --root, --no-root, --rc <dir>, --console <context>, --no-console, --pings, --no-pings, --guardian <character> or --no-guardian"
+                "kj character set: specify --root, --no-root, --rc <dir>, --console <context>, --no-console, --pings, --no-pings, --guardian <character>, --no-guardian, --cas or --no-cas"
                     .to_string(),
             );
+        }
+        // The switch keeps a character away from stored objects, so the
+        // character it constrains must not be able to flip it: only a person
+        // does, from their own seat.
+        if cas || no_cas {
+            match self.kernel_db().lock().is_live_person(caller.inv.actor_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return KjResult::Err(
+                        "kj character set: only a person turns a character's CAS reads on or off; nothing changed".to_string(),
+                    );
+                }
+                Err(e) => return KjResult::Err(format!("kj character set: {e}")),
+            }
         }
         let current = match self.kernel_db().lock().get_character_by_name(name) {
             Ok(Some(row)) => row,
@@ -1145,6 +1175,9 @@ impl KjDispatcher {
                 if pings || no_pings {
                     db.set_character_accepts_pings(row.principal_id, pings)?;
                 }
+                if cas || no_cas {
+                    db.set_character_reads_cas(row.principal_id, cas)?;
+                }
                 if let Some(gid) = guardian_id {
                     db.set_character_guardian(row.principal_id, Some(gid))?;
                 } else if no_guardian {
@@ -1203,20 +1236,30 @@ impl KjDispatcher {
         } else if no_pings {
             changes.push("refuses pings".to_string());
         }
+        if cas {
+            changes.push("reads stored objects".to_string());
+        } else if no_cas {
+            changes.push("does not read stored objects".to_string());
+        }
         if let Some(g) = &guardian {
             changes.push(format!("uses guardian {g}"));
         } else if no_guardian {
             changes.push("has no default guardian".to_string());
         }
         let msg = format!("{name} {}", changes.join(" and "));
-        let (accepts_pings, guardian_name) = {
+        let (accepts_pings, guardian_name, reads_cas) = {
             let db = self.kernel_db().lock();
             let p = db.character_accepts_pings(principal_id).unwrap_or(true);
             let g = db.get_character_guardian(principal_id).ok().flatten().map(|id| db.name_for(id));
-            (p, g)
+            let reads_cas = match db.character_reads_cas(principal_id) {
+                Ok(reads) => reads,
+                Err(e) => return KjResult::Err(format!("kj character set: {e}")),
+            };
+            (p, g, reads_cas)
         };
         let mut data = character_to_json(&updated);
         data["accepts_pings"] = serde_json::json!(accepts_pings);
+        data["reads_cas"] = serde_json::json!(reads_cas);
         data["guardian"] = serde_json::json!(guardian_name);
         KjResult::ok_with_data(msg, data)
     }
@@ -1415,6 +1458,8 @@ struct SetChange {
     no_pings: bool,
     guardian: Option<String>,
     no_guardian: bool,
+    cas: bool,
+    no_cas: bool,
 }
 
 /// Resolve `--console <context>` for a root character: the character must be a

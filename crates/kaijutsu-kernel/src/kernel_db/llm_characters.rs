@@ -619,7 +619,7 @@ impl KernelDb {
         )))
     }
 
-    fn set_character_column<V: rusqlite::ToSql>(&self, column: &str, principal_id: PrincipalId, value: Option<V>) -> KernelDbResult<()> {
+    pub(super) fn set_character_column<V: rusqlite::ToSql>(&self, column: &str, principal_id: PrincipalId, value: Option<V>) -> KernelDbResult<()> {
         let updated = self.conn.execute(
             &format!("UPDATE characters SET {column} = ?1 WHERE principal_id = ?2"),
             params![value, blob_param(principal_id.as_bytes())],

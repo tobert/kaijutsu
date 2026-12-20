@@ -1179,3 +1179,28 @@ bug surfaced on the first release deploy: `Status::ptr` casts `&self` to
 profiles. The deciding duplex run, 241/9640 capture beside 241/482 `aplay`
 playback for 60 s, had no xrun and no wedge, so capture beside playback matches
 only the period and keeps a 40-period buffer.
+
+## Stored objects are open and recorded (December 20)
+
+Amy settled who may read a CAS object: "CAS access: should be open within a
+kaijutsu kernel. maybe a binary, can-do-cas flag on a character, and so we can
+disable it for some agents. We should focus on ensuring every access is logged
+and come up with ways to monitor that rather than trying to have elaborate
+permissions that will mostly just get in our way." `kj cas get|info|ls` became
+quiet reads again, open to every key whichever context it names, and the
+release blocker that had them take the shell gate was dropped.
+
+The switch is `characters.reads_cas`, a column on the sheet beside
+`accepts_pings`, flipped by `kj character set --cas|--no-cas` and refused
+unless the caller is a live person. The host-only authority file was the other
+home considered: it keeps a setting out of the character's reach, but it is
+opt-in and per placement, so disabling one unconverted agent's reads would
+convert its whole loadout, and an SFTP read has no placement to look up.
+
+Each read writes a `cas_reads` row (character, requester, context, object,
+route, allowed) under the database lock before anything is returned, and a read
+whose row cannot be written fails. The routes recorded are `kj cas`, `kj block
+cat` of a CAS-backed block, a kaish read of a `/v/cas` file, and an SFTP open of
+one. A telemetry span was rejected as the record because it cannot fail the read.
+`kj cas log` reads the rows back by character and by object; what is not yet
+recorded or watched is in `issues.md`.

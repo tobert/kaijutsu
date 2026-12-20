@@ -25,6 +25,11 @@ async fn put(client: &ClientSession, path: &str, data: &[u8]) {
     file.shutdown().await.expect("close handle");
 }
 
+/// A throwaway kernel database for the session's read record.
+fn kernel_db() -> Arc<parking_lot::Mutex<kaijutsu_kernel::KernelDb>> {
+    Arc::new(parking_lot::Mutex::new(kaijutsu_kernel::KernelDb::temporary().unwrap()))
+}
+
 /// Build a `MountTable` with an in-memory backend at `/`, seeded with a file
 /// and a nested directory, plus a connected SFTP client speaking to the
 /// adapter over a duplex pipe.
@@ -44,7 +49,7 @@ async fn fixture() -> ClientSession {
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
-    let handler = SftpSession::new(PrincipalId::system(), vfs);
+    let handler = SftpSession::new(PrincipalId::system(), vfs, kernel_db());
     russh_sftp::server::run(server_io, handler).await;
 
     ClientSession::new(client_io)
@@ -87,7 +92,7 @@ async fn read_dir_pages_a_large_directory() {
     }
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    russh_sftp::server::run(server_io, SftpSession::new(PrincipalId::system(), vfs)).await;
+    russh_sftp::server::run(server_io, SftpSession::new(PrincipalId::system(), vfs, kernel_db())).await;
     let client = ClientSession::new(client_io).await.expect("handshake");
 
     let count = client.read_dir("/big").await.expect("read_dir /big").count();
@@ -217,7 +222,7 @@ async fn an_sftp_write_to_etc_rc_is_an_ordinary_file_write() {
     vfs.mkdir(std::path::Path::new("/config/rc"), 0o755).await.unwrap();
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    russh_sftp::server::run(server_io, SftpSession::new(PrincipalId::system(), vfs)).await;
+    russh_sftp::server::run(server_io, SftpSession::new(PrincipalId::system(), vfs, kernel_db())).await;
     let client = ClientSession::new(client_io).await.expect("handshake");
 
     put(&client, "/config/rc/evil.kai", b"echo hi\n").await;

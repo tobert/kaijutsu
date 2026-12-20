@@ -12,7 +12,7 @@ mod roster;
 mod share;
 
 pub use authority_guard::AuthorityGuard;
-pub use cas::CasFs;
+pub use cas::{CasFs, object_at as cas_object_at};
 pub use local::LocalBackend;
 pub use memory::MemoryBackend;
 pub use roster::RosterFs;

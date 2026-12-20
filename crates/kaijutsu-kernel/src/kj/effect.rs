@@ -240,8 +240,10 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
 /// The reads a caller who does not hold the named context may run quietly.
 /// An allow-list, audited verb by verb: each one writes nothing and consults
 /// no capability, loadout or senpai relation of the context the call names.
-/// `cas` is not on it: stored objects include private media, and who may read
-/// one is not decided.
+/// The `cas` reads write one thing, the kernel's record of the read, and are
+/// decided by the caller's own character, not by the named context
+/// (`docs/operating.md`, "Stored objects"). `cas get --out` writes a host file
+/// and is not a read.
 /// Everything else, including every read that lazily persists (`tool list`,
 /// `swap list`, `diff`, `roster list`, `binding show`, `context info`, `wait`,
 /// `board topics|recent|search`) or reads that context's authority (`system`,
@@ -261,6 +263,7 @@ const QUIET_READS: &[(&str, &[&str])] = &[
     ("stage", &["status"]),
     ("shadow", &["list"]),
     ("board", &["list", "read", "notes"]),
+    ("cas", &["ls", "list", "info", "get", "log"]),
 ];
 
 /// Whether `argv` only asks for help: the dispatcher's own `help` text, which

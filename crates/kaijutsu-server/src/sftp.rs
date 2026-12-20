@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use kaijutsu_kernel::kernel_db::{CasRead, CasReadRoute, CasReadStop, KernelDb};
 use kaijutsu_kernel::{
     DirEntry, FileAttr, FileType, MountTable, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
 };
@@ -90,19 +91,41 @@ pub struct SftpSession {
     /// Opaque per-session id for trace correlation.
     session_id: String,
     vfs: Arc<MountTable>,
+    /// Decides and records each open of a stored object under `/v/cas`.
+    kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
     handles: HashMap<String, HandleEntry>,
     next_handle: u64,
 }
 
 impl SftpSession {
-    pub fn new(principal: PrincipalId, vfs: Arc<MountTable>) -> Self {
+    pub fn new(principal: PrincipalId, vfs: Arc<MountTable>, kernel_db: Arc<parking_lot::Mutex<KernelDb>>) -> Self {
         Self {
             principal,
             session_id: uuid::Uuid::now_v7().to_string(),
             vfs,
+            kernel_db,
             handles: HashMap::new(),
             next_handle: 0,
         }
+    }
+
+    /// Decide and record a read of the stored object at `path`, if it names
+    /// one, by this session's principal (`docs/operating.md`, "Stored
+    /// objects"). SFTP names no context. Each open is one read.
+    fn admit_cas_read(&self, path: &Path) -> Result<(), StatusReply> {
+        let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(()) };
+        let hash = hash.to_string();
+        let read = CasRead {
+            requester: self.principal,
+            performer: self.principal,
+            context: None,
+            hash: Some(&hash),
+            route: CasReadRoute::Sftp,
+        };
+        self.kernel_db.lock().cas_read_allowed(&read).map_err(|stop| match stop {
+            CasReadStop::Refused(why) => StatusReply::new(StatusCode::PermissionDenied).with_message(why),
+            CasReadStop::Unrecorded(why) => StatusReply::new(StatusCode::Failure).with_message(why),
+        })
     }
 
     /// Fail loud if this session is at its open-handle ceiling, so a client
@@ -475,10 +498,14 @@ impl Handler for SftpSession {
             }
         };
 
+        let readable = pflags.contains(OpenFlags::READ) || !wants_write;
+        if readable {
+            self.admit_cas_read(&path)?;
+        }
         let handle = self.alloc_handle(HandleEntry::File(OpenFile {
             // A pure-read open still records read access; a write open may also
             // be readable (the client set READ alongside WRITE).
-            read: pflags.contains(OpenFlags::READ) || !wants_write,
+            read: readable,
             write: wants_write,
             append: pflags.contains(OpenFlags::APPEND),
             path,
@@ -848,13 +875,81 @@ mod tests {
     use kaijutsu_kernel::MemoryBackend;
     use russh_sftp::protocol::FileAttributes;
 
+    fn test_db() -> Arc<parking_lot::Mutex<KernelDb>> {
+        Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()))
+    }
+
+    /// Each open of a `/v/cas` object for reading is decided by the session's
+    /// principal and recorded with no context; a principal whose reads are
+    /// off gets no handle, and the refusal is recorded too. Opening any
+    /// other path records nothing.
+    #[tokio::test]
+    async fn opening_a_stored_object_is_recorded_and_follows_the_switch() {
+        use kaijutsu_cas::ContentStore;
+        use kaijutsu_kernel::kernel_db::CharacterRow;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(kaijutsu_cas::FileStore::at_path(dir.path().join("cas")));
+        let hash = store.store(b"media", "audio/wav").unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        vfs.mount(kaijutsu_types::paths::CAS_ROOT, kaijutsu_kernel::vfs::CasFs::new(store)).await;
+        vfs.write_all(Path::new("/tmp/plain.txt"), b"plain").await.unwrap();
+        let db = test_db();
+        let reader = PrincipalId::new();
+        db.lock().insert_character(&CharacterRow {
+            principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
+            root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+        }).unwrap();
+        let mut s = SftpSession::new(reader, vfs, db.clone());
+        let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+
+        let h = Handler::open(&mut s, 1, path.clone(), OpenFlags::READ, FileAttributes::empty()).await.expect("open");
+        let data = Handler::read(&mut s, 2, h.handle, 0, 64).await.expect("read");
+        assert_eq!(data.data, b"media");
+        Handler::open(&mut s, 3, "/tmp/plain.txt".into(), OpenFlags::READ, FileAttributes::empty()).await.expect("open plain");
+
+        db.lock().set_character_reads_cas(reader, false).unwrap();
+        let refused = Handler::open(&mut s, 4, path, OpenFlags::READ, FileAttributes::empty()).await.expect_err("reads are off");
+        assert_eq!(refused.status_code, StatusCode::PermissionDenied);
+
+        let reads = db.lock().cas_reads(None, None, 10).unwrap();
+        let seen: Vec<_> = reads.iter().map(|r| (r.performer, r.requester, r.context, r.hash.clone(), r.route.as_str(), r.allowed)).collect();
+        let hash = Some(hash.to_string());
+        assert_eq!(seen, [
+            (reader, reader, None, hash.clone(), "sftp", false),
+            (reader, reader, None, hash, "sftp", true),
+        ]);
+    }
+
+    /// A read that cannot be recorded opens nothing.
+    #[tokio::test]
+    async fn an_unrecorded_open_of_a_stored_object_fails() {
+        use kaijutsu_cas::ContentStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(kaijutsu_cas::FileStore::at_path(dir.path().join("cas")));
+        let hash = store.store(b"media", "audio/wav").unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount(kaijutsu_types::paths::CAS_ROOT, kaijutsu_kernel::vfs::CasFs::new(store)).await;
+        let db_path = dir.path().join("kernel.db");
+        let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(&db_path).unwrap()));
+        rusqlite::Connection::open(&db_path).unwrap().execute_batch(
+            "CREATE TRIGGER fail_cas_read BEFORE INSERT ON cas_reads BEGIN SELECT RAISE(ABORT, 'injected record fault'); END;",
+        ).unwrap();
+        let mut s = SftpSession::new(PrincipalId::new(), vfs, db);
+        let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+        let failed = Handler::open(&mut s, 1, path, OpenFlags::READ, FileAttributes::empty()).await.expect_err("unrecorded");
+        assert_eq!(failed.status_code, StatusCode::Failure);
+        let message = failed.error_message.unwrap_or_default();
+        assert!(message.contains("not recorded"), "{message}");
+    }
+
     #[tokio::test]
     async fn write_guard_detects_rename_replace() {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/f.txt"), b"orig").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         // Open for write (no truncate) — captures the current generation.
         let h = Handler::open(&mut s, 1, "/f.txt".into(), OpenFlags::WRITE, FileAttributes::empty())
             .await
@@ -883,7 +978,7 @@ mod tests {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         let h = Handler::open(
             &mut s,
             1,
@@ -913,7 +1008,7 @@ mod tests {
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/log.txt"), b"start").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         let h = Handler::open(
             &mut s,
             1,
@@ -940,7 +1035,7 @@ mod tests {
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/ro.txt"), b"keepme").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         let h = Handler::open(&mut s, 1, "/ro.txt".into(), OpenFlags::READ, FileAttributes::empty())
             .await
             .expect("open read-only");
@@ -962,7 +1057,7 @@ mod tests {
         vfs.write_all(Path::new("/a.txt"), b"aaa").await.unwrap();
         vfs.write_all(Path::new("/b.txt"), b"bbb").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         // posix-rename payload has the same two-SSH-string wire shape as
         // HardlinkExtension, so reuse its serializer to build the bytes.
         let payload: Vec<u8> = HardlinkExtension {
@@ -990,7 +1085,7 @@ mod tests {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/a.txt"), b"aaa").await.unwrap();
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         let payload = |from: &str, to: &str| -> Vec<u8> {
             HardlinkExtension { oldpath: from.into(), newpath: to.into() }.try_into().unwrap()
         };
@@ -1013,7 +1108,7 @@ mod tests {
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/only.txt"), b"x").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         let h = Handler::opendir(&mut s, 1, "/".into()).await.expect("opendir");
 
         let first = Handler::readdir(&mut s, 2, h.handle.clone())
@@ -1037,7 +1132,7 @@ mod tests {
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/f.txt"), b"x").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         for i in 0..MAX_OPEN_HANDLES {
             Handler::open(&mut s, i as u32, "/f.txt".into(), OpenFlags::READ, FileAttributes::empty())
                 .await
@@ -1058,7 +1153,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         // LSTAT reports the link itself.
         let l = Handler::lstat(&mut s, 1, "/link".into()).await.unwrap();
         assert!(l.attrs.is_symlink());
@@ -1077,7 +1172,7 @@ mod tests {
         vfs.write_all(Path::new("/a.txt"), b"a").await.unwrap();
         vfs.write_all(Path::new("/b.txt"), b"b").await.unwrap();
 
-        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone());
+        let mut s = SftpSession::new(PrincipalId::system(), vfs.clone(), test_db());
         let err = Handler::rename(&mut s, 1, "/a.txt".into(), "/b.txt".into())
             .await
             .expect_err("base rename must refuse an existing destination");
@@ -1090,7 +1185,7 @@ mod tests {
     async fn read_on_write_only_handle_is_refused() {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         // WRITE|CREATE without READ.
         let h = Handler::open(
             &mut s,
@@ -1111,7 +1206,7 @@ mod tests {
     async fn unknown_extension_is_op_unsupported() {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         let err = Handler::extended(&mut s, 1, "made-up@example.com".into(), vec![])
             .await
             .expect_err("unknown extension");
@@ -1125,7 +1220,7 @@ mod tests {
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/", MemoryBackend::new()).await;
         vfs.write_all(Path::new("/src.txt"), b"x").await.unwrap();
-        let mut s = SftpSession::new(PrincipalId::system(), vfs);
+        let mut s = SftpSession::new(PrincipalId::system(), vfs, test_db());
         let payload: Vec<u8> = HardlinkExtension {
             oldpath: "/src.txt".into(),
             newpath: "/link.txt".into(),

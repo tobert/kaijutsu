@@ -90,6 +90,19 @@ impl KaijutsuBackend {
         self.identity
     }
 
+    /// Decide and record a shell read of the stored object `hash` by this
+    /// shell's performer, from the context it has joined.
+    pub(super) fn admit_cas_read(&self, hash: &str) -> Result<(), crate::kernel_db::CasReadStop> {
+        let read = crate::kernel_db::CasRead {
+            requester: self.identity.requester,
+            performer: self.identity.performer,
+            context: self.session_contexts.current(&self.identity.session),
+            hash: Some(hash),
+            route: crate::kernel_db::CasReadRoute::Shell,
+        };
+        self.kernel.kernel_db().lock().cas_read_allowed(&read)
+    }
+
     /// Create a new backend with block store, kernel, and identity fields.
     ///
     /// Read context switches from the invocation's shared session map.

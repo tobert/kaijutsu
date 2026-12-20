@@ -54,7 +54,7 @@ search          regex search across blocks
 diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and activity totals
-cas             content-addressed storage: put, get, list, remove
+cas             content-addressed storage: put, get, ls, info, rm, read log
 cache           prompt-cache breakpoints on the current context
 tool            list bound tools; load them into a context's requests
 cp              copy a file between VFS paths

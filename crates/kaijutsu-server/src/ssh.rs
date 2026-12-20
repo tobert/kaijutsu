@@ -1194,7 +1194,7 @@ impl server::Handler for ConnectionHandler {
                 // thread. `run` spawns the per-connection processing loop and
                 // returns; the loop owns the channel stream until EOF.
                 let vfs = self.registry.kernel.kernel.vfs().clone();
-                let session_handler = crate::sftp::SftpSession::new(principal, vfs);
+                let session_handler = crate::sftp::SftpSession::new(principal, vfs, self.registry.kernel.kernel_db.clone());
                 russh_sftp::server::run(chan.into_stream(), session_handler).await;
                 session.channel_success(channel)?;
                 Ok(())

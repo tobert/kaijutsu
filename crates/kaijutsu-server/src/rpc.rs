@@ -7163,10 +7163,13 @@ mod kj_rpc_tests {
         ] {
             assert!(!is_help_request(&argv(ran)), "{ran:?}");
         }
-        // CAS reads are not quiet: stored objects are not presumed public.
-        for cas in [&["cas", "ls"][..], &["cas", "info", "h"][..], &["cas", "get", "h"][..]] {
-            assert!(!needs_no_context_authority(&argv(cas)), "{cas:?}");
+        // CAS reads are quiet: any character reads stored objects, decided by
+        // its own sheet and recorded, whichever context the call names.
+        // `get --out` writes a host file and is not.
+        for cas in [&["cas", "ls"][..], &["cas", "info", "h"][..], &["cas", "get", "h"][..], &["cas", "log"][..]] {
+            assert!(needs_no_context_authority(&argv(cas)), "{cas:?}");
         }
+        assert!(!needs_no_context_authority(&argv(&["cas", "get", "h", "--out", "/work/x"])));
     }
 
     /// The catalog is what a client offers to run without asking: nothing in it

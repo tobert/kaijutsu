@@ -1059,6 +1059,17 @@ impl KjDispatcher {
         let cas_ref = self.block_cas_hash(&snap);
         let (bytes, mime): (Vec<u8>, String) = match &cas_ref {
             Some(hash) => {
+                let hash_text = hash.to_string();
+                let read = crate::kernel_db::CasRead {
+                    requester: caller.inv.principal_id,
+                    performer: caller.inv.actor_id,
+                    context: caller.inv.context_id,
+                    hash: Some(&hash_text),
+                    route: crate::kernel_db::CasReadRoute::KjBlockCat,
+                };
+                if let Err(stop) = self.kernel_db().lock().cas_read_allowed(&read) {
+                    return KjResult::Err(format!("kj block cat: {stop}"));
+                }
                 let cas = self.kernel().cas();
                 let info = match cas.inspect(hash) {
                     Ok(Some(r)) => r,
@@ -3361,6 +3372,10 @@ mod tests {
             }
             other => panic!("expected Ok with data, got {other:?}"),
         }
+        // Reading the stored object through its block is a recorded read.
+        let reads = d.kernel_db().lock().cas_reads(Some(c.inv.actor_id), None, 10).unwrap();
+        let seen: Vec<_> = reads.iter().map(|r| (r.route.as_str(), r.hash.clone(), r.context, r.allowed)).collect();
+        assert_eq!(seen, [("kj block cat", Some(hash.to_string()), Some(ctx), true)]);
     }
 
     #[tokio::test]

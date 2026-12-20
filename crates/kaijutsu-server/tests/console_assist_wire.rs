@@ -1937,26 +1937,49 @@ mod input_authority {
             });
         }
 
-        /// Stored objects are not presumed public: audio and other private media
-        /// live in the same store, and who may read a hash is a separate decision
-        /// that no verb has made. Until it is made, the CAS verbs take the gate.
+        /// Stored objects are open inside a kernel: every key reads them from a
+        /// context it neither owns nor performs, as its own character, and each
+        /// read is recorded with the key's principal and the named context. A
+        /// character whose reads a person turned off is refused, and that
+        /// refusal is recorded too.
         #[test]
-        fn cas_reads_take_the_gate() {
+        fn cas_reads_are_open_to_every_key_and_recorded() {
             run_local(|| async {
+                use kaijutsu_cas::ContentStore;
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
-                let hash = "0".repeat(32);
+                let hash = rig.kernel.kernel.cas().store(b"private media", "audio/wav").unwrap().to_string();
+                let bob = rig.kernel.kernel_db.lock().get_character_by_name("bob").unwrap().unwrap().principal_id;
+                let before = rig.state_of(ctx);
+                let reads = [argv(&["cas", "ls"]), argv(&["cas", "info", &hash]), argv(&["cas", "get", &hash]), argv(&["cas", "log"])];
                 for who in ["unknown", "mcp", "bob", "agent"] {
                     let key = rig.session(who).await;
-                    for words in [&["cas", "ls"][..], &["cas", "info", &hash][..], &["cas", "get", &hash][..]] {
-                        said(key.execute_kj_quiet(ctx, &argv(words)).await);
+                    for words in &reads {
+                        let said = key.execute_kj_quiet(ctx, words).await;
+                        let said = said.unwrap_or_else(|e| panic!("{who} {words:?}: refused: {e}"));
+                        assert_eq!(said.exit_code, 0, "{who} {words:?}: {}{}", said.stdout, said.stderr);
                     }
                 }
-                for words in [&["cas", "ls"][..], &["cas", "info", &hash][..], &["cas", "get", &hash][..]] {
-                    let owner = amy.execute_kj_quiet(ctx, &argv(words)).await;
-                    assert!(owner.is_ok(), "the owner reads {words:?}: {owner:?}");
+                assert_eq!(rig.state_of(ctx), before, "a quiet read left a block");
+                let recorded = rig.kernel.kernel_db.lock().cas_reads(None, Some(&hash), 100).unwrap();
+                assert_eq!(recorded.len(), 8, "one record for each info and get: {recorded:?}");
+                assert!(recorded.iter().all(|r| r.allowed && r.context == Some(ctx) && r.requester == r.performer), "{recorded:?}");
+                let by_bob: Vec<_> = recorded.iter().filter(|r| r.performer == bob).map(|r| r.route.as_str()).collect();
+                assert_eq!(by_bob, ["kj cas get", "kj cas info"]);
+                let by_amy = recorded.iter().filter(|r| r.performer == rig.amy).count();
+                assert_eq!(by_amy, 4, "the unknown and mcp keys read as amy");
+
+                rig.kernel.kernel_db.lock().set_character_reads_cas(bob, false).unwrap();
+                let key = rig.session("bob").await;
+                for words in &reads[..3] {
+                    let said = key.execute_kj_quiet(ctx, words).await.expect("the call reaches the verb");
+                    assert_ne!(said.exit_code, 0, "{words:?} read with reads off");
+                    assert!(said.stderr.contains("'bob' does not read stored objects") || said.stdout.contains("'bob' does not read stored objects"),
+                        "{words:?}: {}{}", said.stdout, said.stderr);
                 }
+                let refused = rig.kernel.kernel_db.lock().cas_reads(Some(bob), None, 100).unwrap();
+                assert_eq!(refused.iter().filter(|r| !r.allowed).count(), 3, "{refused:?}");
             });
         }
 

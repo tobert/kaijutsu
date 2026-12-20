@@ -131,6 +131,20 @@ impl CasFs {
     }
 }
 
+/// The object an absolute VFS path names under `/v/cas`
+/// (`/v/cas/<ab>/<full-hash>`, shard matching the hash), after `.` and `..`
+/// are resolved lexically; `None` for anything else, a shard directory or
+/// the mount root included. Read routes that know their caller use this to
+/// decide and record a read before the bytes leave (`docs/operating.md`,
+/// "Stored objects").
+pub fn object_at(path: &Path) -> Option<ContentHash> {
+    let segs = CasFs::segments(path);
+    let root = CasFs::segments(Path::new(kaijutsu_types::paths::CAS_ROOT));
+    let [shard, leaf] = segs.strip_prefix(root.as_slice())? else { return None };
+    let hash = ContentHash::from_str_checked(leaf).ok()?;
+    (is_two_hex(shard) && hash.prefix() == shard.as_str()).then_some(hash)
+}
+
 /// A two-hex-char shard name (`objects/<ab>` layout).
 fn is_two_hex(s: &str) -> bool {
     s.len() == 2 && s.chars().all(|c| c.is_ascii_hexdigit())
@@ -328,6 +342,20 @@ mod tests {
 
     fn p(s: &str) -> &Path {
         Path::new(s)
+    }
+
+    #[test]
+    fn object_at_names_only_an_object_leaf_under_v_cas() {
+        let hash = ContentHash::from_data(b"named");
+        let leaf = format!("/v/cas/{}/{hash}", hash.prefix());
+        assert_eq!(object_at(p(&leaf)), Some(hash.clone()));
+        assert_eq!(object_at(p(&format!("/v/cas/../cas/{}/./{hash}", hash.prefix()))), Some(hash.clone()));
+        assert_eq!(object_at(p("/v/cas")), None);
+        assert_eq!(object_at(p(&format!("/v/cas/{}", hash.prefix()))), None);
+        let other = if hash.prefix() == "00" { "01" } else { "00" };
+        assert_eq!(object_at(p(&format!("/v/cas/{other}/{hash}"))), None, "the shard must match the hash");
+        assert_eq!(object_at(p(&format!("/tmp/{}/{hash}", hash.prefix()))), None);
+        assert_eq!(object_at(p(&format!("{leaf}/more"))), None);
     }
 
     #[tokio::test]

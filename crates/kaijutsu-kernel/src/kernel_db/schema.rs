@@ -1080,7 +1080,10 @@ CREATE TABLE IF NOT EXISTS characters (
     -- then on a missing or malformed file grants nothing. Never cleared.
     authority_latched INTEGER NOT NULL DEFAULT 0,
     -- Default guardian character for contexts performed by this character.
-    guardian_id      BLOB
+    guardian_id      BLOB,
+    -- Whether this character may read stored objects (`kj cas get|info|ls`,
+    -- `/v/cas` through a shell or SFTP). Default 1; only a person changes it.
+    reads_cas        INTEGER NOT NULL DEFAULT 1
 );
 
 -- ── Model aliases ──────────────────────────────────────────────
@@ -1504,6 +1507,25 @@ CREATE TABLE IF NOT EXISTS authority_denials (
     created_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 CREATE INDEX IF NOT EXISTS idx_authority_denials_context ON authority_denials(context_id, created_at);
+
+-- Every read of a stored object through a caller-facing route, allowed or
+-- refused, written before anything is returned. `performer` is the character
+-- whose `characters.reads_cas` decided it and `requester` the principal that
+-- asked. `hash` is NULL for a listing; `context_id` is NULL for SFTP, which
+-- names no context. No foreign keys: a principal may have no character
+-- sheet, and the record outlives what it names.
+CREATE TABLE IF NOT EXISTS cas_reads (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    read_at    INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    performer  BLOB NOT NULL,
+    requester  BLOB NOT NULL,
+    context_id BLOB,
+    hash       TEXT CHECK (hash IS NULL OR hash != ''),
+    route      TEXT NOT NULL CHECK (route != ''),
+    allowed    INTEGER NOT NULL CHECK (allowed IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_cas_reads_performer ON cas_reads(performer, id);
+CREATE INDEX IF NOT EXISTS idx_cas_reads_hash ON cas_reads(hash, id) WHERE hash IS NOT NULL;
 
 -- A retired table is dropped, not left behind. Child before parent: this
 -- foreign-keys onto `gate_actions`, so it must go first.

@@ -3,11 +3,18 @@ use kaijutsu_cas::ContentStore;
 use kaijutsu_types::ContentType;
 
 use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use crate::kernel_db::{CasRead, CasReadRoute};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "cas",
     about = "Content-addressed storage for binary blobs",
+    long_about = "Content-addressed storage for binary blobs.\n\n\
+        Any character reads stored objects (`get`, `info`, `ls`, and files under `/v/cas`) \
+        from any context, unless a person has turned its reads off with \
+        `kj character set '<name>' --no-cas`. Every read, allowed or refused, is recorded \
+        before anything is returned, and a read whose record cannot be written fails. \
+        `kj cas log` lists the record. `put` and `rm` need the `operator` capability.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -45,6 +52,19 @@ enum CasCommand {
         /// Content hash to remove.
         hash: String,
     },
+    /// Recorded reads of stored objects, newest first: who read which object,
+    /// by which route, from which context, and whether it was allowed.
+    Log {
+        /// Only reads by this character.
+        #[arg(long, value_name = "CHARACTER")]
+        character: Option<String>,
+        /// Only reads of this object (a full content hash).
+        #[arg(long, value_name = "HASH")]
+        hash: Option<String>,
+        /// At most this many reads.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 impl KjDispatcher {
@@ -66,7 +86,9 @@ impl KjDispatcher {
             }
         };
 
-        // Writing/removing blobs is operator authority; get/ls/info stay ungated.
+        // Writing/removing blobs is operator authority. Reads take no
+        // capability; each one is decided by the performer's `reads_cas` and
+        // recorded in its handler.
         if matches!(parsed.command, CasCommand::Put { .. } | CasCommand::Rm { .. })
             && let Err(denied) =
                 self.require_cap(caller, crate::mcp::Capability::Operator, "cas")
@@ -76,11 +98,25 @@ impl KjDispatcher {
 
         match parsed.command {
             CasCommand::Put { path } => self.cas_put(&path),
-            CasCommand::Get { hash, out } => self.cas_get(&hash, out.as_deref()),
-            CasCommand::Ls => self.cas_ls(),
-            CasCommand::Info { hash } => self.cas_info(&hash),
+            CasCommand::Get { hash, out } => self.cas_get(&hash, out.as_deref(), caller),
+            CasCommand::Ls => self.cas_ls(caller),
+            CasCommand::Info { hash } => self.cas_info(&hash, caller),
             CasCommand::Rm { hash } => self.cas_rm(&hash),
+            CasCommand::Log { character, hash, limit } => self.cas_log(character.as_deref(), hash.as_deref(), limit),
         }
+    }
+
+    /// Decide and record one read by the caller's performer before anything
+    /// is read (`docs/operating.md`, "Stored objects").
+    fn admit_cas_read(&self, caller: &KjCaller, hash: Option<&str>, route: CasReadRoute) -> Result<(), crate::kernel_db::CasReadStop> {
+        let read = CasRead {
+            requester: caller.inv.principal_id,
+            performer: caller.inv.actor_id,
+            context: caller.inv.context_id,
+            hash,
+            route,
+        };
+        self.kernel_db().lock().cas_read_allowed(&read)
     }
 
     /// Ingest a HOST filesystem path (`kj cas put` has always taken one —
@@ -160,11 +196,14 @@ impl KjDispatcher {
         }
     }
 
-    fn cas_get(&self, hash_str: &str, out: Option<&str>) -> KjResult {
+    fn cas_get(&self, hash_str: &str, out: Option<&str>, caller: &KjCaller) -> KjResult {
         let hash = match hash_str.parse::<kaijutsu_cas::ContentHash>() {
             Ok(h) => h,
             Err(e) => return KjResult::Err(format!("kj cas get: invalid hash: {}", e)),
         };
+        if let Err(e) = self.admit_cas_read(caller, Some(&hash.to_string()), CasReadRoute::KjGet) {
+            return KjResult::Err(format!("kj cas get: {e}"));
+        }
 
         let cas = self.kernel().cas();
         let data = match cas.retrieve(&hash) {
@@ -189,7 +228,10 @@ impl KjDispatcher {
         KjResult::ok_ephemeral(format!("{} bytes", data.len()), ContentType::Plain)
     }
 
-    fn cas_ls(&self) -> KjResult {
+    fn cas_ls(&self, caller: &KjCaller) -> KjResult {
+        if let Err(e) = self.admit_cas_read(caller, None, CasReadRoute::KjLs) {
+            return KjResult::Err(format!("kj cas ls: {e}"));
+        }
         let cas = self.kernel().cas();
         let objects_dir = cas.config().objects_dir();
 
@@ -249,11 +291,14 @@ impl KjDispatcher {
         KjResult::ok_ephemeral_with_data(text, ContentType::Plain, hashes)
     }
 
-    fn cas_info(&self, hash_str: &str) -> KjResult {
+    fn cas_info(&self, hash_str: &str, caller: &KjCaller) -> KjResult {
         let hash = match hash_str.parse::<kaijutsu_cas::ContentHash>() {
             Ok(h) => h,
             Err(e) => return KjResult::Err(format!("kj cas info: invalid hash: {}", e)),
         };
+        if let Err(e) = self.admit_cas_read(caller, Some(&hash.to_string()), CasReadRoute::KjInfo) {
+            return KjResult::Err(format!("kj cas info: {e}"));
+        }
 
         let cas = self.kernel().cas();
         match cas.inspect(&hash) {
@@ -271,6 +316,57 @@ impl KjDispatcher {
             Ok(None) => KjResult::Err(format!("kj cas info: not found: {}", hash)),
             Err(e) => KjResult::Err(format!("kj cas info: {}", e)),
         }
+    }
+
+    /// The read record, newest first, narrowed by character and by object.
+    fn cas_log(&self, character: Option<&str>, hash: Option<&str>, limit: usize) -> KjResult {
+        let hash = match hash.map(str::parse::<kaijutsu_cas::ContentHash>).transpose() {
+            Ok(h) => h.map(|h| h.to_string()),
+            Err(e) => return KjResult::Err(format!("kj cas log: invalid hash: {e}")),
+        };
+        let db = self.kernel_db().lock();
+        let performer = match character {
+            None => None,
+            Some(name) => match db.get_character_by_name(name) {
+                Ok(Some(row)) => Some(row.principal_id),
+                Ok(None) => {
+                    return KjResult::Err(format!(
+                        "kj cas log: no character named '{name}' — `kj character list` to see who exists"
+                    ));
+                }
+                Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+            },
+        };
+        let rows = match db.cas_reads(performer, hash.as_deref(), limit) {
+            Ok(rows) => rows,
+            Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+        };
+        let mut lines = Vec::with_capacity(rows.len());
+        let mut data = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let character = db.name_for(row.performer);
+            lines.push(format!(
+                "{}  {:<7}  {}  {}  {}  {}",
+                super::format::format_timestamp(row.read_at),
+                if row.allowed { "allowed" } else { "refused" },
+                character,
+                row.route,
+                row.hash.as_deref().unwrap_or("-"),
+                row.context.map_or_else(|| "-".to_string(), |ctx| db.context_name(ctx)),
+            ));
+            data.push(serde_json::json!({
+                "at": row.read_at,
+                "character": character,
+                "performer": row.performer.to_hex(),
+                "requester": row.requester.to_hex(),
+                "context": row.context.map(|ctx| ctx.to_hex()),
+                "hash": row.hash,
+                "route": row.route,
+                "allowed": row.allowed,
+            }));
+        }
+        let text = if lines.is_empty() { "(none)".to_string() } else { lines.join("\n") };
+        KjResult::ok_ephemeral_with_data(text, ContentType::Plain, serde_json::Value::Array(data))
     }
 
     fn cas_rm(&self, hash_str: &str) -> KjResult {
@@ -504,7 +600,7 @@ impl Classify for CasArgs {
 impl Classify for CasCommand {
     fn effect(&self) -> Effect {
         match self {
-            Self::Ls | Self::Info { .. } => Effect::Read,
+            Self::Ls | Self::Info { .. } | Self::Log { .. } => Effect::Read,
             Self::Get { out: None, .. } => Effect::Read,
             Self::Get { out: Some(_), .. } => Effect::Write,
             Self::Put { .. } | Self::Rm { .. } => Effect::Write,
@@ -679,6 +775,238 @@ mod tests {
         }
         let removed = dispatcher.dispatch_cas(&["rm".to_string(), hashes[1].clone()], &caller);
         assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    // ── Open reads, the per-character switch and the read record ────────
+
+    use crate::kernel_db::{CasReadRoute, CasReadRow, CharacterRow};
+    use kaijutsu_types::{ContextId, PrincipalId};
+
+    fn words(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    /// A model character that is not a person.
+    fn seed_character(d: &super::KjDispatcher, name: &str) -> PrincipalId {
+        let principal_id = PrincipalId::new();
+        d.kernel_db().lock().insert_character(&CharacterRow {
+            principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
+            root: false, root_ctx: None, rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        }).unwrap();
+        principal_id
+    }
+
+    /// `principal` performing its own work in `context`.
+    fn acting_as(principal: PrincipalId, context: ContextId) -> super::KjCaller {
+        let mut caller = test_caller();
+        caller.inv.principal_id = principal;
+        caller.inv.actor_id = principal;
+        caller.inv.context_id = Some(context);
+        caller
+    }
+
+    fn person() -> super::KjCaller {
+        acting_as(crate::kj::test_helpers::test_reviewer_principal(), ContextId::new())
+    }
+
+    async fn stored(d: &super::KjDispatcher, text: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("object.bin");
+        std::fs::write(&src, text).unwrap();
+        let put = d.dispatch_cas(&words(&["put", &src.to_string_lossy()]), &test_caller());
+        assert!(put.is_ok(), "{put:?}");
+        put.message().to_string()
+    }
+
+    fn reads_of(d: &super::KjDispatcher, performer: PrincipalId) -> Vec<CasReadRow> {
+        d.kernel_db().lock().cas_reads(Some(performer), None, 100).unwrap()
+    }
+
+    fn data(result: &super::KjResult) -> serde_json::Value {
+        match result {
+            super::KjResult::Ok { data: Some(data), .. } => data.clone(),
+            other => panic!("expected data: {other:?}"),
+        }
+    }
+
+    /// A character reads an object from a context it neither owns nor
+    /// performs, and each read leaves one record naming it, the object, the
+    /// route and the context.
+    #[tokio::test]
+    async fn any_character_reads_objects_and_each_read_is_recorded() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let reader = seed_character(&d, "reader");
+        let hash = stored(&d, "open to any character").await;
+        let elsewhere = ContextId::new();
+        let caller = acting_as(reader, elsewhere);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        for argv in [
+            words(&["cas", "get", &hash]),
+            words(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
+            words(&["cas", "info", &hash]),
+            words(&["cas", "ls"]),
+        ] {
+            let res = d.dispatch(&argv, &caller).await;
+            assert!(res.is_ok(), "{argv:?}: {res:?}");
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), b"open to any character");
+        let reads = reads_of(&d, reader);
+        let seen: Vec<_> = reads.iter().map(|r| (r.route.as_str(), r.hash.as_deref(), r.allowed)).collect();
+        assert_eq!(seen, [
+            (CasReadRoute::KjLs.as_str(), None, true),
+            (CasReadRoute::KjInfo.as_str(), Some(hash.as_str()), true),
+            (CasReadRoute::KjGet.as_str(), Some(hash.as_str()), true),
+            (CasReadRoute::KjGet.as_str(), Some(hash.as_str()), true),
+        ]);
+        for read in &reads {
+            assert_eq!((read.requester, read.performer, read.context), (reader, reader, Some(elsewhere)), "{read:?}");
+        }
+    }
+
+    /// A person turns one character's reads off: that character is refused,
+    /// every refusal is recorded, and turning reads back on restores them.
+    #[tokio::test]
+    async fn a_person_turns_a_characters_reads_off_and_refusals_are_recorded() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let reader = seed_character(&d, "reader");
+        let other = seed_character(&d, "other");
+        let hash = stored(&d, "private media").await;
+        let off = d.dispatch(&words(&["character", "set", "reader", "--no-cas"]), &person()).await;
+        assert!(off.is_ok(), "{off:?}");
+        let shown = d.dispatch(&words(&["character", "show", "reader"]), &person()).await;
+        assert_eq!(data(&shown)["reads_cas"], serde_json::json!(false), "{shown:?}");
+        assert!(shown.message().contains("CAS reads:       no"), "{}", shown.message());
+
+        let ctx = ContextId::new();
+        for argv in [words(&["cas", "get", &hash]), words(&["cas", "info", &hash]), words(&["cas", "ls"])] {
+            let res = d.dispatch(&argv, &acting_as(reader, ctx)).await;
+            assert!(!res.is_ok(), "{argv:?} read with reads off: {res:?}");
+            assert!(res.message().contains("'reader' does not read stored objects"), "{}", res.message());
+            assert!(res.message().contains("kj character set 'reader' --cas"), "{}", res.message());
+        }
+        let refused = reads_of(&d, reader);
+        assert_eq!(refused.len(), 3, "{refused:?}");
+        assert!(refused.iter().all(|r| !r.allowed && r.context == Some(ctx)), "{refused:?}");
+        assert_eq!(refused[2].hash.as_deref(), Some(hash.as_str()));
+
+        let unaffected = d.dispatch(&words(&["cas", "get", &hash]), &acting_as(other, ctx)).await;
+        assert!(unaffected.is_ok(), "another character still reads: {unaffected:?}");
+
+        let on = d.dispatch(&words(&["character", "set", "reader", "--cas"]), &person()).await;
+        assert!(on.is_ok(), "{on:?}");
+        let res = d.dispatch(&words(&["cas", "get", &hash]), &acting_as(reader, ctx)).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(reads_of(&d, reader).len(), 4);
+    }
+
+    /// Only a person changes the switch; a character cannot turn its own
+    /// reads back on, nor another's off.
+    #[tokio::test]
+    async fn only_a_person_changes_cas_reads() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let reader = seed_character(&d, "reader");
+        seed_character(&d, "other");
+        d.kernel_db().lock().set_character_reads_cas(reader, false).unwrap();
+        for argv in [words(&["character", "set", "reader", "--cas"]), words(&["character", "set", "other", "--no-cas"])] {
+            let res = d.dispatch(&argv, &acting_as(reader, ContextId::new())).await;
+            assert!(!res.is_ok(), "{argv:?}: {res:?}");
+            assert!(res.message().contains("only a person"), "{}", res.message());
+        }
+        let db = d.kernel_db().lock();
+        assert_eq!(db.character_reads_cas(reader).unwrap(), Some(false));
+        let other = db.get_character_by_name("other").unwrap().unwrap().principal_id;
+        assert_eq!(db.character_reads_cas(other).unwrap(), Some(true));
+    }
+
+    /// `kj cas log` lists the record newest first, narrows by character and
+    /// by object, and reading it records nothing.
+    #[tokio::test]
+    async fn cas_log_lists_reads_and_filters_by_character_and_object() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let reader = seed_character(&d, "reader");
+        let other = seed_character(&d, "other");
+        let first = stored(&d, "first").await;
+        let second = stored(&d, "second").await;
+        let ctx = ContextId::new();
+        for (who, argv) in [
+            (reader, words(&["cas", "get", &first])),
+            (reader, words(&["cas", "info", &second])),
+            (other, words(&["cas", "get", &first])),
+        ] {
+            assert!(d.dispatch(&argv, &acting_as(who, ctx)).await.is_ok());
+        }
+        let all = d.dispatch(&words(&["cas", "log"]), &acting_as(reader, ctx)).await;
+        let rows = data(&all);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{all:?}");
+        assert_eq!(rows[0]["character"], "other");
+        assert_eq!(rows[0]["hash"], serde_json::json!(first));
+        assert_eq!(rows[0]["route"], "kj cas get");
+        assert_eq!(rows[0]["allowed"], true);
+        assert_eq!(rows[0]["context"], serde_json::json!(ctx.to_hex()));
+        assert_eq!(rows[0]["performer"], serde_json::json!(other.to_hex()));
+        assert_eq!(rows[0]["requester"], serde_json::json!(other.to_hex()));
+        assert!(rows[0]["at"].is_i64(), "{}", rows[0]);
+        assert!(all.message().contains("other") && all.message().contains(&first), "{}", all.message());
+
+        let by_reader = data(&d.dispatch(&words(&["cas", "log", "--character", "reader"]), &person()).await);
+        let by_reader = by_reader.as_array().unwrap();
+        assert_eq!(by_reader.len(), 2);
+        assert!(by_reader.iter().all(|r| r["character"] == "reader"), "{by_reader:?}");
+        let of_first = data(&d.dispatch(&words(&["cas", "log", "--hash", &first]), &person()).await);
+        let of_first = of_first.as_array().unwrap();
+        assert_eq!(of_first.iter().map(|r| r["character"].as_str().unwrap()).collect::<Vec<_>>(), ["other", "reader"]);
+        let limited = data(&d.dispatch(&words(&["cas", "log", "--limit", "1"]), &person()).await);
+        assert_eq!(limited.as_array().unwrap().len(), 1);
+
+        let nobody = d.dispatch(&words(&["cas", "log", "--character", "nobody"]), &person()).await;
+        assert!(!nobody.is_ok() && nobody.message().contains("no character named 'nobody'"), "{nobody:?}");
+        let bad = d.dispatch(&words(&["cas", "log", "--hash", "zz"]), &person()).await;
+        assert!(!bad.is_ok() && bad.message().contains("invalid hash"), "{bad:?}");
+        assert_eq!(d.kernel_db().lock().cas_reads(None, None, 100).unwrap().len(), 3, "reading the log records nothing");
+    }
+
+    /// A read whose record cannot be written does not happen: no bytes, no
+    /// metadata, no listing.
+    #[tokio::test]
+    async fn a_read_that_cannot_be_recorded_does_not_happen() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let reader = seed_character(&d, "reader");
+        let hash = stored(&d, "unrecorded").await;
+        d.kernel_db().lock().conn_for_ledger().execute_batch("DROP TABLE cas_reads").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        for argv in [
+            words(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
+            words(&["cas", "info", &hash]),
+            words(&["cas", "ls"]),
+        ] {
+            let res = d.dispatch(&argv, &acting_as(reader, ContextId::new())).await;
+            assert!(!res.is_ok(), "{argv:?} read without a record: {res:?}");
+            assert!(res.message().contains("not recorded"), "{}", res.message());
+            assert!(!res.message().contains("unrecorded") && !res.message().contains("bytes"), "{}", res.message());
+        }
+        assert!(!out.exists(), "no bytes were written");
+    }
+
+    /// A read that writes nothing but its record is a quiet read: a caller
+    /// who does not hold the named context may run it. `get --out` writes a
+    /// host file and is not.
+    #[test]
+    fn cas_reads_are_quiet_reads() {
+        use crate::kj::effect::needs_no_context_authority;
+        for argv in [&["cas", "ls"][..], &["cas", "info", "h"][..], &["cas", "get", "h"][..], &["cas", "log"][..]] {
+            assert!(needs_no_context_authority(&words(argv)), "{argv:?}");
+        }
+        for argv in [&["cas", "get", "h", "--out", "/work/x"][..], &["cas", "put", "/work/x"][..], &["cas", "rm", "h"][..]] {
+            assert!(!needs_no_context_authority(&words(argv)), "{argv:?}");
+        }
     }
 
     // ── Image byte sniffing (docs/issues.md, "block-tool contracts") ────

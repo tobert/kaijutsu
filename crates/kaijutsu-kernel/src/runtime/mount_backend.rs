@@ -439,6 +439,14 @@ impl KernelBackend for MountBackend {
     // =========================================================================
 
     async fn read(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {
+        // A stored object is read only after the read is decided and
+        // recorded (`docs/operating.md`, "Stored objects").
+        if let Some(hash) = crate::vfs::cas_object_at(path) {
+            self.docs_tools.admit_cas_read(&hash.to_string()).map_err(|stop| match stop {
+                crate::kernel_db::CasReadStop::Refused(why) => BackendError::PermissionDenied(format!("{}: {why}", path.display())),
+                crate::kernel_db::CasReadStop::Unrecorded(why) => BackendError::Io(format!("{}: {why}", path.display())),
+            })?;
+        }
         // Document-back only writable mounts. Reading a read-only/OS path shouldn't
         // mint a kernel document — pass it straight through the VFS.
         if self.mount_table.is_writable(path).await {
@@ -1119,6 +1127,47 @@ mod tests {
         ));
 
         MountBackend::new(mount_table, docs, file_cache, performer)
+    }
+
+    /// A shell read of a `/v/cas` object is decided by the shell's performer
+    /// and recorded with its context; a performer whose reads are off gets
+    /// no bytes, and that refusal is recorded too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shell_reads_of_stored_objects_are_recorded_and_follow_the_switch() {
+        use kaijutsu_cas::ContentStore;
+        let blocks = shared_block_store(PrincipalId::system());
+        let kernel = Arc::new(KaijutsuKernel::new_ephemeral("test-cas-read").await);
+        let hash = kernel.cas().store(b"stored bytes", "application/octet-stream").unwrap();
+        let reader = PrincipalId::new();
+        kernel.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
+            root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+        }).unwrap();
+        let sid = kaijutsu_types::SessionId::new();
+        let context = kaijutsu_types::ContextId::new();
+        let session_contexts = crate::runtime::context_engine::session_context_map();
+        session_contexts.insert(sid, context);
+        let mount_table = Arc::new(MountTable::new());
+        mount_table.mount(kaijutsu_types::paths::CAS_ROOT, crate::vfs::CasFs::new(kernel.cas().clone())).await;
+        let file_cache = Arc::new(FileDocumentCache::new(blocks.clone(), mount_table.clone(), test_kernel_db()));
+        let identity = crate::runtime::context_shell::ShellIdentity {
+            requester: reader, performer: reader, reviewer: None, context, session: sid,
+        };
+        let docs = Arc::new(KaijutsuBackend::new(blocks, kernel.clone(), identity, session_contexts));
+        let backend = MountBackend::new(mount_table, docs, file_cache, reader);
+        let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+
+        assert_eq!(backend.read(Path::new(&path), None).await.unwrap(), b"stored bytes");
+        kernel.kernel_db().lock().set_character_reads_cas(reader, false).unwrap();
+        let refused = backend.read(Path::new(&path), None).await.unwrap_err();
+        assert!(matches!(refused, BackendError::PermissionDenied(ref why) if why.contains("does not read stored objects")), "{refused:?}");
+
+        let reads = kernel.kernel_db().lock().cas_reads(Some(reader), None, 10).unwrap();
+        let seen: Vec<_> = reads.iter().map(|r| (r.route.as_str(), r.hash.clone(), r.context, r.allowed)).collect();
+        let hash = Some(hash.to_string());
+        assert_eq!(seen, [("shell", hash.clone(), Some(context), false), ("shell", hash, Some(context), true)]);
+        backend.list(Path::new(kaijutsu_types::paths::CAS_ROOT)).await.unwrap();
+        assert_eq!(kernel.kernel_db().lock().cas_reads(None, None, 10).unwrap().len(), 2, "a listing of shards is not an object read");
     }
 
     #[tokio::test(flavor = "current_thread")]
