@@ -949,8 +949,14 @@ impl KjDispatcher {
         if compact && can_compact_ask(&detail, result_review.is_some(), completion_notification.is_some(), show_signals) {
             return Ok((format_ask_compact(&detail, denial_reason.as_deref()), None, true));
         }
-        let context_display = ask.context_id.map_or_else(|| "<malformed context id>".to_string(), |c| c.to_string());
-        let requester = ask.requester.as_ref().expect("the ledger records every requester");
+        let context_display = match (ask.context_id, ask.origin) {
+            (Some(context), _) => context.to_string(),
+            // Withheld from this reader, not malformed.
+            (None, AskOrigin::Refusal) => "-".to_string(),
+            (None, _) => "<malformed context id>".to_string(),
+        };
+        // A reader who may not see the ask's principals gets none (see `conceal_ask_body`).
+        let requester = ask.requester.as_ref();
         let mut lines = vec![
             format!("request:    {}", ask.request_id),
             format!("status:     {}", ask.status),
@@ -967,7 +973,7 @@ impl KjDispatcher {
             // redeeming has one of them differing, and no other verb shows
             // either.
             format!("context:    {context_display}"),
-            format!("principal:  {} ({})", requester.id, requester.name),
+            format!("principal:  {}", requester.map_or_else(|| "-".to_string(), |r| format!("{} ({})", r.id, r.name))),
         ];
         for (label, who) in [("performer: ", &ask.performer), ("reviewer:  ", &ask.reviewer)] {
             match who {
@@ -1067,8 +1073,8 @@ impl KjDispatcher {
         let mut data = serde_json::json!({
             "request_id": ask.request_id,
             "context_id": ask.context_id.map(|c| c.to_string()),
-            "principal_id": requester.id.to_string(),
-            "principal_name": requester.name,
+            "principal_id": requester.map(|r| r.id.to_string()),
+            "principal_name": requester.map(|r| r.name.clone()),
             "actor_id": actor_id,
             "actor_name": actor_name,
             "reviewer_id": reviewer_id,
@@ -1228,7 +1234,8 @@ impl KjDispatcher {
             },
             None => None,
         };
-        match escalate_ask(self.kernel(), caller.inv.actor_id, request_id, target) {
+        let user_key = self.kernel().session_acts_as_owner(caller.inv.session_id);
+        match escalate_ask(self.kernel(), caller.inv.actor_id, request_id, target, user_key) {
             Ok(answered) => {
                 let reviewer = answered.summary.reviewer.as_ref();
                 let reviewer_name = reviewer.map(|r| r.name.clone()).unwrap_or_default();
@@ -2133,12 +2140,16 @@ fn session_remember_applies(
     Ok(())
 }
 
-/// Reassign a pending ask up the senpai chain (`None`) or to `to` (lineage root only).
+/// Reassign a pending ask up the senpai chain (`None`) or to `to` (lineage
+/// root only). Naming `to` on a held drift is the person's own act, as
+/// releasing it is: it needs `named_with_user_key`, the caller's connection's
+/// own fact about its key, as [`decide_ask`] does.
 pub fn escalate_ask(
     kernel: &crate::Kernel,
     caller: PrincipalId,
     request_id: &str,
     to: Option<PrincipalId>,
+    named_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
     let span = tracing::info_span!(
         "approval.escalate",
@@ -2163,6 +2174,11 @@ pub fn escalate_ask(
             && let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller, None)
         {
             return Err(failure(AskAnswerFailureKind::NotReviewer, message));
+        }
+        if to.is_some() && drift_needs_user_key(row.origin, named_with_user_key) {
+            // Reads as an ask that is not there, and names only the reason class.
+            tracing::warn!(reason = "held_drift_needs_user_key", "a held drift reassignment was refused");
+            return Err(not_found(request_id));
         }
         let ask_context = ContextId::try_from_slice(&row.context_id);
         let root_authority = match ask_context.map(|context| db.live_lineage_root(context)) {
@@ -5927,6 +5943,42 @@ mod tests {
         assert!(reclaimed.is_ok(), "{}", reclaimed.message());
         let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
         assert_eq!(row.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
+    }
+
+    /// Naming the next reviewer of a held drift is the person's own act, as
+    /// releasing it is: the lineage root's `kj` session needs its user key
+    /// for `--to` on a drift ask, though not for any other origin's.
+    #[tokio::test]
+    async fn escalate_to_on_a_drift_ask_needs_the_user_key() {
+        let d = test_dispatcher().await;
+        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let lead = PrincipalId::new();
+        let judge = PrincipalId::new();
+        let caller = crate::kj::test_helpers::registered_caller(&d);
+        {
+            let db = d.kernel_db().lock();
+            for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                    principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                }).unwrap();
+            }
+            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
+        }
+        let amy_caller = caller.clone().with_actor(amy, None);
+        let drift = gate_once(&d, &caller, GateSpec { origin: approval_ledger::types::Origin::Drift, ..spec() }).await.ask.unwrap();
+        let plain = gate_once(&d, &caller, spec()).await.ask.unwrap();
+        let reviewer_of = |id: &str| d.kernel_db().lock().get_approval(id).unwrap().unwrap().reviewer_id;
+
+        let refused = d.dispatch(&[s("ledger"), s("escalate"), drift.request_id.clone(), s("--to"), s("judge")], &amy_caller).await;
+        assert!(!refused.is_ok(), "no user key, no --to on a drift ask: {}", refused.message());
+        assert_eq!(reviewer_of(&drift.request_id).as_deref(), Some(lead.as_bytes().as_slice()), "nothing moved");
+        let other = d.dispatch(&[s("ledger"), s("escalate"), plain.request_id.clone(), s("--to"), s("judge")], &amy_caller).await;
+        assert!(other.is_ok(), "another origin is unaffected: {}", other.message());
+
+        d.kernel().register_session_user_key(caller.inv.session_id, std::sync::Arc::new(|| true));
+        let allowed = d.dispatch(&[s("ledger"), s("escalate"), drift.request_id.clone(), s("--to"), s("judge")], &amy_caller).await;
+        assert!(allowed.is_ok(), "{}", allowed.message());
+        assert_eq!(reviewer_of(&drift.request_id).as_deref(), Some(judge.as_bytes().as_slice()));
     }
 
     /// With the lineage root retired, nobody may name a reviewer with

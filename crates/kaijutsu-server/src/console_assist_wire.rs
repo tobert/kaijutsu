@@ -121,9 +121,11 @@ impl Reader {
     }
 
     /// The same for the asks a drift into a console holds, which state the
-    /// drift's text.
+    /// drift's text, and for a refusal ask on a private context, which names
+    /// it.
     pub(crate) fn conceal_asks(&self, kernel: &Kernel, asks: &mut [kaijutsu_types::AskSummary]) {
-        if asks.iter().any(|ask| ask.origin == kaijutsu_types::AskOrigin::Drift) {
+        use kaijutsu_types::AskOrigin;
+        if asks.iter().any(|ask| matches!(ask.origin, AskOrigin::Drift | AskOrigin::Refusal)) {
             let as_ = self.read_as();
             for ask in asks.iter_mut() {
                 kernel.conceal_ask_body(ask, &as_);

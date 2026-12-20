@@ -2210,3 +2210,117 @@ mod held_privacy {
         assert!(!messages.contains(placeholder));
     }
 }
+
+fn refusal_asks_of(rig: &Rig, ctx: ContextId) -> Vec<approval_ledger::types::ApprovalRow> {
+    let db = rig.d.kernel_db().lock();
+    let mut rows = approval_ledger::ask::list_pending(db.conn_for_ledger()).unwrap();
+    rows.retain(|row| row.origin == approval_ledger::types::Origin::Refusal && row.context_id == ctx.as_bytes());
+    rows
+}
+
+/// The provider declines an assist turn. Nothing is published about it: no
+/// ask names the private context, the turn ends refused with its error in
+/// the context, and nothing is left running or waiting.
+#[tokio::test]
+async fn a_provider_refusal_in_an_assist_turn_opens_no_ask_and_ends_cleanly() {
+    let refusal = StreamEvent::Error(StreamError::new(StreamErrorKind::Unknown("cyber_policy".into()), "declined"));
+    let rig = Rig::new(vec![vec![refusal], text_reply("RETRIED")]).await;
+    let child = rig.child();
+    submit(rig.kernel(), rig.origin(), rig.console, "help").await.unwrap();
+    rig.settle(child).await;
+
+    assert!(refusal_asks_of(&rig, child).is_empty(), "a private context's refusal opens no ask");
+    {
+        let db = rig.d.kernel_db().lock();
+        assert!(db.last_turn_was_refused(child).unwrap(), "the turn's record says refused");
+        let unsettled = approval_ledger::ask::list_unresolved_for_context(db.conn_for_ledger(), child.as_bytes()).unwrap();
+        assert!(unsettled.is_empty(), "nothing waits on the assist context: {unsettled:?}");
+    }
+    let blocks = rig.texts(child);
+    assert!(blocks.iter().any(|(_, kind, status, _)| *kind == BlockKind::Error || *status == Status::Error),
+        "the refusal is recorded in the context: {blocks:?}");
+    assert!(!blocks.iter().any(|(.., text)| text.contains("RETRIED")), "the request was not sent again: {blocks:?}");
+    assert!(!rig.kernel().turn_in_flight(child));
+    let state = status(rig.kernel(), rig.owner, rig.console).unwrap();
+    assert!(!matches!(state, AssistState::Responding { .. }), "the live status settled: {state:?}");
+
+    // The owner's next assisted submit still runs, as after any ended turn.
+    submit(rig.kernel(), rig.origin(), rig.console, "again").await.unwrap();
+    rig.settle(child).await;
+    assert!(rig.texts(child).iter().any(|(.., text)| text.contains("RETRIED")), "the owner can submit again");
+}
+
+/// An ask a kernel from before this rule opened for an assist context: the
+/// refused turn's record and its pending ask, as the older code wrote them.
+fn legacy_refusal_ask(rig: &Rig, child: ContextId) -> String {
+    let actor = rig.actor();
+    let turn = kaijutsu_types::TurnId::new();
+    {
+        let db = rig.d.kernel_db().lock();
+        db.begin_turn(&crate::TurnStart { turn_id: turn, context_id: child, performer: actor, role: "model".into(),
+            provider: "mock".into(), model: "mock-model".into(), started_at: 1_000 }).unwrap();
+        db.finish_turn(turn, 1_001, "refused").unwrap();
+    }
+    rig.seed(child);
+    rig.kernel().insert_refusal_ask_unchecked(child, turn).unwrap().expect("the older kernel opened an ask")
+}
+
+/// A pending refusal ask on an assist context, from before this rule, shows a
+/// reader who is not the owner nothing of the context; the owner's key reads it.
+#[tokio::test]
+async fn a_legacy_refusal_ask_on_an_assist_context_is_hidden_from_everyone_but_its_owner() {
+    use kaijutsu_types::AskFilter;
+    let rig = Rig::new(replies()).await;
+    let child = rig.child();
+    let id = legacy_refusal_ask(&rig, child);
+
+    let mut listing = crate::ledger_view::list_asks(&rig.d.kernel_db().lock(), &AskFilter::default()).unwrap();
+    let mut summary = listing.asks.drain(..).find(|ask| ask.request_id == id).expect("the ledger lists it");
+    let stranger = ReadAs::Other;
+    rig.kernel().conceal_ask_body(&mut summary, &stranger);
+    assert_eq!(summary.context_id, None, "the context id is withheld");
+    assert!(summary.performer.is_none() && summary.requester.is_none() && summary.reviewer.is_none() && summary.lineage_root.is_none(),
+        "no principal is named: {summary:?}");
+    assert!(!summary.description.contains("declined"), "{}", summary.description);
+
+    let mut owned = crate::ledger_view::get_ask(&rig.d.kernel_db().lock(), &id).unwrap().unwrap().summary;
+    rig.kernel().conceal_ask_body(&mut owned, &ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(rig.owner)));
+    assert_eq!(owned.context_id, Some(child), "the owner's user key reads it");
+
+    // `kj` reads as no key at all: its list and show carry no trace of it.
+    let caller = caller_with_context(rig.console);
+    let listed = rig.d.dispatch(&[s("ledger"), s("list"), s("--origin"), s("refusal")], &caller).await;
+    let shown = rig.d.dispatch(&[s("ledger"), s("show"), id.clone()], &caller).await;
+    let name = rig.d.kernel_db().lock().context_name(child);
+    for text in [listed.message(), shown.message()] {
+        assert!(!text.contains(&child.to_string()) && !text.contains(&child.short()) && !text.contains(&name),
+            "kj names the private context: {text}");
+    }
+}
+
+/// Allowing a pending refusal ask on an assist context, whoever allows it,
+/// resumes no turn there: the answer is spent, the context stays held, and
+/// nothing waits or runs.
+#[tokio::test]
+async fn allowing_a_legacy_refusal_ask_on_an_assist_context_resumes_nothing() {
+    let rig = Rig::new(replies()).await;
+    let child = rig.child();
+    let id = legacy_refusal_ask(&rig, child);
+    let reviewer = {
+        let row = rig.d.kernel_db().lock().get_approval(&id).unwrap().unwrap();
+        PrincipalId::try_from_slice(row.reviewer_id.as_deref().expect("a reviewer")).unwrap()
+    };
+    let mut turns = rig.kernel().turn_flows().subscribe("turn.requested");
+    let mark = rig.mark(child);
+
+    crate::kj::ledger::decide_ask(rig.kernel(), reviewer, Some(rig.console), &id, kaijutsu_types::AskVerdict::Allow, None, false)
+        .expect("the ledger records the allow");
+    rig.kernel().settle_refusal_answer(&id, true).expect("the answer settles without a resume");
+    rig.assert_untouched(child, &mark, "an allowed legacy refusal ask").await;
+
+    assert!(turns.try_recv().is_none(), "no turn was requested");
+    assert!(!rig.kernel().turn_in_flight(child));
+    assert!(rig.kernel().refusal_hold(child).is_err(), "the context is still held");
+    assert!(rig.d.kernel_db().lock().ask_redeemed(&id).unwrap(), "the answer is spent, so nothing waits");
+    assert!(refusal_asks_of(&rig, child).is_empty());
+}

@@ -13,8 +13,24 @@ impl Kernel {
     /// Open the ask for `turn`, the context's turn the provider refused (its
     /// record already says `refused`), addressed to the reviewer the senpai
     /// chain gives that context. Returns the new ask's id, or `None` when an
-    /// ask for this turn is still open or answered and not yet settled.
+    /// ask for this turn is still open or answered and not yet settled, or
+    /// when the context is private to a console owner (an assist context or a
+    /// copy of one): an ask states the context's id, name and performer to
+    /// every ledger reader, and the owner alone may read that context. Such a
+    /// turn ends refused and held, with the refusal recorded in the context.
     pub(crate) fn open_refusal_ask(&self, context: ContextId, turn: TurnId) -> Result<Option<String>, String> {
+        let private = self.kernel_db().lock().console_private_owner(context)
+            .map_err(|e| format!("could not classify the refused context: {e}"))?;
+        if private.is_some() {
+            tracing::info!(%context, "a private context's refusal opens no ask");
+            return Ok(None);
+        }
+        self.insert_refusal_ask_unchecked(context, turn)
+    }
+
+    /// [`Self::open_refusal_ask`] without the privacy rule. Only the rule's
+    /// own tests call it, to leave the ask an older kernel would have opened.
+    pub(crate) fn insert_refusal_ask_unchecked(&self, context: ContextId, turn: TurnId) -> Result<Option<String>, String> {
         use approval_ledger::types::{NewAsk, NewOption, Origin};
         let request_id = {
             let db = self.kernel_db().lock();
@@ -91,6 +107,10 @@ impl Kernel {
     /// turn, which opens a new continuation epoch. It lifts nothing, and
     /// requests nothing, when a newer turn replaced the refusal the ask was
     /// about. A turn that cannot start leaves an error block in the context.
+    /// An ask on a private context (opened before such contexts stopped
+    /// opening them) resumes nothing, whoever allowed it: an assist turn needs
+    /// its owner's assisted submit. The answer is spent and the context stays
+    /// held, so nothing waits.
     pub(crate) fn settle_refusal_answer(self: &Arc<Self>, request_id: &str, allowed: bool) -> Result<(), String> {
         let row = self.kernel_db().lock().get_approval(request_id)
             .map_err(|e| format!("could not read the refusal ask: {e}"))?
@@ -100,6 +120,13 @@ impl Kernel {
         let turn = self.kernel_db().lock().approval_refusal_turn(request_id)
             .map_err(|e| format!("could not read the refusal ask's turn: {e}"))?
             .ok_or_else(|| format!("refusal ask {request_id} records no turn"))?;
+        let private = self.kernel_db().lock().console_private_owner(context)
+            .map_err(|e| format!("could not classify the refused context: {e}"))?;
+        if private.is_some() {
+            tracing::warn!(%context, ask = request_id, allowed, "a refusal ask on a private context resumes nothing");
+            self.spend_refusal_answer(request_id, context, turn, false)?;
+            return Ok(());
+        }
         let reserved = if allowed {
             self.reserve_runtime_slot().and_then(|slot| self.admit_context(context).map(|admission| (slot, admission)))
         } else {
