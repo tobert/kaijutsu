@@ -443,14 +443,12 @@ fn capture_loop(
             tx.losses.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let n = match decoder.decode(&mut buf, &mut ev.into_owned()) {
-            Ok(n) => n,
+        let n = match decode_outcome(decoder.decode(&mut buf, &mut ev.into_owned())) {
+            DecodeOutcome::Bytes(0) | DecodeOutcome::NotMidi => continue,
+            DecodeOutcome::Bytes(n) => n,
             // Failed decoding is counted as unknown-source loss.
-            Err(_) => { tx.losses.fetch_add(1, Ordering::Relaxed); continue; },
+            DecodeOutcome::Loss => { tx.losses.fetch_add(1, Ordering::Relaxed); continue; },
         };
-        if n == 0 {
-            continue;
-        }
         let bytes = buf[..n].to_vec();
         let event = kaijutsu_audio::CaptureEvent {
             epoch_ns: now_ns,
@@ -463,9 +461,61 @@ fn capture_loop(
     }
 }
 
+/// What one decoded sequencer event turned out to be.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeOutcome {
+    Bytes(usize),
+    /// The event type has no MIDI form: System Announce traffic such as
+    /// ClientStart, PortChange or PortSubscribed. Nothing was dropped.
+    NotMidi,
+    Loss,
+}
+
+/// alsa-lib's `snd_midi_event_decode` returns -ENOENT for an event type with
+/// no MIDI bytes. That is not loss; counting it would make every `aconnect`
+/// or PipeWire change invalidate the retained history of every source.
+/// Anything else (ENOSPC for a short buffer, ...) is a real drop.
+fn decode_outcome(result: Result<usize, alsa::Error>) -> DecodeOutcome {
+    match result {
+        Ok(n) => DecodeOutcome::Bytes(n),
+        Err(e) if e.errno() == libc::ENOENT => DecodeOutcome::NotMidi,
+        Err(_) => DecodeOutcome::Loss,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn announce_events_are_not_midi_loss() {
+        let decoder = alsa::seq::MidiEvent::new(MAX_MESSAGE_BYTES as u32).unwrap();
+        let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
+        let addr = alsa::seq::Addr { client: 24, port: 0 };
+        for t in [alsa::seq::EventType::ClientStart, alsa::seq::EventType::ClientChange, alsa::seq::EventType::PortChange] {
+            let mut ev = alsa::seq::Event::new(t, &addr);
+            assert_eq!(decode_outcome(decoder.decode(&mut buf, &mut ev)), DecodeOutcome::NotMidi, "{t:?}");
+        }
+        let connect = alsa::seq::Connect { sender: addr, dest: addr };
+        let mut ev = alsa::seq::Event::new(alsa::seq::EventType::PortSubscribed, &connect);
+        assert_eq!(decode_outcome(decoder.decode(&mut buf, &mut ev)), DecodeOutcome::NotMidi);
+        // A real note still decodes to bytes.
+        let note = alsa::seq::EvNote { channel: 0, note: 60, velocity: 100, off_velocity: 0, duration: 0 };
+        let mut ev = alsa::seq::Event::new(alsa::seq::EventType::Noteon, &note);
+        assert_eq!(decode_outcome(decoder.decode(&mut buf, &mut ev)), DecodeOutcome::Bytes(3));
+    }
+
+    #[test]
+    fn other_decode_errors_still_count_as_loss() {
+        for errno in [libc::ENOSPC, libc::EINVAL] {
+            assert_eq!(decode_outcome(Err(alsa::Error::new("snd_midi_event_decode", errno))), DecodeOutcome::Loss);
+        }
+        // A sysex larger than the buffer is ENOSPC from the real decoder.
+        let decoder = alsa::seq::MidiEvent::new(MAX_MESSAGE_BYTES as u32).unwrap();
+        let mut small = [0u8; 4];
+        let mut ev = alsa::seq::Event::new_ext(alsa::seq::EventType::Sysex, &[0xF0u8, 1, 2, 3, 4, 5, 0xF7][..]);
+        assert_eq!(decode_outcome(decoder.decode(&mut small, &mut ev)), DecodeOutcome::Loss);
+    }
+
     #[test]
     fn bounded_ingress_counts_loss_without_blocking_and_disconnects() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
