@@ -475,6 +475,8 @@ pub(crate) struct PcmInputHandle {
     /// Told to stop without being joined: its thread may still be inside an
     /// ALSA open. `finished` reports when it has really exited.
     detached: bool,
+    /// How long `shutdown` waits for the owner to exit before giving up.
+    join_deadline: Duration,
 }
 
 /// Where an input's open stands.
@@ -528,6 +530,18 @@ impl PcmInputHandle {
             return;
         }
         self.stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + self.join_deadline;
+        while self.join.as_ref().is_some_and(|join| !join.is_finished()) {
+            if Instant::now() >= deadline {
+                tracing::error!(
+                    "music input worker did not stop within {} ms; it may be stuck in a wedged device. Leaving it running, its card stays busy",
+                    self.join_deadline.as_millis()
+                );
+                self.detached = true;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -556,6 +570,13 @@ fn finish_stopped_capture(
 /// How long an open may take before the supervisor gives up on it. A USB
 /// device that is half-enumerated can hold ALSA's open for seconds.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `shutdown` waits for an open input's owner, and so its reader, to
+/// exit. A reader blocked inside an ioctl on a wedged device would otherwise
+/// block the supervisor forever. After this the worker is left running and
+/// reported by `finished() == false`, so the supervisor keeps its card busy
+/// until it really exits.
+const SHUTDOWN_JOIN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Start opening the input `endpoint_pcm` (an ALSA PCM name such as
 /// `plughw:CARD=1,DEV=0`) at its native `rate` on its own owner thread,
@@ -601,7 +622,7 @@ mod handle_tests {
         // A thread stuck in its open until told to stop.
         let join = std::thread::spawn(move || while !worker_stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(1)) });
         let started = Instant::now();
-        let mut handle = PcmInputHandle { stop: stop.clone(), join: Some(join), opening: Some((rx, started)), failed: None, detached: false };
+        let mut handle = PcmInputHandle { stop: stop.clone(), join: Some(join), opening: Some((rx, started)), failed: None, detached: false, join_deadline: SHUTDOWN_JOIN_DEADLINE };
         assert_eq!(handle.open_state(started), OpenState::Opening);
         let later = started + OPEN_TIMEOUT;
         assert!(matches!(handle.open_state(later), OpenState::Failed(_)));

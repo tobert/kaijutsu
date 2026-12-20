@@ -68,7 +68,7 @@ where
         .name("kaijutsu-pcm-in".into())
         .spawn(move || run_owner(Owner { address, name, clock, store, rt_priority, stop: owner_stop, ready: ready_tx }, open))
         .map_err(|error| error.to_string())?;
-    Ok(PcmInputHandle { stop, join: Some(join), opening: Some((ready_rx, Instant::now())), failed: None, detached: false })
+    Ok(PcmInputHandle { stop, join: Some(join), opening: Some((ready_rx, Instant::now())), failed: None, detached: false, join_deadline: super::SHUTDOWN_JOIN_DEADLINE })
 }
 
 struct Owner {
@@ -495,5 +495,29 @@ mod tests {
         wait_gate.open();
         wait_until("the owner to finish", || handle.finished());
         assert!(closed.load(Ordering::SeqCst), "finished() was true with the PCM still open");
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_a_reader_stuck_in_the_device_and_keeps_it_unfinished() {
+        let wait_gate = Gate::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut fake = ThreadFake::new(closed.clone());
+        fake.wait_gate = Some(wait_gate.clone());
+        let mut handle = spawn(fake, 0);
+        let _release = OpenOnDrop(wait_gate.clone());
+        assert_eq!(settle(&mut handle, Duration::from_secs(3)), OpenState::Open);
+        handle.join_deadline = Duration::from_millis(100);
+        // The reader is blocked inside the device; shutdown must come back.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            handle.shutdown();
+            let _ = tx.send(handle);
+        });
+        let handle = rx.recv_timeout(Duration::from_secs(1)).expect("shutdown blocked on a stuck reader");
+        assert!(!handle.finished(), "still running: the card stays busy");
+        assert!(!closed.load(Ordering::SeqCst));
+        wait_gate.open();
+        wait_until("the stuck reader to exit", || handle.finished());
+        assert!(closed.load(Ordering::SeqCst));
     }
 }
