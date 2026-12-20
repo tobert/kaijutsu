@@ -67,17 +67,27 @@ fn a_client_directory_the_kernel_sees_becomes_the_cwd_and_one_it_cannot_is_repor
     });
 }
 
-/// A model's create in Amy's root context is held for her approval. The held
-/// command carries `--cwd-optional`, so when Amy allows it the kernel drops
-/// the directory it cannot see and creates the context without it.
-#[test]
-#[ignore = "HELD: the key is enrolled and the create is held and allowed, but the allowed run creates nothing; the approved run does not spend the console's operator capability for the enrolled key (the cause of the empty run is not isolated)"]
-fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
-    use kaijutsu_client::{CreateContextError, KeySource};
-    use russh::keys::{Algorithm, PrivateKey};
-    use std::sync::Arc;
+/// A model's key, enrolled to Amy, whose create in her root context is held for
+/// her approval: the server, the two connections and the held ask.
+struct Held {
+    kernel: kaijutsu_server::SharedKernel,
+    auth_path: std::path::PathBuf,
+    fingerprint: String,
+    public_key: russh::keys::PublicKey,
+    claude: kaijutsu_types::PrincipalId,
+    claude_actor: ActorHandle,
+    amy_actor: ActorHandle,
+    parent: kaijutsu_types::ContextId,
+    ask_id: String,
+    _dir: tempfile::TempDir,
+}
 
-    run_local(|| async {
+impl Held {
+    async fn raise() -> Self {
+        use kaijutsu_client::{CreateContextError, KeySource};
+        use russh::keys::{Algorithm, PrivateKey};
+        use std::sync::Arc;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");
@@ -86,9 +96,10 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
         let auth_path = config.auth_db_path.clone().unwrap();
         let claude = kaijutsu_types::PrincipalId::new();
         let claude_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let claude_fingerprint = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap())
+        let public_key = claude_key.public_key().clone();
+        let fingerprint = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap())
             .unwrap()
-            .add_key(claude, claude_key.public_key(), Some("claude"))
+            .add_key(claude, &public_key, Some("claude"))
             .unwrap();
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
@@ -103,7 +114,7 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
         // The operator enrolls the model's key to the person it works for, which
         // is what lets it create its own seat from her root console.
         let amy_principal = kernel.kernel_db.lock().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
-        kaijutsu_server::AuthDb::open(auth_path).unwrap().enroll_agent_key(&claude_fingerprint, amy_principal).expect("enroll the model's key");
+        kaijutsu_server::AuthDb::open(&auth_path).unwrap().enroll_agent_key(&fingerprint, amy_principal).expect("enroll the model's key");
 
         let connect = |name: &str, key: KeySource| {
             let actor = spawn_actor(SshConfig {
@@ -142,20 +153,108 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
         assert!(source.contains("--cwd-optional"), "the kernel decides when the held create runs: {source}");
 
         let amy_actor = connect("amy", KeySource::InMemory(amy_key)).await;
-        let allowed = amy_actor
-            .execute_kj(parent.context_id, vec!["ledger".into(), "allow".into(), ask_id.clone()])
+        Self { kernel, auth_path, fingerprint, public_key, claude, claude_actor, amy_actor, parent: parent.context_id, ask_id, _dir: dir }
+    }
+
+    fn keyring(&self) -> kaijutsu_server::AuthDb {
+        kaijutsu_server::AuthDb::open(&self.auth_path).unwrap()
+    }
+
+    /// Amy allows the held ask, as many times as asked; each is the answer to it.
+    async fn allow(&self) -> kaijutsu_client::rpc::KjExecutionResult {
+        self.amy_actor
+            .execute_kj(self.parent, vec!["ledger".into(), "allow".into(), self.ask_id.clone()])
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Wait until the approved run has settled, and return what it said on stderr.
+    async fn settled_run(&self) -> String {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ops = self.kernel.kernel.shell_operations().list_for_context(self.parent).unwrap();
+                if let Some(run) = ops.iter().find(|op| op.receipt.ask_id.as_deref() == Some(self.ask_id.as_str())).filter(|op| op.completed_at.is_some()) {
+                    return run.envelope.as_ref().map(|e| e.stderr.clone()).unwrap_or_default();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the approved run settles")
+    }
+
+    /// The live contexts the model performs, by label.
+    fn made(&self) -> Vec<String> {
+        let db = self.kernel.kernel_db.lock();
+        db.list_all_contexts().unwrap().into_iter()
+            .filter(|row| row.performer == Some(self.claude))
+            .filter_map(|row| row.label)
+            .collect()
+    }
+}
+
+/// A model's create in Amy's root context is held for her approval. The held
+/// command carries `--cwd-optional`, so when Amy allows it the kernel drops
+/// the directory it cannot see and creates the context without it.
+#[test]
+fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
+    run_local(|| async {
+        let held = Held::raise().await;
+        let allowed = held.allow().await;
         assert_eq!(allowed.exit_code, 0, "kj ledger allow: {} {}", allowed.stdout, allowed.stderr);
 
         let created = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if let Some(context) = claude_actor.resolve_context_label("held").await.unwrap() {
+                if let Some(context) = held.claude_actor.resolve_context_label("held").await.unwrap() {
                     break context;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("the approved create lands");
-        assert_eq!(claude_actor.get_context_cwd(created.id).await.unwrap(), None, "the parent has no cwd to inherit");
+        assert_eq!(held.claude_actor.get_context_cwd(created.id).await.unwrap(), None, "the parent has no cwd to inherit");
+    });
+}
+
+/// The resumed run is no longer on the asker's connection, so it asks the
+/// keyring about the key's enrollment itself, as of the approval: a key that was
+/// revoked, moved to another character, or changed to another role after the ask
+/// creates nothing, and says why.
+#[test]
+fn a_held_create_whose_enrollment_ended_before_approval_creates_nothing() {
+    use kaijutsu_server::auth_db::KeyRole;
+    let endings: [(&str, fn(&Held)); 3] = [
+        ("revoked", |held| assert!(held.keyring().revoke_agent_key(&held.fingerprint).unwrap())),
+        ("role changed", |held| assert!(held.keyring().set_key_role(&held.fingerprint, KeyRole::SpecializedMcp).unwrap())),
+        // The same key, bound to another character: an enrollment is not inherited.
+        ("rebound", |held| {
+            held.keyring().rebind_key(kaijutsu_types::PrincipalId::new(), &held.public_key, Some("moved")).unwrap();
+        }),
+    ];
+    for (ending, end) in endings {
+        run_local(move || async move {
+            let held = Held::raise().await;
+            end(&held);
+            let allowed = held.allow().await;
+            assert_eq!(allowed.exit_code, 0, "{ending}: the person's answer is recorded: {} {}", allowed.stdout, allowed.stderr);
+            let said = held.settled_run().await;
+            assert!(said.contains("denied"), "{ending}: the run says it was refused: {said}");
+            assert!(held.made().is_empty(), "{ending}: the approved create made {:?}", held.made());
+            assert_eq!(held.claude_actor.resolve_context_label("held").await.unwrap().map(|c| c.id), None, "{ending}");
+        });
+    }
+}
+
+/// An approval runs the create once: answering the same ask again neither runs it
+/// again nor makes a second context.
+#[test]
+fn an_approved_create_runs_once() {
+    run_local(|| async {
+        let held = Held::raise().await;
+        assert_eq!(held.allow().await.exit_code, 0);
+        let said = held.settled_run().await;
+        assert!(said.is_empty(), "the create ran: {said}");
+        assert_eq!(held.made(), vec!["held".to_string()]);
+        let again = held.allow().await;
+        assert_ne!(again.exit_code, 0, "a second answer to an answered ask: {} {}", again.stdout, again.stderr);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(held.made(), vec!["held".to_string()], "the second answer ran the create again");
     });
 }

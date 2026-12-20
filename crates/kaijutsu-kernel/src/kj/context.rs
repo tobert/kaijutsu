@@ -49,6 +49,11 @@ impl ContextConfigArgs {
     pub(crate) fn with_cwd(cwd: Option<String>) -> Self {
         Self { cwd, ..Self::default() }
     }
+
+    /// Whether nothing but the working directory is set.
+    fn sets_only_cwd(&self) -> bool {
+        self.system_prompt.is_none() && self.env.is_empty() && self.guardian.is_none()
+    }
 }
 
 impl From<ContextConfigArgs> for ContextConfig {
@@ -751,7 +756,12 @@ impl KjDispatcher {
                     Ok(human) => human,
                     Err(e) => return KjResult::Err(format!("kj context: {e}")),
                 };
-            if !senpai_allowed && !human {
+            // An enrolled agent key may create a context performed by its own
+            // character from the person's root console; `context_create` then
+            // holds the create to that key's own seat.
+            let own_seat = matches!(&parsed.command, ContextCommand::Create { character, .. }
+                if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
+            if !senpai_allowed && !human && !own_seat {
                 return denied;
             }
         }
@@ -1227,6 +1237,7 @@ impl KjDispatcher {
         caller: &KjCaller,
         expect: Option<&crate::rc::ExpectedCreate>,
     ) -> KjResult {
+        let cwd_only = config.sets_only_cwd();
         let mut cfg: ContextConfig = config.into();
         let label_named = label.is_some();
 
@@ -1285,14 +1296,21 @@ impl KjDispatcher {
         };
         // Without operator, supervisors create only kohai. Live root
         // characters and the rc lifecycle retain full scope.
+        // An enrolled agent key that lacks it makes only its own seat, whatever
+        // character it runs; the shape is checked once the parent and senpai are known.
+        let mut own_seat_only = None;
         if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() {
             match self.caller_is_live_root(caller) {
                 Ok(true) => {}
-                Ok(false) if rc_dir == "kohai" => {}
-                Ok(false) => return KjResult::Err(format!(
-                    "kj context create: a seat without `operator` creates only kohai (a character whose rc \
-                     directory is `kohai`); '{character}' runs `{rc_dir}`"
-                )),
+                Ok(false) => {
+                    own_seat_only = self.enrolled_bootstrap(caller);
+                    if own_seat_only.is_none() && rc_dir != "kohai" {
+                        return KjResult::Err(format!(
+                            "kj context create: a seat without `operator` creates only kohai (a character whose rc \
+                             directory is `kohai`); '{character}' runs `{rc_dir}`"
+                        ));
+                    }
+                }
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             }
         }
@@ -1359,6 +1377,18 @@ impl KjDispatcher {
             }
             context
         };
+
+        if let Some(bootstrap) = &own_seat_only {
+            let hub = super::session::live_hub_of_console(&self.kernel_db().lock(), bootstrap.console);
+            let placed_under_console = parent_id == Some(bootstrap.console) || matches!((&hub, parent_id), (Ok(Some(hub)), Some(parent)) if *hub == parent);
+            if performer != bootstrap.agent || !cwd_only || senpai.is_some() || senpai_ctx != bootstrap.console || !placed_under_console {
+                return KjResult::Err(format!(
+                    "kj context create: an enrolled agent key makes only its own seat: performed by {}, under the \
+                     console it works from, answering to it, with no setting but --cwd",
+                    bootstrap.agent_name
+                ));
+            }
+        }
 
         // The rc lifecycle runs the performer's directory,
         // /config/rc/<rc_dir>/<verb>/. The rest of the config is applied
@@ -2156,8 +2186,10 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
         };
         if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
-            match self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id) {
+            let direct_kohai = self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id);
+            match direct_kohai {
                 Ok(true) => {}
+                Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
                 Ok(false) => return denied,
                 Err(e) => return KjResult::Err(format!("kj context archive: could not check the senpai edge: {e}")),
             }
@@ -2312,6 +2344,17 @@ impl KjDispatcher {
         KjResult::ok(format!("archived {}", archived.join(", ")))
     }
 
+
+    /// Whether `target` is the own seat of the enrolled agent key making this
+    /// call: live, performed by its character, under its owner, and not the
+    /// console it works from.
+    fn is_enrolled_own_seat(&self, caller: &KjCaller, target: ContextId) -> bool {
+        let Some(bootstrap) = self.enrolled_bootstrap(caller) else { return false };
+        let db = self.kernel_db().lock();
+        let seat = matches!(db.get_context(target), Ok(Some(row)) if !row.is_archived() && row.performer == Some(bootstrap.agent));
+        seat && target != bootstrap.console
+            && matches!(db.live_lineage_root(target), Ok(Some(root)) if root == bootstrap.owner)
+    }
 
     /// Whether the caller's actor is a live root character: a person's
     /// hands, which carry root privilege into any context.

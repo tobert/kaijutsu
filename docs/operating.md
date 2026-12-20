@@ -88,7 +88,8 @@ A key's role does not say which person an agent works for, and the kernel does n
 
 An enrolled key may do exactly these from its owner's root console, and every call is checked again against `auth.db`:
 
-- `session attach` (and `session show`, `session list`, which a bridge reads to end a session), `context create <own character>`, `character show <own character>`, each naming only the agent's own character;
+- `session attach`, `context create <own character>`, `character show <own character>`, each naming only the agent's own character. The seat is the agent's own: performed by its character, under the console (or the person's MCP hub), answering to the console, with no setting but `--cwd`;
+- `session show` and `session list [--agent A]`, which a bridge reads to end a session. They show an enrolled key only its own bindings (sessions of contexts its character performs under that person), whatever filter is named; another agent's session reads as no binding;
 - `context archive <full id> --confirm` of a seat the agent's own character performs under that person.
 
 Everything else there is refused as before: other verbs, other characters, other parents, a shell, a draft, a prompt, an authored block. A key with no enrollment is refused all of it.
@@ -99,7 +100,7 @@ kaijutsu-server revoke-agent-key 'SHA256:...'
 kaijutsu-server list-keys        # RIGHTS shows "enrolled to <root-name> (own seat only)" or "not enrolled"
 ```
 
-`--as` must be the character the key is bound to, and not a root; `--owner` must be a live root character. A `user` key and an already enrolled key are refused, changing nothing. The record lives in `auth.db` (table `agent_enrollments`, one row per fingerprint). The table is added when the file is opened, enrolls nothing, and an older binary still reads the file: it names its columns and ignores the table. Removing a key deletes its enrollment, `add-key --rebind` ends it, and a key moved to another character is not enrolled even if an older binary moved it.
+`--as` must be the character the key is bound to, and not a root; `--owner` must be a live root character. A `user` key and an already enrolled key are refused, changing nothing. The record lives in `auth.db` (table `agent_enrollments`, one row per fingerprint). The table is added when the file is opened, enrolls nothing, and an older binary still reads the file: it names its columns and ignores the table. Removing a key deletes its enrollment, `add-key --rebind` ends it, and so does any change of the key's role (`set-key-role`, in either direction). The row records the character and the role the key had when enrolled, so a key an older binary moved to another character or gave another role is not enrolled either; it is enrolled again only by a new `enroll-agent-key` (a `user` key cannot be). An approved action that was held for the person runs after they answer, with the asking connection gone, so the kernel asks `auth.db` again then, naming the agent and the person and not the key: a create runs only while some key bound to that agent is enrolled to that person. One whose key was revoked, rebound or re-roled in the meantime runs as refused and makes nothing, unless a second enrolled key of the same agent and person remains.
 
 **Preflight before upgrading a host with bridges.** Without enrollment every bridge's first prompt fails with `context not found`.
 

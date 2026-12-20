@@ -238,6 +238,19 @@ impl KjCaller {
     }
 }
 
+/// An enrolled agent key's own-seat bootstrap authority, held as of one call
+/// (`KjDispatcher::enrolled_bootstrap`). It is a fact about the caller, never a
+/// loadout: it lends no capability and widens no check but the ones that name it.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrolledBootstrap {
+    /// The agent's own character, which must perform what it makes.
+    pub(crate) agent: PrincipalId,
+    pub(crate) agent_name: String,
+    /// The person whose root console the call is made from.
+    pub(crate) owner: PrincipalId,
+    pub(crate) console: ContextId,
+}
+
 /// Result from any kj subcommand.
 #[derive(Debug, Clone)]
 pub enum KjResult {
@@ -901,16 +914,37 @@ impl KjDispatcher {
             Ok(Some(_)) => {}
             _ => return false,
         }
-        // An agent key enrolled to the person whose root console this is spends
-        // that console's loadout, so it can make and end its own seat there. The
-        // caller gate lets such a key run nothing else in the console.
-        if let Some(owner) = self.kernel().session_enrolled_owner(caller.inv.session_id) {
-            let console = self.kernel_db().lock().root_console(owner);
-            if matches!(console, Ok(Some(console)) if console == ctx) {
-                return true;
-            }
-        }
         self.owns_with_user_key(caller, ctx)
+    }
+
+    /// The authority of an agent key an operator enrolled to work for a person,
+    /// to make and end its own seat from that person's root console: nothing
+    /// else, and no loadout, role or operator. `Some` only when the caller is
+    /// an unprivileged live non-root character acting as itself from a root
+    /// console whose live root performer is an owner some key bound to that
+    /// character is enrolled to work for, as of this call. The caller names the
+    /// seat's shape; [`EnrolledBootstrap::shapes`] and the sites that ask
+    /// ([`Self::context_create_expecting`], `context archive`, `session list` and
+    /// `show`) hold it to its own seat.
+    pub(crate) fn enrolled_bootstrap(&self, caller: &KjCaller) -> Option<EnrolledBootstrap> {
+        if caller.privileged || caller.inv.actor_id != caller.inv.principal_id {
+            return None;
+        }
+        let console = caller.inv.context_id?;
+        let (agent_name, owner) = {
+            let db = self.kernel_db().lock();
+            let agent = db.get_character(caller.inv.actor_id).ok().flatten().filter(|row| !row.root && row.retired_at.is_none())?;
+            let owner = db.get_context(console).ok().flatten()?.performer?;
+            let person = db.get_character(owner).ok().flatten().filter(|row| row.root && row.retired_at.is_none())?;
+            (db.root_console(person.principal_id).ok().flatten() == Some(console)).then_some(())?;
+            (agent.name, owner)
+        };
+        self.kernel().agent_enrolled_to(caller.inv.actor_id, owner).then_some(EnrolledBootstrap {
+            agent: caller.inv.actor_id,
+            agent_name,
+            owner,
+            console,
+        })
     }
 
     /// Whether `ctx`'s live lineage root is the caller's principal, on a session

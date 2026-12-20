@@ -123,13 +123,15 @@ CREATE TABLE IF NOT EXISTS credentials (
 -- CLI. A key with no row here is not enrolled, which is every key a file had
 -- before this table existed. Deleting the key deletes its row, so a key bound
 -- again later starts unenrolled; `agent_principal` is the principal the key
--- was bound to when it was enrolled, so a rebind (even by an older binary,
--- which does not know this table) leaves the row inert.
+-- was bound to and `enrolled_role` the role it held when it was enrolled, so a
+-- rebind or a role change (even by an older binary, which does not know this
+-- table) leaves the row inert.
 CREATE TABLE IF NOT EXISTS agent_enrollments (
     fingerprint TEXT NOT NULL PRIMARY KEY REFERENCES credentials(fingerprint) ON DELETE CASCADE,
     agent_principal BLOB NOT NULL,
     owner_principal BLOB NOT NULL,
-    enrolled_at INTEGER NOT NULL DEFAULT (unixepoch())
+    enrolled_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    enrolled_role TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -168,6 +170,23 @@ impl AuthDb {
         Ok(())
     }
 
+    /// A table written before enrollments recorded the key's role reads its rows
+    /// back with no role, which matches no key: they are inert until re-enrolled.
+    fn ensure_enrolled_role_column(conn: &Connection) -> SqliteResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(agent_enrollments)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get("name")?;
+            if name == "enrolled_role" {
+                return Ok(());
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        conn.execute("ALTER TABLE agent_enrollments ADD COLUMN enrolled_role TEXT NOT NULL DEFAULT ''", [])?;
+        Ok(())
+    }
+
     /// Open or create an auth database at the given path.
     pub fn open<P: AsRef<Path>>(path: P) -> SqliteResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -177,6 +196,7 @@ impl AuthDb {
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Self::ensure_role_column(&conn)?;
+        Self::ensure_enrolled_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: None,
@@ -192,6 +212,7 @@ impl AuthDb {
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Self::ensure_role_column(&conn)?;
+        Self::ensure_enrolled_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: Some(dir),
@@ -267,11 +288,20 @@ impl AuthDb {
 
     /// Set a bound key's role. Returns whether the key exists. Host-only: the
     /// offline CLI is the only caller.
+    ///
+    /// A role change ends the key's enrollment: it was granted to the key as it
+    /// was, and a key that is now something else needs a new decision.
     pub fn set_key_role(&self, fingerprint: &str, role: KeyRole) -> SqliteResult<bool> {
+        let tx = self.conn.unchecked_transaction()?;
         let changed = self.conn.execute(
             "UPDATE credentials SET role = ?2 WHERE fingerprint = ?1",
             params![fingerprint, role.as_str()],
         )?;
+        self.conn.execute(
+            "DELETE FROM agent_enrollments WHERE fingerprint = ?1 AND enrolled_role != ?2",
+            params![fingerprint, role.as_str()],
+        )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -531,8 +561,8 @@ impl AuthDb {
             return Err(EnrollRefusal::AlreadyEnrolled(existing.owner_principal).into());
         }
         self.conn.execute(
-            "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal) VALUES (?1, ?2, ?3)",
-            params![fingerprint, agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+            "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal, enrolled_role) VALUES (?1, ?2, ?3, ?4)",
+            params![fingerprint, agent.as_bytes().as_slice(), owner.as_bytes().as_slice(), role.as_str()],
         )?;
         tx.commit()?;
         Ok(self.agent_enrollment(fingerprint)?.expect("the enrollment just written"))
@@ -558,13 +588,14 @@ impl AuthDb {
         }
     }
 
-    /// The person the key `fingerprint` works for, when it is enrolled and
-    /// the key is still bound to `principal`, the character the caller says it
-    /// is. Read on every call: a revocation, a removal or a rebind shows on the
-    /// next one. `None` for every other case.
+    /// The person the key `fingerprint` works for, when it is enrolled, the key
+    /// is still bound to `principal` (the character the caller says it is) and
+    /// still holds the role it was enrolled with. Read on every call: a
+    /// revocation, a removal, a rebind or a role change shows on the next one.
+    /// `None` for every other case.
     pub fn enrolled_owner(&self, fingerprint: &str, principal: PrincipalId) -> SqliteResult<Option<PrincipalId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.owner_principal, e.agent_principal, c.principal_id
+            "SELECT e.owner_principal, e.agent_principal, c.principal_id, e.enrolled_role = c.role AND c.role != 'user'
              FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
              WHERE e.fingerprint = ?1",
         )?;
@@ -573,7 +604,23 @@ impl AuthDb {
         let owner = principal_at(row, 0)?;
         let enrolled_for = principal_at(row, 1)?;
         let bound_to = principal_at(row, 2)?;
-        Ok((enrolled_for == principal && bound_to == principal).then_some(owner))
+        let same_role: bool = row.get(3)?;
+        Ok((same_role && enrolled_for == principal && bound_to == principal).then_some(owner))
+    }
+
+    /// Whether some key bound to `agent` is enrolled to work for `owner` right
+    /// now, on the same terms as [`Self::enrolled_owner`]. The kernel asks it when
+    /// a call does not carry the key, such as an approved create that resumes
+    /// after its asker has gone.
+    pub fn agent_enrolled_to(&self, agent: PrincipalId, owner: PrincipalId) -> SqliteResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
+                 WHERE e.agent_principal = ?1 AND e.owner_principal = ?2 AND c.principal_id = ?1
+                   AND e.enrolled_role = c.role AND c.role != 'user')",
+            params![agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
     }
 }
 
@@ -955,6 +1002,67 @@ mod tests {
         assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
     }
 
+    /// An enrollment is for the key as it was: any role change ends it, a user
+    /// promotion included, and a change an older binary makes (which does not know
+    /// the table) leaves the row inert rather than live.
+    #[test]
+    fn a_role_change_ends_the_enrollment() {
+        let db = AuthDb::temporary().unwrap();
+        let (agent, owner) = (PrincipalId::new(), PrincipalId::new());
+        let key = make_test_key();
+        db.add_key(agent, &key, None).unwrap();
+        let live = |db: &AuthDb| (db.enrolled_owner(&fp(&key), agent).unwrap(), db.agent_enrolled_to(agent, owner).unwrap());
+        db.enroll_agent_key(&fp(&key), owner).unwrap();
+        assert_eq!(live(&db), (Some(owner), true));
+        // The same role again changes nothing.
+        db.set_key_role(&fp(&key), KeyRole::Unknown).unwrap();
+        assert_eq!(live(&db), (Some(owner), true));
+        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Unknown] {
+            db.set_key_role(&fp(&key), role).unwrap();
+            assert_eq!(live(&db), (None, false), "a change to {role:?} left the enrollment live");
+            assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None, "the row stays after a change to {role:?}");
+            // A `user` key cannot be enrolled; the others can, afresh.
+            if role != KeyRole::User {
+                db.enroll_agent_key(&fp(&key), owner).unwrap();
+                assert_eq!(live(&db), (Some(owner), true), "re-enrolling after {role:?}");
+            }
+        }
+        // An older binary changes the role without knowing the enrollment row.
+        for role in ["user", "specialized_mcp"] {
+            db.conn.execute("UPDATE credentials SET role = ?2 WHERE fingerprint = ?1", params![fp(&key), role]).unwrap();
+            assert_eq!(live(&db), (None, false), "an older binary's change to {role} left the row live");
+        }
+        // Back to the enrolled role by the same hand, the row is live again: it
+        // names the role the key held when it was enrolled.
+        db.conn.execute("UPDATE credentials SET role = 'unknown' WHERE fingerprint = ?1", params![fp(&key)]).unwrap();
+        assert_eq!(live(&db), (Some(owner), true));
+    }
+
+    /// A table written before enrollments recorded the key's role reads its rows
+    /// as inert, and opening the file does not fail.
+    #[test]
+    fn a_table_without_the_enrolled_role_reads_as_unenrolled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let (key, owner, agent) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        pre_enrollment_file(&path, &key, agent);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_enrollments (
+                 fingerprint TEXT NOT NULL PRIMARY KEY REFERENCES credentials(fingerprint) ON DELETE CASCADE,
+                 agent_principal BLOB NOT NULL, owner_principal BLOB NOT NULL,
+                 enrolled_at INTEGER NOT NULL DEFAULT (unixepoch()));",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal) VALUES (?1, ?2, ?3)",
+            params![fp(&key), agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+        ).unwrap();
+        drop(conn);
+        let db = AuthDb::open(&path).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
+        assert!(!db.agent_enrolled_to(agent, owner).unwrap());
+    }
+
     #[test]
     fn add_key_defaults_to_unknown_and_set_key_role_changes_only_that_key() {
         let db = AuthDb::temporary().unwrap();
@@ -1114,7 +1222,7 @@ mod tests {
 
     #[test]
     fn key_role_spellings_round_trip() {
-        for role in [KeyRole::User, KeyRole::SpecializedMcp, KeyRole::Unknown] {
+        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Unknown] {
             assert_eq!(KeyRole::parse(role.as_str()), Some(role));
         }
         assert_eq!(KeyRole::parse("specialized-mcp"), Some(KeyRole::SpecializedMcp));

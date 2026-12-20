@@ -660,6 +660,29 @@ fn a_new_session_binds_its_context_through_attach() {
     assert!(row.archived_at.is_none());
 }
 
+/// `session/list` reads the kernel's `acp` bindings with `kj session list
+/// --agent acp` (the bridge's `bound_sessions`): it returns the session the
+/// client opened, and only the bound ones.
+///
+/// Falsified by a list that drops the binding, or one that names sessions the
+/// kernel never bound.
+#[test]
+fn listing_sessions_returns_the_kernels_bound_ones() {
+    let kernel = Kernel::start(Vec::new());
+    let mut client = kernel.connect();
+    let cwd = workspace();
+    let empty = client
+        .request("session/list", json!({"cwd": cwd.path()}))
+        .unwrap_or_else(|e| panic!("session/list: {e}\n{}", client.stderr()));
+    assert_eq!(empty["sessions"].as_array().map(Vec::len), Some(0), "nothing bound yet: {empty}");
+    let session = client.open(cwd.path());
+    let listed = client
+        .request("session/list", json!({"cwd": cwd.path()}))
+        .unwrap_or_else(|e| panic!("session/list: {e}\n{}", client.stderr()));
+    let ids: Vec<&str> = listed["sessions"].as_array().expect("sessions").iter().filter_map(|s| s["sessionId"].as_str()).collect();
+    assert_eq!(ids, vec![session.as_str()], "{listed}");
+}
+
 /// `session/load` of a bound session lands in the context it already has,
 /// from this connection and from a fresh bridge process, and mints no
 /// second binding. A session id the kernel never bound is not found.
