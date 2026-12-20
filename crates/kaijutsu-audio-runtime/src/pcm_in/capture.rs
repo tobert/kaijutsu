@@ -133,6 +133,9 @@ impl CounterLog {
                 suspends = seen.1,
                 refused_blocks = seen.2,
                 quarantined_frames = counters.quarantined_frames(),
+                xruns_in_warmup = counters.xruns_in_warmup(),
+                avail_max = counters.avail_max(),
+                status_gap_max_ms = counters.status_gap_max_ns() / 1_000_000,
                 estimated_lost_frames = counters.estimated_lost_frames(),
                 held_back,
                 "music input capture recovered in place; each is one gap in the same generation"
@@ -254,11 +257,19 @@ where
     let mut drainer = QueueDrainer::new(address.clone(), format);
     let mut health = HealthWatch::new(address.clone());
     let mut counter_log = CounterLog::new();
+    let mut skipped_seen = 0u64;
     while !stop.load(Ordering::Relaxed) && !reader_join.is_finished() {
         let now = Instant::now();
         {
             let mut store = store.lock().expect("PCM observation lock poisoned");
             drainer.drain(&mut consumer, &mut store, now);
+            // Frames read and discarded in a warm-up are delivery: only the
+            // commit is withheld, so the no-frames check must not fire.
+            let skipped = counters.warmup_skipped_frames();
+            if skipped != skipped_seen {
+                skipped_seen = skipped;
+                store.note_block_received(&address, now);
+            }
             store.note_reader(&address, counters.warming(), counters.warmup_skipped_frames(), counters.xruns());
             health.observe(&store, now);
         }
@@ -503,6 +514,26 @@ mod tests {
         // A nominal-rate stream settles after the 200 ms span plus the run.
         wait_until("warm-up to finish", || !status().warming);
         assert!(status().warmup_skipped_frames > 0, "the skipped frames stay reported");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn frames_read_during_a_warm_up_count_as_delivery_for_the_health_check() {
+        // Deploy 2026-12-19: a warm-up after an xrun withheld committed blocks
+        // for over a second and HealthWatch logged "no frames ... reopening".
+        // The device is delivering during a warm-up; only commits are withheld.
+        let store = Arc::new(Mutex::new(PcmHistoryStore::default()));
+        let mut handle = spawn_capture(
+            ADDRESS.into(), "fake".into(), KernelClockHandle::new(), store.clone(), 0,
+            opener(ThreadFake::new(Arc::new(AtomicBool::new(false)))),
+        )
+        .unwrap();
+        assert_eq!(settle(&mut handle, Duration::from_secs(3)), OpenState::Open);
+        let status = || store.lock().unwrap().inventory(Instant::now()).remove(0);
+        wait_until("a warm-up read", || status().warmup_skipped_frames > 0);
+        assert!(status().warming, "still warming: nothing committed yet");
+        let health = store.lock().unwrap().source_health(ADDRESS, Instant::now()).unwrap();
+        assert_eq!(health.state, crate::pcm_history::PcmSourceState::Flowing, "{health:?}");
         handle.shutdown();
     }
 

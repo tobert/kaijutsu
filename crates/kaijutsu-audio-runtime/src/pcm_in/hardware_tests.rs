@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use alsa::pcm::{State, TstampType};
 
-use super::alsa_pcm::{open_capture, AlsaPcm};
+use super::alsa_pcm::{open_capture, open_capture_forced, AlsaPcm};
 use super::alsa_status::{observe, MonotonicNs, StatusSnapshot, Timebase, TriggerWatch};
 use super::capture::take_origin;
 use super::reader::{CapturePcm, Errno, Reader, ReaderConfig, ReaderCounters, Step};
@@ -220,7 +220,10 @@ struct Live {
 
 impl Live {
     fn open() -> Self {
-        let opened = open_capture(&pcm_name(), native_rate()).expect("open the capture device");
+        Self::open_with(open_capture(&pcm_name(), native_rate()).expect("open the capture device"))
+    }
+
+    fn open_with(opened: super::capture::OpenedCapture<AlsaPcm>) -> Self {
         println!("{}", opened.pcm.dump());
         let (mode, kind) = opened.pcm.tstamp().unwrap();
         assert!(mode && kind == TstampType::Monotonic, "tstamp reads back {mode} {kind:?}");
@@ -486,4 +489,33 @@ fn hardware_ten_open_close_cycles_with_output_open() {
         assert!(!status.warming, "cycle {cycle}: still warming at 1.2 s");
         // Dropping `live` closes the PCM before the next cycle opens it.
     }
+}
+
+/// Capture for `KAIJUTSU_TEST_SOAK_SECS` (default 60) at a geometry given by
+/// `KAIJUTSU_TEST_PERIOD` and `KAIJUTSU_TEST_BUFFER` (frames), and print how
+/// close the stream comes to overrunning: the distribution of frames ready at
+/// each wake, the longest gap between statuses, xruns and warm-ups. This is
+/// the experiment that says whether the buffer, not only the period, matters.
+/// Run it with no playback open first (no wedge risk); beside playback it
+/// refuses a mismatched geometry without `KAIJUTSU_TEST_ALLOW_MISMATCH=1`.
+#[test]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+fn hardware_geometry_soak() {
+    init_tracing();
+    let env = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("set {key}")).parse::<i64>().expect("a number of frames");
+    let secs = std::env::var("KAIJUTSU_TEST_SOAK_SECS").ok().map_or(60, |s| s.parse().expect("seconds"));
+    let opened = open_capture_forced(&pcm_name(), native_rate(), env("KAIJUTSU_TEST_PERIOD"), env("KAIJUTSU_TEST_BUFFER"))
+        .expect("open the capture device at that geometry");
+    let mut live = Live::open_with(opened);
+    live.start();
+    live.run(Duration::from_secs(secs));
+    live.report();
+    let c = &live.counters;
+    println!(
+        "soak: secs={secs} xruns={} xruns_in_warmup={} warmups={} avail_max={} status_gap_max_ms={:.1}",
+        c.xruns(), c.xruns_in_warmup(), c.warmups(), c.avail_max(), c.status_gap_max_ns() as f64 / 1e6
+    );
+    let mut avail = live.pcm.avail.clone();
+    describe("frames ready per wake", &mut avail);
+    assert_eq!(c.xruns(), 0, "the stream overran at this geometry");
 }

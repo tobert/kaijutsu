@@ -252,8 +252,32 @@ fn expect_prepared(state: alsa::pcm::State) -> Result<(), String> {
 /// Open `name` for capture at its `native_rate` and configure it. The stream
 /// is prepared, not started: the reader starts it.
 pub(crate) fn open_capture(name: &str, native_rate: u32) -> Result<OpenedCapture<AlsaPcm>, String> {
+    open_capture_inner(name, native_rate, None)
+}
+
+/// As `open_capture` with the period and buffer forced, for the hardware
+/// geometry soak. With playback open on the card and a different geometry, it
+/// refuses unless `KAIJUTSU_TEST_ALLOW_MISMATCH=1`: a mismatched capture beside
+/// playback once wedged the bluebox.
+#[cfg(test)]
+pub(crate) fn open_capture_forced(name: &str, native_rate: u32, period: Frames, buffer: Frames) -> Result<OpenedCapture<AlsaPcm>, String> {
+    open_capture_inner(name, native_rate, Some((period, buffer)))
+}
+
+fn open_capture_inner(name: &str, native_rate: u32, forced: Option<(Frames, Frames)>) -> Result<OpenedCapture<AlsaPcm>, String> {
     // Before the device is touched: playback beside capture decides the geometry.
-    let playback = running_playback_geometry(name)?;
+    let real = running_playback_geometry(name)?;
+    let playback = match forced {
+        Some(forced) => {
+            if real.is_some_and(|real| real != forced) && std::env::var("KAIJUTSU_TEST_ALLOW_MISMATCH").as_deref() != Ok("1") {
+                return Err(format!(
+                    "music input '{name}': playback is open at {real:?}; refusing to force capture to {forced:?} beside it without KAIJUTSU_TEST_ALLOW_MISMATCH=1"
+                ));
+            }
+            Some(forced)
+        }
+        None => real,
+    };
     let cname = CString::new(name).map_err(|_| format!("'{name}' is not a valid PCM name"))?;
     let mut raw = ptr::null_mut();
     // Non-blocking: a busy device fails at once with EBUSY.
