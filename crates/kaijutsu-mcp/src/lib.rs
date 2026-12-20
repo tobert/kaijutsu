@@ -21,6 +21,7 @@ pub mod hook_adapter;
 pub mod hook_types;
 mod models;
 pub mod session_binding;
+mod skills;
 pub mod subscriptions;
 mod tree;
 
@@ -590,6 +591,10 @@ pub struct KaijutsuMcp {
     /// Whether `shell` returns its envelope as `structuredContent`: true for
     /// a scripted bridge, false for an agent host ([`shell_tool_result`]).
     structured_output: bool,
+    /// Connected typed client used for curated kernel skills (SEP-2640).
+    /// `None` until the outgoing skills bridge is wired; tests inject a
+    /// synthetic client through `with_test_skills`.
+    skills: Option<Arc<dyn skills::SkillsClient>>,
 }
 
 /// Removes an in-flight `RequestId` entry when a tool call finishes.
@@ -633,6 +638,7 @@ impl KaijutsuMcp {
             agent_name: Arc::new(Mutex::new(None)),
             subscriptions: SubscriptionHub::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            skills: None,
         }
     }
 
@@ -738,6 +744,7 @@ impl KaijutsuMcp {
             )),
             subscriptions,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            skills: None,
         }
     }
 

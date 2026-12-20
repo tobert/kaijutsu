@@ -1,0 +1,695 @@
+//! Outgoing MCP bridge for curated kernel skills (SEP-2640).
+//!
+//! Red-first tests live here so they can use a crate-private typed-client seam.
+//! The bridge may publish only what an authorized connected typed client returns;
+//! it never reads bridge-local files, runs shell commands, or consults an
+//! external/remote registry.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use kaijutsu_client::CallError;
+
+/// One curated kernel skill as reported by the connected typed client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub uri: String,
+}
+
+/// Boxed future returned by [`SkillsClient`] methods.
+pub(crate) type SkillsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Crate-private seam over the connected typed kernel client's skills API.
+///
+/// Production implements this for `ActorHandle`; tests substitute a synthetic
+/// client. Kept crate-private so no public constructor can publish bridge-local
+/// files or bypass the authorized typed connection.
+pub(crate) trait SkillsClient: Send + Sync + 'static {
+    fn list_skills(&self) -> SkillsFuture<'_, Result<Vec<SkillEntry>, CallError>>;
+    fn read_skill<'a>(&'a self, key: &'a str) -> SkillsFuture<'a, Result<String, CallError>>;
+}
+
+impl crate::KaijutsuMcp {
+    /// Test seam: inject a synthetic typed client without touching the network.
+    #[cfg(test)]
+    pub(crate) fn with_test_skills(
+        mut self,
+        skills: std::sync::Arc<dyn SkillsClient>,
+    ) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::KaijutsuMcp;
+    use kaijutsu_client::{CallError, NotReadyReason};
+    use kaijutsu_types::{Refusal, RefusalKind};
+    use rmcp::model::{
+        ClientConfig, GetSkillRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        SkillResources,
+    };
+    use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
+    use rmcp::{ServiceError, ServiceExt};
+
+    type TestClient =
+        rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig>;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        Denied,
+        Unavailable,
+        Rpc(&'static str),
+    }
+
+    impl Failure {
+        fn error(self) -> CallError {
+            match self {
+                Failure::Denied => CallError::Refused(Refusal {
+                    kind: RefusalKind::Denied,
+                    reason: "skills are not authorized for this principal".into(),
+                    subject: "skills".into(),
+                    ask: None,
+                    remedy: None,
+                }),
+                Failure::Unavailable => CallError::NotReady(NotReadyReason::Suspended),
+                Failure::Rpc(message) => CallError::Rpc(message.into()),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeSkills {
+        list: Arc<Mutex<Result<Vec<SkillEntry>, Failure>>>,
+        read: Arc<Mutex<HashMap<String, Result<String, Failure>>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeSkills {
+        fn with_skills(skills: Vec<SkillEntry>) -> Self {
+            let read = skills
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.uri.clone(),
+                        Ok(skill_doc(&entry.name, &entry.description)),
+                    )
+                })
+                .collect();
+            Self {
+                list: Arc::new(Mutex::new(Ok(skills))),
+                read: Arc::new(Mutex::new(read)),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn with_list_error(failure: Failure) -> Self {
+            Self {
+                list: Arc::new(Mutex::new(Err(failure))),
+                read: Arc::new(Mutex::new(HashMap::new())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn set_read(&self, uri: &str, reply: Result<String, Failure>) {
+            self.read.lock().unwrap().insert(uri.to_string(), reply);
+        }
+
+        fn set_list(&self, reply: Result<Vec<SkillEntry>, Failure>) {
+            *self.list.lock().unwrap() = reply;
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl SkillsClient for FakeSkills {
+        fn list_skills(&self) -> SkillsFuture<'_, Result<Vec<SkillEntry>, CallError>> {
+            let reply = self.list.lock().unwrap().clone();
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                calls.lock().unwrap().push("list_skills".to_string());
+                reply.map_err(Failure::error)
+            })
+        }
+
+        fn read_skill<'a>(&'a self, key: &'a str) -> SkillsFuture<'a, Result<String, CallError>> {
+            let reply = self.read.lock().unwrap().get(key).cloned();
+            let calls = self.calls.clone();
+            let key = key.to_string();
+            Box::pin(async move {
+                calls.lock().unwrap().push(format!("read_skill {key}"));
+                match reply {
+                    Some(Ok(document)) => Ok(document),
+                    Some(Err(failure)) => Err(failure.error()),
+                    None => Err(CallError::Rpc(format!("unknown skill: {key}"))),
+                }
+            })
+        }
+    }
+
+    fn skill_entry(slug: &str, description: &str) -> SkillEntry {
+        SkillEntry {
+            name: slug.to_string(),
+            description: description.to_string(),
+            uri: format!("kj://skills/{slug}/SKILL.md"),
+        }
+    }
+
+    fn skill_doc(slug: &str, description: &str) -> String {
+        format!(
+            "---\nname: {slug}\ndescription: {description}\n---\n\n# {slug}\n\nFull guide body with 会術.\n"
+        )
+    }
+
+    async fn connect(server: KaijutsuMcp) -> (TestClient, tokio::task::JoinHandle<()>) {
+        let (server_io, client_io) = tokio::io::duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await.expect("serve the MCP server");
+            let _ = running.waiting().await;
+        });
+        let client = ClientConfig::default()
+            .serve_with_lifecycle(
+                client_io,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .expect("initialize the MCP client");
+        (client, server_task)
+    }
+
+    async fn finish(client: TestClient, server_task: tokio::task::JoinHandle<()>) {
+        client.cancel().await.expect("cancel the client");
+        server_task.await.expect("server task finished");
+    }
+
+    fn mcp_error(err: ServiceError) -> rmcp::ErrorData {
+        match err {
+            ServiceError::McpError(error) => error,
+            other => panic!("expected an MCP protocol error, got {other:?}"),
+        }
+    }
+
+    fn error_message(err: ServiceError) -> String {
+        mcp_error(err).message.into_owned()
+    }
+
+    fn text_content(result: rmcp::model::ReadResourceResult) -> (String, Option<String>, String) {
+        let contents = result.contents.into_iter().next().expect("resource contents");
+        match contents {
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => (uri, mime_type, text),
+            other => panic!("expected text resource contents, got {other:?}"),
+        }
+    }
+
+    async fn resource_uris(client: &TestClient) -> Vec<String> {
+        client
+            .list_all_resources()
+            .await
+            .expect("resources/list")
+            .into_iter()
+            .map(|resource| resource.uri)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn skills_are_published_from_the_typed_client_and_served_in_full() {
+        let review = skill_entry("review", "Check a claim.");
+        let deploy = skill_entry("deploy-guide", "Ship safely.");
+        let fake = FakeSkills::with_skills(vec![review.clone(), deploy.clone()]);
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let info = client.peer_info().expect("initialize result retained");
+        assert!(info.capabilities.resources.is_some());
+        assert!(
+            info.capabilities.supports_skills(),
+            "the outgoing bridge must negotiate io.modelcontextprotocol/skills"
+        );
+        assert!(
+            !info.capabilities.supports_directory_read(),
+            "only SKILL.md is served; directoryRead must not be advertised"
+        );
+
+        let listed = client.peer().list_skills(None).await.expect("skills/list");
+        assert_eq!(listed.skills.len(), 2, "{listed:#?}");
+        assert_eq!(listed.skills[0].uri, review.uri);
+        assert_eq!(listed.skills[0].frontmatter.name, "review");
+        assert_eq!(listed.skills[0].frontmatter.description, "Check a claim.");
+        assert!(
+            matches!(listed.skills[0].resources, SkillResources::Dynamic),
+            "kernel SKILL.md has no stable digest manifest: {:?}",
+            listed.skills[0].resources
+        );
+        assert_eq!(listed.skills[1].uri, deploy.uri);
+        assert_eq!(listed.skills[1].frontmatter.name, "deploy-guide");
+
+        let got = client
+            .peer()
+            .get_skill(GetSkillRequestParams::new(review.uri.clone()))
+            .await
+            .expect("skills/get");
+        assert_eq!(got.skill, listed.skills[0]);
+
+        let resources = client.list_all_resources().await.expect("resources/list");
+        let resource = resources
+            .iter()
+            .find(|resource| resource.uri == review.uri)
+            .expect("the skill URI is listed as a resource");
+        assert_eq!(resource.name, "review");
+        assert_eq!(resource.description.as_deref(), Some("Check a claim."));
+        assert_eq!(resource.mime_type.as_deref(), Some("text/markdown"));
+        assert!(
+            resources.iter().any(|resource| resource.uri == "kaijutsu://docs"),
+            "ordinary kernel resources stay listed alongside skills"
+        );
+        assert!(
+            !resources
+                .iter()
+                .any(|resource| resource.uri.starts_with("kj://skills/review/") && resource.uri != review.uri),
+            "no skill sub-files or directories are published: {:?}",
+            resources.iter().map(|resource| &resource.uri).collect::<Vec<_>>()
+        );
+
+        let read = client
+            .read_resource(ReadResourceRequestParams::new(review.uri.clone()))
+            .await
+            .expect("resources/read of SKILL.md");
+        let (uri, mime_type, text) = text_content(read);
+        assert_eq!(uri, review.uri);
+        assert_eq!(mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(
+            text,
+            skill_doc("review", "Check a claim."),
+            "resources/read returns the complete SKILL.md"
+        );
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "list_skills").count(),
+            3,
+            "skills/list, skills/get and resources/list each list through the typed client: {calls:?}"
+        );
+        let reads: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.starts_with("read_skill "))
+            .collect();
+        assert_eq!(reads.len(), 1, "{calls:?}");
+        assert_eq!(
+            reads[0],
+            &format!("read_skill {}", review.uri),
+            "resources/read passes the canonical URI to the typed client"
+        );
+
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn skill_uris_reject_paths_queries_and_noncanonical_forms_before_calling_client() {
+        let review = skill_entry("review", "Check a claim.");
+        let fake = FakeSkills::with_skills(vec![review]);
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let bad_uris = [
+            "kj://skills/../secret/SKILL.md",
+            "kj://skills/review/../secret/SKILL.md",
+            "kj://skills/review/SKILL.md?x=1",
+            "kj://skills/review/SKILL.md#frag",
+            "kj://skills/%72eview/SKILL.md",
+            "kj://skills/review/notes.md",
+            "kj://skills/review/extra/SKILL.md",
+            "file:///config/skills/review/SKILL.md",
+            "review",
+            "kj://skills/Review/SKILL.md",
+            "kj://skills//SKILL.md",
+        ];
+        for uri in bad_uris {
+            let read_err = mcp_error(
+                client
+                    .read_resource(ReadResourceRequestParams::new(uri))
+                    .await
+                    .expect_err("a noncanonical skill URI must fail resources/read"),
+            );
+            assert_eq!(read_err.code.0, -32602, "resources/read {uri}: {read_err:?}");
+
+            let get_err = mcp_error(
+                client
+                    .peer()
+                    .get_skill(GetSkillRequestParams::new(uri))
+                    .await
+                    .expect_err("a noncanonical skill URI must fail skills/get"),
+            );
+            assert_eq!(get_err.code.0, -32602, "skills/get {uri}: {get_err:?}");
+        }
+
+        assert!(
+            fake.calls().is_empty(),
+            "malformed URIs must never reach the typed client: {:?}",
+            fake.calls()
+        );
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn denied_typed_client_publishes_nothing_and_fails_closed() {
+        let review = skill_entry("review", "Check a claim.");
+        let fake = FakeSkills::with_list_error(Failure::Denied);
+        fake.set_read(&review.uri, Err(Failure::Denied));
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let list_err = mcp_error(
+            client
+                .peer()
+                .list_skills(None)
+                .await
+                .expect_err("a denied skills client must fail skills/list"),
+        );
+        assert_eq!(list_err.code.0, -32603, "{list_err:?}");
+        assert!(
+            list_err.message.to_ascii_lowercase().contains("skill"),
+            "the error should name skills, got {list_err:?}"
+        );
+
+        let uris = resource_uris(&client).await;
+        assert!(uris.iter().any(|uri| uri == "kaijutsu://docs"), "{uris:?}");
+        assert!(
+            !uris.iter().any(|uri| uri.starts_with("kj://skills/")),
+            "a denied catalog publishes nothing: {uris:?}"
+        );
+
+        let get_err = mcp_error(
+            client
+                .peer()
+                .get_skill(GetSkillRequestParams::new(review.uri.clone()))
+                .await
+                .expect_err("a denied skills client must fail skills/get"),
+        );
+        assert_eq!(get_err.code.0, -32603, "{get_err:?}");
+
+        let read_err = mcp_error(
+            client
+                .read_resource(ReadResourceRequestParams::new(review.uri.clone()))
+                .await
+                .expect_err("a denied skills client must fail SKILL.md reads"),
+        );
+        assert_eq!(read_err.code.0, -32603, "{read_err:?}");
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "read_skill kj://skills/review/SKILL.md")
+                .count(),
+            1,
+            "resources/read tried the typed client only once and did not fall back: {calls:?}"
+        );
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn kernel_rpc_denial_fails_closed_without_skill_resources() {
+        let fake = FakeSkills::with_list_error(Failure::Rpc(
+            "skills require a caller authenticated to this kernel",
+        ));
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let message = error_message(
+            client
+                .peer()
+                .list_skills(None)
+                .await
+                .expect_err("an unauthenticated kernel refusal must fail skills/list"),
+        );
+        assert!(
+            message.to_ascii_lowercase().contains("skill"),
+            "unexpected refusal message: {message}"
+        );
+
+        let uris = resource_uris(&client).await;
+        assert!(uris.iter().any(|uri| uri == "kaijutsu://docs"), "{uris:?}");
+        assert!(
+            !uris.iter().any(|uri| uri.starts_with("kj://skills/")),
+            "an unauthenticated kernel refusal publishes nothing: {uris:?}"
+        );
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_typed_client_errors_and_recovers_without_local_fallback() {
+        let review = skill_entry("review", "Check a claim.");
+        let fake = FakeSkills::with_list_error(Failure::Unavailable);
+        fake.set_read(&review.uri, Err(Failure::Unavailable));
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let list_err = mcp_error(
+            client
+                .peer()
+                .list_skills(None)
+                .await
+                .expect_err("an unavailable client must fail skills/list"),
+        );
+        assert_eq!(list_err.code.0, -32603, "{list_err:?}");
+
+        let read_err = mcp_error(
+            client
+                .read_resource(ReadResourceRequestParams::new(review.uri.clone()))
+                .await
+                .expect_err("an unavailable client must fail SKILL.md reads"),
+        );
+        assert_eq!(read_err.code.0, -32603, "{read_err:?}");
+
+        let uris = resource_uris(&client).await;
+        assert!(uris.iter().any(|uri| uri == "kaijutsu://docs"), "{uris:?}");
+        assert!(
+            !uris.iter().any(|uri| uri.starts_with("kj://skills/")),
+            "no bridge-local or cached skill may stand in while the client is unavailable: {uris:?}"
+        );
+
+        fake.set_list(Ok(vec![review.clone()]));
+        fake.set_read(
+            &review.uri,
+            Ok(skill_doc(&review.name, &review.description)),
+        );
+        let listed = client
+            .peer()
+            .list_skills(None)
+            .await
+            .expect("skills/list recovers once the typed client is reachable");
+        assert_eq!(listed.skills.len(), 1);
+        let read = client
+            .read_resource(ReadResourceRequestParams::new(review.uri.clone()))
+            .await
+            .expect("SKILL.md read recovers once the typed client is reachable");
+        assert_eq!(text_content(read).2, skill_doc("review", "Check a claim."));
+
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_skill_metadata_is_rejected_as_a_whole_catalog() {
+        let valid = skill_entry("review", "Check a claim.");
+        let malformed_cases = vec![
+            ("name mismatch", vec![SkillEntry {
+                name: "other".into(),
+                description: "Mismatched name.".into(),
+                uri: "kj://skills/review/SKILL.md".into(),
+            }]),
+            ("uppercase slug", vec![SkillEntry {
+                name: "Review".into(),
+                description: "Bad slug.".into(),
+                uri: "kj://skills/Review/SKILL.md".into(),
+            }]),
+            ("path traversal", vec![SkillEntry {
+                name: "review".into(),
+                description: "Path in URI.".into(),
+                uri: "kj://skills/review/../SKILL.md".into(),
+            }]),
+            ("wrong scheme", vec![SkillEntry {
+                name: "review".into(),
+                description: "Filesystem scheme.".into(),
+                uri: "file:///config/skills/review/SKILL.md".into(),
+            }]),
+            ("query string", vec![SkillEntry {
+                name: "review".into(),
+                description: "Query in URI.".into(),
+                uri: "kj://skills/review/SKILL.md?x=1".into(),
+            }]),
+            ("empty description", vec![SkillEntry {
+                name: "review".into(),
+                description: String::new(),
+                uri: "kj://skills/review/SKILL.md".into(),
+            }]),
+            ("control in description", vec![SkillEntry {
+                name: "review".into(),
+                description: "line\nbreak".into(),
+                uri: "kj://skills/review/SKILL.md".into(),
+            }]),
+            ("oversized description", vec![SkillEntry {
+                name: "review".into(),
+                description: "x".repeat(1025),
+                uri: "kj://skills/review/SKILL.md".into(),
+            }]),
+            ("duplicate skill", vec![valid.clone(), valid.clone()]),
+            ("malformed sibling", vec![
+                valid.clone(),
+                SkillEntry {
+                    name: "other".into(),
+                    description: "Mismatched name.".into(),
+                    uri: "kj://skills/review/SKILL.md".into(),
+                },
+            ]),
+        ];
+
+        for (label, entries) in malformed_cases {
+            let fake = FakeSkills::with_skills(entries.clone());
+            let (client, server_task) =
+                connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake))).await;
+
+            let list_err = mcp_error(
+                client
+                    .peer()
+                    .list_skills(None)
+                    .await
+                    .expect_err("a malformed catalog must fail skills/list"),
+            );
+            assert_eq!(list_err.code.0, -32603, "{label}: {list_err:?}");
+
+            let uris = resource_uris(&client).await;
+            assert!(uris.iter().any(|uri| uri == "kaijutsu://docs"), "{label}: {uris:?}");
+            assert!(
+                !uris.iter().any(|uri| uri.starts_with("kj://skills/")),
+                "{label}: an invalid catalog must publish no skill, valid or malformed: {uris:?}"
+            );
+
+            let get_err = mcp_error(
+                client
+                    .peer()
+                    .get_skill(GetSkillRequestParams::new(valid.uri.clone()))
+                    .await
+                    .expect_err("a malformed catalog must also fail skills/get"),
+            );
+            assert_eq!(get_err.code.0, -32603, "{label}: {get_err:?}");
+
+            finish(client, server_task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_typed_client_no_skill_extension_or_resources_are_served() {
+        let (client, server_task) = connect(KaijutsuMcp::new()).await;
+
+        let info = client.peer_info().expect("initialize result retained");
+        assert!(
+            !info.capabilities.supports_skills(),
+            "a server with no typed client must not advertise skills"
+        );
+
+        let list_err = mcp_error(
+            client
+                .peer()
+                .list_skills(None)
+                .await
+                .expect_err("skills/list must not be available without a typed client"),
+        );
+        assert_eq!(list_err.code.0, -32601, "{list_err:?}");
+
+        let uris = resource_uris(&client).await;
+        assert!(uris.iter().any(|uri| uri == "kaijutsu://docs"), "{uris:?}");
+        assert!(
+            !uris.iter().any(|uri| uri.starts_with("kj://skills/")),
+            "there is no bridge-local skill fallback: {uris:?}"
+        );
+
+        let read_err = mcp_error(
+            client
+                .read_resource(ReadResourceRequestParams::new("kj://skills/review/SKILL.md"))
+                .await
+                .expect_err("reading a skill without a typed client must fail"),
+        );
+        assert_eq!(read_err.code.0, -32602, "{read_err:?}");
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn read_resource_returns_the_entire_skill_markdown_unchanged() {
+        let review = skill_entry("review", "Check a claim.");
+        let full = format!(
+            "---\nname: review\ndescription: Check a claim.\n---\n\n{}\n",
+            "会術 line with trailing spaces  \n".repeat(500)
+        );
+        assert!(full.len() > 16_000 && full.len() <= 64 * 1024);
+
+        let fake = FakeSkills::with_skills(vec![review.clone()]);
+        fake.set_read(&review.uri, Ok(full.clone()));
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let read = client
+            .read_resource(ReadResourceRequestParams::new(review.uri.clone()))
+            .await
+            .expect("resources/read of SKILL.md");
+        let (uri, mime_type, text) = text_content(read);
+        assert_eq!(uri, review.uri);
+        assert_eq!(mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(
+            text, full,
+            "the full SKILL.md must be returned unchanged, not trimmed or truncated"
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![format!("read_skill {}", review.uri)],
+            "a skill read uses the typed client directly"
+        );
+        finish(client, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn unknown_canonical_skill_goes_through_the_typed_client_and_errors() {
+        let review = skill_entry("review", "Check a claim.");
+        let fake = FakeSkills::with_skills(vec![review]);
+        let (client, server_task) =
+            connect(KaijutsuMcp::new().with_test_skills(Arc::new(fake.clone()))).await;
+
+        let missing = "kj://skills/missing/SKILL.md";
+        let err = mcp_error(
+            client
+                .read_resource(ReadResourceRequestParams::new(missing))
+                .await
+                .expect_err("an unknown skill must not resolve locally"),
+        );
+        assert!(
+            err.message.to_ascii_lowercase().contains("skill"),
+            "unexpected error for unknown skill: {err:?}"
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![format!("read_skill {missing}")],
+            "the typed client remains the only source consulted"
+        );
+        let uris = resource_uris(&client).await;
+        assert!(
+            !uris.iter().any(|uri| uri == missing),
+            "unknown skill was not published: {uris:?}"
+        );
+        finish(client, server_task).await;
+    }
+}
