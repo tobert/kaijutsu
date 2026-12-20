@@ -1607,7 +1607,7 @@ fn test_get_context_version_matches_get_blocks_versioned() {
 
         // A block-mutating op must bump the version, and both RPCs must
         // observe the same post-mutation value.
-        let principal = kaijutsu_types::PrincipalId::for_agent_session("context-version-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         kernel
             .author_block(&kaijutsu_client::AuthorBlock::text(
                 context_id,
@@ -1666,7 +1666,7 @@ fn test_get_blocks_returns_the_version_it_read_at() {
             "getBlocks must report the same counter getContextVersion does"
         );
 
-        let principal = kaijutsu_types::PrincipalId::for_agent_session("get-blocks-version-author");
+        let principal = client.whoami().await.unwrap().principal_id;
         kernel
             .author_block(&kaijutsu_client::AuthorBlock::text(
                 context_id,
@@ -1830,7 +1830,7 @@ fn author_block_refuses_a_board_topic_document() {
         let topic = posted.data.as_ref().unwrap()["document_id"].as_str().unwrap().to_string();
         let topic = kaijutsu_types::ContextId::parse(&topic).unwrap();
 
-        let principal = kaijutsu_types::PrincipalId::for_agent_session("author-block-topic");
+        let principal = client.whoami().await.unwrap().principal_id;
         let err = kernel
             .author_block(&kaijutsu_client::AuthorBlock::text(
                 topic,
@@ -1840,6 +1840,8 @@ fn author_block_refuses_a_board_topic_document() {
             ))
             .await
             .expect_err("authorBlock must refuse a topic document");
-        assert!(err.to_string().contains("kj board"), "{err}");
+        // A topic is not a context and has no lineage root, so the owner gate
+        // refuses it first, in the words of a context that is not there.
+        assert!(err.to_string().contains("context not found"), "{err}");
     });
 }

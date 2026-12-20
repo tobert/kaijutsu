@@ -700,8 +700,8 @@ impl McpServerLike for BlockToolsServer {
                 let mut blocks = Vec::new();
                 let context_ids = self.documents.list_ids();
                 for context_id in context_ids {
-                    if let Some(entry) = self.documents.get(context_id) {
-                        for snapshot in entry.doc.blocks_ordered().into_iter().filter(|b| b.status != Status::Draft) {
+                    if let Ok(visible) = self.documents.non_draft_snapshots(context_id) {
+                        for snapshot in visible {
                             if let Some(ref parent_id) = parent_id_filter
                                 && snapshot.parent_id.as_ref() != Some(parent_id)
                             {
@@ -736,7 +736,7 @@ impl McpServerLike for BlockToolsServer {
                                 "status": format!("{:?}", snapshot.status).to_lowercase(),
                                 "preview": preview,
                                 "summary": snapshot.summary,
-                                "version": entry.version(),
+                                "version": self.documents.version(context_id).unwrap_or_default(),
                             }));
                         }
                     }
@@ -1049,9 +1049,8 @@ impl BlockToolsServer {
         let block_id = self.parse_block_id(block_id_str)?;
         let context_id = block_id.context_id;
 
-        if let Some(entry) = self.documents.get(context_id)
-            && entry.doc.get_block_snapshot(&block_id).is_some_and(|b| b.status != Status::Draft)
-        {
+        // A draft, and a held console drift's body, read as a block that is not there.
+        if self.documents.get_non_draft_snapshot(context_id, &block_id).ok().flatten().is_some() {
             return Ok((context_id, block_id));
         }
         Err(McpError::Protocol(format!("block not found: {}", block_id_str)))

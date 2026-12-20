@@ -2186,8 +2186,127 @@ interface World {
       -> (kernel :Kernel, kernelId :Data, wireVersion :UInt32);
 }
 
+# ── Console assist ────────────────────────────────────────────────────────
+# A person's private assist: a model in a child of their console proposes one
+# operation, and only the person's own call approves it. The kernel answers
+# these calls only for the owner's SSH key whose role is `user` in auth.db,
+# read at the time of the call. A client calls them on demand; they are not
+# part of connecting, subscribing or reconnecting. A kernel without the
+# methods answers Unimplemented, which the client reports as an old kernel.
+# A client that cannot decode a result must treat the assist as unavailable.
+
+enum ConsoleAssistRefusal {
+  # The calling key's role is not `user`.
+  notUserKey @0;
+  # The calling principal does not own the console.
+  notOwner @1;
+  notConfigured @2;
+  noModel @3;
+  # A turn is running in the assist.
+  busy @4;
+  # The proposal belongs to an earlier epoch.
+  stale @5;
+  stopped @6;
+  alreadyDecided @7;
+  notAProposal @8;
+  # The stored proposal no longer matches its digest.
+  digestMismatch @9;
+}
+
+enum ConsoleProposalOutcome {
+  done @0;
+  failed @1;
+  # The run started and its end was not recorded.
+  unknown @2;
+  denied @3;
+}
+
+struct CreateCollaborator {
+  label @0 :Text;
+  template @1 :Text;
+}
+
+# What the model proposed, as checked values. `effect` is the kernel's own
+# description of what an allow does; it is not model text.
+struct ConsoleProposal {
+  askId @0 :Text;
+  epoch @1 :UInt64;
+  # The operation. Exactly one operation field is set; a client that finds
+  # none it knows must treat the proposal as undecodable. A later operation
+  # is a new field.
+  createCollaborator @2 :CreateCollaborator;
+  effect @3 :Text;
+  undoHint @4 :Text;
+}
+
+struct ConsoleProposalResult {
+  askId @0 :Text;
+  outcome @1 :ConsoleProposalOutcome;
+  detail @2 :Text;
+}
+
+struct ConsoleAssistResponding {
+  model @0 :Text;
+  epoch @1 :UInt64;
+}
+
+struct ConsoleAssistState {
+  union {
+    # The assist cannot be used by this caller or is not set up.
+    unavailable @0 :ConsoleAssistRefusal;
+    # Ready; names the model.
+    idle @1 :Text;
+    responding @2 :ConsoleAssistResponding;
+    awaitingDecision @3 :ConsoleProposal;
+    result @4 :ConsoleProposalResult;
+    # Stopped; the epoch the stop ended.
+    stopped @5 :UInt64;
+  }
+}
+
+struct ConsoleAssistSubmitted {
+  assistCtx @0 :Data;
+  epoch @1 :UInt64;
+}
+
+struct ConsoleAssistSubmitResult {
+  union {
+    ok @0 :ConsoleAssistSubmitted;
+    refused @1 :ConsoleAssistRefusal;
+  }
+}
+
+struct ConsoleAssistDecided {
+  askId @0 :Text;
+  allowed @1 :Bool;
+  outcome @2 :ConsoleProposalOutcome;
+  detail @3 :Text;
+  # The context an allowed collaborator proposal made; empty otherwise.
+  createdCtx @4 :Data;
+}
+
+struct ConsoleAssistDecideResult {
+  union {
+    ok @0 :ConsoleAssistDecided;
+    refused @1 :ConsoleAssistRefusal;
+  }
+}
+
+struct ConsoleAssistStopped {
+  epoch @0 :UInt64;
+  abandonedAskIds @1 :List(Text);
+  turnCancelled @2 :Bool;
+}
+
+struct ConsoleAssistStopResult {
+  union {
+    ok @0 :ConsoleAssistStopped;
+    refused @1 :ConsoleAssistRefusal;
+  }
+}
+
 interface Kernel {
-  # Next free ordinal: 118. Ordinals are dense and permanent — never
+  # Next free ordinal: 122. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -2908,4 +3027,21 @@ interface Kernel {
   # never removes the newer attach.
   attachAudioNode @117 (node :Text, instance :Text, commands :AudioNodeCommands)
       -> (info :PeerInfo);
+
+  # ── Console assist ──────────────────────────────────────────────────────
+  # The owner's own calls for their console assist. Each refuses unless the
+  # connection's key has role `user` in auth.db now and the caller owns the
+  # console; see the console assist header above.
+
+  consoleAssistStatus @118 (consoleCtx :Data, trace :TraceContext)
+      -> (state :ConsoleAssistState);
+
+  consoleAssistSubmit @119 (consoleCtx :Data, text :Text, trace :TraceContext)
+      -> (result :ConsoleAssistSubmitResult);
+
+  consoleAssistDecide @120 (askId :Text, allow :Bool, trace :TraceContext)
+      -> (result :ConsoleAssistDecideResult);
+
+  consoleAssistStop @121 (consoleCtx :Data, trace :TraceContext)
+      -> (result :ConsoleAssistStopResult);
 }

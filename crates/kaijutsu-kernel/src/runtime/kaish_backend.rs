@@ -293,8 +293,9 @@ impl KernelBackend for KaijutsuBackend {
                 let entry = self.blocks.get(ctx_id).ok_or_else(|| {
                     BackendError::NotFound(format!("document not found: {}", ctx_id.to_hex()))
                 })?;
-                let blocks: Vec<_> = entry.doc.blocks_ordered().into_iter()
-                    .filter(|b| b.status != Status::Draft).collect();
+                // Held console drifts read as absent, like drafts.
+                drop(entry);
+                let blocks = self.blocks.non_draft_snapshots(ctx_id).map_err(|e| BackendError::Io(e.to_string()))?;
                 let listing: Vec<String> = blocks.iter().map(|b| b.id.to_key()).collect();
                 Ok((listing.join("\n") + "\n").into_bytes())
             }
@@ -320,8 +321,9 @@ impl KernelBackend for KaijutsuBackend {
                 })?;
 
                 // Find the block and get its content
-                let blocks: Vec<_> = entry.doc.blocks_ordered().into_iter()
-                    .filter(|b| b.status != Status::Draft).collect();
+                // Held console drifts read as absent, like drafts.
+                drop(entry);
+                let blocks = self.blocks.non_draft_snapshots(ctx_id).map_err(|e| BackendError::Io(e.to_string()))?;
                 let block = blocks.iter().find(|b| b.id == block_id).ok_or_else(|| {
                     BackendError::NotFound(format!("block not found: {}", block_id.to_key()))
                 })?;
@@ -417,8 +419,9 @@ impl KernelBackend for KaijutsuBackend {
                 let entry = self.blocks.get(ctx_id).ok_or_else(|| {
                     BackendError::NotFound(format!("document not found: {}", ctx_id.to_hex()))
                 })?;
-                let blocks: Vec<_> = entry.doc.blocks_ordered().into_iter()
-                    .filter(|b| b.status != Status::Draft).collect();
+                // Held console drifts read as absent, like drafts.
+                drop(entry);
+                let blocks = self.blocks.non_draft_snapshots(ctx_id).map_err(|e| BackendError::Io(e.to_string()))?;
                 let mut entries: Vec<DirEntry> = blocks
                     .iter()
                     .map(|b| DirEntry::file(b.id.to_key(), b.content.len() as u64))
@@ -456,8 +459,9 @@ impl KernelBackend for KaijutsuBackend {
                 let entry = self.blocks.get(ctx_id).ok_or_else(|| {
                     BackendError::NotFound(format!("document not found: {}", ctx_id.to_hex()))
                 })?;
-                let blocks: Vec<_> = entry.doc.blocks_ordered().into_iter()
-                    .filter(|b| b.status != Status::Draft).collect();
+                // Held console drifts read as absent, like drafts.
+                drop(entry);
+                let blocks = self.blocks.non_draft_snapshots(ctx_id).map_err(|e| BackendError::Io(e.to_string()))?;
                 let block = blocks.iter().find(|b| b.id == block_id).ok_or_else(|| {
                     BackendError::NotFound(format!("block not found: {}", block_id.to_key()))
                 })?;
@@ -553,8 +557,8 @@ impl KernelBackend for KaijutsuBackend {
             PathResolution::Document(ctx_id) => self.blocks.contains(ctx_id),
             PathResolution::DocumentMeta(ctx_id) => self.blocks.contains(ctx_id),
             PathResolution::Block(ctx_id, block_id) => {
-                if let Some(entry) = self.blocks.get(ctx_id) {
-                    entry.doc.blocks_ordered().iter().any(|b| b.id == block_id && b.status != Status::Draft)
+                if self.blocks.contains(ctx_id) {
+                    self.blocks.get_non_draft_snapshot(ctx_id, &block_id).ok().flatten().is_some()
                 } else {
                     false
                 }

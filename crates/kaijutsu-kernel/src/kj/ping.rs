@@ -65,7 +65,9 @@ impl KjDispatcher {
 
         let target = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(&parsed.target), caller, &db) {
+            // Control verb: it reads no content, and an assist context refuses it
+            // itself, so the name resolves without the private-context read gate.
+            match refs::resolve_context_arg_from(Some(&parsed.target), caller.inv.context_id, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
             }
@@ -102,14 +104,14 @@ impl KjDispatcher {
                 Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
             }
-            match db.is_root_console(target).and_then(|root| if root { Ok(true) } else { db.is_console(target) }) {
-                Ok(true) => {
-                    return KjResult::Err(format!(
-                        "kj ping: '{name}' is a console and does not accept pings"
-                    ));
-                }
-                Ok(false) => {}
+            let facts = match db.context_facts(target) {
+                Ok(facts) => facts,
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
+            };
+            if facts.is_root_console || facts.is_console {
+                return KjResult::Err(format!(
+                    "kj ping: '{name}' is a console and does not accept pings"
+                ));
             }
             if let Some(performer) = row.performer {
                 match db.character_accepts_pings(performer) {

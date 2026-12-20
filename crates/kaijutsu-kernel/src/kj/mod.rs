@@ -239,6 +239,19 @@ impl KjCaller {
     }
 }
 
+/// An enrolled agent key's own-seat bootstrap authority, held as of one call
+/// (`KjDispatcher::enrolled_bootstrap`). It is a fact about the caller, never a
+/// loadout: it lends no capability and widens no check but the ones that name it.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrolledBootstrap {
+    /// The agent's own character, which must perform what it makes.
+    pub(crate) agent: PrincipalId,
+    pub(crate) agent_name: String,
+    /// The person whose root console the call is made from.
+    pub(crate) owner: PrincipalId,
+    pub(crate) console: ContextId,
+}
+
 /// Result from any kj subcommand.
 #[derive(Debug, Clone)]
 pub enum KjResult {
@@ -846,6 +859,16 @@ impl KjDispatcher {
                  this verb requires the '{label}' capability"
             )));
         };
+        // The loadout of a context the caller only names is not the caller's
+        // authority: only its performer, or the person who owns it with a
+        // verified user key, may spend it.
+        if !self.holds_context_authority(caller, ctx) {
+            return Err(KjResult::Err(format!(
+                "kj {verb}: denied — context {} is not one this caller performs or owns, so its loadout \
+                 grants this caller nothing; this verb requires the '{label}' capability",
+                ctx.short()
+            )));
+        }
         // Keep DB read error, missing/empty loadout, and missing grant distinct.
         let loaded = self.kernel_db().lock().get_context_binding(ctx);
         match loaded {
@@ -881,6 +904,59 @@ impl KjDispatcher {
                 }
             }
         }
+    }
+
+    /// Whether the caller may spend `ctx`'s loadout: the caller's actor performs
+    /// `ctx`, or `ctx`'s live lineage root is the caller's principal on a
+    /// session whose key is a verified `user` key. A read that fails reads as no.
+    pub(crate) fn holds_context_authority(&self, caller: &KjCaller, ctx: ContextId) -> bool {
+        match self.kernel_db().lock().get_context(ctx) {
+            Ok(Some(row)) if row.performer == Some(caller.inv.actor_id) => return true,
+            Ok(Some(_)) => {}
+            _ => return false,
+        }
+        self.owns_with_user_key(caller, ctx)
+    }
+
+    /// The authority of an agent key an operator enrolled to work for a person,
+    /// to make and end its own seat from that person's root console: nothing
+    /// else, and no loadout, role or operator. `Some` only when the caller is
+    /// an unprivileged live non-root character acting as itself from a root
+    /// console whose live root performer is an owner some key bound to that
+    /// character is enrolled to work for, as of this call. The caller names the
+    /// seat's shape; [`EnrolledBootstrap::shapes`] and the sites that ask
+    /// ([`Self::context_create_expecting`], `context archive`, `session list` and
+    /// `show`) hold it to its own seat.
+    pub(crate) fn enrolled_bootstrap(&self, caller: &KjCaller) -> Option<EnrolledBootstrap> {
+        if caller.privileged || caller.inv.actor_id != caller.inv.principal_id {
+            return None;
+        }
+        let console = caller.inv.context_id?;
+        let (agent_name, owner) = {
+            let db = self.kernel_db().lock();
+            let agent = db.get_character(caller.inv.actor_id).ok().flatten().filter(|row| !row.root && row.retired_at.is_none())?;
+            let owner = db.get_context(console).ok().flatten()?.performer?;
+            let person = db.get_character(owner).ok().flatten().filter(|row| row.root && row.retired_at.is_none())?;
+            (db.root_console(person.principal_id).ok().flatten() == Some(console)).then_some(())?;
+            (agent.name, owner)
+        };
+        self.kernel().agent_enrolled_to(caller.inv.actor_id, owner).then_some(EnrolledBootstrap {
+            agent: caller.inv.actor_id,
+            agent_name,
+            owner,
+            console,
+        })
+    }
+
+    /// Whether `ctx`'s live lineage root is the caller's principal, on a session
+    /// whose key is a verified `user` key now, or the host's own offline `kj`:
+    /// the person's own hands.
+    pub(crate) fn owns_with_user_key(&self, caller: &KjCaller, ctx: ContextId) -> bool {
+        let owned = matches!(
+            self.kernel_db().lock().live_lineage_root(ctx),
+            Ok(Some(root)) if root == caller.inv.principal_id
+        );
+        owned && self.kernel().session_acts_as_owner(caller.inv.session_id)
     }
 
     /// Whether `ctx` has a non-empty binding row (DB fault returns `Err`).
@@ -1730,6 +1806,48 @@ pub(crate) mod test_helpers {
         KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(context_id), kaijutsu_types::SessionId::new()).with_actor(principal_id, Some(test_reviewer_principal())))
     }
 
+    /// A non-privileged caller whose actor performs `context`, so the context's
+    /// loadout is its own to spend. A context with no performer gets a fresh one;
+    /// the caller is that performer, as [`caller_with_context`] makes its
+    /// requester its actor.
+    pub fn performer_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
+        let existing = dispatcher.kernel_db().lock().get_context(context).unwrap().map(|row| row.performer);
+        match existing {
+            Some(Some(performer)) => as_performer(caller_with_context(context), performer),
+            Some(None) => {
+                let performer = PrincipalId::new();
+                perform(dispatcher, context, performer);
+                as_performer(caller_with_context(context), performer)
+            }
+            None => caller_with_context(context),
+        }
+    }
+
+    /// Like [`performer_caller`], with `performer` as the character that performs
+    /// `context`, for tests that need to know the performer's identity.
+    pub fn performer_caller_as(dispatcher: &KjDispatcher, context: ContextId, performer: PrincipalId) -> KjCaller {
+        perform(dispatcher, context, performer);
+        let mut caller = caller_with_context(context);
+        caller.inv.actor_id = performer;
+        caller
+    }
+
+    /// Make `performer` perform `context`, keeping a senpai it was given since it
+    /// was registered: the fixture writes the performance under the registered intent.
+    fn perform(dispatcher: &KjDispatcher, context: ContextId, performer: PrincipalId) {
+        let db = dispatcher.kernel_db().lock();
+        if let Some(senpai) = db.get_context(context).unwrap().and_then(|row| row.senpai_ctx) {
+            db.note_senpai_intent(context, Some(senpai)).unwrap();
+        }
+        db.update_performer(context, Some(performer)).unwrap();
+    }
+
+    fn as_performer(mut caller: KjCaller, performer: PrincipalId) -> KjCaller {
+        caller.inv.principal_id = performer;
+        caller.inv.actor_id = performer;
+        caller
+    }
+
     /// A normal gate caller whose context exists under `amy`'s root context,
     /// so its asks resolve `amy` as reviewer through the walk.
     pub fn registered_caller(dispatcher: &KjDispatcher) -> KjCaller {
@@ -2095,7 +2213,7 @@ mod require_cap_outcome_tests {
             .poison_context_binding_detail_table_for_test()
             .expect("poison the binding detail table");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("authorization unavailable"),
             "a DB read failure should say so: {msg}"
@@ -2121,7 +2239,7 @@ mod require_cap_outcome_tests {
             .delete_context_binding(ctx)
             .expect("delete the binding row");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(msg.contains("no loadout"), "should name the state: {msg}");
         assert!(
             msg.contains("'operator' capability"),
@@ -2152,7 +2270,7 @@ mod require_cap_outcome_tests {
             .upsert_context_binding(ctx, &ContextToolBinding::new())
             .expect("write an empty binding");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("empty loadout") && msg.contains("kj context rebind"),
             "an empty loadout is the same outcome as none: {msg}"
@@ -2173,7 +2291,7 @@ mod require_cap_outcome_tests {
             .upsert_context_binding(ctx, &binding)
             .expect("write a narrow binding");
 
-        let msg = denial(d.require_cap(&caller_with_context(ctx), Capability::Operator, "test"));
+        let msg = denial(d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test"));
         assert!(
             msg.contains("lacks the 'operator' capability"),
             "should still name the missing capability: {msg}"
@@ -2195,7 +2313,7 @@ mod require_cap_outcome_tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("granted"), None, PrincipalId::new());
         assert!(
-            d.require_cap(&caller_with_context(ctx), Capability::Operator, "test")
+            d.require_cap(&performer_caller(&d, ctx), Capability::Operator, "test")
                 .is_ok(),
             "register_context grants operator"
         );
@@ -2436,7 +2554,7 @@ mod house_verb_tests {
     fn caller_bound(d: &KjDispatcher, label: &str, binding: &ContextToolBinding) -> KjCaller {
         let ctx = register_context(d, Some(label), None, PrincipalId::new());
         d.kernel_db().lock().upsert_context_binding(ctx, binding).unwrap();
-        caller_with_context(ctx)
+        performer_caller(d, ctx)
     }
 
     fn house_binding() -> ContextToolBinding {

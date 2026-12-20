@@ -44,6 +44,47 @@ CREATE TABLE IF NOT EXISTS approval_board_posts (
 CREATE INDEX IF NOT EXISTS idx_approval_board_posts_block
     ON approval_board_posts(block_id);
 
+-- A private performer no one can select: it has a characters row (every
+-- performer needs a sheet) and this row, which the name-level character
+-- readers filter on. One per owning person.
+CREATE TABLE IF NOT EXISTS internal_actors (
+    principal_id BLOB NOT NULL PRIMARY KEY REFERENCES characters(principal_id),
+    owner_id     BLOB NOT NULL UNIQUE,
+    kind         TEXT NOT NULL CHECK (kind IN ('console_assist'))
+);
+
+-- A person's assist context: the private child of their root console that the
+-- internal actor performs. `epoch` is bumped by each new assist run, and
+-- `stopped_at` is set while the assist accepts no proposal decision.
+CREATE TABLE IF NOT EXISTS console_assists (
+    assist_ctx  BLOB    NOT NULL PRIMARY KEY REFERENCES contexts(context_id),
+    owner_id    BLOB    NOT NULL UNIQUE,
+    console_ctx BLOB    NOT NULL REFERENCES contexts(context_id),
+    actor_id    BLOB    NOT NULL REFERENCES internal_actors(principal_id),
+    epoch       INTEGER NOT NULL,
+    stopped_at  INTEGER
+);
+
+-- The one typed operation a console assist ask proposes. `payload` is the
+-- canonical JSON that `digest` (sha256, hex) covers and the owner decided on;
+-- the run reads the stored bytes, never a rebuilt value. `run_state` is
+-- `waiting` until an allow, `running` while the operation runs, `done` or
+-- `failed` once it reports, and `unknown` when the process ended after the run
+-- started and before its outcome was recorded. A denied or abandoned
+-- proposal stays `waiting`; the ask's status says why.
+CREATE TABLE IF NOT EXISTS approval_console_proposals (
+    request_id TEXT    NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
+    assist_ctx BLOB    NOT NULL,
+    epoch      INTEGER NOT NULL,
+    op         TEXT    NOT NULL,
+    payload    TEXT    NOT NULL,
+    digest     TEXT    NOT NULL,
+    run_state  TEXT    NOT NULL CHECK (run_state IN ('waiting', 'running', 'done', 'failed', 'unknown')),
+    result     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approval_console_proposals_assist
+    ON approval_console_proposals(assist_ctx);
+
 -- The refused turn a refusal ask is about, recorded with it. An answer lifts
 -- the hold of this turn only.
 CREATE TABLE IF NOT EXISTS approval_refusal_turns (

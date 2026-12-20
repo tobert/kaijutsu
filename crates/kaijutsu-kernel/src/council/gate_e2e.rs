@@ -1244,7 +1244,7 @@ async fn limit_council_to_one(rig: &Rig) {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.inv.context_id.unwrap());
+    let caller = performer_caller(rig, rig.ctx.inv.context_id.unwrap());
     let result = rig.d.dispatch(&argv, &caller).await;
     assert!(result.is_ok(), "kj backend set: {result:?}");
 }
@@ -2037,7 +2037,7 @@ impl Seat {
                 context_id: context, after_block_id: after, content: String::new(),
                 principal_id: amy, continuation_epoch: None, score: None,
             },
-            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
+            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false, human: None,
         }, None, slot).unwrap().await.unwrap().unwrap();
     }
 
@@ -2198,7 +2198,7 @@ async fn kj_interrupt_still_abandons_a_held_ask() {
     assert!(seat.kernel().turn_in_flight(seat.rig.ctx.inv.context_id.unwrap()), "an ask does not stop the seat");
     let other = crate::kj::test_helpers::register_context(&seat.rig.d, Some("interrupter"), None, PrincipalId::new());
     let result = seat.rig.d
-        .dispatch(&["interrupt".into(), seat.rig.ctx.inv.context_id.unwrap().to_string()], &crate::kj::test_helpers::caller_with_context(other))
+        .dispatch(&["interrupt".into(), seat.rig.ctx.inv.context_id.unwrap().to_string()], &crate::kj::test_helpers::performer_caller(&seat.rig.d, other))
         .await;
     assert!(result.is_ok(), "{}", result.message());
     seat.turn_end().await;

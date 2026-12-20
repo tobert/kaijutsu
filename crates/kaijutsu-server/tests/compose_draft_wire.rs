@@ -925,18 +925,21 @@ fn a_chat_submit_with_nobody_above_the_performer_is_refused() {
         let kernel = bind(&client).await;
         let context_id = open_context(&kernel, "draft-self-review").await;
         let performer = seed_turn_identity(&live_kernel, context_id);
+        kernel.edit_input(context_id, 0, "review yourself", 0).await.unwrap();
         {
             let db = live_kernel.kernel_db.lock();
             db.assign_test_review_recasting(context_id, Some(performer), None).unwrap();
             db.note_senpai_intent(context_id, None).unwrap();
         }
-        kernel.edit_input(context_id, 0, "review yourself", 0).await.unwrap();
 
+        // A context with no senpai has no live root above it, so it has no
+        // owner either: the owner gate refuses before the review does, in the
+        // words of a context that is not there.
         let error = kernel.submit_input(context_id, false).await.unwrap_err();
         let kaijutsu_client::RpcError::Refused(refusal) = error else {
             panic!("expected a refusal, not a fault: {error:?}");
         };
-        assert!(refusal.reason.contains("nobody reviews"), "{refusal:?}");
+        assert!(refusal.reason.contains("context not found"), "{refusal:?}");
         assert!(draft(&kernel, context_id).await.is_some(), "refusal preserves the draft");
     });
 }

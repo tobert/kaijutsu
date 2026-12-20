@@ -10,6 +10,7 @@ pub mod config_mounts;
 pub mod constants;
 pub mod context_feed;
 pub mod init;
+mod console_assist_wire;
 mod ledger_wire;
 pub mod migrate_keyring;
 pub mod offline;
@@ -24,7 +25,7 @@ pub mod kaijutsu_capnp {
     include!(concat!(env!("OUT_DIR"), "/kaijutsu_capnp.rs"));
 }
 
-pub use auth_db::{AuthDb, SshKeyRecord};
+pub use auth_db::{AgentEnrollment, AuthDb, EnrollRefusal, EnrollRefusalOrDb, KeyRole, SshKeyRecord};
 pub use kaijutsu_kernel::runtime::docs_filesystem::KaijutsuFilesystem;
 pub use kaijutsu_kernel::runtime::embedded_kaish::EmbeddedKaish;
 pub use kaijutsu_kernel::runtime::kaish_backend::KaijutsuBackend;

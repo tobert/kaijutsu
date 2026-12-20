@@ -64,6 +64,7 @@ mod llm_backends;
 mod hosted_tools;
 mod llm_characters;
 mod approvals;
+mod console_assist;
 mod review;
 mod contexts;
 mod context_ring;
@@ -109,6 +110,7 @@ pub use lineage::ContextEdgeRow;
 pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAliasRow, EmbeddingConfigRow, embedding_refusal};
 pub use llm_characters::{CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};
 pub use approvals::{ApprovalBoardPost, ContinuationOrigin};
+pub use console_assist::{ConsoleAssistRow, ConsoleDecided, ConsoleDecideError, ConsoleProposal, ConsoleRefusal, ProposalOutcome, payload_digest, ProposalRunState, StoppedAssist};
 pub(crate) use approvals::{HeldAskEnd, record_approval_tool_call, record_approval_drift_block, record_approval_board_post, record_approval_refusal_turn};
 pub use review::{ReviewFrom, GovernedAct, Authority, ReviewQuery, EffectiveReviewer};
 pub use contexts::ContextRow;
@@ -391,7 +393,7 @@ fn now_millis() -> i64 {
 }
 
 /// Validate a label: no colons allowed (reserved for tag:prefix syntax).
-fn validate_label(label: &str) -> KernelDbResult<()> {
+pub(crate) fn validate_label(label: &str) -> KernelDbResult<()> {
     if label.contains(':') {
         return Err(KernelDbError::InvalidLabel(format!(
             "label '{}' must not contain ':'",
@@ -612,8 +614,15 @@ impl KernelDb {
                 "the database predates rc directories: start the server once so it migrates, then reseed".into(),
             ));
         }
-        let live = if Self::has_column(&conn, "characters", "retired_at")? { " WHERE retired_at IS NULL" } else { "" };
-        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{live} ORDER BY name"))?;
+        let mut conditions = Vec::new();
+        if Self::has_column(&conn, "characters", "retired_at")? {
+            conditions.push("retired_at IS NULL");
+        }
+        if Self::has_table(&conn, "internal_actors")? {
+            conditions.push("principal_id NOT IN (SELECT principal_id FROM internal_actors)");
+        }
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{filter} ORDER BY name"))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }

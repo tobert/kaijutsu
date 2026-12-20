@@ -1007,7 +1007,7 @@ mod tests {
     /// editor" without any further narrowing.
     async fn uncapable_caller(d: &KjDispatcher) -> (kaijutsu_types::ContextId, KjCaller) {
         let ctx = register_context(d, None, None, kaijutsu_types::PrincipalId::system());
-        let caller = caller_with_context(ctx);
+        let caller = performer_caller(d, ctx);
         (ctx, caller)
     }
 

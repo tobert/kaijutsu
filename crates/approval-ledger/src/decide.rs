@@ -72,6 +72,18 @@ pub fn ensure_not_self_approval(
     Ok(())
 }
 
+/// Record a refused attempt on an ask in `approval_refusals`. Participates in
+/// an existing transaction if open.
+pub fn record_refusal(
+    conn: &Connection,
+    request_id: &str,
+    reason: &str,
+    actor: Option<&[u8]>,
+    actor_context: Option<&[u8]>,
+) -> Result<()> {
+    events::append_refusal(conn, request_id, reason, actor, actor_context)
+}
+
 /// Decide a `pending` or `claimed` ask.
 ///
 /// Late answers on terminal asks append a `late_decision` event and return
@@ -777,6 +789,20 @@ mod tests {
     }
 
     // ── `abandon_unresolved_on_restart` (the cold-start sweep) ──────────────
+
+    /// A console proposal never outlives the process that could run it:
+    /// the sweep abandons a pending one, unlike drift, refusal and board asks.
+    #[test]
+    fn sweep_abandons_a_pending_console_assist_ask() {
+        let conn = open_memory();
+        let mut ask = minimal_ask();
+        ask.origin = crate::types::Origin::ConsoleAssist;
+        let id = create_ask(&conn, &ask).unwrap();
+
+        let count = abandon_unresolved_on_restart(&conn, "kernel restarted").unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(get_approval(&conn, &id).unwrap().unwrap().status, ApprovalStatus::Abandoned);
+    }
 
     /// The core claim: every `pending` row becomes `abandoned`, the
     /// reported count matches, and the reason is readable back.

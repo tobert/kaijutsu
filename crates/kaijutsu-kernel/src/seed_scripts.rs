@@ -111,9 +111,10 @@ pub fn seed_files() -> Vec<(String, &'static str)> {
 }
 
 /// The embedded rc directories that no shipped character is named for:
-/// `lib/` holds shared bodies, root characters (persons) run `person/`, and
-/// MCP bridge sessions run `mcp/`.
-pub const NON_CHARACTER_RC_DIRS: &[&str] = &["lib", "mcp", "person"];
+/// `lib/` holds shared bodies, root characters (persons) run `person/`,
+/// MCP bridge sessions run `mcp/`, and `collaborator/` ships an opt-in rc
+/// directory that bootstrap must not provision as a character.
+pub const NON_CHARACTER_RC_DIRS: &[&str] = &["collaborator", "lib", "mcp", "person"];
 
 /// The characters a kernel ships, sorted: one for each top-level directory
 /// of the embedded rc seed except [`NON_CHARACTER_RC_DIRS`], named for its
@@ -982,6 +983,62 @@ mod tests {
         for name in &shipped {
             assert!(RC_SEED_DIR.get_dir(format!("{name}/create")).is_some(), "{name}/ has a create bundle");
         }
+    }
+
+    /// The collaborator rc directory is seeded and reseedable without becoming
+    /// a shipped character: bootstrap lists characters from
+    /// `shipped_characters`, so exclusion leaves provisioning to an explicit
+    /// opt-in.
+    #[test]
+    fn collaborator_seed_is_available_without_automatic_roster() {
+        let shipped = shipped_characters();
+        assert!(!shipped.contains(&"collaborator"), "collaborator must stay out of the shipped roster: {shipped:?}");
+        assert!(NON_CHARACTER_RC_DIRS.contains(&"collaborator"));
+        let path = "/config/rc/collaborator/create/S10-binding.kai";
+        let body = seed_body(path).expect("collaborator binding seed");
+        assert_eq!(
+            body.lines().collect::<Vec<_>>(),
+            [
+                "set -e",
+                "kj binding allow \"builtin.turn:done\"",
+                "kj tool load 'builtin.turn:done'",
+                "kj binding allow \"facade:edit_input\"",
+                "kj binding allow \"facade:submit_input\"",
+            ],
+            "the binding allows only done and the two person input facades"
+        );
+        assert!(seed_files().iter().any(|(p, _)| p == path));
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let written = ensure_rc_seed_files(dir.path()).expect("fresh seed");
+        assert_eq!(written, seed_files().len(), "fresh seed writes every embedded file");
+        assert_eq!(
+            read(dir.path(), "collaborator/create/S10-binding.kai"),
+            Some(body.to_string())
+        );
+    }
+
+    #[test]
+    fn collaborator_seed_reseeds_but_stays_out_of_the_roster() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        ensure_rc_seed_files(dir.path()).expect("fresh seed");
+        let rel = "collaborator/create/S10-binding.kai";
+        let path = format!("/config/rc/{rel}");
+        let body = seed_body(&path).expect("collaborator binding seed");
+
+        std::fs::remove_file(dir.path().join(rel)).expect("remove seeded binding");
+        let restored = reseed_rc_files(dir.path(), false).expect("reseed after removal");
+        assert_eq!(read(dir.path(), rel), Some(body.to_string()));
+        assert!(restored.written >= 1, "missing seed is installed: {restored:?}");
+
+        std::fs::write(dir.path().join(rel), "set -e\nexit 0\n").expect("diverge locally");
+        let plain = reseed_rc_files(dir.path(), false).expect("reseed plain");
+        assert!(plain.diverged.iter().any(|p| p == rel), "{plain:?}");
+        assert_eq!(read(dir.path(), rel), Some("set -e\nexit 0\n".to_string()));
+        let forced = reseed_rc_files(dir.path(), true).expect("reseed force");
+        assert_eq!(read(dir.path(), rel), Some(body.to_string()));
+        assert!(forced.replaced >= 1, "{forced:?}");
+        assert!(!shipped_characters().contains(&"collaborator"));
     }
 
     #[test]

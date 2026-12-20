@@ -76,6 +76,12 @@ libc = "0.2"
 # is parsed with a second terminal emulator.
 [dev-dependencies]
 kaijutsu-server.workspace = true
+# The console live rehearsal (tests/console_live_rehearsal.rs) runs a real
+# kernel with a scripted model and reads its database and block store; it
+# opens the throwaway kernel.db read-only to list rc runs.
+kaijutsu-kernel = { workspace = true, features = ["test-mock", "test-util"] }
+approval-ledger.workspace = true
+rusqlite.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 tempfile.workspace = true

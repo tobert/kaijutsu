@@ -1065,7 +1065,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(d.kernel().set_beat_ingress(tx), "ingress installs once");
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1091,7 +1091,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1117,7 +1117,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         // No attachment seeded.
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
 
@@ -1138,7 +1138,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(
@@ -1170,7 +1170,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         assert!(d.kernel().set_beat_ingress(tx), "ingress installs once");
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1210,7 +1210,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1266,7 +1266,7 @@ mod tests {
             })
             .unwrap();
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1304,7 +1304,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("Lead Synth"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1338,7 +1338,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, None, None, principal); // no label → no lane
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1363,7 +1363,7 @@ mod tests {
         let principal = PrincipalId::new();
         // Context has no attachment yet; with --track the label isn't consulted.
         let ctx = register_context(&d, None, None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1388,7 +1388,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1454,7 +1454,7 @@ mod tests {
             })
             .unwrap();
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1483,7 +1483,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1510,7 +1510,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1535,7 +1535,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1565,7 +1565,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1589,7 +1589,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1623,7 +1623,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1649,7 +1649,7 @@ mod tests {
     async fn a_rotate_cadence_of_one_is_refused_with_its_consequence() {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("c"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -1680,7 +1680,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
 
@@ -1976,7 +1976,7 @@ mod tests {
     async fn transport_repeat_places_a_requested_repeat_for_the_callers_performer() {
         let d = test_dispatcher().await;
         let (ctx, performer, timeline) = repeat_fixture(&d, "bass", &[crate::mcp::Capability::Drive]);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         for args in [
             vec![s("transport"), s("repeat"), s("--track"), s("band"), s("--at"), s("20")],
             vec![s("transport"), s("repeat"), s("--at"), s("24")],
@@ -2001,7 +2001,7 @@ mod tests {
     async fn transport_repeat_refusals_say_why() {
         let d = test_dispatcher().await;
         let (ctx, _performer, timeline) = repeat_fixture(&d, "bass", &[crate::mcp::Capability::Drive]);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         d.kernel().arm_track_timeline(
             kaijutsu_types::TrackId::new("other").unwrap(),
             kaijutsu_hyoushigi::TickClock::default(),
@@ -2025,13 +2025,13 @@ mod tests {
 
         let (no_drive, _, _) = repeat_fixture(&d, "drums", &[crate::mcp::Capability::Transport]);
         let result = d.dispatch(&[s("transport"), s("repeat"), s("--track"), s("band"), s("--at"), s("20")],
-            &caller_with_context(no_drive)).await;
+            &performer_caller(&d, no_drive)).await;
         assert!(result.message().contains("denied") && result.message().contains("'drive'"), "{}", result.message());
 
         let probe = register_context(&d, Some("probe"), None, PrincipalId::new());
         seed_track_and_attachment(&d, probe, "band", None);
         let result = d.dispatch(&[s("transport"), s("repeat"), s("--track"), s("band"), s("--at"), s("20")],
-            &caller_with_context(probe)).await;
+            &crate::kj::KjCaller { privileged: true, ..caller_with_context(probe) }).await;
         assert!(result.message().contains("has no performer"), "{}", result.message());
 
         assert!(timeline.lock().statuses().is_empty(), "a refusal places nothing");
@@ -2084,7 +2084,7 @@ mod tests {
         // The caller isn't even attached to "bass" — proves delete never
         // consults the caller's own attachment, only the explicit --track.
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(Some("bass~tombstone-1234".to_string())));
@@ -2109,7 +2109,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(Some("bass~tombstone-1752607200000".to_string())));
@@ -2141,7 +2141,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(
@@ -2194,7 +2194,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         // No beat ingress installed → no scheduler wired.
 
         // --track bypasses track resolution so we reach the "no scheduler" check.

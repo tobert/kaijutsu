@@ -482,7 +482,7 @@ impl Classify for PriceArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::{caller_with_context, register_context, test_caller, test_dispatcher};
+    use super::super::test_helpers::{caller_with_context, performer_caller, register_context, test_caller, test_dispatcher};
     use super::*;
     use kaijutsu_types::PrincipalId;
 
@@ -672,7 +672,7 @@ mod tests {
                 binding.grant(cap.clone());
             }
             d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
-            caller_with_context(ctx)
+            performer_caller(&d, ctx)
         };
         let set = argv(&["price", "set", "anthropic/m", "--input", "1", "--output", "1"]);
         let list = argv(&["price", "list"]);

@@ -82,7 +82,7 @@ Tailnet reachability is not an application credential. Every phone gets its own 
 1. On first launch, `kaijutsu-android-core` generates an Ed25519 keypair.
 2. Kotlin encrypts the private key at rest with an Android Keystore key (StrongBox / Titan M2 on Pixel 11 Pro) in app-private storage.
 3. The pairing screen displays the OpenSSH public key (copy / QR) and the single server command to enroll it:
-   `kaijutsu-server add-key --as '<character>' '<pubkey-file>'`
+   `kaijutsu-server add-key '<pubkey-file>' --as '<character>'`; a root character also needs `--role` (see `docs/operating.md`, "Host key administration")
 4. The person enters one tailnet host and port (`2222`). First connect verifies the server host key fingerprint via TOFU into app-private `known_hosts` and displays which device identity is connected.
 
 ## Speech recognition and playback
@@ -110,9 +110,9 @@ Tailnet reachability is not an application credential. Every phone gets its own 
 
 ## Notifications: intentional drift + `kaijutsu-notify` + UnifiedPush
 
-1. **Intentional drift (`kj drift notify`)**: Authorized characters (primarily Astra, governed by `gate.toml`) write a durable `BlockKind::Drift` (`DriftKind::Notification`) into the target context.
-2. **Standalone daemon (`kaijutsu-notify`)**: Lightweight SSH/RPC client subscribing to `ServerEvent::BlockInserted` (`DriftKind::Notification`) and `ActorHandle::ledger()` open asks. Publishes content-free payloads by default to the configured `ntfy` server when a character sends a notification drift, when a ledger ask arrives assigned to the person (`ask.answerable_by(me)`), or when any open ask sits unanswered for >= 2 minutes (`--stale-ask-secs 120`, disable with `0`). Enforces fixed destination outside agent control, coalescing/deduplication, quiet hours, and a kill switch.
-3. **UnifiedPush & In-App Ledger Alerts on Android**: The standard `ntfy` Android app acts as the UnifiedPush distributor (handling self-hosted Tailscale auth, Doze, and battery) for waking the phone when asleep. While Kaijutsu Android is running, `LedgerAlertNotifier` also watches live open asks and posts content-free heads-up notifications (`kaijutsu_ledger_v1`) when an ask arrives for you or sits >= 2 minutes—auto-cancelling the notification once the ask closes anywhere. Tapping any notification deep-links to `kaijutsu://context/<id>` or `kaijutsu://ask/<request_id>`; approvals remain strictly authenticated inside the app.
+1. **Intentional drift (`kj drift notify`)**: Authorized characters (primarily Astra, governed by `gate.toml`) write a durable `BlockKind::Drift` (`DriftKind::Notification`) into the target context. A notification into a console is held for its person like other correspondence: it becomes a ledger ask and is neither visible in the prompt nor delivered to the console before an allow. Allowing it delivers the correspondence; it is not authorization to page.
+2. **Standalone daemon (`kaijutsu-notify`)**: Lightweight SSH/RPC client subscribing to `ServerEvent::BlockInserted` (`DriftKind::Notification`) and `ActorHandle::ledger()` open asks. It drops held (`Pending`) or excluded notification blocks before dedupe or publishing, so a sender cannot page the phone for console-held correspondence and an allow/deny decision never triggers a page. Publishes content-free payloads by default to the configured `ntfy` server when a character sends an eligible (non-held, non-excluded) notification drift, when a ledger ask arrives assigned to the person (`ask.answerable_by(me)`), or when any open ask sits unanswered for >= 2 minutes (`--stale-ask-secs 120`, disable with `0`). Enforces fixed destination outside agent control, coalescing/deduplication, quiet hours, and a kill switch.
+3. **UnifiedPush & In-App Ledger Alerts on Android**: The standard `ntfy` Android app acts as the UnifiedPush distributor (handling self-hosted Tailscale auth, Doze, and battery) for waking the phone when asleep. While Kaijutsu Android is running, `LedgerAlertNotifier` also watches live open asks and posts content-free heads-up notifications (`kaijutsu_ledger_v1`) when an ask arrives for you or sits >= 2 minutes—auto-cancelling the notification once the ask closes anywhere. Tapping any notification deep-links to `kaijutsu://context/<id>` or `kaijutsu://ask/<request_id>`; approvals and held-ledger asks remain authenticated inside the app.
 
 ### UnifiedPush JSON payload (v1 contract — content-free by default)
 
@@ -168,8 +168,8 @@ Secondary surfaces: **Quick `kj` sheet** (`ActorHandle::execute_kj()` + `get_kj_
   - Wire ML Kit GenAI Speech Recognition (`AudioSource.fromMic()`, airplane-mode verified) + local-draft edit protection (piano test)
   - Wire opt-in Android `TextToSpeech` (fresh public replies only, stop-before-mic, route-loss pause, separate from model interrupt)
 - **M3 — Intentional Notify**:
-  - `kj drift notify` (unheld notification drift gated in `gate.toml`)
-  - Standalone `kaijutsu-notify` daemon (`ntfy`, fixed destination, coalescing, quiet hours, disable switch, content-free default)
+  - `kj drift notify` (notification drift gated in `gate.toml`; console-bound notifications are held as ledger asks and never paged by the daemon)
+  - Standalone `kaijutsu-notify` daemon (`ntfy`, fixed destination, coalescing, quiet hours, disable switch, content-free default; drops held/excluded drift blocks)
   - UnifiedPush receiver + deep links in Kaijutsu Android
 - **M4 — Polish & Future Audio**:
   - Boards drill-down, Share Sheet target, Quick `kj` polish, optional expressive audio channel (`AudioSource.fromPfd` + local features) once server retention/erasure is settled

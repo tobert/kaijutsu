@@ -477,3 +477,73 @@ async fn ping_help_text_is_clean() {
     assert!(help.message().contains("Usage: ping <TARGET>"), "{}", help.message());
     assert!(help.message().contains(".senpai"), "{}", help.message());
 }
+
+/// Both console kinds, each performed by a model, plus a sender context.
+fn ping_consoles(d: &crate::kj::KjDispatcher) -> (ContextId, ContextId, ContextId, PrincipalId) {
+    let amy = PrincipalId::new();
+    let model = PrincipalId::new();
+    let sender_id = PrincipalId::new();
+    insert_char(d, amy, "ping-console-amy", true);
+    insert_char(d, model, "ping-console-model", false);
+    insert_char(d, sender_id, "ping-console-sender", false);
+    let root_console = register_live_context(d, "ping-root-console", None, model);
+    let legacy_console = register_live_context(d, "ping-legacy-console", Some(root_console), model);
+    let sender = register_live_context(d, "ping-console-sender-ctx", Some(root_console), sender_id);
+    {
+        let db = d.kernel_db().lock();
+        db.set_character_root_ctx(amy, Some(root_console)).unwrap();
+        db.set_character_console_ctx(amy, Some(legacy_console)).unwrap();
+    }
+    (root_console, legacy_console, sender, sender_id)
+}
+
+/// A ping to either console kind is refused before writing a notice or
+/// offering input to a running turn, so it never wakes the console.
+#[tokio::test]
+async fn ping_refuses_both_console_kinds_without_write_or_wake() {
+    let d = test_dispatcher().await;
+    let (root_console, legacy_console, sender, sender_id) = ping_consoles(&d);
+    let caller = caller_with_context(sender).with_actor(sender_id, None);
+    let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+    for console in [root_console, legacy_console] {
+        let lease = d.kernel().turns().begin(console);
+        d.kernel().turns().open_ingress(console, lease.id(), lease.interrupt());
+        let before = d.block_store().block_snapshots(console).unwrap().len();
+        let res = d.dispatch(&[s("ping"), s(&console.to_hex())], &caller).await;
+        assert!(!res.is_ok(), "console {console:?} must refuse ping: {}", res.message());
+        assert!(res.message().contains("console"), "{}", res.message());
+        assert_eq!(d.block_store().block_snapshots(console).unwrap().len(), before, "no notice written");
+        assert!(d.kernel().turns().close_ingress(console, lease.id()).is_empty(), "no input offered");
+        assert!(requested.try_recv().is_none(), "no turn requested");
+        drop(lease);
+    }
+}
+
+/// The client-driven ack stays a successful no-op before any wake or notice.
+#[tokio::test]
+async fn ping_to_a_client_context_preserves_the_client_driven_ack() {
+    let d = test_dispatcher().await;
+    let sender_id = PrincipalId::new();
+    let performer = PrincipalId::new();
+    insert_char(&d, sender_id, "ping-client-sender", false);
+    insert_char(&d, performer, "ping-client-model", false);
+    let sender = register_live_context(&d, "ping-client-sender-ctx", None, sender_id);
+    let client = register_context(&d, Some("ping-client-ctx"), Some(sender), sender_id);
+    d.kernel_db().lock().write_context_character_client(client, performer, Some(sender)).unwrap();
+    seed_with_block(&d, client, performer);
+    let before = d.block_store().block_snapshots(client).unwrap().len();
+    let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+    let caller = caller_with_context(sender).with_actor(sender_id, None);
+
+    let res = d.dispatch(&[s("ping"), s("ping-client-ctx")], &caller).await;
+    assert!(res.is_ok(), "{}", res.message());
+    match &res {
+        crate::kj::KjResult::Ok { data: Some(data), .. } => {
+            assert_eq!(data["client_driven"], true, "{data}");
+            assert_eq!(data["turn"], "none", "{data}");
+        }
+        other => panic!("expected client-driven ack data, got {other:?}"),
+    }
+    assert_eq!(d.block_store().block_snapshots(client).unwrap().len(), before, "no notice written");
+    assert!(requested.try_recv().is_none(), "no turn requested");
+}

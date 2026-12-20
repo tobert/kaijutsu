@@ -691,7 +691,7 @@ fn denials_for_a_converted_context_name_the_file_and_placement() {
 async fn denials_for_a_converted_context_name_the_file_and_placement_body() {
     let rig = Rig::new(Some(FILE)).await;
     let ctx = rig.create("c1").await;
-    let denied = match rig.d.require_cap(&caller_with_context(ctx), Capability::Operator, "test") {
+    let denied = match rig.d.require_cap(&crate::kj::test_helpers::performer_caller(&rig.d, ctx), Capability::Operator, "test") {
         Err(KjResult::Err(m)) => m,
         other => panic!("{other:?}"),
     };

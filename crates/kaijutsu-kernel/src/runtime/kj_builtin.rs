@@ -874,6 +874,14 @@ mod tests {
         let blocks = shared_block_store(PrincipalId::system());
         let kernel = dispatcher.kernel().clone();
         let _kernel_id = dispatcher.kernel_id();
+        // The shell's performer plays the context it runs in, as a seat does, so
+        // the context's loadout is the shell's own to spend.
+        {
+            let db = dispatcher.kernel_db().lock();
+            if db.get_context(ctx).unwrap().is_some_and(|row| row.performer.is_none()) {
+                db.update_performer(ctx, Some(PrincipalId::system())).unwrap();
+            }
+        }
         let session_id = SessionId::new();
         let session_contexts = session_context_map();
         session_contexts.insert(session_id, ctx);

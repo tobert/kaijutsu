@@ -21,14 +21,15 @@ pub(crate) fn person_refusal(person: &str) -> String {
 /// Refuse, with [`person_refusal`], a model turn in a context a person
 /// performs. A verb that writes before it requests a turn (`kj drive
 /// --prompt`, `kj fork --prompt`) checks this first, so the refusal leaves
-/// nothing behind. A context with no row is the caller's to report.
+/// nothing behind. A console assist context refuses too: no verb has an
+/// assisted submit to offer. A context with no row is the caller's to report.
 pub(crate) fn refuse_a_persons_context(db: &KernelDb, context_id: ContextId) -> Result<(), String> {
     let row = db.get_context(context_id)
         .map_err(|e| format!("Could not read performer assignment: {e}"))?;
     let Some(performer) = row.and_then(|row| row.performer) else { return Ok(()) };
     match db.get_character(performer).map_err(|e| format!("Could not resolve performer: {e}"))? {
         Some(sheet) if sheet.root => Err(person_refusal(&sheet.name)),
-        _ => Ok(()),
+        _ => super::console_assist::assist_refusal(db, context_id, performer, None),
     }
 }
 
@@ -100,7 +101,7 @@ mod tests {
         let lane = crate::kj::test_helpers::register_context(&d, Some("amy-lane"), Some(root), amy);
         d.kernel_db().lock().assign_test_review(lane, Some(amy), None).unwrap();
         for context in [root, lane] {
-            let Err(IdentityError::Refused(message)) = resolve_for_context(d.kernel(), context).await else {
+            let Err(IdentityError::Refused(message)) = resolve_for_context(d.kernel(), context, None).await else {
                 panic!("a person's context must refuse a model turn");
             };
             assert!(message.contains("amy is a person") && message.contains("console"), "{message}");
@@ -162,12 +163,14 @@ fn identity_error_from(error: crate::kernel_db::KernelDbError) -> IdentityError 
 }
 
 /// Resolve the identity a model turn in `context_id` needs: its performer
-/// and the reviewer chained above it. `prompt::submit` runs this before the
+/// and the reviewer chained above it. `human` is the admission of an assisted
+/// submit, the only thing that lets a console assist context run. `prompt::submit` runs this before the
 /// input commits and turn startup runs it again, so a refusal can come
 /// before anything lands.
 pub(crate) async fn resolve_for_context(
     kernel: &Kernel,
     context_id: ContextId,
+    human: Option<&super::console_assist::HumanAdmission>,
 ) -> Result<(TurnIdentity, ResolvedContextReview), IdentityError> {
     let row = kernel.kernel_db().lock().get_context(context_id)
         .map_err(|e| IdentityError::Failed(format!("Could not read performer assignment: {e}")))?
@@ -184,6 +187,8 @@ pub(crate) async fn resolve_for_context(
     if sheet.root {
         return Err(IdentityError::Refused(person_refusal(&sheet.name)));
     }
+    super::console_assist::assist_refusal(&kernel.kernel_db().lock(), context_id, performer, human)
+        .map_err(IdentityError::Refused)?;
     let routed = kernel.kernel_db().lock()
         .route_review(crate::kernel_db::ReviewQuery::ask(context_id, performer))
         .map_err(identity_error_from)?;

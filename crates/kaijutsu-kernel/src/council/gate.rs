@@ -1797,7 +1797,7 @@ pub(crate) fn eligible(spec: &GateSpec) -> bool {
         Origin::Hook => {
             spec.hook_id.as_deref() == Some(crate::mcp::error::GATE_POLICY_SUBJECT) && spec.tool == SHELL
         }
-        Origin::HookResult | Origin::KjVerb | Origin::Drift | Origin::Refusal | Origin::Board => false,
+        Origin::HookResult | Origin::KjVerb | Origin::Drift | Origin::Refusal | Origin::Board | Origin::ConsoleAssist => false,
     }
 }
 

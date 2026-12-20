@@ -6,6 +6,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Release blockers
+
+- **Who may read a CAS object is undecided.** `kj cas ls|info|get` is no longer a quiet read: a caller who does not own or perform the named context is refused like a shell, because stored objects include private media (audio). Until reads have an authority of their own, a bridge or a polling client cannot list or fetch objects from a context it does not hold. Decide the rule (by object, by the block or context that references it, or by owner) before release.
+
+- **A held create's enrollment is checked by agent, not by key.** An approved create resumes after its asker's connection is gone, so the kernel asks `auth.db` whether any key bound to that agent is enrolled to that person (`AuthDb::agent_enrolled_to`), not whether the asking key still is. With two enrolled keys on one agent and person, revoking one does not stop a create the other's ask left held. Record the asking key's fingerprint on the ask to make it exact. `session list` and `session show` narrow to an agent's own bindings only for an enrolled key in the person's console; an agent in its own seat still reads every binding.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and

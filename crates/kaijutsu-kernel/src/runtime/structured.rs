@@ -57,6 +57,26 @@ pub async fn execute_kj(
     }
 }
 
+/// Answer `kj help` or `kj <verb> --help` (see [`crate::kj::effect::is_help_request`]):
+/// the text only. A verb's help is rendered from the parser alone, so no handler
+/// is reachable; the dispatcher's own `help` is the unfiltered text, asked of no
+/// context. It consults no loadout and no capability, raises no approval ask,
+/// writes no receipt and starts no task, whatever context the caller names.
+pub async fn help_kj(kernel: &Arc<Kernel>, argv: &[String]) -> Result<ExecutedKj, String> {
+    let text = match crate::kj::effect::render_help(argv) {
+        Some(text) => text,
+        None if crate::kj::effect::is_help_request(argv) => {
+            let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("kj dispatcher is not registered")?;
+            let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(
+                kaijutsu_types::PrincipalId::system(), None, kaijutsu_types::SessionId::new(),
+            ));
+            dispatcher.dispatch(&["help".to_string()], &caller).await.message().to_string()
+        }
+        None => return Err("not a help request".into()),
+    };
+    Ok(ExecutedKj { exit_code: 0, stdout: text, stderr: String::new(), command_block_id: None, latch: None, data: None })
+}
+
 async fn run_kj(
     kernel: &Arc<Kernel>, admission: super::admission::ContextAdmission, identity: ShellIdentity, argv: &[String], quiet: bool,
     notices: tokio::sync::mpsc::UnboundedSender<Refusal>, stop: CancellationToken,
@@ -161,6 +181,7 @@ mod tests {
         kernel.vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\n").await.unwrap();
         let requester = crate::kj::test_helpers::root_character(&dispatcher);
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured-lifetime"), None, requester);
+        dispatcher.kernel_db().lock().update_performer(context, Some(requester)).unwrap();
         kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
         (dispatcher, ShellIdentity { requester, performer: requester, reviewer: None,
             context, session: kaijutsu_types::SessionId::new() })
@@ -295,6 +316,7 @@ mod tests {
         let requester = PrincipalId::new();
         let performer = PrincipalId::new();
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured"), None, requester);
+        dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
         kernel.blocks().create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
         let content = "literal $(echo unexpected); $HOME `echo unexpected` \"quotes\" \\ end";
         let argv: Vec<String> = ["block", "create", "--role", "user", "--kind", "text", "--content", content]

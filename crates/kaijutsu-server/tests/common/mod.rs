@@ -372,6 +372,9 @@ pub async fn start_state_dir_server(state_dir: std::path::PathBuf) -> StateDirSe
             Some("state dir root"),
         )
         .expect("init root character for state dir");
+        // Typing into a context requires a `user` key; `init_root` leaves it `unknown`.
+        let fingerprint = root_key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        assert!(auth_db.set_key_role(&fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap());
         SshServerConfig::seed_ephemeral_performer(&kernel_db);
     }
     register_root_key(addr, Arc::new(root_key));
@@ -624,4 +627,75 @@ pub async fn context_verb(kernel: &KernelHandle, verb: &str, context: kaijutsu_t
     argv.extend(args.iter().map(|arg| arg.to_string()));
     let result = kernel.execute_kj_quiet(root.context_id, &argv).await.expect("executeKj");
     assert_eq!(result.exit_code, 0, "kj {}: {}", argv.join(" "), result.stderr);
+}
+
+/// The caller a fixture seeds state as: `principal`, in the kernel's only
+/// root console, the way its own `kj` run from there would be seen.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+fn seeding_caller(server: &kaijutsu_server::SharedKernel, principal: kaijutsu_types::PrincipalId) -> kaijutsu_kernel::kj::KjCaller {
+    let root = {
+        let db = server.kernel_db.lock();
+        let mut roots = db.list_characters(false).unwrap().into_iter().filter(|c| c.root).filter_map(|c| c.root_ctx);
+        let only = roots.next().expect("the kernel has a root console");
+        assert!(roots.next().is_none(), "seeding needs exactly one root console");
+        only
+    };
+    // The fixture is the host: it spends the root console's loadout, which no
+    // connection holds by naming it.
+    kaijutsu_kernel::kj::KjCaller {
+        privileged: true,
+        ..kaijutsu_kernel::kj::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
+            principal, Some(root), kaijutsu_types::SessionId::new(),
+        ))
+    }
+}
+
+/// Make a context performed by [`PERFORMER`] as `creator`, from the root
+/// console, without a connection. A fixture's agent key holds no user key,
+/// so executeKj would refuse it the console; the fixture is the host here.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub async fn seed_context(server: &kaijutsu_server::SharedKernel, creator: kaijutsu_types::PrincipalId, label: &str) -> Result<ContextId, String> {
+    seed_context_as(server, creator, label, PERFORMER).await
+}
+
+/// [`seed_context`] performed by `character`.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub async fn seed_context_as(server: &kaijutsu_server::SharedKernel, creator: kaijutsu_types::PrincipalId, label: &str, character: &str) -> Result<ContextId, String> {
+    let caller = seeding_caller(server, creator);
+    let argv = kaijutsu_client::context_create_argv(label, character, None);
+    let result = server.kj_dispatcher.dispatch(&argv, &caller).await;
+    match result {
+        kaijutsu_kernel::kj::KjResult::Ok { data: Some(data), .. } => data.get("context_id").and_then(|v| v.as_str())
+            .and_then(|s| ContextId::parse(s).ok()).ok_or_else(|| format!("no context id in {data}")),
+        other => Err(other.message().to_string()),
+    }
+}
+
+/// Grant `capability` on `context` as the host, from the root console.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub async fn seed_grant(server: &kaijutsu_server::SharedKernel, context: ContextId, capability: &str) {
+    assert_ne!(capability, "exec", "use with_host_exec for subprocess tests");
+    let caller = seeding_caller(server, kaijutsu_types::PrincipalId::system());
+    let argv = ["binding".to_string(), "allow".into(), capability.into(), context.to_string()];
+    let result = server.kj_dispatcher.dispatch(&argv, &caller).await;
+    assert!(result.is_ok(), "{}", result.message());
+}
+
+/// [`seed_context`] performed by the character [`rc_performer`] names for `dir`,
+/// made as the host when it does not exist yet.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub async fn seed_context_with_rc_dir(server: &kaijutsu_server::SharedKernel, creator: kaijutsu_types::PrincipalId, label: &str, dir: &str) -> Result<ContextId, String> {
+    let name = if dir == "banto" {
+        PERFORMER.to_string()
+    } else {
+        let name = format!("rc-{dir}");
+        if server.kernel_db.lock().get_character_by_name(&name).map_err(|e| e.to_string())?.is_none() {
+            let caller = seeding_caller(server, kaijutsu_types::PrincipalId::system());
+            let argv = ["character", "create", &name, "--rc", dir].map(String::from).to_vec();
+            let made = server.kj_dispatcher.dispatch(&argv, &caller).await;
+            if !made.is_ok() { return Err(made.message().to_string()); }
+        }
+        name
+    };
+    seed_context_as(server, creator, label, &name).await
 }

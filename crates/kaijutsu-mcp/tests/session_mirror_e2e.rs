@@ -533,10 +533,10 @@ fn an_immediate_drift_into_the_session_reaches_the_next_hook_reply_once() {
         assert_mirrored(&listener.handle_event(prompt(SID, "listening")).await);
         let session = remote(&mcp).bound("claude-code", SID).await.unwrap();
 
-        let contexts = remote(&mcp).actor.list_contexts().await.unwrap();
+        let owner = as_owner().await;
+        let contexts = owner.list_contexts().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &contexts).unwrap();
-        let pushed = remote(&mcp)
-            .actor
+        let pushed = owner
             .execute_kj_quiet(root.context_id, ["drift", "push", &session.label, "look at the beat"].map(String::from).to_vec())
             .await
             .unwrap();
@@ -559,14 +559,16 @@ fn an_immediate_drift_into_the_session_reaches_the_next_hook_reply_once() {
 
 /// `kj drift push <label> <text>` from the root context; `--stage` queues it.
 async fn push_drift(mcp: &kaijutsu_mcp::KaijutsuMcp, label: &str, text: &str, stage: bool) {
-    let contexts = remote(mcp).actor.list_contexts().await.unwrap();
+    let _ = mcp;
+    let owner = as_owner().await;
+    let contexts = owner.list_contexts().await.unwrap();
     let root = kaijutsu_client::choose_parent(None, &contexts).unwrap();
     let mut args = vec!["drift".to_string(), "push".to_string()];
     if stage {
         args.push("--stage".to_string());
     }
     args.extend([label.to_string(), text.to_string()]);
-    let pushed = remote(mcp).actor.execute_kj_quiet(root.context_id, args).await.unwrap();
+    let pushed = owner.execute_kj_quiet(root.context_id, args).await.unwrap();
     assert_eq!(pushed.exit_code, 0, "drift push: {} {}", pushed.stdout, pushed.stderr);
 }
 

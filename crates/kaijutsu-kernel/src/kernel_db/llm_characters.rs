@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Names starting with this prefix are reserved for internal actors
+/// (`console_assist`); `insert_character` refuses them.
+pub(super) const INTERNAL_ACTOR_PREFIX: &str = "assist.";
+
 /// A character's sheet — the persistent someone `name` resolves to. The
 /// principal is the character's key (`docs/character.md`, "Character =
 /// principal + sheet"): no distinct id type, `principal_id` is immutable,
@@ -360,6 +364,18 @@ impl KernelDb {
     /// and returns that row unchanged rather than calling this twice; this
     /// method itself does not dedupe.
     pub fn insert_character(&self, row: &CharacterRow) -> KernelDbResult<()> {
+        if row.name.starts_with(INTERNAL_ACTOR_PREFIX) {
+            return Err(KernelDbError::Validation(format!(
+                "character name '{}' is reserved: names starting with '{INTERNAL_ACTOR_PREFIX}' belong to internal actors",
+                row.name
+            )));
+        }
+        self.insert_character_row(row)
+    }
+
+    /// The insert both `insert_character` and `ensure_internal_actor` use;
+    /// only the latter may name a reserved internal actor.
+    pub(super) fn insert_character_row(&self, row: &CharacterRow) -> KernelDbResult<()> {
         validate_label(&row.name)?;
         self.conn
             .execute(
@@ -384,11 +400,14 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Fetch a character by its kernel-owned name.
+    /// Fetch a character by its kernel-owned name. An internal actor has a
+    /// name but is not selectable, so it is never found here; it is found by
+    /// id through [`Self::get_character`].
     pub fn get_character_by_name(&self, name: &str) -> KernelDbResult<Option<CharacterRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx
-             FROM characters WHERE name = ?1",
+             FROM characters WHERE name = ?1
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors)",
         )?;
         Ok(stmt.query_row(params![name], row_to_character_row).optional()?)
     }
@@ -406,16 +425,18 @@ impl KernelDb {
             .optional()?)
     }
 
-    /// Every character, ordered by name. `include_retired` controls whether
+    /// Every selectable character, ordered by name; internal actors are not
+    /// listed. `include_retired` controls whether
     /// a retired row is included — `kj character list` wants only the live
     /// ones by default.
     pub fn list_characters(&self, include_retired: bool) -> KernelDbResult<Vec<CharacterRow>> {
         let sql = if include_retired {
             "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx \
-             FROM characters ORDER BY name"
+             FROM characters WHERE principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name"
         } else {
             "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx \
-             FROM characters WHERE retired_at IS NULL ORDER BY name"
+             FROM characters WHERE retired_at IS NULL
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], row_to_character_row)?;
@@ -564,7 +585,8 @@ impl KernelDb {
     /// Names of live characters whose default guardian is `guardian_id`.
     pub fn list_characters_using_guardian(&self, guardian_id: PrincipalId) -> KernelDbResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT name FROM characters WHERE guardian_id = ?1 AND retired_at IS NULL ORDER BY name",
+            "SELECT name FROM characters WHERE guardian_id = ?1 AND retired_at IS NULL
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name",
         )?;
         let rows = stmt
             .query_map(params![blob_param(guardian_id.as_bytes())], |r| r.get::<_, String>(0))?

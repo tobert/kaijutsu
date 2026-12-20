@@ -136,7 +136,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let lease = d.kernel().turns().begin(target);
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d.dispatch(&[s("interrupt"), s("target")], &c).await;
         assert!(result.is_ok(), "interrupt failed: {}", result.message());
         assert!(result.message().contains("soft"), "{}", result.message());
@@ -159,7 +159,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let lease = d.kernel().turns().begin(target);
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d
             .dispatch(&[s("interrupt"), s("target"), s("--immediate")], &c)
             .await;
@@ -184,7 +184,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let _lease = d.kernel().turns().begin(target);
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d
             .dispatch(&[s("interrupt"), s("target"), s("--immediate")], &c)
             .await;
@@ -204,7 +204,7 @@ mod tests {
         let here = register_context(&d, Some("here"), None, principal);
         let _idle = register_context(&d, Some("idle"), None, principal);
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d.dispatch(&[s("interrupt"), s("idle")], &c).await;
         assert!(!result.is_ok(), "interrupting an idle context with no continuation must error");
         assert!(
@@ -223,7 +223,7 @@ mod tests {
         let now = kaijutsu_types::now_millis() as i64;
         d.kernel().kernel_db().lock().begin_continuation(target, now).unwrap();
 
-        let c = caller_with_context(here);
+        let c = performer_caller(&d, here);
         let result = d.dispatch(&[s("interrupt"), s("target")], &c).await;
         assert!(result.is_ok(), "closing an open continuation on an idle context must not error: {}", result.message());
         assert!(result.message().contains("continuation"), "{}", result.message());
@@ -269,7 +269,7 @@ mod tests {
         binding.grant(crate::mcp::Capability::House);
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("interrupt"), s("target")], &c).await;
         assert!(!result.is_ok(), "interrupt without the `drive` cap must be denied");
         assert!(
@@ -307,7 +307,7 @@ mod tests {
         binding.grant(Capability::Drive);
         binding.grant(Capability::Senpai);
         d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
-        let c = caller_with_context(lead);
+        let c = performer_caller(&d, lead);
 
         let result = d.dispatch(&[s("interrupt"), s("other")], &c).await;
         assert!(!result.is_ok(), "an unrelated context is out of scope");
@@ -343,7 +343,7 @@ mod tests {
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::Drive);
         d.kernel_db().lock().upsert_context_binding(me, &binding).unwrap();
-        let c = caller_with_context(me);
+        let c = performer_caller(&d, me);
         for reachable in ["me", "lead"] {
             let result = d.dispatch(&[s("interrupt"), s(reachable)], &c).await;
             assert!(result.is_ok(), "{reachable}: {}", result.message());

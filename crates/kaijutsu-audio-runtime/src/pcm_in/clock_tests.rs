@@ -1100,6 +1100,26 @@ fn capture_after_callback_is_counted_as_loss() {
     }
 }
 
+/// The first receipt is late: the anchor carries the stall, and the trigger
+/// estimate drops by it two blocks later. That is not a backward step.
+#[test]
+#[ignore = "red: first-receipt stall splits coverage; fix pending clock-contract decision"]
+fn a_late_first_receipt_does_not_split_coverage_at_stream_start() {
+    // Coverage splits from 5 ms up (MAX_CAPTURE_TIME_SKEW); 1-3 ms only
+    // mistimes the commit, which is the same late anchor but not a split.
+    for stall_ms in [10, 20] {
+        for scenario in [
+            Scenario::new(0.0, 0.0, Duration::from_secs(5)),
+            Scenario::new(0.0, 0.0, Duration::from_secs(5)).bluebox(),
+        ] {
+            assert_clean(
+                scenario.with_step(Duration::ZERO, StepKind::Stall(Duration::from_millis(stall_ms))),
+                &[coverage_violations, commit_violations, map_violations],
+            );
+        }
+    }
+}
+
 // Rate model: a lower-envelope affine fit per watch, bounded to +-200 ppm.
 // A late block is quarantined until the next block resolves it.
 

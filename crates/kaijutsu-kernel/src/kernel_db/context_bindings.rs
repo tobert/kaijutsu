@@ -186,7 +186,8 @@ impl KernelDb {
     }
 
     /// `binding` bounded by the context's current authority ceiling and
-    /// recorded revocations, if its character is converted. Existing checks on
+    /// recorded revocations, if its character is converted. A context an
+    /// internal actor performs is bounded to the console assist instance. Existing checks on
     /// `binding` are replaced. A revocation that cannot be read is an error:
     /// dropping it would lift a restriction. A context no file bounds keeps
     /// its stored grants as they are, whatever revocation rows it has.
@@ -194,6 +195,15 @@ impl KernelDb {
         binding.ceiling = None;
         binding.revoked.clear();
         binding.scope = None;
+        // A context an internal actor performs is bounded to its one
+        // instance whatever its stored rows or a character file say, so
+        // `kj binding allow` by a person cannot widen it.
+        if self.context_performed_by_internal_actor(context_id)? {
+            return Ok(binding
+                .with_ceiling(crate::runtime::console_assist::assist_binding())
+                .with_revocations(self.binding_revocations(context_id)?)
+                .with_scope(context_id));
+        }
         match self.authority.as_ref().and_then(|a| a.ceiling_for(self, context_id)) {
             Some(ceiling) => Ok(binding.with_ceiling(ceiling).with_revocations(self.binding_revocations(context_id)?).with_scope(context_id)),
             None => Ok(binding),

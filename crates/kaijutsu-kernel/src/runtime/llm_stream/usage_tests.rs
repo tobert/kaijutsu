@@ -186,6 +186,7 @@ pub(super) async fn drive_turn_seeded(
         turn_lease,
         TurnOrigin::Autonomous,
         None,
+        false,
     )
     .await;
 

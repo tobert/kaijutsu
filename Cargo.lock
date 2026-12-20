@@ -7080,6 +7080,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-launcher"
+version = "0.1.0"
+
+[[package]]
 name = "kaijutsu-mcp"
 version = "0.1.0"
 dependencies = [
@@ -7222,6 +7226,7 @@ name = "kaijutsu-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "approval-ledger",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -7232,6 +7237,7 @@ dependencies = [
  "kaijutsu-client",
  "kaijutsu-diff",
  "kaijutsu-editor",
+ "kaijutsu-kernel",
  "kaijutsu-present",
  "kaijutsu-server",
  "kaijutsu-telemetry",
@@ -7243,6 +7249,7 @@ dependencies = [
  "rand 0.10.4",
  "ratatui",
  "resvg",
+ "rusqlite",
  "russh",
  "serde",
  "serde_json",

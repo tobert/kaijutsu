@@ -144,17 +144,20 @@ struct TwoConnections {
 async fn two_connections(mock_llm: bool) -> TwoConnections {
     let tmp = tempfile::tempdir().unwrap();
     let auth_db_path = tmp.path().join("auth.db");
-    let a_principal = PrincipalId::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = SshServerConfig::ephemeral(addr.port());
+    // A is the owner: its `user` key is bound to the root person, who tops the
+    // senpai chain of every context here, so A may type into them. B is another
+    // principal, which may not.
+    let a_principal = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
+        .unwrap().get_character_by_name(SshServerConfig::EPHEMERAL_ROOT).unwrap().expect("the ephemeral root").principal_id;
     let b_principal = PrincipalId::new();
     let a_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let b_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let auth_db = AuthDb::open(&auth_db_path).unwrap();
-    auth_db.add_key(a_principal, a_key.public_key(), Some("conn-a")).unwrap();
+    auth_db.add_key_with_role(a_principal, a_key.public_key(), Some("conn-a"), kaijutsu_server::auth_db::KeyRole::User).unwrap();
     auth_db.add_key(b_principal, b_key.public_key(), Some("conn-b")).unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut config = SshServerConfig::ephemeral(addr.port());
     common::allow_in_shipped_gate(&config, &["kj context create"]); // model credentials create their own contexts in setup
     config.auth_db_path = Some(auth_db_path);
     if mock_llm && let Some(ref data_dir) = config.data_dir {
@@ -168,12 +171,10 @@ async fn two_connections(mock_llm: bool) -> TwoConnections {
             .unwrap();
     });
     let server = kernel_rx.await.unwrap();
-    // Each connection is a live character: `kj context create` needs one.
+    // B is a live character; A is the root person.
     {
         let db = server.kernel_db.lock();
-        for (principal, name) in [(a_principal, "conn-a"), (b_principal, "conn-b")] {
-            db.insert_character(&character(principal, name)).unwrap();
-        }
+        db.insert_character(&character(b_principal, "conn-b")).unwrap();
     }
 
     let a_client = connect_with_key(addr, a_key, "conn-a").await;
@@ -226,19 +227,12 @@ fn the_draft_belongs_to_the_connection_not_the_request() {
             "B's getInputState must show B's own draft, not A's text"
         );
 
-        conns.b.edit_input(ctx, 0, "B's text", 0).await.unwrap();
-        let b_result = conns.b.submit_input(ctx, false).await.unwrap();
-
+        // B is another principal: it may not type into A's context, and what it
+        // tried leaves nothing behind.
+        assert!(conns.b.edit_input(ctx, 0, "B's text", 0).await.is_err(), "B's edit must be refused");
+        assert!(conns.b.submit_input(ctx, false).await.is_err(), "B's submit must be refused");
         let all = blocks(&conns.a, ctx).await;
-        let b_submitted = all
-            .iter()
-            .find(|b| b.id == b_result.block_id)
-            .expect("B's submitted block exists");
-        assert_eq!(b_submitted.content, "B's text");
-        assert_eq!(
-            b_submitted.id.principal_id, conns.b_principal,
-            "the submitted block is authored by B's connection, not A's"
-        );
+        assert!(all.iter().all(|b| b.content != "B's text"), "a refused edit left B's text behind");
 
         let a_draft = all
             .iter()
@@ -571,13 +565,15 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
         let (worker_kj, _) = worker_client.bind_kernel().await.unwrap();
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
 
-        let worker_ctx = create_context(&worker_kj, "coder-cannot-answer-worker").await.unwrap();
-        let coder_ctx = create_context(&coder_kj, "coder-cannot-answer-coder").await.unwrap();
+        let worker_ctx = common::seed_context(&server, worker_principal, "coder-cannot-answer-worker").await.unwrap();
+        let coder_ctx = common::seed_context(&server, coder_principal, "coder-cannot-answer-coder").await.unwrap();
         server
             .kernel_db
             .lock()
             .assign_test_review_recasting(worker_ctx, Some(worker_principal), Some(amy_principal))
             .unwrap();
+        // The coder runs its shell in the context it performs.
+        server.kernel_db.lock().assign_test_review_recasting(coder_ctx, Some(coder_principal), None).unwrap();
         worker_kj.join_context(worker_ctx, "worker").await.unwrap();
         coder_kj.join_context(coder_ctx, "coder").await.unwrap();
 

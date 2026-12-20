@@ -49,6 +49,11 @@ impl ContextConfigArgs {
     pub(crate) fn with_cwd(cwd: Option<String>) -> Self {
         Self { cwd, ..Self::default() }
     }
+
+    /// Whether nothing but the working directory is set.
+    fn sets_only_cwd(&self) -> bool {
+        self.system_prompt.is_none() && self.env.is_empty() && self.guardian.is_none()
+    }
 }
 
 impl From<ContextConfigArgs> for ContextConfig {
@@ -751,7 +756,12 @@ impl KjDispatcher {
                     Ok(human) => human,
                     Err(e) => return KjResult::Err(format!("kj context: {e}")),
                 };
-            if !senpai_allowed && !human {
+            // An enrolled agent key may create a context performed by its own
+            // character from the person's root console; `context_create` then
+            // holds the create to that key's own seat.
+            let own_seat = matches!(&parsed.command, ContextCommand::Create { character, .. }
+                if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
+            if !senpai_allowed && !human && !own_seat {
                 return denied;
             }
         }
@@ -1206,6 +1216,28 @@ impl KjDispatcher {
         client_session: Option<&ClientSession>,
         caller: &KjCaller,
     ) -> KjResult {
+        self.context_create_expecting(label, parent, senpai, character, cwd_optional, config, client_session, caller, None).await
+    }
+
+    /// [`Self::context_create`] for a template someone reviewed. With
+    /// `expect`, the create refuses before any write when the character no
+    /// longer resolves to the reviewed performer and rc directory, and the rc
+    /// create lifecycle runs no script unless the scripts it loads are the
+    /// reviewed ones (`rc::ExpectedCreate`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn context_create_expecting(
+        &self,
+        label: Option<&str>,
+        parent: Option<&str>,
+        senpai: Option<&str>,
+        character: &str,
+        cwd_optional: bool,
+        config: ContextConfigArgs,
+        client_session: Option<&ClientSession>,
+        caller: &KjCaller,
+        expect: Option<&crate::rc::ExpectedCreate>,
+    ) -> KjResult {
+        let cwd_only = config.sets_only_cwd();
         let mut cfg: ContextConfig = config.into();
         let label_named = label.is_some();
 
@@ -1252,18 +1284,33 @@ impl KjDispatcher {
                 Ok(dir) => dir,
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             };
+            if let Some(expected) = expect
+                && (sheet.principal_id != expected.performer || rc_dir != expected.rc_dir)
+            {
+                return KjResult::Err(format!(
+                    "kj context create: {}: '{character}' is no longer the reviewed character or rc directory; nothing was created",
+                    crate::rc::STALE_TEMPLATE
+                ));
+            }
             (sheet.principal_id, label, rc_dir)
         };
         // Without operator, supervisors create only kohai. Live root
         // characters and the rc lifecycle retain full scope.
+        // An enrolled agent key that lacks it makes only its own seat, whatever
+        // character it runs; the shape is checked once the parent and senpai are known.
+        let mut own_seat_only = None;
         if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() {
             match self.caller_is_live_root(caller) {
                 Ok(true) => {}
-                Ok(false) if rc_dir == "kohai" => {}
-                Ok(false) => return KjResult::Err(format!(
-                    "kj context create: a seat without `operator` creates only kohai (a character whose rc \
-                     directory is `kohai`); '{character}' runs `{rc_dir}`"
-                )),
+                Ok(false) => {
+                    own_seat_only = self.enrolled_bootstrap(caller);
+                    if own_seat_only.is_none() && rc_dir != "kohai" {
+                        return KjResult::Err(format!(
+                            "kj context create: a seat without `operator` creates only kohai (a character whose rc \
+                             directory is `kohai`); '{character}' runs `{rc_dir}`"
+                        ));
+                    }
+                }
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             }
         }
@@ -1330,6 +1377,18 @@ impl KjDispatcher {
             }
             context
         };
+
+        if let Some(bootstrap) = &own_seat_only {
+            let hub = super::session::live_hub_of_console(&self.kernel_db().lock(), bootstrap.console);
+            let placed_under_console = parent_id == Some(bootstrap.console) || matches!((&hub, parent_id), (Ok(Some(hub)), Some(parent)) if *hub == parent);
+            if performer != bootstrap.agent || !cwd_only || senpai.is_some() || senpai_ctx != bootstrap.console || !placed_under_console {
+                return KjResult::Err(format!(
+                    "kj context create: an enrolled agent key makes only its own seat: performed by {}, under the \
+                     console it works from, answering to it, with no setting but --cwd",
+                    bootstrap.agent_name
+                ));
+            }
+        }
 
         // The rc lifecycle runs the performer's directory,
         // /config/rc/<rc_dir>/<verb>/. The rest of the config is applied
@@ -1514,13 +1573,14 @@ impl KjDispatcher {
         // failures retain their Error blocks. Lifecycle bookkeeping faults
         // report the committed state; retained settlement retries without
         // running source. Rebind only repairs a missing loadout.
-        let lifecycle = crate::rc::run(
+        let lifecycle = crate::rc::run_expecting(
             self,
             crate::rc::RcInvocation {
                 parent: parent_id,
                 ..crate::rc::RcInvocation::new("create", &admission, &caller.cancel)
             },
             caller,
+            expect,
         )
             .await;
 
@@ -2126,8 +2186,10 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
         };
         if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
-            match self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id) {
+            let direct_kohai = self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id);
+            match direct_kohai {
                 Ok(true) => {}
+                Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
                 Ok(false) => return denied,
                 Err(e) => return KjResult::Err(format!("kj context archive: could not check the senpai edge: {e}")),
             }
@@ -2283,6 +2345,17 @@ impl KjDispatcher {
     }
 
 
+    /// Whether `target` is the own seat of the enrolled agent key making this
+    /// call: live, performed by its character, under its owner, and not the
+    /// console it works from.
+    fn is_enrolled_own_seat(&self, caller: &KjCaller, target: ContextId) -> bool {
+        let Some(bootstrap) = self.enrolled_bootstrap(caller) else { return false };
+        let db = self.kernel_db().lock();
+        let seat = matches!(db.get_context(target), Ok(Some(row)) if !row.is_archived() && row.performer == Some(bootstrap.agent));
+        seat && target != bootstrap.console
+            && matches!(db.live_lineage_root(target), Ok(Some(root)) if root == bootstrap.owner)
+    }
+
     /// Whether the caller's actor is a live root character: a person's
     /// hands, which carry root privilege into any context.
     fn caller_is_live_root(&self, caller: &KjCaller) -> Result<bool, String> {
@@ -2353,7 +2426,7 @@ impl KjDispatcher {
             if let Some(what) = &what {
                 return refuse(format!("{what}, and only the console or a person may {verb} it"));
             }
-            if caller.inv.context_id == Some(target_id) || row.performer == Some(caller.inv.actor_id) {
+            if row.performer == Some(caller.inv.actor_id) {
                 return refuse(format!(
                     "{name} is this context or one its performer plays, and no performer may {verb} its own context. \
                      To have it done, ask the console: `kj drift push console '<request>'`"
@@ -3221,7 +3294,9 @@ pub(crate) mod tests {
                 [amy.as_bytes().as_slice()],
             ).unwrap();
         }
-        let lead_caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new()));
+        // The test is the egress authority a senpai holder has, not a loadout: the
+        // holder performs nothing here, so the control plane runs the verb for it.
+        let lead_caller = crate::kj::KjCaller { privileged: true, ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new())) };
         let assign = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &lead_caller).await;
         assert!(assign.is_ok(), "{}", assign.message());
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
@@ -4705,7 +4780,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d
             .dispatch(&[s("context"), s("hydrate"), s("--window"), s("5")], &c)
@@ -4730,7 +4805,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("hydra2"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let r = d.dispatch(&[s("context"), s("hydrate")], &c).await;
         assert!(!r.is_ok(), "bare hydrate must error (no --window, no --clear)");
         assert!(r.message().contains("--window"), "got: {}", r.message());
@@ -4760,7 +4835,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d
             .dispatch(&[s("context"), s("hydrate"), s("--window"), s("0")], &c)
@@ -4797,7 +4872,7 @@ pub(crate) mod tests {
                 Some(principal),
             )
             .unwrap();
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         // Parseable BlockId, but never inserted into this context.
         let phantom = kaijutsu_types::BlockId::new(ctx, PrincipalId::new(), 9999).to_key();
@@ -4877,7 +4952,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("oldname"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(&[s("context"), s("rename"), s("newname")], &c)
             .await;
@@ -4906,7 +4981,7 @@ pub(crate) mod tests {
         let home = register_context(&d, Some("home"), None, principal);
         let _other = register_context(&d, Some("scratchpad"), None, principal);
 
-        let c = caller_with_context(home);
+        let c = performer_caller(&d, home);
         let result = d
             .dispatch(
                 &[s("context"), s("rename"), s("workbench"), s("--context"), s("scratchpad")],
@@ -4930,7 +5005,7 @@ pub(crate) mod tests {
         let a = register_context(&d, Some("alpha"), None, principal);
         let _b = register_context(&d, Some("beta"), None, principal);
 
-        let c = caller_with_context(a);
+        let c = performer_caller(&d, a);
         let result = d
             .dispatch(&[s("context"), s("rename"), s("beta")], &c)
             .await;
@@ -5082,7 +5157,7 @@ pub(crate) mod tests {
         let ctx = register_context(&d, Some("risingstar"), None, principal);
         let steward = register_context(&d, Some("steward"), None, principal);
 
-        let c = caller_with_context(steward);
+        let c = performer_caller(&d, steward);
         let result = d
             .dispatch(&[s("context"), s("promote"), s("risingstar")], &c)
             .await;
@@ -5114,7 +5189,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("falling"), None, principal);
         let steward = register_context(&d, Some("steward"), None, principal);
-        let mut c = caller_with_context(steward);
+        let mut c = performer_caller(&d, steward);
 
         d.dispatch(&[s("context"), s("promote"), s("falling")], &c)
             .await;
@@ -5843,7 +5918,7 @@ pub(crate) mod tests {
     async fn context_promote_surfaces_the_ring_full_error() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
-        let c = caller_with_context(register_context(&d, Some("steward"), None, principal));
+        let c = performer_caller(&d, register_context(&d, Some("steward"), None, principal));
 
         for i in 0..10 {
             register_context(&d, Some(&format!("seat-{i}")), None, principal);
@@ -6038,7 +6113,7 @@ pub(crate) mod tests {
         let ctx = register_context(&d, Some("target"), None, principal);
         mount_scratch_work(&d).await;
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--cwd"), s("/scratch/work")],
@@ -6079,7 +6154,7 @@ pub(crate) mod tests {
         let d = wired_dispatcher().await;
         let ctx = register_context(&d, Some("target"), None, PrincipalId::new());
         mount_scratch_work(&d).await;
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         for path in ["/scratch/missing", "/scratch/file", "scratch/work"] {
             let result = d.dispatch(&[s("context"), s("set"), s("."), s("--cwd"), s(path)], &c).await;
             assert!(!result.is_ok(), "set --cwd {path} must refuse: {}", result.message());
@@ -6194,7 +6269,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[
@@ -6230,7 +6305,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("FIRST=1"), s("--env"), s("SECOND=2")],
@@ -6259,7 +6334,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("NOEQUALS")],
@@ -6290,7 +6365,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("target"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("set"), s("."), s("--env"), s("1BAD=x")],
@@ -6326,7 +6401,7 @@ pub(crate) mod tests {
             db.set_context_env(ctx, "FOO", "bar").unwrap();
         }
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[s("context"), s("unset"), s("."), s("--env"), s("FOO")],
@@ -6855,14 +6930,14 @@ pub(crate) mod tests {
             .unwrap();
         d.kernel_db().lock().seed_test_slots(principal, "mock", "mock-model", &["model"]).unwrap();
 
-        let result = d.dispatch(&[s("context"), s("info")], &caller_with_context(early)).await;
+        let result = d.dispatch(&[s("context"), s("info")], &performer_caller(&d, early)).await;
         let KjResult::Ok { data: Some(v), .. } = &result else { panic!("{result:?}") };
         let line = v["model_absent"].as_str().expect("a reason");
         assert!(line.contains("early-ctx") && line.contains("made before"), "{line}");
         assert!(line.contains("`kj context rotate 'early-ctx'`"), "{line}");
         assert!(!line.contains("kj character model set"), "the character has a model: {line}");
 
-        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &caller_with_context(early)).await;
+        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &performer_caller(&d, early)).await;
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("made before"), "{msg}");
@@ -6896,7 +6971,7 @@ pub(crate) mod tests {
             ).unwrap();
             db.get_character(principal).unwrap().unwrap().name
         };
-        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &caller_with_context(source)).await;
+        let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &performer_caller(&d, source)).await;
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("has no max_tokens"), "{msg}");

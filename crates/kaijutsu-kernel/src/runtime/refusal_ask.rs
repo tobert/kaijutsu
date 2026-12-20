@@ -293,7 +293,7 @@ mod tests {
         let id = kernel.open_refusal_ask(h.lane, turn).unwrap().unwrap();
         let mut turns = requested(kernel).await;
 
-        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None).expect("the reviewer allows");
+        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None, false).expect("the reviewer allows");
         kernel.settle_refusal_answer(&id, true).unwrap();
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), turns.recv()).await
             .expect("an allow requests a turn").unwrap();
@@ -315,7 +315,7 @@ mod tests {
         let turn = refuse(kernel, h.lane, h.coder, 1_000);
         let id = kernel.open_refusal_ask(h.lane, turn).unwrap().unwrap();
         let mut turns = requested(kernel).await;
-        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Deny, None).expect("the reviewer denies");
+        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Deny, None, false).expect("the reviewer denies");
         kernel.settle_refusal_answer(&id, false).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(turns.try_recv().is_none(), "a deny requests no turn");
@@ -332,7 +332,7 @@ mod tests {
         let kernel = h.d.kernel();
         let turn = refuse(kernel, h.lane, h.coder, 1_000);
         let id = kernel.open_refusal_ask(h.lane, turn).unwrap().unwrap();
-        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None).unwrap();
+        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None, false).unwrap();
         {
             let db = kernel.kernel_db().lock();
             let turn_id = kaijutsu_types::TurnId::new();
@@ -357,7 +357,7 @@ mod tests {
             let kernel = h.d.kernel();
             let first = refuse(kernel, h.lane, h.coder, 1_000);
             let a1 = kernel.open_refusal_ask(h.lane, first).unwrap().unwrap();
-            crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &a1, verdict, None).unwrap();
+            crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &a1, verdict, None, false).unwrap();
             // A person prompts; that turn is refused too, before the worker settles A1.
             let second = refuse(kernel, h.lane, h.coder, 5_000);
             let a2 = kernel.open_refusal_ask(h.lane, second).unwrap()
@@ -406,7 +406,7 @@ mod tests {
         let kernel = h.d.kernel();
         let turn = refuse(kernel, h.lane, h.coder, 1_000);
         let id = kernel.open_refusal_ask(h.lane, turn).unwrap().unwrap();
-        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None).unwrap();
+        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None, false).unwrap();
         kernel.shutdown_runtime_worker().await.unwrap();
 
         let error = kernel.settle_refusal_answer(&id, true).expect_err("no runtime slot, no turn");
@@ -428,7 +428,7 @@ mod tests {
         let id = kernel.open_refusal_ask(h.lane, turn).unwrap().unwrap();
         let mut turns = requested(kernel).await;
         kernel.start_approval_delivery().unwrap();
-        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None).unwrap();
+        crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Allow, None, false).unwrap();
 
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), turns.recv()).await
             .expect("the worker settles the allow and requests a turn").unwrap();

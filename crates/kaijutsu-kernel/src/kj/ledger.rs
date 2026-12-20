@@ -228,6 +228,133 @@ fn signal_row_json(s: &approval_ledger::types::SignalRow) -> serde_json::Value {
     })
 }
 
+/// Only compact the familiar execution/verb origins when no rich or unusual
+/// state is attached; everything else falls back to the full text view so
+/// decision-relevant context is never dropped.
+fn can_compact_ask(
+    detail: &kaijutsu_types::AskDetail,
+    has_result_review: bool,
+    has_completion_notice: bool,
+    show_signals: bool,
+) -> bool {
+    let ask = &detail.summary;
+    if show_signals || has_result_review || has_completion_notice {
+        return false;
+    }
+    if !matches!(ask.origin, AskOrigin::ShellGate | AskOrigin::KjVerb | AskOrigin::Hook) {
+        return false;
+    }
+    if ask.context_id.is_none() || ask.requester.is_none() {
+        return false;
+    }
+    if detail.publication_abandoned.is_some() || !detail.reassignments.is_empty() {
+        return false;
+    }
+    if detail.decision.as_ref().and_then(|d| d.auto_reason.as_deref()).is_some() {
+        return false;
+    }
+    true
+}
+
+fn format_ask_compact(detail: &kaijutsu_types::AskDetail, denial_reason: Option<&str>) -> String {
+    let ask = &detail.summary;
+    let context_id = ask.context_id.expect("checked by can_compact_ask");
+    let requester = ask.requester.as_ref().expect("checked by can_compact_ask");
+
+    let mut header = format!("ask {} [{}] {}", ask.request_id, ask.status, ask.origin);
+    match (detail.instance.as_deref(), detail.tool.as_deref()) {
+        (Some(inst), Some(tool)) => header.push_str(&format!(" {inst}.{tool}")),
+        (None, Some(tool)) => header.push_str(&format!(" {tool}")),
+        (Some(inst), None) => header.push_str(&format!(" {inst}")),
+        (None, None) => {}
+    }
+
+    let mut who = format!("ctx={context_id} req={}({})", requester.name, requester.id);
+    match &ask.performer {
+        Some(p) if p.id != requester.id => who.push_str(&format!(" perf={}({})", p.name, p.id)),
+        Some(_) => {}
+        None => who.push_str(" perf=-"),
+    }
+    if let Some(r) = &ask.reviewer {
+        who.push_str(&format!(" rev={}({})", r.name, r.id));
+    }
+    if let Some(root) = &ask.lineage_root
+        && ask.reviewer.as_ref().map(|r| r.id) != Some(root.id)
+    {
+        who.push_str(&format!(" root={}({})", root.name, root.id));
+    }
+
+    let mut lines = vec![header, who];
+    if let Some(label) = detail.label.as_deref()
+        && detail.exec_source.as_deref() != Some(label)
+    {
+        lines.push(format!("label: {label}"));
+    }
+    if let Some(cwd) = detail.cwd.as_deref() {
+        lines.push(format!("cwd: {cwd}"));
+    }
+    if !detail.env.is_empty() {
+        let multiline_env = detail.env.iter().any(|e| {
+            e.value.as_deref().is_some_and(|v| v.contains('\n'))
+        });
+        if multiline_env {
+            for e in &detail.env {
+                match &e.value {
+                    Some(v) => lines.push(format!("env: {}={v:?}", e.name)),
+                    None => lines.push(format!("env: {} unset", e.name)),
+                }
+            }
+        } else {
+            let parts: Vec<String> = detail
+                .env
+                .iter()
+                .map(|e| match &e.value {
+                    Some(v) => format!("{}={v:?}", e.name),
+                    None => format!("{} unset", e.name),
+                })
+                .collect();
+            lines.push(format!("env: {}", parts.join(" ")));
+        }
+    }
+    if let Some(exec_source) = detail.exec_source.as_deref() {
+        if exec_source.contains('\n') {
+            lines.push(format!("exec:\n{exec_source}"));
+        } else {
+            lines.push(format!("exec: {exec_source}"));
+        }
+    }
+    for statement in &ask.statements {
+        if ask.statements.len() == 1 && detail.exec_source.as_deref() == Some(statement.as_str()) {
+            continue;
+        }
+        lines.push(format!("stmt: {statement}"));
+    }
+    if detail.exec_source.is_none() && ask.statements.is_empty() && !ask.description.is_empty() {
+        lines.push(format!("desc: {}", ask.description));
+    }
+    let decision = detail.decision.as_ref();
+    if let Some(decided) = decision.and_then(|d| d.option.as_deref()) {
+        let mut line = format!("decided: {decided}");
+        if let Some(by) = decision.and_then(|d| d.decided_by.as_ref()) {
+            line.push_str(&format!(" by {}({})", by.name, by.id));
+        }
+        lines.push(line);
+    }
+    if let Some(reason) = denial_reason {
+        lines.push(format!("reason: {reason}"));
+    }
+    if matches!(ask.status, AskStatus::Allowed | AskStatus::Denied) {
+        match detail.redeemed_at_ms {
+            Some(at) => lines.push(format!("redeemed: {at}")),
+            None if detail.exec_source.is_some() && ask.status == AskStatus::Allowed => {
+                lines.push("redeemed: no (pending worker)".into())
+            }
+            None => lines.push("redeemed: no".into()),
+        }
+    }
+    lines.join("\n")
+}
+
 #[derive(Subcommand, Debug)]
 enum LedgerCommand {
     /// List asks. By default, shows pending asks. Excludes claimed asks unless `--status claimed` is passed.
@@ -260,13 +387,20 @@ enum LedgerCommand {
     /// Result reviews include captured execution and the settled result, even
     /// when the command authored no transcript pair.
     Show {
-        /// The ask to show. Request ids come from `kj ledger list`.
-        request_id: String,
+        /// Ask ids to show. Multiple ids require `--compact`.
+        /// Request ids come from `kj ledger list`.
+        #[arg(required = true)]
+        request_ids: Vec<String>,
         /// Also show every advisory signal attached to this ask (a rule
         /// that almost matched, a classifier's read) — informational only,
         /// never itself a gate. Off by default.
         #[arg(long)]
         signals: bool,
+        /// Print a token-efficient review view without duplicate JSON `.data`.
+        /// Accepts one or more request ids. Falls back to the full view for
+        /// unfamiliar or rich cases.
+        #[arg(long)]
+        compact: bool,
     },
     /// Allow one ask (claims it first; exactly one answerer wins).
     Allow {
@@ -288,6 +422,9 @@ enum LedgerCommand {
         /// ask still stands.
         #[arg(long, requires = "remember")]
         family: bool,
+        /// Print a single-line receipt without duplicate JSON `.data`.
+        #[arg(long)]
+        compact: bool,
     },
     /// Deny one ask. Nothing runs.
     Deny {
@@ -310,6 +447,9 @@ enum LedgerCommand {
         /// with --remember or --reason.
         #[arg(long, conflicts_with_all = ["remember", "reason"])]
         cancelled: bool,
+        /// Print a single-line receipt without duplicate JSON `.data`.
+        #[arg(long)]
+        compact: bool,
     },
     /// Withdraw a pending ask you performed or requested. Nothing runs.
     Cancel {
@@ -462,13 +602,15 @@ impl KjDispatcher {
             LedgerCommand::List { history, limit, since, origin, status, signals, answerable } => {
                 self.ledger_list(history, limit, since.as_deref(), origin, status, signals, answerable, caller)
             }
-            LedgerCommand::Show { request_id, signals } => self.ledger_show(&request_id, signals),
-            LedgerCommand::Allow { request_id, remember, family } => {
-                self.ledger_decide(&request_id, AskVerdict::Allow, caller, remember, family, None)
+            LedgerCommand::Show { request_ids, signals, compact } => {
+                self.ledger_show(&request_ids, signals, compact)
             }
-            LedgerCommand::Deny { request_id, reason, remember, family, cancelled } => {
+            LedgerCommand::Allow { request_id, remember, family, compact } => {
+                self.ledger_decide(&request_id, AskVerdict::Allow, caller, remember, family, None, compact)
+            }
+            LedgerCommand::Deny { request_id, reason, remember, family, cancelled, compact } => {
                 let verdict = if cancelled { AskVerdict::PromptCancelled } else { AskVerdict::Deny };
-                self.ledger_decide(&request_id, verdict, caller, remember, family, reason.as_deref())
+                self.ledger_decide(&request_id, verdict, caller, remember, family, reason.as_deref(), compact)
             }
             LedgerCommand::Cancel { request_id } => self.ledger_cancel(&request_id, caller),
             LedgerCommand::Escalate { request_id, to } => self.ledger_escalate(&request_id, to.as_deref(), caller).await,
@@ -542,10 +684,15 @@ impl KjDispatcher {
             None => None,
         };
 
+        let origin = match origin.map(|o| crate::ledger_view::ask_origin(o.to_ledger())) {
+            Some(None) => return KjResult::Err("kj ledger list: that origin is not listed here".into()),
+            Some(Some(origin)) => Some(origin),
+            None => None,
+        };
         let filter = AskFilter {
             view: if history { AskView::History } else { AskView::Queue },
             status: status.map(|s| crate::kj::gate::ask_status(s.to_ledger())),
-            origin: origin.map(|o| crate::ledger_view::ask_origin(o.to_ledger())),
+            origin,
             since_ms,
             limit: if answerable_only { None } else { Some(limit) },
         };
@@ -633,6 +780,11 @@ impl KjDispatcher {
                     .collect(),
             )
         };
+        let mut rows = rows;
+        for row in &mut rows {
+            // A drift ask states the drift's text; kj holds no key that reads a held body.
+            self.kernel().conceal_ask_body_for_kj(row);
+        }
         if rows.is_empty() {
             let msg = if is_default_pending {
                 "(no pending approvals)"
@@ -681,18 +833,55 @@ impl KjDispatcher {
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
-    fn ledger_show(&self, request_id: &str, show_signals: bool) -> KjResult {
+    fn ledger_show(&self, request_ids: &[String], show_signals: bool, compact: bool) -> KjResult {
+        if !compact {
+            if request_ids.len() > 1 {
+                return KjResult::Err("kj ledger show: multiple request ids require --compact".into());
+            }
+            return match self.ledger_show_one(&request_ids[0], show_signals, false) {
+                Ok((text, Some(data))) => KjResult::ok_with_data(text, data),
+                Ok((text, None)) => KjResult::ok(text),
+                Err(err) => KjResult::Err(err),
+            };
+        }
+        if request_ids.len() == 1 {
+            return match self.ledger_show_one(&request_ids[0], show_signals, true) {
+                Ok((text, _)) => KjResult::ok(text),
+                Err(err) => KjResult::Err(err),
+            };
+        }
+        let mut sections = Vec::with_capacity(request_ids.len());
+        let mut any_err = false;
+        for id in request_ids {
+            match self.ledger_show_one(id, show_signals, true) {
+                Ok((text, _)) => sections.push(text),
+                Err(err) => {
+                    any_err = true;
+                    sections.push(format!("error: {err}"));
+                }
+            }
+        }
+        let out = sections.join("\n---\n");
+        if any_err { KjResult::Err(out) } else { KjResult::ok(out) }
+    }
+
+    fn ledger_show_one(
+        &self,
+        request_id: &str,
+        show_signals: bool,
+        compact: bool,
+    ) -> Result<(String, Option<serde_json::Value>), String> {
         let (detail, signal_rows, completion_notification, denial_reason) = {
             let db = self.kernel_db.lock();
             let detail = match crate::ledger_view::get_ask(&db, request_id) {
                 Ok(Some(detail)) => detail,
-                Ok(None) => return KjResult::Err(format!("kj ledger: no such ask {request_id}")),
-                Err(e) => return KjResult::Err(format!("kj ledger show: {e}")),
+                Ok(None) => return Err(format!("kj ledger: no such ask {request_id}")),
+                Err(e) => return Err(format!("kj ledger show: {e}")),
             };
             let signal_rows = if show_signals {
                 match approval_ledger::ask::list_signals(db.conn_for_ledger(), request_id) {
                     Ok(s) => s,
-                    Err(e) => return KjResult::Err(format!("kj ledger show: {e}")),
+                    Err(e) => return Err(format!("kj ledger show: {e}")),
                 }
             } else {
                 Vec::new()
@@ -700,24 +889,29 @@ impl KjDispatcher {
             let completion_notification = match crate::runtime::completion_notice::summary(&db,
                 &crate::runtime::completion_notice::Source::Approval(request_id.into())) {
                 Ok(notice) => notice,
-                Err(error) => return KjResult::Err(format!("kj ledger show: {error}")),
+                Err(error) => return Err(format!("kj ledger show: {error}")),
             };
             let denial_reason = match approval_ledger::ask::denial_reason(db.conn_for_ledger(), request_id) {
                 Ok(reason) => reason,
-                Err(error) => return KjResult::Err(format!("kj ledger show: {error}")),
+                Err(error) => return Err(format!("kj ledger show: {error}")),
             };
             (detail, signal_rows, completion_notification, denial_reason)
         };
+        let mut detail = detail;
+        self.kernel().conceal_ask_body_for_kj(&mut detail.summary);
         let ask = &detail.summary;
         let result_review = if ask.origin == AskOrigin::HookResult {
             let Some(context) = ask.context_id else {
-                return KjResult::Err("kj ledger show: result review has a malformed context id".into());
+                return Err("kj ledger show: result review has a malformed context id".into());
             };
             match self.kernel().shell_operations().result_review_for_ask(request_id, context) {
                 Ok(review) => review,
-                Err(error) => return KjResult::Err(format!("kj ledger show: {error}")),
+                Err(error) => return Err(format!("kj ledger show: {error}")),
             }
         } else { None };
+        if compact && can_compact_ask(&detail, result_review.is_some(), completion_notification.is_some(), show_signals) {
+            return Ok((format_ask_compact(&detail, denial_reason.as_deref()), None));
+        }
         let context_display = ask.context_id.map_or_else(|| "<malformed context id>".to_string(), |c| c.to_string());
         let requester = ask.requester.as_ref().expect("the ledger records every requester");
         let mut lines = vec![
@@ -899,7 +1093,7 @@ impl KjDispatcher {
         if ask.origin == AskOrigin::Drift {
             let block = match self.kernel_db.lock().approval_drift_block(request_id) {
                 Ok(block) => block,
-                Err(e) => return KjResult::Err(format!("kj ledger show: {e}")),
+                Err(e) => return Err(format!("kj ledger show: {e}")),
             };
             let state = block.and_then(|block| {
                 let snapshot = self.block_store().block_snapshots(block.context_id).ok()?
@@ -915,7 +1109,7 @@ impl KjDispatcher {
         if ask.origin == AskOrigin::Board {
             let post = match self.kernel_db.lock().approval_board_post(request_id) {
                 Ok(post) => post,
-                Err(e) => return KjResult::Err(format!("kj ledger show: {e}")),
+                Err(e) => return Err(format!("kj ledger show: {e}")),
             };
             let state = post.as_ref().and_then(|p| {
                 if !self.block_store().contains(p.document_id) {
@@ -945,7 +1139,7 @@ impl KjDispatcher {
         if show_signals {
             data["signals"] = serde_json::Value::Array(signal_rows.iter().map(signal_row_json).collect());
         }
-        KjResult::ok_with_data(lines.join("\n"), data)
+        Ok((lines.join("\n"), (!compact).then_some(data)))
     }
 
     fn ledger_cancel(&self, request_id: &str, caller: &KjCaller) -> KjResult {
@@ -961,6 +1155,9 @@ impl KjDispatcher {
         let _guard = span.enter();
         let result = {
             let db = self.kernel_db.lock();
+            if let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller.inv.actor_id, caller.inv.context_id) {
+                return KjResult::Err(format!("kj ledger: {message}"));
+            }
             approval_ledger::decide::cancel(db.conn_for_ledger(), request_id, caller.inv.actor_id.as_bytes())
         };
         match result {
@@ -1029,13 +1226,28 @@ impl KjDispatcher {
         remember: Option<RememberScopeArg>,
         family: bool,
         reason: Option<&str>,
+        compact: bool,
     ) -> KjResult {
         let allow = verdict == AskVerdict::Allow;
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
         let verb = if allow { "allow" } else { "deny" };
-        match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason) {
-            Ok(answered) => {
+        let user_key = self.kernel().session_acts_as_owner(caller.inv.session_id);
+        match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason, user_key) {
+            Ok(mut answered) => {
+                self.kernel().conceal_ask_body_for_kj(&mut answered.summary);
                 let decided = if allow { "allowed" } else { "denied" };
+                if compact {
+                    let cancelled = verdict == AskVerdict::PromptCancelled;
+                    let mut message = format!(
+                        "{decided} {request_id}{}",
+                        if cancelled { " (cancelled)" } else { "" },
+                    );
+                    if let Some(remembered) = &answered.remembered {
+                        message.push_str("; ");
+                        message.push_str(&remembered.note);
+                    }
+                    return KjResult::ok(message);
+                }
                 let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
                 let mut data = serde_json::json!({
                     "request_id": answered.summary.request_id,
@@ -1635,6 +1847,9 @@ impl KjDispatcher {
             let request_id = request_id.expect("checked above: request_id is Some without --auto-allow");
             let result = {
                 let db = self.kernel_db.lock();
+                if let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller.inv.actor_id, caller.inv.context_id) {
+                    return KjResult::Err(format!("kj ledger signal add: {message}"));
+                }
                 approval_ledger::ask::add_signal(db.conn_for_ledger(), request_id, &sig)
             };
             match result {
@@ -1672,8 +1887,17 @@ pub fn decide_ask(
     request_id: &str,
     verdict: AskVerdict,
     remember: Option<Remember>,
+    answered_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
-    decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None)
+    decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None, answered_with_user_key)
+}
+
+/// A held console drift is released or dismissed only by its owner's verified
+/// `user` key, as typing into the console is. `answered_with_user_key` is the
+/// answerer's connection's own fact about its key; every other kind of ask
+/// ignores it.
+fn drift_needs_user_key(origin: Origin, answered_with_user_key: bool) -> bool {
+    origin == Origin::Drift && !answered_with_user_key
 }
 
 fn decide_ask_with_reason(
@@ -1684,6 +1908,7 @@ fn decide_ask_with_reason(
     verdict: AskVerdict,
     remember: Option<Remember>,
     reason: Option<&str>,
+    answered_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
     let allow = verdict == AskVerdict::Allow;
     let span = tracing::info_span!(
@@ -1706,6 +1931,7 @@ fn decide_ask_with_reason(
     let result = {
         let db = db_handle.lock();
         let conn = db.conn_for_ledger();
+        let answerer_id = answerer;
         let principal = answerer.as_bytes();
         let context = answerer_context.map(|c| c.as_bytes().to_vec());
         let answerer = approval_ledger::decide::Answerer { principal, context: context.as_deref() };
@@ -1716,6 +1942,16 @@ fn decide_ask_with_reason(
             Err(e) => return Err(refused(e)),
         };
         record_ask_identity(&span, &row.principal_id, row.actor_id.as_deref(), row.reviewer_id.as_deref(), &row.context_id);
+        if drift_needs_user_key(row.origin, answered_with_user_key) {
+            // Reads as an ask that is not there, and names only the reason class.
+            tracing::warn!(reason = "held_drift_needs_user_key", "a held drift answer was refused");
+            return Err(not_found(request_id));
+        }
+        if row.origin == Origin::ConsoleAssist
+            && let Some(message) = console_assist_refusal(conn, request_id, answerer_id, answerer_context)
+        {
+            return Err(failure(AskAnswerFailureKind::NotReviewer, message));
+        }
         if remember.is_some() && matches!(row.origin, Origin::Drift | Origin::Refusal | Origin::Board) {
             return Err(failure(AskAnswerFailureKind::Refused, format!(
                 "ask {request_id} is a {} ask, answered one at a time; no rule \
@@ -1877,6 +2113,11 @@ pub fn escalate_ask(
             Ok(None) => return Err(not_found(request_id)),
             Err(e) => return Err(failure(AskAnswerFailureKind::Refused, format!("could not read ask '{request_id}': {e}"))),
         };
+        if row.origin == Origin::ConsoleAssist
+            && let Some(message) = console_assist_refusal(db.conn_for_ledger(), request_id, caller, None)
+        {
+            return Err(failure(AskAnswerFailureKind::NotReviewer, message));
+        }
         let ask_context = ContextId::try_from_slice(&row.context_id);
         let root_authority = match ask_context.map(|context| db.live_lineage_root(context)) {
             Some(Ok(root)) => root,
@@ -2036,6 +2277,28 @@ fn context_is_archived(db: &crate::kernel_db::KernelDb, context: ContextId, requ
         .map_err(|e| failure(AskAnswerFailureKind::Refused, format!(
             "could not read the context of ask '{request_id}': {e}"
         )))
+}
+
+/// The refusal every `kj ledger` route and the `decideAsk` RPC give a console
+/// assist proposal: its owner decides it in the console and nowhere else.
+const CONSOLE_PROPOSAL_REFUSAL: &str = "a console proposal is decided only by its owner in the console";
+
+/// If `request_id` is a console assist ask, record the attempt in
+/// `approval_refusals` and return the refusal text; the ask stays as it was.
+fn console_assist_refusal(
+    conn: &Connection, request_id: &str, who: PrincipalId, context: Option<ContextId>,
+) -> Option<String> {
+    let row = approval_ledger::ask::get_approval(conn, request_id).ok().flatten()?;
+    if row.origin != Origin::ConsoleAssist {
+        return None;
+    }
+    let context = context.map(|c| c.as_bytes().to_vec());
+    if let Err(e) = approval_ledger::decide::record_refusal(
+        conn, request_id, "console_assist_owner_only", Some(who.as_bytes()), context.as_deref(),
+    ) {
+        tracing::warn!(ask = %request_id, "could not record the console proposal refusal: {e}");
+    }
+    Some(format!("ask {request_id}: {CONSOLE_PROPOSAL_REFUSAL}; it is still open"))
 }
 
 fn failure(kind: AskAnswerFailureKind, message: impl Into<String>) -> AskAnswerFailure {
@@ -2400,6 +2663,12 @@ mod tests {
 
         let spans = Spans::default();
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
+        // While tracing knows one dispatcher it reads a callsite's interest
+        // from the registering thread's default alone, so a callsite another
+        // test registered first stays disabled here. A second dispatcher ends
+        // that mode, and the rebuild counts this one.
+        let _every_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::callsite::rebuild_interest_cache();
         let d = test_dispatcher().await;
         let requester = kaijutsu_types::PrincipalId::new();
         let actor = kaijutsu_types::PrincipalId::new();
@@ -2469,6 +2738,71 @@ mod tests {
             .dispatch(&[s("ledger"), s("allow"), s(&request_id)], &answering_seat())
             .await;
         assert!(allowed.is_ok(), "a peer seat must still be able to answer: {allowed:?}");
+    }
+
+    /// The owner is the proposal's reviewer, so the ledger's own checks would
+    /// let `kj ledger allow` through; only the origin guard stops it.
+    #[tokio::test]
+    async fn every_ledger_route_refuses_a_console_proposal_and_leaves_it_pending() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let owner = c.inv.actor_id;
+        let (console, assist) = (
+            register_context(&d, Some("console-ctx"), None, owner),
+            register_context(&d, Some("assist-ctx"), None, owner),
+        );
+        let request_id = {
+            let db = d.kernel_db.lock();
+            let actor = db.ensure_internal_actor(owner).unwrap();
+            db.register_console_assist(assist, owner, console, actor).unwrap();
+            db.create_console_proposal(assist, "create_collaborator", &serde_json::json!({"template": "t", "label": "l"}), "make l").unwrap()
+        };
+        let refusal = "decided only by its owner in the console";
+        let mut unrefused = Vec::new();
+
+        for argv in [
+            vec![s("ledger"), s("allow"), s(&request_id)],
+            vec![s("ledger"), s("deny"), s(&request_id)],
+            vec![s("ledger"), s("cancel"), s(&request_id)],
+            vec![s("ledger"), s("escalate"), s(&request_id)],
+            signal_add_argv("make l", &["--request-id", &request_id]),
+        ] {
+            let result = d.dispatch(&argv, &c).await;
+            if result.is_ok() || !result.message().contains(refusal) {
+                unrefused.push(format!("{argv:?}: {result:?}"));
+            }
+        }
+        // The RPC path shares `decide_ask`.
+        match decide_ask(d.kernel(), owner, None, &request_id, AskVerdict::Allow, None, false) {
+            Err(failure) if failure.message.contains(refusal) => {}
+            other => unrefused.push(format!("decide_ask: {other:?}")),
+        }
+        assert!(unrefused.is_empty(), "routes that did not refuse: {unrefused:#?}");
+
+        let db = d.kernel_db.lock();
+        let conn = db.conn_for_ledger();
+        let row = approval_ledger::ask::get_approval(conn, &request_id).unwrap().unwrap();
+        assert_eq!(row.status, approval_ledger::types::ApprovalStatus::Pending);
+        assert!(approval_ledger::ask::list_signals(conn, &request_id).unwrap().is_empty());
+        let reasons: Vec<_> = approval_ledger::ask::list_refusals(conn, &request_id).unwrap()
+            .into_iter().map(|r| r.reason).collect();
+        assert_eq!(reasons, vec!["console_assist_owner_only"; 6], "each attempt is on the record");
+        assert_eq!(db.console_proposal(&request_id).unwrap().unwrap().run_state, crate::kernel_db::ProposalRunState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn kj_context_create_cannot_name_an_internal_actor() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let actor_name = {
+            let db = d.kernel_db.lock();
+            let actor = db.ensure_internal_actor(c.inv.actor_id).unwrap();
+            db.get_character(actor).unwrap().unwrap().name
+        };
+        let result = d.dispatch(&[s("context"), s("create"), s(&actor_name), s("--name"), s("sneaky")], &c).await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(result.message().contains("no character named"), "{}", result.message());
+        assert!(d.kernel_db.lock().find_context_by_label("sneaky").unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2890,6 +3224,238 @@ mod tests {
                 result.message()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ledger_show_compact_preserves_multiline_exec_cwd_env_and_drops_data() {
+        let d = test_dispatcher().await;
+        let ctx_id = crate::kj::test_helpers::register_rooted_context(
+            &d,
+            Some("compact-exec-source"),
+            PrincipalId::new(),
+        );
+        d.kernel_db.lock().set_context_env(ctx_id, "FOO", "asked").unwrap();
+        d.kernel_db
+            .lock()
+            .upsert_context_shell(&crate::kernel_db::ContextShellRow {
+                context_id: ctx_id,
+                cwd: Some("/work/project".into()),
+                updated_at: 0,
+            })
+            .unwrap();
+        let mut c = test_caller();
+        c.inv.context_id = Some(ctx_id);
+
+        let script = "printf '%s\\n' \"$FOO\"\necho \"${BAR:-fallback}\"\ntrue";
+        let spec = crate::kj::shell_gate::build_shell_gate_spec(script).unwrap();
+        let gated = gate_once(&d, &c, spec).await;
+        let request_id = gated.ask.expect("an escalated ask has a row").request_id;
+
+        let full = d
+            .dispatch(&[s("ledger"), s("show"), s(&request_id)], &c)
+            .await;
+        let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
+            panic!("default show must emit structured data: {full:?}");
+        };
+        let compact = d
+            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&request_id)], &c)
+            .await;
+        let KjResult::Ok { message: compact_msg, data: None, .. } = &compact else {
+            panic!("compact show must omit duplicate data: {compact:?}");
+        };
+
+        assert!(compact_msg.contains(&format!("ask {request_id} [pending] shell_gate")), "{compact_msg}");
+        assert!(compact_msg.contains(&format!("ctx={ctx_id}")), "{compact_msg}");
+        assert!(compact_msg.contains(&format!("req={}", c.inv.principal_id)) || compact_msg.contains(&c.inv.principal_id.to_string()), "{compact_msg}");
+        assert!(compact_msg.contains("cwd: /work/project"), "{compact_msg}");
+        assert!(compact_msg.contains("FOO=\"asked\""), "{compact_msg}");
+        assert!(compact_msg.contains("BAR unset"), "{compact_msg}");
+        assert!(compact_msg.contains(&format!("exec:\n{script}")), "must keep exact multiline exec_source:\n{compact_msg}");
+
+        let full_env_bytes = serde_json::json!({ "stdout": full_msg, "data": full_data }).to_string().len();
+        let compact_env_bytes = serde_json::json!({ "stdout": compact_msg, "data": serde_json::Value::Null }).to_string().len();
+        println!(
+            "MEASURE show: full_msg={}B compact_msg={}B | full_env={}B compact_env={}B",
+            full_msg.len(),
+            compact_msg.len(),
+            full_env_bytes,
+            compact_env_bytes,
+        );
+        assert!(compact_msg.len() < full_msg.len(), "{compact_msg}\nvs\n{full_msg}");
+        assert!(compact_env_bytes * 2 < full_env_bytes, "{compact_env_bytes} vs {full_env_bytes}");
+    }
+
+    #[tokio::test]
+    async fn ledger_show_compact_multi_id_and_partial_failure() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let spec_for = |label: &str| GateSpec {
+            authorized_label: label.to_string(),
+            ..spec()
+        };
+        let id1 = gate_once(&d, &c, spec_for("multi-1")).await.ask.expect("ask1").request_id;
+        let id2 = gate_once(&d, &c, spec_for("multi-2")).await.ask.expect("ask2").request_id;
+
+        // Without --compact, multiple ids must fail loudly.
+        let refused = d
+            .dispatch(&[s("ledger"), s("show"), s(&id1), s(&id2)], &c)
+            .await;
+        assert!(!refused.is_ok(), "{refused:?}");
+        assert!(refused.message().contains("--compact"), "{}", refused.message());
+
+        // With --compact, both render with no duplicate .data.
+        let both = d
+            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id1), s(&id2)], &c)
+            .await;
+        let KjResult::Ok { message, data: None, .. } = &both else {
+            panic!("expected Ok with data: None, got {both:?}");
+        };
+        assert!(message.contains(&format!("ask {id1} [pending]")), "{message}");
+        assert!(message.contains(&format!("ask {id2} [pending]")), "{message}");
+        assert!(message.contains("\n---\n"), "{message}");
+
+        // Partial failure reports the valid ask AND the missing ask with Err exit.
+        let partial = d
+            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id1), s("no-such-ask")], &c)
+            .await;
+        assert!(!partial.is_ok(), "partial failure must return Err: {partial:?}");
+        assert!(partial.message().contains(&format!("ask {id1} [pending]")), "{}", partial.message());
+        assert!(partial.message().contains("error: kj ledger: no such ask no-such-ask"), "{}", partial.message());
+    }
+
+    #[tokio::test]
+    async fn ledger_show_compact_falls_back_for_signals_and_unfamiliar_origin() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let id = gate_once(&d, &c, spec()).await.ask.expect("ask").request_id;
+
+        // `--signals` falls back to the full text view while keeping data: None.
+        let with_signals = d
+            .dispatch(&[s("ledger"), s("show"), s("--compact"), s("--signals"), s(&id)], &c)
+            .await;
+        let KjResult::Ok { message, data: None, .. } = &with_signals else {
+            panic!("expected Ok with data: None, got {with_signals:?}");
+        };
+        assert!(message.contains("request:    "), "must fall back to full format: {message}");
+
+        // Unfamiliar origin (Refusal) falls back to the full text view while keeping data: None.
+        let ctx_id = c.inv.context_id.expect("registered caller has context");
+        let refusal_id = approval_ledger::ask::create_ask(
+            d.kernel_db.lock().conn_for_ledger(),
+            &NewAsk {
+                context_id: ctx_id.as_bytes().to_vec(),
+                principal_id: c.inv.principal_id.as_bytes().to_vec(),
+                actor_id: c.inv.actor_id.as_bytes().to_vec(),
+                reviewer_id: answering_seat().inv.actor_id.as_bytes().to_vec(),
+                origin: Origin::Refusal,
+                description: "refused context review".to_string(),
+                authorized_label: Some("refusal-label".to_string()),
+                instance: None,
+                tool: None,
+                hook_id: None,
+                statements: vec![],
+                rc_run_id: None,
+                expires_at: None,
+                options: vec![],
+                signals: vec![],
+                exec_source: None,
+                exec_stdin: None,
+                continuation_epoch: None,
+                cwd: None,
+                env: vec![],
+            },
+        )
+        .expect("insert refusal ask");
+
+        let fallback = d
+            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&refusal_id)], &c)
+            .await;
+        let KjResult::Ok { message, data: None, .. } = &fallback else {
+            panic!("expected Ok with data: None, got {fallback:?}");
+        };
+        assert!(message.contains("request:    "), "unfamiliar origin must fall back: {message}");
+        assert!(message.contains("origin:     refusal"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn ledger_allow_and_deny_compact_receipts_and_failure_modes() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let description = "shell_write: \"a synthetic command with a long judge rationale that should not ride every compact receipt\"";
+        let sized = |label: &str| GateSpec {
+            description: description.to_string(),
+            authorized_label: label.to_string(),
+            ..spec()
+        };
+
+        // Default allow keeps full text + structured data.
+        let full_id = gate_once(&d, &c, sized("full-receipt")).await.ask.expect("ask").request_id;
+        let full = d
+            .dispatch(&[s("ledger"), s("allow"), s(&full_id)], &answering_seat())
+            .await;
+        let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
+            panic!("default allow must emit data: {full:?}");
+        };
+        assert!(full_msg.starts_with(&format!("allowed ask {full_id}")), "{full_msg}");
+
+        // Compact allow returns one line and no duplicate .data.
+        let allow_id = gate_once(&d, &c, sized("compact-allow")).await.ask.expect("ask").request_id;
+        let allow_res = d
+            .dispatch(&[s("ledger"), s("allow"), s(&allow_id), s("--compact")], &answering_seat())
+            .await;
+        let KjResult::Ok { message: allow_msg, data: None, .. } = &allow_res else {
+            panic!("compact allow must omit data: {allow_res:?}");
+        };
+        assert_eq!(allow_msg, &format!("allowed {allow_id}"));
+
+        // Compact deny returns one line and no duplicate .data.
+        let deny_id = gate_once(&d, &c, sized("compact-deny")).await.ask.expect("ask").request_id;
+        let deny_res = d
+            .dispatch(&[s("ledger"), s("deny"), s(&deny_id), s("--compact")], &answering_seat())
+            .await;
+        let KjResult::Ok { message: deny_msg, data: None, .. } = &deny_res else {
+            panic!("compact deny must omit data: {deny_res:?}");
+        };
+        assert_eq!(deny_msg, &format!("denied {deny_id}"));
+
+        // Compact deny --cancelled keeps distinct (cancelled) marker.
+        let cancel_id = gate_once(&d, &c, sized("compact-cancel")).await.ask.expect("ask").request_id;
+        let cancel_res = d
+            .dispatch(
+                &[s("ledger"), s("deny"), s(&cancel_id), s("--cancelled"), s("--compact")],
+                &answering_seat(),
+            )
+            .await;
+        let KjResult::Ok { message: cancel_msg, data: None, .. } = &cancel_res else {
+            panic!("compact deny --cancelled must omit data: {cancel_res:?}");
+        };
+        assert_eq!(cancel_msg, &format!("denied {cancel_id} (cancelled)"));
+
+        // Compact allow --remember on a free-variable statement preserves the partial-success warning.
+        let warn_id = gate_once(&d, &c, sized("compact-warn")).await.ask.expect("ask").request_id;
+        let warn_res = d
+            .dispatch(
+                &[s("ledger"), s("allow"), s(&warn_id), s("--remember"), s("session"), s("--compact")],
+                &answering_seat(),
+            )
+            .await;
+        let KjResult::Ok { message: warn_msg, data: None, .. } = &warn_res else {
+            panic!("compact allow --remember must omit data: {warn_res:?}");
+        };
+        assert!(warn_msg.starts_with(&format!("allowed {warn_id}; NOT remembered")), "{warn_msg}");
+        assert!(!warn_msg.contains('\n'), "compact receipt warning stays one line: {warn_msg}");
+
+        let full_env_bytes = serde_json::json!({ "stdout": full_msg, "data": full_data }).to_string().len();
+        let compact_env_bytes = serde_json::json!({ "stdout": allow_msg, "data": serde_json::Value::Null }).to_string().len();
+        println!(
+            "MEASURE allow: full_msg={}B compact_msg={}B | full_env={}B compact_env={}B",
+            full_msg.len(),
+            allow_msg.len(),
+            full_env_bytes,
+            compact_env_bytes,
+        );
+        assert!(allow_msg.len() * 3 < full_msg.len(), "{} vs {}", allow_msg.len(), full_msg.len());
+        assert!(compact_env_bytes * 3 < full_env_bytes, "{compact_env_bytes} vs {full_env_bytes}");
     }
 
     #[tokio::test]

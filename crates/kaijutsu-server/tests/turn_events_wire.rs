@@ -743,7 +743,7 @@ fn authored_tool_results_preserve_their_initial_status() {
         let (kj, _) = client.bind_kernel().await.unwrap();
         let context = create_context(&kj, "reserved-result").await.unwrap();
         kj.join_context(context, "result-status").await.unwrap();
-        let author = PrincipalId::new();
+        let author = client.whoami().await.unwrap().principal_id;
         for status in [Status::Running, Status::Waiting, Status::Done, Status::Error] {
             let call = kj.author_block(&AuthorBlock::tool_call(context, author, "external", serde_json::json!({}), None)).await.unwrap();
             let mut request = AuthorBlock::text(context, author, Role::Tool, "output");
