@@ -1732,7 +1732,7 @@ mod tests {
         // not a scavenger hunt. This is the answer DeepSeek couldn't get.
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("c"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("transport"), s("list")], &c).await;
         assert!(result.is_ok(), "list failed: {}", result.message());
         assert!(
@@ -1750,7 +1750,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None); // 500 ms → 120 BPM, phrase 16, 1 attach
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None)); // Snapshot → empty
@@ -1775,7 +1775,7 @@ mod tests {
         use kaijutsu_types::{ContextId, TrackId};
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("lead"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let snap = TrackSnapshot {
@@ -1819,7 +1819,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
@@ -1878,7 +1878,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub_snapshot_drops_reply(rx);
@@ -1904,7 +1904,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx); // non-privileged, no cap
+        let c = performer_caller(&d, ctx); // non-privileged, no cap
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
@@ -1927,7 +1927,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
@@ -2041,7 +2041,7 @@ mod tests {
     async fn transport_repeat_help() {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("here"), None, PrincipalId::new());
-        let result = d.dispatch(&[s("transport"), s("repeat"), s("--help")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("transport"), s("repeat"), s("--help")], &performer_caller(&d, ctx)).await;
         assert!(result.is_ok(), "{}", result.message());
         eprintln!("{}", result.message());
         for flag in ["--track", "--at"] {
@@ -2062,7 +2062,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -2172,7 +2172,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
@@ -2214,7 +2214,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         d.kernel()
             .set_beat_ingress(tokio::sync::mpsc::unbounded_channel().0);
 

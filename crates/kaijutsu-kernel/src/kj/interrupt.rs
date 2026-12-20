@@ -381,7 +381,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d.dispatch(&[s("interrupt"), s("--help")], &c).await;
         assert!(result.is_ok(), "help failed: {}", result.message());

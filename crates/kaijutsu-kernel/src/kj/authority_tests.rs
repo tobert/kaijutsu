@@ -309,7 +309,7 @@ async fn only_a_live_root_turns_on_an_optional_entry_body() {
     admin.grant(Capability::Admin);
     admin.grant(Capability::House);
     rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
-    let admin_caller = caller_with_context(boss);
+    let admin_caller = performer_caller(&rig.d, boss);
 
     for cap in ["exec", "house", "fork"] {
         let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &admin_caller).await;
@@ -342,7 +342,7 @@ async fn a_revoke_on_a_converted_context_is_recorded_body() {
     admin.grant(Capability::Admin);
     admin.grant(Capability::House);
     rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
-    let r = rig.run(&["binding", "revoke", "drift", &ctx.to_hex()], &caller_with_context(boss)).await;
+    let r = rig.run(&["binding", "revoke", "drift", &ctx.to_hex()], &performer_caller(&rig.d, boss)).await;
     assert!(r.is_ok(), "narrowing stays open: {}", r.message());
     assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Drift]);
 

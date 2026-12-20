@@ -2085,7 +2085,13 @@ mod held_privacy {
         use crate::runtime::console_assist::HELD_KJ_NOTE;
         let rig = Rig::new(vec![]).await;
         let held = plant(&rig);
-        let owner = caller_with_context(rig.console);
+        // The owner acts as herself: a live root, who keeps the house verbs.
+        let owner = {
+            let mut caller = caller_with_context(rig.console);
+            caller.inv.principal_id = rig.owner;
+            caller.inv.actor_id = rig.owner;
+            caller
+        };
         let mut said = String::new();
         for id in [&held.pending, &held.rejected] {
             for verb in ["read", "inspect", "cat"] {

@@ -510,6 +510,18 @@ impl KjDispatcher {
         }
     }
 
+    /// A content-free note saying how many blocks of `ctx` this listing leaves
+    /// out because they are drifts held for their person's review (`kj` holds
+    /// no key to read them, so it counts and says where to open them). `None`
+    /// when none are held, or when the count cannot be read: the note only
+    /// adds, so a read fault leaves the listing as the generic reader sees it.
+    fn held_concealed_note(&self, ctx: kaijutsu_types::ContextId) -> Option<String> {
+        let all = self.blocks.block_snapshots(ctx).ok()?;
+        let visible = self.blocks.non_draft_snapshots(ctx).ok()?;
+        let held = all.iter().filter(|b| b.status != Status::Draft).count().checked_sub(visible.len())?;
+        (held > 0).then(|| format!("({held} held for review; open them in the TUI or app with your user key)"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn block_list(
         &self,
@@ -595,6 +607,10 @@ impl KjDispatcher {
             } else {
                 format!("(no blocks match the filter — {} total)", snapshots.len())
             };
+            let msg = match self.held_concealed_note(ctx_id) {
+                Some(note) => format!("{msg}\n{note}"),
+                None => msg,
+            };
             return KjResult::ok_with_data(msg, id_array);
         }
         // A filter that narrows the result must say so — a short listing and
@@ -622,6 +638,10 @@ impl KjDispatcher {
                 line.push_str(&format!("  parent={}", short_key(&parent)));
             }
             out.push_str(&line);
+            out.push('\n');
+        }
+        if let Some(note) = self.held_concealed_note(ctx_id) {
+            out.push_str(&note);
             out.push('\n');
         }
         KjResult::ok_with_data(out, id_array)
@@ -765,7 +785,11 @@ impl KjDispatcher {
             .iter()
             .filter(|b| kf.is_none_or(|k| b.kind == k) && rf.is_none_or(|r| b.role == r))
             .count();
-        KjResult::ok_with_data(n.to_string(), serde_json::json!(n))
+        let text = match self.held_concealed_note(ctx_id) {
+            Some(note) => format!("{n}\n{note}"),
+            None => n.to_string(),
+        };
+        KjResult::ok_with_data(text, serde_json::json!(n))
     }
 
     /// Read a block's content. Closes the MCP `block_read` parity gap
@@ -2034,6 +2058,60 @@ mod tests {
                 None,
             )
             .expect("insert_block_as")
+    }
+
+    /// Held drifts, planted as the console does: pending, awaiting the person.
+    fn plant_held(d: &crate::kj::KjDispatcher, ctx: kaijutsu_types::ContextId, text: &str) {
+        let source = register_context(d, None, Some(ctx), PrincipalId::new());
+        d.block_store()
+            .insert_held_drift_block_as(
+                ctx,
+                d.block_store().last_block_id(ctx).as_ref(),
+                text,
+                source,
+                None,
+                kaijutsu_types::DriftKind::Push,
+                PrincipalId::new(),
+            )
+            .expect("insert_held_drift_block_as");
+    }
+
+    #[tokio::test]
+    async fn block_list_and_count_say_how_many_held_drifts_they_leave_out() {
+        const SECRET: &str = "private-words-from-the-sender";
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_doc(&d, Some("console"), PrincipalId::new());
+        let c = caller_with_context(ctx);
+        insert_text_block(&d, ctx, "public one");
+        for argv in [[s("block"), s("list")], [s("block"), s("count")]] {
+            let none = d.dispatch(&argv, &c).await;
+            assert!(!none.message().contains("held for review"), "no note without held drifts: {}", none.message());
+        }
+        plant_held(&d, ctx, SECRET);
+        plant_held(&d, ctx, SECRET);
+
+        let listed = d.dispatch(&[s("block"), s("list")], &c).await;
+        assert!(listed.message().contains("(2 held for review; open them in the TUI or app"), "{}", listed.message());
+        assert!(!listed.message().contains(SECRET), "{}", listed.message());
+        match &listed {
+            KjResult::Ok { data: Some(v), .. } => assert_eq!(v.as_array().map(|a| a.len()), Some(1), "ids stay the visible blocks: {v}"),
+            other => panic!("{other:?}"),
+        }
+
+        let counted = d.dispatch(&[s("block"), s("count")], &c).await;
+        assert!(counted.message().starts_with("1\n"), "{}", counted.message());
+        assert!(counted.message().contains("(2 held for review"), "{}", counted.message());
+        assert!(!counted.message().contains(SECRET));
+        match counted {
+            KjResult::Ok { data: Some(v), .. } => assert_eq!(v, serde_json::json!(1)),
+            other => panic!("{other:?}"),
+        }
+
+        // A listing with nothing else to show still says so.
+        let only = register_context_with_doc(&d, Some("only-held"), PrincipalId::new());
+        plant_held(&d, only, SECRET);
+        let listed = d.dispatch(&[s("block"), s("list")], &caller_with_context(only)).await;
+        assert!(listed.message().contains("(1 held for review"), "{}", listed.message());
     }
 
     #[tokio::test]

@@ -1914,7 +1914,8 @@ mod tests {
         assert!(!create.message().contains("only kohai") && !create.message().contains("denied"), "{}", create.message());
         e.enrolled.store(false, std::sync::atomic::Ordering::SeqCst);
         let attach = e.d.dispatch(&argv(&["session", "attach", "--agent", "a", "--session", "s-banto-2"]), &e.agent).await;
-        assert!(!attach.is_ok() && attach.message().contains("only kohai"), "{}", attach.message());
+        // Without the enrollment the agent holds nothing of the console's, so the verb gate refuses first.
+        assert!(!attach.is_ok() && attach.message().contains("not part of this context's work"), "{}", attach.message());
         let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "third"]), &e.agent).await;
         assert!(!create.is_ok() && create.message().contains("denied"), "{}", create.message());
     }

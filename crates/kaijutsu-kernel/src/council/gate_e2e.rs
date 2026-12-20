@@ -2932,7 +2932,7 @@ async fn kj_ledger_bumps_shows_each_seat_s_streak_and_history() {
     rig.mock.set(|req| Reply::ok(bump_answer_with_undo(req, DO_LESS, IRREVERSIBLE)));
     refusal_text(Via::Tool, rig.submit("touch /work/b").await);
     let seat = rig.ctx.inv.context_id.unwrap().short();
-    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.inv.context_id.unwrap());
+    let caller = crate::kj::test_helpers::performer_caller(&rig.d, rig.ctx.inv.context_id.unwrap());
     let kj = |args: &[&str]| {
         let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let d = rig.d.clone();

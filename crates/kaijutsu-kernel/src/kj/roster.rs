@@ -350,6 +350,8 @@ mod tests {
         let principal = PrincipalId::new();
         // A context row must exist for the joinability trigger.
         let ctx_id = register_context(&d, Some("roster-test-ctx"), None, principal);
+        // Naming a context lends nothing: the caller performs it.
+        d.kernel_db().lock().update_performer(ctx_id, Some(principal)).unwrap();
         let caller = caller_with_context(principal, Some(ctx_id));
 
         d.dispatch(&[s("roster"), s("status"), s("building slice 3")], &caller).await;

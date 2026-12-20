@@ -654,7 +654,7 @@ mod tests {
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::House);
         d.kernel_db().lock().upsert_context_binding(house, &binding).unwrap();
-        let denied = d.dispatch(&argv(&["price", "set-tool", "anthropic", "web_search", "--per-call", "1"]), &caller_with_context(house)).await;
+        let denied = d.dispatch(&argv(&["price", "set-tool", "anthropic", "web_search", "--per-call", "1"]), &performer_caller(&d, house)).await;
         assert!(!denied.is_ok() && denied.message().contains("config-write"), "{}", denied.message());
         assert!(d.kernel_db().lock().list_tool_prices(None).unwrap().is_empty());
     }

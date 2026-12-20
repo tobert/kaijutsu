@@ -1144,7 +1144,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("here"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         // `--help` routes through clap's DisplayHelp (the bare `help` word is no
         // longer special — it would parse as a target context ref).

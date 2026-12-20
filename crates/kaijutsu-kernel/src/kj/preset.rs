@@ -382,7 +382,7 @@ mod tests {
     async fn preset_save_takes_no_cast_or_system_prompt() {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("ctx"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         for flag in ["--cast", "--system-prompt"] {
             let result = d.dispatch(&[s("preset"), s("save"), s("fast"), s(flag), s("x")], &c).await;
@@ -411,7 +411,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         d.dispatch(&[s("preset"), s("save"), s("doomed")], &c).await;
 

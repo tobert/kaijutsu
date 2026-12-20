@@ -1793,7 +1793,8 @@ mod tests {
 
         for verb in ["interrupt", "drive"] {
             let named = h.d.dispatch(&[s(verb), s(".")], &seat(h.lane, stranger)).await;
-            assert!(!named.is_ok() && named.message().contains("not one this caller performs"), "{verb}: {}", named.message());
+            // The verb gate refuses first (`verb_restrictions`); the handler's own scope check is behind it.
+            assert!(!named.is_ok() && (named.message().contains("not one this caller performs") || named.message().contains("not part of this context's work")), "{verb}: {}", named.message());
         }
         // The performer still drives its own seat, and the owner on her key may too.
         let own = h.d.require_drive_scope(&seat(h.lane, h.coder), h.lane, "drive");

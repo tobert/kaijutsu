@@ -4718,14 +4718,14 @@ mod tests {
 
         // The root console, which a root character performs, reads [root].
         let console = crate::kj::test_helpers::register_root_context(&d);
-        let rules = d.dispatch(&[s("ledger"), s("rules")], &crate::kj::test_helpers::caller_with_context(console)).await;
+        let rules = d.dispatch(&[s("ledger"), s("rules")], &crate::kj::test_helpers::performer_caller(&d, console)).await;
         let out = rules.message();
         assert!(out.contains("gate.toml layers for amy (rc directory person, a root character), earliest first: [global], [rc.person] (not in the file), [root], [character.amy] (not in the file)"), "{out}");
         assert!(out.lines().any(|l| l.trim_start().starts_with("kj price set") && l.ends_with("root config")), "{out}");
 
         // A context with no performer reads [global] alone.
         let bare = crate::kj::test_helpers::register_context(&d, Some("bare"), None, kaijutsu_types::PrincipalId::new());
-        let rules = d.dispatch(&[s("ledger"), s("rules")], &crate::kj::test_helpers::caller_with_context(bare)).await;
+        let rules = d.dispatch(&[s("ledger"), s("rules")], &crate::kj::KjCaller { privileged: true, ..crate::kj::test_helpers::caller_with_context(bare) }).await;
         let out = rules.message();
         assert!(out.contains("this context has no performer, so it reads [global] alone"), "{out}");
         assert!(out.lines().any(|l| l.trim_start().starts_with("git push")) && !out.contains("rc config"), "{out}");
@@ -5794,7 +5794,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx_a = crate::kj::test_helpers::register_context(&d, Some("runs-ctx-a"), None, kaijutsu_types::PrincipalId::new());
         let ctx_b = crate::kj::test_helpers::register_context(&d, Some("runs-ctx-b"), None, kaijutsu_types::PrincipalId::new());
-        let c = crate::kj::test_helpers::caller_with_context(ctx_a);
+        let c = crate::kj::test_helpers::performer_caller(&d, ctx_a);
 
         let (run_a1, run_a2, run_b1) = {
             let db = d.kernel_db.lock();
@@ -5837,7 +5837,7 @@ mod tests {
         let d = test_dispatcher().await;
         let live = crate::kj::test_helpers::register_context(&d, Some("runs-live"), None, kaijutsu_types::PrincipalId::new());
         let old = crate::kj::test_helpers::register_context(&d, Some("runs-old"), None, kaijutsu_types::PrincipalId::new());
-        let c = crate::kj::test_helpers::caller_with_context(live);
+        let c = crate::kj::test_helpers::performer_caller(&d, live);
         let (run_live, run_old) = {
             let db = d.kernel_db.lock();
             let conn = db.conn_for_ledger();

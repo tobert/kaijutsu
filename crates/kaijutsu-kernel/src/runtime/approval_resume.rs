@@ -1651,7 +1651,7 @@ mod lifetime_tests {
                 let blocks = kernel.blocks().block_snapshots(context).unwrap();
                 assert_eq!(blocks.iter().filter(|b| Some(&b.content) == notice.message.as_ref()).count(), 1);
                 let shown = dispatcher.dispatch(&["ledger".into(), "show".into(), "--verbose".into(), request.clone()],
-                    &crate::kj::test_helpers::caller_with_context(context)).await;
+                    &crate::kj::test_helpers::performer_caller(&dispatcher, context)).await;
                 assert!(shown.message().contains("completion: delivered"), "{}", shown.message());
                 let crate::kj::KjResult::Ok { data: Some(data), .. } = shown else { panic!("completion disposition must be inspectable") };
                 assert_eq!(data["status"], "allowed");

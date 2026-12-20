@@ -816,7 +816,7 @@ impl Classify for BindingCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
+    use crate::kj::test_helpers::{caller_with_context, performer_caller, register_context, test_dispatcher};
     use kaijutsu_types::PrincipalId;
 
     fn argv(parts: &[&str]) -> Vec<String> {
@@ -955,7 +955,7 @@ mod tests {
         assert!(!matches!(r, KjResult::Err(_)), "rc allow failed: {r:?}");
 
         // Ordinary caller in `ctx` (not privileged, not admin).
-        let me = caller_with_context(ctx);
+        let me = performer_caller(&d, ctx);
 
         // Widen own loadout → DENIED.
         let r = d.dispatch(&argv(&["binding", "allow", "builtin.file:write"]), &me).await;
@@ -1001,7 +1001,7 @@ mod tests {
         assert!(!matches!(r, KjResult::Err(_)), "rc admin grant failed: {r:?}");
 
         // Now act as the (non-privileged) admin context.
-        let admin = caller_with_context(admin_ctx);
+        let admin = performer_caller(&d, admin_ctx);
 
         // Widen self → allowed (admin).
         let r = d.dispatch(&argv(&["binding", "allow", "*"]), &admin).await;

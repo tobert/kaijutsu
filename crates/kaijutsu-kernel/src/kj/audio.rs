@@ -1114,7 +1114,7 @@ mod tests {
     #[tokio::test]
     async fn audio_keep_is_house_gated_even_on_direct_dispatch() {
         use crate::mcp::{Capability, ContextToolBinding};
-        use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
+        use crate::kj::test_helpers::{caller_with_context, performer_caller, register_context, test_dispatcher};
         let d = test_dispatcher().await;
         let principal = kaijutsu_types::PrincipalId::new();
         let worker_ctx = register_context(&d, Some("pcm-worker"), None, principal);
@@ -1137,7 +1137,7 @@ mod tests {
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::House);
         d.kernel_db().lock().upsert_context_binding(house_ctx, &binding).unwrap();
-        let house = caller_with_context(house_ctx);
+        let house = performer_caller(&d, house_ctx);
         let reached = d.dispatch(&pcm_argv, &house).await;
         assert!(reached.message().contains("connected instances"), "a house seat reaches peer selection for PCM: {reached:?}");
         let reached = d.dispatch(&argv, &house).await;

@@ -603,7 +603,12 @@ impl KjDispatcher {
 
         // House and senpai verbs are refused here, before any handler (or the
         // destructive-verb latch) runs.
-        if house::is_house_verb(cmd) || house::is_senpai_verb(cmd) {
+        // An enrolled agent key bootstraps its own seat with `session` and
+        // `character show` from a console whose loadout it does not hold;
+        // those handlers narrow it to that one seat (`enrolled_bootstrap`).
+        let enrolled_seat_verb = matches!(house::canonical_verb(cmd), "session" | "character")
+            && self.enrolled_bootstrap(caller).is_some();
+        if (house::is_house_verb(cmd) || house::is_senpai_verb(cmd)) && !enrolled_seat_verb {
             match self.verb_restrictions(caller) {
                 Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
                     "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
@@ -803,7 +808,8 @@ impl KjDispatcher {
     }
 
     /// Only privileged callers, bare shells and live root actors bypass the
-    /// top-level filter. A missing binding grants no restricted verbs.
+    /// top-level filter. A missing binding, or a context the caller neither
+    /// performs nor owns with a user key, grants no restricted verbs.
     fn verb_restrictions(&self, caller: &KjCaller) -> Result<Option<crate::mcp::ContextToolBinding>, String> {
         let Some(ctx) = caller.inv.context_id else {
             return Ok(None);
@@ -811,11 +817,21 @@ impl KjDispatcher {
         if caller.privileged {
             return Ok(None);
         }
-        let db = self.kernel_db().lock();
-        if db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
-            return Ok(None);
+        {
+            let db = self.kernel_db().lock();
+            if db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
+                return Ok(None);
+            }
         }
-        db.get_context_binding(ctx)
+        // Naming a context does not lend its loadout (as in `require_cap`):
+        // a caller that neither performs it nor owns it on a user key gets
+        // the restrictions of a context with no binding.
+        if !self.holds_context_authority(caller, ctx) {
+            return Ok(Some(crate::mcp::ContextToolBinding::default()));
+        }
+        self.kernel_db()
+            .lock()
+            .get_context_binding(ctx)
             .map(|binding| Some(binding.unwrap_or_default()))
             .map_err(|e| e.to_string())
     }
@@ -2661,6 +2677,37 @@ mod house_verb_tests {
             let result = d.dispatch(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), &caller).await;
             assert!(!result.message().contains(REFUSAL), "{line} was refused: {}", result.message());
         }
+    }
+
+    /// Naming a context is not holding it: a house loadout is lent only to its
+    /// performer, or to the person who owns it on a verified user key.
+    #[tokio::test]
+    async fn naming_a_house_context_does_not_lend_its_verbs() {
+        let d = test_dispatcher().await;
+        let root = register_root_context(&d);
+        let house = register_context(&d, Some("lent-house"), Some(root), PrincipalId::new());
+        d.kernel_db().lock().upsert_context_binding(house, &house_binding()).unwrap();
+        let argv = [s("ledger"), s("list")];
+
+        let stranger = caller_with_context(house);
+        let result = d.dispatch(&argv, &stranger).await;
+        assert!(result.message().contains(REFUSAL), "a stranger naming the context got its verbs: {}", result.message());
+        assert!(!verbs_listed(&d.help_for(&stranger)).contains(&s("ledger")), "help lists the named context's verbs");
+
+        let performer = performer_caller_as(&d, house, PrincipalId::new());
+        let result = d.dispatch(&argv, &performer).await;
+        assert!(!result.message().contains(REFUSAL), "the performer was refused: {}", result.message());
+        assert!(verbs_listed(&d.help_for(&performer)).contains(&s("ledger")));
+
+        let amy = test_reviewer_principal();
+        let mut owner = caller_with_context(house);
+        owner.inv.principal_id = amy;
+        let result = d.dispatch(&argv, &owner).await;
+        assert!(result.message().contains(REFUSAL), "an owner without a user key got the verbs: {}", result.message());
+        d.kernel().register_session_user_key(owner.inv.session_id, std::sync::Arc::new(|| true));
+        let result = d.dispatch(&argv, &owner).await;
+        assert!(!result.message().contains(REFUSAL), "the user-key owner was refused: {}", result.message());
+        assert!(verbs_listed(&d.help_for(&owner)).contains(&s("ledger")));
     }
 
     #[tokio::test]

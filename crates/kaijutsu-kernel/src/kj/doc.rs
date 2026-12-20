@@ -640,7 +640,7 @@ mod tests {
         let cfg_id = ContextId::new();
         register_doc_in_db(&d, cfg_id, DocKind::File, None, principal);
 
-        let c = caller_with_context(conv_ctx);
+        let c = performer_caller(&d, conv_ctx);
         let result = d.dispatch(&[s("doc"), s("list")], &c).await;
         assert!(result.is_ok(), "list failed: {}", result.message());
         match &result {
@@ -675,7 +675,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let conv = register_context_with_doc(&d, Some("named-conversation"), principal);
-        let c = caller_with_context(conv);
+        let c = performer_caller(&d, conv);
 
         let result = d.dispatch(&[s("doc"), s("list")], &c).await;
         assert!(result.is_ok(), "list failed: {}", result.message());
@@ -752,7 +752,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let conv = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(conv);
+        let c = performer_caller(&d, conv);
 
         let result = d.dispatch(&[s("doc"), s("ls")], &c).await;
         match result {
@@ -800,7 +800,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let conv = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(conv);
+        let c = performer_caller(&d, conv);
 
         let result = d
             .dispatch(&[s("doc"), s("tree"), conv.to_hex()], &c)
@@ -816,7 +816,7 @@ mod tests {
         let principal = PrincipalId::new();
         let conv = register_context_with_doc(&d, Some("c"), principal);
         let _ = insert_text_block(&d, conv, "first message");
-        let c = caller_with_context(conv);
+        let c = performer_caller(&d, conv);
 
         let result = d
             .dispatch(&[s("doc"), s("tree"), conv.to_hex()], &c)
@@ -915,7 +915,7 @@ mod tests {
         let principal = PrincipalId::new();
         let conv = register_context_with_doc(&d, Some("c"), principal);
         let _ = insert_text_block(&d, conv, "x");
-        let c = caller_with_context(conv);
+        let c = performer_caller(&d, conv);
 
         let result = d
             .dispatch(&[s("doc"), s("delete"), conv.to_hex()], &c)
