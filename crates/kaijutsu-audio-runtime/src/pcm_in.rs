@@ -950,6 +950,26 @@ mod tests {
     }
 
     #[test]
+    fn stamp_clock_reads_unverified_until_the_open_verified_monotonic_and_xruns_are_reported() {
+        let format = f32_format(8_000);
+        let base = Instant::now() - Duration::from_secs(5);
+        let mut store = PcmHistoryStore::default();
+        store.watch_started("pcm:stamp", format, base).unwrap();
+        assert_eq!(store.inventory(base).remove(0).stamp_clock, "unverified");
+        store.note_stamp_verified("pcm:stamp");
+        store.note_reader("pcm:stamp", false, 0, 2);
+        let status = store.inventory(base).remove(0);
+        assert_eq!((status.stamp_clock, status.xruns), ("monotonic", 2));
+        let json = store.inventory_json(base);
+        let source = &json["sources"][0];
+        assert_eq!((source["stamp_clock"].as_str(), source["xruns"].as_u64()), (Some("monotonic"), Some(2)), "{json}");
+        // A new watch starts unverified again.
+        store.watch_stopped("pcm:stamp", base, None);
+        store.watch_started("pcm:stamp", format, base).unwrap();
+        assert_eq!(store.inventory(base).remove(0).stamp_clock, "unverified");
+    }
+
+    #[test]
     fn stopped_capture_preserves_error_and_loss_count() {
         let format = f32_format(8_000);
         let base = Instant::now() - Duration::from_secs(1);

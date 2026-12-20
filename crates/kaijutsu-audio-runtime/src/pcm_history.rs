@@ -38,7 +38,6 @@ const CLAMP_EVIDENCE_BUCKETS: u32 = 10;
 /// blocks): an on-time block inside it makes them stalls, a run that
 /// outlasts it is a step.
 const STEP_CONFIRM_SECONDS: f64 = 0.05;
-const STAMP_UNVERIFIED_ERROR: &str = "PCM stamp clock is ambiguous and its MONOTONIC_RAW and MONOTONIC mappings disagree by over 1 ms; capture timing unverified";
 const DRIFT_BOUND_ERROR: &str =
     "PCM device rate is outside the ±200 ppm fit bound; capture timing unverified";
 
@@ -273,34 +272,6 @@ pub struct PcmHead {
     pub frame: u64,
 }
 
-/// The clock cpal's stream stamps were inferred to be on. On the hardware
-/// path ALSA stamps with MONOTONIC_RAW, or MONOTONIC if the driver refused
-/// it; cpal's fallback path stamps wakeup time on MONOTONIC and cannot be
-/// told apart from MONOTONIC hardware stamps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PcmStampClock {
-    /// Neither clock is singled out: they have not diverged (no slew), or
-    /// both stamps' envelopes moved. Fallback is not excluded.
-    #[default]
-    Ambiguous,
-    /// Hardware stamps on MONOTONIC_RAW: capture time excludes receipt
-    /// latency.
-    MonotonicRaw,
-    /// MONOTONIC stamps: hardware (receipt latency excluded) or cpal's
-    /// wakeup fallback (receipt latency included, as receipt minus delay).
-    MonotonicOrFallback,
-}
-
-/// The capture side's stamp-clock inference for a source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PcmStampState {
-    pub clock: PcmStampClock,
-    /// Ambiguous, and the candidate mappings disagree beyond the 1 ms map
-    /// bound: keep refuses.
-    pub unverified: bool,
-}
-
 /// Whether an input is delivering blocks, judged from receipt times on the
 /// owner side. Visibility only: no state reopens or ends the capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -349,7 +320,11 @@ pub struct PcmSourceStatus {
     pub gaps: u64,
     pub drift_ppm: Option<f64>,
     pub drift_clamped: bool,
-    pub stamp_clock: PcmStampClock,
+    /// "monotonic" once the PCM's timestamps were verified to be on
+    /// CLOCK_MONOTONIC (the open fails otherwise); "unverified" before that.
+    pub stamp_clock: &'static str,
+    /// Device restarts the reader recovered in place (xruns and suspends).
+    pub xruns: u64,
     /// The capture reader is discarding a start-up (or post-restart) transient
     /// and has committed nothing yet in this phase.
     pub warming: bool,
@@ -398,7 +373,8 @@ struct PcmSource {
     /// A fit has saturated the drift bound in this generation; re-anchors
     /// restart the fit but do not clear it.
     drift_clamped: bool,
-    stamp: PcmStampState,
+    stamp_verified: bool,
+    xruns: u64,
     warming: bool,
     warmup_skipped_frames: u64,
     lost_frames_estimated: u64,
@@ -506,7 +482,8 @@ impl PcmHistoryStore {
                 last_block_at: None,
                 last_end_at: None,
                 drift_clamped: false,
-                stamp: PcmStampState::default(),
+                stamp_verified: false,
+                xruns: 0,
                 warming: false,
                 warmup_skipped_frames: 0,
                 lost_frames_estimated: 0,
@@ -527,7 +504,7 @@ impl PcmHistoryStore {
             source.head = None;
             source.head_epoch_ns = None;
             source.clock = None;
-            source.stamp = PcmStampState::default();
+            source.stamp_verified = false;
             source.last_observed = now;
             source.error = error;
         }
@@ -558,20 +535,18 @@ impl PcmHistoryStore {
         self.mark_loss_with_frames(address, now, 0);
     }
 
-    /// Record the capture side's current inference of cpal's stamp clock.
-    // Nothing records a stamp state since capture reads ALSA's MONOTONIC
-    // stamps; the stamp state itself goes in the next commit.
-    #[allow(dead_code)]
-    pub(crate) fn note_stamp_state(&mut self, address: &str, stamp: PcmStampState) {
+    /// The PCM's timestamp clock was read back as MONOTONIC after being set.
+    pub(crate) fn note_stamp_verified(&mut self, address: &str) {
         if let Some(source) = self.sources.get_mut(address) {
-            source.stamp = stamp;
+            source.stamp_verified = true;
         }
     }
 
-    /// The capture reader's warm-up state, from its counters. While warming
+    /// The capture reader's warm-up state and restart count, from its counters. While warming
     /// no block has been committed in this phase, so no coverage is claimed.
-    pub(crate) fn note_warmup(&mut self, address: &str, warming: bool, skipped_frames: u64) {
+    pub(crate) fn note_reader(&mut self, address: &str, warming: bool, skipped_frames: u64, xruns: u64) {
         if let Some(source) = self.sources.get_mut(address) {
+            source.xruns = xruns;
             source.warming = warming;
             source.warmup_skipped_frames = skipped_frames;
         }
@@ -840,9 +815,6 @@ impl PcmHistoryStore {
         if source.drift_clamped {
             return Err(DRIFT_BOUND_ERROR.into());
         }
-        if source.stamp.unverified {
-            return Err(STAMP_UNVERIFIED_ERROR.into());
-        }
         let head = source
             .head
             .ok_or("PCM input has not reported a complete read head")?;
@@ -982,7 +954,8 @@ impl PcmHistoryStore {
                         .as_ref()
                         .map(|clock| clock.drift_ppb() as f64 / 1e3),
                     drift_clamped: source.drift_clamped,
-                    stamp_clock: source.stamp.clock,
+                    stamp_clock: if source.stamp_verified { "monotonic" } else { "unverified" },
+                    xruns: source.xruns,
                     warming: source.warming,
                     warmup_skipped_frames: source.warmup_skipped_frames,
                     lost_frames_estimated: source.lost_frames_estimated,
@@ -990,7 +963,6 @@ impl PcmHistoryStore {
                     error: source
                         .error
                         .clone()
-                        .or_else(|| source.stamp.unverified.then(|| STAMP_UNVERIFIED_ERROR.to_string()))
                         .or(health.error),
                 }
             })

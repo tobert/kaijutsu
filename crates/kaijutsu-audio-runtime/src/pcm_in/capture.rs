@@ -36,6 +36,9 @@ pub(super) struct OpenedCapture<P> {
     pub format: PcmFormat,
     /// Hardware buffer in frames, as read back.
     pub buffer: Frames,
+    /// The open read the timestamp clock back as MONOTONIC (it fails
+    /// otherwise); inventory reports "monotonic" only when this is true.
+    pub stamp_verified: bool,
 }
 
 /// What the reader says before it loops, in order.
@@ -157,7 +160,7 @@ where
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let OpenedCapture { pcm, format, buffer } = opened;
+    let OpenedCapture { pcm, format, buffer, stamp_verified } = opened;
     let PcmCaptureParts { producer, consumer } = match PcmCaptureQueue::split(format) {
         Ok(parts) => parts,
         Err(error) => {
@@ -172,6 +175,9 @@ where
     if let Err(error) = store.lock().expect("PCM observation lock poisoned").watch_started(&address, format, Instant::now()) {
         let _ = ready.send(Err(error));
         return;
+    }
+    if stamp_verified {
+        store.lock().expect("PCM observation lock poisoned").note_stamp_verified(&address);
     }
     let limits = store.lock().expect("PCM observation lock poisoned").limits();
     tracing::info!(
@@ -253,7 +259,7 @@ where
         {
             let mut store = store.lock().expect("PCM observation lock poisoned");
             drainer.drain(&mut consumer, &mut store, now);
-            store.note_warmup(&address, counters.warming(), counters.warmup_skipped_frames());
+            store.note_reader(&address, counters.warming(), counters.warmup_skipped_frames(), counters.xruns());
             health.observe(&store, now);
         }
         counter_log.poll(&address, &counters, now);
@@ -405,7 +411,7 @@ mod tests {
     }
 
     fn opener(fake: ThreadFake) -> impl FnOnce() -> Result<OpenedCapture<ThreadFake>, String> + Send + 'static {
-        move || Ok(OpenedCapture { pcm: fake, format: format(), buffer: BUFFER })
+        move || Ok(OpenedCapture { pcm: fake, format: format(), buffer: BUFFER, stamp_verified: true })
     }
 
     fn spawn(fake: ThreadFake, rt_priority: u8) -> PcmInputHandle {

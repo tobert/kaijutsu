@@ -221,6 +221,7 @@ impl Live {
         let reader = Reader::new(parts.producer, config, counters.clone(), Arc::new(AtomicBool::new(false)));
         let mut store = PcmHistoryStore::default();
         let generation = store.watch_started(ADDRESS, format, Instant::now()).unwrap();
+        store.note_stamp_verified(ADDRESS);
         Self {
             reader, pcm: Probe::new(opened.pcm, native_rate(), opened.buffer, now_cell.clone()), consumer: parts.consumer, counters, store,
             drainer: QueueDrainer::new(ADDRESS.into(), format), generation,
@@ -256,7 +257,7 @@ impl Live {
             }
             self.drainer.drain(&mut self.consumer, &mut self.store, Instant::now());
             // The owner thread does this in production.
-            self.store.note_warmup(ADDRESS, self.counters.warming(), self.counters.warmup_skipped_frames());
+            self.store.note_reader(ADDRESS, self.counters.warming(), self.counters.warmup_skipped_frames(), self.counters.xruns());
         }
     }
 

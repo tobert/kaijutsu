@@ -139,7 +139,8 @@ pub(crate) fn open_capture(name: &str, native_rate: u32) -> Result<OpenedCapture
         .map_err(|error| format!("cannot open '{name}' for capture: {error}"))?;
     let (format, buffer) = configure(&pcm, name, native_rate, playback)?;
     pcm.prepare().map_err(|error| format!("cannot prepare '{name}' for capture: {error}"))?;
-    Ok(OpenedCapture { pcm: AlsaPcm { pcm }, format, buffer })
+    // `configure` fails the open unless verify_sw_params passed on the read-back.
+    Ok(OpenedCapture { pcm: AlsaPcm { pcm }, format, buffer, stamp_verified: true })
 }
 
 fn configure(pcm: &PCM, name: &str, native_rate: u32, playback: Option<(Frames, Frames)>) -> Result<(PcmFormat, Frames), String> {
