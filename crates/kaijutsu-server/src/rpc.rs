@@ -3812,6 +3812,11 @@ impl kernel::Server for KernelImpl {
                 .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
         );
         pry!(require_context_exists(&self.kernel, context_id));
+        // The REPL is a person's terminal, and its snapshot carries the
+        // person's scrollback and history: attaching takes what running does.
+        if crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id).is_err() {
+            return Promise::err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
+        }
         let client_label = pry!(pry!(p.get_client_label()).to_str()).to_owned();
         let client_label = if client_label.is_empty() { None } else { Some(client_label) };
         let (principal, session_id) = {
@@ -3867,13 +3872,15 @@ impl kernel::Server for KernelImpl {
                 if repl.principal() != principal {
                     return Err(capnp::Error::failed(format!("repl {repl_id} belongs to another principal")));
                 }
-                // The REPL follows its context across rotation, so the gate asks
-                // about the context it is bound to now, on every invocation. The
-                // reply has no refusal arm, so a refusal is a failed call.
-                if crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, repl.context_id()).is_err() {
+                // The REPL is a person's terminal: only the owner's `user` key
+                // runs it, never the connection's own seat. Its shell follows
+                // rotation and `kj context switch`, so the gate asks about the
+                // context the shell runs in now, on every invocation. The reply
+                // has no refusal arm, so a refusal is a failed call.
+                if crate::console_assist_wire::gate_input(&connection.borrow(), &kernel.kernel, repl.running_context()).is_err() {
                     return Err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
                 }
-                let reply = repl.execute(&kernel.kernel, &code).await;
+                let reply = repl.execute(&kernel.kernel, &code).await.map_err(capnp::Error::failed)?;
                 let mut b = results.get().init_reply();
                 write_repl_entry(b.reborrow().init_entry(), &reply.entry);
                 b.set_cwd(&reply.cwd);
@@ -3895,12 +3902,14 @@ impl kernel::Server for KernelImpl {
         let _span = extract_rpc_trace(p.get_trace(), "repl_interrupt").entered();
         let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
         let principal = self.connection.borrow().principal;
+        // A key that may not run the REPL may not stop what it runs either.
         let interrupted = self
             .kernel
             .kernel
             .repls()
             .get(repl_id)
             .filter(|r| r.principal() == principal)
+            .filter(|r| crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, r.running_context()).is_ok())
             .is_some_and(|r| r.interrupt());
         results.get().set_interrupted(interrupted);
         Promise::ok(())
@@ -3918,6 +3927,13 @@ impl kernel::Server for KernelImpl {
             let conn = self.connection.borrow();
             (conn.principal, conn.session_id)
         };
+        // Resetting ends the person's REPL and starts one under this
+        // connection, so it takes what running does.
+        if let Some(repl) = self.kernel.kernel.repls().get(repl_id)
+            && crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, repl.running_context()).is_err()
+        {
+            return Promise::err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
+        }
         let kernel = self.kernel.clone();
         Promise::from_future(
             async move {

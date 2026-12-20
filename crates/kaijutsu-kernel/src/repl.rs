@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::kj::KjDispatcher;
+use crate::mcp::ShellHookVerdict;
 use crate::runtime::context_engine::{session_context_map, SessionContextMap};
 use crate::runtime::context_shell::{ContextShellInputs, ShellCwd, ShellIdentity};
 use crate::runtime::embedded_kaish::{EmbeddedKaish, OutputProfile};
@@ -143,6 +144,7 @@ pub struct ReplSession {
     id: ReplId,
     context_id: Mutex<ContextId>,
     principal: PrincipalId,
+    session_id: SessionId,
     suspended_client: Arc<Mutex<Option<String>>>,
     pending_action: Arc<Mutex<Option<ReplAction>>>,
     kaish: EmbeddedKaish,
@@ -163,6 +165,14 @@ impl ReplSession {
 
     pub fn context_id(&self) -> ContextId {
         *self.context_id.lock()
+    }
+
+    /// The context the REPL's shell runs in now. `kj context switch` inside
+    /// the REPL moves it without moving the associated context
+    /// ([`Self::context_id`]); rotation moves both.
+    pub fn running_context(&self) -> ContextId {
+        // `build_session` and `rebind_context` always set the shell's context.
+        self.kaish.context_id().unwrap_or_else(|| self.context_id())
     }
 
     /// Update the associated context (e.g., when a context rotates to a successor).
@@ -210,8 +220,11 @@ impl ReplSession {
         assemble_jobs(client_label.as_deref(), &kaish_jobs, editor)
     }
 
-    /// Execute one kaish statement in this persistent REPL.
-    pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> ReplExecReply {
+    /// Execute one kaish statement in this persistent REPL. The statement
+    /// first meets the shell's `PreCall` hooks and gate tiers; `PostCall`
+    /// hooks do not run. Anything but an allow returns `Err` with the
+    /// refusal's text, and the statement does not run.
+    pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
         let trimmed = code.trim();
         if !trimmed.is_empty() {
@@ -227,6 +240,23 @@ impl ReplSession {
 
         let cancel = CancellationToken::new();
         *self.active_cancel.lock() = Some(cancel.clone());
+        // The hooks see the identity the REPL's shell runs `kj` as: the
+        // principal and session that opened it (see `build_session`), in the
+        // context the shell runs in now.
+        let call = crate::mcp::CallContext::new(self.principal, self.running_context(), self.session_id, kernel.id())
+            .with_actor(self.principal, None);
+        // The reply has no refusal arm and no place for a hook's substitute
+        // result, so each of those fails the call instead.
+        let admitted = match kernel.broker().shell_pre_call_hooks(code, &call, &cancel).await {
+            ShellHookVerdict::Proceed(judged) => crate::council::programs::verify_judged(kernel.vfs().as_ref(), &judged).await,
+            ShellHookVerdict::ShortCircuit(_) => Err("nothing was run: a pre-call hook answered in the statement's place, \
+                and the REPL has no reply for a substitute result".to_string()),
+            ShellHookVerdict::Denied(refusal) => Err(refusal.to_string()),
+        };
+        if let Err(refusal) = admitted {
+            *self.active_cancel.lock() = None;
+            return Err(refusal);
+        }
         let opts = ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
 
         let started = Instant::now();
@@ -279,13 +309,13 @@ impl ReplSession {
 
         let cwd = self.kaish.cwd().await.to_string_lossy().into_owned();
         let jobs = self.list_jobs(kernel).await;
-        ReplExecReply {
+        Ok(ReplExecReply {
             entry,
             cwd,
             jobs,
             resume_client,
             host_suspend,
-        }
+        })
     }
 }
 
@@ -790,6 +820,7 @@ impl ReplManager {
             id: repl_id,
             context_id: Mutex::new(context_id),
             principal,
+            session_id,
             suspended_client,
             pending_action,
             kaish,
@@ -821,6 +852,15 @@ mod tests {
         crate::kj::test_helpers::register_context(d, Some(label), None, principal)
     }
 
+    /// A person, as `replExec` requires, with the gate's dispatcher wired: an
+    /// actor that is not a live root character asks for every statement no
+    /// gate key covers.
+    async fn person(d: &Arc<KjDispatcher>) -> PrincipalId {
+        d.set_self_arc();
+        d.kernel().broker().set_kj_dispatcher(d).await;
+        crate::kj::test_helpers::root_character(d)
+    }
+
     async fn open_repl(
         d: &Arc<KjDispatcher>,
         ctx: ContextId,
@@ -846,7 +886,7 @@ mod tests {
     #[tokio::test]
     async fn repl_seeds_context_env_and_persists_state_across_commands() {
         let d = Arc::new(test_dispatcher_rc().await);
-        let principal = PrincipalId::system();
+        let principal = person(&d).await;
         let ctx = make_context(&d, "root", principal);
 
         // Seed a durable context env var before opening the REPL.
@@ -857,14 +897,14 @@ mod tests {
             .unwrap();
 
         let repl = open_repl(&d, ctx, principal, "kaijutsu-tui (root)").await;
-        let seeded = repl.execute(d.kernel(), "echo $KAIJUTSU_REPL_SEED").await;
+        let seeded = repl.execute(d.kernel(), "echo $KAIJUTSU_REPL_SEED").await.unwrap();
         assert_eq!(seeded.entry.exit_code, 0, "stderr: {}", seeded.entry.stderr);
         assert_eq!(seeded.entry.stdout.trim(), "hello-seed");
 
         // Shell variable set in one command persists into the next.
-        let set = repl.execute(d.kernel(), "FOO=bar").await;
+        let set = repl.execute(d.kernel(), "FOO=bar").await.unwrap();
         assert_eq!(set.entry.exit_code, 0);
-        let read = repl.execute(d.kernel(), "echo $FOO").await;
+        let read = repl.execute(d.kernel(), "echo $FOO").await.unwrap();
         assert_eq!(read.entry.stdout.trim(), "bar");
 
         // Re-attaching the same context returns the same REPL with history & entries.
@@ -878,14 +918,14 @@ mod tests {
     #[tokio::test]
     async fn kj_defaults_to_associated_context_and_follows_rotation_rebind() {
         let d = Arc::new(test_dispatcher_rc().await);
-        let principal = PrincipalId::system();
+        let principal = person(&d).await;
         let ctx_a = make_context(&d, "banto", principal);
         let ctx_b = make_context(&d, "rotated-successor", principal);
 
         let repl = open_repl(&d, ctx_a, principal, "kaijutsu-tui (banto)").await;
-        repl.execute(d.kernel(), "KEEP_ME=alive").await;
+        repl.execute(d.kernel(), "KEEP_ME=alive").await.unwrap();
 
-        let before = repl.execute(d.kernel(), "kj context info --json").await;
+        let before = repl.execute(d.kernel(), "kj context info --json").await.unwrap();
         assert_eq!(before.entry.exit_code, 0, "stderr: {}", before.entry.stderr);
         assert!(
             before.entry.stdout.contains(&ctx_a.to_hex())
@@ -902,9 +942,9 @@ mod tests {
         assert_eq!(rebound.id(), repl.id());
 
         // Shell vars survived rotation, and `kj` now defaults to ctx_b.
-        let kept = rebound.execute(d.kernel(), "echo $KEEP_ME").await;
+        let kept = rebound.execute(d.kernel(), "echo $KEEP_ME").await.unwrap();
         assert_eq!(kept.entry.stdout.trim(), "alive");
-        let after = rebound.execute(d.kernel(), "kj context info --json").await;
+        let after = rebound.execute(d.kernel(), "kj context info --json").await.unwrap();
         assert_eq!(after.entry.exit_code, 0, "stderr: {}", after.entry.stderr);
         assert!(
             after.entry.stdout.contains(&ctx_b.to_hex())
@@ -918,47 +958,47 @@ mod tests {
     #[tokio::test]
     async fn fg_and_jobs_mix_suspended_client_with_kaish_background_jobs() {
         let d = Arc::new(test_dispatcher_rc().await);
-        let principal = PrincipalId::system();
+        let principal = person(&d).await;
         let ctx = make_context(&d, "coder-1", principal);
         let repl = open_repl(&d, ctx, principal, "kaijutsu-tui (coder-1)").await;
 
         // Bare `fg` with no bg jobs resumes the client.
-        let back = repl.execute(d.kernel(), "fg").await;
+        let back = repl.execute(d.kernel(), "fg").await.unwrap();
         assert_eq!(back.entry.exit_code, 0);
         assert!(back.resume_client, "bare fg with no bg jobs must resume client");
 
         // Start a background kaish job (builtin `sleep`, no host exec needed).
-        let bg = repl.execute(d.kernel(), "sleep 0.2 &").await;
+        let bg = repl.execute(d.kernel(), "sleep 0.2 &").await.unwrap();
         assert_eq!(bg.entry.exit_code, 0, "stderr: {}", bg.entry.stderr);
 
         // `jobs` shows both [0] Stopped kaijutsu-tui and [1] Running sleep 0.2.
-        let listed = repl.execute(d.kernel(), "jobs").await;
+        let listed = repl.execute(d.kernel(), "jobs").await.unwrap();
         assert_eq!(listed.entry.exit_code, 0);
         assert!(listed.entry.stdout.contains("kaijutsu-tui (coder-1)"), "jobs: {}", listed.entry.stdout);
         assert!(listed.entry.stdout.contains("sleep 0.2"), "jobs: {}", listed.entry.stdout);
 
         // `fg tui` returns to the client even while job 1 is running.
-        let to_tui = repl.execute(d.kernel(), "fg tui").await;
+        let to_tui = repl.execute(d.kernel(), "fg tui").await.unwrap();
         assert_eq!(to_tui.entry.exit_code, 0);
         assert!(to_tui.resume_client);
 
         // `fg %1` foregrounds and waits on job 1 (does not resume client).
-        let waited = repl.execute(d.kernel(), "fg %1").await;
+        let waited = repl.execute(d.kernel(), "fg %1").await.unwrap();
         assert_eq!(waited.entry.exit_code, 0, "stderr: {}", waited.entry.stderr);
         assert!(!waited.resume_client);
 
         // `suspend` signals host SIGTSTP.
-        let susp = repl.execute(d.kernel(), "suspend").await;
+        let susp = repl.execute(d.kernel(), "suspend").await.unwrap();
         assert!(susp.host_suspend);
     }
 
     #[tokio::test]
     async fn reset_replaces_repl_state_without_touching_context() {
         let d = Arc::new(test_dispatcher_rc().await);
-        let principal = PrincipalId::system();
+        let principal = person(&d).await;
         let ctx = make_context(&d, "root", principal);
         let repl = open_repl(&d, ctx, principal, "kaijutsu-tui (root)").await;
-        repl.execute(d.kernel(), "EPHEMERAL=gone").await;
+        repl.execute(d.kernel(), "EPHEMERAL=gone").await.unwrap();
 
         let fresh = d
             .kernel()
@@ -967,7 +1007,7 @@ mod tests {
             .await
             .expect("reset repl");
         assert_ne!(fresh.id(), repl.id());
-        let check = fresh.execute(d.kernel(), "echo \"val:${EPHEMERAL}\" ").await;
+        let check = fresh.execute(d.kernel(), "echo \"val:${EPHEMERAL}\" ").await.unwrap();
         assert_eq!(check.entry.stdout.trim(), "val:");
     }
 }

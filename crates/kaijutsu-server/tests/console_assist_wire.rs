@@ -1295,11 +1295,13 @@ mod input_authority {
         });
     }
 
-    /// The streaming `execute` door and the REPL door: each invocation takes the
-    /// shell door's rule (the owner's user key, or the connection's own seat), and
-    /// the refusal reads as a context that is not there.
+    /// The streaming `execute` door and the REPL door, asked on each invocation.
+    /// The streaming door takes the shell door's rule (the owner's user key, or
+    /// the connection's own seat); the REPL takes the owner's user key alone.
+    /// Either refusal reads as a context that is not there.
     mod streaming_and_repl_doors {
         use super::*;
+        use kaijutsu_kernel::mcp::{AskSpec, CallContext, GlobPattern, Hook, HookAction, HookBody, HookEntry, HookId, KernelCallParams, KernelToolResult, McpResult};
 
         /// Join `ctx` as `who` and run on the streaming door.
         async fn streaming(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<u64, RpcError> {
@@ -1311,7 +1313,7 @@ mod input_authority {
         /// Attach as `who` and run on the REPL door.
         async fn repl(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<String, RpcError> {
             let key = rig.session(who).await;
-            let attached = key.repl_attach(ctx, who).await.expect("attaching runs nothing");
+            let attached = key.repl_attach(ctx, who).await?;
             key.repl_exec(attached.repl_id, "echo through-the-repl").await.map(|reply| format!("{:?}", reply.entry))
         }
 
@@ -1344,15 +1346,144 @@ mod input_authority {
             });
         }
 
-        /// The seat is the shell door's second way in, so it is the doors' too.
+        /// The seat is the shell door's second way in, so the streaming door
+        /// takes it. The REPL is a person's terminal and does not.
         #[test]
-        fn the_agents_own_seat_runs_on_both_doors() {
+        fn the_agents_own_seat_runs_the_streaming_door_and_not_the_repl() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = rig.ordinary(&amy, "agent-seat").await;
                 streaming(&rig, "agent", ctx).await.expect("the agent's own seat runs a streaming command");
-                repl(&rig, "agent", ctx).await.expect("the agent's own seat runs the REPL");
+                let before = rig.state_of(ctx);
+                let refused = repl(&rig, "agent", ctx).await;
+                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "repl: {refused:?}");
+                assert_eq!(rig.state_of(ctx), before);
+            });
+        }
+
+        /// The owner's other keys share her principal, so they would find her
+        /// REPL: they may not read it, run in it, stop it or reset it.
+        #[test]
+        fn the_owners_non_user_keys_cannot_attach_run_stop_or_reset_her_repl() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let attached = amy.repl_attach(ctx, "user").await.unwrap();
+                amy.repl_exec(attached.repl_id, "export REPL_KEPT=yes").await.expect("the owner's user key runs the REPL");
+                // A second connection of hers runs a command the others try to stop.
+                let running = rig.session("user").await;
+                let repl_id = attached.repl_id;
+                let slow = tokio::task::spawn_local(async move { running.repl_exec(repl_id, "sleep 1").await });
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                for who in ["unknown", "mcp"] {
+                    let key = rig.session(who).await;
+                    let attach = key.repl_attach(ctx, who).await;
+                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                        "{who}: attach: {:?}", attach.map(|snapshot| snapshot.history));
+                    let run = key.repl_exec(attached.repl_id, "export REPL_KEPT=no").await;
+                    assert!(run.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: exec: {run:?}");
+                    assert!(!key.repl_interrupt(attached.repl_id).await.unwrap(), "{who}: stopped the owner's command");
+                    let reset = key.repl_reset(attached.repl_id).await;
+                    assert!(reset.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                        "{who}: reset: {:?}", reset.map(|snapshot| snapshot.repl_id));
+                }
+                let slept = slow.await.unwrap().expect("the owner's command ran");
+                assert_eq!(slept.entry.exit_code, 0, "the owner's command was stopped: {:?}", slept.entry);
+                let kept = amy.repl_exec(attached.repl_id, "echo \"kept:${REPL_KEPT}\"").await.expect("her REPL is still hers");
+                assert_eq!(kept.entry.stdout.trim(), "kept:yes", "{:?}", kept.entry);
+            });
+        }
+
+        /// Install `action` as a `PreCall` hook on the shell tool in `ctx`, as
+        /// a person or an rc script would.
+        async fn hook_shell(rig: &Rig, ctx: ContextId, id: &str, action: HookAction) {
+            rig.kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+                id: HookId(id.into()), match_instance: None, match_tool: Some(GlobPattern("shell".into())),
+                match_context: Some(ctx), match_principal: None, action, priority: 0, kaish_script_id: None,
+            });
+        }
+
+        /// Records each command a `PreCall` hook was shown, and lets it run.
+        struct Witness(Arc<std::sync::Mutex<Vec<String>>>);
+
+        #[async_trait::async_trait]
+        impl Hook for Witness {
+            async fn invoke(&self, params: &KernelCallParams, _: &CallContext, _: &tokio_util::sync::CancellationToken) -> McpResult<()> {
+                let command = params.arguments.get("command").and_then(|c| c.as_str()).unwrap_or_default();
+                self.0.lock().unwrap().push(command.to_owned());
+                Ok(())
+            }
+        }
+
+        /// A REPL statement meets the shell's `PreCall` hooks, as a shell
+        /// submission does, and runs when they let it.
+        #[test]
+        fn a_repl_statement_meets_the_shell_pre_call_hook() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                hook_shell(&rig, ctx, "repl-witness", HookAction::Invoke(HookBody::Builtin {
+                    name: "repl-witness".into(), hook: Arc::new(Witness(seen.clone())) })).await;
+                // The test's gate allows `echo` outright, and an allowed program
+                // meets no hook; `export` is a statement no key covers.
+                let key = rig.session("user").await;
+                let attached = key.repl_attach(ctx, "user").await.unwrap();
+                key.repl_exec(attached.repl_id, "export REPL_SEEN=yes").await.expect("the witness lets the statement run");
+                assert_eq!(*seen.lock().unwrap(), ["export REPL_SEEN=yes"], "the hook did not see the REPL statement");
+                let after = key.repl_exec(attached.repl_id, "echo \"seen:${REPL_SEEN}\"").await.unwrap();
+                assert_eq!(after.entry.stdout.trim(), "seen:yes", "{:?}", after.entry);
+            });
+        }
+
+        /// `kj context switch` moves the REPL's shell: the next statement meets
+        /// the hooks of the context it now runs in.
+        #[test]
+        fn a_repl_statement_meets_the_hooks_of_the_context_its_shell_switched_to() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let first = rig.ordinary(&amy, "first").await;
+                let second = rig.ordinary(&amy, "second").await;
+                let key = rig.session("user").await;
+                let attached = key.repl_attach(first, "user").await.unwrap();
+                let switched = key.repl_exec(attached.repl_id, &format!("kj context switch '{}'", second.to_hex())).await.unwrap();
+                assert_eq!(switched.entry.exit_code, 0, "{:?}", switched.entry);
+                hook_shell(&rig, second, "second-only", HookAction::Deny("not in the second context".into())).await;
+                let refused = key.repl_exec(attached.repl_id, "export REPL_WHERE=second").await;
+                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("not in the second context")), "{refused:?}");
+            });
+        }
+
+        /// Anything but a plain allow from `PreCall` fails the call, and the
+        /// statement does not run. The REPL's reply has no refusal arm and no
+        /// place for a hook's substitute result.
+        #[test]
+        fn a_repl_statement_the_pre_call_hook_does_not_allow_does_not_run() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let amy = rig.session("user").await;
+                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let key = rig.session("user").await;
+                let attached = key.repl_attach(ctx, "user").await.unwrap();
+                let substitute = KernelToolResult::text("substitute");
+                for (n, action, expected) in [
+                    (1, HookAction::Deny("not from the REPL".into()), "not from the REPL"),
+                    (2, HookAction::Ask(AskSpec { description: Some("REPL ask".into()) }), "waiting on its reviewer"),
+                    (3, HookAction::ShortCircuit(substitute), "in the statement's place"),
+                ] {
+                    hook_shell(&rig, ctx, "repl-gate", action).await;
+                    let refused = key.repl_exec(attached.repl_id, &format!("export REPL_MARK={n}")).await;
+                    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains(expected)), "{n}: {refused:?}");
+                    rig.kernel.kernel.broker().hooks().write().await.pre_call.entries.clear();
+                }
+                let asks = rig.kernel.kernel_db.lock().list_pending_asks().unwrap();
+                assert_eq!(asks.len(), 1, "the ask hook opened one ask: {asks:?}");
+                let after = key.repl_exec(attached.repl_id, "echo \"mark:${REPL_MARK}\"").await.expect("no hook now");
+                assert_eq!(after.entry.stdout.trim(), "mark:", "a refused statement ran: {:?}", after.entry);
             });
         }
 

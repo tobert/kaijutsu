@@ -67,16 +67,27 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   native rate and rodio resamples each cue at the sink. Open: a shared
   kernel helper (symphonia decode, rubato resample) so consumers stop
   each carrying their own, and a measure of its cost on the workers.
-- **House verbs are authorized per seat, and two entries skip a gate.**
+- **House verbs are authorized per seat, and `executeKj` skips the facade.**
   Found while opening PCM keep (Kaibo review, 2026-12-19). `verb_restrictions`
   reads the addressed context's binding, not the caller's, so any
   authenticated principal that knows a house context's id can run a house verb
-  there through `executeKj`, `shellExecute`, `execute` or `replExec`. `replExec`
-  runs kaish with no `shell_pre_call_hooks`, so the REPL skips the shell gate's
-  ask tier; `executeKj` skips the facade check `shellExecute` applies. The
-  design calls capabilities focus, not security (`docs/instrument-design.md`),
-  but the gate's ask tier is meant to see every statement. Decide whether the
-  REPL should meet the gate and `executeKj` the facade.
+  there through `executeKj`, `shellExecute` or `execute`.
+  `executeKj` skips the facade check `shellExecute` applies. The design calls
+  capabilities focus, not security (`docs/instrument-design.md`). Decide
+  whether `executeKj` should meet the facade. The REPL now meets the shell's
+  `PreCall` hooks (`docs/operating.md`, "Input authority"), but not `PostCall`
+  hooks or the facade check, and it writes no shell-operation receipt. Its
+  reply has no refusal arm, so an ask fails the call and its approval runs the
+  statement in the context's shell rather than the REPL. Decide whether
+  `replExec` should carry a refusal like `shellSubmit` and run through
+  `command::run_without_blocks`.
+- **A REPL's `kj` keeps the session that opened it.** `build_session` fixes the
+  REPL's `ShellIdentity.session` to the opening connection, and `kj` checks
+  that session for the person's own hands (`session_acts_as_owner`). After
+  the person reconnects and reattaches, `replExec` passes the `user` key gate
+  but `kj ledger allow` in the REPL sees a closed session and refuses
+  (inferred from the code, not reproduced). Decide whether a REPL takes the
+  attaching connection's session.
 - **Why a mismatched period wedges the bluebox is not established.** A 240/9600
   capture beside 241/482 playback wedged it (2026-12-19); 241/9640 beside the
   same playback ran clean for 60 s, so capture now matches playback's period and
