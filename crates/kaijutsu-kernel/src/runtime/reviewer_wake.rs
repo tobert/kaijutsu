@@ -156,7 +156,7 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
                 || approval_ledger::generation::current(db.conn_for_ledger()).ok() != Some(generation)
             { break; }
         }
-        let message = format!("Pending approval asks: {}. Inspect each with `kj ledger show <id>` before deciding.", ids.join(", "));
+        let message = format!("Pending approval asks: {}. Inspect each with `kj ledger show '<id>'` before deciding.", ids.join(", "));
         let block = match tracker.pending.get(&seat) {
             Some((_, block)) => *block,
             None => {
