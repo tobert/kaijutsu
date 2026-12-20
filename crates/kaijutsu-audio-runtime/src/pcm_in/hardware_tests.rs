@@ -507,8 +507,19 @@ fn hardware_geometry_soak() {
     let opened = open_capture_forced(&pcm_name(), native_rate(), env("KAIJUTSU_TEST_PERIOD"), env("KAIJUTSU_TEST_BUFFER"))
         .expect("open the capture device at that geometry");
     let mut live = Live::open_with(opened);
+    // KAIJUTSU_TEST_RT=<priority> runs this reader thread real-time, as the
+    // production reader is, so the soak and the deploy compare.
+    if let Some(priority) = std::env::var("KAIJUTSU_TEST_RT").ok().map(|p| p.parse::<u8>().expect("an RT priority 1-99")) {
+        match crate::scheduling::set_priority(priority) {
+            Ok(()) => println!("reader thread at SCHED_RR {priority}"),
+            Err(error) => println!("WARNING: {error}; the soak runs at normal priority"),
+        }
+    } else {
+        println!("reader thread at normal priority (set KAIJUTSU_TEST_RT=<prio> for RT)");
+    }
     live.start();
     live.run(Duration::from_secs(secs));
+    crate::scheduling::normal_priority();
     live.report();
     let c = &live.counters;
     println!(

@@ -113,14 +113,39 @@ pub(crate) fn playback_proc_path(name: &str, resolve: impl Fn(&str) -> Option<u3
     Ok(format!("/proc/asound/card{index}/pcm{device}p/sub0/hw_params"))
 }
 
-/// Capture next to a running playback stream takes the playback's period and
-/// buffer. Live evidence: cpal's capture (period 241, buffer 482) coexists
-/// with running playback on the bluebox, while a 240/9600 request wedged the
-/// device until it was power-cycled.
-pub(crate) fn match_running_playback(chosen: CaptureParams, playback: Option<(Frames, Frames)>) -> CaptureParams {
+/// Policy switch for capture beside running playback. `false`: take
+/// playback's period and buffer (cpal's proven 241/482, which overruns on its
+/// own: the 2026-12-19 soaks saw 6 xruns a minute with no playback open).
+/// `true`: take playback's period and keep a 40-period buffer (241 / 9640).
+/// Not enabled until 241/9640 is shown not to wedge the card beside playback.
+pub(crate) const MATCH_PLAYBACK_PERIOD_ONLY: bool = false;
+
+/// Capture next to a running playback stream follows its geometry per
+/// `MATCH_PLAYBACK_PERIOD_ONLY` (callers pass it). Live evidence: cpal's capture
+/// (period 241, buffer 482) coexists with running playback on the bluebox,
+/// while a 240/9600 request wedged the device until it was power-cycled.
+pub(crate) fn match_running_playback_with(chosen: CaptureParams, playback: Option<(Frames, Frames)>, period_only: bool) -> CaptureParams {
     match playback {
+        Some((period, _)) if period_only => CaptureParams { period, buffer: period * BUFFER_PERIODS, ..chosen },
         Some((period, buffer)) => CaptureParams { period, buffer, ..chosen },
         None => chosen,
+    }
+}
+
+/// Check the geometry the driver gave against the one asked for beside
+/// playback. `_near` may adjust, and capture beside playback must not run
+/// mismatched: both period and buffer must equal playback's, or with
+/// `period_only` the period must, and the buffer must hold at least 8 periods.
+pub(crate) fn check_playback_geometry(got: (Frames, Frames), playback: Option<(Frames, Frames)>, period_only: bool) -> Result<(), String> {
+    let Some((want_period, want_buffer)) = playback else { return Ok(()) };
+    let ok = if period_only { got.0 == want_period && got.1 >= got.0 * 8 } else { got == (want_period, want_buffer) };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "playback is running at period {want_period} / buffer {want_buffer} but the driver gave capture {} / {}; refusing to run them mismatched",
+            got.0, got.1
+        ))
     }
 }
 
@@ -216,10 +241,36 @@ mod tests {
     #[test]
     fn capture_beside_running_playback_takes_its_period_and_buffer() {
         let chosen = choose_capture_params(&ALL, (2, 2), (8_000, 96_000), 48_000).unwrap();
-        let beside = match_running_playback(chosen, Some((241, 482)));
+        let beside = match_running_playback_with(chosen, Some((241, 482)), false);
         assert_eq!((beside.period, beside.buffer), (241, 482));
         assert_eq!((beside.format, beside.channels, beside.rate), (chosen.format, chosen.channels, chosen.rate));
-        assert_eq!(match_running_playback(chosen, None), chosen, "alone, the requested geometry stands");
+        assert_eq!(match_running_playback_with(chosen, None, false), chosen, "alone, the requested geometry stands");
+    }
+
+    #[test]
+    fn the_period_only_policy_keeps_a_forty_period_buffer() {
+        let chosen = choose_capture_params(&ALL, (2, 2), (8_000, 96_000), 48_000).unwrap();
+        let beside = match_running_playback_with(chosen, Some((241, 482)), true);
+        assert_eq!((beside.period, beside.buffer), (241, 9_640));
+        let both = match_running_playback_with(chosen, Some((241, 482)), false);
+        assert_eq!((both.period, both.buffer), (241, 482));
+        assert_eq!(match_running_playback_with(chosen, None, true), chosen);
+    }
+
+    #[test]
+    fn the_read_back_must_match_what_the_policy_asked() {
+        assert!(check_playback_geometry((241, 482), Some((241, 482)), false).is_ok());
+        assert!(check_playback_geometry((241, 9_640), Some((241, 482)), false).is_err());
+        assert!(check_playback_geometry((241, 9_640), Some((241, 482)), true).is_ok());
+        assert!(check_playback_geometry((240, 9_640), Some((241, 482)), true).is_err(), "the period must match");
+        assert!(check_playback_geometry((241, 482), Some((241, 482)), true).is_err(), "a 2-period buffer is not the policy");
+        assert!(check_playback_geometry((240, 9_600), None, true).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn the_policy_switch_is_off_until_the_hardware_says_otherwise() {
+        assert!(!MATCH_PLAYBACK_PERIOD_ONLY);
     }
 
     #[test]

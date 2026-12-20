@@ -28,7 +28,7 @@ use alsa::pcm::{AudioTstampType, Format, Frames, TstampType};
 use alsa_sys as sys;
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat};
 
-use super::alsa_params::{choose_capture_params, classify_playback, match_running_playback, playback_proc_path, verify_sw_params, PlaybackState};
+use super::alsa_params::{check_playback_geometry, choose_capture_params, classify_playback, match_running_playback_with, playback_proc_path, verify_sw_params, PlaybackState, MATCH_PLAYBACK_PERIOD_ONLY};
 use super::alsa_status::{state_from_raw, MonotonicNs, StatusSnapshot};
 use super::capture::OpenedCapture;
 use super::reader::{CapturePcm, Errno};
@@ -267,16 +267,22 @@ pub(crate) fn open_capture_forced(name: &str, native_rate: u32, period: Frames, 
 fn open_capture_inner(name: &str, native_rate: u32, forced: Option<(Frames, Frames)>) -> Result<OpenedCapture<AlsaPcm>, String> {
     // Before the device is touched: playback beside capture decides the geometry.
     let real = running_playback_geometry(name)?;
-    let playback = match forced {
+    // Say what the card's playback really is, apart from what we ask for.
+    match real {
+        Some((period, buffer)) => tracing::info!(device = name, period, buffer, "playback is open on this card"),
+        None => tracing::info!(device = name, "no playback is open on this card"),
+    }
+    let (playback, period_only) = match forced {
         Some(forced) => {
             if real.is_some_and(|real| real != forced) && std::env::var("KAIJUTSU_TEST_ALLOW_MISMATCH").as_deref() != Ok("1") {
                 return Err(format!(
                     "music input '{name}': playback is open at {real:?}; refusing to force capture to {forced:?} beside it without KAIJUTSU_TEST_ALLOW_MISMATCH=1"
                 ));
             }
-            Some(forced)
+            tracing::info!(device = name, period = forced.0, buffer = forced.1, "capture geometry forced by the test");
+            (Some(forced), false)
         }
-        None => real,
+        None => (real, MATCH_PLAYBACK_PERIOD_ONLY),
     };
     let cname = CString::new(name).map_err(|_| format!("'{name}' is not a valid PCM name"))?;
     let mut raw = ptr::null_mut();
@@ -290,7 +296,7 @@ fn open_capture_inner(name: &str, native_rate: u32, forced: Option<(Frames, Fram
     }
     // From here `Drop` frees both.
     let pcm = AlsaPcm { pcm: raw, status };
-    let (format, buffer) = configure(&pcm, name, native_rate, playback)?;
+    let (format, buffer) = configure(&pcm, name, native_rate, playback, period_only, forced.is_some())?;
     check(unsafe { sys::snd_pcm_prepare(pcm.pcm) }).map_err(|e| format!("cannot prepare '{name}' for capture: {}", os_error(e)))?;
     // A freshly prepared stream reads Prepared with a zero trigger and no
     // frames. Anything else means the status read is not what the driver wrote
@@ -303,7 +309,7 @@ fn open_capture_inner(name: &str, native_rate: u32, forced: Option<(Frames, Fram
     Ok(OpenedCapture { pcm, format, buffer, stamp_verified: true })
 }
 
-fn configure(pcm: &AlsaPcm, name: &str, native_rate: u32, playback: Option<(Frames, Frames)>) -> Result<(PcmFormat, Frames), String> {
+fn configure(pcm: &AlsaPcm, name: &str, native_rate: u32, playback: Option<(Frames, Frames)>, period_only: bool, forced: bool) -> Result<(PcmFormat, Frames), String> {
     let fail = |what: &str, e: Errno| format!("music input '{name}': {what}: {}", os_error(e));
     macro_rules! sys_try {
         ($what:expr, $call:expr) => {
@@ -329,9 +335,9 @@ fn configure(pcm: &AlsaPcm, name: &str, native_rate: u32, playback: Option<(Fram
         sys_try!("cannot read the rate range", sys::snd_pcm_hw_params_get_rate_max(hw.0, &mut rmax, &mut dir));
         let chosen = choose_capture_params(&formats, (cmin, cmax), (rmin, rmax), native_rate)
             .map_err(|error| format!("music input '{name}': {error}"))?;
-        let chosen = match_running_playback(chosen, playback);
-        if let Some((period, buffer)) = playback {
-            tracing::info!(device = name, period, buffer, "playback is open on this card; capture takes its period and buffer");
+        let chosen = match_running_playback_with(chosen, playback, period_only);
+        if playback.is_some() && !forced {
+            tracing::info!(device = name, period = chosen.period, buffer = chosen.buffer, period_only, "capture follows the playback beside it");
         }
         sys_try!("cannot set the sample format", sys::snd_pcm_hw_params_set_format(h, hw.0, chosen.format as c_int as _));
         sys_try!("cannot set the channel count", sys::snd_pcm_hw_params_set_channels(h, hw.0, chosen.channels));
@@ -374,14 +380,7 @@ fn configure(pcm: &AlsaPcm, name: &str, native_rate: u32, playback: Option<(Fram
         tracing::info!(device = name, period, buffer, audio_ts_types = ?supported, "music input hardware parameters");
         (period, buffer)
     };
-    if let Some((want_period, want_buffer)) = playback
-        && (period, buffer) != (want_period, want_buffer)
-    {
-        // `_near` may adjust; capture beside playback must match it exactly.
-        return Err(format!(
-            "music input '{name}': playback is running at period {want_period} / buffer {want_buffer} but the driver gave capture {period} / {buffer}; refusing to run them mismatched"
-        ));
-    }
+    check_playback_geometry((period, buffer), playback, period_only).map_err(|error| format!("music input '{name}': {error}"))?;
     if period <= 0 || buffer < period {
         return Err(format!("music input '{name}': the device reports a {period}-frame period in a {buffer}-frame buffer"));
     }
