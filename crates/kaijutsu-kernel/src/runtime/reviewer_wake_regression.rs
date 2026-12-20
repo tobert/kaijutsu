@@ -38,6 +38,10 @@ fn seed_conversation(d: &KjDispatcher, context: ContextId, principal: PrincipalI
 }
 
 async fn rig() -> Rig {
+    rig_with_backend("mock").await
+}
+
+async fn rig_with_backend(backend: &str) -> Rig {
     let d = Arc::new(test_dispatcher_persistent().await);
     d.set_self_arc();
     d.kernel().broker().set_kj_dispatcher(&d).await;
@@ -56,7 +60,7 @@ async fn rig() -> Rig {
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
-        db.seed_test_slot_entries(reviewer, &[("model", "mock", "mock-model")]).unwrap();
+        db.seed_test_slot_entries(reviewer, &[("model", backend, "mock-model")]).unwrap();
     }
     let reviewer_ctx = register_context(&d, Some("reviewer"), Some(root), reviewer);
     d.kernel_db().lock().assign_stand_in_character(reviewer_ctx, reviewer).unwrap();
@@ -96,6 +100,35 @@ fn requested_for(events: &mut crate::flows::Subscription<TurnFlow>, context: Con
         }
     }
     found
+}
+
+#[tokio::test]
+async fn permanent_startup_failure_bounds_error_blocks_per_ask() {
+    let h = rig_with_backend("unregistered").await;
+    let kernel = h.d.kernel();
+    let mut tracker = Tracker::default();
+    let mut events = kernel.turn_flows().subscribe("turn.requested");
+    add_ask(&h, Origin::ShellGate, "first");
+    let mut failed = kernel.turn_flows().subscribe("turn.failed");
+    let mut attempts = 0;
+    for _ in 0..10 {
+        scan(kernel, &mut tracker);
+        if !requested_for(&mut events, h.reviewer_ctx) { continue; }
+        attempts += 1;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while failed.try_recv().is_none() { tokio::task::yield_now().await; }
+            while kernel.turn_in_flight(h.reviewer_ctx) { tokio::task::yield_now().await; }
+        }).await.expect("failed startup records the error and releases its lease");
+    }
+    let errors = h.d.block_store().block_snapshots(h.reviewer_ctx).unwrap().into_iter()
+        .filter(|b| b.status == Status::Error).count();
+    assert_eq!(errors, 3, "persistent failure must stop after three errors");
+    assert_eq!(attempts, 3);
+    assert_eq!(wake_notices(&h.d, h.reviewer_ctx).len(), 1);
+    add_ask(&h, Origin::ShellGate, "second");
+    scan(kernel, &mut tracker);
+    assert!(requested_for(&mut events, h.reviewer_ctx), "a new ask has its own budget");
+    kernel.shutdown_runtime_worker().await.unwrap();
 }
 
 #[tokio::test]

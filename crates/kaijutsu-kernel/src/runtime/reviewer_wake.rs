@@ -39,6 +39,8 @@ struct AcceptedWake {
 pub(crate) struct Tracker {
     /// `(reviewer, ask id)` already accepted by a turn, even across rotation.
     notified: HashSet<(PrincipalId, String)>,
+    /// Failed startups follow the ask across rotations and changing batches.
+    failures: HashMap<(PrincipalId, String), u8>,
     /// Notices written to a context log but not yet started by a turn.
     pending: HashMap<(ContextId, PrincipalId), (Vec<String>, BlockId)>,
     /// Admitted wakes awaiting proof that their turn started.
@@ -111,7 +113,14 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         for turn_id in retry {
             let Some(wake) = tracker.accepted.remove(&turn_id) else { continue };
             for ask_id in &wake.ids {
-                tracker.notified.remove(&(wake.reviewer, ask_id.clone()));
+                // Each failed startup can write an Error block and run rc.
+                // After two retries leave the key suppressed until settlement.
+                let key = (wake.reviewer, ask_id.clone());
+                let failures = tracker.failures.entry(key.clone()).or_default();
+                *failures += 1;
+                if *failures < 3 {
+                    tracker.notified.remove(&key);
+                }
             }
         }
         let Ok(generation) = approval_ledger::generation::current(db.conn_for_ledger()) else { return };
@@ -127,6 +136,7 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         generation
     };
     tracker.notified.retain(|key| live.contains(key));
+    tracker.failures.retain(|key, _| live.contains(key));
     let held: HashSet<(ContextId, PrincipalId, BlockId)> = tracker.accepted.values()
         .map(|wake| (wake.context, wake.reviewer, wake.notice)).collect();
     tracker.pending.retain(|seat, (ids, block)| {
