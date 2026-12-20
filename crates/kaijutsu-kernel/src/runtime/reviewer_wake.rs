@@ -8,7 +8,7 @@
 //! ask ids for that context into one kernel-authored notice that names no ask
 //! body or description.
 //!
-//! Dedupe here is local to this worker, keyed by `(target context, ask id)`.
+//! Dedupe here is local to this worker, keyed by `(reviewer, ask id)`.
 //! There is no trusted structured delivery record shared with a review watch,
 //! and text matching, history scans, or track-name heuristics would be false
 //! evidence. A reviewer whose separate watch tick already woke it can
@@ -25,20 +25,99 @@ use crate::Kernel;
 /// What one delivery scan remembers between ledger events and periodic ticks.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    /// `(target context, ask id)` already handed to a turn or its live ingress.
-    notified: HashSet<(ContextId, String)>,
+    /// `(reviewer, ask id)` already accepted by a turn, even across rotation.
+    notified: HashSet<(PrincipalId, String)>,
     /// Notices written to a context log but not yet accepted by a turn.
-    pending: HashMap<BlockId, PendingNotice>,
+    pending: HashMap<(ContextId, PrincipalId), (Vec<String>, BlockId)>,
 }
 
-pub(crate) struct PendingNotice {
-    context: ContextId,
-    reviewer: PrincipalId,
-    asks: Vec<String>,
+/// Never select a context by character alone. Multiple seats can share a
+/// performer. Walk the asking context's current supervision chain, including
+/// any rotation or escalation, to the nearest matching live model seat.
+fn target(db: &crate::kernel_db::KernelDb, ask: &approval_ledger::types::ApprovalRow) -> Option<ContextId> {
+    use approval_ledger::types::Origin;
+    use kaijutsu_types::ContextState;
+    if !matches!(ask.origin, Origin::ShellGate | Origin::Hook | Origin::KjVerb)
+        || ask.expires_at.is_some_and(|end| end <= kaijutsu_types::now_millis() as i64)
+    { return None; }
+    let reviewer = PrincipalId::try_from_slice(ask.reviewer_id.as_deref()?)?;
+    let actor = PrincipalId::try_from_slice(ask.actor_id.as_deref()?)?;
+    if reviewer == actor || reviewer == PrincipalId::system() { return None; }
+    let character = db.get_character(reviewer).ok()??;
+    if character.root || character.retired_at.is_some() { return None; }
+    let source = ContextId::try_from_slice(&ask.context_id)?;
+    let mut row = db.get_context(source).ok()??;
+    let mut seen = HashSet::new();
+    if row.is_archived() || row.context_state != ContextState::Live || row.performer == Some(reviewer) { return None; }
+    while seen.insert(row.context_id) {
+        if row.performer == Some(reviewer) {
+            if row.context_state != ContextState::Live || row.is_archived() || row.paused_at.is_some() { return None; }
+            db.context_slot(row.context_id, "model").ok()??;
+            return Some(row.context_id);
+        }
+        row = db.get_context(row.senpai_ctx?).ok()??;
+    }
+    None
 }
 
-/// Scan pending asks and wake their assigned model reviewers.
-pub(crate) fn scan(_kernel: &Arc<Kernel>, _tracker: &mut Tracker) {}
+/// Use the approval worker's periodic tick as well as ledger events: becoming
+/// idle or rotating need not change the ledger. Never decide or claim an ask.
+pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
+    use super::turn_request::{TurnAdmission, TurnRequest};
+    use kaijutsu_types::{BlockKind, ContentType, Role, Status};
+    let mut groups = HashMap::<(ContextId, PrincipalId), Vec<String>>::new();
+    let mut live = HashSet::new();
+    let generation = {
+        let db = kernel.kernel_db().lock();
+        let Ok(None) = db.quiesce_state() else { return };
+        let Ok(generation) = approval_ledger::generation::current(db.conn_for_ledger()) else { return };
+        let Ok(asks) = db.list_pending_asks() else { return };
+        for ask in asks {
+            let Some(reviewer) = ask.reviewer_id.as_deref().and_then(PrincipalId::try_from_slice) else { continue };
+            let key = (reviewer, ask.request_id.clone());
+            if !tracker.notified.contains(&key) && let Some(ctx) = target(&db, &ask) {
+                groups.entry((ctx, reviewer)).or_default().push(ask.request_id);
+            }
+            live.insert(key);
+        }
+        generation
+    };
+    tracker.notified.retain(|key| live.contains(key));
+    tracker.pending.retain(|ctx, (ids, _)| groups.get(ctx) == Some(ids));
+    for (seat @ (ctx, reviewer), ids) in groups {
+        if kernel.turn_in_flight(ctx) || kernel.client_placement_hold(ctx).is_err()
+            || super::console_assist::assist_hold(kernel, ctx).is_err() || kernel.refusal_hold(ctx).is_err()
+        { continue; }
+        let Ok(slot) = kernel.reserve_runtime_slot() else { break };
+        let Ok(admission) = kernel.admit_context(ctx) else { continue };
+        if !kernel.blocks().contains(ctx) && kernel.blocks().load_one_from_db(ctx).is_err() { continue; }
+        let Some(tail) = kernel.blocks().last_block_id(ctx) else { continue };
+        {
+            let db = kernel.kernel_db().lock();
+            if !matches!(db.quiesce_state(), Ok(None))
+                || approval_ledger::generation::current(db.conn_for_ledger()).ok() != Some(generation)
+            { break; }
+        }
+        let message = format!("Pending approval asks: {}. Inspect each with `kj ledger show <id>` before deciding.", ids.join(", "));
+        let block = match tracker.pending.get(&seat) {
+            Some((_, block)) => *block,
+            None => {
+                let Ok(block) = kernel.blocks().insert_block_as(ctx, None, Some(&tail), Role::System,
+                    BlockKind::Notification, message.clone(), Status::Done, ContentType::Plain,
+                    Some(PrincipalId::system())) else { continue };
+                kernel.turns().conversations().evict(ctx);
+                tracker.pending.insert(seat, (ids.clone(), block));
+                block
+            }
+        };
+        let request = TurnRequest { context_id: ctx, after_block_id: block, content: message,
+            principal_id: PrincipalId::system(), continuation_epoch: None, score: None };
+        if matches!(kernel.request_turn_if_idle_admitted(request, slot, admission), Ok(TurnAdmission::Accepted { .. })) {
+            tracker.pending.remove(&seat);
+            tracker.notified.extend(ids.into_iter().map(|id| (reviewer, id)));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -319,6 +398,10 @@ mod tests {
         scan(kernel, &mut tracker);
         assert!(!requested_for(&mut events, h.reviewer_ctx));
 
+        // Cancelling an ask does not end the mock reviewer's first turn.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while kernel.turn_in_flight(h.reviewer_ctx) { tokio::task::yield_now().await; }
+        }).await.expect("first reviewer turn settles");
         let replacement = add_ask(&h, h.reviewer, Origin::ShellGate, "new request");
         scan(kernel, &mut tracker);
         assert!(requested_for(&mut events, h.reviewer_ctx), "a new ask wakes after the old one closes");
@@ -349,6 +432,27 @@ mod tests {
         assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty());
         assert_eq!(wake_notices(&h.d, successor).len(), 1);
         assert!(wake_notices(&h.d, successor)[0].content.contains(&request_id));
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotation_does_not_replay_a_wake_already_accepted_by_the_reviewer() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        let id = add_ask(&h, h.reviewer, Origin::ShellGate, "already delivered");
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        assert!(tracker.notified.contains(&(h.reviewer, id.clone())));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while kernel.turn_in_flight(h.reviewer_ctx) { tokio::task::yield_now().await; }
+        }).await.expect("first reviewer turn settles");
+        let successor = register_context(&h.d, None, Some(h.root), h.reviewer);
+        kernel.kernel_db().lock().assign_stand_in_character(successor, h.reviewer).unwrap();
+        seed_conversation(&h.d, successor, h.reviewer, "successor ready");
+        kernel.kernel_db().lock().commit_rotation(h.reviewer_ctx, successor).unwrap();
+        scan(kernel, &mut tracker);
+        assert!(wake_notices(&h.d, successor).is_empty());
+        assert!(kernel.kernel_db().lock().list_pending_asks().unwrap().iter().any(|a| a.request_id == id));
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
