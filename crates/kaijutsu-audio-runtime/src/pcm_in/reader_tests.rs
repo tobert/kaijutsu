@@ -845,7 +845,7 @@ fn start_up_after_a_20_ms_sleep_a_refused_first_status_would_lose_960_not_245() 
 #[test]
 fn start_up_a_stream_that_runs_fast_for_a_quarter_second_is_rejected_by_the_store_once() {
     // Hardware run 2 (2026-12-19): for about the first 0.25 s the bluebox
-    // delivered 49 frames per ms (2.1% fast; frames ran 2.1 ms ahead of the
+    // was observed delivering 49 frames per ms (2.1% fast; frames ran 2.1 ms ahead of the
     // status clock per 100 ms), then 48. The statuses were fresh and
     // consistent (clock age in microseconds); the pair is not at fault.
     // Frame position drifts 5 ms against capture time by 0.25 s, the store's
@@ -891,7 +891,7 @@ fn warm_up_discards_the_fast_start_and_nothing_reaches_the_store_early() {
     let c = rig.counters.clone();
     assert_eq!((c.warmups(), c.warming()), (1, false));
     let skipped_ms = c.warmup_skipped_ns() / 1_000_000;
-    assert!(skipped_ms > 300 + 6, "the flush and the settling time were skipped: {skipped_ms} ms");
+    assert!(skipped_ms > 300 + 6, "the transient and the settling time were skipped: {skipped_ms} ms");
     assert!(c.warmup_skipped_frames().abs_diff(c.warmup_skipped_ns() * 48 / 1_000_000) <= 50);
     assert!(c.warmup_last_ns() > 400 * MS && c.warmup_last_ns() < 900 * MS);
     let (mut store, mut drainer, _) = rig.store();

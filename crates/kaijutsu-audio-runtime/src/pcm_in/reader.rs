@@ -45,11 +45,17 @@ pub(crate) const RESUME_ATTEMPTS: u32 = 100;
 
 /// Warm-up. After the stream starts, and again after every restart, the
 /// reader reads frames out and discards them until frame position keeps pace
-/// with capture time, because the bluebox flushed about 6.8 ms of
-/// pre-buffered audio at 49 frames/ms (+20,900 ppm) for its first 300 ms, and
-/// those frames are older than their stamps say (inference from three
-/// hardware traces). Committing them put frame position 5 ms ahead of capture
-/// time and the store rejected a block.
+/// with capture time.
+///
+/// Observed (hardware runs 2026-12-19, every start including after an xrun
+/// prepare/start): for the first 300 ms frames advance +20,900 ppm against
+/// the status clock (about 49 frames/ms, a 5 ms wake cadence), a transition
+/// near 300-400 ms, then 48 frames/ms (a 10 ms cadence). Committed, those
+/// frames put frame position 5 ms ahead of capture time and the store rejected
+/// a block. The warm-up rests on that observation alone. Inferred, not
+/// verified: the device flushes about 6.8 ms of pre-buffered audio (49 frames
+/// is its maximum packet), which would make the early frames older than their
+/// stamps say.
 ///
 /// Stable means: over the last `WARMUP_SPAN_NS` of capture time, frames
 /// advanced within `WARMUP_PPM` of the nominal rate, for `WARMUP_STABLE_RUN`
@@ -499,7 +505,8 @@ impl Reader {
         self.consecutive_refusals = 0;
         self.suspend_streak = 0;
         if trigger_changed && !self.warm.active && self.config.warmup {
-            // A restart we did not make: the device may flush again.
+            // A restart we did not make: the transient was seen after every
+            // restart we did make, so expect it again.
             self.begin_warmup();
             self.pending_resync = true;
         }
