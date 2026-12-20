@@ -91,11 +91,14 @@ enum AudioCommand {
     /// source's part lands in CAS in its original format; long PCM windows
     /// are kept as consecutive parts. A manifest naming every part goes to
     /// CAS (`application/vnd.kaijutsu.audio-snapshot+json`), and a pointer
-    /// block to this context (or --into). Reaches back as far as the nodes'
+    /// block to this context. Name --node or --source, or pass --all for
+    /// every node and source. Snapshots and keeps are stored in the shared,
+    /// durable CAS, readable by any context that has the hash, and nothing
+    /// collects them. Reaches back as far as the nodes'
     /// `[retention]` (default 10 min MIDI, 5 min audio); a source that holds
     /// less is kept from its oldest retained moment.
     Snapshot {
-        /// Connected audio node, audio/<host>. Repeat for several; omit for all.
+        /// Connected audio node, audio/<host>. Repeat for several.
         #[arg(long = "node")]
         nodes: Vec<String>,
         /// Window length: 90, 90s, 2m, 1h (default 2m).
@@ -105,12 +108,16 @@ enum AudioCommand {
         #[arg(long, default_value = "0", value_parser = parse_span)]
         ago: std::time::Duration,
         /// Source address from the node inventory, such as pcm:bluebox:0 or
-        /// 36:0. Repeat for several; omit for all.
+        /// 36:0. Repeat for several.
         #[arg(long = "source")]
         sources: Vec<String>,
-        /// Context for the pointer block (default: this one).
+        /// This context, the only one the pointer block may go to (default).
         #[arg(long)]
         into: Option<String>,
+        /// Take every connected node and every retained source. Required when
+        /// neither --node nor --source narrows the snapshot.
+        #[arg(long)]
+        all: bool,
     },
     /// Read a keep job's state, publication hash, or last error. A job answers
     /// only the actor or requester of the keep that started it.
@@ -795,8 +802,8 @@ impl KjDispatcher {
         match parsed.command {
             AudioCommand::Devices { node } => self.audio_devices(node).await,
             AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds, caller).await,
-            AudioCommand::Snapshot { nodes, last, ago, sources, into } => self.audio_snapshot(
-                super::audio_capture::SnapshotRequest { nodes, sources, last, ago, into }, caller).await,
+            AudioCommand::Snapshot { nodes, last, ago, sources, into, all } => self.audio_snapshot(
+                super::audio_capture::SnapshotRequest { nodes, sources, last, ago, into, all }, caller).await,
             AudioCommand::KeepStatus { id } => self.audio_keep_status(id, caller),
             AudioCommand::KeepRetry { id } => self.audio_keep_retry(id, caller).await,
             AudioCommand::KeepCancel { id } => self.audio_keep_cancel(id, caller).await,

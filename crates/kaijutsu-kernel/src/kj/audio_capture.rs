@@ -195,6 +195,7 @@ pub(super) struct SnapshotRequest {
     pub last: Duration,
     pub ago: Duration,
     pub into: Option<String>,
+    pub all: bool,
 }
 
 /// The longest window one snapshot takes (the most any retention allows).
@@ -405,6 +406,11 @@ impl KjDispatcher {
         let Some(home) = caller.inv.context_id else {
             return KjResult::Err("kj audio snapshot needs a joined context".into());
         };
+        // Taking every source of every node is a deliberate act (Astra,
+        // 2026-12-19), refused before any node is asked.
+        if !request.all && request.nodes.is_empty() && request.sources.is_empty() {
+            return KjResult::Err("kj audio snapshot needs a selection: name --node, name --source, or pass --all to take every connected node and retained source".into());
+        }
         let target = match request.into.as_deref() {
             None => home,
             Some(reference) => {
@@ -415,6 +421,12 @@ impl KjDispatcher {
                 }
             }
         };
+        // A snapshot writes only into the caller's own context: --into may
+        // name it but no other, whatever the senpai/kohai relation (Astra,
+        // 2026-12-19). Checked before any node request or CAS write.
+        if target != home {
+            return KjResult::Err("kj audio snapshot: --into may only name this context; the pointer block is never written into another context".into());
+        }
         if request.last.is_zero() || request.last > SNAPSHOT_MAX {
             return KjResult::Err(format!("--last must be above 0 and at most {} min", SNAPSHOT_MAX.as_secs() / 60));
         }
@@ -1393,7 +1405,7 @@ mod tests {
         let ctx = crate::kj::test_helpers::register_context(&d, Some("rack-player"), None, person);
         d.block_store().create_document(ctx, kaijutsu_types::DocKind::Conversation, None).expect("create_document");
         let caller = crate::kj::test_helpers::caller_with_context(ctx);
-        let taken = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec![], last: Duration::from_secs(120), ago: Duration::from_secs(30), into: None }, &caller).await;
+        let taken = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec![], last: Duration::from_secs(120), ago: Duration::from_secs(30), into: None, all: true }, &caller).await;
         let KjResult::Ok { data: Some(data), .. } = &taken else { panic!("snapshot failed: {taken:?}") };
         daemon.abort();
 
@@ -1436,10 +1448,162 @@ mod tests {
         let person = PrincipalId::new();
         let ctx = crate::kj::test_helpers::register_context(&d, Some("p"), None, person);
         let caller = crate::kj::test_helpers::caller_with_context(ctx);
-        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["nope:0".into()], last: Duration::from_secs(60), ago: Duration::ZERO, into: None }, &caller).await;
+        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["nope:0".into()], last: Duration::from_secs(60), ago: Duration::ZERO, into: None, all: false }, &caller).await;
         assert!(refused.message().contains("nope:0") && refused.message().contains("not a listening source"), "{}", refused.message());
-        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["pcm:bluebox:0".into()], last: Duration::from_secs(30 * 60), ago: Duration::ZERO, into: None }, &caller).await;
+        let refused = d.audio_snapshot(SnapshotRequest { nodes: vec![], sources: vec!["pcm:bluebox:0".into()], last: Duration::from_secs(30 * 60), ago: Duration::ZERO, into: None, all: false }, &caller).await;
         assert!(refused.message().contains("at most 32"), "{}", refused.message());
+    }
+
+    /// A fake node that records every action it is asked and answers a
+    /// snapshot's inventory and keeps just enough to complete one take.
+    fn recording_node(d: &crate::kj::KjDispatcher) -> Arc<Mutex<Vec<String>>> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(64);
+        attach_node(d, "audio/test", "one", Some(sender));
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = actions.clone();
+        tokio::spawn(async move {
+            let mut takes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+            while let Some(request) = receiver.recv().await {
+                seen.lock().push(request.action.clone());
+                let params: Value = serde_json::from_slice(&request.params).unwrap();
+                let reply = match request.action.as_str() {
+                    "inventory" => inventory_fixture(),
+                    "keep" => {
+                        let payload = br#"{"kind":"midi-history"}"#.to_vec();
+                        let id = params["id"].as_str().unwrap().to_string();
+                        takes.insert(id.clone(), (params["upload_path"].as_str().unwrap().to_string(), payload.clone()));
+                        json!({"id": id, "state": "uploading", "bytes": payload.len(), "mime": kaijutsu_audio::MIDI_HISTORY_MIME})
+                    }
+                    "keep_status" => {
+                        let id = params["id"].as_str().unwrap();
+                        let (path, payload) = takes[id].clone();
+                        std::fs::write(&path, &payload).unwrap();
+                        json!({"id": id, "state": "uploaded", "bytes": payload.len(), "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
+                            "hash": kaijutsu_cas::ContentHash::from_data(&payload).to_string(), "upload_path": path})
+                    }
+                    "keep_release" => json!({"id": params["id"], "state": "released"}),
+                    other => panic!("unexpected action {other}"),
+                };
+                let _ = request.reply.send(Ok(serde_json::to_vec(&reply).unwrap()));
+            }
+        });
+        actions
+    }
+
+    fn cas_object_count(d: &crate::kj::KjDispatcher) -> usize {
+        fn files(dir: &std::path::Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+            entries.flatten().map(|e| if e.path().is_dir() { files(&e.path()) } else { 1 }).sum()
+        }
+        files(&d.kernel().cas().config().objects_dir())
+    }
+
+    fn snapshot_request(nodes: &[&str], sources: &[&str], into: Option<&str>, all: bool) -> SnapshotRequest {
+        SnapshotRequest {
+            nodes: nodes.iter().map(|s| s.to_string()).collect(), sources: sources.iter().map(|s| s.to_string()).collect(),
+            last: Duration::from_secs(60), ago: Duration::ZERO, into: into.map(str::to_string), all,
+        }
+    }
+
+    // Astra 2026-12-19: a snapshot never writes into another context.
+    #[tokio::test]
+    async fn a_snapshot_into_another_context_is_refused_before_any_node_or_cas_work() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let actions = recording_node(&d);
+        let person = PrincipalId::new();
+        let home = crate::kj::test_helpers::register_context(&d, Some("home"), None, person);
+        let other = crate::kj::test_helpers::register_context(&d, Some("other"), None, person);
+        for ctx in [home, other] {
+            d.block_store().create_document(ctx, kaijutsu_types::DocKind::Conversation, None).expect("create_document");
+        }
+        let caller = crate::kj::test_helpers::caller_with_context(home);
+        let cas_before = cas_object_count(&d);
+        let blocks_before = d.blocks.block_snapshots(other).unwrap().len();
+        for target in ["other".to_string(), other.to_string()] {
+            let refused = d.audio_snapshot(snapshot_request(&["audio/test"], &[], Some(&target), false), &caller).await;
+            assert!(!refused.is_ok(), "a cross-context --into must be refused ({target}): {refused:?}");
+            assert!(refused.message().contains("--into"), "{}", refused.message());
+        }
+        assert!(actions.lock().is_empty(), "no node request before the refusal: {:?}", actions.lock());
+        assert_eq!(cas_object_count(&d), cas_before, "nothing was stored in CAS");
+        assert_eq!(d.blocks.block_snapshots(other).unwrap().len(), blocks_before, "the other context got no block");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_into_the_callers_own_context_still_works() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let _actions = recording_node(&d);
+        let person = PrincipalId::new();
+        let home = crate::kj::test_helpers::register_context(&d, Some("home"), None, person);
+        d.block_store().create_document(home, kaijutsu_types::DocKind::Conversation, None).expect("create_document");
+        let caller = crate::kj::test_helpers::caller_with_context(home);
+        for into in [".".to_string(), home.to_string()] {
+            let taken = d.audio_snapshot(snapshot_request(&["audio/test"], &["36:0"], Some(&into), false), &caller).await;
+            assert!(taken.is_ok(), "--into {into} names the caller's own context: {taken:?}");
+        }
+        let KjResult::Ok { data: Some(data), .. } = d.audio_snapshot(snapshot_request(&["audio/test"], &["36:0"], None, false), &caller).await else { panic!() };
+        let blocks = d.blocks.block_snapshots(home).unwrap();
+        assert!(blocks.iter().any(|b| b.content.contains(data["manifest"].as_str().unwrap())));
+    }
+
+    // Astra 2026-12-19: taking every source is deliberate (--all), not a default.
+    #[tokio::test]
+    async fn a_snapshot_with_no_selection_is_refused_before_any_node_request() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let actions = recording_node(&d);
+        let person = PrincipalId::new();
+        let home = crate::kj::test_helpers::register_context(&d, Some("home"), None, person);
+        let caller = crate::kj::test_helpers::caller_with_context(home);
+        let refused = d.audio_snapshot(snapshot_request(&[], &[], None, false), &caller).await;
+        assert!(!refused.is_ok(), "a bare snapshot must be refused: {refused:?}");
+        for flag in ["--node", "--source", "--all"] {
+            assert!(refused.message().contains(flag), "the refusal names {flag}: {}", refused.message());
+        }
+        assert!(actions.lock().is_empty(), "no node request before the refusal: {:?}", actions.lock());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_with_all_node_or_source_selection_is_accepted() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let actions = recording_node(&d);
+        let person = PrincipalId::new();
+        let home = crate::kj::test_helpers::register_context(&d, Some("home"), None, person);
+        d.block_store().create_document(home, kaijutsu_types::DocKind::Conversation, None).expect("create_document");
+        let caller = crate::kj::test_helpers::caller_with_context(home);
+        for (label, request) in [
+            ("--all", snapshot_request(&[], &["36:0"], None, true)),
+            ("--node", snapshot_request(&["audio/test"], &["36:0"], None, false)),
+            ("--source", snapshot_request(&[], &["36:0"], None, false)),
+        ] {
+            let taken = d.audio_snapshot(request, &caller).await;
+            assert!(taken.is_ok(), "{label} selects a snapshot: {taken:?}");
+        }
+        assert!(actions.lock().iter().any(|a| a == "inventory"));
+    }
+
+    #[tokio::test]
+    #[ignore = "caller authorization lands with lane A; see Astra 2026-12-19"]
+    async fn keep_and_snapshot_refuse_a_house_seat_that_is_neither_owner_nor_performer() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let actions = recording_node(&d);
+        let owner = PrincipalId::new();
+        let stranger = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_context(&d, Some("shared"), None, owner);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::House);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        // Joined to the house context, but neither its owner nor its performer.
+        let caller = crate::kj::KjCaller::new(
+            crate::invocation::Invocation::new(stranger, Some(ctx), kaijutsu_types::SessionId::new()).with_actor(stranger, None));
+        let keep = d.audio_keep("audio/test".into(), "36:0".into(), Uuid::new_v4(), 1, &caller).await;
+        let snapshot = d.audio_snapshot(snapshot_request(&["audio/test"], &[], None, false), &caller).await;
+        assert!(!keep.is_ok() && !snapshot.is_ok(), "{keep:?} {snapshot:?}");
+        assert!(actions.lock().is_empty(), "refused before any node request: {:?}", actions.lock());
     }
 
     #[test]

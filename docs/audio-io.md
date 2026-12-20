@@ -159,8 +159,8 @@ gate. Workers without `house` are refused even on direct dispatch.
 take, so "keep what I played a minute ago" is one command:
 
 ```
-kj audio snapshot                      # the last 2 min from every node and source
-kj audio snapshot --last 90s --ago 30s # 90 s ending 30 s ago
+kj audio snapshot --all                # the last 2 min from every node and source
+kj audio snapshot --all --last 90s --ago 30s # 90 s ending 30 s ago
 kj audio snapshot --node audio/spaceghost --source pcm:bluebox:0 --last 5m
 ```
 
@@ -179,7 +179,11 @@ listed as pending with its keep job id and lands in CAS when done. A manifest
 (`application/vnd.kaijutsu.audio-snapshot+json`) naming the requested and kept
 windows, every part's node, source, window and hash, and anything pending or
 skipped goes to CAS, and a pointer block (role asset) with the same summary lands in the
-requesting context, or in `--into`. A snapshot is a `write` house verb like
+requesting context; `--into` may name that context but no other, and is refused
+before any node is asked. A snapshot names `--node`, `--source` or `--all`; a bare
+`kj audio snapshot` is refused. Snapshots and keeps are stored in the shared,
+durable CAS, readable by any context that has the hash, and nothing collects them.
+A snapshot is a `write` house verb like
 keep, needs a joined context, and its parts count against the keep job limits
 (48 active, 128 remembered) and the daemon's RAM take pool (512 MiB).
 
