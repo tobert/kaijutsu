@@ -263,6 +263,11 @@ pub(crate) struct Reader {
     recovery_attempts: u32,
     /// `Some(tries)` while waiting out a suspend.
     resuming: Option<u32>,
+    /// A resume succeeded and the next pump's one status decides whether the
+    /// stream came back Prepared (and must be started) or Running.
+    check_prepared: bool,
+    /// Suspends in a row with no good status between.
+    suspend_streak: u32,
     consecutive_refusals: u32,
     /// Refused frames not yet announced to the queue; one marker per run.
     quarantined: u64,
@@ -307,6 +312,8 @@ impl Reader {
             pending_resync: false,
             recovery_attempts: 0,
             resuming: None,
+            check_prepared: false,
+            suspend_streak: 0,
             consecutive_refusals: 0,
             quarantined: 0,
             xrun_times_ns: [0; XRUN_ESCALATE_COUNT],
@@ -369,6 +376,8 @@ impl Reader {
     /// 1. `wait` (blocks up to `WAIT_TIMEOUT_MS`; the stop flag is read first);
     /// 2. one `status`, the only one per pump;
     /// 3. `clock`, once, for `observe`'s `now`;
+    ///    (After a successful resume the next pump skips step 1: a Prepared
+    ///    stream never wakes `wait`. Its status starts a Prepared stream.)
     /// 4. `read`, repeated until the `avail` that status reported is taken,
     ///    in slot-sized pieces, with no second status in between.
     ///
@@ -390,19 +399,31 @@ impl Reader {
         if let Some(tries) = self.resuming {
             return self.resume_step(pcm, tries);
         }
-        match pcm.wait(WAIT_TIMEOUT_MS) {
-            Ok(true) => {}
-            Ok(false) => return Step::Idle,
-            Err(errno) => return self.on_errno(pcm, clock, "wait", errno),
+        // A Prepared capture stream never wakes `wait`, so the pump after a
+        // resume goes straight to its one status.
+        if !self.check_prepared {
+            match pcm.wait(WAIT_TIMEOUT_MS) {
+                Ok(true) => {}
+                Ok(false) => return Step::Idle,
+                Err(errno) => return self.on_errno(pcm, clock, "wait", errno),
+            }
         }
         let snapshot = match pcm.status() {
             Ok(snapshot) => snapshot,
+            // The flag stays: the next pump's status still has to decide.
             Err(errno) => return self.on_errno(pcm, clock, "status", errno),
         };
+        let after_resume = std::mem::take(&mut self.check_prepared);
         let now = clock();
         let timebase = Timebase { rate: self.config.format.sample_rate, buffer: self.config.buffer, now };
         match observe(snapshot, timebase, &mut self.trigger) {
             Ok(observation) => self.accept(pcm, clock, snapshot.avail, observation.capture, observation.trigger_changed, now),
+            Err(ObserveError::NotRunning { state: State::Prepared }) if after_resume => {
+                if let Err(errno) = pcm.start() {
+                    return self.stopped(StopReason::Io { op: "start", errno });
+                }
+                Step::Recovered
+            }
             Err(ObserveError::Xrun) => self.recover_xrun(pcm, clock),
             Err(ObserveError::NotRunning { state: State::Suspended }) => self.begin_suspend(pcm),
             Err(ObserveError::NotRunning { state: State::Disconnected }) => {
@@ -475,6 +496,7 @@ impl Reader {
             return self.refuse(pcm, avail, ObserveError::Unrepresentable);
         };
         self.consecutive_refusals = 0;
+        self.suspend_streak = 0;
         if trigger_changed && !self.warm.active && self.config.warmup {
             // A restart we did not make: the device may flush again.
             self.begin_warmup();
@@ -649,6 +671,12 @@ impl Reader {
 
     fn begin_suspend<P: CapturePcm>(&mut self, pcm: &mut P) -> Step {
         self.counters.suspends.fetch_add(1, Ordering::Relaxed);
+        // A resume that reports Ok while the stream stays suspended would
+        // otherwise spin forever.
+        self.suspend_streak += 1;
+        if self.suspend_streak > RECOVERY_ATTEMPTS {
+            return self.stopped(StopReason::RecoveryFailed);
+        }
         self.resume_step(pcm, 0)
     }
 
@@ -664,15 +692,9 @@ impl Reader {
                 if self.config.warmup {
                     self.begin_warmup();
                 }
-                // Some drivers resume into Prepared, not Running. A Prepared
-                // capture stream never wakes `wait`, so the reader would sit
-                // idle forever: start it. A status error is left for the
-                // next pump to report.
-                if matches!(pcm.status(), Ok(StatusSnapshot { state: State::Prepared, .. }))
-                    && let Err(errno) = pcm.start()
-                {
-                    return self.stopped(StopReason::Io { op: "start", errno });
-                }
+                // Some drivers resume into Prepared, not Running. The next
+                // pump's single status says which, and starts a Prepared one.
+                self.check_prepared = true;
                 Step::Recovered
             }
             Err(Errno::EAGAIN) if tries + 1 < RESUME_ATTEMPTS => {

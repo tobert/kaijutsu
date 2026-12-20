@@ -57,6 +57,8 @@ struct FakePcm {
     resume_always: Option<Errno>,
     /// A successful resume leaves the stream Prepared, as some drivers do.
     resume_leaves_prepared: bool,
+    /// A resume that returns Ok but leaves the stream Suspended.
+    resume_keeps_state: bool,
     on_prepare: Option<Box<dyn FnMut()>>,
     waits: Vec<i32>,
     /// Every trait call, in order, when a test wants the sequence.
@@ -86,7 +88,7 @@ impl FakePcm {
             stamp_slew_ppm: 0.0, refuse_next: 0,
             wait_errs: VecDeque::new(), status_errs: VecDeque::new(), read_errs: VecDeque::new(),
             prepare_results: VecDeque::new(), start_results: VecDeque::new(),
-            resume_results: VecDeque::new(), resume_always: None, resume_leaves_prepared: false, on_prepare: None,
+            resume_results: VecDeque::new(), resume_always: None, resume_leaves_prepared: false, resume_keeps_state: false, on_prepare: None,
             waits: Vec::new(), log: None, wake_always: false, read_cap: None, restamp_trigger_at: None, stale_next: 0, statuses: 0, fast_start: None, prepares: 0, starts: 0, resumes: 0,
         }
     }
@@ -220,6 +222,9 @@ impl CapturePcm for FakePcm {
             return Err(e);
         }
         self.resume_results.pop_front().unwrap_or(Ok(()))?;
+        if self.resume_keeps_state {
+            return Ok(());
+        }
         self.state_override = None;
         self.trigger = if self.resume_leaves_prepared { None } else { Some(self.clock.get()) };
         self.consumed = 0;
@@ -461,6 +466,8 @@ fn a_resume_that_leaves_the_stream_prepared_starts_it() {
     rig.fake.state_override = Some(State::Suspended);
     rig.fake.resume_leaves_prepared = true;
     assert_eq!(rig.step(), Step::Recovered);
+    assert_eq!(rig.fake.starts, 1, "resume itself makes no second status or start");
+    assert_eq!(rig.step(), Step::Recovered, "the next pump's one status finds Prepared and starts it");
     assert_eq!((rig.fake.prepares, rig.fake.starts), (0, 2), "the reader starts a Prepared stream after resume");
     assert!(frames_of(&rig.steps(10)) > 0, "flow resumes");
     assert_eq!((rig.counters.xruns(), rig.counters.suspends()), (0, 1));
@@ -945,4 +952,51 @@ fn every_restart_warms_up_again_and_records_one_gap() {
     rig.drain(&mut store, &mut drainer);
     let status = store.inventory(rig.base + Duration::from_nanos(rig.elapsed_ns())).remove(0);
     assert_eq!(status.gaps, 1, "one gap for the whole restart: {status:?}");
+}
+
+#[test]
+fn a_failed_status_after_resume_does_not_strand_a_prepared_stream() {
+    let mut rig = Rig::new();
+    rig.steps(5);
+    rig.fake.state_override = Some(State::Suspended);
+    rig.fake.resume_leaves_prepared = true;
+    assert_eq!(rig.step(), Step::Recovered);
+    // The status that should have found Prepared fails; the flag survives.
+    rig.fake.status_errs.push_back(Errno::EAGAIN);
+    assert_eq!(rig.step(), Step::Idle);
+    assert_eq!(rig.fake.starts, 1);
+    assert_eq!(rig.step(), Step::Recovered, "the next status still starts it");
+    assert_eq!(rig.fake.starts, 2);
+    assert!(frames_of(&rig.steps(10)) > 0);
+}
+
+#[test]
+fn the_pump_after_a_resume_takes_a_status_without_waiting() {
+    let mut rig = Rig::new();
+    rig.steps(5);
+    rig.fake.state_override = Some(State::Suspended);
+    rig.fake.resume_leaves_prepared = true;
+    let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+    rig.fake.log = Some(log.clone());
+    assert_eq!(rig.step(), Step::Recovered);
+    log.borrow_mut().clear();
+    rig.step();
+    assert_eq!(*log.borrow(), ["status", "start"], "no wait: a Prepared stream never wakes it");
+}
+
+#[test]
+fn a_resume_that_says_ok_while_still_suspended_stops_instead_of_spinning() {
+    let mut rig = Rig::new();
+    rig.steps(5);
+    rig.fake.state_override = Some(State::Suspended);
+    rig.fake.resume_keeps_state = true;
+    let mut stopped = None;
+    for _ in 0..50 {
+        if let Step::Stopped(reason) = rig.step() {
+            stopped = Some(reason);
+            break;
+        }
+    }
+    assert_eq!(stopped, Some(StopReason::RecoveryFailed));
+    assert!(rig.fake.resumes <= RECOVERY_ATTEMPTS + 1, "{} resumes", rig.fake.resumes);
 }
