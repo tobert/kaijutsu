@@ -825,7 +825,7 @@ impl KjDispatcher {
         // Naming a context does not lend its loadout (as in `require_cap`):
         // a caller that neither performs it nor owns it on a user key gets
         // the restrictions of a context with no binding.
-        if !self.holds_context_authority(caller, ctx) {
+        if !self.holds_context_authority(caller, ctx)? {
             return Ok(Some(crate::mcp::ContextToolBinding::default()));
         }
         self.kernel_db()
@@ -877,7 +877,10 @@ impl KjDispatcher {
         // The loadout of a context the caller only names is not the caller's
         // authority: only its performer, or the person who owns it with a
         // verified user key, may spend it.
-        if !self.holds_context_authority(caller, ctx) {
+        let holds = self.holds_context_authority(caller, ctx).map_err(|e| KjResult::Err(format!(
+            "kj {verb}: authorization unavailable: {e}. The context could not be read, so the verb is refused."
+        )))?;
+        if !holds {
             return Err(KjResult::Err(format!(
                 "kj {verb}: denied — context {} is not one this caller performs or owns, so its loadout \
                  grants this caller nothing; this verb requires the '{label}' capability",
@@ -923,14 +926,16 @@ impl KjDispatcher {
 
     /// Whether the caller may spend `ctx`'s loadout: the caller's actor performs
     /// `ctx`, or `ctx`'s live lineage root is the caller's principal on a
-    /// session whose key is a verified `user` key. A read that fails reads as no.
-    pub(crate) fn holds_context_authority(&self, caller: &KjCaller, ctx: ContextId) -> bool {
-        match self.kernel_db().lock().get_context(ctx) {
-            Ok(Some(row)) if row.performer == Some(caller.inv.actor_id) => return true,
-            Ok(Some(_)) => {}
-            _ => return false,
+    /// session whose key is a verified `user` key. A context that is not there
+    /// reads as no; a failed read of it is an `Err`, so a database fault is not
+    /// mistaken for a plain refusal.
+    pub(crate) fn holds_context_authority(&self, caller: &KjCaller, ctx: ContextId) -> Result<bool, String> {
+        match self.kernel_db().lock().get_context(ctx).map_err(|e| e.to_string())? {
+            Some(row) if row.performer == Some(caller.inv.actor_id) => return Ok(true),
+            Some(_) => {}
+            None => return Ok(false),
         }
-        self.owns_with_user_key(caller, ctx)
+        Ok(self.owns_with_user_key(caller, ctx))
     }
 
     /// The authority of an agent key an operator enrolled to work for a person,
@@ -2718,6 +2723,23 @@ mod house_verb_tests {
         let result = d.dispatch(&argv, &owner).await;
         assert!(!result.message().contains(REFUSAL), "the user-key owner was refused: {}", result.message());
         assert!(verbs_listed(&d.help_for(&owner)).contains(&s("ledger")));
+    }
+
+    /// A database fault while reading the context is not "not part of this
+    /// context's work": the refusal says authorization is unavailable.
+    #[tokio::test]
+    async fn a_database_fault_reading_the_context_is_authorization_unavailable() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let d = test_dispatcher().await;
+        let caller = caller_bound(&d, "faulted", &house_binding());
+        d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+            AuthAction::Read { table_name: "contexts", column_name: "persona" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        })).unwrap();
+        let result = d.dispatch(&[s("ledger"), s("list")], &caller).await;
+        d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+        assert!(result.message().contains("authorization unavailable"), "{}", result.message());
+        assert!(!result.message().contains(REFUSAL), "a fault must not read as the ordinary refusal: {}", result.message());
     }
 
     #[tokio::test]

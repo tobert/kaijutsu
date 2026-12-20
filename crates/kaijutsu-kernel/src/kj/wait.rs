@@ -428,8 +428,10 @@ impl KjDispatcher {
             Err(result) => return result,
         };
         let not_owned = || KjResult::Err("kj wait: --from requires a context you perform or own".into());
-        if !self.holds_context_authority(caller, context) {
-            return not_owned();
+        match self.holds_context_authority(caller, context) {
+            Ok(true) => {}
+            Ok(false) => return not_owned(),
+            Err(e) => return KjResult::Err(format!("kj wait: authorization unavailable: {e}")),
         }
         let character = self.kernel_db().lock().get_character_by_name(sender_name);
         let sender = match character {
@@ -490,8 +492,10 @@ impl KjDispatcher {
                 let Some(block) = block.filter(|b| b.kind == BlockKind::Drift && b.status == Status::Done
                     && !b.excluded && !b.ephemeral) else { continue; };
                 // Ownership can change while the waiter is parked.
-                if !self.holds_context_authority(caller, context) {
-                    return not_owned();
+                match self.holds_context_authority(caller, context) {
+                    Ok(true) => {}
+                    Ok(false) => return not_owned(),
+                    Err(e) => return KjResult::Err(format!("kj wait: authorization unavailable: {e}")),
                 }
                 let cursor = cursor(after);
                 return KjResult::ok_ephemeral_with_data(

@@ -510,15 +510,15 @@ impl KjDispatcher {
         }
     }
 
-    /// A content-free note saying how many blocks of `ctx` this listing leaves
-    /// out because they are drifts held for their person's review (`kj` holds
-    /// no key to read them, so it counts and says where to open them). `None`
-    /// when none are held, or when the count cannot be read: the note only
-    /// adds, so a read fault leaves the listing as the generic reader sees it.
+    /// A content-free note saying how many drifts of `ctx` this listing leaves
+    /// out because they are held for their person's review (`kj` holds no key
+    /// to read them, so it counts and says where to open them). Only drifts
+    /// still pending count: a dismissed drift is concealed too but awaits no
+    /// review. `None` when none are held, or when the blocks cannot be read:
+    /// the note only adds, so a read fault leaves the listing as the generic
+    /// reader sees it.
     fn held_concealed_note(&self, ctx: kaijutsu_types::ContextId) -> Option<String> {
-        let all = self.blocks.block_snapshots(ctx).ok()?;
-        let visible = self.blocks.non_draft_snapshots(ctx).ok()?;
-        let held = all.iter().filter(|b| b.status != Status::Draft).count().checked_sub(visible.len())?;
+        let held = self.blocks.block_snapshots(ctx).ok()?.iter().filter(|b| b.is_held_drift()).count();
         (held > 0).then(|| format!("({held} held for review; open them in the TUI or app with your user key)"))
     }
 
@@ -785,11 +785,7 @@ impl KjDispatcher {
             .iter()
             .filter(|b| kf.is_none_or(|k| b.kind == k) && rf.is_none_or(|r| b.role == r))
             .count();
-        let text = match self.held_concealed_note(ctx_id) {
-            Some(note) => format!("{n}\n{note}"),
-            None => n.to_string(),
-        };
-        KjResult::ok_with_data(text, serde_json::json!(n))
+        KjResult::ok_with_data(n.to_string(), serde_json::json!(n))
     }
 
     /// Read a block's content. Closes the MCP `block_read` parity gap
@@ -2098,10 +2094,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
+        // `count` stays a bare number for the scripts that read its text.
         let counted = d.dispatch(&[s("block"), s("count")], &c).await;
-        assert!(counted.message().starts_with("1\n"), "{}", counted.message());
-        assert!(counted.message().contains("(2 held for review"), "{}", counted.message());
-        assert!(!counted.message().contains(SECRET));
+        assert_eq!(counted.message().trim().parse::<usize>().ok(), Some(1), "count text must be an integer: {:?}", counted.message());
+        assert!(!counted.message().contains("held"), "{}", counted.message());
         match counted {
             KjResult::Ok { data: Some(v), .. } => assert_eq!(v, serde_json::json!(1)),
             other => panic!("{other:?}"),
@@ -2112,6 +2108,28 @@ mod tests {
         plant_held(&d, only, SECRET);
         let listed = d.dispatch(&[s("block"), s("list")], &caller_with_context(only)).await;
         assert!(listed.message().contains("(1 held for review"), "{}", listed.message());
+    }
+
+    /// The note counts drifts still awaiting review. A dismissed drift (Done,
+    /// still excluded) in a console is concealed too but is not "held for review".
+    #[tokio::test]
+    async fn the_held_note_counts_only_drifts_pending_review() {
+        const SECRET: &str = "private-words-from-the-sender";
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_doc(&d, Some("console"), PrincipalId::new());
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: None, console_ctx: Some(ctx), mcp_hub_ctx: None, principal_id: PrincipalId::new(), name: "console-owner".into(),
+            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+        }).expect("insert the console's character");
+        insert_text_block(&d, ctx, "public one");
+        plant_held(&d, ctx, SECRET);
+        plant_held(&d, ctx, SECRET);
+        let dismissed = d.block_store().block_snapshots(ctx).unwrap().into_iter().filter(|b| b.is_held_drift()).next().expect("a pending drift").id;
+        d.block_store().set_status(ctx, &dismissed, Status::Done).expect("dismiss: Done and still excluded");
+        let c = caller_with_context(ctx);
+        let listed = d.dispatch(&[s("block"), s("list")], &c).await;
+        assert!(listed.message().contains("(1 held for review"), "a dismissed drift is not held for review: {}", listed.message());
+        assert!(!listed.message().contains(SECRET), "{}", listed.message());
     }
 
     #[tokio::test]
