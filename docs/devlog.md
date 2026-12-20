@@ -1168,3 +1168,14 @@ unknown-state panic was caught on the RT thread; and a resume took a second
 status. Its claim that `PCM::status()` allocates was wrong. A device restart's
 lost frames were being logged as a queue overrun; they now reach the log,
 inventory and keep manifest as an estimate.
+
+Deploying at 241/482 beside playback did not wedge but overran four times in
+40 s, so it was rolled back. Capture-only soaks then showed the 2-period buffer
+is too tight on its own (241/482: six xruns a minute; 240/9600 and 241/9640:
+none), so cpal at 241/482 was most likely overrunning silently. An alsa-rs 0.9.1
+bug surfaced on the first release deploy: `Status::ptr` casts `&self` to
+`*mut`, so in release builds `status()` returns zeros; capture now owns its
+`snd_pcm_status_t` through alsa-sys, and the hardware tests run in both
+profiles. The deciding duplex run, 241/9640 capture beside 241/482 `aplay`
+playback for 60 s, had no xrun and no wedge, so capture beside playback matches
+only the period and keeps a 40-period buffer.

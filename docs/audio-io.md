@@ -221,11 +221,14 @@ fewest, up to 8), and asks for a 5 ms period (rate / 200) and a 200 ms buffer
 rate must be exact, and the timestamp type must read back as `MONOTONIC` (no
 fallback clock). A device that cannot run at its native rate is an error, never
 a resample. A card whose playback is open is the exception to the geometry:
-capture then takes playback's period and buffer, read from
-`/proc/asound/card<N>/pcm<D>p/sub0/hw_params`, and fails the open if that file
-is present, not "closed" and unreadable, or if the driver does not give
-exactly those values. The match is unproven on hardware (see
-`docs/issues.md`). Non-Linux builds refuse music input.
+capture then takes playback's period, read from
+`/proc/asound/card<N>/pcm<D>p/sub0/hw_params`, and keeps a 40-period buffer. It
+fails the open if that file is present, not "closed" and unreadable, or if the
+driver does not give exactly that period and at least 8 periods of buffer. On
+the bluebox, 241/9640 capture beside running 241/482 playback ran clean; a
+240-frame period beside it wedged the card, and a 482-frame (2-period) capture
+buffer overruns several times a minute even alone. Non-Linux builds refuse
+music input.
 
 #### The capture threads
 

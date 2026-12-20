@@ -74,13 +74,13 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   design calls capabilities focus, not security (`docs/instrument-design.md`),
   but the gate's ask tier is meant to see every statement. Decide whether the
   REPL should meet the gate and `executeKj` the facade.
-- **Capture beside running playback is unverified on hardware.** A 240/9600
-  capture opened beside cpal playback wedged the bluebox (2026-12-19); the
-  cause is not established. Capture now copies playback's period and buffer
-  (241/482) and fails the open if /proc cannot say, but nothing has run it. The
+- **Why a mismatched period wedges the bluebox is not established.** A 240/9600
+  capture beside 241/482 playback wedged it (2026-12-19); 241/9640 beside the
+  same playback ran clean for 60 s, so capture now matches playback's period and
+  keeps a 40-period buffer. Only that one geometry is proven, on one device. The
   duplex output test is gated behind `KAIJUTSU_TEST_PCM_WITH_OUTPUT=1`; run it
-  only with Amy at the card, then clear the card by power cycle if it wedges.
-  Playback's device index is assumed equal to capture's.
+  only with Amy at the card. Playback's device index is assumed equal to
+  capture's.
 - **The start-up transient's cause is inferred.** Observed: +20,900 ppm for
   0-300 ms after every start, including after an xrun prepare/start (the warm-up
   skips about 560 ms and 27,000 frames each time). Inferred: the bluebox flushes

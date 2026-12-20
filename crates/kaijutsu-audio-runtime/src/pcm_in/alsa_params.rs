@@ -117,8 +117,9 @@ pub(crate) fn playback_proc_path(name: &str, resolve: impl Fn(&str) -> Option<u3
 /// playback's period and buffer (cpal's proven 241/482, which overruns on its
 /// own: the 2026-12-19 soaks saw 6 xruns a minute with no playback open).
 /// `true`: take playback's period and keep a 40-period buffer (241 / 9640).
-/// Not enabled until 241/9640 is shown not to wedge the card beside playback.
-pub(crate) const MATCH_PLAYBACK_PERIOD_ONLY: bool = false;
+/// On since 2026-12-19: 241/9640 capture beside running 241/482 playback ran
+/// 60 s with no xrun and no wedge, so the period is what must match.
+pub(crate) const MATCH_PLAYBACK_PERIOD_ONLY: bool = true;
 
 /// Capture next to a running playback stream follows its geometry per
 /// `MATCH_PLAYBACK_PERIOD_ONLY` (callers pass it). Live evidence: cpal's capture
@@ -269,8 +270,8 @@ mod tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)]
-    fn the_policy_switch_is_off_until_the_hardware_says_otherwise() {
-        assert!(!MATCH_PLAYBACK_PERIOD_ONLY);
+    fn capture_beside_playback_matches_only_the_period() {
+        assert!(MATCH_PLAYBACK_PERIOD_ONLY);
     }
 
     #[test]
