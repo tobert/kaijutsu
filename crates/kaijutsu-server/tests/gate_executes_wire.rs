@@ -1811,7 +1811,7 @@ fn quiet_result_review_keeps_its_result_without_a_transcript_pair() {
         assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::Pending);
         let ask = refusal.ask.unwrap();
         let pending = s.approver_kj.execute_kj_quiet(s.approver,
-            &["ledger".into(), "show".into(), ask.request_id.clone()]).await.unwrap().data.unwrap();
+            &["ledger".into(), "show".into(), "--json".into(), ask.request_id.clone()]).await.unwrap().data.unwrap();
         assert!(pending["result_review"]["settled"].is_null());
         assert!(pending["result_review"]["operation_id"].is_null());
         assert_eq!(pending["result_review"]["captured"]["status"], "done");
@@ -1821,7 +1821,7 @@ fn quiet_result_review_keeps_its_result_without_a_transcript_pair() {
         let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let shown = s.approver_kj.execute_kj_quiet(s.approver,
-                    &["ledger".into(), "show".into(), ask.request_id.clone()]).await.unwrap().data.unwrap();
+                    &["ledger".into(), "show".into(), "--json".into(), ask.request_id.clone()]).await.unwrap().data.unwrap();
                 if !shown["result_review"]["settled"].is_null() { break shown; }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

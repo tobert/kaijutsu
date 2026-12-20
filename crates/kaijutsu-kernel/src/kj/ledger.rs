@@ -395,7 +395,7 @@ enum LedgerCommand {
     /// Result reviews include captured execution and the settled result, even
     /// when the command authored no transcript pair.
     Show {
-        /// Ask ids to show. Multiple ids require `--compact`.
+        /// Ask ids to show. Multiple ids use compact mode.
         /// Request ids come from `kj ledger list`.
         #[arg(required = true)]
         request_ids: Vec<String>,
@@ -404,11 +404,15 @@ enum LedgerCommand {
         /// never itself a gate. Off by default.
         #[arg(long)]
         signals: bool,
-        /// Print a token-efficient review view without duplicate JSON `.data`.
-        /// Accepts one or more request ids. Falls back to the full view for
-        /// unfamiliar or rich cases.
-        #[arg(long)]
+        /// Kept for compatibility; compact output is now the default.
+        #[arg(long, conflicts_with_all = ["verbose", "json"])]
         compact: bool,
+        /// Show the full text view and attach structured `.data`.
+        #[arg(long, alias = "full")]
+        verbose: bool,
+        /// Attach structured `.data` for `--json` callers.
+        #[arg(long)]
+        json: bool,
     },
     /// Allow one ask (claims it first; exactly one answerer wins).
     Allow {
@@ -430,9 +434,15 @@ enum LedgerCommand {
         /// ask still stands.
         #[arg(long, requires = "remember")]
         family: bool,
-        /// Print a single-line receipt without duplicate JSON `.data`.
-        #[arg(long)]
+        /// Kept for compatibility; compact single-line receipts are now the default.
+        #[arg(long, conflicts_with_all = ["verbose", "json"])]
         compact: bool,
+        /// Show the full receipt text and attach structured `.data`.
+        #[arg(long, alias = "full")]
+        verbose: bool,
+        /// Attach structured `.data` for `--json` callers.
+        #[arg(long)]
+        json: bool,
     },
     /// Deny one ask. Nothing runs.
     Deny {
@@ -455,9 +465,15 @@ enum LedgerCommand {
         /// with --remember or --reason.
         #[arg(long, conflicts_with_all = ["remember", "reason"])]
         cancelled: bool,
-        /// Print a single-line receipt without duplicate JSON `.data`.
-        #[arg(long)]
+        /// Kept for compatibility; compact single-line receipts are now the default.
+        #[arg(long, conflicts_with_all = ["verbose", "json"])]
         compact: bool,
+        /// Show the full receipt text and attach structured `.data`.
+        #[arg(long, alias = "full")]
+        verbose: bool,
+        /// Attach structured `.data` for `--json` callers.
+        #[arg(long)]
+        json: bool,
     },
     /// Withdraw a pending ask you performed or requested. Nothing runs.
     Cancel {
@@ -610,15 +626,15 @@ impl KjDispatcher {
             LedgerCommand::List { history, limit, since, origin, status, signals, answerable } => {
                 self.ledger_list(history, limit, since.as_deref(), origin, status, signals, answerable, caller)
             }
-            LedgerCommand::Show { request_ids, signals, compact } => {
-                self.ledger_show(&request_ids, signals, compact)
+            LedgerCommand::Show { request_ids, signals, compact: _, verbose, json } => {
+                self.ledger_show(&request_ids, signals, verbose, json)
             }
-            LedgerCommand::Allow { request_id, remember, family, compact } => {
-                self.ledger_decide(&request_id, AskVerdict::Allow, caller, remember, family, None, compact)
+            LedgerCommand::Allow { request_id, remember, family, compact: _, verbose, json } => {
+                self.ledger_decide(&request_id, AskVerdict::Allow, caller, remember, family, None, verbose, json)
             }
-            LedgerCommand::Deny { request_id, reason, remember, family, cancelled, compact } => {
+            LedgerCommand::Deny { request_id, reason, remember, family, cancelled, compact: _, verbose, json } => {
                 let verdict = if cancelled { AskVerdict::PromptCancelled } else { AskVerdict::Deny };
-                self.ledger_decide(&request_id, verdict, caller, remember, family, reason.as_deref(), compact)
+                self.ledger_decide(&request_id, verdict, caller, remember, family, reason.as_deref(), verbose, json)
             }
             LedgerCommand::Cancel { request_id } => self.ledger_cancel(&request_id, caller),
             LedgerCommand::Escalate { request_id, to } => self.ledger_escalate(&request_id, to.as_deref(), caller).await,
@@ -841,35 +857,48 @@ impl KjDispatcher {
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
-    fn ledger_show(&self, request_ids: &[String], show_signals: bool, compact: bool) -> KjResult {
+    fn ledger_show(&self, request_ids: &[String], show_signals: bool, verbose: bool, json: bool) -> KjResult {
+        let compact = !verbose && !json;
         if !compact {
             if request_ids.len() > 1 {
-                return KjResult::Err("kj ledger show: multiple request ids require --compact".into());
+                return KjResult::Err("kj ledger show: multiple request ids require compact mode (omit --verbose/--json)".into());
             }
             return match self.ledger_show_one(&request_ids[0], show_signals, false) {
-                Ok((text, Some(data))) => KjResult::ok_with_data(text, data),
-                Ok((text, None)) => KjResult::ok(text),
+                Ok((text, Some(data), _)) => KjResult::ok_with_data(text, data),
+                Ok((text, None, _)) => KjResult::ok(text),
                 Err(err) => KjResult::Err(err),
             };
         }
         if request_ids.len() == 1 {
             return match self.ledger_show_one(&request_ids[0], show_signals, true) {
-                Ok((text, _)) => KjResult::ok(text),
+                Ok((mut text, _, was_compacted)) => {
+                    if was_compacted {
+                        text.push_str("\n(--verbose for full detail)");
+                    }
+                    KjResult::ok(text)
+                }
                 Err(err) => KjResult::Err(err),
             };
         }
         let mut sections = Vec::with_capacity(request_ids.len());
         let mut any_err = false;
+        let mut any_compacted = false;
         for id in request_ids {
             match self.ledger_show_one(id, show_signals, true) {
-                Ok((text, _)) => sections.push(text),
+                Ok((text, _, was_compacted)) => {
+                    any_compacted |= was_compacted;
+                    sections.push(text);
+                }
                 Err(err) => {
                     any_err = true;
                     sections.push(format!("error: {err}"));
                 }
             }
         }
-        let out = sections.join("\n---\n");
+        let mut out = sections.join("\n---\n");
+        if any_compacted {
+            out.push_str("\n(--verbose for full detail)");
+        }
         if any_err { KjResult::Err(out) } else { KjResult::ok(out) }
     }
 
@@ -878,7 +907,7 @@ impl KjDispatcher {
         request_id: &str,
         show_signals: bool,
         compact: bool,
-    ) -> Result<(String, Option<serde_json::Value>), String> {
+    ) -> Result<(String, Option<serde_json::Value>, bool), String> {
         let (detail, signal_rows, completion_notification, denial_reason) = {
             let db = self.kernel_db.lock();
             let detail = match crate::ledger_view::get_ask(&db, request_id) {
@@ -918,7 +947,7 @@ impl KjDispatcher {
             }
         } else { None };
         if compact && can_compact_ask(&detail, result_review.is_some(), completion_notification.is_some(), show_signals) {
-            return Ok((format_ask_compact(&detail, denial_reason.as_deref()), None));
+            return Ok((format_ask_compact(&detail, denial_reason.as_deref()), None, true));
         }
         let context_display = ask.context_id.map_or_else(|| "<malformed context id>".to_string(), |c| c.to_string());
         let requester = ask.requester.as_ref().expect("the ledger records every requester");
@@ -1147,7 +1176,7 @@ impl KjDispatcher {
         if show_signals {
             data["signals"] = serde_json::Value::Array(signal_rows.iter().map(signal_row_json).collect());
         }
-        Ok((lines.join("\n"), (!compact).then_some(data)))
+        Ok((lines.join("\n"), (!compact).then_some(data), false))
     }
 
     fn ledger_cancel(&self, request_id: &str, caller: &KjCaller) -> KjResult {
@@ -1226,6 +1255,7 @@ impl KjDispatcher {
     /// human ASKED for, independent of whether a rule ended up existing —
     /// those are different facts and this keeps them separately true even
     /// when the rule write is refused below.
+    #[allow(clippy::too_many_arguments)]
     fn ledger_decide(
         &self,
         request_id: &str,
@@ -1234,7 +1264,8 @@ impl KjDispatcher {
         remember: Option<RememberScopeArg>,
         family: bool,
         reason: Option<&str>,
-        compact: bool,
+        verbose: bool,
+        json: bool,
     ) -> KjResult {
         let allow = verdict == AskVerdict::Allow;
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
@@ -1244,8 +1275,15 @@ impl KjDispatcher {
             Ok(mut answered) => {
                 self.kernel().conceal_ask_body_for_kj(&mut answered.summary);
                 let decided = if allow { "allowed" } else { "denied" };
-                if compact {
-                    let cancelled = verdict == AskVerdict::PromptCancelled;
+                let cancelled = verdict == AskVerdict::PromptCancelled;
+                let message = if verbose {
+                    let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
+                    if let Some(remembered) = &answered.remembered {
+                        message.push_str("; ");
+                        message.push_str(&remembered.note);
+                    }
+                    message
+                } else {
                     let mut message = format!(
                         "{decided} {request_id}{}",
                         if cancelled { " (cancelled)" } else { "" },
@@ -1254,17 +1292,17 @@ impl KjDispatcher {
                         message.push_str("; ");
                         message.push_str(&remembered.note);
                     }
+                    message
+                };
+                if !verbose && !json {
                     return KjResult::ok(message);
                 }
-                let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
                 let mut data = serde_json::json!({
                     "request_id": answered.summary.request_id,
                     "status": answered.summary.status.as_str(),
                     "verb": verb,
                 });
                 if let Some(remembered) = &answered.remembered {
-                    message.push_str("; ");
-                    message.push_str(&remembered.note);
                     data["remembered"] = serde_json::json!({ "learned": remembered.learned, "note": remembered.note });
                 }
                 KjResult::ok_with_data(message, data)
@@ -2823,7 +2861,7 @@ mod tests {
         let request_id = first.ask.expect("an escalated ask has a row").request_id;
 
         let result = d
-            .dispatch(&[s("ledger"), s("allow"), s(&request_id)], &answering_seat())
+            .dispatch(&[s("ledger"), s("allow"), s("--verbose"), s(&request_id)], &answering_seat())
             .await;
         assert!(result.is_ok(), "allow must succeed: {result:?}");
         assert!(result.message().starts_with("allowed ask"));
@@ -2868,7 +2906,7 @@ mod tests {
         }
 
         let result = d
-            .dispatch(&[s("ledger"), s("show"), s(&request_id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id)], &c)
             .await;
         assert!(result.is_ok(), "{result:?}");
         let msg = result.message();
@@ -2908,7 +2946,7 @@ mod tests {
         let request = gate_once(&d, &c, spec()).await.ask.expect("a pending ask").request_id;
         let denied = d.dispatch(&[s("ledger"), s("deny"), s(&request), s("--cancelled")], &answering_seat()).await;
         assert!(denied.is_ok(), "{denied:?}");
-        let KjResult::Ok { data: Some(data), .. } = d.dispatch(&[s("ledger"), s("show"), s(&request)], &c).await
+        let KjResult::Ok { data: Some(data), .. } = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request)], &c).await
         else { panic!("missing structured ask"); };
         assert_eq!(data["status"], "denied", "{data}");
         assert_eq!(data["decided_option"], "prompt_cancelled", "{data}");
@@ -2929,13 +2967,13 @@ mod tests {
         let mut raised = spec();
         raised.tool_call = Some(call);
         let request = gate_once(&d, &c, raised).await.ask.expect("a pending ask").request_id;
-        let shown = d.dispatch(&[s("ledger"), s("show"), s(&request)], &c).await;
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request)], &c).await;
         assert!(shown.message().contains(&format!("tool_call:  {}", call.to_key())), "{}", shown.message());
         let KjResult::Ok { data: Some(data), .. } = shown else { panic!("missing structured ask"); };
         assert_eq!(data["tool_call_block_id"].as_str(), Some(call.to_key().as_str()), "{data}");
 
         let plain = gate_once(&d, &c, spec()).await.ask.expect("a pending ask").request_id;
-        let KjResult::Ok { data: Some(data), .. } = d.dispatch(&[s("ledger"), s("show"), s(&plain)], &c).await
+        let KjResult::Ok { data: Some(data), .. } = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&plain)], &c).await
         else { panic!("missing structured ask"); };
         assert!(data["tool_call_block_id"].is_null(), "{data}");
 
@@ -3041,7 +3079,7 @@ mod tests {
         let request = gate_once(&d, &c, paired).await.ask.unwrap().request_id;
         assert!(d.dispatch(&[s("ledger"), s("allow"), s(&request)], &answering_seat()).await.is_ok());
         d.kernel_db.lock().in_transaction(|db| db.abandon_approval_pair(&request, None, "Caller stopped. Approved source did not run.")).unwrap();
-        let shown = d.dispatch(&[s("ledger"), s("show"), s(&request)], &c).await;
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request)], &c).await;
         assert!(shown.is_ok(), "{shown:?}");
         assert!(shown.message().contains("publication: abandoned"), "{}", shown.message());
         assert!(shown.message().contains("Approved source did not run."));
@@ -3063,7 +3101,7 @@ mod tests {
         let show = |id: String| {
             let d = &d;
             let c = &c;
-            async move { d.dispatch(&[s("ledger"), s("show"), s(&id)], c).await }
+            async move { d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&id)], c).await }
         };
 
         let pending = show(request_id.clone()).await;
@@ -3169,7 +3207,7 @@ mod tests {
         let request_id = first.ask.expect("an escalated ask has a row").request_id;
 
         let result = d
-            .dispatch(&[s("ledger"), s("show"), s(&request_id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id)], &c)
             .await;
         assert!(result.is_ok(), "{result:?}");
         let msg = result.message().to_string();
@@ -3224,7 +3262,7 @@ mod tests {
             assert_eq!(first.verdict, crate::kj::gate::GateVerdict::Pending);
             let request_id = first.ask.expect("an escalated ask has a row").request_id;
 
-            let result = d.dispatch(&[s("ledger"), s(verb), s(&request_id)], &answering_seat()).await;
+            let result = d.dispatch(&[s("ledger"), s(verb), s("--verbose"), s(&request_id)], &answering_seat()).await;
             assert!(result.is_ok(), "{verb} must succeed: {result:?}");
             assert!(
                 result.message().starts_with(expected),
@@ -3260,10 +3298,10 @@ mod tests {
         let request_id = gated.ask.expect("an escalated ask has a row").request_id;
 
         let full = d
-            .dispatch(&[s("ledger"), s("show"), s(&request_id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id)], &c)
             .await;
         let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
-            panic!("default show must emit structured data: {full:?}");
+            panic!("show --verbose must emit structured data: {full:?}");
         };
         let compact = d
             .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&request_id)], &c)
@@ -3323,12 +3361,12 @@ mod tests {
         let id1 = gate_once(&d, &c, spec_for("multi-1")).await.ask.expect("ask1").request_id;
         let id2 = gate_once(&d, &c, spec_for("multi-2")).await.ask.expect("ask2").request_id;
 
-        // Without --compact, multiple ids must fail loudly.
+        // With --verbose, multiple ids must fail loudly.
         let refused = d
-            .dispatch(&[s("ledger"), s("show"), s(&id1), s(&id2)], &c)
+            .dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&id1), s(&id2)], &c)
             .await;
         assert!(!refused.is_ok(), "{refused:?}");
-        assert!(refused.message().contains("--compact"), "{}", refused.message());
+        assert!(refused.message().contains("compact"), "{}", refused.message());
 
         // With --compact, both render with no duplicate .data.
         let both = d
@@ -3415,13 +3453,13 @@ mod tests {
             ..spec()
         };
 
-        // Default allow keeps full text + structured data.
+        // Explicit --verbose allow keeps full text + structured data.
         let full_id = gate_once(&d, &c, sized("full-receipt")).await.ask.expect("ask").request_id;
         let full = d
-            .dispatch(&[s("ledger"), s("allow"), s(&full_id)], &answering_seat())
+            .dispatch(&[s("ledger"), s("allow"), s("--verbose"), s(&full_id)], &answering_seat())
             .await;
         let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
-            panic!("default allow must emit data: {full:?}");
+            panic!("allow --verbose must emit data: {full:?}");
         };
         assert!(full_msg.starts_with(&format!("allowed ask {full_id}")), "{full_msg}");
 
@@ -3483,6 +3521,91 @@ mod tests {
         );
         assert!(allow_msg.len() * 3 < full_msg.len(), "{} vs {}", allow_msg.len(), full_msg.len());
         assert!(compact_env_bytes * 3 < full_env_bytes, "{compact_env_bytes} vs {full_env_bytes}");
+    }
+
+    #[tokio::test]
+    async fn ledger_show_allow_deny_default_compact_and_opt_in_verbose_json() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let stdin = "stdin line 1\nstdin line 2\n";
+        let spec_stdin = crate::kj::shell_gate::build_shell_gate_spec_with_stdin(
+            "cat",
+            Some(stdin.to_string()),
+        )
+        .unwrap();
+        let id = gate_once(&d, &c, spec_stdin).await.ask.expect("ask").request_id;
+
+        // Default `show` is compact, keeps captured stdin, omits duplicate .data,
+        // and includes a short discovery hint for --verbose/--full.
+        let default_show = d.dispatch(&[s("ledger"), s("show"), s(&id)], &c).await;
+        let KjResult::Ok { message: default_msg, data: None, .. } = &default_show else {
+            panic!("default show must be compact with data: None, got {default_show:?}");
+        };
+        assert!(default_msg.contains(&format!("ask {id} [pending]")), "{default_msg}");
+        assert!(default_msg.contains(stdin), "default compact show must preserve stdin:\n{default_msg}");
+        assert!(default_msg.contains("--verbose"), "default compact show must hint --verbose:\n{default_msg}");
+
+        // `--compact` stays compatible with default compact output.
+        let compat_show = d.dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id)], &c).await;
+        let KjResult::Ok { message: compat_msg, data: None, .. } = &compat_show else {
+            panic!("show --compact must stay compatible with data: None, got {compat_show:?}");
+        };
+        assert_eq!(compat_msg, default_msg);
+
+        // `--verbose` and `--full` both restore the full view with .data.
+        for flag in ["--verbose", "--full"] {
+            let full = d.dispatch(&[s("ledger"), s("show"), s(flag), s(&id)], &c).await;
+            let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
+                panic!("show {flag} must emit full text + data, got {full:?}");
+            };
+            assert!(full_msg.contains("request:    "), "show {flag} must show full view:\n{full_msg}");
+            assert_eq!(full_data["request_id"].as_str(), Some(id.as_str()), "{full_data}");
+        }
+
+        // Explicit `--json` preserves structured .data.
+        let json_show = d.dispatch(&[s("ledger"), s("show"), s("--json"), s(&id)], &c).await;
+        let KjResult::Ok { data: Some(json_data), .. } = &json_show else {
+            panic!("show --json must emit data, got {json_show:?}");
+        };
+        assert_eq!(json_data["request_id"].as_str(), Some(id.as_str()), "{json_data}");
+
+        // Default `allow` is a single-line receipt with data: None.
+        let allowed = d.dispatch(&[s("ledger"), s("allow"), s(&id)], &answering_seat()).await;
+        let KjResult::Ok { message: allow_msg, data: None, .. } = &allowed else {
+            panic!("default allow must be compact with data: None, got {allowed:?}");
+        };
+        assert_eq!(allow_msg, &format!("allowed {id}"));
+
+        // `deny --verbose`, `deny --full`, and `deny --json` preserve full/structured output.
+        let spec_for = |label: &str| GateSpec {
+            description: "shell_write: \"long synthetic description\"".to_string(),
+            authorized_label: label.to_string(),
+            ..spec()
+        };
+        for (flags, expect_full_msg, expect_data) in [
+            (vec![], false, false),
+            (vec!["--compact"], false, false),
+            (vec!["--verbose"], true, true),
+            (vec!["--full"], true, true),
+            (vec!["--json"], false, true),
+        ] {
+            let tag = format!("default-receipt-{}", flags.join("-"));
+            let req = gate_once(&d, &c, spec_for(&tag)).await.ask.expect("ask").request_id;
+            let mut argv = vec![s("ledger"), s("deny"), s(&req)];
+            for f in &flags {
+                argv.push(s(f));
+            }
+            let res = d.dispatch(&argv, &answering_seat()).await;
+            let KjResult::Ok { message, data, .. } = &res else {
+                panic!("deny {flags:?} failed: {res:?}");
+            };
+            if expect_full_msg {
+                assert!(message.starts_with(&format!("denied ask {req}")), "{flags:?}: {message}");
+            } else {
+                assert_eq!(message, &format!("denied {req}"), "{flags:?}");
+            }
+            assert_eq!(data.is_some(), expect_data, "{flags:?}: data={data:?}");
+        }
     }
 
     #[tokio::test]
@@ -3614,7 +3737,7 @@ mod tests {
             assert_eq!(signals[0].cmd_seq, Some(2), "{signals:?}");
         }
 
-        let shown = d.dispatch(&[s("ledger"), s("show"), s(&request_id), s("--signals")], &c).await;
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id), s("--signals")], &c).await;
         assert!(shown.is_ok(), "{shown:?}");
         assert!(
             shown.message().contains("clause=0#2"),
@@ -3728,7 +3851,7 @@ mod tests {
         };
 
         // Without --signals: no signals key at all, and no "signal:" line.
-        let plain = d.dispatch(&[s("ledger"), s("show"), s(&request_id)], &c).await;
+        let plain = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id)], &c).await;
         assert!(plain.is_ok(), "{plain:?}");
         assert!(!plain.message().contains("signal:"), "{}", plain.message());
         let plain_data = match &plain {
@@ -3738,7 +3861,7 @@ mod tests {
         assert!(plain_data.get("signals").is_none(), "{plain_data}");
 
         // With --signals: the signal shows up in both the text and .data.
-        let shown = d.dispatch(&[s("ledger"), s("show"), s(&request_id), s("--signals")], &c).await;
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id), s("--signals")], &c).await;
         assert!(shown.is_ok(), "{shown:?}");
         assert!(shown.message().contains("signal:"), "{}", shown.message());
         assert!(shown.message().contains("situation-normal"), "{}", shown.message());
@@ -4481,7 +4604,7 @@ mod tests {
             "{}",
             result.message()
         );
-        let shown = d.dispatch(&[s("ledger"), s("show"), s(&request_id)], &c).await;
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&request_id)], &c).await;
         assert!(
             shown.message().contains("redeemed:   no — the approval worker has not run it yet"),
             "an undelivered stored command is the worker's to run, not a retry's to collect: {}",
