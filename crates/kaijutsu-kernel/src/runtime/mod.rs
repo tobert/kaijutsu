@@ -19,6 +19,7 @@ pub mod prompt;
 pub mod console_assist;
 pub mod turn_request;
 pub mod approval_resume;
+pub(crate) mod reviewer_wake;
 mod refusal_ask;
 pub mod held_asks;
 pub(crate) mod completion_notice;

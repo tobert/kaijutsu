@@ -996,6 +996,7 @@ async fn run_delivery(
     // and drain ready notices without needing another reviewer decision.
     const DELIVERY_CAP_PER_SCAN: usize = 4;
     let mut pending_messages = std::collections::HashMap::new();
+    let mut reviewer_wake = super::reviewer_wake::Tracker::default();
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1007,6 +1008,7 @@ async fn run_delivery(
         }
         let Some(owner) = owner.upgrade() else { return; };
         let kernel = &owner;
+        super::reviewer_wake::scan(kernel, &mut reviewer_wake);
         if let Err(error) = super::command::retry_retained_outcomes(kernel, DELIVERY_CAP_PER_SCAN) {
             tracing::error!(%error, "could not retry captured outcomes");
         }
