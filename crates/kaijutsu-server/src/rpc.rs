@@ -7150,9 +7150,9 @@ const SKILL_KEY_MAX: usize = 1024;
 
 /// Build the call context for a skills RPC strictly from this connection's
 /// authenticated principal and joined active context. Existence alone is not
-/// authority: the principal must perform the context or be the live root of
-/// its lineage, matching the `kj` context-authority rule. Every read failure
-/// or missing live root refuses.
+/// authority: the principal must perform the context or hold a current user
+/// key for its live lineage root. Private reads must also pass the same
+/// visibility check as other context reads.
 fn skill_call_context(
     kernel: &SharedKernelState,
     connection: &ConnectionState,

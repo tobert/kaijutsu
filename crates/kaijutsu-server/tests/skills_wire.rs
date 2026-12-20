@@ -34,6 +34,7 @@ fn write_skill(config: &SshServerConfig, slug: &str, body: &str) {
 struct TestServer {
     addr: SocketAddr,
     kernel: SharedKernel,
+    auth_path: std::path::PathBuf,
     keys: HashMap<&'static str, Arc<PrivateKey>>,
 }
 
@@ -87,6 +88,7 @@ async fn start(skills: &[(&str, &str)]) -> TestServer {
         auth.add_key(PrincipalId::system(), key_for("system").public_key(), Some("system")).unwrap();
     }
 
+    let auth_path = config.auth_db_path.clone().unwrap();
     let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_local(async move {
         SshServer::new(config)
@@ -99,6 +101,7 @@ async fn start(skills: &[(&str, &str)]) -> TestServer {
     TestServer {
         addr,
         kernel,
+        auth_path,
         keys: keys.into_iter().collect(),
     }
 }
@@ -183,6 +186,15 @@ fn authorized_context_lists_and_reads_skills_over_the_wire() {
 
         owner.join_context(work).await.unwrap();
         assert_eq!(owner.list_skills().await.unwrap().len(), 2, "the lineage owner can read an agent context");
+
+        // The same connection loses lineage authority immediately on demotion.
+        let fingerprint = server.keys["owner"].public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let auth = AuthDb::open(&server.auth_path).unwrap();
+        assert!(auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::Unknown).unwrap());
+        drop(auth);
+        assert!(owner.list_skills().await.is_err());
+        assert!(owner.read_skill("inspect").await.is_err());
+        assert_eq!(performer.read_skill("inspect").await.unwrap(), INSPECT_DOC);
     });
 }
 
