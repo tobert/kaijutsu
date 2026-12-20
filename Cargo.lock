@@ -6822,6 +6822,7 @@ name = "kaijutsu-audio-runtime"
 version = "0.1.0"
 dependencies = [
  "alsa 0.9.1",
+ "alsa-sys",
  "anyhow",
  "clap",
  "cpal",

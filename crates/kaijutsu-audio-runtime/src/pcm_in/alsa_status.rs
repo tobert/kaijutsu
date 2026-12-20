@@ -121,6 +121,24 @@ impl Origin {
     }
 }
 
+/// The kernel's `snd_pcm_state_t` as a `State`, or `None` for a value this
+/// build does not know. alsa-rs panics on such a value; the RT reader must
+/// not, so it reads the integer and maps it here.
+pub(crate) fn state_from_raw(raw: i32) -> Option<State> {
+    Some(match raw {
+        0 => State::Open,
+        1 => State::Setup,
+        2 => State::Prepared,
+        3 => State::Running,
+        4 => State::XRun,
+        5 => State::Draining,
+        6 => State::Paused,
+        7 => State::Suspended,
+        8 => State::Disconnected,
+        _ => return None,
+    })
+}
+
 /// Remembers the trigger stamp of the stream we started. The first stamp it
 /// sees is taken as ours; a later one that differs means the stream restarted
 /// without us, reported once and then taken as the new expectation, so a
@@ -425,6 +443,17 @@ mod tests {
         assert!(super::observe(moved, base(NOW), &mut watch).is_err());
         moved.htstamp = ns(NOW);
         assert!(super::observe(moved, base(NOW), &mut watch).unwrap().trigger_changed);
+    }
+
+    #[test]
+    fn the_kernel_states_map_and_unknown_values_do_not() {
+        let known = [State::Open, State::Setup, State::Prepared, State::Running, State::XRun, State::Draining, State::Paused, State::Suspended, State::Disconnected];
+        for (raw, state) in known.into_iter().enumerate() {
+            assert_eq!(state_from_raw(raw as i32), Some(state), "{raw}");
+        }
+        for raw in [-1, 9, 10, 1024, i32::MAX] {
+            assert_eq!(state_from_raw(raw), None, "{raw}");
+        }
     }
 
     #[test]

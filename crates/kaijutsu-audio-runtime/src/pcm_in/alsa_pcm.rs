@@ -7,14 +7,12 @@
 //! mislabel every block, and a timestamp clock other than MONOTONIC would stamp
 //! blocks on a clock the store does not use. Nothing here opens a fallback.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
-use alsa::pcm::{AudioTstampType, Format, Frames, HwParams, TstampType, Access};
+use alsa::pcm::{Access, AudioTstampType, Format, Frames, HwParams, Status, TstampType};
 use alsa::{Direction, ValueOr, PCM};
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat};
 
 use super::alsa_params::{choose_capture_params, match_running_playback, classify_playback, playback_proc_path, PlaybackState, verify_sw_params};
-use super::alsa_status::{MonotonicNs, StatusSnapshot};
+use super::alsa_status::{state_from_raw, MonotonicNs, StatusSnapshot};
 use super::capture::OpenedCapture;
 use super::reader::{CapturePcm, Errno};
 
@@ -37,10 +35,17 @@ impl CapturePcm for AlsaPcm {
 
     fn status(&mut self) -> Result<StatusSnapshot, Errno> {
         let status = self.pcm.status().map_err(errno)?;
-        // `get_state` unwraps on a state the crate does not know. That would
-        // be a kernel newer than alsa-rs; treat it as a stream we cannot
-        // judge rather than panicking the RT thread.
-        let state = catch_unwind(AssertUnwindSafe(|| status.get_state())).map_err(|_| Errno::EBADFD)?;
+        // alsa-rs `get_state` unwraps on a state it does not know, which
+        // would panic the RT thread. Read the kernel's integer and map it.
+        // `Status` is a single-field wrapper over alsa-lib's status buffer,
+        // so its address is the `snd_pcm_status_t`; debug builds (the
+        // hardware tests) check that against `get_avail`.
+        let raw = unsafe { alsa_sys::snd_pcm_status_get_state(&status as *const Status as *const alsa_sys::snd_pcm_status_t) };
+        debug_assert_eq!(
+            unsafe { alsa_sys::snd_pcm_status_get_avail(&status as *const Status as *const alsa_sys::snd_pcm_status_t) } as i64,
+            status.get_avail()
+        );
+        let state = state_from_raw(raw as i32).ok_or(Errno::EBADFD)?;
         let stamp = |ts| MonotonicNs::from_timespec(ts).unwrap_or(MonotonicNs::ZERO);
         Ok(StatusSnapshot {
             state,
