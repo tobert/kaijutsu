@@ -20,6 +20,8 @@ pub mod console_assist;
 pub mod turn_request;
 pub mod approval_resume;
 pub(crate) mod reviewer_wake;
+#[cfg(test)]
+mod reviewer_wake_regression;
 mod refusal_ask;
 pub mod held_asks;
 pub(crate) mod completion_notice;

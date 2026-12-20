@@ -18,22 +18,37 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kaijutsu_types::{BlockId, ContextId, PrincipalId};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, TurnId};
 
 use crate::Kernel;
+
+/// A wake whose turn was admitted but has not yet been shown to start.
+///
+/// Admission only queues startup; quiesce or another startup error can still
+/// end it before a turn record exists. Keeping the turn id lets a later scan
+/// tell a started turn from a failed one and retry with the same notice.
+struct AcceptedWake {
+    context: ContextId,
+    reviewer: PrincipalId,
+    ids: Vec<String>,
+    notice: BlockId,
+}
 
 /// What one delivery scan remembers between ledger events and periodic ticks.
 #[derive(Default)]
 pub(crate) struct Tracker {
     /// `(reviewer, ask id)` already accepted by a turn, even across rotation.
     notified: HashSet<(PrincipalId, String)>,
-    /// Notices written to a context log but not yet accepted by a turn.
+    /// Notices written to a context log but not yet started by a turn.
     pending: HashMap<(ContextId, PrincipalId), (Vec<String>, BlockId)>,
+    /// Admitted wakes awaiting proof that their turn started.
+    accepted: HashMap<TurnId, AcceptedWake>,
 }
 
 /// Never select a context by character alone. Multiple seats can share a
 /// performer. Walk the asking context's current supervision chain, including
-/// any rotation or escalation, to the nearest matching live model seat.
+/// any rotation or escalation, to the nearest matching live model seat. A
+/// legacy console is refused, and an unreadable console marker fails closed.
 fn target(db: &crate::kernel_db::KernelDb, ask: &approval_ledger::types::ApprovalRow) -> Option<ContextId> {
     use approval_ledger::types::Origin;
     use kaijutsu_types::ContextState;
@@ -52,6 +67,7 @@ fn target(db: &crate::kernel_db::KernelDb, ask: &approval_ledger::types::Approva
     while seen.insert(row.context_id) {
         if row.performer == Some(reviewer) {
             if row.context_state != ContextState::Live || row.is_archived() || row.paused_at.is_some() { return None; }
+            if !matches!(db.is_console(row.context_id), Ok(false)) { return None; }
             db.context_slot(row.context_id, "model").ok()??;
             return Some(row.context_id);
         }
@@ -70,6 +86,34 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
     let generation = {
         let db = kernel.kernel_db().lock();
         let Ok(None) = db.quiesce_state() else { return };
+        // Admission only queued startup. A turn that wrote its durable record
+        // started; one whose lease is gone without a record (or with the
+        // `not_started` close) failed before running and must retry.
+        let mut started = Vec::new();
+        let mut retry = Vec::new();
+        for (turn_id, wake) in &tracker.accepted {
+            // An open row can still close as not_started. Wait for the lease
+            // to drop before treating the persisted outcome as final.
+            if kernel.turn_in_flight(wake.context) { continue; }
+            match db.get_turn(*turn_id) {
+                Ok(Some(row)) if row.stop_reason.as_deref() != Some("not_started") => started.push(*turn_id),
+                Ok(_) if !kernel.turn_in_flight(wake.context) => retry.push(*turn_id),
+                _ => {}
+            }
+        }
+        for turn_id in started {
+            let Some(wake) = tracker.accepted.remove(&turn_id) else { continue };
+            let seat = (wake.context, wake.reviewer);
+            if tracker.pending.get(&seat).is_some_and(|(_, block)| *block == wake.notice) {
+                tracker.pending.remove(&seat);
+            }
+        }
+        for turn_id in retry {
+            let Some(wake) = tracker.accepted.remove(&turn_id) else { continue };
+            for ask_id in &wake.ids {
+                tracker.notified.remove(&(wake.reviewer, ask_id.clone()));
+            }
+        }
         let Ok(generation) = approval_ledger::generation::current(db.conn_for_ledger()) else { return };
         let Ok(asks) = db.list_pending_asks() else { return };
         for ask in asks {
@@ -83,7 +127,11 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         generation
     };
     tracker.notified.retain(|key| live.contains(key));
-    tracker.pending.retain(|ctx, (ids, _)| groups.get(ctx) == Some(ids));
+    let held: HashSet<(ContextId, PrincipalId, BlockId)> = tracker.accepted.values()
+        .map(|wake| (wake.context, wake.reviewer, wake.notice)).collect();
+    tracker.pending.retain(|seat, (ids, block)| {
+        groups.get(seat) == Some(ids) || held.contains(&(seat.0, seat.1, *block))
+    });
     for (seat @ (ctx, reviewer), ids) in groups {
         if kernel.turn_in_flight(ctx) || kernel.client_placement_hold(ctx).is_err()
             || super::console_assist::assist_hold(kernel, ctx).is_err() || kernel.refusal_hold(ctx).is_err()
@@ -112,9 +160,13 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         };
         let request = TurnRequest { context_id: ctx, after_block_id: block, content: message,
             principal_id: PrincipalId::system(), continuation_epoch: None, score: None };
-        if matches!(kernel.request_turn_if_idle_admitted(request, slot, admission), Ok(TurnAdmission::Accepted { .. })) {
-            tracker.pending.remove(&seat);
-            tracker.notified.extend(ids.into_iter().map(|id| (reviewer, id)));
+        if let Ok(TurnAdmission::Accepted { turn_id, .. }) =
+            kernel.request_turn_if_idle_admitted(request, slot, admission)
+        {
+            tracker.notified.extend(ids.iter().cloned().map(|id| (reviewer, id)));
+            tracker.accepted.insert(turn_id, AcceptedWake {
+                context: ctx, reviewer, ids, notice: block,
+            });
         }
     }
 }
@@ -131,7 +183,8 @@ mod tests {
     use crate::kj::KjDispatcher;
     use crate::kernel_db::{CharacterRow, PersistedAttachment, PersistedTrack};
     use crate::kj::test_helpers::{
-        register_context, register_root_context, test_dispatcher_persistent, test_reviewer_principal,
+        register_context, register_context_with_model, register_root_context, test_dispatcher_persistent,
+        test_reviewer_principal,
     };
     use crate::llm::{MockClient, Provider};
 
@@ -154,6 +207,31 @@ mod tests {
                 Status::Done, ContentType::Plain, Some(principal),
             )
             .unwrap();
+    }
+
+    /// A live, non-console model seat under `parent`, with a committed block so
+    /// a wake that slipped through would leave a notice and a turn request.
+    fn model_seat(h: &Rig, label: &str, parent: ContextId) -> (PrincipalId, ContextId) {
+        let reviewer = PrincipalId::new();
+        let seat = register_context_with_model(&h.d, Some(label), Some(parent), reviewer, &["model"]);
+        seed_conversation(&h.d, seat, reviewer, "seat ready");
+        (reviewer, seat)
+    }
+
+    /// An asking lane under `senpai`, performed by `h.actor`.
+    fn lane_under(h: &Rig, label: &str, senpai: ContextId) -> ContextId {
+        let lane = register_context(&h.d, Some(label), Some(senpai), h.actor);
+        h.d.kernel_db().lock().assign_stand_in_character(lane, h.actor).unwrap();
+        seed_conversation(&h.d, lane, h.actor, "lane ready");
+        lane
+    }
+
+    fn target_for(h: &Rig, request_id: &str) -> Option<ContextId> {
+        let db = h.d.kernel_db().lock();
+        let ask = db.list_pending_asks().unwrap().into_iter()
+            .find(|ask| ask.request_id == request_id)
+            .expect("the ask is pending");
+        target(&db, &ask)
     }
 
     async fn rig() -> Rig {
@@ -214,14 +292,18 @@ mod tests {
             .collect()
     }
 
-    fn requested_for(events: &mut crate::flows::Subscription<TurnFlow>, context: ContextId) -> bool {
-        let mut found = false;
+    fn requested_contexts(events: &mut crate::flows::Subscription<TurnFlow>) -> Vec<ContextId> {
+        let mut requested = Vec::new();
         while let Some(event) = events.try_recv() {
-            if matches!(event.payload, TurnFlow::Requested { context_id, .. } if context_id == context) {
-                found = true;
+            if let TurnFlow::Requested { context_id, .. } = event.payload {
+                requested.push(context_id);
             }
         }
-        found
+        requested
+    }
+
+    fn requested_for(events: &mut crate::flows::Subscription<TurnFlow>, context: ContextId) -> bool {
+        requested_contexts(events).contains(&context)
     }
 
     /// One pending ask wakes an idle reviewer with no watch once, carrying only
@@ -235,14 +317,14 @@ mod tests {
         let mut tracker = Tracker::default();
 
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "idle reviewer must be woken");
+        assert!(requested_contexts(&mut events).contains(&h.reviewer_ctx), "idle reviewer must be woken");
         let notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 1, "one coalesced notice: {notices:?}");
         assert!(notices[0].content.contains(&request_id), "{}", notices[0].content);
         assert!(!notices[0].content.contains("SECRET-BODY-MUST-NOT-LEAK"), "IDs only: {}", notices[0].content);
 
         scan(kernel, &mut tracker);
-        assert!(!requested_for(&mut events, h.reviewer_ctx), "a pending ask must not wake again");
+        assert!(requested_contexts(&mut events).is_empty(), "a pending ask must not wake again");
         assert_eq!(wake_notices(&h.d, h.reviewer_ctx).len(), 1, "no duplicate notice");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
@@ -260,7 +342,7 @@ mod tests {
         let mut tracker = Tracker::default();
 
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx));
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx]);
         let mut notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 1, "asks for one reviewer coalesce into one notice: {notices:?}");
         let content = notices.pop().unwrap().content;
@@ -281,18 +363,17 @@ mod tests {
         let _ = add_ask(&h, h.reviewer, Origin::ShellGate, "assigned");
         let _self_confirm = add_ask(&h, h.actor, Origin::ShellGate, "own work");
 
-        let mut other = Rig { d: h.d.clone(), root: h.root, reviewer: PrincipalId::new(),
-            reviewer_ctx: ContextId::new(), lane: h.lane, actor: h.actor };
-        h.d.kernel_db().lock().insert_character(&CharacterRow {
-            rc_dir: Some("senpai".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: other.reviewer, name: "other-reviewer".into(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
-        }).unwrap();
-        h.d.kernel_db().lock().seed_test_slot_entries(other.reviewer, &[("model", "mock", "mock-model")]).unwrap();
-        let other_ctx = register_context(&h.d, Some("other-reviewer"), Some(h.root), other.reviewer);
-        h.d.kernel_db().lock().assign_stand_in_character(other_ctx, other.reviewer).unwrap();
-        other.reviewer_ctx = other_ctx;
-        seed_conversation(&h.d, other_ctx, other.reviewer, "other ready");
+        // Another live model seat of the same reviewer, off the ask's chain:
+        // the walk must select the nearest chain seat, not every seat of the character.
+        let second_seat = register_context(&h.d, Some("second-seat"), Some(h.root), h.reviewer);
+        h.d.kernel_db().lock().assign_stand_in_character(second_seat, h.reviewer).unwrap();
+        seed_conversation(&h.d, second_seat, h.reviewer, "second seat ready");
+
+        // A pending ask whose chain carries another reviewer's live model seat:
+        // that seat is not the ask's assigned reviewer.
+        let (_other, other_ctx) = model_seat(&h, "other-reviewer", h.root);
+        let other_lane = lane_under(&h, "other-lane", other_ctx);
+        let _other_lane_ask = add_ask_at(&h, other_lane, h.actor, h.reviewer, Origin::ShellGate, "not on this chain");
         let retired = PrincipalId::new();
         {
             let db = h.d.kernel_db().lock();
@@ -306,31 +387,51 @@ mod tests {
 
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "the assigned reviewer wakes");
-        assert!(!requested_for(&mut events, other_ctx), "an unrelated reviewer must not wake");
-        assert!(!requested_for(&mut events, h.lane), "the asking context must not wake");
-        assert!(wake_notices(&h.d, other_ctx).is_empty());
+        let requested = requested_contexts(&mut events);
+        assert_eq!(requested, vec![h.reviewer_ctx],
+            "only the assigned reviewer's nearest chain seat wakes: {requested:?}");
+        assert!(wake_notices(&h.d, second_seat).is_empty(), "another seat of the same reviewer stays asleep");
+        assert!(wake_notices(&h.d, other_ctx).is_empty(), "an unassigned reviewer stays asleep");
+        assert!(wake_notices(&h.d, h.lane).is_empty(), "the asking context gets no notice");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
-    /// A person (root reviewer), a client-driven context, ConsoleAssist, and
-    /// out-of-scope origins are never driven or written to.
+    /// A person (root reviewer), legacy console, client-driven context,
+    /// ConsoleAssist, and out-of-scope origins all sit on the asking context's
+    /// supervision chain; none is driven or written to.
     #[tokio::test]
     async fn never_wakes_console_person_client_assist_or_out_of_scope_asks() {
         let h = rig().await;
         let kernel = h.d.kernel();
         let mut events = kernel.turn_flows().subscribe("turn.requested");
+        seed_conversation(&h.d, h.root, test_reviewer_principal(), "root ready");
 
-        // A person (root) reviewer reached through a real senpai edge.
+        // A person (root reviewer) reached through a real senpai edge.
         let human_lane = register_context(&h.d, Some("human-lane"), Some(h.root), h.actor);
         h.d.kernel_db().lock().assign_stand_in_character(human_lane, h.actor).unwrap();
         let _human_ask = add_ask_at(&h, human_lane, h.actor, test_reviewer_principal(), Origin::ShellGate, "SECRET-CONSOLE-BODY");
+
         // Out-of-scope origins addressed to an otherwise wakable model reviewer.
         for origin in [Origin::ConsoleAssist, Origin::Refusal, Origin::Board, Origin::HookResult, Origin::Drift] {
-            let _ = add_ask(&h, h.reviewer, origin, "out of scope");
+            let what = format!("{origin:?}");
+            let id = add_ask(&h, h.reviewer, origin, "out of scope");
+            assert_eq!(target_for(&h, &id), None, "{what} is out of scope");
         }
 
-        // A client-driven reviewer context.
+        // A real console assist context as the chain seat.
+        let model = h.d.kernel_db().lock().get_character_model(h.reviewer).unwrap()
+            .expect("the reviewer has a model");
+        let origin = crate::runtime::console_assist::HumanOrigin::for_test(test_reviewer_principal());
+        let assist_ctx = crate::runtime::console_assist::ensure_child(kernel, &origin, h.root, model)
+            .expect("console assist child");
+        let assist_actor = h.d.kernel_db().lock().console_assist_for_context(assist_ctx).unwrap()
+            .expect("assist registration").actor;
+        let assist_lane = lane_under(&h, "assist-lane", assist_ctx);
+        let assist_id = add_ask_at(&h, assist_lane, h.actor, assist_actor, Origin::ShellGate, "assist work");
+        assert_eq!(target_for(&h, &assist_id), Some(assist_ctx),
+            "the assist seat is reached and only the assist hold keeps it asleep");
+
+        // A client-driven reviewer context as the chain seat.
         let client_reviewer = PrincipalId::new();
         {
             let db = h.d.kernel_db().lock();
@@ -339,20 +440,31 @@ mod tests {
                 principal_id: client_reviewer, name: "client-reviewer".into(), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
-            db.seed_test_slot_entries(client_reviewer, &[("model", "mock", "mock-model")]).unwrap();
         }
-        let client_ctx = register_context(&h.d, Some("client-reviewer"), Some(h.root), client_reviewer);
-        h.d.kernel_db().lock().write_context_character_client(client_ctx, client_reviewer, Some(h.root)).unwrap();
-        let _client_ask = add_ask(&h, client_reviewer, Origin::ShellGate, "client work");
+        let client_seat = register_context(&h.d, Some("client-seat"), Some(h.root), client_reviewer);
+        h.d.kernel_db().lock().write_context_character_client(client_seat, client_reviewer, Some(h.root)).unwrap();
+        seed_conversation(&h.d, client_seat, client_reviewer, "client seat ready");
+        assert_eq!(h.d.kernel_db().lock().context_placement(client_seat).unwrap(),
+            crate::kernel_db::ContextPlacement::Client);
+        let client_lane = lane_under(&h, "client-lane", client_seat);
+        let client_id = add_ask_at(&h, client_lane, h.actor, client_reviewer, Origin::ShellGate, "client work");
+        assert_eq!(target_for(&h, &client_id), None, "a client-driven context is no model turn target");
+
+        // A legacy console (`console_ctx`) performed by a live model as the chain seat.
+        let (legacy_reviewer, legacy_seat) = model_seat(&h, "legacy-seat", h.root);
+        let legacy_lane = lane_under(&h, "legacy-lane", legacy_seat);
+        let legacy_id = add_ask_at(&h, legacy_lane, h.actor, legacy_reviewer, Origin::ShellGate, "legacy console work");
+        h.d.kernel_db().lock().set_character_console_ctx(test_reviewer_principal(), Some(legacy_seat)).unwrap();
+        assert!(h.d.kernel_db().lock().is_console(legacy_seat).unwrap(), "the seat is a legacy console");
+        assert_eq!(target_for(&h, &legacy_id), None, "a legacy console seat is never a wake target");
 
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(!requested_for(&mut events, h.reviewer_ctx), "out-of-scope origins alone must not wake");
-        assert!(!requested_for(&mut events, client_ctx), "client-driven context must not wake");
-        assert!(!requested_for(&mut events, h.root), "human console must not wake");
-        assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty());
-        assert!(wake_notices(&h.d, client_ctx).is_empty());
-        assert!(wake_notices(&h.d, h.root).is_empty(), "no notice in the human console");
+        let requested = requested_contexts(&mut events);
+        assert!(requested.is_empty(), "no negative subject may wake: {requested:?}");
+        for ctx in [h.reviewer_ctx, h.root, human_lane, assist_ctx, client_seat, legacy_seat] {
+            assert!(wake_notices(&h.d, ctx).is_empty(), "no notice may be written to {ctx}");
+        }
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
@@ -368,14 +480,14 @@ mod tests {
 
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(!requested_for(&mut events, h.reviewer_ctx), "busy target takes no second turn");
+        assert!(requested_contexts(&mut events).is_empty(), "busy target takes no second turn");
         assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty(), "busy target gets no notice yet");
         assert!(kernel.turns().pending_inputs(h.reviewer_ctx, lease.id()).is_empty());
         let _ = kernel.turns().close_ingress(h.reviewer_ctx, lease.id());
         drop(lease);
 
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "the idle rescan wakes the reviewer");
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx], "the idle rescan wakes the reviewer");
         let notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 1);
         assert!(notices[0].content.contains(&request_id));
@@ -391,12 +503,12 @@ mod tests {
         let first = add_ask(&h, h.reviewer, Origin::ShellGate, "old request");
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx));
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx]);
         approval_ledger::decide::cancel(
             h.d.kernel_db().lock().conn_for_ledger(), &first, h.actor.as_bytes(),
         ).unwrap();
         scan(kernel, &mut tracker);
-        assert!(!requested_for(&mut events, h.reviewer_ctx));
+        assert!(requested_contexts(&mut events).is_empty(), "the closed ask does not wake again");
 
         // Cancelling an ask does not end the mock reviewer's first turn.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -404,7 +516,8 @@ mod tests {
         }).await.expect("first reviewer turn settles");
         let replacement = add_ask(&h, h.reviewer, Origin::ShellGate, "new request");
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "a new ask wakes after the old one closes");
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx],
+            "a new ask wakes after the old one closes");
         let notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 2, "one notice per wake: {notices:?}");
         assert!(notices[1].content.contains(&replacement));
@@ -427,8 +540,9 @@ mod tests {
         let mut events = kernel.turn_flows().subscribe("turn.requested");
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, successor), "the rotated reviewer wakes on the live successor");
-        assert!(!requested_for(&mut events, h.reviewer_ctx), "the archived predecessor stays silent");
+        let requested = requested_contexts(&mut events);
+        assert_eq!(requested, vec![successor], "the rotated reviewer wakes on the live successor only");
+        assert!(!requested.contains(&h.reviewer_ctx), "the archived predecessor stays silent");
         assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty());
         assert_eq!(wake_notices(&h.d, successor).len(), 1);
         assert!(wake_notices(&h.d, successor)[0].content.contains(&request_id));
@@ -450,7 +564,9 @@ mod tests {
         kernel.kernel_db().lock().assign_stand_in_character(successor, h.reviewer).unwrap();
         seed_conversation(&h.d, successor, h.reviewer, "successor ready");
         kernel.kernel_db().lock().commit_rotation(h.reviewer_ctx, successor).unwrap();
+        let mut events = kernel.turn_flows().subscribe("turn.requested");
         scan(kernel, &mut tracker);
+        assert!(requested_contexts(&mut events).is_empty(), "the accepted wake is not replayed on the successor");
         assert!(wake_notices(&h.d, successor).is_empty());
         assert!(kernel.kernel_db().lock().list_pending_asks().unwrap().iter().any(|a| a.request_id == id));
         kernel.shutdown_runtime_worker().await.unwrap();
@@ -477,7 +593,7 @@ mod tests {
         let _ask = add_ask(&h, h.reviewer, Origin::ShellGate, "played request");
         let mut tracker = Tracker::default();
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "a track name must not suppress the wake");
+        assert!(requested_contexts(&mut events).contains(&h.reviewer_ctx), "a track name must not suppress the wake");
         assert_eq!(wake_notices(&h.d, h.reviewer_ctx).len(), 1);
         kernel.shutdown_runtime_worker().await.unwrap();
     }
@@ -515,7 +631,7 @@ mod tests {
     async fn holds_suppress_notices_and_release_resumes_wake() {
         let h = rig().await;
         let kernel = h.d.kernel();
-        let _ask = add_ask(&h, h.reviewer, Origin::ShellGate, "held request");
+        let ask_id = add_ask(&h, h.reviewer, Origin::ShellGate, "held request");
         let mut tracker = Tracker::default();
 
         h.d.kernel_db().lock().set_quiesced(test_reviewer_principal(), Some("hold")).unwrap();
@@ -532,14 +648,76 @@ mod tests {
             }).unwrap();
             db.finish_turn(turn, 2_000, "refused").unwrap();
         }
+        assert_eq!(target_for(&h, &ask_id), Some(h.reviewer_ctx),
+            "the refused reviewer remains the chain target; only the refusal hold suppresses it");
         let mut events = kernel.turn_flows().subscribe("turn.requested");
         scan(kernel, &mut tracker);
-        assert!(!requested_for(&mut events, h.reviewer_ctx), "refusal hold suppresses wake");
+        assert!(requested_contexts(&mut events).is_empty(), "refusal hold suppresses wake");
         assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty(), "refusal hold writes no notice");
         h.d.kernel_db().lock().release_refusal_hold(h.reviewer_ctx, turn).unwrap();
         scan(kernel, &mut tracker);
-        assert!(requested_for(&mut events, h.reviewer_ctx), "released hold lets the ask wake");
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx], "released hold lets the ask wake");
         assert_eq!(wake_notices(&h.d, h.reviewer_ctx).len(), 1);
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// Paused and archived reviewer seats on the supervision chain are never
+    /// wake targets, even with a model slot and a committed block.
+    #[tokio::test]
+    async fn paused_and_archived_reviewer_seats_on_the_chain_stay_asleep() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        let mut events = kernel.turn_flows().subscribe("turn.requested");
+
+        let (paused_reviewer, paused_seat) = model_seat(&h, "paused-seat", h.root);
+        let paused_lane = lane_under(&h, "paused-lane", paused_seat);
+        let paused_id = add_ask_at(&h, paused_lane, h.actor, paused_reviewer, Origin::ShellGate, "paused work");
+        h.d.kernel_db().lock().set_context_paused(paused_seat, true).unwrap();
+
+        let (archived_reviewer, archived_seat) = model_seat(&h, "archived-seat", h.root);
+        let archived_lane = lane_under(&h, "archived-lane", archived_seat);
+        let archived_id = add_ask_at(&h, archived_lane, h.actor, archived_reviewer, Origin::ShellGate, "archived work");
+        assert!(h.d.kernel_db().lock().archive_context(archived_seat).unwrap());
+
+        assert_eq!(target_for(&h, &paused_id), None, "a paused seat is not a wake target");
+        assert_eq!(target_for(&h, &archived_id), None, "an archived seat is not a wake target");
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        let requested = requested_contexts(&mut events);
+        assert!(requested.is_empty(), "paused and archived seats stay asleep: {requested:?}");
+        for seat in [paused_seat, archived_seat] {
+            assert!(wake_notices(&h.d, seat).is_empty(), "no notice may be written to {seat}");
+        }
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A console read that fails (two sheets naming the seat) fails closed:
+    /// the reviewer is not woken and no notice is written.
+    #[tokio::test]
+    async fn unreadable_console_marker_on_a_reviewer_seat_fails_closed() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        let mut events = kernel.turn_flows().subscribe("turn.requested");
+        let request_id = add_ask(&h, h.reviewer, Origin::ShellGate, "console corruption");
+        {
+            let mut db = h.d.kernel_db().lock();
+            db.set_character_console_ctx(test_reviewer_principal(), Some(h.reviewer_ctx)).unwrap();
+            // The setter refuses a second holder; plant the corrupt state directly.
+            db.conn_for_test_mut().execute(
+                "UPDATE characters SET console_ctx = ?1 WHERE principal_id = ?2",
+                rusqlite::params![
+                    h.reviewer_ctx.as_bytes().to_vec(),
+                    h.actor.as_bytes().to_vec(),
+                ],
+            ).unwrap();
+            assert!(db.is_console(h.reviewer_ctx).is_err(), "two console owners is unreadable");
+        }
+        assert_eq!(target_for(&h, &request_id), None, "an unreadable console marker fails closed");
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        let requested = requested_contexts(&mut events);
+        assert!(requested.is_empty(), "a console read fault wakes nothing: {requested:?}");
+        assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty(), "a console read fault writes no notice");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
