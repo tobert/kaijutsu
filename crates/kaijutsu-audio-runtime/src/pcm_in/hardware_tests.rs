@@ -36,6 +36,20 @@ fn device() -> String {
     std::env::var("KAIJUTSU_TEST_PCM").expect("set KAIJUTSU_TEST_PCM, e.g. plughw:CARD=bluebox,DEV=0")
 }
 
+/// The ALSA name to open: the endpoint's own `alsa_pcm_name()` (card by
+/// index, as audiod opens it) for the card `KAIJUTSU_TEST_PCM` names by id or
+/// index, so the tests open exactly what production would.
+fn pcm_name() -> String {
+    let name = device();
+    let card = name.split([':', ',']).find_map(|part| part.strip_prefix("CARD=")).unwrap_or("").to_string();
+    crate::devices::scan()
+        .ok()
+        .and_then(|endpoints| {
+            endpoints.into_iter().find(|e| e.card_id == card || e.card_index.to_string() == card || e.alsa_pcm_name() == name)
+        })
+        .map_or(name, |endpoint| endpoint.alsa_pcm_name())
+}
+
 fn native_rate() -> u32 {
     std::env::var("KAIJUTSU_TEST_RATE").ok().map_or(48_000, |rate| rate.parse().expect("KAIJUTSU_TEST_RATE is a number"))
 }
@@ -192,7 +206,7 @@ struct Live {
 
 impl Live {
     fn open() -> Self {
-        let opened = open_capture(&device(), native_rate()).expect("open the capture device");
+        let opened = open_capture(&pcm_name(), native_rate()).expect("open the capture device");
         println!("{}", opened.pcm.dump());
         let (mode, kind) = opened.pcm.tstamp().unwrap();
         assert!(mode && kind == TstampType::Monotonic, "tstamp reads back {mode} {kind:?}");

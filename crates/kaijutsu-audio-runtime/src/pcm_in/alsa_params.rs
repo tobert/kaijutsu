@@ -68,14 +68,49 @@ pub(crate) fn choose_capture_params(
     Ok(CaptureParams { format, channels, rate: native_rate, period, buffer: period * BUFFER_PERIODS })
 }
 
-/// The period and buffer of a playback stream already open on the card, read
-/// from `/proc/asound/card<N>/pcm<D>p/sub0/hw_params`. `None` when the text
-/// says "closed" or has no geometry.
-pub(crate) fn parse_playback_geometry(hw_params: &str) -> Option<(Frames, Frames)> {
+/// What a playback substream's /proc `hw_params` file says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackState {
+    /// "closed": nothing is playing on this device.
+    Closed,
+    /// Open, with this period and buffer in frames.
+    Open(Frames, Frames),
+    /// Not "closed" and no geometry could be read. The device may be playing,
+    /// so the caller must not open capture beside it.
+    Unparseable,
+}
+
+/// Read `/proc/asound/card<N>/pcm<D>p/sub0/hw_params`. Only an explicit
+/// "closed" means closed; anything else without both numbers is `Unparseable`.
+pub(crate) fn classify_playback(hw_params: &str) -> PlaybackState {
+    if hw_params.trim() == "closed" {
+        return PlaybackState::Closed;
+    }
     let field = |key: &str| {
         hw_params.lines().find_map(|line| line.strip_prefix(key)?.trim().parse::<Frames>().ok()).filter(|v| *v > 0)
     };
-    Some((field("period_size:")?, field("buffer_size:")?))
+    match (field("period_size:"), field("buffer_size:")) {
+        (Some(period), Some(buffer)) => PlaybackState::Open(period, buffer),
+        _ => PlaybackState::Unparseable,
+    }
+}
+
+/// The /proc file of the playback substream beside the capture device `name`
+/// (`plughw:CARD=<id or index>,DEV=<d>`). `resolve` turns a card id such as
+/// `bluebox` into its index; an index passes through. The playback device
+/// index is assumed equal to the capture one, which holds for the cards
+/// audiod serves (one duplex PCM per device). A name with no `CARD=` or an
+/// unresolvable card is an error: the caller cannot tell whether playback is
+/// running, and a wrong guess once wedged the device.
+pub(crate) fn playback_proc_path(name: &str, resolve: impl Fn(&str) -> Option<u32>) -> Result<String, String> {
+    let field = |key: &str| name.split([':', ',']).find_map(|part| part.strip_prefix(key));
+    let card = field("CARD=").ok_or_else(|| format!("'{name}' names no card (CARD=...), so playback beside it cannot be checked"))?;
+    let index = card.parse::<u32>().ok().or_else(|| resolve(card)).ok_or_else(|| format!("card '{card}' of '{name}' is not a known sound card"))?;
+    let device = match field("DEV=") {
+        Some(dev) => dev.parse::<u32>().map_err(|_| format!("'{name}' has a bad DEV={dev}"))?,
+        None => 0,
+    };
+    Ok(format!("/proc/asound/card{index}/pcm{device}p/sub0/hw_params"))
 }
 
 /// Capture next to a running playback stream takes the playback's period and
@@ -154,10 +189,28 @@ mod tests {
 
     #[test]
     fn a_running_playbacks_geometry_is_read_from_proc() {
-        assert_eq!(parse_playback_geometry(PLAYBACK_OPEN), Some((241, 482)));
-        assert_eq!(parse_playback_geometry("closed\n"), None);
-        assert_eq!(parse_playback_geometry(""), None);
-        assert_eq!(parse_playback_geometry("period_size: 241\n"), None, "both or neither");
+        assert_eq!(classify_playback(PLAYBACK_OPEN), PlaybackState::Open(241, 482));
+        assert_eq!(classify_playback("closed\n"), PlaybackState::Closed);
+        assert_eq!(classify_playback("closed"), PlaybackState::Closed);
+    }
+
+    #[test]
+    fn anything_else_without_a_geometry_is_unparseable_not_closed() {
+        for text in ["", "period_size: 241\n", "buffer_size: 482\n", "access: RW_INTERLEAVED\n", "period_size: x\nbuffer_size: 482\n", "period_size: 0\nbuffer_size: 0\n", "garbage"] {
+            assert_eq!(classify_playback(text), PlaybackState::Unparseable, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_playback_file_follows_the_card_by_index_or_id() {
+        let resolve = |id: &str| (id == "bluebox").then_some(6);
+        let path = |name| playback_proc_path(name, resolve);
+        assert_eq!(path("plughw:CARD=6,DEV=0").unwrap(), "/proc/asound/card6/pcm0p/sub0/hw_params");
+        assert_eq!(path("plughw:CARD=bluebox,DEV=1").unwrap(), "/proc/asound/card6/pcm1p/sub0/hw_params");
+        assert_eq!(path("hw:CARD=bluebox").unwrap(), "/proc/asound/card6/pcm0p/sub0/hw_params");
+        assert!(path("plughw:CARD=nosuch,DEV=0").unwrap_err().contains("not a known sound card"));
+        assert!(path("default").unwrap_err().contains("CARD="));
+        assert!(path("plughw:CARD=6,DEV=x").is_err());
     }
 
     #[test]

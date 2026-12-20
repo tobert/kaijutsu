@@ -13,7 +13,7 @@ use alsa::pcm::{AudioTstampType, Format, Frames, HwParams, TstampType, Access};
 use alsa::{Direction, ValueOr, PCM};
 use kaijutsu_audio::{PcmFormat, PcmSampleFormat};
 
-use super::alsa_params::{choose_capture_params, match_running_playback, parse_playback_geometry, verify_sw_params};
+use super::alsa_params::{choose_capture_params, match_running_playback, classify_playback, playback_proc_path, PlaybackState, verify_sw_params};
 use super::alsa_status::{MonotonicNs, StatusSnapshot};
 use super::capture::OpenedCapture;
 use super::reader::{CapturePcm, Errno};
@@ -98,28 +98,46 @@ impl AlsaPcm {
     }
 }
 
-/// The geometry of a playback stream already open on the card `name` names,
-/// if `name` spells the card by index (`plughw:CARD=6,DEV=0`). Read-only: a
-/// /proc read opens nothing.
-fn running_playback_geometry(name: &str) -> Option<(Frames, Frames)> {
-    let field = |key: &str| name.split([':', ',']).find_map(|part| part.strip_prefix(key)?.parse::<u32>().ok());
-    let (card, device) = (field("CARD=")?, field("DEV=").unwrap_or(0));
-    let text = std::fs::read_to_string(format!("/proc/asound/card{card}/pcm{device}p/sub0/hw_params")).ok()?;
-    parse_playback_geometry(&text)
+/// The geometry of a playback stream already open beside the capture `name`,
+/// from /proc (read-only: a read opens nothing). `Ok(None)` means playback is
+/// closed or the device has none. A playback file that is present but is not
+/// "closed" and cannot be parsed, or cannot be read, is an error: playback
+/// may be running, and capture opened beside it with the wrong geometry
+/// wedged the bluebox until it was power-cycled.
+fn running_playback_geometry(name: &str) -> Result<Option<(Frames, Frames)>, String> {
+    let resolve = |id: &str| {
+        let target = std::fs::read_link(format!("/proc/asound/{id}")).ok()?;
+        target.to_str()?.strip_prefix("card")?.parse::<u32>().ok()
+    };
+    let path = playback_proc_path(name, resolve).map_err(|error| format!("music input '{name}': {error}"))?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match classify_playback(&text) {
+            PlaybackState::Closed => Ok(None),
+            PlaybackState::Open(period, buffer) => Ok(Some((period, buffer))),
+            PlaybackState::Unparseable => {
+                tracing::warn!(device = name, path, text, "playback is not closed and its geometry is unreadable; not opening capture beside it");
+                Err(format!("music input '{name}': playback is open but {path} cannot be parsed; refusing to open capture beside it"))
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("music input '{name}': cannot read {path}: {error}; refusing to open capture beside possible playback")),
+    }
 }
 
 /// Open `name` for capture at its `native_rate` and configure it. The stream
 /// is prepared, not started: the reader starts it.
 pub(crate) fn open_capture(name: &str, native_rate: u32) -> Result<OpenedCapture<AlsaPcm>, String> {
+    // Before the device is touched: playback beside capture decides the geometry.
+    let playback = running_playback_geometry(name)?;
     // Non-blocking: a busy device fails at once with EBUSY.
     let pcm = PCM::new(name, Direction::Capture, true)
         .map_err(|error| format!("cannot open '{name}' for capture: {error}"))?;
-    let (format, buffer) = configure(&pcm, name, native_rate)?;
+    let (format, buffer) = configure(&pcm, name, native_rate, playback)?;
     pcm.prepare().map_err(|error| format!("cannot prepare '{name}' for capture: {error}"))?;
     Ok(OpenedCapture { pcm: AlsaPcm { pcm }, format, buffer })
 }
 
-fn configure(pcm: &PCM, name: &str, native_rate: u32) -> Result<(PcmFormat, Frames), String> {
+fn configure(pcm: &PCM, name: &str, native_rate: u32, playback: Option<(Frames, Frames)>) -> Result<(PcmFormat, Frames), String> {
     let fail = |what: &str| {
         let name = name.to_string();
         let what = what.to_string();
@@ -143,7 +161,6 @@ fn configure(pcm: &PCM, name: &str, native_rate: u32) -> Result<(PcmFormat, Fram
         );
         let chosen = choose_capture_params(&formats, channels, rates, native_rate)
             .map_err(|error| format!("music input '{name}': {error}"))?;
-        let playback = running_playback_geometry(name);
         let chosen = match_running_playback(chosen, playback);
         if let Some((period, buffer)) = playback {
             tracing::info!(device = name, period, buffer, "playback is open on this card; capture takes its period and buffer");
@@ -180,6 +197,14 @@ fn configure(pcm: &PCM, name: &str, native_rate: u32) -> Result<(PcmFormat, Fram
         tracing::info!(device = name, period, buffer, audio_ts_types = ?supported, "music input hardware parameters");
         (period, buffer)
     };
+    if let Some((want_period, want_buffer)) = playback
+        && (period, buffer) != (want_period, want_buffer)
+    {
+        // `_near` may adjust; capture beside playback must match it exactly.
+        return Err(format!(
+            "music input '{name}': playback is running at period {want_period} / buffer {want_buffer} but the driver gave capture {period} / {buffer}; refusing to run them mismatched"
+        ));
+    }
     if period <= 0 || buffer < period {
         return Err(format!("music input '{name}': the device reports a {period}-frame period in a {buffer}-frame buffer"));
     }
