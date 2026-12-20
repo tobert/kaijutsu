@@ -425,6 +425,10 @@ impl KjDispatcher {
             Ok(id) => id,
             Err(result) => return result,
         };
+        let not_owned = || KjResult::Err("kj wait: --from requires a context you perform or own".into());
+        if !self.holds_context_authority(caller, context) {
+            return not_owned();
+        }
         let character = self.kernel_db().lock().get_character_by_name(sender_name);
         let sender = match character {
             Ok(Some(character)) => character.principal_id,
@@ -483,6 +487,10 @@ impl KjDispatcher {
                 after = version;
                 let Some(block) = block.filter(|b| b.kind == BlockKind::Drift && b.status == Status::Done
                     && !b.excluded && !b.ephemeral) else { continue; };
+                // Ownership can change while the waiter is parked.
+                if !self.holds_context_authority(caller, context) {
+                    return not_owned();
+                }
                 let cursor = cursor(after);
                 return KjResult::ok_ephemeral_with_data(
                     format!("Drift from {sender_name} — cursor: {cursor}\n\n{}", block.content), ContentType::Plain,
@@ -764,7 +772,7 @@ mod tests {
             assert!(help.message().contains(flag), "{}", help.message());
         }
         let r = d.dispatch(&[s("wait"), s("--from"), s(TEST_PERFORMER), s("--timeout"), s("0")],
-            &caller_with_context(ctx)).await;
+            &performer_caller(&d, ctx)).await;
         let data = data_of(&r);
         assert_eq!(data["status"], "timeout");
         assert!(data["cursor"].is_string());
@@ -782,7 +790,7 @@ mod tests {
         let source = register_context(d, Some("source"), None, sender);
         let target = register_context(d, Some("target"), None, PrincipalId::new());
         seed(d, target, sender, &[]);
-        (source, target, sender, caller_with_context(target))
+        (source, target, sender, performer_caller(d, target))
     }
 
     #[tokio::test]
@@ -793,14 +801,16 @@ mod tests {
         let start = data_of(&no_cursor);
         let cursor = start["cursor"].as_str().unwrap();
         let other = PrincipalId::new();
+        let impostor_source = register_context(&d, Some("other-source"), None, other);
+        let impostor = performer_caller_as(&d, impostor_source, other);
+        let author = performer_caller_as(&d, source, sender);
         let send = [s("drift"), s("push"), s("target"), s("body with a newline\nand more")];
-        let imitation = d.dispatch(&[s("drift"), s("push"), s("target"), s(TEST_PERFORMER)],
-            &caller_with_context(source).with_actor(other, None)).await;
+        let imitation = d.dispatch(&[s("drift"), s("push"), s("target"), s(TEST_PERFORMER)], &impostor).await;
         assert!(imitation.is_ok(), "{}", imitation.message());
         let skip = d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await;
         assert_eq!(data_of(&skip)["cursor"], cursor);
         assert_eq!(data_of(&skip)["status"], "timeout");
-        let pushed = d.dispatch(&send, &caller_with_context(source).with_actor(sender, None)).await;
+        let pushed = d.dispatch(&send, &author).await;
         assert!(pushed.is_ok(), "{}", pushed.message());
         let resumed = d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await;
         let data = data_of(&resumed);
@@ -809,7 +819,9 @@ mod tests {
         assert_eq!(data_of(&d.dispatch(&drift_wait(Some(cursor), "0"), &receiver).await), data);
         assert_eq!(data_of(&d.dispatch(&drift_wait(data["cursor"].as_str(), "0"), &receiver).await)["status"], "timeout");
         assert_eq!(data_of(&d.dispatch(&drift_wait(None, "0"), &receiver).await)["status"], "timeout");
-        assert!(!d.dispatch(&drift_wait(Some(cursor), "0"), &caller_with_context(source)).await.is_ok());
+        assert!(!d.dispatch(&drift_wait(Some(cursor), "0"), &author).await.is_ok());
+        let outsider = d.dispatch(&drift_wait(Some(cursor), "0"), &caller_with_context(target)).await;
+        assert_eq!(outsider.message(), "kj wait: --from requires a context you perform or own");
         assert!(!d.kernel().turn_in_flight(target));
     }
 
@@ -850,7 +862,7 @@ mod tests {
         assert_eq!(wait.await.message(), "kj wait: cancelled");
         assert_eq!(flows.topic_subscribers("block.inserted"), before);
 
-        let receiver = caller_with_context(receiver.inv.context_id.unwrap());
+        let receiver = performer_caller(&d, receiver.inv.context_id.unwrap());
         let began = Instant::now();
         let timeout = d.dispatch(&args, &receiver).await;
         assert_eq!(began.elapsed(), Duration::from_secs(240));
