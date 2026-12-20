@@ -1,14 +1,24 @@
 //! Outgoing MCP bridge for curated kernel skills (SEP-2640).
 //!
-//! Red-first tests live here so they can use a crate-private typed-client seam.
 //! The bridge may publish only what an authorized connected typed client returns;
 //! it never reads bridge-local files, runs shell commands, or consults an
-//! external/remote registry.
+//! external/remote registry. Tests live here so they can use the crate-private
+//! typed-client seam.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
-use kaijutsu_client::CallError;
+use kaijutsu_client::{ActorHandle, CallError, SkillMetadata};
+use rmcp::ErrorData as McpError;
+use rmcp::model::{
+    GetSkillResult, ListSkillsResult, Resource, Skill, SkillFrontmatter, SkillResources,
+};
+
+const SKILL_URI_PREFIX: &str = "kj://skills/";
+const SKILL_MD_SUFFIX: &str = "/SKILL.md";
+const MARKDOWN_MIME_TYPE: &str = "text/markdown";
+const MAX_DESCRIPTION_CHARS: usize = 1024;
 
 /// One curated kernel skill as reported by the connected typed client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +41,134 @@ pub(crate) trait SkillsClient: Send + Sync + 'static {
     fn read_skill<'a>(&'a self, key: &'a str) -> SkillsFuture<'a, Result<String, CallError>>;
 }
 
+impl SkillsClient for ActorHandle {
+    fn list_skills(&self) -> SkillsFuture<'_, Result<Vec<SkillEntry>, CallError>> {
+        let actor = self.clone();
+        Box::pin(async move {
+            ActorHandle::list_skills(&actor).await.map(|skills| {
+                skills
+                    .into_iter()
+                    .map(|SkillMetadata { name, description, uri }| SkillEntry {
+                        name,
+                        description,
+                        uri,
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    fn read_skill<'a>(&'a self, key: &'a str) -> SkillsFuture<'a, Result<String, CallError>> {
+        let actor = self.clone();
+        let key = key.to_string();
+        Box::pin(async move { ActorHandle::read_skill(&actor, &key).await })
+    }
+}
+
+fn valid_slug(slug: &str) -> bool {
+    (1..=64).contains(&slug.len())
+        && slug.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn parse_skill_uri(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix(SKILL_URI_PREFIX)?;
+    let slug = rest.strip_suffix(SKILL_MD_SUFFIX)?;
+    valid_slug(slug).then_some(slug)
+}
+
+/// True for the `kj://skills` namespace, including malformed URIs that must
+/// be rejected as skill URIs instead of falling through to generic resources.
+pub(crate) fn is_skill_uri_namespace(uri: &str) -> bool {
+    uri == "kj://skills" || uri.starts_with(SKILL_URI_PREFIX)
+}
+
+fn validate_entry(entry: &SkillEntry) -> Result<(), String> {
+    let Some(slug) = parse_skill_uri(&entry.uri) else {
+        return Err(format!(
+            "skill URI {:?} is not canonical kj://skills/<slug>/SKILL.md",
+            entry.uri
+        ));
+    };
+    if !valid_slug(&entry.name) {
+        return Err(format!("invalid skill name {:?}", entry.name));
+    }
+    if entry.name != slug {
+        return Err(format!(
+            "skill name {:?} does not match URI {:?}",
+            entry.name, entry.uri
+        ));
+    }
+    let description_len = entry.description.chars().count();
+    if !(1..=MAX_DESCRIPTION_CHARS).contains(&description_len)
+        || entry.description.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "skill {:?} description must be 1-{MAX_DESCRIPTION_CHARS} printable characters",
+            entry.name
+        ));
+    }
+    Ok(())
+}
+
+fn validate_catalog(entries: Vec<SkillEntry>) -> Result<Vec<SkillEntry>, String> {
+    let mut seen_uris = HashSet::with_capacity(entries.len());
+    let mut seen_names = HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        validate_entry(entry)?;
+        if !seen_uris.insert(entry.uri.as_str()) {
+            return Err(format!("duplicate skill URI {:?}", entry.uri));
+        }
+        if !seen_names.insert(entry.name.as_str()) {
+            return Err(format!("duplicate skill name {:?}", entry.name));
+        }
+    }
+    Ok(entries)
+}
+
+fn manifest_for(entry: &SkillEntry) -> Skill {
+    Skill::new(
+        entry.uri.clone(),
+        SkillFrontmatter::new(entry.name.clone(), entry.description.clone()),
+        SkillResources::Dynamic,
+    )
+}
+
+fn resource_for(entry: &SkillEntry) -> Resource {
+    Resource::new(entry.uri.clone(), entry.name.clone())
+        .with_description(entry.description.clone())
+        .with_mime_type(MARKDOWN_MIME_TYPE)
+}
+
+fn is_unknown_skill_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("unknown skill")
+}
+
+fn map_skills_error(action: &str, error: CallError) -> McpError {
+    let detail = error.to_string();
+    match error {
+        CallError::Refused(_) => McpError::internal_error(
+            format!("skills {action} denied: {detail}"),
+            None,
+        ),
+        CallError::NotReady(_)
+        | CallError::PermanentlyFailed(_)
+        | CallError::Timeout(_)
+        | CallError::Shutdown => McpError::internal_error(
+            format!("skills {action} unavailable: {detail}"),
+            None,
+        ),
+        CallError::Rpc(_) | CallError::Vfs { .. } => McpError::internal_error(
+            format!("skills {action} failed: {detail}"),
+            None,
+        ),
+    }
+}
+
 impl crate::KaijutsuMcp {
     /// Test seam: inject a synthetic typed client without touching the network.
     #[cfg(test)]
@@ -40,6 +178,86 @@ impl crate::KaijutsuMcp {
     ) -> Self {
         self.skills = Some(skills);
         self
+    }
+
+    async fn skill_entries(&self) -> Result<Vec<SkillEntry>, McpError> {
+        let Some(client) = self.skills.as_ref() else {
+            return Err(McpError::internal_error(
+                "skills require a connected typed kernel client",
+                None,
+            ));
+        };
+        let entries = client
+            .list_skills()
+            .await
+            .map_err(|error| map_skills_error("list", error))?;
+        validate_catalog(entries).map_err(|message| {
+            McpError::internal_error(format!("invalid kernel skill catalog: {message}"), None)
+        })
+    }
+
+    /// Resources advertised in `resources/list`. A failing or malformed
+    /// skills source omits every skill while ordinary kernel resources remain.
+    pub(crate) async fn skill_resources(&self) -> Vec<Resource> {
+        if self.skills.is_none() {
+            return Vec::new();
+        }
+        match self.skill_entries().await {
+            Ok(entries) => entries.iter().map(resource_for).collect(),
+            Err(error) => {
+                tracing::warn!(?error, "omitting kernel skills from resources/list");
+                Vec::new()
+            }
+        }
+    }
+
+    /// SEP-2640 `skills/list`: the validated catalog as manifests.
+    pub(crate) async fn list_skill_manifests(&self) -> Result<ListSkillsResult, McpError> {
+        let entries = self.skill_entries().await?;
+        Ok(ListSkillsResult::with_all_items(
+            entries.iter().map(manifest_for).collect(),
+        ))
+    }
+
+    /// SEP-2640 `skills/get`: one manifest from the validated catalog.
+    pub(crate) async fn get_skill_manifest(&self, uri: &str) -> Result<GetSkillResult, McpError> {
+        if parse_skill_uri(uri).is_none() {
+            return Err(McpError::invalid_params(
+                format!("Invalid skill URI: {uri}"),
+                None,
+            ));
+        }
+        let entries = self.skill_entries().await?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.uri == uri)
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("Unknown skill URI: {uri}"), None)
+            })?;
+        Ok(GetSkillResult::new(manifest_for(&entry)))
+    }
+
+    /// Read full SKILL.md bytes through the connected typed client only.
+    pub(crate) async fn read_skill_resource(&self, uri: &str) -> Result<String, McpError> {
+        if parse_skill_uri(uri).is_none() {
+            return Err(McpError::invalid_params(
+                format!("Invalid skill URI: {uri}"),
+                None,
+            ));
+        }
+        let Some(client) = self.skills.as_ref() else {
+            return Err(McpError::invalid_params(
+                format!("Unknown resource URI: {uri}"),
+                None,
+            ));
+        };
+        match client.read_skill(uri).await {
+            Ok(document) => Ok(document),
+            Err(CallError::Rpc(message)) if is_unknown_skill_error(&message) => Err(
+                McpError::invalid_params(format!("Unknown skill URI: {uri}"), None),
+            ),
+            Err(error) => Err(map_skills_error("read", error)),
+        }
     }
 }
 
@@ -94,7 +312,7 @@ mod tests {
 
     impl FakeSkills {
         fn with_skills(skills: Vec<SkillEntry>) -> Self {
-            let read = skills
+            let read: HashMap<String, Result<String, Failure>> = skills
                 .iter()
                 .map(|entry| {
                     (
@@ -252,7 +470,7 @@ mod tests {
         assert_eq!(listed.skills[0].frontmatter.name, "review");
         assert_eq!(listed.skills[0].frontmatter.description, "Check a claim.");
         assert!(
-            matches!(listed.skills[0].resources, SkillResources::Dynamic),
+            matches!(&listed.skills[0].resources, SkillResources::Dynamic),
             "kernel SKILL.md has no stable digest manifest: {:?}",
             listed.skills[0].resources
         );

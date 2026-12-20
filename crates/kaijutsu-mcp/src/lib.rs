@@ -53,6 +53,10 @@ use rmcp::{
         CompletionInfo,
         // Prompt types
         GetPromptResult,
+        // SEP-2640 skills extension
+        GetSkillRequestParams,
+        GetSkillResult,
+        ListSkillsResult,
         ListResourceTemplatesResult,
         ListResourcesResult,
         PaginatedRequestParams,
@@ -715,6 +719,7 @@ impl KaijutsuMcp {
         // scope_blocks_to_context = true: MCP is single-context; scoping avoids
         // starving the single-threaded RPC LocalSet with foreign-context events.
         let actor = spawn_actor(config, None, mcp_peer_instance().to_string(), true);
+        let skills: Arc<dyn skills::SkillsClient> = Arc::new(actor.clone());
 
         tracing::info!("RPC actor spawned; it connects on first use");
 
@@ -744,7 +749,7 @@ impl KaijutsuMcp {
             )),
             subscriptions,
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            skills: None,
+            skills: Some(skills),
         }
     }
 
@@ -1985,18 +1990,22 @@ impl ServerHandler for KaijutsuMcp {
     // comment above; kept for now so `logging/setLevel` keeps working.
     #[allow(deprecated)]
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_prompts()
-                .enable_prompts_list_changed()
-                .enable_resources()
-                .enable_resources_subscribe()
-                .enable_resources_list_changed()
-                .enable_logging()
-                .enable_completions()
-                .build(),
-        )
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_prompts()
+            .enable_prompts_list_changed()
+            .enable_resources()
+            .enable_resources_subscribe()
+            .enable_resources_list_changed()
+            .enable_logging()
+            .enable_completions();
+        let capabilities = if self.skills.is_some() {
+            capabilities.enable_skills()
+        } else {
+            capabilities
+        }
+        .build();
+        ServerConfig::new(capabilities)
         // Advertise the newest protocol this rmcp knows, not `ProtocolVersion::
         // default()` (= `LATEST` = `V_2025_11_25`, which is NOT the newest known
         // version — `KNOWN_VERSIONS` tops out at `V_2026_07_28` in rmcp 3.4).
@@ -2006,6 +2015,24 @@ impl ServerHandler for KaijutsuMcp {
         // when rmcp learns a newer version.
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
         .with_instructions("Kaijutsu kernel MCP server. Your session's context binds itself; use `shell` to run kaish and `kj` commands (`kj help` lists them).")
+    }
+
+    /// SEP-2640 `skills/list`: curated kernel skills only.
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        self.list_skill_manifests().await
+    }
+
+    /// SEP-2640 `skills/get`: one curated kernel skill manifest.
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.get_skill_manifest(&request.uri).await
     }
 
     // Resources
@@ -2102,6 +2129,8 @@ impl ServerHandler for KaijutsuMcp {
             );
         }
 
+        resources.extend(self.skill_resources().await);
+
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -2112,6 +2141,15 @@ impl ServerHandler for KaijutsuMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = &request.uri;
+
+        if skills::is_skill_uri_namespace(uri) {
+            let document = self.read_skill_resource(uri).await?;
+            return Ok(ReadResourceResult::new(vec![markdown_resource_contents(
+                document,
+                uri.clone(),
+            )])
+            .into());
+        }
 
         // Parse URI: kaijutsu://docs, kaijutsu://docs/{id}, kaijutsu://blocks/{id}/{key},
         // kaijutsu://contexts/{id}/{drift|turns|events}
@@ -2577,6 +2615,16 @@ fn json_resource_contents(text: String, uri: String) -> ResourceContents {
     ResourceContents::TextResourceContents {
         uri,
         mime_type: Some("application/json".to_string()),
+        text,
+        meta: None,
+    }
+}
+
+/// Build a `ResourceContents::TextResourceContents` tagged as Markdown.
+fn markdown_resource_contents(text: String, uri: String) -> ResourceContents {
+    ResourceContents::TextResourceContents {
+        uri,
+        mime_type: Some("text/markdown".to_string()),
         text,
         meta: None,
     }
