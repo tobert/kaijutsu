@@ -77,7 +77,9 @@ A failed check exits nonzero. Read the error and inspect pending work with
    includes the databases, WALs and rollback journals. SQLite rebuilds its
    shared memory index.
 4. Install the verified candidate, reseed without force, inspect the report
-   and start. The rc comparison covers additions and paths that differ from
+   and start. If the previous kernel had no key roles, set them before
+   step 5, or every `kjc` probe fails with `context not found`: see
+   [the first start with input authority](../docs/operating.md#agent-key-enrollment). The rc comparison covers additions and paths that differ from
    defaults. Review retired and protected entries in the reseed report.
 5. Once reachable, run `python3 'contrib/deploy_check.py' after "$stage" "$pin"`.
    The running image must now match the candidate. Check the journal for

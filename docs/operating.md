@@ -103,13 +103,15 @@ kaijutsu-server list-keys        # RIGHTS shows "enrolled to <root-name> (own se
 
 `--as` must be the character the key is bound to, and not a root; `--owner` must be a live root character. A `user` key and an already enrolled key are refused, changing nothing. The record lives in `auth.db` (table `agent_enrollments`, one row per fingerprint). The table is added when the file is opened, enrolls nothing, and an older binary still reads the file: it names its columns and ignores the table. Removing a key deletes its enrollment, `add-key --rebind` ends it, and so does any change of the key's role (`set-key-role`, in either direction). The row records the character and the role the key had when enrolled, so a key an older binary moved to another character or gave another role is not enrolled either; it is enrolled again only by a new `enroll-agent-key` (a `user` key cannot be). An approved action that was held for the person runs after they answer, with the asking connection gone, so the kernel asks `auth.db` again then, naming the agent and the person and not the key: a create runs only while some key bound to that agent is enrolled to that person. One whose key was revoked, rebound or re-roled in the meantime runs as refused and makes nothing, unless a second enrolled key of the same agent and person remains.
 
-**Preflight before upgrading a host with bridges.** Without enrollment every bridge's first prompt fails with `context not found`.
+**First start of a kernel with input authority.** A kernel from before key roles has no `set-key-role` or `enroll-agent-key`, so these steps come after the new server is installed. The upgrade leaves every key with role `unknown` and enrolls nothing. Until the steps are done, every prompt, shell and bridge bind fails with `context not found`, including the `kjc` probes of the deploy checker. Model turns the kernel drives itself are not affected.
 
-1. `kaijutsu-server list-keys`: note each key bound to a non-root character that a bridge uses (the MCP bridge, the ACP agent, `kjc`).
-2. Decide per key whom it works for. A key that two people share, or that you cannot attribute, stays unenrolled.
-3. `kaijutsu-server enroll-agent-key '<fingerprint>' --as '<agent-name>' --owner '<root-name>'` for each.
-4. `kaijutsu-server list-keys`: confirm each RIGHTS reads `enrolled to <root-name> (own seat only)` and nothing else changed.
-5. Start a session through each bridge and check that it binds and that ending it archives its context.
+Run them with the installed new `kaijutsu-server`, while the deployment hold is still in place. They work with the service running or stopped.
+
+1. `kaijutsu-server list-keys`: sort the keys into the person's own (bound to the root character), agent keys a bridge uses (the MCP bridge, the ACP agent, `kjc`), and keys you cannot attribute.
+2. `kaijutsu-server set-key-role '<fingerprint>' user --as '<root-name>'` for each key the person types with. One `user` key is enough for the checker: `kjc` then reaches any context under that person.
+3. `kaijutsu-server enroll-agent-key '<fingerprint>' --as '<agent-name>' --owner '<root-name>'` for each agent key. A key that two people share, or that you cannot attribute, stays unenrolled; `remove-key` one that nothing uses.
+4. `kaijutsu-server list-keys`: confirm each RIGHTS reads `console assist` or `enrolled to <root-name> (own seat only)` as intended and nothing else changed.
+5. Finish the deployment checks, release the hold, then start a session through each bridge and check that it binds and that ending it archives its context.
 
 **Rotation.** Bind the new key (`add-key`), enroll it, check a session through it, then `revoke-agent-key` the old one and, once nothing uses it, remove it. Revocation applies on the agent's next call; seats it already has are untouched.
 
@@ -156,6 +158,39 @@ printed stage path and hold reason. The tool checks idleness, takes the hold,
 stops the job, backs up the stopped databases and sidecars, config, executable
 and plist, and reseeds without force. It checks the new process, schema,
 console and guardians before releasing its hold. Reconnect and try a turn.
+
+#### The first upgrade across input authority
+
+A LaunchAgent kernel from before key roles stops partway through this
+upgrade. The tool installs and starts the new server, then its `kjc` check
+fails with `context not found`, because no key has a role yet. It exits with
+the hold in place and the new server running. Model turns and the databases
+are fine. Finish by hand in the same terminal:
+
+```sh
+~/bin/kaijutsu-server list-keys
+~/bin/kaijutsu-server set-key-role 'SHA256:...' user --as 'console'
+~/bin/kaijutsu-server enroll-agent-key 'SHA256:...' --as '<agent-name>' --owner 'console'
+```
+
+Promote the key you type with, and enroll each bridge key, as described in
+[agent key enrollment](#agent-key-enrollment). Replace `console` with the
+root character. Then check the kernel and release the hold with the staged
+client, using the stage path and hold reason the tool printed:
+
+```sh
+stage='<printed stage path>'
+"$stage/kjc" -c 'probe' kj --json system status
+"$stage/kjc" -c 'probe' kj system resume --if-reason '<printed hold>'
+```
+
+The status must show `quiesced_by_caller: true`, the printed reason, and no
+turns or asks before you resume. Compare `shasum -a 256 ~/bin/kaijutsu-server`
+with `kaijutsu-server` in `plan.json`. The tool replaces only the server, so
+install the matching clients next: copy `kjc` from the stage, and build and
+copy `kaijutsu-mcp`, `kaijutsu-tui` and `kaijutsu-acp` from the same revision
+if you use them. Restart each bridge and try a turn. Later upgrades run
+straight through.
 
 On failure, inspect `launchctl print gui/$(id -u)/local.kaijutsu-server`,
 the log and, if reachable, `kj system status`. A hold survives a restart.
