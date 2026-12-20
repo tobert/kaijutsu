@@ -489,6 +489,8 @@ fn encode_pcm_artifact(
         gaps: Vec<serde_json::Value>,
         stream_gaps: u64,
         stream_lost_frames: u64,
+        stream_lost_frames_estimated: u64,
+        stream_loss_unknown: u64,
     }
     let artifact = PcmArtifact {
         v: kaijutsu_audio::PCM_MANIFEST_VERSION,
@@ -512,6 +514,8 @@ fn encode_pcm_artifact(
         gaps: Vec::new(),
         stream_gaps: snapshot.stream_gaps,
         stream_lost_frames: snapshot.stream_lost_frames,
+        stream_lost_frames_estimated: snapshot.stream_lost_frames_estimated,
+        stream_loss_unknown: snapshot.stream_loss_unknown,
     };
     let manifest = serde_json::to_vec(&artifact).map_err(|e| e.to_string())?;
     kaijutsu_audio::encode_pcm_wav(window, &manifest, MAX_TAKE_BYTES as u64)
@@ -854,6 +858,8 @@ mod tests {
             window,
             stream_gaps: 0,
             stream_lost_frames: 0,
+            stream_lost_frames_estimated: 0,
+            stream_loss_unknown: 0,
             drift_ppb: 0,
         };
         let selection = request();

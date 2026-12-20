@@ -355,6 +355,12 @@ pub struct PcmSourceStatus {
     pub warming: bool,
     /// Frames the reader has discarded in warm-ups, all restarts included.
     pub warmup_skipped_frames: u64,
+    /// Of `lost_frames`, the frames estimated from timestamps after a device
+    /// restart (xrun or suspend), not counted.
+    pub lost_frames_estimated: u64,
+    /// Losses whose size could not be estimated at all: `lost_frames` does not
+    /// include them, so it is a lower bound while this is above zero.
+    pub loss_unknown: u64,
     pub error: Option<String>,
 }
 
@@ -364,6 +370,10 @@ pub struct PcmSnapshot {
     pub window: PcmWindow,
     pub stream_gaps: u64,
     pub stream_lost_frames: u64,
+    /// Of `stream_lost_frames`, the estimated part (see inventory).
+    pub stream_lost_frames_estimated: u64,
+    /// Losses with no defensible size; `stream_lost_frames` is a lower bound.
+    pub stream_loss_unknown: u64,
     pub drift_ppb: i64,
 }
 
@@ -391,6 +401,8 @@ struct PcmSource {
     stamp: PcmStampState,
     warming: bool,
     warmup_skipped_frames: u64,
+    lost_frames_estimated: u64,
+    loss_unknown: u64,
     lost: u64,
     error: Option<String>,
 }
@@ -497,6 +509,8 @@ impl PcmHistoryStore {
                 stamp: PcmStampState::default(),
                 warming: false,
                 warmup_skipped_frames: 0,
+                lost_frames_estimated: 0,
+                loss_unknown: 0,
                 lost: 0,
                 error: None,
             },
@@ -523,11 +537,20 @@ impl PcmHistoryStore {
     /// Coverage is invalidated and the input head is dropped until new frames
     /// arrive; no silence is invented for the gap. `lost_frames` is the known
     /// frame count at the queue boundary, visible even before a later block.
-    pub fn mark_loss_with_frames(&mut self, address: &str, _now: Instant, lost_frames: u64) {
+    pub fn mark_loss_with_frames(&mut self, address: &str, now: Instant, lost_frames: u64) {
+        self.mark_loss_counted(address, now, lost_frames, 0, 0);
+    }
+
+    /// As `mark_loss_with_frames`, saying how much of the loss is an estimate
+    /// (`estimated_frames`, part of `lost_frames`) and how many losses had no
+    /// defensible size (`unknown`).
+    pub fn mark_loss_counted(&mut self, address: &str, _now: Instant, lost_frames: u64, estimated_frames: u64, unknown: u64) {
         if let Some(source) = self.sources.get_mut(address) {
             source.drop_held();
             source.invalidate();
             source.ring.mark_gap_with_frames(lost_frames);
+            source.lost_frames_estimated = source.lost_frames_estimated.saturating_add(estimated_frames);
+            source.loss_unknown = source.loss_unknown.saturating_add(unknown);
         }
     }
 
@@ -912,6 +935,8 @@ impl PcmHistoryStore {
             window,
             stream_gaps: source.ring.gaps(),
             stream_lost_frames: source.ring.lost_frames(),
+            stream_lost_frames_estimated: source.lost_frames_estimated,
+            stream_loss_unknown: source.loss_unknown,
             drift_ppb,
         })
     }
@@ -960,6 +985,8 @@ impl PcmHistoryStore {
                     stamp_clock: source.stamp.clock,
                     warming: source.warming,
                     warmup_skipped_frames: source.warmup_skipped_frames,
+                    lost_frames_estimated: source.lost_frames_estimated,
+                    loss_unknown: source.loss_unknown,
                     error: source
                         .error
                         .clone()

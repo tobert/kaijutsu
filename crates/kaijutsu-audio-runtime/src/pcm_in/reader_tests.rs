@@ -693,17 +693,17 @@ fn frames_read_before_an_xrun_never_cross_the_gap() {
     assert_eq!(rig.pump(), Step::Recovered);
     rig.steps(10);
     let blocks = rig.pop_all();
-    let split = blocks.iter().position(|(m, ..)| m.dropped_blocks_before > 0).expect("a marker");
+    let split = blocks.iter().position(|(m, ..)| m.dropped_before.blocks > 0).expect("a marker");
     assert!(split > 0 && split < blocks.len());
     let (before, after) = blocks.split_at(split);
     // Before the marker nothing is counted lost; the marker is on the first
     // block after the restart, and no block lies in between.
-    assert!(before.iter().all(|(m, ..)| m.dropped_blocks_before == 0));
+    assert!(before.iter().all(|(m, ..)| m.dropped_before.blocks == 0));
     let (last, last_first, last_len) = before.last().unwrap();
     let (next, next_first, _) = &after[0];
-    assert_eq!(next.dropped_blocks_before, 1);
-    assert_eq!(next.dropped_estimated_before, next.dropped_frames_before, "marked estimated");
-    assert_eq!(next.start_frame, last.start_frame + last_len + next.dropped_frames_before);
+    assert_eq!(next.dropped_before.blocks, 1);
+    assert_eq!(next.dropped_before.estimated, next.dropped_before.frames, "marked estimated");
+    assert_eq!(next.start_frame, last.start_frame + last_len + next.dropped_before.frames);
     // The pre-gap frames are the real ones read before; the post-gap frames
     // are the ones produced after the restart: the stalled ring was dropped.
     assert_eq!(u64::from(*last_first), last.start_frame);

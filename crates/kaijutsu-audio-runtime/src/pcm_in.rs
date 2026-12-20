@@ -32,11 +32,9 @@ pub(crate) struct PcmBlockMeta {
     pub start_frame: u64,
     pub observed_at: Instant,
     pub epoch_ns: u64,
-    pub dropped_blocks_before: u64,
-    pub dropped_frames_before: u64,
-    /// Of `dropped_frames_before`, the frames whose count is an estimate (an
-    /// xrun's loss is inferred from timestamps, not counted).
-    pub dropped_estimated_before: u64,
+    /// The producer's loss counters when this block was queued: losses
+    /// between the previous block and this one are the difference.
+    pub dropped_before: DropSnapshot,
 }
 
 struct Slot {
@@ -53,6 +51,19 @@ struct DropCounters {
     frames: AtomicU64,
     /// Part of `frames` that is an estimate.
     estimated: AtomicU64,
+    /// Losses whose size could not be estimated at all.
+    unknown: AtomicU64,
+}
+
+/// One consistent read of the producer's loss counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DropSnapshot {
+    pub blocks: u64,
+    pub frames: u64,
+    /// Of `frames`, the part inferred from timestamps after a restart.
+    pub estimated: u64,
+    /// Losses with no defensible size (a restart no status ever sized).
+    pub unknown: u64,
 }
 
 impl DropCounters {
@@ -62,6 +73,7 @@ impl DropCounters {
             blocks: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             estimated: AtomicU64::new(0),
+            unknown: AtomicU64::new(0),
         }
     }
 
@@ -71,13 +83,15 @@ impl DropCounters {
         let blocks = self.blocks.load(Ordering::Relaxed).wrapping_add(1);
         let total = self.frames.load(Ordering::Relaxed).wrapping_add(frames);
         let guessed = self.estimated.load(Ordering::Relaxed).wrapping_add(if estimated { frames } else { 0 });
+        let unsized_loss = self.unknown.load(Ordering::Relaxed).wrapping_add(u64::from(estimated && frames == 0));
         self.blocks.store(blocks, Ordering::SeqCst);
         self.frames.store(total, Ordering::SeqCst);
         self.estimated.store(guessed, Ordering::SeqCst);
+        self.unknown.store(unsized_loss, Ordering::SeqCst);
         self.seq.store(seq.wrapping_add(2), Ordering::SeqCst);
     }
 
-    fn snapshot(&self) -> (u64, u64, u64) {
+    fn snapshot(&self) -> DropSnapshot {
         loop {
             let before = self.seq.load(Ordering::SeqCst);
             if before & 1 != 0 {
@@ -86,9 +100,10 @@ impl DropCounters {
             let blocks = self.blocks.load(Ordering::SeqCst);
             let frames = self.frames.load(Ordering::SeqCst);
             let estimated = self.estimated.load(Ordering::SeqCst);
+            let unknown = self.unknown.load(Ordering::SeqCst);
             let after = self.seq.load(Ordering::SeqCst);
             if before == after {
-                return (blocks, frames, estimated);
+                return DropSnapshot { blocks, frames, estimated, unknown };
             }
         }
     }
@@ -105,8 +120,8 @@ struct Inner {
 impl Inner {
     #[cfg(test)]
     fn dropped_snapshot(&self) -> (u64, u64) {
-        let (blocks, frames, _) = self.dropped.snapshot();
-        (blocks, frames)
+        let seen = self.dropped.snapshot();
+        (seen.blocks, seen.frames)
     }
 
     fn record_drop(&self, frames: u64, estimated: bool) {
@@ -218,8 +233,7 @@ impl PcmCaptureProducer {
             self.record_drop(frames);
             return false;
         }
-        let (dropped_blocks_before, dropped_frames_before, dropped_estimated_before) =
-            self.inner.dropped.snapshot();
+        let dropped_before = self.inner.dropped.snapshot();
         let index = head % self.inner.slots.len();
         // Safety: `&mut self` proves this is the sole producer; the slot at
         // `head` is not visible to the consumer until the Release store below.
@@ -231,9 +245,7 @@ impl PcmCaptureProducer {
                 start_frame,
                 observed_at,
                 epoch_ns,
-                dropped_blocks_before,
-                dropped_frames_before,
-                dropped_estimated_before,
+                dropped_before,
             });
         }
         self.inner.head.store(head.wrapping_add(1), Ordering::Release);
@@ -243,7 +255,7 @@ impl PcmCaptureProducer {
 
 impl PcmCaptureConsumer {
     /// Blocks, frames and estimated frames lost, read consistently.
-    fn dropped_triple(&self) -> (u64, u64, u64) {
+    fn dropped_now(&self) -> DropSnapshot {
         self.inner.dropped.snapshot()
     }
 
@@ -307,9 +319,7 @@ fn decode_samples(format: PcmFormat, bytes: &[u8]) -> Result<PcmSamples, String>
 pub(crate) struct QueueDrainer {
     address: String,
     format: PcmFormat,
-    last_dropped_blocks: u64,
-    last_dropped_frames: u64,
-    last_dropped_estimated: u64,
+    last_dropped: DropSnapshot,
     /// A run of bad blocks logs once per interval, not once per block.
     reject_log: RateGate,
     overrun_log: RateGate,
@@ -320,9 +330,7 @@ impl QueueDrainer {
         Self {
             address,
             format,
-            last_dropped_blocks: 0,
-            last_dropped_frames: 0,
-            last_dropped_estimated: 0,
+            last_dropped: DropSnapshot::default(),
             reject_log: RateGate::new(REPEAT_INTERVAL),
             overrun_log: RateGate::new(REPEAT_INTERVAL),
         }
@@ -347,36 +355,15 @@ impl QueueDrainer {
         now: Instant,
         after_empty: impl FnOnce(),
     ) {
-        let mut last_blocks = self.last_dropped_blocks;
-        let mut last_frames = self.last_dropped_frames;
-        let mut last_estimated = self.last_dropped_estimated;
+        let mut last = self.last_dropped;
         while let Some(result) = consumer.pop_with(|meta, bytes| {
             decode_samples(self.format, bytes).map(|samples| (meta, samples))
         }) {
             store.note_block_received(&self.address, now);
             match result {
                 Ok((meta, samples)) => {
-                    if meta.dropped_blocks_before != last_blocks
-                        || meta.dropped_frames_before != last_frames
-                    {
-                        let lost = meta.dropped_frames_before.wrapping_sub(last_frames);
-                        // The store keeps no estimated flag yet: the log is
-                        // the only place the guess is visible.
-                        let estimated = meta.dropped_estimated_before.wrapping_sub(last_estimated);
-                        store.mark_loss_with_frames(&self.address, now, lost);
-                        if let Some(held_back) = self.overrun_log.hit(now) {
-                            tracing::warn!(
-                                source = %self.address,
-                                dropped_blocks = meta.dropped_blocks_before.wrapping_sub(last_blocks),
-                                dropped_frames = lost,
-                                estimated_frames = estimated,
-                                held_back,
-                                "PCM capture queue overran; retained coverage invalidated"
-                            );
-                        }
-                        last_blocks = meta.dropped_blocks_before;
-                        last_frames = meta.dropped_frames_before;
-                        last_estimated = meta.dropped_estimated_before;
+                    if meta.dropped_before.blocks != last.blocks || meta.dropped_before.frames != last.frames {
+                        self.apply_loss(store, now, meta.dropped_before, &mut last);
                     }
                     if let Err(error) = store.ingest_block(
                         &self.address,
@@ -402,28 +389,48 @@ impl QueueDrainer {
         // may refill and drop between drain and tail handling. If blocks are
         // now queued, defer loss to their slot marker/next drain instead of
         // attributing the drop to the tail of this pass.
-        let (dropped_blocks, dropped_frames, dropped_estimated) = consumer.dropped_triple();
-        if (dropped_blocks != last_blocks || dropped_frames != last_frames)
-            && consumer.is_empty()
-        {
-            let lost = dropped_frames.wrapping_sub(last_frames);
-            store.mark_loss_with_frames(&self.address, now, lost);
-            if let Some(held_back) = self.overrun_log.hit(now) {
+        let seen = consumer.dropped_now();
+        if (seen.blocks != last.blocks || seen.frames != last.frames) && consumer.is_empty() {
+            self.apply_loss(store, now, seen, &mut last);
+        }
+        self.last_dropped = last;
+    }
+
+    /// Mark the loss between `last` and `seen` in the store and say what it
+    /// was. Frames the reader counted dropping (a full queue, a refused
+    /// block) are a loss; frames it inferred after a restart from the
+    /// timestamps are an estimate, and a restart no status could size is
+    /// unknown. They are reported apart so a device xrun is never called a
+    /// queue overrun.
+    fn apply_loss(&mut self, store: &mut PcmHistoryStore, now: Instant, seen: DropSnapshot, last: &mut DropSnapshot) {
+        let lost = seen.frames.wrapping_sub(last.frames);
+        let estimated = seen.estimated.wrapping_sub(last.estimated);
+        let unknown = seen.unknown.wrapping_sub(last.unknown);
+        let counted = lost.saturating_sub(estimated);
+        let blocks = seen.blocks.wrapping_sub(last.blocks);
+        store.mark_loss_counted(&self.address, now, lost, estimated, unknown);
+        if let Some(held_back) = self.overrun_log.hit(now) {
+            if counted > 0 || (estimated == 0 && unknown == 0) {
                 tracing::warn!(
                     source = %self.address,
-                    dropped_blocks = dropped_blocks.wrapping_sub(last_blocks),
-                    dropped_frames = lost,
+                    dropped_blocks = blocks,
+                    dropped_frames = counted,
+                    estimated_frames = estimated,
+                    unsized_losses = unknown,
                     held_back,
                     "PCM capture queue overran; retained coverage invalidated"
                 );
+            } else {
+                tracing::warn!(
+                    source = %self.address,
+                    estimated_frames = estimated,
+                    unsized_losses = unknown,
+                    held_back,
+                    "PCM capture restarted after an xrun or suspend; the frames lost are an estimate from timestamps (unknown if unsized), not a queue overrun; retained coverage invalidated"
+                );
             }
-            last_blocks = dropped_blocks;
-            last_frames = dropped_frames;
-            last_estimated = dropped_estimated;
         }
-        self.last_dropped_blocks = last_blocks;
-        self.last_dropped_frames = last_frames;
-        self.last_dropped_estimated = last_estimated;
+        *last = seen;
     }
 }
 
@@ -873,8 +880,7 @@ mod tests {
 
         // Near the old 24-bit block cap, a zero-frame drop must still be seen.
         producer.seed_dropped_for_test((1 << 24) - 1, 100);
-        drainer.last_dropped_blocks = (1 << 24) - 1;
-        drainer.last_dropped_frames = 100;
+        drainer.last_dropped = DropSnapshot { blocks: (1 << 24) - 1, frames: 100, ..Default::default() };
         assert!(!producer.push_block(800, base, 2_000, &[]));
         assert_eq!(consumer.dropped_snapshot(), (1 << 24, 100));
         drainer.drain(&mut consumer, &mut store, base);
@@ -889,8 +895,7 @@ mod tests {
         drainer.drain(&mut consumer, &mut store, base);
         assert_eq!(store.head("pcm:wrap").unwrap().frame, 1_600);
         producer.seed_dropped_for_test(u64::MAX, 5_000);
-        drainer.last_dropped_blocks = u64::MAX;
-        drainer.last_dropped_frames = 5_000;
+        drainer.last_dropped = DropSnapshot { blocks: u64::MAX, frames: 5_000, ..Default::default() };
         assert!(!producer.push_block(0, base, 4_000, &[]));
         producer.record_drop(600);
         assert_eq!(consumer.dropped_snapshot(), (1, 5_600));
@@ -899,6 +904,49 @@ mod tests {
         let status = store.inventory(base)[0].clone();
         assert!(status.lost >= 2);
         assert_eq!(status.lost_frames, 600);
+    }
+
+    /// A drainer over a started source, a block already committed.
+    fn lossy_rig() -> (PcmCaptureProducer, PcmCaptureConsumer, PcmHistoryStore, QueueDrainer, Instant) {
+        let format = f32_format(8_000);
+        let (mut producer, consumer) = split(format);
+        let base = Instant::now() - Duration::from_secs(5);
+        let mut store = PcmHistoryStore::default();
+        store.watch_started("pcm:loss", format, base).unwrap();
+        let mut drainer = QueueDrainer::new("pcm:loss".into(), format);
+        let mut consumer = consumer;
+        assert!(producer.push_block(0, base, 1_000, &f32_bytes(&vec![0.0f32; 800])));
+        drainer.drain(&mut consumer, &mut store, base);
+        (producer, consumer, store, drainer, base)
+    }
+
+    #[test]
+    fn a_device_restart_is_not_called_a_queue_overrun() {
+        use crate::log_gate::test_support::captured_lines;
+        let (mut producer, mut consumer, mut store, mut drainer, base) = lossy_rig();
+        producer.record_drop_estimated(46_462);
+        assert!(producer.push_block(47_262, base + Duration::from_millis(100), 2_000, &f32_bytes(&vec![0.0f32; 800])));
+        let lines = captured_lines(|| drainer.drain(&mut consumer, &mut store, base + Duration::from_millis(100)));
+        let line = lines.iter().find(|l| l.contains("WARN")).unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(!line.contains("overran"), "{line}");
+        assert!(line.contains("estimate") && line.contains("estimated_frames=46462"), "{line}");
+        let status = store.inventory(base + Duration::from_millis(100)).remove(0);
+        assert_eq!((status.lost_frames, status.lost_frames_estimated, status.loss_unknown), (46_462, 46_462, 0));
+    }
+
+    #[test]
+    fn a_real_overflow_and_an_estimate_are_counted_apart() {
+        use crate::log_gate::test_support::captured_lines;
+        let (mut producer, mut consumer, mut store, mut drainer, base) = lossy_rig();
+        producer.record_drop(300); // a full queue
+        producer.record_drop_estimated(1_000); // a restart
+        producer.record_drop_estimated(0); // a restart no status sized
+        assert!(producer.push_block(2_100, base + Duration::from_millis(100), 2_000, &f32_bytes(&vec![0.0f32; 800])));
+        let lines = captured_lines(|| drainer.drain(&mut consumer, &mut store, base + Duration::from_millis(100)));
+        let line = lines.iter().find(|l| l.contains("WARN")).unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(line.contains("overran") && line.contains("dropped_frames=300") && line.contains("estimated_frames=1000") && line.contains("unsized_losses=1"), "{line}");
+        let status = store.inventory(base + Duration::from_millis(100)).remove(0);
+        assert_eq!((status.lost_frames, status.lost_frames_estimated, status.loss_unknown), (1_300, 1_000, 1));
     }
 
     #[test]
