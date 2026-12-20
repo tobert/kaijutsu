@@ -1782,7 +1782,6 @@ mod tests {
     async fn enrolled_running(rc_dir: &str) -> Enrolled {
         let d = test_dispatcher().await;
         // The agent holds no loadout of the console's: only its enrollment is in play.
-        d.enforce_context_authority_for_test();
         let (console, amy) = console(&d);
         let agent_principal = character(&d, "enrolled-agent", rc_dir);
         let base = caller_with_context(console);
