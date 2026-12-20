@@ -20,11 +20,13 @@ use crate::pcm_history::{
     PcmHistoryStore, PcmSourceState, PcmStampClock, PcmStampState,
 };
 
-/// One queued callback block. 16 slots of 64 KiB bound capture RAM to 1 MiB
-/// per input before the history budget; a larger or late block is dropped and
-/// counted as loss rather than growing memory or blocking the callback.
-pub(crate) const QUEUE_SLOTS: usize = 16;
-pub(crate) const SLOT_BYTES: usize = 64 * 1024;
+/// One queued block. 256 slots of 8 KiB bound capture RAM to 2 MiB per input
+/// before the history budget, and give the drainer about 1.3 s of slack at 5
+/// ms blocks; a larger or late block is dropped and counted as loss rather
+/// than growing memory or blocking the reader. A slot holds 1024 frames of
+/// f32 stereo or 256 of 8 channels; the reader splits larger reads.
+pub(crate) const QUEUE_SLOTS: usize = 256;
+pub(crate) const SLOT_BYTES: usize = 8 * 1024;
 /// A reported callback-to-capture delay above this is a bogus stamp: a
 /// block that old would already be a stale head.
 const MAX_CAPTURE_DELAY: Duration = Duration::from_secs(1);
@@ -39,6 +41,9 @@ pub(crate) struct PcmBlockMeta {
     pub stamp: PcmStampState,
     pub dropped_blocks_before: u64,
     pub dropped_frames_before: u64,
+    /// Of `dropped_frames_before`, the frames whose count is an estimate (an
+    /// xrun's loss is inferred from timestamps, not counted).
+    pub dropped_estimated_before: u64,
 }
 
 struct Slot {
@@ -53,6 +58,8 @@ struct DropCounters {
     seq: AtomicU64,
     blocks: AtomicU64,
     frames: AtomicU64,
+    /// Part of `frames` that is an estimate.
+    estimated: AtomicU64,
 }
 
 impl DropCounters {
@@ -61,20 +68,23 @@ impl DropCounters {
             seq: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             frames: AtomicU64::new(0),
+            estimated: AtomicU64::new(0),
         }
     }
 
-    fn record(&self, frames: u64) {
+    fn record(&self, frames: u64, estimated: bool) {
         let seq = self.seq.load(Ordering::SeqCst);
         self.seq.store(seq.wrapping_add(1), Ordering::SeqCst);
         let blocks = self.blocks.load(Ordering::Relaxed).wrapping_add(1);
         let total = self.frames.load(Ordering::Relaxed).wrapping_add(frames);
+        let guessed = self.estimated.load(Ordering::Relaxed).wrapping_add(if estimated { frames } else { 0 });
         self.blocks.store(blocks, Ordering::SeqCst);
         self.frames.store(total, Ordering::SeqCst);
+        self.estimated.store(guessed, Ordering::SeqCst);
         self.seq.store(seq.wrapping_add(2), Ordering::SeqCst);
     }
 
-    fn snapshot(&self) -> (u64, u64) {
+    fn snapshot(&self) -> (u64, u64, u64) {
         loop {
             let before = self.seq.load(Ordering::SeqCst);
             if before & 1 != 0 {
@@ -82,9 +92,10 @@ impl DropCounters {
             }
             let blocks = self.blocks.load(Ordering::SeqCst);
             let frames = self.frames.load(Ordering::SeqCst);
+            let estimated = self.estimated.load(Ordering::SeqCst);
             let after = self.seq.load(Ordering::SeqCst);
             if before == after {
-                return (blocks, frames);
+                return (blocks, frames, estimated);
             }
         }
     }
@@ -100,12 +111,14 @@ struct Inner {
 }
 
 impl Inner {
+    #[cfg(test)]
     fn dropped_snapshot(&self) -> (u64, u64) {
-        self.dropped.snapshot()
+        let (blocks, frames, _) = self.dropped.snapshot();
+        (blocks, frames)
     }
 
-    fn record_drop(&self, frames: u64) {
-        self.dropped.record(frames);
+    fn record_drop(&self, frames: u64, estimated: bool) {
+        self.dropped.record(frames, estimated);
     }
 }
 
@@ -179,7 +192,14 @@ impl PcmCaptureQueue {
 
 impl PcmCaptureProducer {
     pub(crate) fn record_drop(&mut self, frames: u64) {
-        self.inner.record_drop(frames);
+        self.inner.record_drop(frames, false);
+    }
+
+    /// A loss whose size is inferred, not counted: an xrun's frames are
+    /// estimated from timestamps after the restart. A zero count means the
+    /// loss happened but no defensible size exists.
+    pub(crate) fn record_drop_estimated(&mut self, frames: u64) {
+        self.inner.record_drop(frames, true);
     }
 
     #[cfg(test)]
@@ -215,7 +235,8 @@ impl PcmCaptureProducer {
             self.record_drop(frames);
             return false;
         }
-        let (dropped_blocks_before, dropped_frames_before) = self.inner.dropped_snapshot();
+        let (dropped_blocks_before, dropped_frames_before, dropped_estimated_before) =
+            self.inner.dropped.snapshot();
         let index = head % self.inner.slots.len();
         // Safety: `&mut self` proves this is the sole producer; the slot at
         // `head` is not visible to the consumer until the Release store below.
@@ -230,6 +251,7 @@ impl PcmCaptureProducer {
                 stamp,
                 dropped_blocks_before,
                 dropped_frames_before,
+                dropped_estimated_before,
             });
         }
         self.inner.head.store(head.wrapping_add(1), Ordering::Release);
@@ -238,6 +260,12 @@ impl PcmCaptureProducer {
 }
 
 impl PcmCaptureConsumer {
+    /// Blocks, frames and estimated frames lost, read consistently.
+    fn dropped_triple(&self) -> (u64, u64, u64) {
+        self.inner.dropped.snapshot()
+    }
+
+    #[cfg(test)]
     pub(crate) fn dropped_snapshot(&self) -> (u64, u64) {
         self.inner.dropped_snapshot()
     }
@@ -333,6 +361,7 @@ pub(crate) struct QueueDrainer {
     format: PcmFormat,
     last_dropped_blocks: u64,
     last_dropped_frames: u64,
+    last_dropped_estimated: u64,
     stamp: Option<PcmStampState>,
     /// A run of bad blocks logs once per interval, not once per block.
     reject_log: RateGate,
@@ -346,6 +375,7 @@ impl QueueDrainer {
             format,
             last_dropped_blocks: 0,
             last_dropped_frames: 0,
+            last_dropped_estimated: 0,
             stamp: None,
             reject_log: RateGate::new(REPEAT_INTERVAL),
             overrun_log: RateGate::new(REPEAT_INTERVAL),
@@ -373,6 +403,7 @@ impl QueueDrainer {
     ) {
         let mut last_blocks = self.last_dropped_blocks;
         let mut last_frames = self.last_dropped_frames;
+        let mut last_estimated = self.last_dropped_estimated;
         while let Some(result) = consumer.pop_with(|meta, bytes| {
             decode_samples(self.format, bytes).map(|samples| (meta, samples))
         }) {
@@ -383,18 +414,23 @@ impl QueueDrainer {
                         || meta.dropped_frames_before != last_frames
                     {
                         let lost = meta.dropped_frames_before.wrapping_sub(last_frames);
+                        // The store keeps no estimated flag yet: the log is
+                        // the only place the guess is visible.
+                        let estimated = meta.dropped_estimated_before.wrapping_sub(last_estimated);
                         store.mark_loss_with_frames(&self.address, now, lost);
                         if let Some(held_back) = self.overrun_log.hit(now) {
                             tracing::warn!(
                                 source = %self.address,
                                 dropped_blocks = meta.dropped_blocks_before.wrapping_sub(last_blocks),
                                 dropped_frames = lost,
+                                estimated_frames = estimated,
                                 held_back,
                                 "PCM capture queue overran; retained coverage invalidated"
                             );
                         }
                         last_blocks = meta.dropped_blocks_before;
                         last_frames = meta.dropped_frames_before;
+                        last_estimated = meta.dropped_estimated_before;
                     }
                     if self.stamp != Some(meta.stamp) {
                         self.stamp = Some(meta.stamp);
@@ -425,7 +461,7 @@ impl QueueDrainer {
         // may refill and drop between drain and tail handling. If blocks are
         // now queued, defer loss to their slot marker/next drain instead of
         // attributing the drop to the tail of this pass.
-        let (dropped_blocks, dropped_frames) = consumer.dropped_snapshot();
+        let (dropped_blocks, dropped_frames, dropped_estimated) = consumer.dropped_triple();
         if (dropped_blocks != last_blocks || dropped_frames != last_frames)
             && consumer.is_empty()
         {
@@ -442,9 +478,11 @@ impl QueueDrainer {
             }
             last_blocks = dropped_blocks;
             last_frames = dropped_frames;
+            last_estimated = dropped_estimated;
         }
         self.last_dropped_blocks = last_blocks;
         self.last_dropped_frames = last_frames;
+        self.last_dropped_estimated = last_estimated;
     }
 }
 
@@ -1112,6 +1150,10 @@ mod handle_tests {
 mod alsa_params;
 #[cfg(target_os = "linux")]
 mod alsa_status;
+#[cfg(target_os = "linux")]
+mod reader;
+#[cfg(all(test, target_os = "linux"))]
+mod reader_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod clock_tests;
 #[cfg(test)]
@@ -1271,7 +1313,7 @@ mod tests {
         let mut store = PcmHistoryStore::default();
         let generation = store.watch_started("pcm:tail", format, base).unwrap();
         let mut drainer = QueueDrainer::new("pcm:tail".into(), format);
-        let block_frames = 600usize; // 16 slots = 9600 frames > 1 second
+        let block_frames = 36usize; // QUEUE_SLOTS of them span 1.2 s, inside the store's future bound
         let block = f32_bytes(&vec![0.25f32; block_frames]);
         let mut frame = 0u64;
         for _ in 0..QUEUE_SLOTS {
@@ -1301,7 +1343,7 @@ mod tests {
         let mut store = PcmHistoryStore::default();
         let generation = store.watch_started("pcm:race", format, base).unwrap();
         let mut drainer = QueueDrainer::new("pcm:race".into(), format);
-        let block_frames = 600usize;
+        let block_frames = 36usize; // as above: the whole queue stays within 1.2 s
         let block = f32_bytes(&vec![0.25f32; block_frames]);
         let mut frame = 0u64;
         // Drain observes empty; at that exact barrier the producer refills all

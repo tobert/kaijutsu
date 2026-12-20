@@ -58,6 +58,11 @@ impl MonotonicNs {
         u64::try_from(ts.tv_sec).ok()?.checked_mul(1_000_000_000)?.checked_add(nsec).map(Self)
     }
 
+    /// This time `ns` nanoseconds later; saturates.
+    pub(crate) fn plus_ns(self, ns: u64) -> Self {
+        Self(self.0.saturating_add(ns))
+    }
+
     /// CLOCK_MONOTONIC now. Like `Instant::now()` this is served from the
     /// vDSO: no allocation or syscall.
     #[allow(clippy::useless_conversion)] // `time_t` is 32-bit on some targets
@@ -100,6 +105,18 @@ impl Origin {
             self.instant.checked_add(Duration::from_nanos(at.0 - self.mono.0))
         } else {
             self.instant.checked_sub(Duration::from_nanos(self.mono.0 - at.0))
+        }
+    }
+}
+
+impl Origin {
+    /// Kernel-epoch nanoseconds of the clock reading `at`, given the epoch
+    /// reading taken with this origin; saturates at zero.
+    pub(crate) fn epoch_ns(&self, at: MonotonicNs, epoch_origin_ns: u64) -> u64 {
+        if at >= self.mono {
+            epoch_origin_ns.saturating_add(at.0 - self.mono.0)
+        } else {
+            epoch_origin_ns.saturating_sub(self.mono.0 - at.0)
         }
     }
 }
