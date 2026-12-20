@@ -465,3 +465,54 @@ fn rights_output_states_the_true_rights() {
     assert!(text.contains("adds nothing here"), "a user key on a non-root has no console to approve: {text}");
     assert!(fx.key_line(&fp3).unwrap().contains("non-root; no assist"));
 }
+
+/// `remove-key` deletes the credential and, through `ON DELETE CASCADE`, its
+/// agent enrollment, reads the key back by character, role and comment, and
+/// leaves `list-keys` without it. The enrollment row is read straight from
+/// `auth.db`, so a connection without foreign keys would show as a leftover.
+///
+/// Falsified by making `AuthDb::remove_key` a no-op, or by turning
+/// `PRAGMA foreign_keys` off in `init_connection`.
+#[test]
+fn remove_key_deletes_the_credential_and_its_enrollment() {
+    let fx = Fixture::new("hajime");
+    fx.add_root("amy");
+    let (path, fp) = fx.write_pubkey("laptop");
+    let (other_path, other_fp) = fx.write_pubkey("desk");
+    assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]).status.success());
+    assert!(fx.run(&["add-key", other_path.to_str().unwrap(), "--as", "hajime"]).status.success());
+    let enroll = fx.run(&["enroll-agent-key", &fp, "--as", "hajime", "--owner", "amy"]);
+    assert!(enroll.status.success(), "{}", stderr_of(&enroll));
+    let auth_db = kaijutsu_server::auth_db::AuthDb::open(fx.home_path().join(".local/share/kaijutsu/auth.db")).unwrap();
+    assert!(auth_db.agent_enrollment(&fp).unwrap().is_some(), "enrolled before the removal");
+
+    let out = fx.run(&["remove-key", &fp]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let printed = stdout_of(&out);
+    assert!(
+        printed.contains(&fp) && printed.contains("hajime") && printed.contains("unknown") && printed.contains("laptop"),
+        "remove-key must say what it removed: {printed}"
+    );
+
+    assert!(auth_db.get_key(&fp).unwrap().is_none(), "the credential is gone");
+    assert!(auth_db.agent_enrollment(&fp).unwrap().is_none(), "the enrollment row went with its key");
+    assert!(fx.key_line(&fp).is_none(), "list-keys must no longer show the removed key");
+    assert!(fx.key_line(&other_fp).is_some(), "the character's other key stays");
+}
+
+/// An unknown fingerprint fails loudly and changes nothing; a comment or a
+/// character name is not a fingerprint.
+///
+/// Falsified by letting `cmd_remove_key` return success when no key matched.
+#[test]
+fn remove_key_with_an_unknown_fingerprint_fails_and_changes_nothing() {
+    let fx = Fixture::new("hajime");
+    let (path, fp) = fx.write_pubkey("laptop");
+    assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]).status.success());
+    for wrong in ["SHA256:doesnotexist", "laptop", "hajime", "SHA256:*", &fp[..fp.len() - 1]] {
+        let out = fx.run(&["remove-key", wrong]);
+        assert!(!out.status.success(), "{wrong} must not remove anything");
+        assert!(stderr_of(&out).contains("Nothing was changed"), "{}", stderr_of(&out));
+        assert!(fx.key_line(&fp).is_some(), "the key must survive {wrong}");
+    }
+}

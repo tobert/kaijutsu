@@ -222,6 +222,19 @@ enum Command {
         /// The agent key's fingerprint, as `list-keys` prints it.
         fingerprint: String,
     },
+    /// Delete one key by its exact fingerprint, along with its agent
+    /// enrollment. Host-only: no kj verb or RPC removes a key. A fingerprint
+    /// that no key has changes nothing and fails.
+    ///
+    /// The fingerprint is matched whole: no pattern, comment or character
+    /// name selects a key. The key's character is untouched, and sessions
+    /// already signed in with the key stay connected until they end.
+    ///
+    /// Example: `kaijutsu-server remove-key 'SHA256:...'`
+    RemoveKey {
+        /// The key's full fingerprint, as `list-keys` prints it.
+        fingerprint: String,
+    },
     /// List every bound fingerprint with its character, role and effective
     /// rights. Every key has its character's full SSH and RPC authority; the
     /// rights column states what the role adds.
@@ -436,6 +449,7 @@ async fn async_main() -> ExitCode {
         }
         Some(Command::EnrollAgentKey { fingerprint, as_name, owner }) => cmd_enroll_agent_key(&fingerprint, &as_name, &owner),
         Some(Command::RevokeAgentKey { fingerprint }) => cmd_revoke_agent_key(&fingerprint),
+        Some(Command::RemoveKey { fingerprint }) => cmd_remove_key(&fingerprint),
         Some(Command::ListKeys) => cmd_list_keys(),
         Some(Command::ListCharacters) => cmd_list_characters(),
         Some(Command::PairQr {
@@ -1192,6 +1206,65 @@ fn cmd_set_key_role(fingerprint: &str, role: KeyRole, as_name: Option<String>) -
 /// name when `kernel.db` is reachable; falls back to the id's short form
 /// otherwise (a stopped service, or a wiped kernel — `docs/character.md`,
 /// "A kernel wipe orphans every binding").
+fn cmd_remove_key(fingerprint: &str) -> ExitCode {
+    let auth_db = match AuthDb::open(AuthDb::default_path()) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to open auth database: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let record = match auth_db.get_key(fingerprint) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("Database error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let kdb = KernelDb::open_read_only(default_kernel_db_path()).ok();
+    let bound = kdb.as_ref().and_then(|db| db.get_character(record.principal_id).ok().flatten());
+    let name = bound.as_ref().map(|row| row.name.clone()).unwrap_or_else(|| record.principal_id.short());
+    // Counted before the delete: whether another user key still speaks for a root.
+    let other_user_keys = match auth_db.list_all_keys() {
+        Ok(keys) => keys
+            .iter()
+            .filter(|key| key.fingerprint != fingerprint && key.principal_id == record.principal_id && key.role == KeyRole::User)
+            .count(),
+        Err(e) => {
+            eprintln!("Failed to list keys: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    match auth_db.remove_key(fingerprint) {
+        Ok(true) => {
+            println!(
+                "Removed key {fingerprint}\n  character: {name}\n  role: {}\n  comment: {}",
+                record.role.as_str(),
+                record.comment.as_deref().unwrap_or("")
+            );
+            if record.role == KeyRole::User && other_user_keys == 0 && bound.as_ref().is_some_and(|row| row.root) {
+                eprintln!(
+                    "warning: that was the last user key of root character '{name}'; no key can now approve its console assist. \
+                     `kaijutsu-server set-key-role '<fingerprint>' user --as '{name}'` promotes another key."
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            eprintln!("no key has fingerprint {fingerprint} — `kaijutsu-server list-keys` to see them. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Failed to remove key: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_list_keys() -> ExitCode {
     let auth_db = match AuthDb::open(AuthDb::default_path()) {
         Ok(db) => db,
