@@ -26,9 +26,14 @@ use crate::audio_sched::{OutputControl, STABLE_AFTER, reopen_delay};
 use crate::devices::{DevicePolicy, OutputTarget, PcmEndpoint};
 
 /// The input waits because the output on its card is not open yet.
-fn output_waits(output: &crate::audio_sched::OutputStatus, endpoint: &PcmEndpoint) -> bool {
+/// The system output may land on any card, so while it is not open every
+/// duplex input waits: playback must start before capture on a shared card.
+fn output_waits(output: &crate::audio_sched::OutputStatus, chosen: Option<&str>, endpoint: &PcmEndpoint) -> bool {
+    // The chosen system output counts before the scheduler has reported it.
+    let device = output.device.as_deref().or(chosen.filter(|key| *key == crate::devices::SYSTEM_OUTPUT));
     output.state != "open"
-        && output.device.as_deref().and_then(|key| key.rsplit_once(':')).is_some_and(|(card, _)| card == endpoint.card_id)
+        && (device.and_then(|key| key.rsplit_once(':')).is_some_and(|(card, _)| card == endpoint.card_id)
+            || (device == Some(crate::devices::SYSTEM_OUTPUT) && endpoint.playback))
 }
 use crate::pcm_history::{PcmHistoryStore, PcmSourceState};
 pub(crate) use crate::pcm_in::OpenState;
@@ -281,8 +286,13 @@ impl DeviceSupervisor {
         // card wait for the output to be open, and are closed while it is not.
         let output_card = self.output.as_ref().and_then(|o| {
             let target = o.wanted()?;
-            let OutputTarget::Device(endpoint) = &target else { return None };
-            Some((endpoint.card_id.clone(), o.is_open(&target), target))
+            // The system output's card is not known, so it gates every
+            // playback-capable input (card "*").
+            let card = match &target {
+                OutputTarget::Device(endpoint) => endpoint.card_id.clone(),
+                OutputTarget::System => "*".to_string(),
+            };
+            Some((card, o.is_open(&target), target))
         });
         let wanted: BTreeMap<String, &PcmEndpoint> =
             policy.wanted_inputs(&present).into_iter().map(|e| (e.key(), e)).collect();
@@ -312,7 +322,9 @@ impl DeviceSupervisor {
                 slot.retry_at = now;
             }
             let address = input_address(endpoint);
-            let output_first = output_card.as_ref().is_some_and(|(card, open, _)| *card == endpoint.card_id && !open);
+            let output_first = output_card.as_ref().is_some_and(|(card, open, _)| {
+                (*card == endpoint.card_id || (card == "*" && endpoint.playback)) && !open
+            });
             if output_first {
                 if let Some(worker) = slot.worker.take() {
                     tracing::info!(device = key, "music input closed while its card's output opens");
@@ -415,13 +427,13 @@ impl DeviceSupervisor {
                     _ if s.silent_reopens >= WEDGED_AFTER && s.opened_at.is_none() => "wedged",
                     (Some(_), _) if s.opened_at.is_none() => "opening",
                     (Some(_), _) => "open",
-                    _ if output_waits(&output, &s.endpoint) => "waiting for output",
+                    _ if output_waits(&output, chosen.as_deref(), &s.endpoint) => "waiting for output",
                     (None, Some(_)) => "retrying",
                     (None, None) => "opening",
                 }),
                 input_attempts: slot.map(|s| s.attempts).filter(|n| *n > 0),
                 input_error: slot.and_then(|s| match (&s.worker, &s.error) {
-                    (None, _) if output_waits(&output, &s.endpoint) => output.error.as_ref()
+                    (None, _) if output_waits(&output, chosen.as_deref(), &s.endpoint) => output.error.as_ref()
                         .map(|e| format!("waiting for this card's output, which failed: {e}")),
                     (_, error) if s.silent_reopens >= WEDGED_AFTER => Some(format!(
                         "no frames after {} reopens ({}); power-cycle the device",
@@ -548,12 +560,23 @@ mod tests {
     }
 
     fn rig(policy: Option<&str>) -> Rig {
+        rig_with(policy, !policy.is_some_and(|body| body.contains("prefer")))
+    }
+
+    fn rig_with(policy: Option<&str>, system_open: bool) -> Rig {
         let opens = Opens::default();
         let slot = PolicySlot::new();
         if let Some(body) = policy {
             slot.set(DevicePolicy::parse(body).unwrap(), PolicySource::Config("/config/client/default/audio.toml".into()));
         }
         let output = OutputControl::new();
+        // The default policy sounds on the system output; tests that are not
+        // about output ordering start with it open, as it is a moment after
+        // start-up. Policies that name an output start with it closed.
+        if system_open {
+            output.want(Some(OutputTarget::System));
+            output.mark_open_for_test();
+        }
         let report = Arc::new(Mutex::new(DevicesReport::default()));
         let pcm = Arc::new(Mutex::new(PcmHistoryStore::default()));
         let sup = DeviceSupervisor::new(slot.clone(), pcm.clone(), Some(output.clone()), opens.opener(), report.clone());
@@ -566,7 +589,7 @@ mod tests {
 
     #[test]
     fn nothing_opens_before_the_policy_is_read() {
-        let mut r = rig(None);
+        let mut r = rig_with(None, false);
         r.sup.step(Ok(rack_on()), Instant::now());
         assert_eq!(r.opens.count(), 0);
         assert_eq!(r.output.status().device, None);
@@ -574,6 +597,9 @@ mod tests {
         assert_eq!(report.policy, PolicySource::Pending);
         assert_eq!(device(&report, "bluebox:0").input, "policy pending");
         r.policy.set(DevicePolicy::default(), PolicySource::Default);
+        r.sup.step(Ok(rack_on()), Instant::now());
+        assert_eq!(r.opens.count(), 0, "the default policy's system output is not open yet");
+        r.output.mark_open_for_test();
         r.sup.step(Ok(rack_on()), Instant::now());
         assert_eq!(r.opens.count(), 1);
     }
@@ -751,6 +777,26 @@ mod tests {
             assert_eq!(device(&report, "bluebox:0").input_attempts, Some(expected));
             now += Duration::from_millis(20) + reopen_delay(expected);
         }
+    }
+
+    #[test]
+    fn a_system_output_gates_every_duplex_capture_until_it_is_open() {
+        // The system default may land on any card, so playback could start on
+        // a captured card after its capture opened: the known wedge. Until
+        // the system output is open, duplex inputs stay closed.
+        let mut r = rig(Some("[pcm.output]\nprefer = [\"system\"]\n"));
+        let t0 = Instant::now();
+        r.sup.step(Ok(rack_on()), t0);
+        assert_eq!(r.opens.count(), 0, "capture waits for the system output");
+        assert_eq!(device(&r.report.lock().unwrap(), "bluebox:0").input_state, Some("waiting for output"));
+        r.output.mark_open_for_test();
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL);
+        assert_eq!(r.opens.count(), 1);
+        let (_, _, _, shut) = r.opens.last();
+        // The system output drops and has to reopen: capture closes first.
+        r.output.set_state_for_test("waiting");
+        r.sup.step(Ok(rack_on()), t0 + SCAN_INTERVAL * 2);
+        assert!(shut.load(Ordering::SeqCst), "capture closes so playback can start first");
     }
 
     #[test]
