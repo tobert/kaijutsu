@@ -1020,7 +1020,7 @@ fn a_denied_turn_pair_tells_the_model_it_did_not_run() {
             &["ledger".into(), "deny".into(), ask.clone(), "--reason".into(), "A different reason".into()]).await.unwrap();
         assert_ne!(late.exit_code, 0, "a late denial must not replace the decision");
         let shown = kj.execute_kj_quiet(s.approver,
-            &["ledger".into(), "show".into(), ask.clone()]).await.unwrap();
+            &["ledger".into(), "show".into(), "--json".into(), ask.clone()]).await.unwrap();
         assert!(shown.stdout.contains(reason), "{}", shown.stdout);
         assert_eq!(shown.data.unwrap()["decision_reason"], reason);
         wait_for("the no-run denial seed", || {
