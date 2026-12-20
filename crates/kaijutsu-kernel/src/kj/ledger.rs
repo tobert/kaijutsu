@@ -329,8 +329,16 @@ fn format_ask_compact(detail: &kaijutsu_types::AskDetail, denial_reason: Option<
         }
         lines.push(format!("stmt: {statement}"));
     }
-    if detail.exec_source.is_none() && ask.statements.is_empty() && !ask.description.is_empty() {
-        lines.push(format!("desc: {}", ask.description));
+    // The description is not only a preview of exec/statements: a shell ask
+    // embeds its captured stdin there, and a hook or verb can append a note
+    // the structured fields do not repeat. Keep it verbatim so the compact
+    // view never asks a reviewer to approve text they have not seen.
+    if !ask.description.is_empty() {
+        if ask.description.contains('\n') {
+            lines.push(format!("desc:\n{}", ask.description));
+        } else {
+            lines.push(format!("desc: {}", ask.description));
+        }
     }
     let decision = detail.decision.as_ref();
     if let Some(decided) = decision.and_then(|d| d.option.as_deref()) {
