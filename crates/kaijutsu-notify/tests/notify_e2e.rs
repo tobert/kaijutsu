@@ -20,12 +20,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Start an ephemeral server with root `amy` and the ephemeral performer,
-/// returning the listener address, the client key, and the auth tempdir.
-fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, tempfile::TempDir) {
+/// returning the listener address, the owner's `user` key, the notify daemon's
+/// own unclassified key (both amy's), and the auth tempdir.
+fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, PrivateKey, tempfile::TempDir) {
     let temp = tempfile::tempdir().expect("tempdir");
     let auth_path = temp.path().join("auth.db");
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let pubkey = key.public_key().clone();
+    let daemon_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let daemon_pub = daemon_key.public_key().clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let auth_path_srv = auth_path.clone();
     std::thread::spawn(move || {
@@ -47,7 +50,9 @@ fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, tempfile::Temp
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
-            auth.add_key(amy_id, &pubkey, Some("notify-test")).unwrap();
+            let fingerprint = auth.add_key(amy_id, &pubkey, Some("notify-test")).unwrap();
+            auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap();
+            auth.add_key(amy_id, &daemon_pub, Some("notify-daemon")).unwrap();
             drop(auth);
             config.auth_db_path = Some(auth_path_srv);
 
@@ -63,7 +68,7 @@ fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, tempfile::Temp
         });
     });
     let addr = addr_rx.recv().unwrap();
-    (addr, key, temp)
+    (addr, key, daemon_key, temp)
 }
 
 async fn connect_actor(addr: std::net::SocketAddr, key: PrivateKey) -> ActorHandle {
@@ -140,9 +145,12 @@ async fn drift_notify_flows_over_ssh_into_content_free_ntfy_post() {
     });
 
     // 2. Start an ephemeral kaijutsu-server and connect.
-    let (addr, key, _temp) = start_ephemeral_server();
+    // The owner's `user` key sends; the daemon's own key, which production
+    // runs, observes.
+    let (addr, key, daemon_key, _temp) = start_ephemeral_server();
     let actor = connect_actor(addr, key).await;
-    let mut events = actor.subscribe_events();
+    let daemon = connect_actor(addr, daemon_key).await;
+    let mut events = daemon.subscribe_events();
     let contexts = actor.list_contexts().await.unwrap();
     let root = contexts
         .iter()
@@ -252,9 +260,12 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
         }
     });
 
-    let (addr, key, _temp) = start_ephemeral_server();
+    // The owner's `user` key sends and answers; the daemon's own key, which
+    // production runs, observes the feed and the ledger.
+    let (addr, key, daemon_key, _temp) = start_ephemeral_server();
     let actor = connect_actor(addr, key).await;
-    let mut events = actor.subscribe_events();
+    let daemon = connect_actor(addr, daemon_key).await;
+    let mut events = daemon.subscribe_events();
     let contexts = actor.list_contexts().await.unwrap();
     let root = contexts
         .iter()
@@ -294,7 +305,7 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
         let (context_id, block) = next_notification_event(&mut events).await;
         assert_eq!(context_id, root.id);
         assert!(block.is_held_drift() && block.excluded, "{block:?}");
-        // The actor's key is not a `user` key: the firehose carries the block as a placeholder.
+        // The daemon's key is not a `user` key: the firehose carries the block as a placeholder.
         assert!(!block.content.contains("ask=sender-ask-7") && !block.content.contains("Sensitive body"), "{}", block.content);
         assert_eq!(
             gate.evaluate(context_id, Some(root.label.clone()), "astra".into(), &block, 1_000, 600),
@@ -302,21 +313,21 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
             "held console notification must not page"
         );
 
-        let listing = actor.list_asks(AskFilter::default()).await.unwrap();
+        let listing = daemon.list_asks(AskFilter::default()).await.unwrap();
         let ask = listing
             .asks
             .iter()
             .find(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(root.id))
             .unwrap_or_else(|| panic!("held notification ask must be visible in the ledger: {listing:?}"));
         assert_eq!(ask.status, AskStatus::Pending);
-        // The actor's key is not a `user` key, so the ask withholds the held body.
+        // The daemon's key is not a `user` key, so the ask withholds the held body.
         assert!(!ask.description.contains(title) && !ask.description.contains("Sensitive body"),
             "{}", ask.description);
         assert_ne!(ask.request_id, "sender-ask-7", "the ledger ask id is kernel-generated");
 
         let answered = actor.decide_ask(ask.request_id.clone(), verdict, None).await.unwrap();
         assert!(answered.is_ok(), "root answers its console ask: {answered:?}");
-        wait_for_ask_gone(&actor, &ask.request_id).await;
+        wait_for_ask_gone(&daemon, &ask.request_id).await;
 
         // Decisions release/dismiss the block; neither may produce a page.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);

@@ -1253,12 +1253,18 @@ mod tests {
     async fn drive_still_allows_human_console_as_sender_and_normal_self_ticks() {
         let f = console_fixture().await;
         let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
-        let human_base = caller_with_context(f.root_console);
+        // The person drives from her own root context, which she performs, on
+        // her verified user key. The fixture's consoles and lane are held by
+        // models, so none of them has a person to spend its loadout or own it.
+        let human_base = caller_with_context(register_root_context(&f.d));
         let human = KjCaller {
             inv: crate::invocation::Invocation { principal_id: f.amy, actor_id: f.amy, ..human_base.inv.clone() },
             ..human_base
         };
-        let drove = f.d.dispatch(&[s("drive"), s("drive-lane"), s("--if-idle"), s("--prompt"), s("hi")], &human).await;
+        let owned_lane = register_rooted_context(&f.d, Some("owned-lane"), PrincipalId::new());
+        seed_with_block(&f.d, owned_lane, f.amy);
+        f.d.kernel().register_session_user_key(human.inv.session_id, std::sync::Arc::new(|| true));
+        let drove = f.d.dispatch(&[s("drive"), s("owned-lane"), s("--if-idle"), s("--prompt"), s("hi")], &human).await;
         assert!(drove.is_ok(), "human console must still drive a model lane: {}", drove.message());
         assert_eq!(accepted(&drove), true);
         assert!(requested.try_recv().is_some(), "the model lane takes the turn");

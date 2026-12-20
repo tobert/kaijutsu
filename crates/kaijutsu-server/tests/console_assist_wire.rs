@@ -2773,8 +2773,11 @@ mod wake_combined {
             // A stranger's user key and an own-seat agent connection each drift in: held.
             let bob = rig.session("bob").await;
             let agent = rig.session("agent").await;
-            for (who, handle) in [("bob", &bob), ("agent", &agent)] {
-                let (code, said) = kj(handle, sender, &["drift", "push", &console_hex, &format!("{HELD}-{who}")]).await;
+            // A stranger's user key owns nothing of the owner's: it works from the seat it performs.
+            let bobs = rig.w_ordinary(&owner, "bobs-seat").await;
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(bobs, Some(rig.w_principal("bob")), None).unwrap();
+            for (who, handle, from) in [("bob", &bob, bobs), ("agent", &agent, sender)] {
+                let (code, said) = kj(handle, from, &["drift", "push", &console_hex, &format!("{HELD}-{who}")]).await;
                 assert_eq!(code, 0, "{who}: {said}");
                 assert!(said.contains("held"), "{who}: the sender learns it is held: {said}");
             }
@@ -2787,14 +2790,14 @@ mod wake_combined {
 
             // Nobody but the owner's user key releases or dismisses it.
             for ask in &asks {
-                for (who, handle) in [("bob", &bob), ("agent", &agent)] {
+                for (who, handle, from) in [("bob", &bob, bobs), ("agent", &agent, sender)] {
                     for verdict in [AskVerdict::Allow, AskVerdict::Deny] {
                         if let Ok(Ok(answered)) = handle.decide_ask(&ask.request_id, verdict, None).await {
                             panic!("{who} {verdict:?}d a held console drift over decide_ask: {answered:?}");
                         }
                     }
                     for verb in ["allow", "deny"] {
-                        let (code, said) = kj(handle, sender, &["ledger", verb, &ask.request_id]).await;
+                        let (code, said) = kj(handle, from, &["ledger", verb, &ask.request_id]).await;
                         assert!(code != 0, "{who} kj ledger {verb} succeeded: {said}");
                     }
                 }
@@ -2817,14 +2820,14 @@ mod wake_combined {
             }
 
             // kj drive into the console is refused for every caller, the owner's user key included; kj ping starts no turn.
-            for (who, handle) in [("user", &owner), ("agent", &agent), ("bob", &bob)] {
+            for (who, handle, from) in [("user", &owner, sender), ("agent", &agent, sender), ("bob", &bob, bobs)] {
                 for argv in [vec!["drive", console_hex.as_str()], vec!["drive", "--prompt", "wake up", console_hex.as_str()]] {
-                    let (code, said) = kj(handle, sender, &argv).await;
+                    let (code, said) = kj(handle, from, &argv).await;
                     assert!(code != 0, "{who}: kj drive into the console was admitted: {said}");
                 }
                 let (code, said) = kj(handle, rig.console, &["drive"]).await;
                 assert!(code != 0, "{who}: a self-drive of the console was admitted: {said}");
-                let (code, said) = kj(handle, sender, &["ping", &console_hex]).await;
+                let (code, said) = kj(handle, from, &["ping", &console_hex]).await;
                 assert!(code != 0, "{who}: kj ping into the console was accepted: {said}");
             }
             rig.settle(rig.console).await;

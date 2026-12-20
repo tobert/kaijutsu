@@ -1925,7 +1925,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         assert!(h.d.kernel_db().lock().drift_block_released(&block).unwrap(), "the ledger says released");
 
@@ -1965,7 +1965,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(answered.is_ok(), "{}", answered.message());
 
         let dir = tempfile::tempdir().unwrap();
@@ -1997,7 +1997,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         let before = h.d.block_store().block_snapshots(h.console).unwrap().len();
 
@@ -4411,7 +4411,7 @@ mod tests {
             assert!(notified.is_ok(), "{verb}: {}", notified.message());
             assert!(notified.message().contains("held"), "{verb}: {}", notified.message());
             let ask = drift_ask(&h.d);
-            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
             assert!(answered.is_ok(), "{verb}: {}", answered.message());
             let drift = settled(&h.d, h.console).await;
             assert_eq!(drift.status, kaijutsu_types::Status::Done);
