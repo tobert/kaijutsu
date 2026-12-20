@@ -1541,6 +1541,8 @@ pub async fn create_shared_kernel_in(
     let guarded = |backend: LocalBackend| {
         AuthorityGuard::new(backend, &rc_host).with_kernel_state(kernel_state.clone(), served.clone())
     };
+    // `kj` verbs that read or write host paths without the VFS refuse the same.
+    kernel.vfs().set_kernel_state(kernel_state.clone());
 
     // Read-only root
     kernel.mount("/", guarded(LocalBackend::read_only("/"))).await;
@@ -2608,10 +2610,24 @@ impl kernel::Server for KernelImpl {
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
         let kernel = self.kernel.clone();
         let owner = self.connection.borrow().principal;
+        // Each save meets this connection's `/config` reach as it is then: a
+        // person's non-`user` key writes no tree, as over `Vfs` and SFTP.
+        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
+        let weak = Arc::downgrade(&kernel.kernel);
+        let config_writes: kaijutsu_kernel::editor::ConfigReach = Arc::new(move || match weak.upgrade() {
+            Some(kernel) => reader.config_writes(&kernel),
+            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
+                name: "this connection".to_string(),
+                reason: "the kernel is shutting down".to_string(),
+            },
+        });
         Promise::from_future(
             async move {
                 match kernel.kernel.editor_open_owned(&path, owner).await {
                     Ok((id, state)) => {
+                        if let Err(e) = kernel.kernel.editor_set_config_writes(id, config_writes) {
+                            return Err(capnp::Error::failed(format!("editor_open failed: {e}")));
+                        }
                         set_editor_state(results.get().init_state(), id.as_u64(), &state);
                         Ok(())
                     }

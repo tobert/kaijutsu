@@ -339,6 +339,14 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj midi: {e}"));
             }
         };
+        // `@<path>` reads a host file without the VFS; the kernel's own state
+        // and grant files are refused (`vfs::config_writes::refuse_host_read`).
+        if let MidiCommand::Send { message: SendMessage::Sysex { data }, .. } = &parsed.command
+            && let Some(path) = data.strip_prefix('@')
+            && let Err(e) = self.refuse_host_read(path).await
+        {
+            return KjResult::Err(format!("kj midi send sysex: {e}"));
+        }
         match parsed.command {
             MidiCommand::List => self.midi_list().await,
             MidiCommand::Show { name, raw } => self.midi_show(&name, raw).await,

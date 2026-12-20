@@ -130,12 +130,14 @@ Not recorded: listing or stat of `/v/cas` (names and sizes only), including `Vfs
 Every `/config` tree is read-only to a character: a model's shell, an agent
 key's shell or MCP session, the file tools, vi, `kj cp`, the RPC `Vfs`
 capability and SFTP all refuse a change there and still read. The person
-writes through their own client with their `user` key; the rc lifecycle and
-the sanctioned verbs (`kj rc add`, `kj rc rm`, `kj config reset`, for a
-`house` holder) write as before. To let a character write named trees or
-paths, write `<config-root>/rc/<character>/config-writes.toml` on the host
+writes through their own client with their `user` key, not a bridge key; the
+rc lifecycle writes as before. `kj rc add` and `kj rc rm`, for a `house`
+holder, write canonical rc script paths and nothing else; `kj config reset`
+meets the caller's reach. To let a character write named trees or paths,
+write `<config-root>/rc/<character>/config-writes.toml` on the host
 (`docs/character-authority.md`, Config writes). No context, verb or rc
-script can write that file.
+script can write that file. A character makes no link inside a tree, even
+under a grant.
 
 No mount serves the kernel's own state, to anyone: the data directory
 (`kernel.db`, stored objects, the index) and the directory that keeps
@@ -144,7 +146,12 @@ read-only host root names them in a listing; every read, stat, list, write
 or move at or below them is refused, whatever the spelling (`..`, `.`, `//`,
 a link). This includes the person's own key: the mounts see no caller. A
 `/config` tree kept inside the data directory still reads through
-`/config`. Change kernel state with `kj` and keys with the server CLI above.
+`/config`. Verbs that take a host path without the VFS refuse the same
+directories, for every caller: `kj block cat --out`, `kj block original
+--out` and `kj cas get --out` will not write there, and `kj cas put`, `kj
+play` and `kj midi send sysex @<path>` will not read there or read a grant
+file. Only a person runs `kj db backup`. Change kernel state with `kj` and
+keys with the server CLI above.
 A process holding `exec` runs as the service's Unix user and can still open
 them.
 

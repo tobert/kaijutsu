@@ -223,11 +223,10 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj rc: {e}"));
             }
         };
-        // No capability gate on writes. `/config/rc` is an ordinary write
-        // surface like `/config/kernel` — the same file tools that can already
-        // write it enforce nothing of their own, so a gate here would deny
-        // `kj rc add` to a caller who could achieve the identical result
-        // with `builtin.file:write`.
+        // `add` and `rm` are the sanctioned route for rc scripts: whoever
+        // holds the verb writes `/config/rc` past the performer's `/config`
+        // reach (`vfs::config_writes`), but only at a canonical script path
+        // (`parse_rc_path`), never another tree or a host-only grant file.
         // An rc write goes to the host file, not the FileDocumentCache shadow
         // that backs kaish `cat` and the file tools — capture the path so we
         // can drop that stale shadow after a successful write.
@@ -616,6 +615,11 @@ impl KjDispatcher {
     async fn rc_rm(&self, path: &str) -> KjResult {
         use crate::vfs::VfsOps;
 
+        // `rm` removes only what `add` installs: an rc script or its Markdown
+        // data, never another `/config` file or a host-only grant.
+        if let Err(e) = parse_rc_path(path) {
+            return KjResult::Err(format!("kj rc rm: {e}"));
+        }
         if !self.rc_exists(path).await {
             return KjResult::Err(format!("kj rc rm: '{path}' not found"));
         }
@@ -997,6 +1001,48 @@ mod tests {
             cache.try_get_or_load(path).await.is_err(),
             "a removed rc script must not keep resolving through a stale shadow"
         );
+    }
+
+    /// `kj rc add` and `kj rc rm` write only canonical rc script paths: never
+    /// another `/config` tree, a stray file in an rc directory, or a
+    /// host-only grant file at any depth or case. They are the sanctioned
+    /// route past a character's read-only `/config`, so the path rule is
+    /// their whole fence.
+    ///
+    /// Falsified by dropping the `parse_rc_path` check from `rc_rm`.
+    #[tokio::test]
+    async fn rc_add_and_rm_touch_only_rc_script_paths() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let s = |v: &str| v.to_string();
+        let held = [
+            "/config/kernel/gate.toml",
+            "/config/rc/kohai/held.txt",
+            "/config/rc/kohai/authority.toml",
+            "/config/rc/kohai/config-writes.toml",
+        ];
+        for path in held {
+            d.kernel().vfs().write_all(std::path::Path::new(path), b"held").await.unwrap();
+        }
+        let refused = held.iter().map(|p| p.to_string()).chain([
+            "/config/rc/kohai/create/config-writes.toml".to_string(),
+            "/config/rc/kohai/create/CONFIG-WRITES.TOML".to_string(),
+            "/config/rc/kohai/create/Authority.toml".to_string(),
+            "/config/rc/kohai/create/../../kohai/config-writes.toml".to_string(),
+            "/config/rc/kohai/create/../S01-up.kai".to_string(),
+        ]);
+        for path in refused {
+            let rm = d.dispatch(&[s("rc"), s("rm"), path.clone()], &c).await;
+            assert!(!rm.is_ok() && rm.message().contains("invalid rc path"), "rm {path}: {rm:?}");
+            let add = d.dispatch(&[s("rc"), s("add"), path.clone(), s("--content"), s("echo no")], &c).await;
+            assert!(!add.is_ok() && add.message().contains("invalid rc path"), "add {path}: {add:?}");
+        }
+        for path in held {
+            assert_eq!(d.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap(), b"held", "{path} kept");
+        }
     }
 
     /// `kj rc rm` on a path held by an editor session removes the host file but

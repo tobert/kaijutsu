@@ -124,6 +124,36 @@ fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
     });
 }
 
+/// The editor over RPC saves `/config` for the person's `user` key only:
+/// the person's bridge key opens and types, but its save is refused, names
+/// the setting a person changes, and leaves the host file as it was.
+#[test]
+fn the_editor_saves_config_only_for_the_persons_user_key() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let path = "/config/kernel/theme.toml";
+        let before = rig.read(path).await.expect("seeded theme");
+        let bridge = rig.session("mcp").await;
+        let opened = bridge.editor_open(path).await.expect("the bridge key opens");
+        bridge.editor_insert(opened.session, "# from the bridge\n").await.expect("and types");
+        let saved = bridge.editor_save(opened.session).await;
+        let message = format!("{saved:?}");
+        assert!(message.contains("read-only for") && message.contains("config-writes.toml"), "{message}");
+        assert!(saved.is_err() || saved.as_ref().is_ok_and(|state| state.dirty), "an unsaved buffer stays dirty: {message}");
+        assert_eq!(rig.read(path).await.as_deref(), Some(before.as_slice()), "nothing written");
+        let _ = bridge.editor_quit(opened.session).await;
+
+        let person = rig.session("user").await;
+        let opened = person.editor_open(path).await.expect("the person opens");
+        person.editor_insert(opened.session, "# from the person\n").await.expect("and types");
+        let saved = person.editor_save(opened.session).await.expect("the person saves");
+        assert!(!saved.dirty, "{saved:?}");
+        let after = rig.read(path).await.expect("theme");
+        assert!(String::from_utf8_lossy(&after).contains("# from the person"), "the person's save landed");
+        let _ = person.editor_quit(opened.session).await;
+    });
+}
+
 /// SFTP changes nothing under `/config` for an agent's key; the person's
 /// `user` key writes there as before.
 #[test]

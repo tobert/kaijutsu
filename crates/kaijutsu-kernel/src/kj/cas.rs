@@ -68,7 +68,7 @@ enum CasCommand {
 }
 
 impl KjDispatcher {
-    pub(crate) fn dispatch_cas(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_cas(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<CasArgs>();
         }
@@ -96,6 +96,21 @@ impl KjDispatcher {
             return denied;
         }
 
+        // `put` reads and `get --out` writes a host path without the VFS, so
+        // each meets the judgment the VFS would make (`vfs::config_writes`).
+        match &parsed.command {
+            CasCommand::Put { path } => {
+                if let Err(e) = self.refuse_host_read(path).await {
+                    return KjResult::Err(format!("kj cas put: {e}"));
+                }
+            }
+            CasCommand::Get { out: Some(out), .. } => {
+                if let Err(e) = self.refuse_host_write(caller, out).await {
+                    return KjResult::Err(format!("kj cas get --out: {e}"));
+                }
+            }
+            _ => {}
+        }
         match parsed.command {
             CasCommand::Put { path } => self.cas_put(&path),
             CasCommand::Get { hash, out } => self.cas_get(&hash, out.as_deref(), caller),
@@ -684,7 +699,7 @@ mod tests {
         let put = dispatcher.dispatch_cas(
             &["put".to_string(), src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(put.is_ok(), "cas put failed: {put:?}");
         let hash = put.message().to_string();
 
@@ -698,7 +713,7 @@ mod tests {
                 hash,
             ],
             &caller,
-        );
+        ).await;
         assert!(res.is_ok(), "cas get --out (flag first) failed: {res:?}");
         let got = std::fs::read(&out).expect("out file written");
         assert_eq!(got, b"hello cas", "round-tripped bytes must match");
@@ -713,7 +728,7 @@ mod tests {
         let caller = test_caller();
 
         // `list` is an alias of `ls` — empty store lists cleanly (is_ok).
-        let res = dispatcher.dispatch_cas(&["list".to_string()], &caller);
+        let res = dispatcher.dispatch_cas(&["list".to_string()], &caller).await;
         assert!(res.is_ok(), "cas list (alias of ls) failed: {res:?}");
 
         // `remove <hash>` is an alias of `rm`; removing an absent hash is a
@@ -722,7 +737,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["remove".to_string(), "0".repeat(64)],
             &caller,
-        );
+        ).await;
         assert!(!res.is_ok(), "remove of absent hash should error: {res:?}");
         assert!(
             res.message().contains("cas rm"),
@@ -747,7 +762,7 @@ mod tests {
         ] {
             let src = dir.path().join(name);
             std::fs::write(&src, text).unwrap();
-            let put = dispatcher.dispatch_cas(&["put".to_string(), src.to_string_lossy().into_owned()], &caller);
+            let put = dispatcher.dispatch_cas(&["put".to_string(), src.to_string_lossy().into_owned()], &caller).await;
             assert!(put.is_ok(), "{put:?}");
             hashes.push(put.message().to_string());
         }
@@ -764,13 +779,13 @@ mod tests {
             conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
         }
         for kept in [0, 2, 3] {
-            let refused = dispatcher.dispatch_cas(&["rm".to_string(), hashes[kept].clone()], &caller);
+            let refused = dispatcher.dispatch_cas(&["rm".to_string(), hashes[kept].clone()], &caller).await;
             assert!(!refused.is_ok(), "{refused:?}");
             assert!(refused.message().contains("council_evidence") && refused.message().contains("0102"), "{refused:?}");
-            let got = dispatcher.dispatch_cas(&["get".to_string(), hashes[kept].clone()], &caller);
+            let got = dispatcher.dispatch_cas(&["get".to_string(), hashes[kept].clone()], &caller).await;
             assert!(got.is_ok(), "the referenced object is still there: {got:?}");
         }
-        let removed = dispatcher.dispatch_cas(&["rm".to_string(), hashes[1].clone()], &caller);
+        let removed = dispatcher.dispatch_cas(&["rm".to_string(), hashes[1].clone()], &caller).await;
         assert!(removed.is_ok(), "{removed:?}");
     }
 
@@ -810,9 +825,64 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("object.bin");
         std::fs::write(&src, text).unwrap();
-        let put = d.dispatch_cas(&words(&["put", &src.to_string_lossy()]), &test_caller());
+        let put = d.dispatch_cas(&words(&["put", &src.to_string_lossy()]), &test_caller()).await;
         assert!(put.is_ok(), "{put:?}");
         put.message().to_string()
+    }
+
+    /// `kj cas get --out` writes a host path without the VFS, so it meets
+    /// the VFS's judgment: the kernel's own state is refused to every caller,
+    /// by any spelling or link; a `/config` tree is refused to a character
+    /// with no grant and written by the rc lifecycle; elsewhere is written.
+    /// `kj cas put` refuses to read the kernel's state or a grant file.
+    ///
+    /// Falsified by dropping either check from `dispatch_cas`.
+    #[tokio::test]
+    async fn cas_host_paths_meet_the_vfs_judgment() {
+        use crate::vfs::VfsOps;
+        let d = crate::kj::test_helpers::test_dispatcher_rc().await;
+        let hash = stored(&d, "payload").await;
+        let state = d.kernel().vfs().kernel_state();
+        let data_dir = state.first().expect("the kernel records its data dir").clone();
+        let config = d.kernel().vfs().real_path(std::path::Path::new("/config/kernel")).await.unwrap().unwrap();
+        let rc = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&data_dir, elsewhere.path().join("into-state")).unwrap();
+        let character = seed_character(&d, "cas-out-tester");
+        let mut agent = acting_as(character, ContextId::new());
+        agent.privileged = false;
+        let rc_lifecycle = test_caller();
+
+        let state_spellings = [
+            data_dir.join("stolen.bin"),
+            data_dir.join("cas").join("..").join("stolen.bin"),
+            elsewhere.path().join("into-state").join("stolen.bin"),
+            data_dir.clone(),
+        ];
+        for caller in [&agent, &rc_lifecycle] {
+            for out in &state_spellings {
+                let got = d.dispatch_cas(&words(&["get", &hash, "--out", &out.to_string_lossy()]), caller).await;
+                assert!(!got.is_ok() && got.message().contains("kernel's own state"), "{out:?}: {got:?}");
+            }
+        }
+        assert!(!data_dir.join("stolen.bin").exists());
+
+        let in_config = config.join("dropped.toml");
+        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &in_config.to_string_lossy()]), &agent).await;
+        assert!(!got.is_ok() && got.message().contains("read-only for cas-out-tester"), "{got:?}");
+        assert!(!in_config.exists());
+        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &in_config.to_string_lossy()]), &rc_lifecycle).await;
+        assert!(got.is_ok(), "the rc lifecycle writes config: {got:?}");
+        let out = elsewhere.path().join("plain.bin");
+        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &out.to_string_lossy()]), &agent).await;
+        assert!(got.is_ok(), "outside every tree: {got:?}");
+
+        std::fs::write(data_dir.join("secret.bin"), "kernel").unwrap();
+        d.kernel().vfs().write_all(std::path::Path::new("/config/rc/kohai/config-writes.toml"), b"version = 1\n").await.unwrap();
+        for source in [data_dir.join("secret.bin"), rc.join("kohai").join("config-writes.toml"), rc.join("kohai").join("AUTHORITY.toml")] {
+            let put = d.dispatch_cas(&words(&["put", &source.to_string_lossy()]), &rc_lifecycle).await;
+            assert!(!put.is_ok(), "{source:?}: {put:?}");
+        }
     }
 
     fn reads_of(d: &super::KjDispatcher, performer: PrincipalId) -> Vec<CasReadRow> {
@@ -1145,7 +1215,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(!res.is_ok(), "extension/bytes mismatch must be refused: {res:?}");
         assert!(res.message().contains("image/jpeg"), "msg: {}", res.message());
         assert!(res.message().contains("image/png"), "msg: {}", res.message());
@@ -1173,7 +1243,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(!res.is_ok(), "text named as .png must be refused: {res:?}");
         assert!(res.message().contains("image/png"), "msg: {}", res.message());
     }
@@ -1192,7 +1262,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), png_src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(res.is_ok(), "genuine PNG put failed: {}", res.message());
         let hash: kaijutsu_cas::ContentHash = res.message().trim().parse().expect("valid hash");
         let info = dispatcher.kernel().cas().inspect(&hash).unwrap().expect("stored");
@@ -1203,7 +1273,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), jpeg_src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(res.is_ok(), "genuine JPEG put failed: {}", res.message());
         let hash: kaijutsu_cas::ContentHash = res.message().trim().parse().expect("valid hash");
         let info = dispatcher.kernel().cas().inspect(&hash).unwrap().expect("stored");
@@ -1224,7 +1294,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(res.is_ok(), "non-image put must be unaffected: {}", res.message());
     }
 
@@ -1289,7 +1359,7 @@ mod tests {
             let res = dispatcher.dispatch_cas(
                 &["put".to_string(), src.to_string_lossy().into_owned()],
                 &caller,
-            );
+            ).await;
             assert!(res.is_ok(), "{name} put failed: {}", res.message());
             let hash: kaijutsu_cas::ContentHash = res.message().trim().parse().expect("valid hash");
             let info = dispatcher.kernel().cas().inspect(&hash).unwrap().expect("stored");
@@ -1303,7 +1373,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), raw_src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(!res.is_ok(), "raw MIDI stream must be refused: {res:?}");
         assert!(res.message().contains("audio/midi"), "msg: {}", res.message());
         let raw_hash = kaijutsu_cas::ContentHash::from_data(&raw_bytes);
@@ -1318,7 +1388,7 @@ mod tests {
         let res = dispatcher.dispatch_cas(
             &["put".to_string(), empty_src.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(!res.is_ok(), "empty .mid must be refused: {res:?}");
     }
 }

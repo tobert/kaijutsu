@@ -514,6 +514,10 @@ impl ArgFile {
     }
 }
 
+/// Asks a connection's `/config` reach (`vfs::config_writes`) at the moment
+/// of a save, so a key's role changing mid-session takes effect.
+pub type ConfigReach = std::sync::Arc<dyn Fn() -> crate::vfs::ConfigWrites + Send + Sync>;
+
 /// One open editor: an argument list of files and the current one. The
 /// current file is always loaded. The id never changes as the current file
 /// moves, so a renderer keeps its screen and subscription across `:n`.
@@ -530,6 +534,11 @@ struct EditorSession {
     /// the requester and performer of the edit that failed. Empty means
     /// nobody may. A session with an opener takes its typists from the opener.
     owner: Vec<PrincipalId>,
+    /// The `/config` reach of the connection that opened a headless session
+    /// over the wire, asked again at each save in place of its typists'
+    /// characters (`vfs::config_writes`): a person's non-`user` key does not
+    /// write `/config`. `None` for every other session.
+    config_writes: Option<ConfigReach>,
     /// The id of this session's recovery record. `Some` exactly when the
     /// session has an opener: a headless session has nobody to recover it.
     recovery: Option<RecoveryId>,
@@ -706,7 +715,7 @@ impl EditorSessions {
             }
         }
         let recovery = opener.map(|_| RecoveryId::new());
-        let mut session = EditorSession { files, current: 0, opener, owner: Vec::new(), recovery };
+        let mut session = EditorSession { files, current: 0, opener, owner: Vec::new(), config_writes: None, recovery };
         let mut state = session.state()?;
         state.message = message;
         let id = EditorSessionId(self.next_id);
@@ -787,7 +796,7 @@ impl EditorSessions {
             })
             .collect();
         let mut session =
-            EditorSession { files, current, opener: Some(opener), owner: Vec::new(), recovery: Some(recovery) };
+            EditorSession { files, current, opener: Some(opener), owner: Vec::new(), config_writes: None, recovery: Some(recovery) };
         let mut state = session.state()?;
         state.message = message;
         let id = EditorSessionId(self.next_id);
@@ -911,6 +920,18 @@ impl EditorSessions {
     pub fn set_owner(&mut self, id: EditorSessionId, typists: &[PrincipalId]) -> Result<(), String> {
         self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?.owner = typists.to_vec();
         Ok(())
+    }
+
+    /// Record how to ask the `/config` reach a save of session `id` meets.
+    pub fn set_config_writes(&mut self, id: EditorSessionId, reach: ConfigReach) -> Result<(), String> {
+        self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?.config_writes = Some(reach);
+        Ok(())
+    }
+
+    /// How to ask the `/config` reach recorded for session `id`, if any. Ask
+    /// it after releasing the sessions' lock: it reads the databases.
+    pub fn config_reach(&self, id: EditorSessionId) -> Option<ConfigReach> {
+        self.sessions.get(&id).and_then(|s| s.config_writes.clone())
     }
 
     /// The terminator the current buffer set aside at load: the block's raw

@@ -266,7 +266,7 @@ struct BlockCreateArgs {
 }
 
 impl KjDispatcher {
-    pub(crate) fn dispatch_block(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_block(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // No argv → render help (clap reports DisplayHelp from `--help`; this
         // covers bare `kj block` for parity with the old hand-rolled path).
         if argv.is_empty() {
@@ -314,6 +314,13 @@ impl KjDispatcher {
             if let Err(denied) = self.require_cap(caller, cap, "block") {
                 return denied;
             }
+        }
+        // `--out` writes a host path without the VFS, so it meets the same
+        // judgment a VFS write does (`vfs::config_writes`).
+        if let BlockCommand::Cat { out: Some(out), .. } | BlockCommand::Original { out: Some(out), .. } = &parsed.command
+            && let Err(e) = self.refuse_host_write(caller, out).await
+        {
+            return KjResult::Err(format!("kj block: --out {e}"));
         }
         match parsed.command {
             BlockCommand::List {
@@ -3495,6 +3502,32 @@ mod tests {
                 assert_eq!(v["bytes"], midi_bytes.len());
             }
             other => panic!("expected Ok with data, got {other:?}"),
+        }
+    }
+
+    /// `--out` writes a host path without the VFS, so `cat` and `original`
+    /// refuse the kernel's own state and a `/config` tree outside the
+    /// caller's reach, and write nothing there.
+    ///
+    /// Falsified by dropping the `--out` check from `dispatch_block`.
+    #[tokio::test]
+    async fn block_out_meets_the_vfs_judgment() {
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context_with_doc(&d, Some("c"), principal);
+        let bid = insert_text_block(&d, ctx, "payload");
+        let c = caller_with_context(ctx);
+        let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
+        let config = d.kernel().vfs().real_path(std::path::Path::new("/config/kernel")).await.unwrap().unwrap();
+        for (out, refusal) in [(data_dir.join("out.txt"), "kernel's own state"), (config.join("out.toml"), "read-only for")] {
+            for verb in [vec![s("block"), s("cat"), bid.to_key()], vec![s("block"), s("original"), bid.to_key()]] {
+                let mut argv = verb.clone();
+                argv.extend([s("--out"), out.to_string_lossy().into_owned()]);
+                let result = d.dispatch(&argv, &c).await;
+                assert!(!result.is_ok() && result.message().contains(refusal), "{argv:?}: {result:?}");
+            }
+            assert!(!out.exists(), "{out:?}");
         }
     }
 

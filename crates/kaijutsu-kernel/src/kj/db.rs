@@ -33,7 +33,8 @@ enum DbCommand {
     /// Backup kernel.db to path via SQLite VACUUM INTO.
     #[command(
         long_about = "Backup kernel.db to path via SQLite VACUUM INTO. \
-                      The path must be absolute and must not already exist. \
+                      Only a person runs it. The path must be absolute and \
+                      must not already exist. \
                       Restore is deliberately NOT a kj verb: stop the kernel, \
                       replace kernel.db (removing any -wal and -shm siblings), \
                       and start the kernel."
@@ -74,6 +75,23 @@ impl KjDispatcher {
             return denied;
         }
 
+        // A backup is a full copy of every context, character and grant
+        // the kernel keeps, written where the caller names: a person's act,
+        // as reading the databases directly is (`docs/operating.md`).
+        if matches!(parsed.command, DbCommand::Backup { .. }) {
+            match self.kernel_db().lock().is_live_person(caller.inv.actor_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return KjResult::Err(
+                        "kj db backup: only a person backs up the kernel's database, from their own seat; \
+                         a character holding operator does not, because the copy carries every context and \
+                         grant the kernel keeps. Nothing was written"
+                            .to_string(),
+                    );
+                }
+                Err(e) => return KjResult::Err(format!("kj db backup: {e}")),
+            }
+        }
         match parsed.command {
             DbCommand::Backup { path } => self.db_backup(&path),
             DbCommand::Checkpoint => self.db_checkpoint(),
@@ -170,6 +188,31 @@ mod tests {
         v.to_string()
     }
 
+    /// The person `amy`, a live root, past every capability gate.
+    fn person() -> crate::kj::KjCaller {
+        test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal()))
+    }
+
+    /// A backup is a person's act: a character past every capability gate,
+    /// operator included, is refused and told why, and nothing is written.
+    ///
+    /// Falsified by dropping the `is_live_person` check in `dispatch_db`.
+    #[tokio::test]
+    async fn db_backup_is_a_persons_act() {
+        let d = test_dispatcher().await;
+        let kohai = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
+        let character = test_caller().with_actor(kohai, Some(test_reviewer_principal()));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("refused.db");
+        let refused = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &character).await;
+        assert!(!refused.is_ok(), "a character's backup: {refused:?}");
+        assert!(refused.message().contains("only a person backs up"), "{}", refused.message());
+        assert!(!out.exists(), "nothing written");
+        let done = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &person()).await;
+        assert!(done.is_ok(), "the person's backup: {}", done.message());
+        assert!(out.exists());
+    }
+
     // ── kj db / kj db backup help ─────────────────────────────────────
 
     #[tokio::test]
@@ -188,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_relative_path_errors() {
         let d = test_dispatcher().await;
-        let c = test_caller();
+        let c = person();
 
         let result = d
             .dispatch(&[s("db"), s("backup"), s("relative/path.db")], &c)
@@ -204,7 +247,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_absolute_path_succeeds_and_reports_size() {
         let d = test_dispatcher().await;
-        let c = test_caller();
+        let c = person();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("kernel-backup.db");
 
@@ -231,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_target_exists_errors_cleanly() {
         let d = test_dispatcher().await;
-        let c = test_caller();
+        let c = person();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("already-here.db");
         std::fs::write(&out, b"occupying the name").unwrap();

@@ -363,6 +363,8 @@ impl Kernel {
     ) -> Self {
         let name = name.into();
         let vfs = Arc::new(MountTable::new());
+        // Verbs that write host paths without the VFS refuse the data dir.
+        vfs.set_kernel_state([data_dir.to_path_buf()]);
         let file_cache = Arc::new(crate::file_tools::FileDocumentCache::new(
             blocks.clone(),
             vfs.clone(),
@@ -1998,10 +2000,11 @@ impl Kernel {
         can_write: bool,
     ) -> Result<EditorBatchEnd, String> {
         let blocks = self.blocks();
-        let (outcome, register_error, typists) = {
+        let (outcome, register_error, typists, recorded) = {
             let mut sessions = self.editor_sessions.lock();
             // Before the batch: a closing batch removes the session.
             let typists = sessions.0.session_typists(id);
+            let recorded = sessions.0.config_reach(id);
             let mut outcome = sessions.0.batch(id, input, blocks, actor, can_write)?;
             let register_batch = match &mut outcome {
                 crate::editor::KeysOutcome::Updated(u) | crate::editor::KeysOutcome::Closed(u) => {
@@ -2009,7 +2012,7 @@ impl Kernel {
                 }
             };
             let register_error = self.commit_batch_registers(&mut sessions.0, actor, register_batch);
-            (outcome, register_error, typists)
+            (outcome, register_error, typists, recorded)
         };
 
         // Do not invalidate `file_cache`: editor edits go through it, so invalidation would discard unflushed work.
@@ -2092,7 +2095,7 @@ impl Kernel {
                     }
                 }
                 let refused = if mark_err.is_none() && update.saved {
-                    self.config_refusal_for(&typists, fp).await
+                    self.config_refusal_for(recorded.clone(), &typists, fp).await
                 } else {
                     None
                 };
@@ -2262,18 +2265,37 @@ impl Kernel {
     /// in a `/config` tree outside the reach of any of the session's typists
     /// (`vfs::config_writes`). A save writes for everyone who opened it.
     async fn editor_config_refusal(&self, id: crate::editor::EditorSessionId, path: &str) -> Option<String> {
-        let typists = self.editor_sessions.lock().0.session_typists(id);
-        self.config_refusal_for(&typists, path).await
+        let (recorded, typists) = {
+            let sessions = self.editor_sessions.lock();
+            (sessions.0.config_reach(id), sessions.0.session_typists(id))
+        };
+        self.config_refusal_for(recorded, &typists, path).await
     }
 
-    async fn config_refusal_for(&self, typists: &[PrincipalId], path: &str) -> Option<String> {
-        for typist in typists {
-            let writes = self.kernel_db().lock().config_writes_for(*typist);
+    /// A session opened over the wire meets the reach recorded for its
+    /// connection ([`Self::editor_set_config_writes`]); any other meets each
+    /// typist's character.
+    async fn config_refusal_for(
+        &self, recorded: Option<crate::editor::ConfigReach>, typists: &[PrincipalId], path: &str,
+    ) -> Option<String> {
+        let reaches = match recorded {
+            Some(reach) => vec![reach()],
+            None => typists.iter().map(|typist| self.kernel_db().lock().config_writes_for(*typist)).collect(),
+        };
+        for writes in reaches {
             if let Err(e) = writes.check(&self.vfs, Path::new(path), crate::vfs::Reach::Follow).await {
                 return Some(e.to_string());
             }
         }
         None
+    }
+
+    /// Record how to ask the `/config` reach of the connection that opened
+    /// session `id` over the wire; each save meets that reach as it is then.
+    pub fn editor_set_config_writes(
+        &self, id: crate::editor::EditorSessionId, reach: crate::editor::ConfigReach,
+    ) -> Result<(), String> {
+        self.editor_sessions.lock().0.set_config_writes(id, reach)
     }
 
     /// Roll loaded files back to their checkpoints, close the session, and mark

@@ -230,8 +230,12 @@ Three callers keep writing:
   their `user` key, as before. Their `specialized-mcp` bridge key does not.
 - **The rc lifecycle.** Scripts run as the kernel's work on files a person
   installed (`ShellPolicy::Rc`).
-- **The kernel.** Seeding, `kj rc add` and `rm`, and `kj config reset` write
-  for a caller who holds `house`; these are the sanctioned routes.
+- **The kernel.** Seeding writes every tree. `kj rc add` and `kj rc rm` write
+  for a caller who holds `house`, past the character's reach, but only at a
+  canonical script path (`/config/rc/<dir>/<verb>/SXX-name.{kai,md}`): never
+  another tree, a stray file or a grant file. These are the sanctioned route
+  for rc scripts. `kj config reset` meets the caller's reach like a file
+  write: a person resets, a character needs a grant.
 
 A person grants a character writes with a second host-only file beside its
 authority file:
@@ -250,13 +254,33 @@ parse grants nothing, and the refusal says why. The `/config` mount refuses
 `config-writes.toml` as it refuses `authority.toml`, so no grant reaches it,
 not even one that covers `/config/rc`.
 
+A character makes no link inside a tree, even under its grant: no symlink or
+hard link there by any route, and no rename that moves a link in. A link it
+placed could be swapped between a later write's check and the write. A person
+still links.
+
+The editor over RPC asks the connection's reach at each save, so a person's
+bridge key opens and types but does not save `/config`.
+
+Verbs that take a host path and bypass the VFS meet the same judgment. `kj
+block cat --out`, `kj block original --out` and `kj cas get --out` refuse a
+`/config` tree outside the caller's reach, judged at the file they land on,
+following links, or at its parent when it does not exist yet. `kj cas put`,
+`kj play` and `kj midi send sysex @<path>` refuse to read the kernel's own
+state or a grant file. `kj db backup` is a person's act: it copies every
+context and grant the kernel keeps, so a character holding `operator` is
+refused.
+
 A refusal names the tree, the character and the file:
 `/config/kernel is read-only for kohai; nothing was written. A person grants
 kohai writes under /config in rc/kohai/config-writes.toml on the host.`
 
 What this does not close: a context holding `exec` runs host programs as the
 kernel's Unix user, which can write any of these files; `kj rc add` lets a
-`house` holder install scripts the rc lifecycle then runs with these writes.
+`house` holder install scripts the rc lifecycle then runs with these writes,
+and a grant covering `/config/rc` does the same. The checks judge a path and
+then write it, so a link or directory changed in between is not seen
+(`docs/issues.md`).
 
 ## Opting in
 

@@ -55,23 +55,69 @@ impl ConfigWrites {
             ConfigWrites::Character { name, paths } => (name, paths.as_slice(), None),
             ConfigWrites::Unusable { name, reason } => (name, &[][..], Some(reason)),
         };
-        for (target, tree) in vfs.config_targets(path, reach).await {
+        let targets = vfs.config_targets(path, reach).await?;
+        Self::judge(name, paths, unusable, path, targets)
+    }
+
+    fn judge(
+        name: &str, paths: &[PathBuf], unusable: Option<&String>, path: &Path, targets: Vec<(PathBuf, PathBuf)>,
+    ) -> VfsResult<()> {
+        for (target, tree) in targets {
             if !paths.iter().any(|grant| target.starts_with(grant)) {
-                return Err(VfsError::ConfigReadOnly(Box::new(ConfigReadOnly {
-                    path: path.display().to_string(),
-                    tree: tree.display().to_string(),
-                    character: name.clone(),
-                    unusable: unusable.cloned(),
-                })));
+                return Err(Self::refusal(name, unusable, path, &tree));
             }
         }
         Ok(())
     }
 
+    fn refusal(name: &str, unusable: Option<&String>, path: &Path, tree: &Path) -> VfsError {
+        VfsError::ConfigReadOnly(Box::new(ConfigReadOnly {
+            path: path.display().to_string(),
+            tree: tree.display().to_string(),
+            character: name.to_string(),
+            unusable: unusable.cloned(),
+        }))
+    }
+
+    /// Refuse making a symlink or hard link at `link` inside a `/config`
+    /// tree, granted or not, for any caller whose reach is not
+    /// [`ConfigWrites::Open`]. A link a character places in a tree could be
+    /// swapped between this check and the write it later aims at.
+    pub async fn check_link(&self, vfs: &MountTable, link: &Path) -> VfsResult<()> {
+        let (name, unusable) = match self {
+            ConfigWrites::Open => return Ok(()),
+            ConfigWrites::Character { name, .. } => (name, None),
+            ConfigWrites::Unusable { name, reason } => (name, Some(reason)),
+        };
+        match vfs.config_targets(link, Reach::Name).await?.into_iter().next() {
+            Some((_, tree)) => Err(Self::refusal(name, unusable, link, &tree)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::check`] for a host path a verb writes without the VFS
+    /// (`kj block cat --out`): the file it lands on, following links, or its
+    /// parent when it does not exist yet.
+    pub async fn check_host(&self, vfs: &MountTable, host: &Path) -> VfsResult<()> {
+        let (name, paths, unusable) = match self {
+            ConfigWrites::Open => return Ok(()),
+            ConfigWrites::Character { name, paths } => (name, paths.as_slice(), None),
+            ConfigWrites::Unusable { name, reason } => (name, &[][..], Some(reason)),
+        };
+        let targets = vfs.config_host_targets(&absolute(host), Reach::Follow).await?;
+        Self::judge(name, paths, unusable, host, targets)
+    }
+
     /// [`Self::check`] for both names of a rename or link.
     pub async fn check_pair(&self, vfs: &MountTable, from: &Path, to: &Path) -> VfsResult<()> {
+        use super::VfsOps;
         self.check(vfs, from, Reach::Name).await?;
-        self.check(vfs, to, Reach::Name).await
+        self.check(vfs, to, Reach::Name).await?;
+        // Moving a link into a tree places it there, as making one would.
+        if !matches!(self, ConfigWrites::Open) && vfs.getattr(from).await.is_ok_and(|attr| attr.is_symlink()) {
+            self.check_link(vfs, to).await?;
+        }
+        Ok(())
     }
 }
 
@@ -140,13 +186,14 @@ impl super::VfsOps for ScopedVfs {
         self.inner.setattr(path, attr).await
     }
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<super::FileAttr> {
-        self.check(path, Reach::Name).await?;
+        self.writes.check_link(&self.inner, path).await?;
         self.inner.symlink(path, target).await
     }
     async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<super::FileAttr> {
-        // A hard link shares the file: a name outside a tree would write it.
-        self.check(oldpath, Reach::Follow).await?;
-        self.check(newpath, Reach::Name).await?;
+        // A hard link shares the file: a name outside a tree would write a
+        // tree's file, and a name inside one could later be swapped.
+        self.writes.check_link(&self.inner, oldpath).await?;
+        self.writes.check_link(&self.inner, newpath).await?;
         self.inner.link(oldpath, newpath).await
     }
     fn read_only(&self) -> bool {
@@ -177,6 +224,101 @@ impl super::VfsOps for ScopedVfs {
     ) -> futures::stream::BoxStream<'a, VfsResult<bytes::Bytes>> {
         self.inner.open_read_stream(path)
     }
+}
+
+/// `path` made absolute against the process's working directory, as
+/// `std::fs` would read it.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` canonicalized, or its parent canonicalized and the name joined when
+/// it does not exist yet.
+pub(crate) fn canonical_or_parent(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(name),
+            _ => path.to_path_buf(),
+        },
+    }
+}
+
+/// The refusal for a path at or below the kernel's own state.
+pub(crate) fn kernel_state_refusal(path: &Path) -> VfsError {
+    VfsError::permission_denied(format!(
+        "{} is the kernel's own state (its databases, keys and stored objects); the VFS does not serve it. \
+         Read and change kernel state with `kj`; a person administers keys with the server CLI",
+        path.display()
+    ))
+}
+
+/// The kernel's state paths, and the `/config` tree roots a layout may keep
+/// inside them (still served, as `AuthorityGuard` serves them).
+async fn state_and_served(vfs: &MountTable) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let served = vfs.config_trees().await.into_iter().filter_map(|(_, root)| root).collect::<Vec<_>>();
+    let served = tokio::task::spawn_blocking(move || served.iter().map(|p| canonical_or_parent(p)).collect())
+        .await
+        .unwrap_or_default();
+    (vfs.kernel_state(), served)
+}
+
+/// Whether `host` (as given and resolved) is at or below the kernel's state
+/// and outside every served `/config` tree.
+fn in_kernel_state(state: &[PathBuf], served: &[PathBuf], host: &Path, resolved: &Path) -> bool {
+    [host, resolved].iter().any(|p| {
+        state.iter().any(|dir| p.starts_with(dir)) && !served.iter().any(|root| p.starts_with(root))
+    })
+}
+
+/// Refuse a host path a verb reads without the VFS (`kj cas put`) when it
+/// resolves, following links, at or below the kernel's own state
+/// ([`MountTable::kernel_state`]), or to a character's host-only
+/// `authority.toml` or `config-writes.toml`. For every caller.
+pub async fn refuse_host_read(vfs: &MountTable, host: &Path) -> VfsResult<()> {
+    let (state, served) = state_and_served(vfs).await;
+    let host = absolute(host);
+    let shown = host.clone();
+    let (in_state, host_only) = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_host(&host, Reach::Follow);
+        let host_only = [&host, &resolved].iter().any(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.eq_ignore_ascii_case("authority.toml") || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE)
+            })
+        });
+        (in_kernel_state(&state, &served, &host, &resolved), host_only)
+    })
+    .await
+    .map_err(|e| VfsError::other(format!("judging {} failed, so it was not read: {e}", shown.display())))?;
+    if in_state {
+        return Err(kernel_state_refusal(&shown));
+    }
+    if host_only {
+        return Err(VfsError::permission_denied(format!(
+            "{} is a character's host-only grant file; it is read on the host, not by a verb",
+            shown.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a host path a verb writes without the VFS (`kj cas get --out`):
+/// the kernel's own state for every caller, and a `/config` tree outside
+/// `writes`. Links are followed and a missing leaf is judged by its parent.
+pub async fn refuse_host_write(vfs: &MountTable, writes: &ConfigWrites, host: &Path) -> VfsResult<()> {
+    let (state, served) = state_and_served(vfs).await;
+    let abs = absolute(host);
+    let shown = abs.clone();
+    let in_state = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_host(&abs, Reach::Follow);
+        in_kernel_state(&state, &served, &abs, &resolved) || state.iter().any(|dir| dir.starts_with(&resolved))
+    })
+    .await
+    .map_err(|e| VfsError::other(format!("judging {} failed, so nothing was written: {e}", shown.display())))?;
+    if in_state {
+        return Err(kernel_state_refusal(&shown));
+    }
+    writes.check_host(vfs, host).await
 }
 
 /// `path` made absolute and normalized without touching the filesystem: `.`
@@ -351,6 +493,99 @@ mod tests {
         assert!(err.to_string().contains("version 2 is not supported"), "{err}");
         // A refusal changes nothing on the host.
         assert!(t.read_all(Path::new("/config/rc/kohai/x")).await.is_err());
+    }
+
+    /// A character may not make, or move in, a link anywhere inside a
+    /// `/config` tree, even under its grant: a link it placed could be
+    /// swapped between a later write's check and the write. Hard links into
+    /// or out of a tree are refused the same way. A person still links.
+    ///
+    /// Falsified by checking `symlink` with `check(Reach::Name)` again, or by
+    /// dropping the link branch of `check_pair`.
+    #[tokio::test]
+    async fn a_character_makes_no_link_inside_a_tree_even_under_a_grant() {
+        let (t, dir) = table().await;
+        let t = std::sync::Arc::new(t);
+        std::fs::write(dir.path().join("other/loose.txt"), "loose").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other/loose.txt"), dir.path().join("other/a-link")).unwrap();
+        let granted = ScopedVfs::new(t.clone(), agent(&["/config/rc/kohai"]));
+        let err = granted.symlink(Path::new("/config/rc/kohai/create/S09.kai"), Path::new("/work/other/loose.txt")).await.unwrap_err();
+        assert!(err.to_string().contains("read-only for kohai"), "{err}");
+        for (old, new) in [
+            ("/work/other/loose.txt", "/config/rc/kohai/create/S08.kai"),
+            ("/config/rc/kohai/create/S00.kai", "/work/other/hard.kai"),
+        ] {
+            assert!(granted.link(Path::new(old), Path::new(new)).await.is_err(), "{old} -> {new}");
+        }
+        // Through `/work`, the same host directory: a rename the host allows.
+        let err = granted.rename(Path::new("/work/other/a-link"), Path::new("/work/config/rc/kohai/create/S07.kai")).await.unwrap_err();
+        assert!(err.to_string().contains("read-only for kohai"), "{err}");
+        // A plain file still moves under the grant, and nothing was linked.
+        granted.rename(Path::new("/config/rc/kohai/create/S00.kai"), Path::new("/config/rc/kohai/create/S06.kai")).await.unwrap();
+        for name in ["S09.kai", "S08.kai", "S07.kai"] {
+            assert!(std::fs::symlink_metadata(dir.path().join("config/rc/kohai/create").join(name)).is_err(), "{name}");
+        }
+        assert!(!dir.path().join("other/hard.kai").exists());
+        let person = ScopedVfs::new(t.clone(), ConfigWrites::Open);
+        person.symlink(Path::new("/config/rc/kohai/create/S09.kai"), Path::new("S06.kai")).await.unwrap();
+    }
+
+    /// The trees are whatever is mounted under `/config`, not a list of
+    /// names: a tree added to `CONFIG_TREES` and mounted is read-only to
+    /// characters with no change to this module.
+    #[tokio::test]
+    async fn a_newly_mounted_config_tree_is_covered_without_code_changes() {
+        let (t, dir) = table().await;
+        std::fs::create_dir_all(dir.path().join("config/skills")).unwrap();
+        t.mount("/config/skills", LocalBackend::new(dir.path().join("config/skills"))).await;
+        let w = agent(&[]);
+        for path in ["/config/skills/draw.md", "/work/config/skills/draw.md"] {
+            let err = w.check(&t, Path::new(path), Reach::Follow).await.expect_err(path);
+            assert!(err.to_string().contains("/config/skills is read-only for kohai"), "{err}");
+        }
+        agent(&["/config/skills"]).check(&t, Path::new("/config/skills/draw.md"), Reach::Follow).await.unwrap();
+    }
+
+    /// A host path a verb writes without the VFS is judged like a VFS write:
+    /// a tree's host file by any spelling or link, a missing leaf by its
+    /// parent; and the kernel's own state is refused to every caller,
+    /// persons included, except a `/config` tree kept inside it.
+    #[tokio::test]
+    async fn host_paths_meet_the_same_judgment() {
+        let (t, dir) = table().await;
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("cas")).unwrap();
+        t.set_kernel_state([state.clone()]);
+        std::os::unix::fs::symlink(dir.path().join("config/kernel"), dir.path().join("other/cfg")).unwrap();
+        std::os::unix::fs::symlink(&state, dir.path().join("other/st")).unwrap();
+        let w = agent(&[]);
+        for host in [
+            dir.path().join("config/kernel/new.toml"),
+            dir.path().join("other/../config/kernel/new.toml"),
+            dir.path().join("other/cfg/new.toml"),
+            dir.path().join("config"),
+        ] {
+            let err = refuse_host_write(&t, &w, &host).await.expect_err(&host.display().to_string());
+            assert!(err.to_string().contains("read-only for kohai"), "{err}");
+        }
+        refuse_host_write(&t, &ConfigWrites::Open, &dir.path().join("config/kernel/new.toml")).await.unwrap();
+        refuse_host_write(&t, &w, &dir.path().join("other/plain.txt")).await.unwrap();
+        for host in [state.join("kernel.db"), state.join("cas/../x"), dir.path().join("other/st/kernel.db"), state.clone(), dir.path().to_path_buf()] {
+            for writes in [&w, &ConfigWrites::Open] {
+                let err = refuse_host_write(&t, writes, &host).await.expect_err(&host.display().to_string());
+                assert!(err.to_string().contains("kernel's own state"), "{err}");
+            }
+        }
+        for host in [state.join("kernel.db"), dir.path().join("other/st/kernel.db"),
+            dir.path().join("config/rc/kohai/config-writes.toml"), dir.path().join("config/rc/kohai/Authority.TOML")] {
+            assert!(refuse_host_read(&t, &host).await.is_err(), "{host:?}");
+        }
+        refuse_host_read(&t, &dir.path().join("config/rc/kohai/create/S00.kai")).await.unwrap();
+        // A `/config` tree kept inside the state directory is still served.
+        let inside = state.join("config/kernel");
+        std::fs::create_dir_all(&inside).unwrap();
+        t.mount("/config/client", LocalBackend::new(state.join("config"))).await;
+        refuse_host_write(&t, &ConfigWrites::Open, &inside.join("x.toml")).await.unwrap();
     }
 
     #[test]

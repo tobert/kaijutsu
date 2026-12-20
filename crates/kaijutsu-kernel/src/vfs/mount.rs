@@ -87,6 +87,8 @@ pub struct MountTable {
     /// Paths left out of their parent's listing (see [`Self::unlist`]),
     /// keyed by normalized path. Fixed at boot with the mounts.
     unlisted: std::sync::RwLock<std::collections::BTreeSet<PathBuf>>,
+    /// The kernel's own state paths, canonical ([`Self::set_kernel_state`]).
+    kernel_state: std::sync::RwLock<Vec<PathBuf>>,
 }
 
 impl std::fmt::Debug for MountTable {
@@ -113,6 +115,7 @@ impl MountTable {
             activity: dashmap::DashMap::new(),
             activity_epoch: AtomicU64::new(0),
             unlisted: std::sync::RwLock::new(std::collections::BTreeSet::new()),
+            kernel_state: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -250,24 +253,34 @@ impl MountTable {
         }))
     }
 
-    /// The `/config` paths a change at `path` would reach, each with its tree
-    /// (the mount point under `/config`): the name itself when it is under
-    /// `/config`, and the host file it resolves to when that lies in a host
-    /// directory a `/config` tree mounts, whichever mount named it. A host
-    /// directory above a tree's root reaches the whole tree. Empty for a
-    /// change outside every tree. See `vfs::config_writes`.
-    pub async fn config_targets(&self, path: &Path, reach: super::config_writes::Reach) -> Vec<(PathBuf, PathBuf)> {
+    /// Every mount at or under `/config` with its host root, if it has one.
+    /// The trees are whatever is mounted there, so a tree added to
+    /// `CONFIG_TREES` and mounted is covered with no change here.
+    pub(crate) async fn config_trees(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
         let config = Path::new(kaijutsu_types::paths::CONFIG_NAMESPACE_ROOT);
-        let named = super::config_writes::lexical(path);
-        let mut out = Vec::new();
-        let trees: Vec<(PathBuf, Option<PathBuf>)> = self
-            .mounts
+        self.mounts
             .read()
             .await
             .iter()
             .filter(|(point, _)| point.starts_with(config))
             .map(|(point, fs)| (point.clone(), fs.real_root()))
-            .collect();
+            .collect()
+    }
+
+    /// The `/config` paths a change at `path` would reach, each with its tree
+    /// (the mount point under `/config`): the name itself when it is under
+    /// `/config`, and the host file it resolves to when that lies in a host
+    /// directory a `/config` tree mounts, whichever mount named it. A host
+    /// directory above a tree's root reaches the whole tree. Empty for a
+    /// change outside every tree. `Err` when the host path could not be
+    /// judged, so the change is refused. See `vfs::config_writes`.
+    pub async fn config_targets(
+        &self, path: &Path, reach: super::config_writes::Reach,
+    ) -> VfsResult<Vec<(PathBuf, PathBuf)>> {
+        let config = Path::new(kaijutsu_types::paths::CONFIG_NAMESPACE_ROOT);
+        let named = super::config_writes::lexical(path);
+        let mut out = Vec::new();
+        let trees = self.config_trees().await;
         if named.starts_with(config) {
             let tree = trees
                 .iter()
@@ -289,14 +302,35 @@ impl MountTable {
                 hosts.push(host);
             }
         }
+        for target in Self::host_targets(trees, hosts, reach).await? {
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::config_targets`] for host paths a verb reads or writes
+    /// without the VFS (`kj cas get --out`).
+    pub async fn config_host_targets(
+        &self, host: &Path, reach: super::config_writes::Reach,
+    ) -> VfsResult<Vec<(PathBuf, PathBuf)>> {
+        let trees = self.config_trees().await;
+        Self::host_targets(trees, vec![host.to_path_buf()], reach).await
+    }
+
+    /// Which tree each host path lands in, following links.
+    async fn host_targets(
+        trees: Vec<(PathBuf, Option<PathBuf>)>, hosts: Vec<PathBuf>, reach: super::config_writes::Reach,
+    ) -> VfsResult<Vec<(PathBuf, PathBuf)>> {
         if hosts.is_empty() {
-            return out;
+            return Ok(Vec::new());
         }
         let roots: Vec<(PathBuf, PathBuf)> = trees
             .into_iter()
             .filter_map(|(point, root)| Some((point, root?)))
             .collect();
-        let found = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let roots: Vec<(PathBuf, PathBuf)> =
                 roots.into_iter().map(|(point, root)| (point, root.canonicalize().unwrap_or(root))).collect();
             let mut found = Vec::new();
@@ -321,13 +355,22 @@ impl MountTable {
             found
         })
         .await
-        .unwrap_or_default();
-        for target in found {
-            if !out.contains(&target) {
-                out.push(target);
-            }
-        }
-        out
+        // A judgment that did not finish refuses: nothing is written unjudged.
+        .map_err(|e| VfsError::other(format!("judging the host path under /config failed, so nothing was written: {e}")))
+    }
+
+    /// Record the kernel's own state paths (the data directory, the directory
+    /// that keeps `auth.db` and the host key), canonicalized. Verbs that read
+    /// or write host paths without the VFS refuse them
+    /// (`vfs::config_writes::refuse_host_read`).
+    pub fn set_kernel_state(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        *self.kernel_state.write().unwrap_or_else(|e| e.into_inner()) =
+            paths.into_iter().map(|p| super::config_writes::canonical_or_parent(&p)).collect();
+    }
+
+    /// The kernel's own state paths ([`Self::set_kernel_state`]).
+    pub fn kernel_state(&self) -> Vec<PathBuf> {
+        self.kernel_state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Replace a backend's bare [`VfsError::ReadOnly`] for `path` with

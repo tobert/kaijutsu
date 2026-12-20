@@ -34,7 +34,8 @@ Config is ordinary host files reached through `LocalBackend`:
   restore embedded defaults.
 - **Read-only to characters:** every tree reads for everyone and changes only
   for the person's own client (`user` key), the rc lifecycle, and `kj rc
-  add|rm` and `kj config reset` for a `house` holder. A character changes
+  add|rm` for a `house` holder at canonical script paths only. `kj config
+  reset` meets the caller's reach like a file write. A character changes
   `/config` only where a person granted it in the host-only
   `rc/<character>/config-writes.toml` (`docs/character-authority.md`,
   Config writes). A model that should change its rc files asks its person,

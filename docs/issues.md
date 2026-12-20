@@ -223,12 +223,33 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   to a character unless `rc/<character>/config-writes.toml` grants it
   (`docs/character-authority.md`, Config writes). Open:
   - `exec` reaches the host as the service's Unix user, past every check.
-  - `kj rc add` lets a `house` holder install a script the rc lifecycle
-    then runs with full `/config` writes. `kj cp` and `kj db backup`
-    (`operator`) write any host path outside `/config`.
+  - Owner question: `kj rc add` lets a `house` holder install a script the
+    rc lifecycle later runs privileged, with `ConfigWrites::Open`; a
+    `config-writes.toml` grant covering `/config/rc` is equivalent. The
+    shipped `mcp` producer holds `house` and `operator`. `rc add`/`rm` now
+    take only canonical script paths, but which characters may install
+    lifecycle scripts at all is Amy's call.
+  - The checks judge a path, then write it. A link already inside a tree,
+    or a directory renamed between the check and the write, is not seen.
+    Characters can no longer make or move in links there, but a person's
+    links and a mid-write directory rename remain. The fix is on the write
+    side: open beneath the tree root with `openat` and `O_NOFOLLOW` per
+    component, as `authority.rs` `read_beneath` does for reads.
+  - Moving a directory that holds links into a tree is judged as a rename
+    of the directory; the links inside it are not inspected.
+  - `kj` verbs judge the actor, not the key: a person's bridge key driving
+    `kj config reset`, `kj cp` or `kj block cat --out` writes `/config` as
+    the person. The RPC `Vfs`, SFTP and the editor over RPC ask the key.
+  - `kj backend set --api-key-file` names any host file; the kernel reads
+    it as a key and sends it to the backend's URL, and `kj backend show`
+    reports whether it is readable. It is gated by `config-write`, not by
+    these checks.
+  - `MountTable::config_targets` refuses when its host judgment does not
+    finish (a join error); no test reaches that branch.
   - The SFTP and RPC `Vfs` reach is read when the session or capability
     opens; a key demoted mid-session keeps it until it reconnects.
-  - An editor session checks its typists at save, not at each keystroke. A
+  - An editor session checks its typists at save, not at each keystroke (a
+    session opened over RPC asks the connection's key instead). A
     buffer a character edited stays dirty in the shared file cache after a
     refused save, and the next write by someone with reach (the person's
     shell, their own vi save) carries the character's edits to disk.
@@ -236,7 +257,7 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   - `vi`'s help still shows a stance script as its example; only a person
     or a granted character can save it.
   - The kernel's state directories are hidden by path at boot. A database
-    copied elsewhere (`kj db backup` output) is served like any file, and an
+    copied elsewhere (a person's `kj db backup` output) is served like any file, and an
     `auth.db` a server config places outside these directories is not.
   - The state is hidden from the person too: the mount guard sees no
     caller. A person reads it on the host.

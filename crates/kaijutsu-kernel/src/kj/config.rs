@@ -4,16 +4,11 @@
 //! (`docs/config-namespace.md`), with per-client overrides at
 //! `/config/client`.
 //!
-//! **There is no write verb here, deliberately.** Config is a file: write it
-//! with the ordinary file tools, or open it with `kj vi <path>` / the `vi`
-//! builtin. `set` and `edit` existed only because `/config/kernel` used to be
-//! unreachable from `builtin.file:write` — once that flat deny was narrowed to
-//! the host's own `/etc`, they were a second way to do one thing, with a
-//! capability guarding one of the two doors. Both are gone, and with them the
-//! `config-write` gate on this surface: it would have denied `reset` to a
-//! caller who could achieve the identical result by writing the file.
-//! `/config/rc` has since joined this same shape — an ordinary write surface,
-//! no dedicated capability.
+//! **There is no write verb here, deliberately.** Config is a file: a person
+//! writes it with the ordinary file tools, or opens it with `kj vi <path>` /
+//! the `vi` builtin. Every `/config` tree is read-only to characters
+//! (`vfs::config_writes`); a person grants one paths in the host-only
+//! `rc/<character>/config-writes.toml`, and `reset` meets the same reach.
 //!
 //! What survives is what has no file-tool equivalent: `list`, `show`, and
 //! `reset` — restoring a file to the default embedded in the binary, which is
@@ -123,7 +118,7 @@ pub fn config_canonical(path: &str) -> Result<String, String> {
 }
 
 impl KjDispatcher {
-    pub(crate) async fn dispatch_config(&self, argv: &[String], _caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_config(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<ConfigArgs>();
         }
@@ -140,11 +135,9 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj config: {e}"));
             }
         };
-        // No capability gate. Config is ungated for the same reason it has no
-        // write verbs: it is a file, and the file tools that can already write
-        // it enforce nothing of their own. A gate here would have been theatre
-        // — it would deny `kj config reset` to a caller who could achieve the
-        // identical result with `builtin.file:write`.
+        // A `reset` meets the caller's `/config` reach (`vfs::config_writes`)
+        // like any other write: a person's, a granted path or the rc
+        // lifecycle.
         //
         // A `reset` writes straight to the host file, bypassing the
         // FileDocumentCache shadow that backs kaish `cat`/file tools —
@@ -157,7 +150,7 @@ impl KjDispatcher {
         let result = match parsed.command {
             ConfigCommand::List => self.config_list().await,
             ConfigCommand::Show { path, raw } => self.config_show(&path, raw).await,
-            ConfigCommand::Reset { path } => self.config_reset(&path).await,
+            ConfigCommand::Reset { path } => self.config_reset(&path, caller).await,
         };
         if let Some(canonical) = write_path
             && let KjResult::Ok { message, .. } = &result
@@ -308,11 +301,15 @@ impl KjDispatcher {
         KjResult::ok_typed_with_data(out, ContentType::Markdown, record)
     }
 
-    async fn config_reset(&self, path: &str) -> KjResult {
+    async fn config_reset(&self, path: &str, caller: &KjCaller) -> KjResult {
         let canonical = match config_canonical(path) {
             Ok(c) => c,
             Err(e) => return KjResult::Err(format!("kj config reset: {e}")),
         };
+        let writes = self.config_writes(caller);
+        if let Err(e) = writes.check(self.kernel().vfs(), std::path::Path::new(&canonical), crate::vfs::Reach::Follow).await {
+            return KjResult::Err(format!("kj config reset: {e}"));
+        }
         let Some(body) = crate::config_seed::config_seed_body(&canonical) else {
             return KjResult::Err(format!(
                 "kj config reset: '{canonical}' has no built-in default (nothing to reset to)"
@@ -575,6 +572,50 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    /// `kj config reset` writes `/config` within the caller's reach: a
+    /// character with no grant is refused and the file is kept; a person
+    /// resets; a character granted the path resets it and only it. Called
+    /// below the verb gate, which a test context has no binding for.
+    ///
+    /// Falsified by dropping the reach check from `config_reset`.
+    #[tokio::test]
+    async fn reset_meets_the_callers_config_reach() {
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let kohai = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
+        let character = KjCaller { privileged: false, ..test_caller().with_actor(kohai, Some(test_reviewer_principal())) };
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None,
+            mcp_hub_ctx: None, principal_id: test_reviewer_principal(), name: "amy".into(), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: true }).unwrap();
+        let person = KjCaller { privileged: false, ..test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal())) };
+        for path in ["/config/kernel/theme.toml", "/config/kernel/gate.toml"] {
+            d.write_config_content(path, "# clobbered").await.unwrap();
+        }
+
+        let refused = d.dispatch_config(&[s("reset"), s("theme.toml")], &character).await;
+        let KjResult::Err(message) = refused else { panic!("a character's reset: {refused:?}") };
+        assert!(message.contains(&format!("read-only for {TEST_PERFORMER}")), "{message}");
+        assert!(message.contains("config-writes.toml"), "names the grant: {message}");
+        assert_eq!(d.read_config_content("/config/kernel/theme.toml").await.unwrap().as_deref(), Some("# clobbered"));
+
+        // As `register_builtin_mcp_servers` does in a running kernel.
+        d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::from_mounts(d.kernel().vfs().clone())));
+        let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().unwrap();
+        std::fs::create_dir_all(rc_host.join(TEST_PERFORMER)).unwrap();
+        std::fs::write(rc_host.join(TEST_PERFORMER).join("config-writes.toml"),
+            "version = 1\nwrite = [\"/config/kernel/theme.toml\"]\n").unwrap();
+        let granted = d.dispatch_config(&[s("reset"), s("theme.toml")], &character).await;
+        assert!(granted.is_ok(), "the granted path: {granted:?}");
+        assert_eq!(d.read_config_content("/config/kernel/theme.toml").await.unwrap().as_deref(), Some(crate::config_seed::DEFAULT_THEME));
+        let outside = d.dispatch_config(&[s("reset"), s("gate.toml")], &character).await;
+        assert!(!outside.is_ok(), "outside the grant: {outside:?}");
+        assert_eq!(d.read_config_content("/config/kernel/gate.toml").await.unwrap().as_deref(), Some("# clobbered"));
+
+        let reset = d.dispatch_config(&[s("reset"), s("gate.toml")], &person).await;
+        assert!(reset.is_ok(), "the person's reset: {reset:?}");
+        assert_ne!(d.read_config_content("/config/kernel/gate.toml").await.unwrap().as_deref(), Some("# clobbered"));
     }
 
     /// `kj config reset` on a path an editor session holds writes the default

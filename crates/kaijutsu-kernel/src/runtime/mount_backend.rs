@@ -765,6 +765,7 @@ impl KernelBackend for MountBackend {
     async fn rename(&self, from: &Path, to: &Path) -> BackendResult<()> {
         self.deny_if_read_only("rename", from, Reach::Name).await?;
         self.deny_if_read_only("rename", to, Reach::Name).await?;
+        self.config_writes.check_pair(&self.mount_table, from, to).await.map_err(vfs_to_backend)?;
         // Marked before the await as well as after it: a read that runs while
         // the rename is in flight and sees the moved file reloads it, instead
         // of serving the old text until the rename returns. A failed rename
@@ -801,6 +802,9 @@ impl KernelBackend for MountBackend {
 
     async fn symlink(&self, target: &Path, link: &Path) -> BackendResult<()> {
         self.deny_if_read_only("symlink", link, Reach::Name).await?;
+        // No link inside a tree for a character, granted or not: it could be
+        // swapped between a later write's check and that write.
+        self.config_writes.check_link(&self.mount_table, link).await.map_err(vfs_to_backend)?;
         self.mount_table
             .symlink(link, target)
             .await

@@ -66,11 +66,7 @@ impl KjDispatcher {
 
         // The rc lifecycle writes every `/config` tree; anyone else copies
         // into one only within the performer's reach (`vfs::config_writes`).
-        let config_writes = if caller.privileged {
-            crate::vfs::ConfigWrites::Open
-        } else {
-            self.kernel_db().lock().config_writes_for(caller.inv.actor_id)
-        };
+        let config_writes = self.config_writes(caller);
         self.cp(&parsed.src, &parsed.dst, &config_writes).await
     }
 

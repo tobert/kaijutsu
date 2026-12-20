@@ -1701,7 +1701,9 @@ mod tests {
             assert!(result.ok(), "{command}: {result:?}");
         }
         for command in ["echo no > /config/kernel/other.txt", "echo no > /config/kernel/granted-not.txt",
-            "mv /config/kernel/granted /config/kernel/elsewhere"] {
+            "mv /config/kernel/granted /config/kernel/elsewhere",
+            // No link inside a tree, even under the grant (`ConfigWrites::check_link`).
+            "ln -s /scratch/loose.txt /config/kernel/granted/link"] {
             let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
             assert!(!result.ok() && result.err.contains("read-only for"), "{command}: {result:?}");
         }

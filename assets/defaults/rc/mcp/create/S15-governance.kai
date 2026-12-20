@@ -6,8 +6,9 @@
 # producer role iterates on the kernel's own config-as-code, so it
 # holds the config governance cap *on top of* the broad loadout composed in
 # by S10 (the shared `lib` binding: "*", facade:*, drive/fork/drift/transport/
-# operator). /config/rc carries no capability of its own — file:write/edit
-# (already in the shared loadout) reach it like any other file.
+# operator). Every /config tree is read-only to the producer's file tools;
+# it changes rc scripts through `kj rc add`/`rm` (house), and a person grants
+# it other /config paths in the host-only rc/<character>/config-writes.toml.
 #
 # config-write is deny-by-default and NOT implied by "*": a broad role must not
 # be able to swap which model runs by accident. Granting it here is the

@@ -69,7 +69,7 @@ pub(crate) struct PlayArgs {
 }
 
 impl KjDispatcher {
-    pub(crate) fn dispatch_play(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_play(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<PlayArgs>();
         }
@@ -86,6 +86,15 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj play: {e}"));
             }
         };
+
+        // A path is a host file read without the VFS, and `--track` stores its
+        // bytes where `kj cas get` reads them back; the kernel's own state and
+        // grant files are refused (`vfs::config_writes::refuse_host_read`).
+        if let Some(path) = parsed.path.as_deref()
+            && let Err(e) = self.refuse_host_read(path).await
+        {
+            return KjResult::Err(format!("kj play: {e}"));
+        }
 
         // `--track` switches modes entirely: commit a clip cell instead of
         // playing now. Bare `kj play` (no `--track`) falls through unchanged.
@@ -389,7 +398,7 @@ mod tests {
         let result = dispatcher.dispatch_play(
             &[wav_path.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(result.is_ok(), "kj play failed: {result:?}");
 
         let msg = sub
@@ -428,7 +437,7 @@ mod tests {
         let abc = b"X:1\nT:t\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\nCDEF|\n".to_vec();
         std::fs::write(&abc_path, &abc).expect("write abc");
 
-        let result = dispatcher.dispatch_play(&[abc_path.to_string_lossy().into_owned()], &caller);
+        let result = dispatcher.dispatch_play(&[abc_path.to_string_lossy().into_owned()], &caller).await;
         assert!(result.is_ok(), "kj play .abc failed: {result:?}");
 
         let msg = sub.try_recv().expect("RenderCue should have been published");
@@ -469,7 +478,7 @@ mod tests {
         let mut sub = dispatcher.kernel().block_flows().subscribe("block.render_cue");
 
         let result =
-            dispatcher.dispatch_play(&["--cas".to_string(), hash.to_string()], &caller);
+            dispatcher.dispatch_play(&["--cas".to_string(), hash.to_string()], &caller).await;
         assert!(result.is_ok(), "kj play --cas failed: {result:?}");
 
         let msg = sub.try_recv().expect("RenderCue should have been published");
@@ -500,7 +509,7 @@ mod tests {
         let result = dispatcher.dispatch_play(
             &["--cas".to_string(), "00000000000000000000000000000000".to_string()],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "unknown CAS hash should error: {result:?}");
         assert!(sub.try_recv().is_none(), "no directive published on error");
     }
@@ -519,7 +528,7 @@ mod tests {
         let result = dispatcher.dispatch_play(
             &["/nonexistent/path/to/x.wav".to_string()],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "nonexistent file should error: {result:?}");
         assert!(sub.try_recv().is_none(), "no directive published on error");
     }
@@ -544,7 +553,7 @@ mod tests {
         let result = dispatcher.dispatch_play(
             &[path.to_string_lossy().into_owned()],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "unknown extension should error: {result:?}");
         assert!(sub.try_recv().is_none(), "no directive published on error");
     }
@@ -598,7 +607,7 @@ mod tests {
                 "clips".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(result.is_ok(), "kj play --track failed: {result:?}");
         assert!(
             result.message().contains("kick-808"),
@@ -677,7 +686,7 @@ mod tests {
                 "rimshot dry".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(result.is_ok(), "kj play --track --label failed: {result:?}");
         let crate::kj::KjResult::Ok { data, .. } = result else {
             panic!("expected Ok result");
@@ -709,7 +718,7 @@ mod tests {
                 "clips".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "--cas --track with no --label must error");
         assert!(
             result.message().contains("--label"),
@@ -744,7 +753,7 @@ mod tests {
                 "snare".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(result.is_ok(), "kj play --cas --track --label failed: {result:?}");
         let crate::kj::KjResult::Ok { data, .. } = result else {
             panic!("expected Ok result");
@@ -777,7 +786,7 @@ mod tests {
                 "never-armed".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "an unarmed track must error");
         assert!(
             result.message().contains("not armed"),
@@ -809,7 +818,7 @@ mod tests {
                 "50".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(result.is_ok(), "kj play --track --at failed: {result:?}");
         let crate::kj::KjResult::Ok { data, .. } = result else {
             panic!("expected Ok result");
@@ -846,7 +855,7 @@ mod tests {
                 "5".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "a tick behind the playhead must error");
     }
 
@@ -873,7 +882,7 @@ mod tests {
                 "clips".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "unknown extension should error under --track too");
     }
 
@@ -903,7 +912,7 @@ mod tests {
                     stray[1].to_string(),
                 ],
                 &caller,
-            );
+            ).await;
             assert!(
                 !result.is_ok(),
                 "{} without --track must be rejected, not silently ignored: {result:?}",
@@ -938,7 +947,7 @@ mod tests {
                 "--at=-3".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "negative --at must error");
         let msg = format!("{result:?}");
         assert!(
@@ -972,7 +981,7 @@ mod tests {
                 "clips".to_string(),
             ],
             &caller,
-        );
+        ).await;
         assert!(!result.is_ok(), "an underivable label must error");
         let msg = format!("{result:?}");
         assert!(

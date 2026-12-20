@@ -219,13 +219,7 @@ impl AuthorityGuard {
     pub fn with_kernel_state(
         mut self, state: impl IntoIterator<Item = PathBuf>, served: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
-        let canonical = |path: PathBuf| match path.canonicalize() {
-            Ok(path) => path,
-            Err(_) => match (path.parent(), path.file_name()) {
-                (Some(dir), Some(name)) => dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(name),
-                _ => path,
-            },
-        };
+        let canonical = |path: PathBuf| crate::vfs::config_writes::canonical_or_parent(&path);
         for path in state {
             let path = canonical(path);
             self.active |= path.starts_with(&self.judge.root) || self.judge.root.starts_with(&path);
@@ -243,11 +237,7 @@ impl AuthorityGuard {
     }
 
     fn state_refusal(path: &Path) -> VfsError {
-        VfsError::permission_denied(format!(
-            "{} is the kernel's own state (its databases, keys and stored objects); the VFS does not serve it. \
-             Read and change kernel state with `kj`; a person administers keys with the server CLI",
-            path.display()
-        ))
+        crate::vfs::config_writes::kernel_state_refusal(path)
     }
 
     async fn judge<T: Send + 'static>(

@@ -678,7 +678,7 @@ impl KjDispatcher {
             return boxed(|| self.dispatch_board(&argv[1..], caller)).await;
         }
         if cmd == "cas" {
-            return self.dispatch_cas(&argv[1..], caller);
+            return boxed(|| self.dispatch_cas(&argv[1..], caller)).await;
         }
         if cmd == "db" {
             return self.dispatch_db(&argv[1..], caller);
@@ -705,7 +705,7 @@ impl KjDispatcher {
             return boxed(|| self.dispatch_vfs(&argv[1..], caller)).await;
         }
         if cmd == "play" {
-            return self.dispatch_play(&argv[1..], caller);
+            return boxed(|| self.dispatch_play(&argv[1..], caller)).await;
         }
         if cmd == "rc" {
             return boxed(|| self.dispatch_rc(&argv[1..], caller)).await;
@@ -723,7 +723,7 @@ impl KjDispatcher {
             return boxed(|| self.dispatch_diff(&argv[1..], caller)).await;
         }
         if cmd == "block" {
-            return self.dispatch_block(&argv[1..], caller);
+            return boxed(|| self.dispatch_block(&argv[1..], caller)).await;
         }
         if cmd == "shadow" {
             return boxed(|| self.dispatch_shadow(&argv[1..], caller)).await;
@@ -854,6 +854,34 @@ impl KjDispatcher {
 
     pub(crate) fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
+    }
+
+    /// Refuse a host path a verb writes without the VFS (`--out`): the
+    /// kernel's own state for everyone, a `/config` tree outside the caller's
+    /// reach (`vfs::config_writes::refuse_host_write`).
+    pub(crate) async fn refuse_host_write(&self, caller: &KjCaller, out: &str) -> Result<(), String> {
+        let writes = self.config_writes(caller);
+        crate::vfs::config_writes::refuse_host_write(self.kernel().vfs(), &writes, std::path::Path::new(out))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Refuse a host path a verb reads without the VFS (`kj cas put`): the
+    /// kernel's own state and host-only grant files, for everyone.
+    pub(crate) async fn refuse_host_read(&self, source: &str) -> Result<(), String> {
+        crate::vfs::config_writes::refuse_host_read(self.kernel().vfs(), std::path::Path::new(source))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The caller's `/config` reach (`vfs::config_writes`): the rc lifecycle
+    /// writes every tree; anyone else only within the actor's reach.
+    pub(crate) fn config_writes(&self, caller: &KjCaller) -> crate::vfs::ConfigWrites {
+        if caller.privileged {
+            crate::vfs::ConfigWrites::Open
+        } else {
+            self.kernel_db().lock().config_writes_for(caller.inv.actor_id)
+        }
     }
 
     /// Gate an escalation-relevant `kj` verb on the caller's `KernelDb` loadout
