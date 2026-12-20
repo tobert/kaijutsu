@@ -266,10 +266,11 @@ Verbs that take a host path and bypass the VFS meet the same judgment. `kj
 block cat --out`, `kj block original --out` and `kj cas get --out` refuse a
 `/config` tree outside the caller's reach, judged at the file they land on,
 following links, or at its parent when it does not exist yet. `kj cas put`,
-`kj play` and `kj midi send sysex @<path>` refuse to read the kernel's own
-state or a grant file. `kj db backup` is a person's act: it copies every
-context and grant the kernel keeps, so a character holding `operator` is
-refused.
+`kj play`, `kj midi send sysex @<path>`, `kj audio beats` and `kj audio
+render --soundfont` refuse to read the kernel's own state or a grant file.
+`kj db backup` is a person's act: it copies every context and grant the
+kernel keeps, so a character holding `operator` is refused, and even a
+person's backup does not land in the kernel's own state.
 
 A refusal names the tree, the character and the file:
 `/config/kernel is read-only for kohai; nothing was written. A person grants
@@ -278,7 +279,10 @@ kohai writes under /config in rc/kohai/config-writes.toml on the host.`
 What this does not close: a context holding `exec` runs host programs as the
 kernel's Unix user, which can write any of these files; `kj rc add` lets a
 `house` holder install scripts the rc lifecycle then runs with these writes,
-and a grant covering `/config/rc` does the same. The checks judge a path and
+and a grant covering `/config/rc` does the same. A grant covering
+`/config/kernel` or `mcp.toml` gives host execution to a character that also
+holds `house` and `config-write`, because `kj mcp reload` starts the stdio
+servers `mcp.toml` names. The checks judge a path and
 then write it, so a link or directory changed in between is not seen
 (`docs/issues.md`).
 

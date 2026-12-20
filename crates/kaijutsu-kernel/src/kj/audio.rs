@@ -799,6 +799,19 @@ impl KjDispatcher {
             }
         };
 
+        // A caller-named host path is read without the VFS; the kernel's own
+        // state and grant files are refused (`vfs::config_writes::refuse_host_read`).
+        // The default SoundFont is the kernel's choice, not the caller's.
+        let named = match &parsed.command {
+            AudioCommand::Beats { path } => Some(path.as_str()),
+            AudioCommand::Render { soundfont: Some(font), .. } => Some(font.as_str()),
+            _ => None,
+        };
+        if let Some(path) = named
+            && let Err(e) = self.refuse_host_read(path).await
+        {
+            return KjResult::Err(format!("kj audio: {e}"));
+        }
         match parsed.command {
             AudioCommand::Devices { node } => self.audio_devices(node).await,
             AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds, caller).await,
@@ -894,6 +907,29 @@ impl Classify for AudioCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `kj audio beats <path>` and `kj audio render --soundfont <path>` read
+    /// a caller-named host file; the kernel's own state and grant files are
+    /// refused before anything opens them.
+    ///
+    /// Falsified by dropping the `refuse_host_read` check in `dispatch_audio`.
+    #[tokio::test]
+    async fn audio_host_paths_refuse_the_kernel_state() {
+        use crate::kj::test_helpers::{test_caller, test_dispatcher};
+        let d = test_dispatcher().await;
+        let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
+        let inside = data_dir.join("stolen.wav");
+        std::fs::write(&inside, synth_click_track_wav()).unwrap();
+        let s = |v: &str| v.to_string();
+        let path = inside.to_string_lossy().into_owned();
+        for argv in [
+            vec![s("beats"), path.clone()],
+            vec![s("render"), s("0123456789abcdef0123456789abcdef"), s("--soundfont"), path.clone()],
+        ] {
+            let result = d.dispatch_audio(&argv, &test_caller()).await;
+            assert!(!result.is_ok() && result.message().contains("kernel's own state"), "{argv:?}: {result:?}");
+        }
+    }
 
     #[test]
     fn audio_help_is_inspectable() {

@@ -681,7 +681,7 @@ impl KjDispatcher {
             return boxed(|| self.dispatch_cas(&argv[1..], caller)).await;
         }
         if cmd == "db" {
-            return self.dispatch_db(&argv[1..], caller);
+            return boxed(|| self.dispatch_db(&argv[1..], caller)).await;
         }
         if cmd == "audio" {
             return boxed(|| self.dispatch_audio(&argv[1..], caller)).await;

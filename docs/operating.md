@@ -149,8 +149,9 @@ a link). This includes the person's own key: the mounts see no caller. A
 `/config`. Verbs that take a host path without the VFS refuse the same
 directories, for every caller: `kj block cat --out`, `kj block original
 --out` and `kj cas get --out` will not write there, and `kj cas put`, `kj
-play` and `kj midi send sysex @<path>` will not read there or read a grant
-file. Only a person runs `kj db backup`. Change kernel state with `kj` and
+play`, `kj midi send sysex @<path>`, `kj audio beats` and `kj audio render
+--soundfont` will not read there or read a grant file. Only a person runs
+`kj db backup`, and not into these directories. Change kernel state with `kj` and
 keys with the server CLI above.
 A process holding `exec` runs as the service's Unix user and can still open
 them.

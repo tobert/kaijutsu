@@ -51,7 +51,7 @@ enum DbCommand {
 }
 
 impl KjDispatcher {
-    pub(crate) fn dispatch_db(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_db(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<DbArgs>();
         }
@@ -91,6 +91,13 @@ impl KjDispatcher {
                 }
                 Err(e) => return KjResult::Err(format!("kj db backup: {e}")),
             }
+        }
+        // Not into the kernel's own state, even for a person: no raw-path verb
+        // writes there (`vfs::config_writes::refuse_host_write`).
+        if let DbCommand::Backup { path } = &parsed.command
+            && let Err(e) = self.refuse_host_write(caller, path).await
+        {
+            return KjResult::Err(format!("kj db backup: {e}"));
         }
         match parsed.command {
             DbCommand::Backup { path } => self.db_backup(&path),
@@ -196,7 +203,8 @@ mod tests {
     /// A backup is a person's act: a character past every capability gate,
     /// operator included, is refused and told why, and nothing is written.
     ///
-    /// Falsified by dropping the `is_live_person` check in `dispatch_db`.
+    /// Falsified by dropping the `is_live_person` check in `dispatch_db`, or
+    /// (for the data-dir case) its `refuse_host_write`.
     #[tokio::test]
     async fn db_backup_is_a_persons_act() {
         let d = test_dispatcher().await;
@@ -211,6 +219,13 @@ mod tests {
         let done = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &person()).await;
         assert!(done.is_ok(), "the person's backup: {}", done.message());
         assert!(out.exists());
+        // Not into the kernel's own state, even for the person.
+        let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
+        for inside in [data_dir.join("backup.db"), data_dir.join("cas").join("backup.db")] {
+            let refused = d.dispatch(&[s("db"), s("backup"), inside.to_str().unwrap().to_string()], &person()).await;
+            assert!(!refused.is_ok() && refused.message().contains("kernel's own state"), "{inside:?}: {refused:?}");
+            assert!(!inside.exists(), "{inside:?}");
+        }
     }
 
     // ── kj db / kj db backup help ─────────────────────────────────────

@@ -237,9 +237,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
     component, as `authority.rs` `read_beneath` does for reads.
   - Moving a directory that holds links into a tree is judged as a rename
     of the directory; the links inside it are not inspected.
-  - `kj` verbs judge the actor, not the key: a person's bridge key driving
-    `kj config reset`, `kj cp` or `kj block cat --out` writes `/config` as
-    the person. The RPC `Vfs`, SFTP and the editor over RPC ask the key.
   - `kj backend set --api-key-file` names any host file; the kernel reads
     it as a key and sends it to the backend's URL, and `kj backend show`
     reports whether it is readable. It is gated by `config-write`, not by
