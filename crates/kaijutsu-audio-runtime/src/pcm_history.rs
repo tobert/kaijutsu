@@ -527,6 +527,9 @@ impl PcmHistoryStore {
     }
 
     /// Record the capture side's current inference of cpal's stamp clock.
+    // Nothing records a stamp state since capture reads ALSA's MONOTONIC
+    // stamps; the stamp state itself goes in the next commit.
+    #[allow(dead_code)]
     pub(crate) fn note_stamp_state(&mut self, address: &str, stamp: PcmStampState) {
         if let Some(source) = self.sources.get_mut(address) {
             source.stamp = stamp;

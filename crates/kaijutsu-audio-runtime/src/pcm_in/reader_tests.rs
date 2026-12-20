@@ -55,6 +55,8 @@ struct FakePcm {
     start_results: VecDeque<Result<(), Errno>>,
     resume_results: VecDeque<Result<(), Errno>>,
     resume_always: Option<Errno>,
+    /// A successful resume leaves the stream Prepared, as some drivers do.
+    resume_leaves_prepared: bool,
     on_prepare: Option<Box<dyn FnMut()>>,
     waits: Vec<i32>,
     prepares: u32,
@@ -70,7 +72,7 @@ impl FakePcm {
             stamp_slew_ppm: 0.0, refuse_next: 0,
             wait_errs: VecDeque::new(), status_errs: VecDeque::new(), read_errs: VecDeque::new(),
             prepare_results: VecDeque::new(), start_results: VecDeque::new(),
-            resume_results: VecDeque::new(), resume_always: None, on_prepare: None,
+            resume_results: VecDeque::new(), resume_always: None, resume_leaves_prepared: false, on_prepare: None,
             waits: Vec::new(), prepares: 0, starts: 0, resumes: 0,
         }
     }
@@ -181,7 +183,7 @@ impl CapturePcm for FakePcm {
         }
         self.resume_results.pop_front().unwrap_or(Ok(()))?;
         self.state_override = None;
-        self.trigger = Some(self.clock.get());
+        self.trigger = if self.resume_leaves_prepared { None } else { Some(self.clock.get()) };
         self.consumed = 0;
         Ok(())
     }
@@ -400,6 +402,19 @@ fn a_suspend_resumes_through_eagain_and_counts_no_xrun() {
     assert_eq!((rig.fake.prepares, rig.fake.starts), (0, 1), "no restart when resume works");
     let after = rig.steps(10);
     assert!(frames_of(&after) > 0);
+    assert_eq!((rig.counters.xruns(), rig.counters.suspends()), (0, 1));
+    assert!(rig.counters.estimated_lost_frames() > 0, "the suspend lost frames");
+}
+
+#[test]
+fn a_resume_that_leaves_the_stream_prepared_starts_it() {
+    let mut rig = Rig::new();
+    rig.steps(5);
+    rig.fake.state_override = Some(State::Suspended);
+    rig.fake.resume_leaves_prepared = true;
+    assert_eq!(rig.step(), Step::Recovered);
+    assert_eq!((rig.fake.prepares, rig.fake.starts), (0, 2), "the reader starts a Prepared stream after resume");
+    assert!(frames_of(&rig.steps(10)) > 0, "flow resumes");
     assert_eq!((rig.counters.xruns(), rig.counters.suspends()), (0, 1));
     assert!(rig.counters.estimated_lost_frames() > 0, "the suspend lost frames");
 }

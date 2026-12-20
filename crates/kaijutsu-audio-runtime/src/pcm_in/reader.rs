@@ -10,10 +10,6 @@
 //! the ring and thrown away, never committed. A stream that xruns or suspends
 //! is restarted in place, as one explicit gap in the same generation; a stream
 //! that keeps failing stops with an error and the supervisor reopens it.
-//!
-//! Wired in by the ALSA capture open; until then only tests call it. Remove the
-//! `allow(dead_code)` when the reader lands (commit 5).
-#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,7 +19,6 @@ use alsa::pcm::{Frames, State};
 use kaijutsu_audio::PcmFormat;
 
 use super::alsa_status::{observe, MonotonicNs, ObserveError, Origin, StatusSnapshot, Timebase, TriggerWatch};
-use crate::pcm_history::PcmStampState;
 use crate::pcm_in::{PcmCaptureProducer, SLOT_BYTES};
 
 /// How long one `wait` blocks. The stop flag is read before every wait, so a
@@ -60,7 +55,8 @@ impl Errno {
     pub(crate) const EBADFD: Errno = Errno(libc::EBADFD);
 }
 
-/// What the reader needs of a PCM. The real one wraps `alsa::PCM` (commit 5).
+/// What the reader needs of a PCM. The real one wraps `alsa::PCM`
+/// (`alsa_pcm::AlsaPcm`); tests use a scripted fake.
 pub(crate) trait CapturePcm {
     /// Block up to `timeout_ms`; `Ok(true)` when frames or an error state are
     /// ready, `Ok(false)` on timeout.
@@ -162,6 +158,21 @@ impl ReaderCounters {
     }
 }
 
+/// The reader thread's loop: pump until the reader stops. The caller starts
+/// the stream first. The only sleep is the 1 ms between resume tries.
+pub(crate) fn run<P: CapturePcm>(reader: &mut Reader, pcm: &mut P) -> StopReason {
+    // A clock that cannot be read yields zero, which `observe` refuses as a
+    // stamp ahead of now, so the reader stops loudly rather than guessing.
+    let mut clock = || MonotonicNs::now().unwrap_or(MonotonicNs::ZERO);
+    loop {
+        match reader.pump(pcm, &mut clock) {
+            Step::Stopped(reason) => return reason,
+            Step::Recovering => std::thread::sleep(Duration::from_millis(1)),
+            Step::Idle | Step::Read { .. } | Step::Quarantined { .. } | Step::Recovered => {}
+        }
+    }
+}
+
 /// Fixed facts about the stream, read back after setup.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReaderConfig {
@@ -230,6 +241,7 @@ impl Reader {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn frame_cursor(&self) -> u64 {
         self.frame_cursor
     }
@@ -366,7 +378,6 @@ impl Reader {
                         self.frame_cursor,
                         observed_at,
                         epoch_ns,
-                        PcmStampState::default(),
                         &self.buf[..got * self.frame_bytes],
                     );
                     self.frame_cursor += got as u64;
@@ -470,6 +481,15 @@ impl Reader {
                 self.resuming = None;
                 self.pending_resync = true;
                 self.recovery_attempts = 0;
+                // Some drivers resume into Prepared, not Running. A Prepared
+                // capture stream never wakes `wait`, so the reader would sit
+                // idle forever: start it. A status error is left for the
+                // next pump to report.
+                if matches!(pcm.status(), Ok(StatusSnapshot { state: State::Prepared, .. }))
+                    && let Err(errno) = pcm.start()
+                {
+                    return self.stopped(StopReason::Io { op: "start", errno });
+                }
                 Step::Recovered
             }
             Err(Errno::EAGAIN) if tries + 1 < RESUME_ATTEMPTS => {

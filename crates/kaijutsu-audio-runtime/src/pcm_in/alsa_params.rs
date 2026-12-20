@@ -4,9 +4,6 @@
 //! range) as values rather than live `HwParams`, so they are tested without a
 //! device. The caller applies the result, reads the parameters back, and
 //! passes the software parameters it reads back to `verify_sw_params`.
-//!
-//! Wired in by the ALSA capture open; until then only tests call it.
-#![allow(dead_code)]
 
 use alsa::pcm::{Format, Frames, TstampType};
 

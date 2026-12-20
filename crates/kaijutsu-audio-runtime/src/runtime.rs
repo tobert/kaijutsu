@@ -123,8 +123,9 @@ impl Engine {
                 let policy = crate::device_supervisor::PolicySlot::new();
                 let clock_for_inputs = actor.clock_handle();
                 let input_pcm = worker_pcm.clone();
+                let rt_priority = options.rt_priority;
                 let open_input: crate::device_supervisor::InputOpener = Box::new(move |endpoint, address| {
-                    crate::pcm_in::spawn_music_input(address.to_string(), endpoint.cpal_id(), endpoint.capture_rate(), clock_for_inputs.clone(), input_pcm.clone())
+                    crate::pcm_in::spawn_music_input(address.to_string(), endpoint.alsa_pcm_name(), endpoint.capture_rate(), clock_for_inputs.clone(), input_pcm.clone(), rt_priority)
                         .map(|handle| Box::new(handle) as Box<dyn crate::device_supervisor::InputWorker>)
                 });
                 let supervisor = crate::device_supervisor::DeviceSupervisor::new(

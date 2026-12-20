@@ -942,7 +942,7 @@ mod tests {
             );
             let epoch_ns = 1_700_000_000_000_000_000u64
                 + (frame as u128 * 1_000_000_000 / u128::from(rate)) as u64;
-            assert!(producer.push_block(frame, observed, epoch_ns, crate::pcm_history::PcmStampState::default(), &raw));
+            assert!(producer.push_block(frame, observed, epoch_ns, &raw));
             frame += frames as u64;
             if frame.is_multiple_of(4800) {
                 drainer.drain(&mut consumer, &mut store, observed);

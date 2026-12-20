@@ -10,7 +10,6 @@ use crate::log_gate::test_support::captured_lines;
 
 const ADDRESS: &str = "pcm:health";
 const RATE: u32 = 8_000;
-const AMB: PcmStampState = PcmStampState { clock: PcmStampClock::Ambiguous, unverified: false };
 
 struct Rig {
     producer: PcmCaptureProducer,
@@ -45,7 +44,7 @@ impl Rig {
     fn block_at(&mut self, at: Duration) {
         let bytes: Vec<u8> = (0..160).flat_map(|_| 0.1f32.to_ne_bytes()).collect();
         let when = self.base + at;
-        assert!(self.producer.push_block(self.frames, when, 1_000_000 + at.as_nanos() as u64, AMB, &bytes));
+        assert!(self.producer.push_block(self.frames, when, 1_000_000 + at.as_nanos() as u64, &bytes));
         self.frames += 160;
         self.drainer.drain(&mut self.consumer, &mut self.store, when);
     }
@@ -150,7 +149,7 @@ fn a_run_of_rejected_blocks_logs_one_warning_per_interval() {
     let lines = captured_lines(|| {
         for i in 0..14u64 {
             // The queue holds 16 blocks; drain every few so none overflow.
-            assert!(rig.producer.push_block(i * 160, future, 9, AMB, &bytes));
+            assert!(rig.producer.push_block(i * 160, future, 9, &bytes));
             if i % 4 == 3 {
                 rig.drainer.drain(&mut rig.consumer, &mut rig.store, rig.base + MS(i));
             }

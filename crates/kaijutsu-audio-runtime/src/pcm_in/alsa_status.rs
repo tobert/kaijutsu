@@ -12,10 +12,6 @@
 //!
 //! `observe` is pure: it takes the values from one status call and the
 //! stream's fixed parameters, so it is tested without a device.
-//!
-//! Wired in by the capture reader; until then only tests call it. Remove the
-//! `allow(dead_code)` when the reader lands (commit 5).
-#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 
@@ -51,6 +47,10 @@ pub(crate) const MAX_IN_FLIGHT_NS: u64 = 20_000_000;
 pub(crate) struct MonotonicNs(u64);
 
 impl MonotonicNs {
+    /// The clock's zero: what a missing or negative stamp reads as, so
+    /// `observe` refuses it as "no timestamp".
+    pub(crate) const ZERO: Self = Self(0);
+
     /// A `timespec` from the kernel or `clock_gettime`; `None` if negative
     /// or out of range.
     pub(crate) fn from_timespec(ts: libc::timespec) -> Option<Self> {

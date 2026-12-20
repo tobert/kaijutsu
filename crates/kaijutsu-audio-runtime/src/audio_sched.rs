@@ -227,7 +227,7 @@ pub(crate) struct StreamErrors {
 }
 
 impl StreamErrors {
-    fn new() -> Self { Self { failed: Arc::new(AtomicBool::new(false)), tally: Arc::new(ErrorTally::new()) } }
+    pub(crate) fn new() -> Self { Self { failed: Arc::new(AtomicBool::new(false)), tally: Arc::new(ErrorTally::new()) } }
     fn failed(&self) -> bool { self.failed.load(AtomicOrdering::Acquire) }
 }
 
@@ -275,7 +275,7 @@ pub(crate) fn reopen_delay(attempts: u32) -> Duration {
     REOPEN_MIN.saturating_mul(1u32 << attempts.min(5)).min(REOPEN_MAX)
 }
 
-fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn OutputDevice>, String> {
+pub(crate) fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result<Box<dyn OutputDevice>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
     let (device, rate) = match target {
