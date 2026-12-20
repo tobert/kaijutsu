@@ -83,6 +83,7 @@ mod turn_holds_ask_wire;
 mod unlisted_host_boot;
 mod user_input_identity;
 mod vfs_activity_wire;
+mod skills_wire;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.
 /// With `autotests` off, a file in neither place compiles into nothing and its tests

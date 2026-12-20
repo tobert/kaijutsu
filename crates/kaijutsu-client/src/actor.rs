@@ -295,6 +295,13 @@ enum RpcCommand {
     ListTracks {
         reply: oneshot::Sender<Result<Vec<crate::rpc::TrackInfo>, CallError>>,
     },
+    ListSkills {
+        reply: oneshot::Sender<Result<Vec<crate::rpc::SkillMetadata>, CallError>>,
+    },
+    ReadSkill {
+        name_or_uri: String,
+        reply: oneshot::Sender<Result<String, CallError>>,
+    },
     // ── VFS
     VfsSnapshot {
         path: String,
@@ -740,6 +747,8 @@ impl RpcCommand {
             Self::GetContextId { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ListContexts { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ListTracks { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ListSkills { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ReadSkill { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SubscribeVfsActivity { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::RenameContext { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1038,6 +1047,19 @@ impl ActorHandle {
     #[tracing::instrument(skip(self))]
     pub async fn list_tracks(&self) -> Result<Vec<crate::rpc::TrackInfo>, CallError> {
         self.send(|reply| RpcCommand::ListTracks { reply }).await
+    }
+
+    /// List discoverable skills for the connection's active authorized context.
+    #[tracing::instrument(skip(self))]
+    pub async fn list_skills(&self) -> Result<Vec<crate::rpc::SkillMetadata>, CallError> {
+        self.send(|reply| RpcCommand::ListSkills { reply }).await
+    }
+
+    /// Read one skill by exact slug or canonical `kj://skills/<slug>/SKILL.md`.
+    #[tracing::instrument(skip(self, name_or_uri))]
+    pub async fn read_skill(&self, name_or_uri: &str) -> Result<String, CallError> {
+        let name_or_uri = name_or_uri.to_string();
+        self.send(|reply| RpcCommand::ReadSkill { name_or_uri, reply }).await
     }
 
     /// Recursive VFS snapshot listing (depth/cap clamped kernel-side).
@@ -3619,6 +3641,12 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::ListTracks { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.list_tracks());
+        }
+        RpcCommand::ListSkills { reply } => {
+            dispatch!(kernel, reply, close_tx, k, k.list_skills());
+        }
+        RpcCommand::ReadSkill { name_or_uri, reply } => {
+            dispatch!(kernel, reply, close_tx, k, k.read_skill(&name_or_uri));
         }
         RpcCommand::VfsSnapshot { path, depth, max_entries, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.vfs_snapshot(&path, depth, max_entries));

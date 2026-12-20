@@ -1556,6 +1556,18 @@ struct TrackInfo {
 }
 
 # ============================================================================
+# Skills
+# ============================================================================
+# Metadata for one Markdown skill in the kernel's `/config/skills` catalog.
+# `uri` is the canonical `kj://skills/<slug>/SKILL.md` resource URI.
+
+struct SkillMetadata {
+  name @0 :Text;                  # directory slug (`[a-z0-9-]`), unique
+  description @1 :Text;           # first-line frontmatter description
+  uri @2 :Text;                   # canonical `kj://skills/<slug>/SKILL.md`
+}
+
+# ============================================================================
 # Kernel configuration
 # ============================================================================
 # Kernel identity, mount policy, and timeout defaults.
@@ -2306,7 +2318,7 @@ struct ConsoleAssistStopResult {
 }
 
 interface Kernel {
-  # Next free ordinal: 122. Ordinals are dense and permanent — never
+  # Next free ordinal: 124. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -3044,4 +3056,20 @@ interface Kernel {
 
   consoleAssistStop @121 (consoleCtx :Data, trace :TraceContext)
       -> (result :ConsoleAssistStopResult);
+
+  # ── Kernel Skills ───────────────────────────────────────────────────────
+  # Markdown guides mounted at `/config/skills/<slug>/SKILL.md`. A skill is
+  # data, never a tool. Both calls require the connection's authenticated
+  # principal to hold authority over its joined active context; the catalog
+  # is closed and never accepts filesystem paths.
+
+  # Discoverable skill metadata, sorted by name. Content stays out until
+  # `readSkill`; returns an error when the connection has no authorized active
+  # context or the catalog cannot be read.
+  listSkills @122 (trace :TraceContext) -> (skills :List(SkillMetadata));
+
+  # One skill's Markdown, at most 64 KiB. `nameOrUri` must be an exact slug
+  # from `listSkills` or its canonical `kj://skills/<slug>/SKILL.md`; any other
+  # string is refused.
+  readSkill @123 (nameOrUri :Text, trace :TraceContext) -> (content :Text);
 }

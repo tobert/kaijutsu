@@ -512,6 +512,15 @@ pub struct TrackInfo {
     pub attached: Vec<ContextId>,
 }
 
+/// Metadata for one discoverable Markdown skill in the kernel's skills catalog.
+/// `uri` is the canonical `kj://skills/<slug>/SKILL.md` resource URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMetadata {
+    pub name: String,
+    pub description: String,
+    pub uri: String,
+}
+
 /// A context returned by semantic search (`search_similar`) or neighbor lookup
 /// (`get_neighbors`).
 #[derive(Debug, Clone, PartialEq)]
@@ -655,6 +664,45 @@ impl KernelHandle {
             result.push(parse_track_info(&t)?);
         }
         Ok(result)
+    }
+
+    /// List discoverable skills for the connection's active authorized context.
+    #[tracing::instrument(skip(self), name = "rpc_client.list_skills")]
+    pub async fn list_skills(&self) -> Result<Vec<SkillMetadata>, RpcError> {
+        let mut request = self.kernel.list_skills_request();
+        {
+            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
+            let mut trace = request.get().init_trace();
+            trace.set_traceparent(&traceparent);
+            trace.set_tracestate(&tracestate);
+        }
+        let response = request.send().promise.await?;
+        let skills = response.get()?.get_skills()?;
+
+        let mut result = Vec::with_capacity(skills.len() as usize);
+        for skill in skills.iter() {
+            result.push(SkillMetadata {
+                name: skill.get_name()?.to_string()?,
+                description: skill.get_description()?.to_string()?,
+                uri: skill.get_uri()?.to_string()?,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Read one skill by exact slug or canonical `kj://skills/<slug>/SKILL.md`.
+    #[tracing::instrument(skip(self, name_or_uri), name = "rpc_client.read_skill")]
+    pub async fn read_skill(&self, name_or_uri: &str) -> Result<String, RpcError> {
+        let mut request = self.kernel.read_skill_request();
+        request.get().set_name_or_uri(name_or_uri);
+        {
+            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
+            let mut trace = request.get().init_trace();
+            trace.set_traceparent(&traceparent);
+            trace.set_tracestate(&tracestate);
+        }
+        let response = request.send().promise.await?;
+        Ok(response.get()?.get_content()?.to_string()?)
     }
 
     /// Semantic search: find contexts similar to a free-text query.

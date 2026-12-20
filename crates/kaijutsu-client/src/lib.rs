@@ -46,7 +46,7 @@ pub use rpc::{
     EditorKeysReply, EditorState, EditorYank, FileAttr, HistoryEntry, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
     McpResource, MountSpec, PeerInfo, PresetInfo,
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
-    RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext,
+    RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext, SkillMetadata,
     SnapshotNode, SnapshotResult, StagedDriftInfo, SubmitResult, ToolSchema, TrackInfo,
     VersionSnapshot, VfsActivityEntry, VfsFileType,
 };
