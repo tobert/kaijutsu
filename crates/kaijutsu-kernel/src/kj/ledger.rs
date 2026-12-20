@@ -3286,6 +3286,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ledger_show_compact_preserves_captured_stdin() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let stdin = "first input line\nsecond input line\n";
+        let spec = crate::kj::shell_gate::build_shell_gate_spec_with_stdin(
+            "cat", Some(stdin.to_string()),
+        ).unwrap();
+        let id = gate_once(&d, &c, spec).await.ask.expect("ask").request_id;
+
+        let full = d.dispatch(&[s("ledger"), s("show"), s(&id)], &c).await;
+        assert!(full.is_ok(), "{full:?}");
+        assert!(full.message().contains(stdin), "{}", full.message());
+
+        let compact = d.dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id)], &c).await;
+        assert!(compact.is_ok(), "{compact:?}");
+        assert!(compact.message().contains(stdin), "captured stdin missing from compact show:\n{}", compact.message());
+    }
+
+    #[tokio::test]
     async fn ledger_show_compact_multi_id_and_partial_failure() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
