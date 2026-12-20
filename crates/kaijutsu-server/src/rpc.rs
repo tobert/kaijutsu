@@ -3787,8 +3787,11 @@ impl kernel::Server for KernelImpl {
         } else {
             Some(pry!(PrincipalId::try_from_slice(to).ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))))
         };
-        let principal = self.connection.borrow().principal;
-        let mut outcome = kaijutsu_kernel::kj::ledger::escalate_ask(&self.kernel.kernel, principal, &request_id, to);
+        let (principal, user_key) = {
+            let conn = self.connection.borrow();
+            (conn.principal, crate::console_assist_wire::Reader::of(&conn).is_user_key())
+        };
+        let mut outcome = kaijutsu_kernel::kj::ledger::escalate_ask(&self.kernel.kernel, principal, &request_id, to, user_key);
         if let Ok(answered) = &mut outcome {
             crate::console_assist_wire::Reader::of(&self.connection.borrow())
                 .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut answered.summary));

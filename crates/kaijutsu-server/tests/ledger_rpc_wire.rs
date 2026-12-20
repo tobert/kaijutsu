@@ -44,6 +44,8 @@ struct Rig {
     coder: PrincipalId,
     lead: PrincipalId,
     amy_kj: KernelHandle,
+    /// Amy's other key, an agent key: the same principal, not a `user` key.
+    amy_agent_kj: KernelHandle,
     coder_kj: KernelHandle,
     lead_kj: KernelHandle,
     work: ContextId,
@@ -64,7 +66,7 @@ impl Rig {
             .unwrap().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
-        let keys: Vec<PrivateKey> = (0..3)
+        let keys: Vec<PrivateKey> = (0..4)
             .map(|_| PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()).collect();
         let auth = AuthDb::open(&auth_path).unwrap();
         // Amy is the person: her key is a user key, which runs `kj` in her console.
@@ -72,6 +74,7 @@ impl Rig {
         auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
         auth.add_key(coder, keys[1].public_key(), Some("coder")).unwrap();
         auth.add_key(lead, keys[2].public_key(), Some("lead")).unwrap();
+        auth.add_key(amy, keys[3].public_key(), Some("amy-agent")).unwrap();
         drop(auth);
         config.auth_db_path = Some(auth_path);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -84,7 +87,9 @@ impl Rig {
         let amy_client = connect(addr, keys[0].clone(), "amy").await;
         let coder_client = connect(addr, keys[1].clone(), "coder").await;
         let lead_client = connect(addr, keys[2].clone(), "lead").await;
+        let amy_agent_client = connect(addr, keys[3].clone(), "amy-agent").await;
         let (amy_kj, _) = amy_client.bind_kernel().await.unwrap();
+        let (amy_agent_kj, _) = amy_agent_client.bind_kernel().await.unwrap();
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
         let (lead_kj, _) = lead_client.bind_kernel().await.unwrap();
         let parent = kaijutsu_client::choose_parent(None, &amy_kj.list_contexts().await.unwrap()).unwrap();
@@ -101,8 +106,8 @@ impl Rig {
         });
         coder_kj.join_context(work, "ledger-rpc-work").await.unwrap();
         Rig {
-            kernel, db_path, amy, coder, lead, amy_kj, coder_kj, lead_kj, work,
-            _clients: vec![amy_client, coder_client, lead_client],
+            kernel, db_path, amy, coder, lead, amy_kj, amy_agent_kj, coder_kj, lead_kj, work,
+            _clients: vec![amy_client, coder_client, lead_client, amy_agent_client],
         }
     }
 
@@ -292,5 +297,40 @@ fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
             assert!(tokio::time::Instant::now() < deadline, "the allow never released the drift");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    });
+}
+
+/// Naming the next reviewer of a held drift with `--to` is the person's
+/// own act, as releasing it is: the lineage root's agent key cannot do it,
+/// and its `user` key can. Climbing without `--to` stays open to the agent.
+#[test]
+fn naming_the_reviewer_of_a_held_drift_needs_the_user_key() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let rootbot = PrincipalId::new();
+        add_character(&rig.kernel, rootbot, "rootbot");
+        let console = common::create_context_with_rc_dir(&rig.amy_kj, "console", "banto").await.unwrap();
+        rig.kernel.kernel_db.lock().assign_test_review_recasting(console, Some(rootbot), None).unwrap();
+        rig.kernel.kernel_db.lock().set_character_console_ctx(rig.amy, Some(console)).unwrap();
+        let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "kohai").await.unwrap();
+        rig.kernel.kernel_db.lock().assign_test_review_recasting(source, Some(rig.coder), None).unwrap();
+        let argv: Vec<String> = ["drift", "push", "console", "held text"].map(String::from).to_vec();
+        let pushed = rig.coder_kj.execute_kj_quiet(source, &argv).await.unwrap();
+        assert_eq!(pushed.exit_code, 0, "{pushed:?}");
+        let listing = rig.amy_kj.list_asks(&AskFilter::default()).await.unwrap();
+        let card = listing.asks.iter().find(|a| a.origin == AskOrigin::Drift).expect("a drift ask").clone();
+        let reviewer = |kj: &KernelHandle| { let id = card.request_id.clone(); let kj = kj.clone(); async move {
+            kj.get_ask(&id).await.unwrap().unwrap().summary.reviewer.map(|p| p.id)
+        }};
+        let before = reviewer(&rig.amy_kj).await;
+
+        let refused = rig.amy_agent_kj.escalate_ask(&card.request_id, Some(rig.lead)).await.unwrap()
+            .expect_err("an agent key cannot name a held drift's reviewer");
+        assert_eq!(refused.kind, AskAnswerFailureKind::NotFound, "{refused:?}");
+        assert_eq!(reviewer(&rig.amy_kj).await, before, "the refused reassignment moved nothing");
+
+        let moved = rig.amy_kj.escalate_ask(&card.request_id, Some(rig.lead)).await.unwrap()
+            .expect("the person's user key names the reviewer");
+        assert_eq!(moved.summary.reviewer.as_ref().map(|p| p.id), Some(rig.lead));
     });
 }

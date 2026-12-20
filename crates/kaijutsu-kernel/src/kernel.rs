@@ -1333,6 +1333,30 @@ impl Kernel {
     pub fn conceal_ask_body(
         &self, ask: &mut kaijutsu_types::AskSummary, as_: &crate::runtime::console_assist::ReadAs,
     ) {
+        if ask.origin == kaijutsu_types::AskOrigin::Refusal {
+            // A refusal ask opened before private contexts stopped opening
+            // them names the context, its internal performer and its owner.
+            let private = match ask.context_id {
+                Some(context) => self.kernel_db().lock().console_private_owner(context),
+                None => Ok(None),
+            };
+            let withheld = match (private, as_) {
+                (Ok(None), _) => false,
+                (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
+                // A database error withholds, as `may_read_context` refuses.
+                _ => true,
+            };
+            if withheld {
+                ask.context_id = None;
+                ask.description = crate::runtime::console_assist::HELD_PLACEHOLDER.to_string();
+                ask.statements.clear();
+                ask.requester = None;
+                ask.performer = None;
+                ask.reviewer = None;
+                ask.lineage_root = None;
+            }
+            return;
+        }
         if ask.origin != kaijutsu_types::AskOrigin::Drift {
             return;
         }
