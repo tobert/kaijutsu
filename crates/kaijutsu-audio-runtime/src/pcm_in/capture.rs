@@ -483,6 +483,24 @@ mod tests {
     }
 
     #[test]
+    fn inventory_carries_the_warm_up_state_and_skipped_frames() {
+        let store = Arc::new(Mutex::new(PcmHistoryStore::default()));
+        let mut handle = spawn_capture(
+            ADDRESS.into(), "fake".into(), KernelClockHandle::new(), store.clone(), 0,
+            opener(ThreadFake::new(Arc::new(AtomicBool::new(false)))),
+        )
+        .unwrap();
+        assert_eq!(settle(&mut handle, Duration::from_secs(3)), OpenState::Open);
+        let status = || store.lock().unwrap().inventory(Instant::now()).remove(0);
+        wait_until("skipped frames to reach the inventory", || status().warmup_skipped_frames > 0);
+        assert!(status().warming || status().warmup_skipped_frames > 0);
+        // A nominal-rate stream settles after the 200 ms span plus the run.
+        wait_until("warm-up to finish", || !status().warming);
+        assert!(status().warmup_skipped_frames > 0, "the skipped frames stay reported");
+        handle.shutdown();
+    }
+
+    #[test]
     fn a_reader_without_rt_priority_says_so_once_at_open() {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));

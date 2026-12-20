@@ -97,6 +97,8 @@ struct Timing {
     htstamp: u64,
     avail: i64,
     delay: i64,
+    /// The stream's trigger stamp: it changes at every prepare/start.
+    trigger: u64,
 }
 
 impl Probe {
@@ -129,7 +131,7 @@ impl CapturePcm for Probe {
         let status = self.inner.status()?;
         let post = MonotonicNs::now().unwrap().as_nanos();
         if self.timings.len() < self.timings.capacity() {
-            self.timings.push(Timing { wake: self.wake_ns, pre, post, now: 0, htstamp: status.htstamp.as_nanos(), avail: status.avail, delay: status.delay });
+            self.timings.push(Timing { wake: self.wake_ns, pre, post, now: 0, htstamp: status.htstamp.as_nanos(), avail: status.avail, delay: status.delay, trigger: status.trigger.as_nanos() });
         }
         let now_mono = MonotonicNs::now().unwrap();
         let now = now_mono.as_nanos() as i64;
@@ -253,6 +255,8 @@ impl Live {
                 _ => {}
             }
             self.drainer.drain(&mut self.consumer, &mut self.store, Instant::now());
+            // The owner thread does this in production.
+            self.store.note_warmup(ADDRESS, self.counters.warming(), self.counters.warmup_skipped_frames());
         }
     }
 
@@ -295,17 +299,28 @@ impl Live {
     /// and the rate over the window against 48 kHz. The first 4 s only.
     fn rate_series(&self) {
         let rate = f64::from(native_rate());
-        let t0 = self.pcm.timings.first().map_or(0, |t| t.pre);
-        let (mut frames, mut first): (f64, Option<(f64, f64)>) = (0.0, None);
+        println!("rate series, one block per start of the stream (a restart after an xrun is a new one):");
+        println!("  window_start_ms statuses mean_avail window_ppm ahead_ms (cumulative)");
+        let mut segment_trigger = None;
+        let (mut t0, mut frames, mut first): (u64, f64, Option<(f64, f64)>) = (0, 0.0, None);
         let mut window = (0u64, 0usize, 0i64, (0.0f64, 0.0f64));
-        println!("rate series: window_start_ms statuses mean_avail window_ppm ahead_ms (cumulative)");
+        let mut skipping = false;
         for t in &self.pcm.timings {
+            if segment_trigger != Some(t.trigger) {
+                segment_trigger = Some(t.trigger);
+                (t0, frames, first, window, skipping) = (t.pre, 0.0, None, (0, 0, 0, (0.0, 0.0)), false);
+                println!("  -- stream start #{} (trigger {})", self.series_index(t.trigger), t.trigger);
+            }
             let capture = t.htstamp as f64 - t.delay as f64 * 1e9 / rate;
             let (c0, f0) = *first.get_or_insert((capture, frames));
             let ahead = (frames - f0) / rate * 1e3 - (capture - c0) / 1e6;
             let ms = (t.pre - t0) / 1_000_000;
             if ms >= 4_000 {
-                break;
+                skipping = true;
+            }
+            if skipping {
+                frames += t.avail as f64;
+                continue;
             }
             if ms / 100 != window.0 && window.1 > 0 {
                 let (n, sum, (cf, cc)) = (window.1, window.2, window.3);
@@ -321,6 +336,20 @@ impl Live {
             window.2 += t.avail;
             frames += t.avail as f64;
         }
+    }
+
+    /// 1-based position of `trigger` among the distinct trigger stamps seen.
+    fn series_index(&self, trigger: u64) -> usize {
+        let mut seen: Vec<u64> = Vec::new();
+        for t in &self.pcm.timings {
+            if seen.last() != Some(&t.trigger) {
+                seen.push(t.trigger);
+            }
+            if t.trigger == trigger {
+                break;
+            }
+        }
+        seen.len()
     }
 
     fn status(&mut self) -> crate::pcm_history::PcmSourceStatus {
@@ -350,6 +379,8 @@ fn hardware_open_and_read_for_ten_seconds() {
     // htstamp may sit up to 1 ms ahead of `now`, which is observe's allowance.
     assert!(min >= -1_000_000 && max <= 5_000_000, "every status needs -1 ms <= now - htstamp <= 5 ms, saw {min}..{max} ns");
     assert!(!status.warming && live.counters.warmups() == 1, "one warm-up, finished");
+    assert_eq!(status.warmup_skipped_frames, live.counters.warmup_skipped_frames(), "inventory carries the skipped frames");
+    assert!(status.warmup_skipped_frames > 0);
     assert!(live.counters.warmup_last_ns() < 1_500_000_000, "settled well inside the timeout");
     assert_eq!(status.gaps, 0, "no gap after warm-up");
     assert_eq!((live.counters.xruns(), live.counters.refused_blocks()), (0, 0));

@@ -3,7 +3,8 @@
 //! `Reader::pump` is the whole production loop body, written against the
 //! `CapturePcm` trait so tests drive it in synthetic time with a scripted fake
 //! and no device. It runs on the RT reader thread, so it allocates nothing
-//! (the read buffer is preallocated), takes no lock, and does not log: errors
+//! in the loop (the read buffer and warm-up samples are preallocated at
+//! construction), takes no lock, and does not log: errors
 //! and counters go into atomics the owner thread reads.
 //!
 //! Each status read is judged by `observe`. A block it refuses is read out of
@@ -605,6 +606,9 @@ impl Reader {
         while remaining > 0 {
             let want = remaining.min(self.frames_per_slot) as usize;
             match pcm.read(&mut self.buf[..want * self.frame_bytes]) {
+                // A read error here is dropped on purpose: the frames are
+                // already refused, and the next status reports the stream's
+                // real state (xrun, suspend, disconnect).
                 Ok(0) | Err(_) => break,
                 Ok(got) => {
                     let got = got.min(want) as u64;
