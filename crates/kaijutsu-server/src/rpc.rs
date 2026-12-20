@@ -24,6 +24,7 @@ use capnp_rpc::pry;
 
 use crate::kaijutsu_capnp::*;
 use kaijutsu_kernel::runtime::shell_state::context_cwd;
+use kaijutsu_kernel::mcp::CallContext;
 
 use kaijutsu_types::{BlockKind, ContentType, Role, Status, TaskStatus};
 #[cfg(test)]
@@ -4691,6 +4692,88 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
+    // --- Kernel Skills ---
+
+    /// Discoverable Markdown skills for the connection's authorized active
+    /// context. Content stays out; `read_skill` hands it over on request.
+    fn list_skills(
+        self: Rc<Self>,
+        params: kernel::ListSkillsParams,
+        mut results: kernel::ListSkillsResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let span = extract_rpc_trace(p.get_trace(), "list_skills");
+        let call = match {
+            let conn = self.connection.borrow();
+            skill_call_context(&self.kernel, &conn)
+        } {
+            Ok(call) => call,
+            Err(e) => return Promise::err(e),
+        };
+        let kernel = self.kernel.kernel.clone();
+        Promise::from_future(
+            async move {
+                let skills = kernel
+                    .list_skills(&call)
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("list_skills: {e}")))?;
+                let mut list = results.get().init_skills(skills.len() as u32);
+                for (i, skill) in skills.iter().enumerate() {
+                    let mut b = list.reborrow().get(i as u32);
+                    b.set_name(&skill.name);
+                    b.set_description(&skill.description);
+                    b.set_uri(&skill.uri);
+                }
+                Ok(())
+            }
+            .instrument(span),
+        )
+    }
+
+    /// Read one skill's Markdown by exact slug or canonical
+    /// `kj://skills/<slug>/SKILL.md` URI; at most 64 KiB.
+    fn read_skill(
+        self: Rc<Self>,
+        params: kernel::ReadSkillParams,
+        mut results: kernel::ReadSkillResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let span = extract_rpc_trace(p.get_trace(), "read_skill");
+        let name_or_uri = pry!(pry!(p.get_name_or_uri()).to_str()).to_owned();
+        if name_or_uri.is_empty() || name_or_uri.len() > SKILL_KEY_MAX {
+            return Promise::err(capnp::Error::failed(
+                "read_skill: nameOrUri must be an exact skill name or canonical \
+                 kj://skills/<slug>/SKILL.md URI"
+                    .into(),
+            ));
+        }
+        let call = match {
+            let conn = self.connection.borrow();
+            skill_call_context(&self.kernel, &conn)
+        } {
+            Ok(call) => call,
+            Err(e) => return Promise::err(e),
+        };
+        let kernel = self.kernel.kernel.clone();
+        Promise::from_future(
+            async move {
+                let content = kernel
+                    .read_skill(&call, &name_or_uri)
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("read_skill: {e}")))?;
+                if content.len() > SKILL_CONTENT_MAX {
+                    return Err(capnp::Error::failed(format!(
+                        "read_skill: skill exceeds {} KiB",
+                        SKILL_CONTENT_MAX / 1024
+                    )));
+                }
+                results.get().set_content(&content);
+                Ok(())
+            }
+            .instrument(span),
+        )
+    }
+
     // --- Timeline Navigation ---
 
     fn cherry_pick_block(
@@ -7056,6 +7139,78 @@ fn require_context_exists(
         Ok(None) => Err(capnp::Error::failed("context not found".into())),
         Err(e) => Err(capnp::Error::failed(format!("failed to read context: {}", e))),
     }
+}
+
+/// Most bytes of skill Markdown one `readSkill` reply may carry.
+const SKILL_CONTENT_MAX: usize = 64 * 1024;
+/// Bound on `nameOrUri`: a slug is at most 64 bytes and its canonical URI is
+/// about 88, so this refuses oversized input before any catalog scan.
+const SKILL_KEY_MAX: usize = 1024;
+
+/// Build the call context for a skills RPC strictly from this connection's
+/// authenticated principal and joined active context. Existence alone is not
+/// authority: the principal must perform the context or be the live root of
+/// its lineage, matching the `kj` context-authority rule. Every read failure
+/// or missing live root refuses.
+fn skill_call_context(
+    kernel: &SharedKernelState,
+    connection: &ConnectionState,
+) -> Result<CallContext, capnp::Error> {
+    let principal = connection.principal;
+    if principal == PrincipalId::system() {
+        return Err(capnp::Error::failed(
+            "skills require an authenticated principal".into(),
+        ));
+    }
+    let context_id = connection.require_context()?;
+    let reader = crate::console_assist_wire::Reader::of(connection);
+    reader.may_read(&kernel.kernel, context_id)
+        .map_err(|_| capnp::Error::failed(kaijutsu_kernel::BlockStoreError::DocumentNotFound(context_id).to_string()))?;
+    let user_key = reader.is_user_key();
+    if !kernel.documents.contains(context_id) {
+        return Err(capnp::Error::failed(format!(
+            "skills require an active context: {} is not materialized",
+            context_id.short()
+        )));
+    }
+    let authorized = {
+        let db = kernel.kernel_db.lock();
+        let row = db
+            .get_context(context_id)
+            .map_err(|e| {
+                capnp::Error::failed(format!("skills: context authority unavailable: {e}"))
+            })?
+            .ok_or_else(|| capnp::Error::failed("skills: context not found".into()))?;
+        if row.is_archived() {
+            return Err(capnp::Error::failed(format!(
+                "skills: context {} is archived",
+                context_id.short()
+            )));
+        }
+        if row.performer == Some(principal) {
+            true
+        } else if !user_key {
+            false
+        } else {
+            db.live_lineage_root(context_id)
+                .map_err(|e| {
+                    capnp::Error::failed(format!("skills: context authority unavailable: {e}"))
+                })?
+                == Some(principal)
+        }
+    };
+    if !authorized {
+        return Err(capnp::Error::failed(format!(
+            "skills: context {} is not one this principal performs or owns",
+            context_id.short()
+        )));
+    }
+    Ok(CallContext::new(
+        principal,
+        context_id,
+        connection.session_id,
+        kernel.id,
+    ))
 }
 
 /// Apply a runtime context switch to this connection's session binding.
