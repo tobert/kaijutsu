@@ -56,6 +56,7 @@ pub mod runtime;
 pub mod secret_source;
 pub mod seed_presets;
 pub mod seed_scripts;
+pub mod seed_skills;
 pub mod skills;
 #[cfg(test)]
 pub(crate) mod test_logs;

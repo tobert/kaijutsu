@@ -2,7 +2,8 @@
 //! for `/config/*`, `/run/*`, `/v/*`, and `/r`.
 
 /// Parent of configuration trees (no backend of its own; `/config/rc`,
-/// `/config/kernel`, `/config/client`, `/config/midi` are siblings).
+/// `/config/kernel`, `/config/client`, `/config/midi`, `/config/skills` are
+/// siblings).
 pub const CONFIG_NAMESPACE_ROOT: &str = "/config";
 
 /// Root of the rc lifecycle-script tree (`/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`).
@@ -20,8 +21,11 @@ pub const CLIENT_ROOT: &str = "/config/client";
 /// Root of the MIDI device profile tree (`/config/midi/devices/<name>`).
 pub const MIDI_ROOT: &str = "/config/midi";
 
+/// Root of the Markdown skill catalog tree (`/config/skills/<slug>/SKILL.md`).
+pub const SKILLS_ROOT: &str = "/config/skills";
+
 /// All configuration trees in mount-declaration order.
-pub const CONFIG_TREES: [&str; 4] = [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT];
+pub const CONFIG_TREES: [&str; 5] = [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT, SKILLS_ROOT];
 
 /// Single path component naming a config tree (`/config/rc` → `rc`), or `None`.
 pub fn config_tree_name(tree_root: &str) -> Option<&'static str> {
@@ -162,10 +166,15 @@ pub fn is_midi_path(path: &str) -> bool {
     is_or_under(path, MIDI_ROOT)
 }
 
-/// True if `path` is under one of the four `/config/*` `LocalBackend` trees
+/// True if `path` is under the Markdown skill catalog tree (`/config/skills`).
+pub fn is_skills_path(path: &str) -> bool {
+    is_or_under(path, SKILLS_ROOT)
+}
+
+/// True if `path` is under one of the five `/config/*` `LocalBackend` trees
 /// (which carry a `FileDocumentCache` shadow that writers must invalidate).
 pub fn is_config_doc_root(path: &str) -> bool {
-    is_rc_path(path) || is_config_path(path) || is_client_path(path) || is_midi_path(path)
+    is_rc_path(path) || is_config_path(path) || is_client_path(path) || is_midi_path(path) || is_skills_path(path)
 }
 
 /// True if `path` is under `/run/midi` (ephemeral; disjoint from [`is_midi_path`]).
@@ -272,11 +281,15 @@ mod tests {
         assert!(is_midi_path("/config/midi/devices/minibrute"));
         assert!(!is_midi_path("/config/midifoo"));
 
-        // The four are SIBLINGS, never nested: a root that contained the
+        assert!(is_skills_path("/config/skills"));
+        assert!(is_skills_path("/config/skills/review-by-counterexample/SKILL.md"));
+        assert!(!is_skills_path("/config/skillsfoo"));
+
+        // The five are SIBLINGS, never nested: a root that contained the
         // others would make every predicate below it true. This is why the
         // kernel-global tree is `/config/kernel` and not `/config` itself.
-        for path in [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT] {
-            let others = [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT]
+        for path in [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT, SKILLS_ROOT] {
+            let others = [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT, SKILLS_ROOT]
                 .into_iter()
                 .filter(|r| *r != path)
                 .filter(|r| is_or_under(path, r))
@@ -313,18 +326,28 @@ mod tests {
         assert!(!is_midi_path(CLIENT_ROOT));
         assert!(!is_rc_path(MIDI_ROOT));
         assert!(!is_config_path(MIDI_ROOT));
+
+        assert!(!is_skills_path(RC_ROOT));
+        assert!(!is_skills_path(CONFIG_ROOT));
+        assert!(!is_skills_path(CLIENT_ROOT));
+        assert!(!is_skills_path(MIDI_ROOT));
+        assert!(!is_rc_path(SKILLS_ROOT));
+        assert!(!is_config_path(SKILLS_ROOT));
+        assert!(!is_client_path(SKILLS_ROOT));
+        assert!(!is_midi_path(SKILLS_ROOT));
     }
 
-    /// `is_config_doc_root` enumerates the four `/config/*` trees with `FileDocumentCache` shadows.
+    /// `is_config_doc_root` enumerates the five `/config/*` trees with `FileDocumentCache` shadows.
     #[test]
-    fn is_config_doc_root_covers_exactly_the_four_config_trees() {
-        for root in [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT] {
+    fn is_config_doc_root_covers_exactly_the_five_config_trees() {
+        for root in [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT, SKILLS_ROOT] {
             assert!(is_config_doc_root(root), "{root} must be a config root");
         }
         assert!(is_config_doc_root("/config/rc/coder/create/S00.kai"));
         assert!(is_config_doc_root("/config/kernel/theme.toml"));
         assert!(is_config_doc_root("/config/client/default/metronome.toml"));
         assert!(is_config_doc_root("/config/midi/devices/minibrute"));
+        assert!(is_config_doc_root("/config/skills/review-by-counterexample/SKILL.md"));
         // The namespace parent has no backend and is not itself a root.
         assert!(!is_config_doc_root(CONFIG_NAMESPACE_ROOT));
         assert!(!is_config_doc_root("/etc"));

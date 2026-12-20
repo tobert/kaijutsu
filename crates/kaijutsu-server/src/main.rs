@@ -36,6 +36,8 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server pair-qr --host 100.64.0.10 --as console\n    \
         kaijutsu-server rc reseed                                    install anything missing\n    \
         kaijutsu-server rc reseed --diff                             show installed vs shipped, write nothing\n    \
+        kaijutsu-server skills reseed                                install missing skill Markdown\n    \
+        kaijutsu-server skills reseed --diff                         show installed skills vs shipped, write nothing\n    \
         kaijutsu-server kj -- character create bob --root\n    \
         kaijutsu-server kj --as amy -- context create banto\n\n\
         DATABASES:\n    \
@@ -63,7 +65,7 @@ struct Cli {
 }
 
 /// Flags every subcommand accepts, but only the serving default, `rc reseed`,
-/// `kj`, and `bootstrap` actually read: where the `/config` trees and read-write
+/// `skills reseed`, `kj`, and `bootstrap` actually read: where the `/config` trees and read-write
 /// workspaces come from, and the port the serving default binds. May appear
 /// before or after a subcommand name. The direct-database commands (`init`,
 /// `add-key`, `list-keys`, `list-characters`, `migrate-keyring`) always read
@@ -279,6 +281,11 @@ enum Command {
         #[command(subcommand)]
         command: RcCommand,
     },
+    /// Markdown skills under /config/skills. No running kernel needed.
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
     /// Run one kj verb against a stopped kernel: boots the same kernel the
     /// service boots, minus serving, dispatches the verb as the named root
     /// character, prints the result, settles the kernel, and exits. A verb
@@ -315,6 +322,31 @@ enum RcCommand {
         #[arg(long)]
         diff: bool,
         /// Seed this directory instead of the /config/rc tree the path
+        /// flags would otherwise resolve.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsCommand {
+    /// Install the embedded skill Markdown into the skills tree. Installs
+    /// anything absent, and names files that differ from their default,
+    /// leaving them alone. --force overwrites them. A path with a
+    /// <path>.keep file beside it is left as it is, present, edited, or
+    /// absent, even with --force. --diff only reads: it prints how the
+    /// installed tree differs from the embedded defaults and changes nothing.
+    Reseed {
+        /// Also overwrite files that differ from their embedded default.
+        /// Never follows a symlink out of the skills tree.
+        #[arg(long, short = 'f', conflicts_with = "diff")]
+        force: bool,
+        /// Print how the installed skills tree differs from the embedded
+        /// defaults (installed is the old side, shipped the new) and write
+        /// nothing. Cannot be combined with --force.
+        #[arg(long)]
+        diff: bool,
+        /// Seed this directory instead of the /config/skills tree the path
         /// flags would otherwise resolve.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
@@ -473,6 +505,12 @@ async fn async_main() -> ExitCode {
                 return cmd_rc_diff(dir, config_root, &mount);
             }
             cmd_rc_reseed(force, dir, config_root, &mount)
+        }
+        Some(Command::Skills { command: SkillsCommand::Reseed { force, diff, dir } }) => {
+            if diff {
+                return cmd_skills_diff(dir, config_root, &mount);
+            }
+            cmd_skills_reseed(force, dir, config_root, &mount)
         }
         Some(Command::Kj(args)) => cmd_kj(args, config_root, &mount, rw_mount).await,
     }
@@ -761,6 +799,152 @@ fn cmd_rc_reseed(
         }
         Err(e) => {
             eprintln!("rc reseed into {} failed: {e}", root.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Print how the installed skills tree differs from the embedded defaults.
+/// Resolving the root only reads `mounts.toml`; nothing is created.
+fn cmd_skills_diff(dir: Option<PathBuf>, config_root: Option<PathBuf>, mount: &[String]) -> ExitCode {
+    let root = match dir {
+        Some(dir) => dir,
+        None => match into_mounts(config_root, mount) {
+            Ok(mounts) => mounts.host_dir(kaijutsu_types::paths::SKILLS_ROOT),
+            Err(e) => {
+                eprintln!("config mounts: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    match kaijutsu_kernel::seed_skills::diff_skills_tree(&root) {
+        Ok(r) => {
+            print!("{}", render_skills_diff(&root, &r));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("skills reseed --diff of {} failed: {e}", root.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render_skills_diff(
+    root: &std::path::Path,
+    r: &kaijutsu_kernel::seed_skills::SkillsDiffReport,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "skills diff: installed {} against shipped defaults (installed is the old side)", root.display());
+    if !r.root_exists {
+        let _ = writeln!(
+            out,
+            "the skills root does not exist; all {} shipped path(s) are missing, and a plain `skills reseed` would install them",
+            r.missing.len()
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "A two-way diff does not show which side changed. Nothing is merged and nothing was written.\n"
+    );
+    let _ = writeln!(
+        out,
+        "summary: {} missing, {} absent on purpose, {} differ, {} kept differ, {} type change(s), {} local-only, {} unchanged",
+        r.missing.len(), r.absent_kept.len(), r.differs.len(), r.kept_differs.len(),
+        r.type_changes.len(), r.local_only.len(), r.unchanged
+    );
+    let files = |out: &mut String, title: &str, list: &[kaijutsu_kernel::seed_skills::SkillsDiffFile]| {
+        if list.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "\n== {title} ({}) ==", list.len());
+        for f in list {
+            let _ = writeln!(out, "\n# {}", f.path);
+            let _ = write!(out, "{}", f.diff);
+        }
+    };
+    let names = |out: &mut String, title: &str, list: &[String]| {
+        if list.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "\n== {title} ({}) ==", list.len());
+        for p in list {
+            let _ = writeln!(out, "  {p}");
+        }
+    };
+    files(&mut out, "shipped, missing from the install", &r.missing);
+    names(&mut out, "intentionally absent (.keep beside it; informational)", &r.absent_kept);
+    files(&mut out, "differs", &r.differs);
+    files(&mut out, "kept divergence (.keep beside it; informational, kept on purpose)", &r.kept_differs);
+    if !r.type_changes.is_empty() {
+        let _ = writeln!(out, "\n== type or symlink changes ({}) ==", r.type_changes.len());
+        for t in &r.type_changes {
+            let kept = if t.kept { " [.keep present]" } else { "" };
+            let _ = writeln!(out, "  {}{kept}\n    shipped:   {}\n    installed: {}", t.path, t.shipped, t.installed);
+        }
+    }
+    names(&mut out, "local-only (retained; reseed never touches these)", &r.local_only);
+    let _ = writeln!(
+        out,
+        "\nFor reference, `skills reseed --force` would overwrite the differing files and restore the \
+         missing ones; paths with a .keep file are skipped."
+    );
+    out
+}
+
+/// Write embedded skill Markdown into the skills tree (no kernel boot required).
+fn cmd_skills_reseed(
+    force: bool,
+    dir: Option<PathBuf>,
+    config_root: Option<PathBuf>,
+    mount: &[String],
+) -> ExitCode {
+    let root = match dir {
+        Some(dir) => dir,
+        None => match into_mounts(config_root, mount) {
+            Ok(mounts) => mounts.host_dir(kaijutsu_types::paths::SKILLS_ROOT),
+            Err(e) => {
+                eprintln!("config mounts: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    match kaijutsu_kernel::seed_skills::reseed_skills_files(&root, force) {
+        Ok(r) => {
+            println!(
+                "{}: {} written, {} replaced, {} unchanged",
+                root.display(),
+                r.written,
+                r.replaced,
+                r.unchanged
+            );
+            if !r.diverged.is_empty() {
+                println!(
+                    "\n{} file(s) differ from their defaults and were left alone:",
+                    r.diverged.len()
+                );
+                for path in &r.diverged {
+                    println!("  {path}");
+                }
+                println!(
+                    "\nPass --force to overwrite them with the embedded defaults. To keep \
+                     one through --force, create <path>.keep beside it."
+                );
+            }
+            if !r.kept.is_empty() {
+                println!(
+                    "\n{} file(s) have a .keep file and were left as they are:",
+                    r.kept.len()
+                );
+                for path in &r.kept {
+                    println!("  {path}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("skills reseed into {} failed: {e}", root.display());
             ExitCode::FAILURE
         }
     }

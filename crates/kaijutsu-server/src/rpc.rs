@@ -733,6 +733,7 @@ fn seed_config_tree(
             kaijutsu_kernel::midi_seed::seed_files(),
             host_dir,
         ),
+        paths::SKILLS_ROOT => kaijutsu_kernel::seed_skills::ensure_skills_seed_files(host_dir),
         other => Err(std::io::Error::other(format!(
             "no seed manifest for config tree {other}"
         ))),
