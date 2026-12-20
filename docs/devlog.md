@@ -1119,3 +1119,52 @@ and hash; a node can hold PCM closed with `--hold-pcm-keep`. Left open in
 docs/issues.md: house verbs are authorized per seat, not per caller, and the
 REPL entry skips the shell gate. Both apply to every house verb, MIDI keep
 included.
+
+## Direct ALSA capture, and the start-up transient (December 19)
+
+Amy, when capture through cpal kept fighting us: "go direct to alsa if the
+other path is fighting us". cpal's input stamp inference could not tell
+MONOTONIC_RAW from a wakeup fallback, a late first receipt split coverage at
+stream start (red in ba588c967), and its callback ran at normal priority with
+5 ms of headroom. Astra decided the contract (Q1-Q7): one status read gives the
+capture time (`htstamp - delay / rate` on MONOTONIC, Q2); xruns and suspends are
+recovered in place as one gap in the same generation, with a reopen after 5 in
+10 s (Q1); a missing or wrong clock fails the open, with no fallback (Q4); the
+inventory keeps `stamp_clock` and reports "monotonic" only after the read-back
+(Q3); the USB residual delay is documented, not compensated (Q5); T stays 5 ms
+(Q6); estimated losses are marked as estimates and unknown where no estimate is
+defensible (Q7). Capture now runs on a reader thread (`kaijutsu-pcm-rd`, optional
+`SCHED_RR`) and an owner thread; cpal remains for playback.
+
+Five hardware runs on the bluebox, with audiod stopped, shaped it.
+- Run 1: a 240/9600 capture opened beside running cpal playback received no
+  frames and wedged the card until a power cycle (the old cpal capture, opened
+  after, got nothing either). Cause not established. cpal's own capture (241/482)
+  has always coexisted with that playback, so capture beside playback now takes
+  playback's period and buffer, and the output test is gated behind an
+  environment variable. Unproven on hardware.
+- Runs 2-3: the reader was clean (no refusals, no xruns) but the store rejected
+  one block 0.25 s after every open. The timing columns were nanoseconds, not
+  milliseconds: the status clock age was 4-47 µs, so no stale `htstamp`.
+- Observed: for the first 300 ms after every start, frames advance +20,900 ppm
+  against the status clock (49 frames/ms, a 5 ms wake cadence), a transition at
+  300-400 ms, then 48 frames/ms (+33 ppm, a 10 ms cadence). Frame position
+  reaches the store's 5 ms early bound at about 0.25 s.
+- Inferred, not verified: the bluebox flushes about 6.8 ms of pre-buffered
+  audio at its 49-frame maximum packet, so the early frames are older than their
+  stamps say. The warm-up rests on the observation, not on that cause.
+- Run 4 (warm-up built): all of T1-T3 passed, warm-up 556-568 ms, no gap after
+  it. Run 5: after an xrun prepare/start the stream showed the same transient
+  (+20,967, +20,865, +20,857 ppm for 0-300 ms, 4,386 at 300 ms, settled from
+  400 ms), so the warm-up repeats after every restart.
+
+The reader discards frames until, over the last 200 ms of capture time, frames
+advance within 1000 ppm of nominal for 5 statuses, and stops with a distinct
+reason if it has not settled in 1.5 s. Kaibo's review (commits 4-5) found the
+accounting, gap handling, xrun window, queue and lifecycle sound and four
+real problems, all fixed: the playback-geometry match failed open (card ids,
+unparseable files); `system` output bypassed the playback-first fence; the
+unknown-state panic was caught on the RT thread; and a resume took a second
+status. Its claim that `PCM::status()` allocates was wrong. A device restart's
+lost frames were being logged as a queue overrun; they now reach the log,
+inventory and keep manifest as an estimate.

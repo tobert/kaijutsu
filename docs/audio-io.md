@@ -208,12 +208,111 @@ staging/job for status reconciliation or explicit cancellation, preserving
 existing MIDI recovery behavior.
 
 PCM inputs follow the device policy above; each is retained under
-`pcm:<key>` (`pcm:bluebox:0`). The default input device is never used. The daemon
-uses the device's default input config only when its sample format is `i16` or
-`f32` and its rate/channels fit 8 kHz–192 kHz / 1–8 channels; anything else
-fails explicitly. The callback copies into a preallocated 16 × 64 KiB queue and
-counts overflow; the owner worker holds locks, decodes samples, updates bounded
-history (60 s, 16 MiB/source, 32 MiB/node, 4 sources) and performs IO.
+`pcm:<key>` (`pcm:bluebox:0`). The default input device is never used. Capture
+reads ALSA directly through the `alsa` crate (cpal stays for playback). The
+daemon opens `plughw:CARD=<index>,DEV=<n>` non-blocking at the device's native
+rate with resampling off, picks f32 else i16 and 2 channels else 1 (else the
+fewest, up to 8), and asks for a 5 ms period (rate / 200) and a 200 ms buffer
+(40 periods). Every parameter is read back and a mismatch fails the open: the
+rate must be exact, and the timestamp type must read back as `MONOTONIC` (no
+fallback clock). A device that cannot run at its native rate is an error, never
+a resample. A card whose playback is open is the exception to the geometry:
+capture then takes playback's period and buffer, read from
+`/proc/asound/card<N>/pcm<D>p/sub0/hw_params`, and fails the open if that file
+is present, not "closed" and unreadable, or if the driver does not give
+exactly those values. The match is unproven on hardware (see
+`docs/issues.md`). Non-Linux builds refuse music input.
+
+#### The capture threads
+
+- `kaijutsu-pcm-in` (the owner, normal priority) opens and configures the
+  PCM, registers the watch, takes the clock origin, spawns the reader and
+  moves the PCM to it. It then drains the queue into the history store
+  (60 s, 16 MiB/source, 32 MiB/node, 4 sources), logs counters, and joins the
+  reader on the way out, so `finished()` still means the device is closed.
+  `shutdown` waits at most 2 s for it; a reader stuck inside a wedged device
+  is left running and its card stays busy.
+- `kaijutsu-pcm-rd` (the reader) sets its own `SCHED_RR` priority from
+  `--rt-priority`, starts the stream and loops. In the loop it allocates, locks
+  and logs nothing; it reports through atomic counters. A priority failure is a
+  warning from the owner and capture continues at normal priority. With
+  `--rt-priority 0` (the default) the reader never goes real-time and the owner
+  logs one warning at open: a scheduling stall longer than the buffer (about
+  200 ms) would lose audio.
+- The queue is 256 slots of 8 KiB (2 MiB per input, about 1.3 s of drainer
+  slack at 5 ms blocks); a block that does not fit counts as loss.
+
+#### The timing contract
+
+One pump is: `wait`, one `status`, one clock read, then `read` until the
+status's `avail` is taken. The capture time of the frame at the read pointer is
+`htstamp - delay / rate`, both from that one status, on `CLOCK_MONOTONIC`, the
+clock `Instant` uses. A late wake or a slow ioctl does not move it; no trigger or
+receipt time is rebuilt. Hardware runs measured the status call at about 1 µs
+and `now - htstamp` at 4-47 µs. `observe` refuses a status when the stream is
+not Running, `htstamp` is 0, `htstamp` is over 1 ms ahead of now or over 50 ms
+behind it, `delay < avail`, `avail` exceeds the buffer, or `delay - avail`
+(the driver's in-flight frames) exceeds 20 ms. A refused block is read out and
+discarded and counted; three refusals in a row stop the reader with an error.
+The driver reports no transfer delay on the USB bluebox, so capture times carry a
+constant residual of about 1-2 ms (inferred; not compensated, by decision). It
+does not affect coverage but shifts alignment against MIDI by that much.
+`audio_ts_types` is `[Default]` only on the bluebox, so there is no better source.
+
+#### Warm-up
+
+After every start, and after every restart (xrun prepare/start, resume, an
+unexpected trigger change), the reader discards frames and commits nothing
+until the stream keeps pace with its clock.
+
+Observed (hardware runs, every start, including after an xrun on the same
+device): for the first 300 ms frames advance +20,900 ppm against the status
+clock (245 frames per 5 ms, a 5 ms wake cadence), a transition at 300-400 ms,
+then 48 frames/ms (+33 ppm, a 10 ms cadence, 480 frames per wake). The skipped
+span ran 560-570 ms and 27,000 frames. Committed, those frames put frame
+position 5 ms ahead of capture time by 0.25 s and the store rejected one block:
+a gap at every open.
+
+Inferred, not verified: the bluebox flushes about 6.8 ms of pre-buffered audio
+at its maximum packet size (49 frames), so the early frames are older than their
+stamps say. The warm-up rests on the observation, not on that cause.
+
+Stable means: over the last 200 ms of capture time frames advance within
+1000 ppm of the nominal rate, 5 statuses in a row (200 ppm over 100 ms is under
+one frame and is not usable). Against the traces the transient is 21 times the
+limit, the transition's 200 ms span reads at most +2,400 ppm, and settled
+100 ms windows reach -549 and +628 ppm. A stream that has not settled 1.5 s
+after its first status stops with a distinct `WarmupTimeout` and the
+supervisor reopens it; 1.5 s stays under the store's 2 s first-frame timeout.
+While warming, nothing reaches the queue or store: the source reports
+`warming: true` and `warmup_skipped_frames` in inventory, and the owner logs each
+finished warm-up with its duration and skipped frames. After a restart the lost
+span is recorded once, as one estimated gap, at warm-up exit.
+
+#### Xruns, suspend and failure
+
+An xrun is recovered in place: `prepare` and `start` on the same PCM, one gap
+in the same generation, `xruns` incremented once per episode, then a warm-up.
+The frames lost are an estimate sized from the clock after the restart
+(`lost_frames_estimated`); a restart no status could size counts in
+`loss_unknown`, so `lost_frames` is a lower bound while that is above zero.
+The 6th xrun inside 10 s, 3 restarts with no good status in between, more than 3 suspends
+in a row, a disconnect (ENODEV, EBADFD, an unknown state), or any other failed
+call stops the reader with an error and the supervisor reopens it as a new
+generation with its own backoff. A suspend resumes through EAGAIN (up to 100
+tries 1 ms apart), falls back to prepare and start, and a resume that leaves
+the stream Prepared is started by the next pump's single status (no `wait`: a
+Prepared stream never wakes it).
+
+#### Duplex cards: playback first
+
+Starting playback while capture runs has wedged the bluebox until it was
+power-cycled, and so did one capture opened beside running playback with a
+240/9600 geometry (2026-12-19). The supervisor therefore opens a card's playback
+before its capture and closes capture while its output is not open. With the
+`system` output target the card is unknown, so every playback-capable input
+waits until the system output is open; a device target pins the order for one
+card and is the way to use capture on a duplex card without the system output.
 
 Each PCM source reports `state`, `idle_ms` and, for a fault, `error`. The
 worker judges delivery from the time it drained the last block (never in the
@@ -243,39 +342,22 @@ to `flowing` logs one INFO line. Example source entry:
  "error":"no frames for 49197 ms"}
 ```
 
-Stream-error callbacks only count. cpal calls the output error callback on
-every failed poll (a USB disconnect gave 12-23k lines in a second), so the
+Output stream-error callbacks only count. cpal calls the output error callback
+on every failed poll (a USB disconnect gave 12-23k lines in a second), so the
 callback counts, keeps the first error and sets the failed flag; the owning
 thread logs one ERROR with the first error's text, then at most one WARN count
-per 5 s, and a final count when it drops the failed stream to reopen it. The
-input error callback does the same and its text is now in the stop reason.
-Repeating per-block rejections, queue overruns and failed inventory snapshots log the first
-occurrence, then once per 5 s with `held_back`, the count withheld.
+per 5 s, and a final count when it drops the failed stream to reopen it.
+Capture has no error callback: the reader's stop reason and errno come from its
+counters. Repeating per-block rejections, queue overruns and failed inventory
+snapshots log the first occurrence, then once per 5 s with `held_back`, the
+count withheld. A loss that is only an estimate (a device restart) is logged as
+a restart, never as a queue overrun.
 
-Each block's capture time comes from cpal's stamp, not its receipt. cpal
-reports `callback = htstamp − trigger` and `capture = callback − delay` on
-its timestamp clock: MONOTONIC_RAW, or MONOTONIC if the driver refused RAW
-(cpal does not say which), or wakeup time on MONOTONIC on cpal's fallback
-path. The callback reads RAW, then `Instant`; `receipt − callback` on the
-stamp clock is the trigger plus status-to-receipt latency, so its minimum
-(over pairs of consecutive blocks, so one bogus stamp cannot move it) is the
-trigger estimate, and capture is that plus `capture`, moved to
-MONOTONIC by the paired reads. Receipt latency after cpal's status read
-therefore does not move capture time. The stamp clock is the one whose
-per-second floors of `receipt − callback` stay level (common latency steps
-over 0.25 ms taken out); inventory reports it as `stamp_clock`:
-`monotonic_raw` (hardware path), `monotonic_or_fallback` (hardware stamps
-on MONOTONIC, or the fallback, whose capture time still includes receipt
-latency; the two cannot be told apart), or `ambiguous` (no slew separates
-the clocks, or both moved). The mapping runs on the last clock singled
-out, else RAW; if the clock is ambiguous and the two candidate mappings
-disagree by over 1 ms, timing is unverified and keep refuses with that
-reason, and switching the mapping to the other clock while they disagree
-that much is a gap.
-`callback` moving backward means cpal re-triggered the stream and counts as
-loss. A delay that is inverted or over 1 s counts as loss. A backward step
-of cpal's absolute stamps shorter than a period is now a timing step: a gap
-if over 5 ms, absorbed below. The history is frame-oriented. Per
+Inventory reports `stamp_clock` as `"monotonic"` once the open read the timestamp
+type back as MONOTONIC and `"unverified"` before that, plus `xruns`,
+`lost_frames_estimated`, `loss_unknown`, `warming` and `warmup_skipped_frames`.
+The keep manifest carries `stream_lost_frames_estimated` and
+`stream_loss_unknown`. A delay over 1 s counts as loss. The history is frame-oriented. Per
 watch, a clock model fits the device rate against the local clock (each
 second's earliest observation, ±200 ppm bound) and maps frames to time.
 Against that model:

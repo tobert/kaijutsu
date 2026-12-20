@@ -74,6 +74,28 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   design calls capabilities focus, not security (`docs/instrument-design.md`),
   but the gate's ask tier is meant to see every statement. Decide whether the
   REPL should meet the gate and `executeKj` the facade.
+- **Capture beside running playback is unverified on hardware.** A 240/9600
+  capture opened beside cpal playback wedged the bluebox (2026-12-19); the
+  cause is not established. Capture now copies playback's period and buffer
+  (241/482) and fails the open if /proc cannot say, but nothing has run it. The
+  duplex output test is gated behind `KAIJUTSU_TEST_PCM_WITH_OUTPUT=1`; run it
+  only with Amy at the card, then clear the card by power cycle if it wedges.
+  Playback's device index is assumed equal to capture's.
+- **The start-up transient's cause is inferred.** Observed: +20,900 ppm for
+  0-300 ms after every start, including after an xrun prepare/start (the warm-up
+  skips about 560 ms and 27,000 frames each time). Inferred: the bluebox flushes
+  about 6.8 ms of pre-buffered audio. Check other capture devices, and whether a
+  different period or buffer changes the transient, before shortening the
+  warm-up.
+- **The USB capture residual is uncompensated.** The driver reports no transfer
+  delay on the bluebox, so capture times carry about 1-2 ms of constant error
+  (inferred), which shifts alignment against MIDI in a snapshot by that much. By
+  decision (Astra Q5) nothing compensates for it; measure it with a loopback
+  before anyone does.
+- **Duplex capture waits for the system output.** While the `system` output is
+  not open, every playback-capable input stays closed, and stays closed if it
+  never opens. Pin a device output for a duplex card that should capture
+  without it.
 - **Only Gemini hears a kept PCM window.** A published `audio/wav` reaches a
   model as an Asset-role media block through the context's `audio` slot, and
   only a provider that reads waveform audio sends the bytes; others get a
