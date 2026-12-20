@@ -219,10 +219,29 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Denial lines run together.** `authority_denial_lines` (`kj/session.rs`)
   ends without a newline, so the create reply appends the next warning to
   the last refusal (`kj/context.rs`).
-- **`/config` read-only.** Amy is inclined to make `/config` read-only or
-  remove it, exposing plain files where transparency is wanted. Today it
-  carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
-  gate policy.
+- **`/config` writes: what read-only leaves open.** Every tree is read-only
+  to a character unless `rc/<character>/config-writes.toml` grants it
+  (`docs/character-authority.md`, Config writes). Open:
+  - `exec` reaches the host as the service's Unix user, past every check.
+  - `kj rc add` lets a `house` holder install a script the rc lifecycle
+    then runs with full `/config` writes. `kj cp` and `kj db backup`
+    (`operator`) write any host path outside `/config`.
+  - The SFTP and RPC `Vfs` reach is read when the session or capability
+    opens; a key demoted mid-session keeps it until it reconnects.
+  - An editor session checks its typists at save, not at each keystroke. A
+    buffer a character edited stays dirty in the shared file cache after a
+    refused save, and the next write by someone with reach (the person's
+    shell, their own vi save) carries the character's edits to disk.
+    Refusing a character's keystrokes on a `/config` buffer would close it.
+  - `vi`'s help still shows a stance script as its example; only a person
+    or a granted character can save it.
+  - The kernel's state directories are hidden by path at boot. A database
+    copied elsewhere (`kj db backup` output) is served like any file, and an
+    `auth.db` a server config places outside these directories is not.
+  - The state is hidden from the person too: the mount guard sees no
+    caller. A person reads it on the host.
+  - The runtime `mount` RPC guards a new mount's authority files but not
+    the kernel state; the table is frozen after boot, so it adds none today.
 
 ## Monty lab: what the first experiment leaves open (2026-12-16)
 
@@ -771,7 +790,7 @@ A chat model (the guardian) or a Decisions API (the decisions judge) on a contex
 - **Not live-tested.** Every check runs on the mock provider or a loopback Decisions server; no chatgpt, anthropic, or Decisions judge has judged a real submission yet.
 - **The decisions judge's threshold is not on its row.** `council_decisions.allow_at` needs a `mass_floor` beside it, which a Decisions answer has none of, so the row leaves the threshold empty; the ask note carries it. A comparison across judges reads `allow_at` from `gate.toml`.
 - **The decisions judge reads a policy written for the guardian.** `guardian.md` asks for `risk_level`, `user_authorization`, and a rationale the `verdict` question has no field for; a line maps its outcome onto the options. A policy written for a choice question may read better.
-- **Model-writable trusted input.** The judges trust `AGENTS.md` and read their policy from `/config/kernel`, and a context with `file:write` can change both. `gate.toml` rules are command prefixes, so it cannot statically deny writes to `/config/kernel`; that needs a path rule in the gate.
+- **Model-writable trusted input.** The judges trust `AGENTS.md`, which a context with `file:write` can change. Their policy in `/config/kernel` is read-only to characters unless a person grants it in `config-writes.toml`.
 - **`kj stage exclude` hides blocks from the judges.** An excluded block leaves the transcript tail, so an agent can drop the refusal or the user's "no" before it submits again.
 - **No secret redaction.** The transcript tail goes to the `gate` slot's backend as written; a key printed in a tool result goes with it.
 - **The ledger does not show what a judge read.** `kj ledger show` surfaces neither `house_rules_head` nor the `council_assessments` row.

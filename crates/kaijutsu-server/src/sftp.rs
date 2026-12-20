@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use kaijutsu_kernel::kernel_db::{CasRead, CasReadRoute, CasReadStop, KernelDb};
 use kaijutsu_kernel::{
-    DirEntry, FileAttr, FileType, MountTable, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
+    DirEntry, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
 };
 use kaijutsu_types::PrincipalId;
 
@@ -90,7 +90,9 @@ pub struct SftpSession {
     principal: PrincipalId,
     /// Opaque per-session id for trace correlation.
     session_id: String,
-    vfs: Arc<MountTable>,
+    /// The mount table as this connection's principal sees it: `/config`
+    /// writes meet its reach (`kaijutsu_kernel::vfs::ScopedVfs`).
+    vfs: Arc<dyn VfsOps>,
     /// Decides and records each open of a stored object under `/v/cas`.
     kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
     handles: HashMap<String, HandleEntry>,
@@ -98,7 +100,7 @@ pub struct SftpSession {
 }
 
 impl SftpSession {
-    pub fn new(principal: PrincipalId, vfs: Arc<MountTable>, kernel_db: Arc<parking_lot::Mutex<KernelDb>>) -> Self {
+    pub fn new(principal: PrincipalId, vfs: Arc<dyn VfsOps>, kernel_db: Arc<parking_lot::Mutex<KernelDb>>) -> Self {
         Self {
             principal,
             session_id: uuid::Uuid::now_v7().to_string(),
@@ -196,6 +198,7 @@ fn status_for(err: &VfsError) -> StatusCode {
         VfsError::PermissionDenied(_)
         | VfsError::ReadOnly
         | VfsError::ReadOnlyMount(_)
+        | VfsError::ConfigReadOnly(_)
         | VfsError::PathEscapesRoot(_) => StatusCode::PermissionDenied,
         _ => StatusCode::Failure,
     }
@@ -872,7 +875,7 @@ fn ok_status(id: u32) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaijutsu_kernel::MemoryBackend;
+    use kaijutsu_kernel::{MemoryBackend, MountTable};
     use russh_sftp::protocol::FileAttributes;
 
     fn test_db() -> Arc<parking_lot::Mutex<KernelDb>> {

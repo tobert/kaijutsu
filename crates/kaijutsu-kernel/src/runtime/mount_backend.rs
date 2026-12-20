@@ -31,7 +31,7 @@ use kaijutsu_types::PrincipalId;
 use crate::file_tools::path::resolve_str;
 use crate::file_tools::cache::BufferMark;
 use crate::file_tools::{CacheReadError, FileDocumentCache};
-use crate::vfs::{FilePreimage, FileType, MountTable, SetAttr, VfsError, VfsOps};
+use crate::vfs::{ConfigWrites, FilePreimage, FileType, MountTable, Reach, SetAttr, VfsError, VfsOps};
 
 use super::kaish_backend::KaijutsuBackend;
 use super::workbench::{MAX_TEXT_BYTES, WriteRecorder};
@@ -86,15 +86,22 @@ pub struct MountBackend {
     /// is gated separately by wrapping it in
     /// [`super::read_only_fs::ReadOnlyFs`] (it doesn't route through here).
     read_only: bool,
+    /// What this shell may change under `/config`: the performer's reach, or
+    /// every tree for a person and the rc lifecycle (`vfs::config_writes`).
+    /// Consulted by the same gate as `read_only`, before the file cache or
+    /// the mount table sees the change.
+    config_writes: ConfigWrites,
 }
 
 impl MountBackend {
-    /// Create a new writable MountBackend.
+    /// Create a new writable MountBackend whose `/config` reach is
+    /// `config_writes`.
     pub fn new(
         mount_table: Arc<MountTable>,
         docs_tools: Arc<KaijutsuBackend>,
         file_cache: Arc<FileDocumentCache>,
         actor: PrincipalId,
+        config_writes: ConfigWrites,
     ) -> Self {
         Self {
             mount_table,
@@ -103,6 +110,7 @@ impl MountBackend {
             actor,
             workbench_calls: WorkbenchCalls::new(),
             read_only: false,
+            config_writes,
         }
     }
 
@@ -123,6 +131,8 @@ impl MountBackend {
             actor,
             workbench_calls: WorkbenchCalls::new(),
             read_only: true,
+            // Every write is refused before this is consulted.
+            config_writes: ConfigWrites::Open,
         }
     }
 
@@ -157,18 +167,20 @@ impl MountBackend {
         }
     }
 
-    /// The single read-only gate every mutating op consults. Returns
-    /// `Err(PermissionDenied)` when this backend is read-only, `Ok(())`
-    /// otherwise — so the op refuses by construction rather than relying on the
-    /// underlying mount's own (possibly writable) policy.
-    fn deny_if_read_only(&self, op: &str, path: &Path) -> BackendResult<()> {
+    /// The single write gate every mutating op consults. Returns
+    /// `Err(PermissionDenied)` when this backend is read-only, the `/config`
+    /// refusal when `path` reaches a tree outside this shell's
+    /// [`ConfigWrites`], `Ok(())` otherwise — so the op refuses by
+    /// construction rather than relying on the underlying mount's own
+    /// (possibly writable) policy.
+    async fn deny_if_read_only(&self, op: &str, path: &Path, reach: Reach) -> BackendResult<()> {
         if self.read_only {
             return Err(BackendError::PermissionDenied(format!(
                 "{op} {}: read-only shell (no writes)",
                 path.display()
             )));
         }
-        Ok(())
+        self.config_writes.check(&self.mount_table, path, reach).await.map_err(vfs_to_backend)
     }
 
     /// Canonicalize an (already absolute) backend path into the cache key form,
@@ -347,6 +359,7 @@ fn vfs_to_backend(err: VfsError) -> BackendError {
         // itself; `InvalidOperation` keeps the mount list intact through
         // builtins, `cp`, and redirects.
         VfsError::ReadOnlyMount(refusal) => BackendError::InvalidOperation(refusal.reason()),
+        VfsError::ConfigReadOnly(refusal) => BackendError::InvalidOperation(refusal.reason()),
         VfsError::NotADirectory(msg) => BackendError::NotDirectory(msg),
         VfsError::IsADirectory(msg) => BackendError::IsDirectory(msg),
         VfsError::DirectoryNotEmpty(msg) => {
@@ -476,7 +489,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn write(&self, path: &Path, content: &[u8], mode: WriteMode) -> BackendResult<()> {
-        self.deny_if_read_only("write", path)?;
+        self.deny_if_read_only("write", path, Reach::Follow).await?;
         // Read-only / OS mounts never touch the cache: let the VFS reject the
         // write cleanly rather than poison the cache with an un-flushable edit.
         if !self.mount_table.is_writable(path).await {
@@ -533,7 +546,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn append(&self, path: &Path, content: &[u8]) -> BackendResult<()> {
-        self.deny_if_read_only("append", path)?;
+        self.deny_if_read_only("append", path, Reach::Follow).await?;
         if !self.mount_table.is_writable(path).await {
             return self.raw_append(path, content).await.inspect(|_| self.log_mutation("append", path, None));
         }
@@ -579,7 +592,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn patch(&self, path: &Path, ops: &[PatchOp]) -> BackendResult<()> {
-        self.deny_if_read_only("patch", path)?;
+        self.deny_if_read_only("patch", path, Reach::Follow).await?;
         // Writable mounts apply through the document cache (source of truth);
         // read-only/OS paths read+write straight through the VFS (which rejects
         // the write cleanly).
@@ -695,7 +708,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn mkdir(&self, path: &Path) -> BackendResult<()> {
-        self.deny_if_read_only("mkdir", path)?;
+        self.deny_if_read_only("mkdir", path, Reach::Name).await?;
         self.mount_table
             .mkdir(path, 0o755)
             .await
@@ -705,7 +718,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn set_mtime(&self, path: &Path, mtime: std::time::SystemTime) -> BackendResult<()> {
-        self.deny_if_read_only("touch", path)?;
+        self.deny_if_read_only("touch", path, Reach::Follow).await?;
         // `touch` on an existing file routes through the VFS — never escape to
         // the host via a real-path. A read-only mount's `setattr` rejects
         // cleanly (the VFS error maps to a BackendError), satisfying the
@@ -727,7 +740,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn remove(&self, path: &Path, recursive: bool) -> BackendResult<()> {
-        self.deny_if_read_only("remove", path)?;
+        self.deny_if_read_only("remove", path, Reach::Name).await?;
         // `getattr` does not follow a final link, so a link to a directory
         // is unlinked and its target is never walked, even with `recursive`.
         let attr = self
@@ -750,7 +763,8 @@ impl KernelBackend for MountBackend {
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> BackendResult<()> {
-        self.deny_if_read_only("rename", from)?;
+        self.deny_if_read_only("rename", from, Reach::Name).await?;
+        self.deny_if_read_only("rename", to, Reach::Name).await?;
         // Marked before the await as well as after it: a read that runs while
         // the rename is in flight and sees the moved file reloads it, instead
         // of serving the old text until the rename returns. A failed rename
@@ -786,7 +800,7 @@ impl KernelBackend for MountBackend {
     }
 
     async fn symlink(&self, target: &Path, link: &Path) -> BackendResult<()> {
-        self.deny_if_read_only("symlink", link)?;
+        self.deny_if_read_only("symlink", link, Reach::Name).await?;
         self.mount_table
             .symlink(link, target)
             .await
@@ -1126,7 +1140,7 @@ mod tests {
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer, reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
 
-        MountBackend::new(mount_table, docs, file_cache, performer)
+        MountBackend::new(mount_table, docs, file_cache, performer, ConfigWrites::Open)
     }
 
     /// A shell read of a `/v/cas` object is decided by the shell's performer
@@ -1154,7 +1168,7 @@ mod tests {
             requester: reader, performer: reader, reviewer: None, context, session: sid,
         };
         let docs = Arc::new(KaijutsuBackend::new(blocks, kernel.clone(), identity, session_contexts));
-        let backend = MountBackend::new(mount_table, docs, file_cache, reader);
+        let backend = MountBackend::new(mount_table, docs, file_cache, reader, ConfigWrites::Open);
         let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
 
         assert_eq!(backend.read(Path::new(&path), None).await.unwrap(), b"stored bytes");
@@ -1213,7 +1227,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
         (backend, file_cache, db, faults)
     }
 
@@ -1234,7 +1248,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
         (backend, file_cache)
     }
 
@@ -1499,7 +1513,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system(), ConfigWrites::Open);
 
         let owner = Some(AccountId { id: meta.uid(), name: None });
         let group = Some(AccountId { id: meta.gid(), name: None });
@@ -1558,7 +1572,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
 
         // kaish surface writes a file...
         backend
@@ -1735,7 +1749,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system(), ConfigWrites::Open);
 
         for link in ["relative", "absolute"] {
             let link = dir.join(link);
@@ -1774,7 +1788,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache, PrincipalId::system(), ConfigWrites::Open);
 
         let file = dir.join("ro.txt");
 
@@ -1820,7 +1834,7 @@ mod tests {
         ));
 
         // Seed a file through a writable backend sharing the same cache/mount.
-        let writable = MountBackend::new(mount_table.clone(), docs.clone(), file_cache.clone(), PrincipalId::system());
+        let writable = MountBackend::new(mount_table.clone(), docs.clone(), file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
         writable
             .write(Path::new("/tmp/seed.txt"), b"seeded", WriteMode::Overwrite)
             .await
@@ -1895,7 +1909,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system());
+        let backend = MountBackend::new(mount_table, docs, file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
 
         // Write the initial file content through the backend.
         backend
@@ -1962,7 +1976,7 @@ mod tests {
             kernel,
             crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: crate::runtime::context_engine::SessionContextExt::current(&session_contexts, &sid).expect("fixture context"), session: sid }, session_contexts,
         ));
-        let backend = MountBackend::new(mount_table.clone(), docs, file_cache.clone(), PrincipalId::system());
+        let backend = MountBackend::new(mount_table.clone(), docs, file_cache.clone(), PrincipalId::system(), ConfigWrites::Open);
 
         // Write the file through the backend so it's in the document cache AND on disk.
         backend

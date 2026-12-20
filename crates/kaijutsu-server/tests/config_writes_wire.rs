@@ -1,0 +1,193 @@
+//! `/config` over the connection surfaces that carry no context: the RPC `Vfs`
+//! capability and SFTP. A character's key changes nothing under `/config`;
+//! the person changes it only with their `user` key; the kernel's databases
+//! are never served. See `kaijutsu_kernel::vfs::config_writes`.
+
+use crate::common;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use common::run_local;
+use kaijutsu_client::{KernelHandle, KeySource, RpcClient, SshClient, SshConfig};
+use kaijutsu_server::auth_db::KeyRole;
+use kaijutsu_server::{AuthDb, SharedKernel, SshServer, SshServerConfig};
+use russh::keys::{Algorithm, PrivateKey};
+use russh_sftp::client::SftpSession;
+use tokio::io::AsyncWriteExt;
+
+struct Rig {
+    addr: SocketAddr,
+    kernel: SharedKernel,
+    data_dir: std::path::PathBuf,
+    keys: HashMap<&'static str, Arc<PrivateKey>>,
+    _clients: std::cell::RefCell<Vec<RpcClient>>,
+}
+
+impl Rig {
+    /// A server whose root `amy` holds a `user` and a `specialized-mcp` key,
+    /// and whose ephemeral performer holds an agent's key.
+    async fn new() -> Rig {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
+        let data_dir = config.data_dir.clone().expect("an ephemeral data dir");
+        let db = kaijutsu_kernel::KernelDb::open(data_dir.join("kernel.db")).unwrap();
+        let amy = db.get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let performer = db.get_character_by_name(common::PERFORMER).unwrap().expect("the ephemeral performer").principal_id;
+        drop(db);
+        let mut keys = HashMap::new();
+        let auth = AuthDb::open(&auth_path).unwrap();
+        for (name, principal, role) in [
+            ("user", amy, KeyRole::User),
+            ("mcp", amy, KeyRole::SpecializedMcp),
+            ("agent", performer, KeyRole::Unknown),
+        ] {
+            let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+            let fingerprint = auth.add_key(principal, key.public_key(), Some(name)).unwrap();
+            auth.set_key_role(&fingerprint, role).unwrap();
+            keys.insert(name, key);
+        }
+        drop(auth);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let kernel = rx.await.unwrap();
+        Rig { addr, kernel, data_dir, keys, _clients: Default::default() }
+    }
+
+    fn ssh(&self, who: &'static str) -> SshClient {
+        SshClient::new(SshConfig {
+            host: self.addr.ip().to_string(), port: self.addr.port(), username: who.to_string(),
+            key_source: KeySource::InMemory(self.keys[who].clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        })
+    }
+
+    async fn session(&self, who: &'static str) -> KernelHandle {
+        let mut ssh = self.ssh(who);
+        let channel = ssh.connect().await.expect("SSH connect");
+        let mut client = RpcClient::new(channel.into_stream()).await.expect("RPC client");
+        client.retain_ssh_session(ssh);
+        let (handle, _) = client.bind_kernel().await.expect("bind kernel");
+        self._clients.borrow_mut().push(client);
+        handle
+    }
+
+    async fn sftp(&self, who: &'static str) -> (SshClient, SftpSession) {
+        let mut ssh = self.ssh(who);
+        let channel = ssh.connect_subsystem("sftp").await.expect("sftp subsystem");
+        let session = SftpSession::new(channel.into_stream()).await.expect("sftp handshake");
+        (ssh, session)
+    }
+
+    async fn read(&self, path: &str) -> Option<Vec<u8>> {
+        use kaijutsu_kernel::VfsOps;
+        self.kernel.kernel.vfs().read_all(std::path::Path::new(path)).await.ok()
+    }
+}
+
+/// The RPC `Vfs` capability writes `/config` for the person's `user` key
+/// only: an agent's key and the person's bridge key are refused, and the
+/// refusal names the setting a person changes.
+#[test]
+fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        for who in ["agent", "mcp"] {
+            let kernel = rig.session(who).await;
+            for path in ["/config/kernel/from-rpc.txt", "/config/rc/kohai/from-rpc.txt", "/config/kernel/../kernel/spelled.txt",
+                "/config/./kernel/spelled.txt", "/config/rc/../kernel/spelled.txt"] {
+                let created = kernel.vfs_create(path, 0o644).await;
+                let error = format!("{created:?}");
+                assert!(created.is_err() && error.contains("read-only for") && error.contains("config-writes.toml"),
+                    "{who} create {path}: {error}");
+                let written = kernel.vfs_write("/config/kernel/theme.toml", 0, b"clobbered").await;
+                assert!(written.is_err(), "{who} write: {written:?}");
+                assert_eq!(rig.read(path).await, None, "{who}: {path}");
+            }
+            // Outside `/config` the capability is unchanged.
+            let scratch = format!("/tmp/kaijutsu-config-writes-{who}-{}.txt", std::process::id());
+            kernel.vfs_create(&scratch, 0o644).await.expect("outside /config");
+            kernel.vfs_write(&scratch, 0, b"ok").await.expect("outside /config");
+            let _ = std::fs::remove_file(&scratch);
+        }
+        assert_ne!(rig.read("/config/kernel/theme.toml").await.as_deref(), Some(b"clobbered".as_slice()));
+        assert_eq!(rig.read("/config/kernel/spelled.txt").await, None);
+        let kernel = rig.session("user").await;
+        kernel.vfs_create("/config/kernel/from-rpc.txt", 0o644).await.expect("the person creates");
+        kernel.vfs_write("/config/kernel/from-rpc.txt", 0, b"mine").await.expect("the person writes");
+        assert_eq!(rig.read("/config/kernel/from-rpc.txt").await.as_deref(), Some(b"mine".as_slice()));
+    });
+}
+
+/// SFTP changes nothing under `/config` for an agent's key; the person's
+/// `user` key writes there as before.
+#[test]
+fn sftp_writes_config_only_for_the_persons_user_key() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        {
+            let (_ssh, sftp) = rig.sftp("agent").await;
+            assert!(sftp.read("/config/kernel/theme.toml").await.is_ok(), "reads stay open");
+            let created = sftp.create("/config/kernel/from-sftp.txt").await;
+            assert!(created.is_err(), "create: {:?}", created.map(|_| ()));
+            assert!(sftp.create_dir("/config/kernel/fresh").await.is_err(), "mkdir");
+            assert!(sftp.remove_file("/config/kernel/theme.toml").await.is_err(), "remove");
+            assert!(sftp.rename("/config/kernel/theme.toml", "/config/kernel/moved-theme.toml").await.is_err(), "rename");
+            assert!(sftp.symlink("/tmp", "/config/kernel/link").await.is_err(), "symlink");
+        }
+        assert_eq!(rig.read("/config/kernel/from-sftp.txt").await, None);
+        assert!(rig.read("/config/kernel/theme.toml").await.is_some());
+        assert_eq!(rig.read("/config/kernel/moved-theme.toml").await, None);
+        let (_ssh, sftp) = rig.sftp("user").await;
+        let mut file = sftp.create("/config/kernel/from-sftp.txt").await.expect("the person creates");
+        file.write_all(b"mine").await.unwrap();
+        file.shutdown().await.unwrap();
+        assert_eq!(rig.read("/config/kernel/from-sftp.txt").await.as_deref(), Some(b"mine".as_slice()));
+    });
+}
+
+/// No caller reads the kernel's own state through the read-only host root:
+/// not an agent's key over the `Vfs` capability or SFTP, and not the
+/// person's key either (the guard sees no caller). A `/config` tree kept
+/// inside the data directory, as here, still reads through `/config`.
+#[test]
+fn no_caller_reads_the_kernel_state_through_the_host_root() {
+    run_local(|| async {
+        use kaijutsu_kernel::VfsOps;
+        let rig = Rig::new().await;
+        let data = rig.data_dir.canonicalize().unwrap();
+        assert!(data.join("kernel.db").exists(), "the fixture keeps kernel.db at {}", data.display());
+        assert!(data.join("auth.db").exists());
+        let d = data.display();
+        let spellings = [
+            format!("{d}/kernel.db"),
+            format!("{d}/auth.db"),
+            format!("{d}/config/../auth.db"),
+            format!("{d}/./kernel.db"),
+            format!("/{d}/auth.db"),
+            format!("{d}//auth.db"),
+        ];
+        for who in ["agent", "user"] {
+            let kernel = rig.session(who).await;
+            for path in &spellings {
+                let read = kernel.vfs_read_all(path).await;
+                assert!(read.is_err(), "{who} Vfs read {path}: served {} bytes", read.map(|b| b.len()).unwrap_or(0));
+            }
+            assert!(kernel.vfs_getattr(&format!("{d}/auth.db")).await.is_err(), "{who} stat");
+            assert!(kernel.vfs_read_all("/config/kernel/theme.toml").await.is_ok(), "{who} reads /config");
+            let (_ssh, sftp) = rig.sftp(who).await;
+            for path in &spellings {
+                assert!(sftp.read(path).await.is_err(), "{who} SFTP read {path}");
+            }
+            assert!(sftp.read_dir(d.to_string()).await.is_err(), "{who} SFTP lists the data directory");
+            assert!(sftp.read("/config/kernel/theme.toml").await.is_ok(), "{who} SFTP reads /config");
+        }
+        let refused = rig.kernel.kernel.vfs().read_all(&data.join("kernel.db")).await;
+        assert!(format!("{refused:?}").contains("kernel's own state"), "{refused:?}");
+    });
+}

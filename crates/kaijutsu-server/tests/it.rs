@@ -30,6 +30,7 @@ mod cli_rc_reseed;
 mod command_settlement_wire;
 mod compose_draft_wire;
 mod config_mount_boot;
+mod config_writes_wire;
 mod console_assist_wire;
 mod context_archive_wire;
 mod context_cost_wire;

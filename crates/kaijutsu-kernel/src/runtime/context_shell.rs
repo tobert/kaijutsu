@@ -230,7 +230,11 @@ impl EmbeddedKaish {
                 configure_tools,
             )?
         } else {
-            EmbeddedKaish::with_identity(
+            // The rc lifecycle is the kernel's own work on a person's scripts
+            // and writes every `/config` tree; any other shell takes its
+            // performer's reach.
+            let config_writes = privileged.then_some(crate::vfs::ConfigWrites::Open);
+            EmbeddedKaish::with_identity_writes(
                 name,
                 dispatcher.block_store().clone(),
                 dispatcher.kernel().clone(),
@@ -239,6 +243,7 @@ impl EmbeddedKaish {
                 session_contexts,
                 inputs.external_exec,
                 output,
+                config_writes,
                 configure_tools,
             )?
         };
@@ -1533,5 +1538,256 @@ mod tests {
             !result.text_out().contains("gix_pins"),
             "the writable shell must not carry the read-only git builtin: {result:?}"
         );
+    }
+
+    /// `/config` for the shells, file tools and editor of a kernel whose rc
+    /// tree is guarded as the server guards it. Returns the dispatcher, the
+    /// rc tree's host directory, the non-person character and the person.
+    async fn config_fixture() -> (Arc<KjDispatcher>, std::path::PathBuf, PrincipalId, PrincipalId) {
+        use crate::vfs::VfsOps;
+        let d = dispatcher_with_full_broker().await;
+        let rc_host = d.kernel().vfs().real_path(std::path::Path::new(kaijutsu_types::paths::RC_ROOT)).await.unwrap().unwrap();
+        d.kernel().mount(kaijutsu_types::paths::RC_ROOT, crate::vfs::AuthorityGuard::new(
+            crate::vfs::LocalBackend::new(&rc_host), &rc_host)).await;
+        let agent = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
+        let person = test_reviewer_principal();
+        for (path, text) in [("/config/kernel/held.txt", "held"), ("/config/rc/kohai/held.txt", "held")] {
+            d.kernel().vfs().write_all(std::path::Path::new(path), text.as_bytes()).await.unwrap();
+        }
+        d.kernel().mount("/scratch", crate::vfs::backends::MemoryBackend::new()).await;
+        d.kernel().vfs().write_all(std::path::Path::new("/scratch/loose.txt"), b"loose").await.unwrap();
+        (d, rc_host, agent, person)
+    }
+
+    async fn shell_for(d: &Arc<KjDispatcher>, performer: PrincipalId, policy: ShellPolicy) -> EmbeddedKaish {
+        let context = register_context(d, None, None, performer);
+        grant_broad_binding(d, context, false).await;
+        EmbeddedKaish::for_context(d, "config-writes", ShellIdentity {
+            requester: performer, performer, reviewer: None, context, session: SessionId::new(),
+        }, policy, ShellCwd::Context, None, Arc::new(NoopBlockSource)).await.unwrap()
+    }
+
+    /// Every way a shell changes a file, aimed at both trees.
+    fn config_changes() -> Vec<String> {
+        let mut commands = Vec::new();
+        for tree in ["/config/kernel", "/config/rc/kohai"] {
+            commands.extend([
+                format!("echo new > {tree}/new.txt"),
+                format!("echo more >> {tree}/held.txt"),
+                format!("echo over > {tree}/held.txt"),
+                format!("rm {tree}/held.txt"),
+                format!("mv {tree}/held.txt {tree}/moved.txt"),
+                format!("mv {tree}/held.txt /scratch/out.txt"),
+                format!("mv /scratch/loose.txt {tree}/in.txt"),
+                format!("mkdir {tree}/fresh"),
+                format!("touch {tree}/held.txt"),
+                format!("ln -s /scratch/loose.txt {tree}/link"),
+            ]);
+        }
+        commands
+    }
+
+    async fn config_unchanged(d: &Arc<KjDispatcher>) -> Vec<String> {
+        use crate::vfs::VfsOps;
+        let mut changed = Vec::new();
+        for tree in ["/config/kernel", "/config/rc/kohai"] {
+            let held = d.kernel().vfs().read_all(std::path::Path::new(&format!("{tree}/held.txt"))).await;
+            if held.as_deref().ok() != Some(b"held".as_slice()) { changed.push(format!("{tree}/held.txt: {held:?}")); }
+            for name in ["new.txt", "moved.txt", "in.txt", "fresh", "link"] {
+                let path = format!("{tree}/{name}");
+                if d.kernel().vfs().exists(std::path::Path::new(&path)).await { changed.push(path); }
+            }
+        }
+        if !d.kernel().vfs().exists(std::path::Path::new("/scratch/loose.txt")).await { changed.push("/scratch/loose.txt moved".into()); }
+        changed
+    }
+
+    /// A model's shell reads `/config` and changes nothing there; each
+    /// refusal names the character and the setting a person changes.
+    #[tokio::test]
+    async fn a_characters_shell_reads_config_and_changes_nothing_there() {
+        let (d, _, agent, _) = config_fixture().await;
+        let kaish = shell_for(&d, agent, ShellPolicy::Agent).await;
+        let mut wrong = Vec::new();
+        for command in config_changes() {
+            let result = kaish.execute_with_options(&command, ExecuteOptions::default()).await.unwrap();
+            if result.ok() || !result.err.contains(&format!("read-only for {TEST_PERFORMER}"))
+                || !result.err.contains(&format!("rc/{TEST_PERFORMER}/config-writes.toml"))
+            {
+                wrong.push(format!("{command}: {result:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "a character's shell must refuse every change:\n{}", wrong.join("\n"));
+        assert_eq!(config_unchanged(&d).await, Vec::<String>::new());
+        for read in ["cat /config/kernel/held.txt", "cat /config/rc/kohai/held.txt", "ls /config/rc"] {
+            let result = kaish.execute_with_options(read, ExecuteOptions::default()).await.unwrap();
+            assert!(result.ok(), "{read}: {result:?}");
+        }
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// Every spelling of a `/config` path is judged where it lands: `..`,
+    /// `.`, doubled slashes, and a link from a writable mount into a tree.
+    #[tokio::test]
+    async fn spellings_of_a_config_path_are_refused_too() {
+        use crate::vfs::VfsOps;
+        let (d, _, agent, _) = config_fixture().await;
+        let kernel_host = d.kernel().vfs().real_path(std::path::Path::new("/config/kernel")).await.unwrap().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&kernel_host, work.path().join("cfg")).unwrap();
+        std::os::unix::fs::symlink(kernel_host.join("held.txt"), work.path().join("held-link")).unwrap();
+        d.kernel().mount("/work", crate::vfs::LocalBackend::new(work.path())).await;
+        let kaish = shell_for(&d, agent, ShellPolicy::Agent).await;
+        let mut wrong = Vec::new();
+        for command in [
+            "echo x > /config/kernel/../kernel/spelled.txt",
+            "echo x > /config/./kernel/spelled.txt",
+            "echo x > //config/kernel/spelled.txt",
+            "echo x > /config//kernel/spelled.txt",
+            "echo x > /config/rc/kohai/../../kernel/spelled.txt",
+            "echo x > /scratch/../config/kernel/spelled.txt",
+            "echo x > /work/cfg/spelled.txt",
+            "echo x >> /work/held-link",
+            "rm /work/cfg/held.txt",
+            "rm /config/kernel/sub/../held.txt",
+        ] {
+            let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+            if result.ok() {
+                wrong.push(format!("{command}: {result:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "every spelling must be refused:\n{}", wrong.join("\n"));
+        assert!(!kernel_host.join("spelled.txt").exists());
+        assert_eq!(std::fs::read_to_string(kernel_host.join("held.txt")).unwrap(), "held");
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// The person's own shell and the rc lifecycle write `/config` as before.
+    #[tokio::test]
+    async fn the_person_and_the_rc_lifecycle_still_write_config() {
+        use crate::vfs::VfsOps;
+        for who in ["person", "rc"] {
+            let (d, _, agent, person) = config_fixture().await;
+            let kaish = if who == "person" {
+                shell_for(&d, person, ShellPolicy::Agent).await
+            } else {
+                shell_for(&d, agent, ShellPolicy::Rc(crate::rc::RcAuthority::for_test())).await
+            };
+            for command in ["echo new > /config/kernel/new.txt", "echo more >> /config/rc/kohai/held.txt",
+                "mkdir /config/kernel/fresh", "mv /config/kernel/held.txt /config/kernel/moved.txt"] {
+                let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+                assert!(result.ok(), "{who}: {command}: {result:?}");
+            }
+            assert_eq!(d.kernel().vfs().read_all(std::path::Path::new("/config/kernel/new.txt")).await.unwrap(), b"new\n");
+            assert!(d.kernel().vfs().exists(std::path::Path::new("/config/kernel/moved.txt")).await, "{who}");
+            d.kernel().shutdown_runtime_worker().await.unwrap();
+        }
+    }
+
+    /// A person's `config-writes.toml` admits its paths and nothing else,
+    /// and no grant reaches the grant files themselves.
+    #[tokio::test]
+    async fn a_grant_admits_only_its_paths_and_never_the_grant_file() {
+        use crate::vfs::VfsOps;
+        let (d, rc_host, agent, _) = config_fixture().await;
+        let grant_dir = rc_host.join(TEST_PERFORMER);
+        std::fs::create_dir_all(&grant_dir).unwrap();
+        std::fs::write(grant_dir.join("config-writes.toml"),
+            "version = 1\nwrite = [\"/config/kernel/granted\", \"/config/rc\"]\n").unwrap();
+        std::fs::create_dir_all(d.kernel().vfs().real_path(std::path::Path::new("/config/kernel")).await.unwrap().unwrap().join("granted")).unwrap();
+        let kaish = shell_for(&d, agent, ShellPolicy::Agent).await;
+        for command in ["echo ok > /config/kernel/granted/a.txt", "echo ok > /config/rc/kohai/a.txt"] {
+            let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+            assert!(result.ok(), "{command}: {result:?}");
+        }
+        for command in ["echo no > /config/kernel/other.txt", "echo no > /config/kernel/granted-not.txt",
+            "mv /config/kernel/granted /config/kernel/elsewhere"] {
+            let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+            assert!(!result.ok() && result.err.contains("read-only for"), "{command}: {result:?}");
+        }
+        // The grant covers `/config/rc`, yet the character cannot widen it:
+        // the grant files are host-only.
+        for command in [
+            format!("echo 'version = 1' > /config/rc/{TEST_PERFORMER}/config-writes.toml"),
+            format!("echo \"write = ['/config']\" >> /config/rc/{TEST_PERFORMER}/config-writes.toml"),
+            format!("rm /config/rc/{TEST_PERFORMER}/config-writes.toml"),
+            format!("mv /config/rc/{TEST_PERFORMER} /config/rc/elsewhere"),
+            format!("echo 'version = 1' > /config/rc/{TEST_PERFORMER}/authority.toml"),
+        ] {
+            let result = kaish.execute_with_options(&command, ExecuteOptions::default()).await.unwrap();
+            assert!(!result.ok(), "{command}: {result:?}");
+        }
+        assert_eq!(std::fs::read_to_string(grant_dir.join("config-writes.toml")).unwrap(),
+            "version = 1\nwrite = [\"/config/kernel/granted\", \"/config/rc\"]\n");
+        assert!(!d.kernel().vfs().exists(std::path::Path::new("/config/kernel/other.txt")).await);
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// The kernel file tools refuse what the shell refuses, before the file
+    /// cache holds anything.
+    #[tokio::test]
+    async fn file_tools_refuse_a_characters_config_writes() {
+        use crate::mcp::{CallContext, InstanceId, KernelCallParams};
+        use crate::vfs::VfsOps;
+        let (d, _, agent, person) = config_fixture().await;
+        let file = InstanceId::new(crate::mcp::servers::file::FileToolsServer::INSTANCE);
+        let call = |who: PrincipalId, tool: &str, arguments: serde_json::Value| {
+            let d = d.clone();
+            let tool = tool.to_string();
+            let file = file.clone();
+            async move {
+                let context = register_context(&d, None, None, who);
+                grant_broad_binding(&d, context, false).await;
+                let mut ctx = CallContext::new(who, context, SessionId::new(), d.kernel_id());
+                ctx.cwd = Some("/".into());
+                d.kernel().broker().call_tool(KernelCallParams { instance: file, tool: tool.into(), arguments },
+                    &ctx, tokio_util::sync::CancellationToken::new()).await.unwrap()
+            }
+        };
+        for (tool, args) in [
+            ("write", serde_json::json!({"path": "/config/kernel/new.txt", "content": "new"})),
+            ("write", serde_json::json!({"path": "/config/rc/kohai/held.txt", "content": "over"})),
+            ("edit", serde_json::json!({"path": "/config/kernel/held.txt", "old_string": "held", "new_string": "edited"})),
+            ("edit", serde_json::json!({"path": "/config/kernel/created.txt", "old_string": "", "new_string": "new"})),
+        ] {
+            let result = call(agent, tool, args.clone()).await;
+            let text = format!("{result:?}");
+            assert!(result.is_error && text.contains(&format!("read-only for {TEST_PERFORMER}")), "{tool} {args}: {text}");
+        }
+        assert_eq!(config_unchanged(&d).await, Vec::<String>::new());
+        assert!(!d.kernel().vfs().exists(std::path::Path::new("/config/kernel/created.txt")).await);
+        let result = call(person, "write", serde_json::json!({"path": "/config/kernel/new.txt", "content": "new"})).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(d.kernel().vfs().read_all(std::path::Path::new("/config/kernel/new.txt")).await.unwrap(), b"new");
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// An editor session a character opened saves nothing into `/config`;
+    /// the buffer stays, and the person's own session saves.
+    #[tokio::test]
+    async fn the_editor_refuses_a_characters_config_save() {
+        use crate::vfs::VfsOps;
+        let (d, _, agent, person) = config_fixture().await;
+        let path = "/config/kernel/held.txt";
+        for who in [agent, person] {
+            let context = register_context(&d, None, None, who);
+            let opener = crate::editor::EditorOpener { principal: who, performer: who, reviewer: None,
+                context_id: context, session_id: SessionId::new() };
+            let (id, _) = d.kernel().editor_open_as(path, Some(opener)).await.unwrap();
+            let state = d.kernel().editor_keys(id, "ggdGiedited<Esc>:w<CR>", who).await.unwrap();
+            let saved = d.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap();
+            if who == agent {
+                let message = state.message.unwrap_or_default();
+                assert!(message.contains(&format!("read-only for {TEST_PERFORMER}")), "{message}");
+                assert_eq!(saved, b"held");
+                let message = d.kernel().editor_save(id).await.unwrap().message.unwrap_or_default();
+                assert!(message.contains("read-only for"), "{message}");
+                assert_eq!(d.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap(), b"held");
+                d.kernel().editor_quit(id, who).unwrap();
+            } else {
+                assert_eq!(String::from_utf8(saved).unwrap().trim_end(), "edited", "{:?}", state.message);
+            }
+        }
+        d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 }

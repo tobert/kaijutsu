@@ -42,6 +42,7 @@ use kaish_kernel::{
 
 use crate::Kernel as KaijutsuKernel;
 use crate::block_store::SharedBlockStore;
+use crate::vfs::ConfigWrites;
 use kaijutsu_types::paths::{DOCS_ROOT, SWAP_ROOT};
 use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
@@ -422,6 +423,28 @@ impl EmbeddedKaish {
         output: OutputProfile,
         configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
     ) -> Result<Self> {
+        Self::with_identity_writes(
+            name, blocks, kernel, project_root, identity, session_contexts, external_exec, output, None,
+            configure_tools,
+        )
+    }
+
+    /// [`Self::with_identity`] with the shell's `/config` reach given: `None`
+    /// takes the performer's (`KernelDb::config_writes_for`), and the rc
+    /// lifecycle passes [`ConfigWrites::Open`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_identity_writes(
+        name: &str,
+        blocks: SharedBlockStore,
+        kernel: Arc<KaijutsuKernel>,
+        project_root: Option<PathBuf>,
+        identity: ShellIdentity,
+        session_contexts: SessionContextMap,
+        external_exec: ExternalExec,
+        output: OutputProfile,
+        config_writes: Option<ConfigWrites>,
+        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
+    ) -> Result<Self> {
         Self::with_identity_mode(
             name,
             blocks,
@@ -433,6 +456,7 @@ impl EmbeddedKaish {
             external_exec,
             output,
             None,
+            config_writes,
             configure_tools,
         )
     }
@@ -464,6 +488,7 @@ impl EmbeddedKaish {
             external_exec,
             output,
             Some(jobs),
+            None,
             configure_tools,
         )
     }
@@ -499,6 +524,8 @@ impl EmbeddedKaish {
             // The read-only shell is always model-facing.
             OutputProfile::Agent(preview),
             None,
+            // Every write is refused; the reach is never consulted.
+            Some(ConfigWrites::Open),
             configure_tools,
         )
     }
@@ -521,10 +548,17 @@ impl EmbeddedKaish {
         external_exec: ExternalExec,
         output: OutputProfile,
         jobs_override: Option<Arc<kaish_kernel::scheduler::JobManager>>,
+        config_writes: Option<ConfigWrites>,
         configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
     ) -> Result<Self> {
         let ShellIdentity { context: context_id, session: session_id, .. } = identity;
         session_contexts.entry(session_id).or_insert(context_id);
+        // The performer's `/config` reach: what a context's shell writes is
+        // the performer's act, whoever typed it (`vfs::config_writes`).
+        let config_writes = match config_writes {
+            Some(writes) => writes,
+            None => kernel.kernel_db().lock().config_writes_for(identity.performer),
+        };
 
         // The kernel's own file cache — the same instance the MCP file tools
         // use, built once at kernel construction. Routing MountBackend
@@ -556,6 +590,7 @@ impl EmbeddedKaish {
                 docs_backend.clone(),
                 file_cache,
                 identity.performer,
+                config_writes,
             ))
         };
 

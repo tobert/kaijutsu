@@ -89,6 +89,16 @@ impl KjDispatcher {
                 if let Err(denied) = self.require_cap(caller, write_cap(), "swap ack") {
                     return denied;
                 }
+                // Ack writes the buffer to disk, so it meets the performer's
+                // `/config` reach like any other write (`vfs::config_writes`).
+                let writes = if caller.privileged {
+                    crate::vfs::ConfigWrites::Open
+                } else {
+                    self.kernel_db().lock().config_writes_for(caller.inv.actor_id)
+                };
+                if let Err(e) = writes.check(self.kernel().vfs(), std::path::Path::new(&path), crate::vfs::Reach::Follow).await {
+                    return KjResult::Err(format!("kj swap ack: {e}"));
+                }
                 self.swap_ack(&path).await
             }
             SwapCommand::Discard { path } => {

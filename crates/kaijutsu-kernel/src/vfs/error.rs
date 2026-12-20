@@ -28,6 +28,11 @@ pub enum VfsError {
     #[error("{0}")]
     ReadOnlyMount(Box<ReadOnlyMount>),
 
+    /// A write under `/config` refused for a character that is not a person
+    /// (`vfs::config_writes`).
+    #[error("{0}")]
+    ConfigReadOnly(Box<ConfigReadOnly>),
+
     /// Expected a directory.
     #[error("not a directory: {0}")]
     NotADirectory(String),
@@ -142,7 +147,7 @@ impl VfsError {
             // An escaping path is refused, not missing — saying NotFound
             // would invite the caller to create it.
             VfsError::PermissionDenied(_) | VfsError::PathEscapesRoot(_) => K::PermissionDenied,
-            VfsError::ReadOnly | VfsError::ReadOnlyMount(_) => K::ReadOnly,
+            VfsError::ReadOnly | VfsError::ReadOnlyMount(_) | VfsError::ConfigReadOnly(_) => K::ReadOnly,
             VfsError::NotADirectory(_) => K::NotADirectory,
             VfsError::IsADirectory(_) => K::IsADirectory,
             VfsError::DirectoryNotEmpty(_) => K::NotEmpty,
@@ -269,6 +274,9 @@ impl From<VfsError> for io::Error {
             VfsError::ReadOnlyMount(refusal) => {
                 io::Error::new(io::ErrorKind::PermissionDenied, refusal.to_string())
             }
+            VfsError::ConfigReadOnly(refusal) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, refusal.to_string())
+            }
             VfsError::NotADirectory(msg) => io::Error::new(io::ErrorKind::NotADirectory, msg),
             VfsError::IsADirectory(msg) => io::Error::new(io::ErrorKind::IsADirectory, msg),
             VfsError::DirectoryNotEmpty(msg) => {
@@ -354,6 +362,42 @@ impl ReadOnlyMount {
 }
 
 impl std::fmt::Display for ReadOnlyMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.reason())
+    }
+}
+
+/// A write under `/config` refused for a character that is not a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigReadOnly {
+    /// The path the write named.
+    pub path: String,
+    /// The `/config` tree the write would change.
+    pub tree: String,
+    /// The character refused.
+    pub character: String,
+    /// Why the character's grant file could not be used, when it could not.
+    pub unusable: Option<String>,
+}
+
+impl ConfigReadOnly {
+    /// The refusal without the path, for callers that print the path
+    /// themselves (`touch: PATH: ...`).
+    pub fn reason(&self) -> String {
+        let name = &self.character;
+        let mut out = format!(
+            "{} is read-only for {name}; nothing was written. A person grants {name} writes under /config \
+             in rc/{name}/config-writes.toml on the host.",
+            self.tree
+        );
+        if let Some(why) = &self.unusable {
+            out.push_str(&format!(" That file is unusable, so it grants nothing: {why}"));
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for ConfigReadOnly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.path, self.reason())
     }

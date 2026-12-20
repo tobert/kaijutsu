@@ -19,6 +19,7 @@
 
 mod activity;
 pub mod backends;
+pub mod config_writes;
 mod error;
 mod mount;
 mod ops;
@@ -30,7 +31,8 @@ pub use backends::{
     AuthorityGuard, CasFs, cas_object_at, LocalBackend, MemoryBackend, RosterFs, SHARE_OP_TIMEOUT, ShareFs, ShareRegisterError,
     ShareRegistry, ShareRow,
 };
-pub use error::{MountRow, ReadOnlyMount, VfsError, VfsResult};
+pub use config_writes::{CONFIG_WRITES_FILE, ConfigWrites, Reach, ScopedVfs};
+pub use error::{ConfigReadOnly, MountRow, ReadOnlyMount, VfsError, VfsResult};
 pub use mount::{
     MountInfo, MountTable, SNAPSHOT_MAX_DEPTH, SNAPSHOT_MAX_ENTRIES, BASELINE_GENERATION,
 };

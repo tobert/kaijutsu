@@ -14,6 +14,7 @@ use kaijutsu_kernel::runtime::console_assist::{
     AssistState, DecideError, DecideReceipt, HumanOrigin, InputRefusal, OwnerUserKey, ProposalOp, ReadAs, ReadRefusal, ResultKind,
     StopReceipt,
 };
+use kaijutsu_kernel::vfs::ConfigWrites;
 use kaijutsu_types::{ContextId, PrincipalId};
 
 use crate::auth_db::KeyRole;
@@ -44,6 +45,34 @@ impl Reader {
             fingerprint: conn.key_fingerprint.clone(),
             keyring: conn.keyring.clone(),
         }
+    }
+
+    /// A reader for a connection that has no [`ConnectionState`] (SFTP).
+    pub(crate) fn new(
+        principal: PrincipalId,
+        fingerprint: Option<String>,
+        keyring: Option<std::sync::Arc<parking_lot::Mutex<crate::auth_db::AuthDb>>>,
+    ) -> Self {
+        Self { principal, fingerprint, keyring }
+    }
+
+    /// What this connection may change under `/config`
+    /// (`kaijutsu_kernel::vfs::config_writes`): its character's reach, except
+    /// that a person writes there only with their `user` key. Another key
+    /// bound to a person (a bridge's `specialized-mcp` key) writes no tree.
+    pub(crate) fn config_writes(&self, kernel: &Kernel) -> ConfigWrites {
+        let (writes, name) = {
+            let db = kernel.kernel_db().lock();
+            let name = db.get_character(self.principal).ok().flatten().map(|sheet| sheet.name);
+            (db.config_writes_for(self.principal), name)
+        };
+        if writes == ConfigWrites::Open && self.verified_user().is_err() {
+            return ConfigWrites::Unusable {
+                name: name.unwrap_or_else(|| self.principal.to_string()),
+                reason: "this connection's key is not the person's user key".to_string(),
+            };
+        }
+        writes
     }
 
     /// The person behind this connection, if its key is a `user` key now.

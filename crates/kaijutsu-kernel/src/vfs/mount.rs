@@ -250,6 +250,86 @@ impl MountTable {
         }))
     }
 
+    /// The `/config` paths a change at `path` would reach, each with its tree
+    /// (the mount point under `/config`): the name itself when it is under
+    /// `/config`, and the host file it resolves to when that lies in a host
+    /// directory a `/config` tree mounts, whichever mount named it. A host
+    /// directory above a tree's root reaches the whole tree. Empty for a
+    /// change outside every tree. See `vfs::config_writes`.
+    pub async fn config_targets(&self, path: &Path, reach: super::config_writes::Reach) -> Vec<(PathBuf, PathBuf)> {
+        let config = Path::new(kaijutsu_types::paths::CONFIG_NAMESPACE_ROOT);
+        let named = super::config_writes::lexical(path);
+        let mut out = Vec::new();
+        let trees: Vec<(PathBuf, Option<PathBuf>)> = self
+            .mounts
+            .read()
+            .await
+            .iter()
+            .filter(|(point, _)| point.starts_with(config))
+            .map(|(point, fs)| (point.clone(), fs.real_root()))
+            .collect();
+        if named.starts_with(config) {
+            let tree = trees
+                .iter()
+                .filter(|(point, _)| named.starts_with(point))
+                .max_by_key(|(point, _)| point.as_os_str().len())
+                .map_or_else(|| config.to_path_buf(), |(point, _)| point.clone());
+            out.push((named.clone(), tree));
+        }
+        // The table routes the path as given, by string prefix, and the
+        // backend resolves what follows the mount point; judge the host file
+        // that route reaches as well as the normalized name's, so no spelling
+        // (`..`, `.`, `//`) lands in a tree the other avoids.
+        let mut hosts: Vec<PathBuf> = Vec::new();
+        for spelling in [named.as_path(), path] {
+            let Ok((fs, rel)) = self.find_mount(spelling).await else { continue };
+            let Some(root) = fs.real_root() else { continue };
+            let host = if rel.as_os_str().is_empty() { root } else { root.join(rel) };
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        if hosts.is_empty() {
+            return out;
+        }
+        let roots: Vec<(PathBuf, PathBuf)> = trees
+            .into_iter()
+            .filter_map(|(point, root)| Some((point, root?)))
+            .collect();
+        let found = tokio::task::spawn_blocking(move || {
+            let roots: Vec<(PathBuf, PathBuf)> =
+                roots.into_iter().map(|(point, root)| (point, root.canonicalize().unwrap_or(root))).collect();
+            let mut found = Vec::new();
+            for host in hosts {
+                let resolved = super::config_writes::resolve_host(&host, reach);
+                // Removing or moving a directory above a tree takes the tree with it.
+                if let Some((point, _)) = roots.iter().find(|(_, root)| root.starts_with(&resolved) && *root != resolved) {
+                    found.push((point.clone(), point.clone()));
+                    continue;
+                }
+                // The deepest tree root containing the file owns it.
+                let owner = roots
+                    .iter()
+                    .filter_map(|(point, root)| {
+                        let rel = resolved.strip_prefix(root).ok()?.to_path_buf();
+                        Some((root.as_os_str().len(), point.clone(), rel))
+                    })
+                    .max_by_key(|(depth, _, _)| *depth)
+                    .map(|(_, point, rel)| (if rel.as_os_str().is_empty() { point.clone() } else { point.join(rel) }, point));
+                found.extend(owner);
+            }
+            found
+        })
+        .await
+        .unwrap_or_default();
+        for target in found {
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
     /// Replace a backend's bare [`VfsError::ReadOnly`] for `path` with
     /// [`Self::read_only_refusal`]; any other result passes through.
     async fn name_refusal<T>(&self, path: &Path, result: VfsResult<T>) -> VfsResult<T> {

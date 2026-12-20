@@ -284,12 +284,13 @@ impl KjDispatcher {
             }
         };
 
-        // `add` installs; it never replaces. Replacing is an ordinary file
-        // write, and naming that is more useful than a second rc verb for it.
+        // `add` installs; it never replaces. Replacing is `rm` then `add`, or
+        // a person's own file write; `/config` is read-only to characters
+        // (`vfs::config_writes`), so the verbs come first.
         if self.rc_exists(path).await {
             return KjResult::Err(format!(
                 "kj rc add: '{path}' already exists\n\
-                 rewrite it in place with `vi '{path}'`, or `kj rc rm '{path}'` first"
+                 `kj rc rm '{path}'` first, then add it again; a person can also rewrite it in place with `vi '{path}'`"
             ));
         }
         if let Err(e) = self.write_rc_file(path, content).await {

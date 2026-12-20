@@ -110,6 +110,8 @@ pub struct FileToolsServer {
     cache: Arc<FileDocumentCache>,
     vfs: Arc<MountTable>,
     guard: Option<WorkspaceGuard>,
+    /// Answers each performer's `/config` reach (`vfs::config_writes`).
+    config_db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
     /// Where `view_image` attaches its image.
     images: super::block::ImageStore,
     notif_tx: broadcast::Sender<ServerNotification>,
@@ -126,6 +128,7 @@ impl FileToolsServer {
         cache: Arc<FileDocumentCache>,
         vfs: Arc<MountTable>,
         guard: Option<WorkspaceGuard>,
+        config_db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
         images: super::block::ImageStore,
     ) -> Self {
         let (notif_tx, _) = broadcast::channel(16);
@@ -134,6 +137,7 @@ impl FileToolsServer {
             cache,
             vfs,
             guard,
+            config_db,
             images,
             notif_tx,
             #[cfg(test)]
@@ -244,6 +248,8 @@ impl McpServerLike for FileToolsServer {
                     && let Err(denied) = guard.check_write(&tool_ctx, &path)
                 {
                     denied
+                } else if let Some(denied) = self.refuse_config_write(tool_ctx.inv.actor_id, &path).await {
+                    denied
                 } else {
                     self.apply_edit_plan(p, path, &tool_ctx).await
                 }
@@ -255,6 +261,8 @@ impl McpServerLike for FileToolsServer {
                 if let Some(ref guard) = self.guard
                     && let Err(denied) = guard.check_write(&tool_ctx, &path)
                 {
+                    denied
+                } else if let Some(denied) = self.refuse_config_write(tool_ctx.inv.actor_id, &path).await {
                     denied
                 } else {
                     self.write_file(path, p.content, tool_ctx.inv.actor_id).await
@@ -346,6 +354,14 @@ impl McpServerLike for FileToolsServer {
 }
 
 impl FileToolsServer {
+    /// The refusal for a change at `path` outside the performer's `/config`
+    /// reach, before the file cache or the disk sees it.
+    async fn refuse_config_write(&self, actor: kaijutsu_types::PrincipalId, path: &str) -> Option<ExecResult> {
+        let writes = self.config_db.lock().config_writes_for(actor);
+        let refused = writes.check(&self.vfs, std::path::Path::new(path), crate::vfs::Reach::Follow).await;
+        refused.err().map(|e| ExecResult::failure(1, e.to_string()))
+    }
+
     /// Store the image in CAS and append it to the calling context's log as an
     /// Asset block; hydration places it after this call's result.
     async fn view_image(&self, path: &str, tool_ctx: &CallContext) -> McpResult<ExecResult> {
@@ -1121,6 +1137,7 @@ mod tests {
             cache,
             vfs,
             None,
+            test_kernel_db(),
             super::super::block::ImageStore {
                 documents: shared_block_store(PrincipalId::system()),
                 cas: Arc::new(FileStore::at_path(cas_dir)),
@@ -2317,7 +2334,7 @@ mod tests {
         let cache = Arc::new(FileDocumentCache::new(blocks.clone(), vfs.clone(), test_kernel_db()));
         let cas_dir = tempfile::tempdir().unwrap().keep();
         let server = Arc::new(FileToolsServer::new(
-            cache, vfs, None,
+            cache, vfs, None, test_kernel_db(),
             super::super::block::ImageStore {
                 documents: blocks.clone(),
                 cas: Arc::new(FileStore::at_path(cas_dir)),

@@ -833,6 +833,7 @@ impl Kernel {
                     file_cache,
                     self.vfs.clone(),
                     workspace_guard,
+                    kernel_db.clone(),
                     crate::mcp::servers::ImageStore { documents, cas: self.cas.clone(), turns: self.turn_state.clone() },
                 )),
                 InstancePolicy::for_kernel(self),
@@ -2036,6 +2037,9 @@ impl Kernel {
                                 go = None;
                             }
                         }
+                    } else if let Some(refused) = self.editor_config_refusal(id, fp).await {
+                        message = Some(refused);
+                        go = None;
                     } else if let Err(e) = self.file_cache.flush_one_guarded(fp, update.forced).await {
                         message = Some(flush_error_message(fp, &e, self.id()));
                         go = None;
@@ -2087,7 +2091,14 @@ impl Kernel {
                         break;
                     }
                 }
-                let flush_err = if mark_err.is_none()
+                let refused = if mark_err.is_none() && update.saved {
+                    self.config_refusal_for(&typists, fp).await
+                } else {
+                    None
+                };
+                let flush_err = if refused.is_some() {
+                    refused
+                } else if mark_err.is_none()
                     && update.saved
                     && let Err(e) = self.file_cache.flush_one_guarded(fp, update.forced).await
                 {
@@ -2236,6 +2247,8 @@ impl Kernel {
                 }
                 Err(e) => Some(e),
             }
+        } else if let Some(refused) = self.editor_config_refusal(id, &fp).await {
+            Some(refused)
         } else if let Err(e) = self.file_cache.flush_one_guarded(&fp, false).await {
             Some(flush_error_message(&fp, &e, self.id()))
         } else {
@@ -2243,6 +2256,24 @@ impl Kernel {
             self.write_editor_recovery(id)
         };
         self.publish_current_editor_state(id, message)
+    }
+
+    /// The refusal for saving `path` from editor session `id`, when it lands
+    /// in a `/config` tree outside the reach of any of the session's typists
+    /// (`vfs::config_writes`). A save writes for everyone who opened it.
+    async fn editor_config_refusal(&self, id: crate::editor::EditorSessionId, path: &str) -> Option<String> {
+        let typists = self.editor_sessions.lock().0.session_typists(id);
+        self.config_refusal_for(&typists, path).await
+    }
+
+    async fn config_refusal_for(&self, typists: &[PrincipalId], path: &str) -> Option<String> {
+        for typist in typists {
+            let writes = self.kernel_db().lock().config_writes_for(*typist);
+            if let Err(e) = writes.check(&self.vfs, Path::new(path), crate::vfs::Reach::Follow).await {
+                return Some(e.to_string());
+            }
+        }
+        None
     }
 
     /// Roll loaded files back to their checkpoints, close the session, and mark

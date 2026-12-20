@@ -125,6 +125,34 @@ Every read, allowed or refused, writes one row to `cas_reads` in `kernel.db` bef
 
 Not recorded: listing or stat of `/v/cas` (names and sizes only), including `Vfs` `snapshot` and `getattr`, a file tool read or `kj cp` of a `/v/cas` path, and the reads the kernel makes on a verb's or a turn's behalf (media blocks hydrated into a model request, `kj audio render`, `kj play`, track playback, council evidence). The rows are never pruned.
 
+## `/config` and the kernel's state
+
+Every `/config` tree is read-only to a character: a model's shell, an agent
+key's shell or MCP session, the file tools, vi, `kj cp`, the RPC `Vfs`
+capability and SFTP all refuse a change there and still read. The person
+writes through their own client with their `user` key; the rc lifecycle and
+the sanctioned verbs (`kj rc add`, `kj rc rm`, `kj config reset`, for a
+`house` holder) write as before. To let a character write named trees or
+paths, write `<config-root>/rc/<character>/config-writes.toml` on the host
+(`docs/character-authority.md`, Config writes). No context, verb or rc
+script can write that file.
+
+No mount serves the kernel's own state, to anyone: the data directory
+(`kernel.db`, stored objects, the index) and the directory that keeps
+`auth.db` and the host key (by default `$XDG_DATA_HOME/kaijutsu`). The
+read-only host root names them in a listing; every read, stat, list, write
+or move at or below them is refused, whatever the spelling (`..`, `.`, `//`,
+a link). This includes the person's own key: the mounts see no caller. A
+`/config` tree kept inside the data directory still reads through
+`/config`. Change kernel state with `kj` and keys with the server CLI above.
+A process holding `exec` runs as the service's Unix user and can still open
+them.
+
+A deploy of this rule changes what agents can do. Before it, a context with
+`file:write` could change `/config/kernel` (the council policy, `gate.toml`)
+and its own rc scripts. Grant what a character legitimately maintains in
+`config-writes.toml` first.
+
 ## The macOS LaunchAgent
 
 On macOS, `contrib/install-launchd.sh` builds a release binary, copies it to `~/bin/kaijutsu-server`, and runs it as the LaunchAgent `local.kaijutsu-server`, logging to `~/Library/Logs/kaijutsu-server.log`. Re-running it deploys a new build. Bootstrap the kernel first, with the agent stopped:

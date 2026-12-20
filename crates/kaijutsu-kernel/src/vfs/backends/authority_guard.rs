@@ -1,6 +1,7 @@
 //! Guard for host mounts: character authority files are host-only.
 //!
-//! `<rc host root>/<character>/authority.toml` is read by the kernel straight
+//! `<rc host root>/<character>/authority.toml`, and the grant of `/config`
+//! writes beside it, `config-writes.toml`, are read by the kernel straight
 //! from the host. No context, shell, `kj` verb, file tool or editor may read,
 //! write, list, stat, rename onto, delete or link to it through the VFS, so the
 //! file cannot be edited by the character it constrains.
@@ -25,10 +26,14 @@ use crate::vfs::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
 /// the rc host root.
 const AUTHORITY_FILE: &str = "authority.toml";
 
+/// The host-only grant of `/config` writes, protected the same way
+/// (`vfs::config_writes`).
+const CONFIG_WRITES_FILE: &str = crate::vfs::config_writes::CONFIG_WRITES_FILE;
+
 /// Any ASCII-case spelling counts: a case-insensitive host opens
 /// `Authority.toml` as the file itself.
 fn is_authority_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(AUTHORITY_FILE))
+    name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(AUTHORITY_FILE) || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE))
 }
 
 /// Symlink hops chased while resolving a dangling link before failing closed.
@@ -59,6 +64,12 @@ struct Judge {
     root: PathBuf,
     /// Canonical host root of the rc tree.
     rc: PathBuf,
+    /// The kernel's own state, refused at and below each path
+    /// ([`AuthorityGuard::with_kernel_state`]).
+    state: Vec<PathBuf>,
+    /// Paths inside `state` that stay served: the `/config` trees, when the
+    /// state directory holds them.
+    served: Vec<PathBuf>,
 }
 
 impl Judge {
@@ -123,6 +134,16 @@ impl Judge {
         host.starts_with(&self.rc)
     }
 
+    /// At or below a kernel state path and not inside a served tree.
+    fn is_state(&self, host: &Path) -> bool {
+        self.state.iter().any(|dir| host.starts_with(dir)) && !self.served.iter().any(|tree| host.starts_with(tree))
+    }
+
+    /// Moving `host` would carry kernel state with it.
+    fn holds_state(&self, host: &Path) -> bool {
+        self.state.iter().any(|dir| dir.starts_with(host))
+    }
+
     fn is_authority(&self, host: &Path) -> bool {
         let Ok(rel) = host.strip_prefix(&self.rc) else { return false };
         // Character names may contain `/`, so any depth below the rc root counts.
@@ -185,12 +206,46 @@ impl AuthorityGuard {
         let rc = rc_host_root.canonicalize().unwrap_or_else(|_| rc_host_root.to_path_buf());
         let root = inner.root().to_path_buf();
         let active = root.starts_with(&rc) || rc.starts_with(&root);
-        Self { inner, judge: Judge { root, rc }, active }
+        Self { inner, judge: Judge { root, rc, state: Vec::new(), served: Vec::new() }, active }
+    }
+
+    /// Also refuse the kernel's own state, for read and write, at and below
+    /// each of `state`: the data directory (`kernel.db`, CAS objects, the
+    /// index), the directory holding `auth.db` and the host key, and the
+    /// database files by name. The kernel opens them directly; no caller
+    /// reaches them through the VFS. Paths under `served` (the `/config`
+    /// trees, when a test or a small install keeps them inside the data
+    /// directory) stay served. Names stay visible in their parent's listing.
+    pub fn with_kernel_state(
+        mut self, state: impl IntoIterator<Item = PathBuf>, served: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let canonical = |path: PathBuf| match path.canonicalize() {
+            Ok(path) => path,
+            Err(_) => match (path.parent(), path.file_name()) {
+                (Some(dir), Some(name)) => dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(name),
+                _ => path,
+            },
+        };
+        for path in state {
+            let path = canonical(path);
+            self.active |= path.starts_with(&self.judge.root) || self.judge.root.starts_with(&path);
+            self.judge.state.push(path);
+        }
+        self.judge.served.extend(served.into_iter().map(canonical));
+        self
     }
 
     fn refusal(path: &Path) -> VfsError {
         VfsError::permission_denied(format!(
             "{} is a character authority file; it is edited on the host, not through the VFS",
+            path.display()
+        ))
+    }
+
+    fn state_refusal(path: &Path) -> VfsError {
+        VfsError::permission_denied(format!(
+            "{} is the kernel's own state (its databases, keys and stored objects); the VFS does not serve it. \
+             Read and change kernel state with `kj`; a person administers keys with the server CLI",
             path.display()
         ))
     }
@@ -210,10 +265,22 @@ impl AuthorityGuard {
             return Ok(());
         }
         let owned = path.to_path_buf();
-        let protected = self
-            .judge(move |j| Ok(j.is_authority(&j.lexical(&owned)) || j.is_authority(&j.resolve(&owned, mode)?)))
+        let (authority, state) = self
+            .judge(move |j| {
+                let (named, resolved) = (j.lexical(&owned), j.resolve(&owned, mode)?);
+                Ok((
+                    j.is_authority(&named) || j.is_authority(&resolved),
+                    j.is_state(&named) || j.is_state(&resolved),
+                ))
+            })
             .await?;
-        if protected { Err(Self::refusal(path)) } else { Ok(()) }
+        if authority {
+            Err(Self::refusal(path))
+        } else if state {
+            Err(Self::state_refusal(path))
+        } else {
+            Ok(())
+        }
     }
 
     /// Refuse moving a name that carries authority files with it.
@@ -222,8 +289,19 @@ impl AuthorityGuard {
             return Ok(());
         }
         let owned = path.to_path_buf();
-        let holds = self.judge(move |j| Ok(j.holds_authority(&j.resolve(&owned, Resolve::Name)?))).await?;
-        if holds { Err(Self::refusal(&path.join(AUTHORITY_FILE))) } else { Ok(()) }
+        let (authority, state) = self
+            .judge(move |j| {
+                let source = j.resolve(&owned, Resolve::Name)?;
+                Ok((j.holds_authority(&source), j.holds_state(&source)))
+            })
+            .await?;
+        if authority {
+            Err(Self::refusal(&path.join(AUTHORITY_FILE)))
+        } else if state {
+            Err(Self::state_refusal(path))
+        } else {
+            Ok(())
+        }
     }
 
     /// A rename into the rc tree may not bring an authority file, or a link
@@ -295,12 +373,18 @@ impl VfsOps for AuthorityGuard {
             return self.inner.readdir(path).await;
         }
         let owned = path.to_path_buf();
-        let hide = self
-            .judge(move |j| Ok(j.hides_authority(&j.lexical(&owned)) || j.hides_authority(&j.resolve(&owned, Resolve::Follow)?)))
+        let (hide, state) = self
+            .judge(move |j| {
+                let (named, resolved) = (j.lexical(&owned), j.resolve(&owned, Resolve::Follow)?);
+                Ok((j.hides_authority(&named) || j.hides_authority(&resolved), j.is_state(&named) || j.is_state(&resolved)))
+            })
             .await?;
+        if state {
+            return Err(Self::state_refusal(path));
+        }
         let mut entries = self.inner.readdir(path).await?;
         if hide {
-            entries.retain(|e| !e.name.eq_ignore_ascii_case(AUTHORITY_FILE));
+            entries.retain(|e| !is_authority_name(std::ffi::OsStr::new(&e.name)));
         }
         Ok(entries)
     }
@@ -534,6 +618,66 @@ mod tests {
         assert_refused(t.write_all(&p("claude/create/deep/authority.toml"), b"x").await, "deep write");
         // a new character directory can hold its other files
         t.write_all(&p("newchar/rc.toml"), b"n\n").await.unwrap();
+    }
+
+    /// The grant of `/config` writes is host-only like `authority.toml`, so
+    /// no character can write its own grant, whatever its `/config` reach.
+    #[tokio::test]
+    async fn the_config_writes_grant_is_host_only_too() {
+        let (t, d) = rc().await;
+        let f = p("claude/config-writes.toml");
+        assert_refused(t.write_all(&f, b"version = 1\nwrite = [\"/config\"]\n").await, "create the grant");
+        std::fs::write(d.path().join("claude/config-writes.toml"), "version = 1\n").unwrap();
+        assert_refused(t.read_all(&f).await, "read the grant");
+        assert_refused(t.write_all(&f, b"version = 1\nwrite = [\"/config\"]\n").await, "rewrite the grant");
+        assert_refused(t.unlink(&f).await, "remove the grant");
+        assert_refused(t.write_all(&p("claude/Config-Writes.toml"), b"x").await, "case variant");
+        let names: Vec<_> = t.readdir(&p("claude")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!names.iter().any(|n| n == "config-writes.toml"), "{names:?}");
+        assert_eq!(std::fs::read_to_string(d.path().join("claude/config-writes.toml")).unwrap(), "version = 1\n");
+    }
+
+    /// The kernel's state directory is refused at and below, by every route
+    /// and spelling, except a `/config` tree kept inside it; its name stays
+    /// in its parent's listing.
+    #[tokio::test]
+    async fn the_kernel_state_is_never_served() {
+        let d = TempDir::new().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(data.join("kernel")).unwrap();
+        std::fs::create_dir_all(data.join("config/kernel")).unwrap();
+        for name in ["kernel/kernel.db", "kernel/kernel.db-wal", "auth.db", "host_key", "config/kernel/gate.toml"] {
+            std::fs::write(data.join(name), "bytes").unwrap();
+        }
+        std::fs::write(d.path().join("notes.txt"), "bytes").unwrap();
+        symlink(data.join("kernel/kernel.db"), d.path().join("alias")).unwrap();
+        symlink(&data, d.path().join("dir-alias")).unwrap();
+        let rc = d.path().join("rc");
+        std::fs::create_dir_all(&rc).unwrap();
+        let t = MountTable::new();
+        t.mount("/host", AuthorityGuard::new(LocalBackend::new(d.path()), &rc)
+            .with_kernel_state([data.clone()], [data.join("config/kernel")])).await;
+        let refused = |r: VfsResult<Vec<u8>>, what: &str| match r {
+            Err(e) => assert!(e.is_permission_denied() && e.to_string().contains("kernel's own state"), "{what}: {e}"),
+            Ok(_) => panic!("{what}: was served"),
+        };
+        for path in ["/host/data/kernel/kernel.db", "/host/data/kernel/kernel.db-wal", "/host/data/auth.db",
+            "/host/data/host_key", "/host/alias", "/host/dir-alias/auth.db", "/host/data/kernel/../auth.db",
+            "/host/./data/auth.db", "/host//data/auth.db", "/host/data/config/../auth.db"] {
+            refused(t.read_all(Path::new(path)).await, path);
+        }
+        assert!(t.readdir(Path::new("/host/data")).await.is_err(), "the state directory does not list");
+        assert!(t.getattr(Path::new("/host/data/kernel")).await.is_err(), "stat");
+        assert!(t.write_all(Path::new("/host/data/kernel/new.db"), b"x").await.is_err(), "write");
+        assert!(t.unlink(Path::new("/host/data/auth.db")).await.is_err(), "unlink");
+        assert!(t.rename(Path::new("/host/data"), Path::new("/host/moved")).await.is_err(), "move the directory");
+        assert!(t.rename(Path::new("/host/notes.txt"), Path::new("/host/data/notes.txt")).await.is_err(), "move into it");
+        assert_eq!(t.read_all(Path::new("/host/data/config/kernel/gate.toml")).await.unwrap(), b"bytes", "a tree inside stays served");
+        assert_eq!(t.read_all(Path::new("/host/notes.txt")).await.unwrap(), b"bytes");
+        let names: Vec<_> = t.readdir(Path::new("/host")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.iter().any(|n| n == "data"), "names stay visible: {names:?}");
+        assert_eq!(std::fs::read_to_string(data.join("auth.db")).unwrap(), "bytes");
+        assert!(data.exists());
     }
 
     #[tokio::test]

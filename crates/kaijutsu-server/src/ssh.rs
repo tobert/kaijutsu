@@ -1193,7 +1193,13 @@ impl server::Handler for ConnectionHandler {
                 // this runs on the server's ambient runtime — no dedicated
                 // thread. `run` spawns the per-connection processing loop and
                 // returns; the loop owns the channel stream until EOF.
-                let vfs = self.registry.kernel.kernel.vfs().clone();
+                // The connection's `/config` reach is read once, when the
+                // session opens.
+                let kernel = &self.registry.kernel.kernel;
+                let reader = crate::console_assist_wire::Reader::new(
+                    principal, self.key_fingerprint.clone(), Some(self.registry.auth_db.clone()));
+                let vfs = std::sync::Arc::new(kaijutsu_kernel::vfs::ScopedVfs::new(
+                    kernel.vfs().clone(), reader.config_writes(kernel)));
                 let session_handler = crate::sftp::SftpSession::new(principal, vfs, self.registry.kernel.kernel_db.clone());
                 russh_sftp::server::run(chan.into_stream(), session_handler).await;
                 session.channel_success(channel)?;

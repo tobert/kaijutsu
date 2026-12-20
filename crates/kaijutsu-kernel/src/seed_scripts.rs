@@ -915,13 +915,17 @@ fn authority_status(root: &std::path::Path, rel: &str) -> std::io::Result<String
     Ok(format!("{rel} ({status})"))
 }
 
-/// True for a character's authority file: `authority.toml` at least one
-/// directory below the rc root (a character name may contain `/`). A diff
-/// names it and never reads it.
+/// True for a character's host-only file: `authority.toml` or
+/// `config-writes.toml` at least one directory below the rc root (a character
+/// name may contain `/`). A diff names it and never reads it.
 pub fn is_authority_path(rel: &str) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
     match segments.split_last() {
-        Some((last, dirs)) if last.eq_ignore_ascii_case("authority.toml") => !dirs.is_empty() && dirs.iter().all(|d| !d.is_empty()),
+        Some((last, dirs))
+            if last.eq_ignore_ascii_case("authority.toml") || last.eq_ignore_ascii_case(crate::vfs::CONFIG_WRITES_FILE) =>
+        {
+            !dirs.is_empty() && dirs.iter().all(|d| !d.is_empty())
+        }
         _ => false,
     }
 }
@@ -2234,7 +2238,7 @@ mod tests {
         for rel in ["kohai/authority.toml", "audio/host/authority.toml", "a/b/c/authority.toml"] {
             assert!(is_authority_path(rel), "{rel}");
         }
-        for rel in ["kohai/Authority.toml", "a/b/AUTHORITY.TOML"] {
+        for rel in ["kohai/Authority.toml", "a/b/AUTHORITY.TOML", "kohai/config-writes.toml", "audio/host/Config-Writes.toml"] {
             assert!(is_authority_path(rel), "{rel}");
         }
         for rel in ["authority.toml", "kohai/create/S10-x.kai", "kohai/authority.toml/x", "/authority.toml", "a//authority.toml"] {

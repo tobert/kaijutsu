@@ -1525,7 +1525,22 @@ pub async fn create_shared_kernel_in(
     std::fs::create_dir_all(&rc_host).map_err(|e| {
         capnp::Error::failed(format!("rc tree at {}: {e}", rc_host.display()))
     })?;
-    let guarded = |backend: LocalBackend| AuthorityGuard::new(backend, &rc_host);
+    // The kernel's own state is never served either: the data directory
+    // (`kernel.db`, CAS objects, the index) and the directory that keeps
+    // `auth.db` and the host key. A `/config` tree kept inside it (a test's
+    // ephemeral layout) stays served.
+    let auth_home = crate::auth_db::AuthDb::default_path();
+    let kernel_state: Vec<std::path::PathBuf> = [
+        Some(resolved_data_dir.clone()),
+        auth_home.parent().map(std::path::Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let served: Vec<std::path::PathBuf> = config_mounts.resolved().into_iter().map(|(_, host_dir)| host_dir).collect();
+    let guarded = |backend: LocalBackend| {
+        AuthorityGuard::new(backend, &rc_host).with_kernel_state(kernel_state.clone(), served.clone())
+    };
 
     // Read-only root
     kernel.mount("/", guarded(LocalBackend::read_only("/"))).await;
@@ -2320,7 +2335,8 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let conn = self.connection.borrow();
         let session = Some((conn.session_id, conn.session_contexts.clone()));
-        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session);
+        let config_writes = crate::console_assist_wire::Reader::of(&conn).config_writes(&self.kernel.kernel);
+        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_writes);
         drop(conn);
         results.get().set_vfs(capnp_rpc::new_client(vfs_impl));
         Promise::ok(())
@@ -8870,6 +8886,8 @@ struct VfsImpl {
     /// chunks; a read at offset 0, or of an object not in this set, is admitted
     /// and recorded, and the chunks that continue it are not.
     admitted: RefCell<HashSet<String>>,
+    /// The connection's `/config` reach, checked before `write` and `create`.
+    config_writes: kaijutsu_kernel::vfs::ConfigWrites,
 }
 
 impl VfsImpl {
@@ -8877,8 +8895,9 @@ impl VfsImpl {
         kernel: Arc<Kernel>,
         principal: PrincipalId,
         session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
+        config_writes: kaijutsu_kernel::vfs::ConfigWrites,
     ) -> Self {
-        Self { kernel, principal, session, admitted: RefCell::default() }
+        Self { kernel, principal, session, admitted: RefCell::default(), config_writes }
     }
 
     /// Admit a read of `path` at `offset` when it names a stored object:
@@ -9068,8 +9087,10 @@ impl vfs::Server for VfsImpl {
             Err(e) => return Promise::err(capnp::Error::failed(format!("{}", e))),
         };
         let kernel = self.kernel.clone();
+        let config_writes = self.config_writes.clone();
 
         Promise::from_future(async move {
+            config_writes.check(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
             let written = kernel
                 .write(Path::new(&path), offset, &data)
                 .await
@@ -9094,8 +9115,10 @@ impl vfs::Server for VfsImpl {
         };
         let mode = params.get_mode();
         let kernel = self.kernel.clone();
+        let config_writes = self.config_writes.clone();
 
         Promise::from_future(async move {
+            config_writes.check(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
             let attr = kernel
                 .create(Path::new(&path), mode)
                 .await
@@ -9234,7 +9257,7 @@ mod vfs_getattr_generation_tests {
                     "a write must stamp a non-zero generation"
                 );
 
-                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), PrincipalId::new(), None));
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), PrincipalId::new(), None, kaijutsu_kernel::vfs::ConfigWrites::Open));
 
                 let wire_gen_1 = wire_generation(&client, "/scratch/a.txt").await;
                 assert_eq!(
@@ -9294,7 +9317,7 @@ mod vfs_getattr_generation_tests {
                 let hash = kernel.cas().store(b"0123456789", "application/octet-stream").unwrap();
                 let path = format!("{}/{}/{hash}", paths::CAS_ROOT, hash.prefix());
                 let reader = PrincipalId::new();
-                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None));
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None, kaijutsu_kernel::vfs::ConfigWrites::Open));
                 let rows = || kernel.kernel_db().lock().cas_reads(Some(reader), None, 100).unwrap();
 
                 assert_eq!(wire_read(&client, &path, 4, 4).await, b"4567");
@@ -9308,7 +9331,7 @@ mod vfs_getattr_generation_tests {
 
                 // `..` that the mount table clamps at `/v/cas` still names the object.
                 let dotted = format!("{}/../{}/{hash}", paths::CAS_ROOT, hash.prefix());
-                let fresh: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None));
+                let fresh: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None, kaijutsu_kernel::vfs::ConfigWrites::Open));
                 assert_eq!(wire_read(&fresh, &dotted, 2, 4).await, b"2345");
                 assert_eq!(rows().len(), 3, "a dotted spelling is recorded");
                 let recorded = rows();

@@ -133,13 +133,13 @@ pub fn parse(text: &str) -> Result<AuthorityFile, AuthorityParseError> {
     Ok(AuthorityFile { native: placement("native", raw.native)?, client: placement("client", raw.client)? })
 }
 
-/// Read `<root>/<character>/authority.toml` without following a symlink at any
-/// component below `root`: each directory is opened with `O_NOFOLLOW` relative
+/// Read `<root>/<character>/<file>` (`authority.toml` or `config-writes.toml`)
+/// without following a symlink at any component below `root`: each directory is opened with `O_NOFOLLOW` relative
 /// to its parent's descriptor, so nothing can be swapped in between a check and
 /// the read. `Ok(None)` only when a component is absent. A link, or a non-file
 /// where the file belongs, is an error: a path a context could have steered
 /// outside the rc tree must never be loaded.
-fn read_beneath(root: &Path, character: &str) -> Result<Option<Vec<u8>>, String> {
+fn read_beneath(root: &Path, character: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
     use rustix::io::Errno;
     use std::io::Read;
@@ -169,26 +169,26 @@ fn read_beneath(root: &Path, character: &str) -> Result<Option<Vec<u8>>, String>
     for entry in rustix::fs::Dir::read_from(&dir).map_err(|e| format!("listing the directory: {}", std::io::Error::from(e)))? {
         let entry = entry.map_err(|e| format!("listing the directory: {}", std::io::Error::from(e)))?;
         let name = entry.file_name().to_bytes();
-        if name.eq_ignore_ascii_case(AUTHORITY_FILE.as_bytes()) {
-            if name != AUTHORITY_FILE.as_bytes() {
-                return Err(format!("the directory holds a case variant of {AUTHORITY_FILE}"));
+        if name.eq_ignore_ascii_case(file.as_bytes()) {
+            if name != file.as_bytes() {
+                return Err(format!("the directory holds a case variant of {file}"));
             }
             exact += 1;
         }
     }
     if exact > 1 {
-        return Err(format!("the directory holds more than one {AUTHORITY_FILE}"));
+        return Err(format!("the directory holds more than one {file}"));
     }
-    let fd = match openat(&dir, AUTHORITY_FILE, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+    let fd = match openat(&dir, file, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => fd,
-        Err(e) => return denied(AUTHORITY_FILE, e).map_or(Ok(None), Err),
+        Err(e) => return denied(file, e).map_or(Ok(None), Err),
     };
-    let stat = fstat(&fd).map_err(|e| format!("{AUTHORITY_FILE}: {}", std::io::Error::from(e)))?;
+    let stat = fstat(&fd).map_err(|e| format!("{file}: {}", std::io::Error::from(e)))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("{AUTHORITY_FILE} is not a regular file"));
+        return Err(format!("{file} is not a regular file"));
     }
     let mut bytes = Vec::new();
-    std::fs::File::from(fd).read_to_end(&mut bytes).map_err(|e| format!("{AUTHORITY_FILE}: {e}"))?;
+    std::fs::File::from(fd).read_to_end(&mut bytes).map_err(|e| format!("{file}: {e}"))?;
     Ok(Some(bytes))
 }
 
@@ -256,6 +256,30 @@ impl AuthorityService {
         Ok(self.load_tracked(character)?.map(|(file, _, _)| file))
     }
 
+    /// The `/config` paths a person granted `character` in its host-only
+    /// `rc/<character>/config-writes.toml`, read fresh on each call. Empty
+    /// when the file is absent. `Err` names the file when it is unreadable,
+    /// does not parse, or the name maps to no file. Reading it converts
+    /// nothing: it is separate from `authority.toml` and its latch.
+    pub fn load_config_writes(&self, character: &str) -> Result<Vec<PathBuf>, String> {
+        use crate::vfs::CONFIG_WRITES_FILE;
+        let shown = format!("rc/{character}/{CONFIG_WRITES_FILE}");
+        if character.is_empty()
+            || character.contains('\\')
+            || character.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!("{shown}: the character name maps to no file"));
+        }
+        let root = self.rc_root().ok_or_else(|| format!("{shown}: the rc root has no host directory"))?;
+        let bytes = match read_beneath(root, character, CONFIG_WRITES_FILE) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{shown}: {e}")),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{shown}: {e}"))?;
+        crate::vfs::config_writes::parse_grants(text).map_err(|e| format!("{shown}: {e}"))
+    }
+
     /// [`Self::load`] that also reports whether the bytes differ from the
     /// cache (the first load counts) and the cache key.
     fn load_tracked(&self, character: &str) -> Result<Option<(Arc<AuthorityFile>, bool, PathBuf)>, String> {
@@ -271,7 +295,7 @@ impl AuthorityService {
         path.push(AUTHORITY_FILE);
         // Callers see the rc-relative name; the host path stays in the log.
         let shown = format!("rc/{character}/{AUTHORITY_FILE}");
-        let bytes = match read_beneath(root, character) {
+        let bytes = match read_beneath(root, character, AUTHORITY_FILE) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(None),
             Err(e) => {

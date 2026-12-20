@@ -22,9 +22,9 @@ Config is ordinary host files reached through `LocalBackend`:
   old side) and writes nothing, not even a missing directory. It sorts paths
   into missing, absent on purpose (`.keep`), differs, kept divergence, type
   or symlink changes, retired, local-only, character authority, and an
-  unchanged count. A character's `<dir>/authority.toml` is named with its
-  status only; its contents are never read. A two-way diff does not show which
-  side changed, and nothing is merged. It cannot be combined with `--force`.
+  unchanged count. A character's `authority.toml` and `config-writes.toml`
+  are named with their status only; their contents are never read. A
+  two-way diff does not show which side changed, and nothing is merged. It cannot be combined with `--force`.
   Inside the tree, symlinks are compared by target and never followed; the
   root itself may be a link. A missing root prints a count, not every file.
 - **Local kernel config (`/config/kernel`):** Holds `gate.toml`, `mcp.toml`,
@@ -32,6 +32,13 @@ Config is ordinary host files reached through `LocalBackend`:
   points at host secrets and local endpoints, `rc reseed` never overwrites
   `/config/kernel`. Use `kj config list|show|reset` to inspect or explicitly
   restore embedded defaults.
+- **Read-only to characters:** every tree reads for everyone and changes only
+  for the person's own client (`user` key), the rc lifecycle, and `kj rc
+  add|rm` and `kj config reset` for a `house` holder. A character changes
+  `/config` only where a person granted it in the host-only
+  `rc/<character>/config-writes.toml` (`docs/character-authority.md`,
+  Config writes). A model that should change its rc files asks its person,
+  or the person grants that directory.
 
 ## RC directories and lifecycle verbs
 

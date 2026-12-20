@@ -215,6 +215,49 @@ the audit trail.
   (`rc/<character>/authority.toml (placement native)`); it never advises a
   binding-admin context for a converted one.
 
+## Config writes
+
+Every `/config` tree is read-only to a character. Its shell, the kernel file
+tools, vi, `kj cp`, the RPC `Vfs` capability and SFTP all refuse a change
+there: a write, append, truncate, delete, rename in or out, `mkdir`, link or
+`touch`. Reads stay open. The check follows the host file, so a writable
+mount over the same host directory (`/tmp`, a `--rw-mount`) is refused too,
+and so is removing or moving a directory that holds a tree.
+
+Three callers keep writing:
+
+- **The person.** A live root character writes through their own client with
+  their `user` key, as before. Their `specialized-mcp` bridge key does not.
+- **The rc lifecycle.** Scripts run as the kernel's work on files a person
+  installed (`ShellPolicy::Rc`).
+- **The kernel.** Seeding, `kj rc add` and `rm`, and `kj config reset` write
+  for a caller who holds `house`; these are the sanctioned routes.
+
+A person grants a character writes with a second host-only file beside its
+authority file:
+
+```toml
+# <config-root>/rc/<character>/config-writes.toml
+version = 1
+write = ["/config/kernel/council", "/config/rc/coder"]
+```
+
+Each entry is an absolute path under `/config`; it admits that path and
+everything below it. The file is read on every check and converts nothing:
+it is separate from `authority.toml` and its latch, because writing an
+authority file replaces a character's whole loadout. A file that does not
+parse grants nothing, and the refusal says why. The `/config` mount refuses
+`config-writes.toml` as it refuses `authority.toml`, so no grant reaches it,
+not even one that covers `/config/rc`.
+
+A refusal names the tree, the character and the file:
+`/config/kernel is read-only for kohai; nothing was written. A person grants
+kohai writes under /config in rc/kohai/config-writes.toml on the host.`
+
+What this does not close: a context holding `exec` runs host programs as the
+kernel's Unix user, which can write any of these files; `kj rc add` lets a
+`house` holder install scripts the rc lifecycle then runs with these writes.
+
 ## Opting in
 
 A character without an authority file keeps today's behavior: rc scripts

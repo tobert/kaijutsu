@@ -64,10 +64,17 @@ impl KjDispatcher {
             return KjResult::Err("kj cp: -r not supported yet".to_string());
         }
 
-        self.cp(&parsed.src, &parsed.dst).await
+        // The rc lifecycle writes every `/config` tree; anyone else copies
+        // into one only within the performer's reach (`vfs::config_writes`).
+        let config_writes = if caller.privileged {
+            crate::vfs::ConfigWrites::Open
+        } else {
+            self.kernel_db().lock().config_writes_for(caller.inv.actor_id)
+        };
+        self.cp(&parsed.src, &parsed.dst, &config_writes).await
     }
 
-    async fn cp(&self, src: &str, dst: &str) -> KjResult {
+    async fn cp(&self, src: &str, dst: &str, config_writes: &crate::vfs::ConfigWrites) -> KjResult {
         let vfs = self.kernel().vfs();
         let src_path = Path::new(src);
 
@@ -85,6 +92,10 @@ impl KjDispatcher {
             Ok(p) => p,
             Err(msg) => return KjResult::Err(msg),
         };
+
+        if let Err(e) = config_writes.check(vfs, &dst_path, crate::vfs::Reach::Follow).await {
+            return KjResult::Err(format!("kj cp: {e}"));
+        }
 
         let source: Arc<dyn VfsOps> = vfs.clone();
         let sink = match VfsSink::create(source.clone(), dst_path.clone()).await {

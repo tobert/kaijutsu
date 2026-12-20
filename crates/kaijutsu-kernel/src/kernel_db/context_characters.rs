@@ -810,6 +810,33 @@ impl KernelDb {
         Ok(self.get_character(principal_id)?.is_some_and(|sheet| sheet.is_live_root()))
     }
 
+    /// What `principal`, acting as performer, may change under `/config`
+    /// (`vfs::config_writes`). A live person and the kernel's own system
+    /// principal write wherever the mounts allow. Any other character gets
+    /// only what its host-only `config-writes.toml` lists; a principal with no
+    /// character sheet gets nothing. A failure to read either fails closed.
+    pub fn config_writes_for(&self, principal_id: PrincipalId) -> crate::vfs::ConfigWrites {
+        use crate::vfs::ConfigWrites;
+        if principal_id == PrincipalId::system() {
+            return ConfigWrites::Open;
+        }
+        match self.get_character(principal_id) {
+            Ok(Some(sheet)) if sheet.is_live_root() => ConfigWrites::Open,
+            Ok(Some(sheet)) => match &self.authority {
+                Some(service) => match service.load_config_writes(&sheet.name) {
+                    Ok(paths) => ConfigWrites::Character { name: sheet.name, paths },
+                    Err(reason) => ConfigWrites::Unusable { name: sheet.name, reason },
+                },
+                None => ConfigWrites::Character { name: sheet.name, paths: Vec::new() },
+            },
+            Ok(None) => ConfigWrites::Character { name: principal_id.to_string(), paths: Vec::new() },
+            Err(e) => ConfigWrites::Unusable {
+                name: principal_id.to_string(),
+                reason: format!("reading the character sheet failed: {e}"),
+            },
+        }
+    }
+
     /// Whether a person performs `context`. Every context a person performs
     /// is alike: it runs no model turns, its draft runs as shell, and the
     /// person may confirm their own commands there.
