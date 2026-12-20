@@ -249,6 +249,20 @@ impl Reader {
     /// One iteration. `clock` reads CLOCK_MONOTONIC; it is called after the
     /// status read, because `observe` judges the stamp against a `now` taken
     /// just after it.
+    ///
+    /// The order of calls is fixed, and a unit test pins it:
+    ///
+    /// 1. `wait` (blocks up to `WAIT_TIMEOUT_MS`; the stop flag is read first);
+    /// 2. one `status`, the only one per pump;
+    /// 3. `clock`, once, for `observe`'s `now`;
+    /// 4. `read`, repeated until the `avail` that status reported is taken,
+    ///    in slot-sized pieces, with no second status in between.
+    ///
+    /// A refused status skips step 4's commit and reads the same frames out
+    /// to discard them. `clock` is also called once per new xrun episode,
+    /// for the escalation window. A late wake or a slow status ioctl moves
+    /// nothing: the capture time is `htstamp - delay / rate` from the one
+    /// status, so only the gap between status and `clock` can fail `observe`.
     pub(crate) fn pump<P: CapturePcm>(
         &mut self,
         pcm: &mut P,

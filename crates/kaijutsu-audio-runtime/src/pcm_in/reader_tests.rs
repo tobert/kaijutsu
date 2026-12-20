@@ -59,6 +59,17 @@ struct FakePcm {
     resume_leaves_prepared: bool,
     on_prepare: Option<Box<dyn FnMut()>>,
     waits: Vec<i32>,
+    /// Every trait call, in order, when a test wants the sequence.
+    log: Option<Rc<std::cell::RefCell<Vec<&'static str>>>>,
+    /// `wait` reports ready whatever is available, as a spurious poll does.
+    wake_always: bool,
+    /// Most frames one `read` returns.
+    read_cap: Option<usize>,
+    /// From this status on, the trigger stamp moves (a driver that restamps).
+    restamp_trigger_at: Option<u32>,
+    /// The next this-many statuses carry a stamp 60 ms behind now.
+    stale_next: u32,
+    statuses: u32,
     prepares: u32,
     starts: u32,
     resumes: u32,
@@ -73,7 +84,13 @@ impl FakePcm {
             wait_errs: VecDeque::new(), status_errs: VecDeque::new(), read_errs: VecDeque::new(),
             prepare_results: VecDeque::new(), start_results: VecDeque::new(),
             resume_results: VecDeque::new(), resume_always: None, resume_leaves_prepared: false, on_prepare: None,
-            waits: Vec::new(), prepares: 0, starts: 0, resumes: 0,
+            waits: Vec::new(), log: None, wake_always: false, read_cap: None, restamp_trigger_at: None, stale_next: 0, statuses: 0, prepares: 0, starts: 0, resumes: 0,
+        }
+    }
+
+    fn note(&self, call: &'static str) {
+        if let Some(log) = &self.log {
+            log.borrow_mut().push(call);
         }
     }
 
@@ -106,15 +123,18 @@ impl FakePcm {
 
 impl CapturePcm for FakePcm {
     fn wait(&mut self, timeout_ms: i32) -> Result<bool, Errno> {
+        self.note("wait");
         self.waits.push(timeout_ms);
         if let Some(e) = self.wait_errs.pop_front() {
             return Err(e);
         }
         let avail = self.avail();
-        Ok(self.xrun || self.state_override.is_some() || avail >= PERIOD)
+        Ok(self.wake_always || self.xrun || self.state_override.is_some() || avail >= PERIOD)
     }
 
     fn status(&mut self) -> Result<StatusSnapshot, Errno> {
+        self.note("status");
+        self.statuses += 1;
         if let Some(e) = self.status_errs.pop_front() {
             return Err(e);
         }
@@ -124,6 +144,10 @@ impl CapturePcm for FakePcm {
         if self.stamp_slew_ppm != 0.0 {
             stamp += self.stamp_slew_ppm * 1e-6 * (now - self.t0) as f64;
         }
+        if self.stale_next > 0 {
+            self.stale_next -= 1;
+            stamp = (now - 60 * MS) as f64;
+        }
         if self.refuse_next > 0 {
             self.refuse_next -= 1;
             stamp = (now + 5 * MS) as f64;
@@ -131,13 +155,14 @@ impl CapturePcm for FakePcm {
         Ok(StatusSnapshot {
             state: self.state(),
             htstamp: MonotonicNs::from_nanos(stamp as u64),
-            trigger: MonotonicNs::from_nanos(self.trigger.unwrap_or(1)),
+            trigger: MonotonicNs::from_nanos(self.trigger.unwrap_or(1) + if self.restamp_trigger_at.is_some_and(|n| self.statuses >= n) { 3 * MS } else { 0 }),
             avail,
             delay: avail,
         })
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.note("read");
         if let Some(e) = self.read_errs.pop_front() {
             return Err(e);
         }
@@ -145,7 +170,7 @@ impl CapturePcm for FakePcm {
         if self.xrun {
             return Err(Errno::EPIPE);
         }
-        let n = (buf.len() / 4).min(avail as usize);
+        let n = (buf.len() / 4).min(avail as usize).min(self.read_cap.unwrap_or(usize::MAX));
         let base = self.trigger.map_or(0, |t| (t - self.t0) as u128 * RATE as u128 / 1_000_000_000) as u32
             + self.consumed as u32;
         for i in 0..n {
@@ -156,6 +181,7 @@ impl CapturePcm for FakePcm {
     }
 
     fn prepare(&mut self) -> Result<(), Errno> {
+        self.note("prepare");
         self.prepares += 1;
         if let Some(hook) = self.on_prepare.as_mut() {
             hook();
@@ -169,6 +195,7 @@ impl CapturePcm for FakePcm {
     }
 
     fn start(&mut self) -> Result<(), Errno> {
+        self.note("start");
         self.starts += 1;
         self.start_results.pop_front().unwrap_or(Ok(()))?;
         self.trigger = Some(self.clock.get());
@@ -177,6 +204,7 @@ impl CapturePcm for FakePcm {
     }
 
     fn resume(&mut self) -> Result<(), Errno> {
+        self.note("resume");
         self.resumes += 1;
         if let Some(e) = self.resume_always {
             return Err(e);
@@ -676,4 +704,113 @@ fn loss_across_xrun_refusal_and_overflow_adds_up() {
     assert!(dropped_frames >= rig.counters.estimated_lost_frames() + rig.counters.quarantined_frames());
     assert_eq!(rig.counters.xruns(), 1);
     assert_eq!(rig.counters.refused_blocks(), 3);
+}
+
+#[test]
+fn a_pump_calls_wait_status_now_read_and_never_a_second_status() {
+    let mut rig = Rig::new();
+    let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+    rig.fake.log = Some(log.clone());
+    rig.clock.set(rig.clock.get() + 5 * MS);
+    let clock = rig.clock.clone();
+    let clock_log = log.clone();
+    let step = rig.reader.pump(&mut rig.fake, &mut || {
+        clock_log.borrow_mut().push("now");
+        MonotonicNs::from_nanos(clock.get())
+    });
+    assert!(matches!(step, Step::Read { .. }), "{step:?}");
+    assert_eq!(*log.borrow(), ["wait", "status", "now", "read"]);
+    // More than one slot ready: more reads, still one status and one now.
+    log.borrow_mut().clear();
+    rig.clock.set(rig.clock.get() + 60 * MS);
+    let clock = rig.clock.clone();
+    let clock_log = log.clone();
+    rig.reader.pump(&mut rig.fake, &mut || {
+        clock_log.borrow_mut().push("now");
+        MonotonicNs::from_nanos(clock.get())
+    });
+    assert_eq!(*log.borrow(), ["wait", "status", "now", "read", "read"], "2880 frames are two slots");
+}
+
+/// Start-up gap analysis (hardware run 2026-12-19: one gap right at stream
+/// start, 441 frames in T1 and 245 in T2). Each test reproduces one
+/// plausible start sequence through the reader, drainer and store, and says
+/// what it yields. Only a refused first status loses frames equal to what
+/// was ready, which is the size seen; the others lose nothing or one frame.
+fn start_up_loss(rig: &mut Rig) -> (u64, u64) {
+    let (mut store, mut drainer, _) = rig.store();
+    rig.drain(&mut store, &mut drainer);
+    let status = store.inventory(rig.base + Duration::from_nanos(rig.elapsed_ns())).remove(0);
+    (status.gaps, status.lost_frames)
+}
+
+#[test]
+fn start_up_a_spurious_empty_wake_loses_nothing() {
+    let mut rig = Rig::new();
+    rig.fake.wake_always = true;
+    assert_eq!(rig.step(), Step::Read { frames: 240 });
+    let mut rig = Rig::new();
+    rig.fake.wake_always = true;
+    assert_eq!(rig.pump(), Step::Idle, "a wake with no frames reads nothing");
+    rig.steps(5);
+    assert_eq!(start_up_loss(&mut rig), (0, 0));
+}
+
+#[test]
+fn start_up_a_short_first_read_loses_nothing() {
+    let mut rig = Rig::new();
+    rig.fake.read_cap = Some(100);
+    rig.steps(6);
+    assert_eq!(start_up_loss(&mut rig), (0, 0));
+}
+
+#[test]
+fn start_up_an_xrun_before_the_first_read_records_no_gap() {
+    // Nothing was ever read, so there is no position to lose: the reader
+    // restarts the stream and the first block is simply the first.
+    let mut rig = Rig::new();
+    rig.fake.inject_xrun();
+    rig.steps(6);
+    assert_eq!(rig.counters.xruns(), 1);
+    assert_eq!(start_up_loss(&mut rig), (0, 0));
+}
+
+#[test]
+fn start_up_a_trigger_that_is_restamped_loses_about_one_frame() {
+    let mut rig = Rig::new();
+    rig.fake.restamp_trigger_at = Some(3);
+    rig.steps(8);
+    let (gaps, lost) = start_up_loss(&mut rig);
+    assert_eq!(gaps, 1);
+    assert!(lost <= 2, "a restamp with no real loss is sized from the clock: {lost} frames");
+}
+
+#[test]
+fn start_up_a_refused_first_status_loses_exactly_what_was_ready() {
+    // Stamp 60 ms behind now: StampBehindNow. The frames ready are read out
+    // and thrown away, then announced as one loss when the next block lands.
+    for (ready_ms, frames) in [(5_100_000u64, 244u64), (9_200_000, 441)] {
+        let mut rig = Rig::new();
+        rig.fake.stale_next = 1;
+        rig.clock.set(rig.clock.get() + ready_ms);
+        assert!(matches!(rig.pump(), Step::Quarantined { .. }));
+        rig.steps(6);
+        let (gaps, lost) = start_up_loss(&mut rig);
+        assert_eq!(gaps, 1);
+        assert!(lost.abs_diff(frames) <= 1, "ready {ready_ms} ns -> {lost} frames lost, expected {frames}");
+        assert_eq!(rig.counters.refused_blocks(), 1);
+        assert_eq!(rig.counters.quarantined_frames(), lost);
+    }
+}
+
+#[test]
+fn start_up_after_a_20_ms_sleep_a_refused_first_status_would_lose_960_not_245() {
+    // T2's loss was 245 frames after a 20 ms sleep, so a refused first
+    // status does not explain T2 with a buffer that holds 20 ms.
+    let mut rig = Rig::new();
+    rig.fake.stale_next = 1;
+    rig.clock.set(rig.clock.get() + 20 * MS);
+    assert!(matches!(rig.pump(), Step::Quarantined { frames: 960 }));
+    rig.steps(6);
+    assert_eq!(start_up_loss(&mut rig), (1, 960));
 }

@@ -62,25 +62,59 @@ struct Probe {
     buffer: i64,
     watch: TriggerWatch,
     started: Instant,
+    /// Preallocated; `status` pushes only while capacity remains, so a long
+    /// run stops recording rather than allocating.
+    timings: Vec<Timing>,
+    wake_ns: u64,
+    /// Written by the reader's clock closure each time `observe`'s `now` is read.
+    now_cell: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+/// One pump's clock readings, all CLOCK_MONOTONIC nanoseconds.
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    /// Right after `wait` returned ready.
+    wake: u64,
+    /// Just before and just after the status ioctl.
+    pre: u64,
+    post: u64,
+    /// The `now` handed to `observe`.
+    now: u64,
+    htstamp: u64,
 }
 
 impl Probe {
-    fn new(inner: AlsaPcm, rate: u32, buffer: i64) -> Self {
+    fn new(inner: AlsaPcm, rate: u32, buffer: i64, now_cell: std::rc::Rc<std::cell::Cell<u64>>) -> Self {
         Self {
             inner, rate, stamp_age_ns: Vec::new(), delay: Vec::new(), avail: Vec::new(),
             capture_step_ns: Vec::new(), last_capture_ns: None, first_capture_minus_trigger_ns: None,
             first_statuses: Vec::new(), refusals: Vec::new(), statuses: 0, buffer, watch: TriggerWatch::new(), started: Instant::now(),
+            timings: Vec::with_capacity(200_000), wake_ns: 0, now_cell,
         }
     }
 }
 
 impl CapturePcm for Probe {
     fn wait(&mut self, timeout_ms: i32) -> Result<bool, Errno> {
-        self.inner.wait(timeout_ms)
+        let ready = self.inner.wait(timeout_ms);
+        if matches!(ready, Ok(true)) {
+            self.wake_ns = MonotonicNs::now().unwrap().as_nanos();
+        }
+        ready
     }
 
     fn status(&mut self) -> Result<StatusSnapshot, Errno> {
+        if let Some(prev) = self.timings.last_mut()
+            && prev.now == 0
+        {
+            prev.now = self.now_cell.get();
+        }
+        let pre = MonotonicNs::now().unwrap().as_nanos();
         let status = self.inner.status()?;
+        let post = MonotonicNs::now().unwrap().as_nanos();
+        if self.timings.len() < self.timings.capacity() {
+            self.timings.push(Timing { wake: self.wake_ns, pre, post, now: 0, htstamp: status.htstamp.as_nanos() });
+        }
         let now_mono = MonotonicNs::now().unwrap();
         let now = now_mono.as_nanos() as i64;
         let verdict = observe(status, Timebase { rate: self.rate, buffer: self.buffer, now: now_mono }, &mut self.watch);
@@ -151,6 +185,7 @@ struct Live {
     /// Quarantines and restarts the reader reported, with when and where.
     events: Vec<String>,
     started: Instant,
+    now_cell: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl Live {
@@ -164,13 +199,14 @@ impl Live {
         let counters = Arc::new(ReaderCounters::default());
         let origin = take_origin().unwrap();
         let config = ReaderConfig { format, buffer: opened.buffer, origin, epoch_origin_ns: 1_000_000_000_000 };
+        let now_cell = std::rc::Rc::new(std::cell::Cell::new(0));
         let reader = Reader::new(parts.producer, config, counters.clone(), Arc::new(AtomicBool::new(false)));
         let mut store = PcmHistoryStore::default();
         let generation = store.watch_started(ADDRESS, format, Instant::now()).unwrap();
         Self {
-            reader, pcm: Probe::new(opened.pcm, native_rate(), opened.buffer), consumer: parts.consumer, counters, store,
+            reader, pcm: Probe::new(opened.pcm, native_rate(), opened.buffer, now_cell.clone()), consumer: parts.consumer, counters, store,
             drainer: QueueDrainer::new(ADDRESS.into(), format), generation,
-            events: Vec::new(), started: Instant::now(),
+            events: Vec::new(), started: Instant::now(), now_cell,
         }
     }
 
@@ -180,7 +216,12 @@ impl Live {
 
     /// Pump on this thread for `duration`, draining into the store as it goes.
     fn run(&mut self, duration: Duration) {
-        let mut clock = || MonotonicNs::now().unwrap();
+        let cell = self.now_cell.clone();
+        let mut clock = move || {
+            let now = MonotonicNs::now().unwrap();
+            cell.set(now.as_nanos());
+            now
+        };
         let end = Instant::now() + duration;
         while Instant::now() < end {
             let step = self.reader.pump(&mut self.pcm, &mut clock);
@@ -208,6 +249,18 @@ impl Live {
             counters.estimated_lost_frames(), counters.stop_code(), counters.stop_errno()
         );
         println!("frame_cursor={} statuses={}", self.reader.frame_cursor(), self.pcm.statuses);
+        if let Some(last) = self.pcm.timings.last_mut()
+            && last.now == 0
+        {
+            last.now = self.now_cell.get();
+        }
+        let split = |f: fn(&Timing) -> i64| -> Vec<i64> {
+            self.pcm.timings.iter().filter(|t| t.now != 0 && t.wake != 0).map(f).collect()
+        };
+        describe("wake -> status start (ns)", &mut split(|t| t.pre as i64 - t.wake as i64));
+        describe("status call duration (ns)", &mut split(|t| t.post as i64 - t.pre as i64));
+        describe("status end -> now for observe (ns)", &mut split(|t| t.now as i64 - t.post as i64));
+        describe("clock age, now - htstamp (ns)", &mut split(|t| t.now as i64 - t.htstamp as i64));
         println!("first statuses:\n  {}", self.pcm.first_statuses.join("\n  "));
         println!("refused statuses ({}):\n  {}", self.pcm.refusals.len(), self.pcm.refusals.iter().take(20).cloned().collect::<Vec<_>>().join("\n  "));
         println!("reader events:\n  {}", self.events.join("\n  "));
