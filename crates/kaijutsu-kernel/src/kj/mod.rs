@@ -43,6 +43,7 @@ pub mod drive;
 pub mod ping;
 pub mod session;
 pub mod whoami;
+mod skill;
 pub mod env_snapshot;
 pub mod fork;
 pub mod format;
@@ -455,6 +456,7 @@ impl KjDispatcher {
         warm_command::<ledger::LedgerArgs>();
         warm_command::<ping::PingArgs>();
         warm_command::<session::SessionArgs>();
+        warm_command::<skill::SkillArgs>();
         warm_command::<whoami::WhoamiArgs>();
         warm_command::<drift::DriftArgs>();
         warm_command::<preset::PresetArgs>();
@@ -747,6 +749,9 @@ impl KjDispatcher {
         }
         if cmd == "search" {
             return self.dispatch_search(&argv[1..], caller);
+        }
+        if cmd == "skill" {
+            return boxed(|| self.dispatch_skill(&argv[1..], caller)).await;
         }
         if cmd == "doc" {
             return self.dispatch_doc(&argv[1..], caller);

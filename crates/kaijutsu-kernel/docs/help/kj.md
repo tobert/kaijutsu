@@ -1,7 +1,6 @@
 # kj — kernel command interface
 
-kj runs the kaijutsu kernel from the shell: contexts and their blocks, forks
-and drift between contexts, and models.
+Use kj to work with the kernel from the shell.
 
 Get oriented with `kj whoami` (who and where you are) and
 `kj context list --senpai .` (who answers to you). Read help only for the
@@ -51,6 +50,7 @@ session         bind an agent session to its context
 block           read, append, and edit blocks (1-indexed lines)
 shadow          describe an image block; list shadows
 search          regex search across blocks
+skill           list guides; read one by name or URI
 diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and activity totals
