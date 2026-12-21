@@ -1,5 +1,6 @@
-//! Status line: seat rank on the left, mode/tokens/cost/cache/track/connection
-//! on the right, or the armed `Ctrl+A` legend while pending.
+//! Status line: current context, `Ctrl+A Ctrl+A` bounce target, and off-screen
+//! activity rollup on the left; mode, tokens, cost, last-turn age, beat clock,
+//! and connection trouble on the right.
 //!
 //! Pure: every figure is computed from caller-provided inputs and `now`.
 
@@ -56,7 +57,7 @@ impl Figure {
     }
 }
 
-/// Cache health for one context, from the last completed LLM call.
+/// Turn-age and cache-TTL health for one context, from the last completed LLM call.
 ///
 /// Every field is `None` when the kernel reported `0`, which means unknown —
 /// an age is never dressed up as an expiry and a share is never guessed.
@@ -93,18 +94,17 @@ pub fn cache_health(info: &ContextInfo, now_millis: u64) -> CacheHealth {
 }
 
 impl CacheHealth {
-    /// `4m`, `1h04m`, `6m ✗` past the TTL, or `—` before any call. Whole
-    /// minutes: seconds ticking beside the prompt were a distraction.
+    /// `4m`, `1h04m`, or `6m ✗` past the TTL; `None` before any call so an
+    /// unused context carries no placeholder dash. Whole minutes: seconds
+    /// ticking beside the prompt were a distraction.
     ///
     /// The segment warns past 80% of the TTL and alarms past it. With no TTL
     /// known the age stands alone and never warns — there is nothing to be
     /// past.
-    pub fn age_figure(&self) -> Figure {
-        let Some(age) = self.age else {
-            return Figure::ok("—");
-        };
+    pub fn age_figure(&self) -> Option<Figure> {
+        let age = self.age?;
         let age_text = format_minutes(age);
-        match self.ttl {
+        let fig = match self.ttl {
             None => Figure::ok(age_text),
             Some(ttl) if age > ttl => Figure::at(Severity::Alarm, format!("{age_text} ✗")),
             Some(ttl) => {
@@ -112,15 +112,8 @@ impl CacheHealth {
                 let severity = if warn { Severity::Warning } else { Severity::Ok };
                 Figure::at(severity, age_text)
             }
-        }
-    }
-
-    /// `91%`, or `—` when the provider reported no cache accounting.
-    pub fn share_figure(&self) -> Figure {
-        match self.cached_share {
-            Some(pct) => Figure::ok(format!("{pct}%")),
-            None => Figure::ok("—"),
-        }
+        };
+        Some(fig)
     }
 }
 
@@ -147,24 +140,50 @@ pub(crate) fn format_age(age: Duration) -> String {
     }
 }
 
-/// One seat in the rank: `2 scout@`.
+/// The context currently on screen: `kaijutsu*` (or `kaijutsu*!` when an ask
+/// is open on it).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeatCell {
-    pub digit: usize,
+pub struct HereCell {
     pub label: String,
-    /// `*` — the context on screen.
-    pub current: bool,
-    /// `@` — activity since you last looked (screen's monitor flag).
-    pub activity: bool,
-    /// `!` — an ask waiting in that seat.
     pub ask: bool,
 }
 
-impl SeatCell {
-    fn text(&self) -> String {
+impl HereCell {
+    pub fn text(&self) -> String {
+        if self.ask {
+            format!("{}*!", self.label)
+        } else {
+            format!("{}*", self.label)
+        }
+    }
+
+    fn ellipsized_text(&self, room: usize) -> String {
+        let suffix = if self.ask { "*!" } else { "*" };
+        let suffix_w = suffix.len();
+        if room <= suffix_w {
+            return crate::width::clip_cols(&self.text(), room);
+        }
+        format!("{}{suffix}", crate::width::ellipsize(&self.label, room - suffix_w))
+    }
+}
+
+/// The `Ctrl+A Ctrl+A` previous context: `↔ scout@`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BounceCell {
+    pub label: String,
+    /// `◐` — a turn is running there right now.
+    pub running: bool,
+    /// `@` — activity since you last looked.
+    pub activity: bool,
+    /// `!` — an ask is waiting there.
+    pub ask: bool,
+}
+
+impl BounceCell {
+    pub fn text(&self) -> String {
         let mut flags = String::new();
-        if self.current {
-            flags.push('*');
+        if self.running {
+            flags.push('◐');
         }
         if self.activity {
             flags.push('@');
@@ -172,15 +191,45 @@ impl SeatCell {
         if self.ask {
             flags.push('!');
         }
-        format!("{} {}{}", self.digit, self.label, flags)
+        format!("↔ {}{flags}", self.label)
+    }
+}
+
+/// Compact mode word right of `│`, stripping vim's `-- ` / ` --` framing.
+pub fn format_mode(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('-').trim();
+    match trimmed {
+        "" => String::new(),
+        "VISUAL LINE" => "V-LINE".to_string(),
+        "VISUAL BLOCK" => "V-BLOCK".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One- or two-letter mode abbreviation (`N`, `I`, `V`, `VL`, `VB`, `R`) used
+/// when a narrow terminal needs the 5–6 extra columns for gauges.
+pub fn short_mode(formatted: &str) -> &str {
+    match formatted {
+        "NORMAL" => "N",
+        "INSERT" => "I",
+        "VISUAL" => "V",
+        "V-LINE" => "VL",
+        "V-BLOCK" => "VB",
+        "REPLACE" => "R",
+        other => other,
     }
 }
 
 /// Everything the status line draws.
 #[derive(Debug, Clone, Default)]
 pub struct StatusModel {
-    pub seats: Vec<SeatCell>,
-    /// Vi mode of the draft (`-- INSERT --`, `-- NORMAL --`).
+    pub here: Option<HereCell>,
+    pub previous: Option<BounceCell>,
+    /// Live contexts outside `here` and `previous` with an active turn (`◐`).
+    pub other_running: usize,
+    /// Watched contexts outside `here` and `previous` with unread activity (`@`).
+    pub other_activity: usize,
+    /// Vi mode of the draft (`-- INSERT --`, `-- NORMAL --`, or `NORMAL`).
     pub mode: String,
     /// Last completed call's tokens against the model's window.
     pub tokens: Option<TokenFigure>,
@@ -191,20 +240,18 @@ pub struct StatusModel {
     /// Pending asks across every context. Rendered `!n`.
     pub pending_asks: usize,
     pub connection: Option<ConnectionStatus>,
-    /// Transient notice replacing the seat list until the next keystroke.
+    /// Transient notice replacing the left cluster until the next keystroke.
     pub notice: Option<String>,
     /// `bar.beat` + pulse for the playing track, or `None` when stopped.
     pub track: Option<TrackFigure>,
     /// Present when the kaish REPL surface is active; swaps the right-hand
-    /// token/cost/cache figures for `kaish`, cwd, bg job count, and `$?`.
+    /// token/cost/age figures for `$?` (`kaish · cwd · jobs` rides Row -3).
     pub repl: Option<ReplStatus>,
 }
 
 /// REPL-mode right-hand status bar figures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplStatus {
-    pub cwd: String,
-    pub bg_jobs: usize,
     pub exit_code: i32,
 }
 
@@ -255,15 +302,15 @@ fn format_count(n: u64) -> String {
 
 /// The context's cost: `$1.24`, `$0.042` under ten cents, `$123` from a
 /// hundred dollars. A `+` after the amount says some calls had no price, so
-/// the cost is at least that; `$?` says no call had one. An unknown cost is
-/// never written as a free one.
-pub fn cost_figure(cost: &ContextCost) -> Figure {
+/// the cost is at least that; `None` when no call had a price (`priced_calls == 0`),
+/// so an unpriced model renders nothing instead of `$?`.
+pub fn cost_figure(cost: &ContextCost) -> Option<Figure> {
     if cost.priced_calls == 0 {
-        return Figure::ok("$?");
+        return None;
     }
     let amount = kaijutsu_types::format_micro_dollars(cost.micros);
     let at_least = if cost.unpriced_calls > 0 { "+" } else { "" };
-    Figure::ok(format!("{amount}{at_least}"))
+    Some(Figure::ok(format!("{amount}{at_least}")))
 }
 
 /// `17.3` / `128` / `1.2M`-free: thousands with one decimal under 100k,
@@ -298,23 +345,35 @@ impl TrackFigure {
 }
 
 impl StatusModel {
-    /// The left half: the rank, or a notice when one is set.
+    /// Off-screen activity rollup (`+1◐ 2@`, `+1◐`, or `+2@`), when any
+    /// context outside `here` and `previous` is running or unread.
+    pub fn rollup_figure(&self) -> Option<Figure> {
+        match (self.other_running, self.other_activity) {
+            (0, 0) => None,
+            (run, 0) => Some(Figure::ok(format!("+{run}◐"))),
+            (0, act) => Some(Figure::ok(format!("+{act}@"))),
+            (run, act) => Some(Figure::ok(format!("+{run}◐ {act}@"))),
+        }
+    }
+
+    /// The left half: `here`, `↔ previous`, `+running/@` rollup, and `!asks`
+    /// — or a notice when one is set.
     pub fn left_figures(&self) -> Vec<Figure> {
         if let Some(notice) = &self.notice {
             return vec![Figure::at(Severity::Warning, notice.clone())];
         }
-        let mut figures: Vec<Figure> = self
-            .seats
-            .iter()
-            .map(|seat| {
-                let severity = if seat.ask {
-                    Severity::Warning
-                } else {
-                    Severity::Ok
-                };
-                Figure::at(severity, seat.text())
-            })
-            .collect();
+        let mut figures = Vec::new();
+        if let Some(here) = &self.here {
+            let sev = if here.ask { Severity::Warning } else { Severity::Ok };
+            figures.push(Figure::at(sev, here.text()));
+        }
+        if let Some(prev) = &self.previous {
+            let sev = if prev.ask { Severity::Warning } else { Severity::Ok };
+            figures.push(Figure::at(sev, prev.text()));
+        }
+        if let Some(rollup) = self.rollup_figure() {
+            figures.push(rollup);
+        }
         if self.pending_asks > 0 {
             figures.push(Figure::at(
                 Severity::Warning,
@@ -324,38 +383,36 @@ impl StatusModel {
         figures
     }
 
-    /// The right half: separator, vi mode, tokens, cost, cache health, connection trouble.
+    /// The right half: separator, vi mode, tokens, cost, turn age, beat clock,
+    /// and connection trouble.
     pub fn right_figures(&self) -> Vec<Figure> {
         let mut figures = Vec::new();
         // The separator stands left of the mode whatever else is shown,
         // so the eye finds the mode in the same place every time.
         figures.push(Figure::ok("│"));
-        if !self.mode.is_empty() {
-            figures.push(Figure::ok(self.mode.clone()));
+        let mode = format_mode(&self.mode);
+        if !mode.is_empty() {
+            figures.push(Figure::ok(mode));
         }
         if let Some(repl) = &self.repl {
-            figures.push(Figure::ok("kaish"));
-            if !repl.cwd.is_empty() {
-                figures.push(Figure::ok(repl.cwd.clone()));
-            }
-            if repl.bg_jobs > 0 {
-                let word = if repl.bg_jobs == 1 { "job" } else { "jobs" };
-                figures.push(Figure::at(Severity::Warning, format!("{} {word}", repl.bg_jobs)));
-            }
             if repl.exit_code == 0 {
                 figures.push(Figure::ok("✓0"));
             } else {
                 figures.push(Figure::at(Severity::Alarm, format!("✗{}", repl.exit_code)));
             }
+            if let Some(track) = &self.track {
+                figures.push(track.figure());
+            }
         } else {
             if let Some(tokens) = &self.tokens {
                 figures.push(tokens.figure());
             }
-            if let Some(cost) = &self.cost {
-                figures.push(cost_figure(cost));
+            if let Some(cost) = self.cost.as_ref().and_then(cost_figure) {
+                figures.push(cost);
             }
-            figures.push(self.cache.share_figure());
-            figures.push(self.cache.age_figure());
+            if let Some(age) = self.cache.age_figure() {
+                figures.push(age);
+            }
             if let Some(track) = &self.track {
                 figures.push(track.figure());
             }
@@ -383,52 +440,115 @@ pub fn connection_figure(status: Option<&ConnectionStatus>) -> Figure {
 
 /// The status line, left figures pushed against the right ones.
 ///
-/// The rank is the elastic half: seats are dropped from the end until the
-/// line fits, so the low digits and the fixed-width facts both survive a
-/// narrow terminal. A rank of long labels is the ordinary case — the facts
-/// would otherwise never be visible at all. The facts go only when the
-/// terminal is too narrow to hold them alone.
+/// When width is tight:
+/// 1. The mode word compacts (`NORMAL` → `N`) before gauges or context names drop.
+/// 2. `↔ previous` drops before `here` or the `+running/@` rollup, because
+///    off-screen activity signals are compact and harder to recover by eye.
+/// 3. `here` ellipsizes (`long-name…*`) before giving up the rollup; `!asks`
+///    rides beside `│` so open approval counts survive down to tiny widths.
 pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'static> {
     let width = usize::from(width.max(1));
+    let mode_full = format_mode(&model.mode);
+    let mut mode_rendered = mode_full.clone();
+
     let mut left = model.left_figures();
     let mut right = model.right_figures();
-    // Keep the ledger count beside the mode even as labels fall away.
+
+    // Keep the ledger count beside the separator even as left items fall away.
     let show_asks = model.notice.is_none() && model.pending_asks > 0;
     if show_asks && let Some(asks) = left.pop() {
         right.insert(0, asks);
-        if join_width(&right) + 2 > width {
-            right.truncate(1);
+    }
+
+    // Step 1: if crowded, abbreviate `NORMAL`/`INSERT` to `N`/`I` first.
+    if !mode_full.is_empty() && join_width(&left) + join_width(&right) + 2 > width {
+        let short = short_mode(&mode_full).to_string();
+        if short != mode_full
+            && let Some(fig) = right.iter_mut().find(|f| f.text == mode_full)
+        {
+            fig.text = short.clone();
+            mode_rendered = short;
         }
+    }
+
+    if show_asks && join_width(&right) + 2 > width {
+        right.truncate(1);
     }
     let right_w = join_width(&right);
 
     if right_w + 2 > width {
         if show_asks {
-            return Line::styled(crate::width::clip_cols(&right[0].text, width), palette.status_warning());
+            return Line::styled(
+                crate::width::clip_cols(&right[0].text, width),
+                palette.status_warning(),
+            );
         }
         let mut spans: Vec<Span<'static>> = Vec::new();
-        push_left_joined(&mut spans, &left, model, palette);
+        if model.notice.is_none()
+            && let Some(here) = &model.here
+            && !left.is_empty()
+        {
+            left.truncate(1);
+            left[0].text = here.ellipsized_text(width);
+        } else if !left.is_empty() {
+            left.truncate(1);
+            left[0].text = crate::width::ellipsize(&left[0].text, width);
+        }
+        push_left_joined(&mut spans, &left, model.notice.is_none() && model.here.is_some(), palette);
         return Line::from(spans);
     }
-    while !left.is_empty() && join_width(&left) + right_w + 2 > width {
-        // A notice is one figure, so popping it would blank the line: clip
-        // it to what fits instead. Seats drop from the end.
-        if model.notice.is_some() && left.len() == 1 {
-            let room = width - right_w - 2;
+
+    let room = width - right_w - 2;
+    if model.notice.is_some() {
+        if !left.is_empty() && join_width(&left) > room {
             left[0].text = crate::width::ellipsize(&left[0].text, room);
-            break;
         }
-        left.pop();
+    } else {
+        // Drop `↔ previous` first when crowded (`left` is `[here?, prev?, rollup?]`).
+        if model.previous.is_some() && join_width(&left) > room {
+            let prev_idx = usize::from(model.here.is_some());
+            if prev_idx < left.len() {
+                left.remove(prev_idx);
+            }
+        }
+        // Ellipsize `here` next while keeping any `+running/@` rollup intact.
+        if let Some(here) = &model.here
+            && !left.is_empty()
+            && join_width(&left) > room
+        {
+            let tail_w = if left.len() > 1 {
+                2 + join_width(&left[1..])
+            } else {
+                0
+            };
+            if room > tail_w + 3 {
+                left[0].text = here.ellipsized_text(room - tail_w);
+            } else {
+                // Too narrow for both `here` and rollup: drop rollup, then fit `here`.
+                left.truncate(1);
+                if join_width(&left) > room {
+                    if room >= 2 {
+                        left[0].text = here.ellipsized_text(room);
+                    } else {
+                        left.clear();
+                    }
+                }
+            }
+        }
+        while !left.is_empty() && join_width(&left) > room {
+            left.pop();
+        }
     }
 
     let left_w = join_width(&left);
+    let highlight_first = model.notice.is_none() && model.here.is_some() && !left.is_empty();
     let mut spans: Vec<Span<'static>> = Vec::new();
-    push_left_joined(&mut spans, &left, model, palette);
+    push_left_joined(&mut spans, &left, highlight_first, palette);
     spans.push(Span::styled(
         " ".repeat(width - left_w - right_w),
         palette.status_bar(),
     ));
-    push_right_joined(&mut spans, &right, model, palette);
+    push_right_joined(&mut spans, &right, &mode_rendered, palette);
     Line::from(spans)
 }
 
@@ -464,30 +584,28 @@ fn join_width(figures: &[Figure]) -> usize {
 fn push_left_joined(
     spans: &mut Vec<Span<'static>>,
     figures: &[Figure],
-    model: &StatusModel,
+    highlight_first: bool,
     palette: &Palette,
 ) {
     for (i, figure) in figures.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", palette.status_bar()));
         }
-        let highlight = model.notice.is_none()
-            && model.seats.get(i).is_some_and(|seat| seat.current);
-        spans.push(figure.span_for(palette, highlight, false));
+        spans.push(figure.span_for(palette, highlight_first && i == 0, false));
     }
 }
 
 fn push_right_joined(
     spans: &mut Vec<Span<'static>>,
     figures: &[Figure],
-    model: &StatusModel,
+    mode_rendered: &str,
     palette: &Palette,
 ) {
     for (i, figure) in figures.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", palette.status_bar()));
         }
-        let is_mode = !model.mode.is_empty() && figure.text == model.mode;
+        let is_mode = !mode_rendered.is_empty() && figure.text == mode_rendered;
         spans.push(figure.span_for(palette, false, is_mode));
     }
 }
@@ -547,10 +665,9 @@ mod tests {
     }
 
     #[test]
-    fn a_context_that_never_called_a_model_shows_both_dashes() {
+    fn a_context_that_never_called_a_model_omits_age() {
         let health = cache_health(&info(), 10_000);
-        assert_eq!(health.age_figure().text, "—");
-        assert_eq!(health.share_figure().text, "—");
+        assert_eq!(health.age_figure(), None);
     }
 
     #[test]
@@ -560,7 +677,7 @@ mod tests {
         // 252 seconds later, in milliseconds.
         let health = cache_health(&c, 1_252_000);
         assert_eq!(health.age, Some(Duration::from_secs(252)));
-        assert_eq!(health.age_figure().text, "4m");
+        assert_eq!(health.age_figure().unwrap().text, "4m");
     }
 
     #[test]
@@ -568,47 +685,24 @@ mod tests {
         let mut c = info();
         c.last_call_at = Some(0);
         let health = cache_health(&c, 3_600_000);
-        assert_eq!(health.age_figure().severity, Severity::Ok);
-        assert_eq!(health.age_figure().text, "1h00m");
+        let fig = health.age_figure().unwrap();
+        assert_eq!(fig.severity, Severity::Ok);
+        assert_eq!(fig.text, "1h00m");
     }
 
     #[test]
-    fn a_known_ttl_follows_the_age_as_a_suffix() {
+    fn a_known_ttl_warns_past_eighty_percent_and_alarms_past_expiry() {
         let mut c = info();
         c.last_call_at = Some(0);
         c.cache_ttl_secs = Some(300);
-        let health = cache_health(&c, 60_000);
-        assert_eq!(health.age_figure().text, "1m");
-        assert_eq!(health.age_figure().severity, Severity::Ok);
-    }
+        let ok = cache_health(&c, 60_000).age_figure().unwrap();
+        assert_eq!((ok.text.as_str(), ok.severity), ("1m", Severity::Ok));
 
-    #[test]
-    fn the_ttl_segment_warns_past_eighty_percent() {
-        let mut c = info();
-        c.last_call_at = Some(0);
-        c.cache_ttl_secs = Some(300);
-        let health = cache_health(&c, 240_000);
-        assert_eq!(health.age_figure().severity, Severity::Warning);
-        assert_eq!(health.age_figure().text, "4m");
-    }
+        let warn = cache_health(&c, 240_000).age_figure().unwrap();
+        assert_eq!((warn.text.as_str(), warn.severity), ("4m", Severity::Warning));
 
-    #[test]
-    fn past_the_ttl_the_suffix_becomes_a_cross() {
-        let mut c = info();
-        c.last_call_at = Some(0);
-        c.cache_ttl_secs = Some(300);
-        let health = cache_health(&c, 361_000);
-        assert_eq!(health.age_figure().text, "6m ✗");
-        assert_eq!(health.age_figure().severity, Severity::Alarm);
-    }
-
-    #[test]
-    fn an_hour_ttl_renders_as_one_h() {
-        let mut c = info();
-        c.last_call_at = Some(0);
-        c.cache_ttl_secs = Some(3600);
-        let health = cache_health(&c, 60_000);
-        assert_eq!(health.age_figure().text, "1m");
+        let expired = cache_health(&c, 361_000).age_figure().unwrap();
+        assert_eq!((expired.text.as_str(), expired.severity), ("6m ✗", Severity::Alarm));
     }
 
     /// The share's denominator is the last call's prompt, not its fill: a
@@ -622,56 +716,46 @@ mod tests {
         assert_eq!(cache_health(&c, 0).cached_share, Some(90));
         c.input_tokens = None;
         assert_eq!(cache_health(&c, 0).cached_share, None);
-    }
-
-    #[test]
-    fn the_cached_share_figure_reads_whole_percent() {
-        let mut c = info();
-        c.cache_read_tokens = Some(910);
-        c.input_tokens = Some(1000);
-        assert_eq!(cache_health(&c, 0).share_figure().text, "91%");
-    }
-
-    #[test]
-    fn a_zero_denominator_reads_as_unknown_not_as_a_division() {
-        let mut c = info();
-        c.cache_read_tokens = Some(910);
         c.input_tokens = Some(0);
-        assert_eq!(cache_health(&c, 0).share_figure().text, "—");
+        assert_eq!(cache_health(&c, 0).cached_share, None);
     }
 
     #[test]
-    fn seat_flags_render_in_order() {
-        let seat = SeatCell {
-            digit: 1,
-            label: "kaish".to_string(),
-            current: true,
+    fn here_and_bounce_flags_render_in_order() {
+        assert_eq!(HereCell { label: "kaijutsu".into(), ask: false }.text(), "kaijutsu*");
+        assert_eq!(HereCell { label: "kaijutsu".into(), ask: true }.text(), "kaijutsu*!");
+        let prev = BounceCell {
+            label: "kaish".into(),
+            running: true,
             activity: true,
             ask: true,
         };
-        assert_eq!(seat.text(), "1 kaish*@!");
+        assert_eq!(prev.text(), "↔ kaish◐@!");
     }
 
     #[test]
-    fn the_status_line_pushes_the_facts_to_the_right_edge() {
+    fn mode_strips_dashes_and_compacts_when_squeezed() {
+        assert_eq!(format_mode("-- NORMAL --"), "NORMAL");
+        assert_eq!(format_mode("-- INSERT --"), "INSERT");
+        assert_eq!(format_mode("-- VISUAL LINE --"), "V-LINE");
+        assert_eq!(short_mode("NORMAL"), "N");
+        assert_eq!(short_mode("INSERT"), "I");
+        assert_eq!(short_mode("V-LINE"), "VL");
+    }
+
+    #[test]
+    fn the_status_line_renders_here_bounce_rollup_and_right_gauges() {
         let palette = Palette::builtin();
         let model = StatusModel {
-            seats: vec![
-                SeatCell {
-                    digit: 0,
-                    label: "kaijutsu".to_string(),
-                    current: true,
-                    activity: false,
-                    ask: false,
-                },
-                SeatCell {
-                    digit: 1,
-                    label: "kaish".to_string(),
-                    current: false,
-                    activity: true,
-                    ask: false,
-                },
-            ],
+            here: Some(HereCell { label: "kaijutsu".into(), ask: false }),
+            previous: Some(BounceCell {
+                label: "scout".into(),
+                running: false,
+                activity: true,
+                ask: false,
+            }),
+            other_running: 1,
+            other_activity: 2,
             mode: "-- NORMAL --".to_string(),
             tokens: Some(TokenFigure { used: 17_300, window: Some(128_000) }),
             cost: None,
@@ -686,56 +770,54 @@ mod tests {
             track: None,
             repl: None,
         };
-        let line = status_line(&model, 100, &palette);
+        let line = status_line(&model, 90, &palette);
         let rendered = text(&line);
-        assert_eq!(rendered.chars().count(), 100);
-        assert!(rendered.starts_with("0 kaijutsu*  1 kaish@"), "got {rendered:?}");
+        assert_eq!(crate::width::display_width(&rendered), 90);
+        assert!(rendered.starts_with("kaijutsu*  ↔ scout@  +1◐ 2@"), "got {rendered:?}");
         assert!(
-            rendered.ends_with("│  -- NORMAL --  17.3/128k  91%  4m  ○ offline"),
-            "got {rendered:?}"
+            rendered.ends_with("│  NORMAL  17.3/128k  4m  ○ offline"),
+            "cache share omitted, mode compact: {rendered:?}"
         );
     }
 
     #[test]
-    fn the_pending_ask_count_rides_next_to_the_rank() {
+    fn the_pending_ask_count_survives_narrow_widths() {
         let model = StatusModel {
+            here: Some(HereCell { label: "会術会術会術会術".into(), ask: false }),
+            previous: Some(BounceCell {
+                label: "会術会術会術会術".into(),
+                running: true,
+                activity: false,
+                ask: false,
+            }),
+            other_running: 2,
             pending_asks: 2,
+            mode: "-- NORMAL --".into(),
             ..Default::default()
         };
-        let figures = model.left_figures();
-        assert_eq!(figures.last().unwrap().text, "!2");
-        assert_eq!(figures.last().unwrap().severity, Severity::Warning);
-    }
-
-    #[test]
-    fn active_route_keeps_the_ask_count_when_the_rank_is_full() {
-        let model = StatusModel {
-            pending_asks: 2,
-            seats: (0..10).map(|digit| SeatCell {
-                digit, label: "会術会術会術".into(), current: digit == 0, activity: false, ask: false,
-            }).collect(),
-            ..Default::default()
-        };
-        for width in [20, 80] {
+        for width in [20, 48, 80] {
             let line = status_line(&model, width, &Palette::builtin());
-            assert!(text(&line).contains("!2"), "{line:?}");
-            assert!(line.width() <= usize::from(width));
+            let rendered = text(&line);
+            assert!(rendered.contains("!2"), "width {width}: {rendered:?}");
+            assert!(crate::width::display_width(&rendered) <= usize::from(width));
         }
     }
 
-    /// A healthy connection earns no figure; only trouble does. The right
-    /// edge is the cache's while connected, and `○ offline` when not.
+    /// A healthy connection earns no figure; only trouble does.
     #[test]
     fn a_connected_kernel_shows_no_connection_figure() {
         let connected = StatusModel {
             mode: "-- INSERT --".to_string(),
-            connection: Some(ConnectionStatus::Connected { kernel_id: kaijutsu_types::KernelId::new(), context_id: None, since_ms: 0 }),
+            connection: Some(ConnectionStatus::Connected {
+                kernel_id: kaijutsu_types::KernelId::new(),
+                context_id: None,
+                since_ms: 0,
+            }),
             ..Default::default()
         };
         let figures: Vec<String> = connected.right_figures().into_iter().map(|f| f.text).collect();
         assert!(!figures.iter().any(|f| f.contains("ok")), "{figures:?}");
-        assert_eq!(figures[0], "│", "the separator stands left of the mode: {figures:?}");
-        assert_eq!(figures[1], "-- INSERT --", "the vi mode leads the facts: {figures:?}");
+        assert_eq!(figures, vec!["│", "INSERT"], "no dashes or placeholders on a fresh context");
         let offline = StatusModel { connection: None, ..Default::default() };
         let figures: Vec<String> = offline.right_figures().into_iter().map(|f| f.text).collect();
         assert_eq!(figures.last().map(String::as_str), Some("○ offline"));
@@ -786,23 +868,21 @@ mod tests {
             (99_994_000, "$99.99"),
             (123_400_000, "$123"),
         ] {
-            assert_eq!(cost_figure(&priced(micros, 3, 0)).text, text, "{micros}");
+            assert_eq!(cost_figure(&priced(micros, 3, 0)).unwrap().text, text, "{micros}");
         }
     }
 
-    /// Unpriced calls are never free: partly priced reads as at-least, and
-    /// wholly unpriced reads as unknown.
+    /// Partly priced reads as at-least (`+`), and wholly unpriced omits the
+    /// figure altogether rather than drawing `$?` or `$0`.
     #[test]
-    fn unpriced_calls_read_as_at_least_or_unknown_never_as_free() {
-        assert_eq!(cost_figure(&priced(1_240_000, 3, 2)).text, "$1.24+");
-        assert_eq!(cost_figure(&priced(0, 0, 4)).text, "$?");
-        assert_eq!(cost_figure(&priced(0, 0, 4)).severity, Severity::Ok);
+    fn unpriced_calls_read_as_at_least_or_absent_never_as_free_or_question_mark() {
+        assert_eq!(cost_figure(&priced(1_240_000, 3, 2)).unwrap().text, "$1.24+");
+        assert_eq!(cost_figure(&priced(0, 0, 4)), None);
     }
 
-    /// Cost stands between the tokens and the cache health, and is absent
-    /// until the context has recorded a call.
+    /// Cost stands after tokens, and is absent when unknown or unpriced.
     #[test]
-    fn the_status_line_puts_cost_after_the_tokens() {
+    fn the_status_line_puts_cost_after_the_tokens_and_hides_unpriced() {
         let model = StatusModel {
             mode: "-- NORMAL --".to_string(),
             tokens: Some(TokenFigure { used: 17_300, window: Some(128_000) }),
@@ -810,98 +890,72 @@ mod tests {
             ..Default::default()
         };
         let texts: Vec<String> = model.right_figures().into_iter().map(|f| f.text).collect();
-        assert_eq!(texts[..4], ["│", "-- NORMAL --", "17.3/128k", "$1.24"]);
+        assert_eq!(texts[..4], ["│", "NORMAL", "17.3/128k", "$1.24"]);
+
+        let unpriced = StatusModel { cost: Some(priced(0, 0, 3)), ..model.clone() };
+        assert!(unpriced.right_figures().iter().all(|f| !f.text.starts_with('$')));
+
         let none = StatusModel { cost: None, ..model };
         assert!(none.right_figures().iter().all(|f| !f.text.starts_with('$')));
     }
 
     #[test]
-    fn a_notice_replaces_the_rank() {
+    fn a_notice_replaces_the_left_cluster_and_clips_rather_than_vanishing() {
+        let palette = Palette::builtin();
         let model = StatusModel {
-            seats: vec![SeatCell {
-                digit: 0,
-                label: "kaijutsu".to_string(),
-                current: true,
-                activity: false,
-                ask: false,
-            }],
-            notice: Some("block #12 changed after print".to_string()),
+            here: Some(HereCell { label: "kaijutsu".into(), ask: false }),
+            notice: Some("ask 01a06c29-f9dd-7853-a101-12689a781ffd set aside, still pending; Ctrl+A l to answer it".to_string()),
             ..Default::default()
         };
         let figures = model.left_figures();
         assert_eq!(figures.len(), 1);
-        assert_eq!(figures[0].text, "block #12 changed after print");
-    }
-
-    /// A notice longer than the room beside the facts is clipped, never
-    /// dropped — the elastic-rank rule would otherwise blank the line, and
-    /// a blank line says nothing about why the seats went away.
-    #[test]
-    fn a_long_notice_clips_rather_than_vanishing() {
-        let palette = Palette::builtin();
-        let model = StatusModel {
-            notice: Some("ask 01a06c29-f9dd-7853-a101-12689a781ffd set aside, still pending; Ctrl+A l to answer it".to_string()),
-            ..Default::default()
-        };
         let line = status_line(&model, 60, &palette);
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.starts_with("ask 01a06c29-f9dd"), "the notice's head survives: {text:?}");
-        assert!(text.contains('…'), "the clip is marked: {text:?}");
-        assert!(text.chars().count() <= 60, "{text:?}");
+        let rendered = text(&line);
+        assert!(rendered.starts_with("ask 01a06c29-f9dd"), "the notice's head survives: {rendered:?}");
+        assert!(rendered.contains('…'), "the clip is marked: {rendered:?}");
+        assert!(crate::width::display_width(&rendered) <= 60, "{rendered:?}");
     }
 
-    /// A rank of long labels is the ordinary case, so seats give way to the
-    /// facts rather than the other way around — the low digits are the ones
-    /// a hand reaches for, and they survive.
+    /// When crowded, `NORMAL` compacts to `N` and `↔ previous` drops before
+    /// `here` or the off-screen `+running/@` rollup.
     #[test]
-    fn a_crowded_rank_drops_its_last_seats_before_the_facts() {
+    fn a_crowded_line_compacts_mode_and_drops_bounce_before_here_or_rollup() {
         let palette = Palette::builtin();
-        let seat = |digit: usize, label: &str| SeatCell {
-            digit,
-            label: label.to_string(),
-            current: digit == 0,
-            activity: false,
-            ask: false,
-        };
         let model = StatusModel {
-            seats: vec![
-                seat(0, "kaijutsu"),
-                seat(1, "cc-exomemory-0816-1059"),
-                seat(2, "cc-kaijutsu-0902-1816"),
-                seat(3, "score-cap2-musician-e1"),
-            ],
+            here: Some(HereCell { label: "kaijutsu".into(), ask: false }),
+            previous: Some(BounceCell {
+                label: "cc-exomemory-0816-1059-long".into(),
+                running: false,
+                activity: false,
+                ask: false,
+            }),
+            other_running: 1,
+            other_activity: 1,
             mode: "-- NORMAL --".to_string(),
             tokens: Some(TokenFigure { used: 17_300, window: Some(128_000) }),
             ..Default::default()
         };
-        let rendered = text(&status_line(&model, 80, &palette));
-        assert_eq!(rendered.chars().count(), 80);
-        assert!(rendered.starts_with("0 kaijutsu*"), "got {rendered:?}");
-        assert!(!rendered.contains("score-cap2"), "got {rendered:?}");
-        assert!(rendered.contains("-- NORMAL --"), "got {rendered:?}");
-        assert!(rendered.ends_with("○ offline"), "got {rendered:?}");
+        let rendered = text(&status_line(&model, 52, &palette));
+        assert_eq!(crate::width::display_width(&rendered), 52, "{rendered:?}");
+        assert!(rendered.starts_with("kaijutsu*  +1◐ 1@"), "here and rollup survive: {rendered:?}");
+        assert!(!rendered.contains("cc-exomemory"), "bounce dropped first: {rendered:?}");
+        assert!(rendered.contains("│  N  17.3/128k"), "mode compacted to N: {rendered:?}");
     }
 
     #[test]
-    fn a_terminal_too_narrow_for_the_facts_keeps_the_rank() {
+    fn a_terminal_too_narrow_for_the_facts_keeps_here() {
         let palette = Palette::builtin();
         let model = StatusModel {
-            seats: vec![SeatCell {
-                digit: 0,
-                label: "kaijutsu".to_string(),
-                current: true,
-                activity: false,
-                ask: false,
-            }],
+            here: Some(HereCell { label: "kaijutsu".into(), ask: false }),
             mode: "-- NORMAL --".to_string(),
             ..Default::default()
         };
-        let rendered = text(&status_line(&model, 20, &palette));
-        assert_eq!(rendered, "0 kaijutsu*");
+        let rendered = text(&status_line(&model, 14, &palette));
+        assert_eq!(rendered, "kaijutsu*");
     }
 
     #[test]
-    fn the_track_figure_renders_bar_dot_beat_and_the_pulse_glyph() {
+    fn the_track_figure_renders_in_conversation_and_repl() {
         let palette = Palette::builtin();
         let model = StatusModel {
             track: Some(TrackFigure { bar: 17, beat: 3, pulse: true }),
@@ -909,6 +963,15 @@ mod tests {
         };
         let rendered = text(&status_line(&model, 40, &palette));
         assert!(rendered.contains("17.3 ●"), "got {rendered:?}");
+
+        let repl_model = StatusModel {
+            mode: "-- INSERT --".into(),
+            repl: Some(ReplStatus { exit_code: 0 }),
+            track: Some(TrackFigure { bar: 17, beat: 3, pulse: false }),
+            ..Default::default()
+        };
+        let repl_rendered = text(&status_line(&repl_model, 45, &palette));
+        assert!(repl_rendered.contains("INSERT  ✓0  17.3 ○"), "got {repl_rendered:?}");
     }
 
     #[test]

@@ -106,7 +106,7 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing(log_file(cli.log.clone()))?;
+    let log_sink = open_log_sink(log_file(cli.log.clone()))?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -114,13 +114,16 @@ fn main() -> Result<()> {
 
     // Cap'n Proto RPC types are `!Send`, so the actor spawn must happen
     // inside a LocalSet, and the LocalSet must outlive the whole session.
+    // OTel attaches inside `block_on` so tonic batch exporters see the reactor.
     let local = tokio::task::LocalSet::new();
     runtime.block_on(async move {
+        let _otel_guard = init_tracing(log_sink);
         let result = local.run_until(async move { run(cli).await }).await;
         // `run_until` returns as soon as the inner future resolves — it does
         // not wait for the tasks the LocalSet still holds. Dropping `local`
         // here keeps russh's teardown on a thread that still has a reactor.
         drop(local);
+        drop(_otel_guard);
         result
     })
 }
@@ -138,28 +141,56 @@ fn log_file(chosen: Option<PathBuf>) -> Option<PathBuf> {
     Some(state.join("kaijutsu-tui").join("tui.log"))
 }
 
-/// Quiet by default: `warn` unless `RUST_LOG` says otherwise. A log file
-/// that cannot be opened is an error before the screen is taken, not a silent
-/// fall back onto the screen.
-fn init_tracing(file: Option<PathBuf>) -> Result<()> {
+/// Open any requested log file before taking the terminal screen, so an
+/// unwritable path fails loudly upfront rather than falling back onto stdout.
+fn open_log_sink(file: Option<PathBuf>) -> Result<Option<std::fs::File>> {
+    let Some(path) = file else {
+        return Ok(None);
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create the log directory {}", dir.display()))?;
+    }
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open the log file {}", path.display()))?;
+    Ok(Some(opened))
+}
+
+/// Quiet by default: `warn` unless `RUST_LOG` says otherwise. Attaches
+/// `kaijutsu_telemetry::otel_layer("kaijutsu-tui")` when OTel export is enabled.
+fn init_tracing(file: Option<std::fs::File>) -> Option<kaijutsu_telemetry::OtelGuard> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(tracing::Level::WARN.to_string()));
     let registry = tracing_subscriber::registry().with(filter);
-    match file {
-        Some(path) => {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).with_context(|| format!("create the log directory {}", dir.display()))?;
-            }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("open the log file {}", path.display()))?;
-            registry.with(fmt::layer().with_writer(file).with_ansi(false)).init();
+    match (file, kaijutsu_telemetry::otel_enabled()) {
+        (Some(file), true) => {
+            let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-tui");
+            registry
+                .with(fmt::layer().with_writer(file).with_ansi(false))
+                .with(otel_layer)
+                .init();
+            Some(guard)
         }
-        None => registry.with(fmt::layer().with_writer(std::io::stderr).with_ansi(false)).init(),
+        (Some(file), false) => {
+            registry.with(fmt::layer().with_writer(file).with_ansi(false)).init();
+            None
+        }
+        (None, true) => {
+            let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-tui");
+            registry
+                .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
+                .with(otel_layer)
+                .init();
+            Some(guard)
+        }
+        (None, false) => {
+            registry.with(fmt::layer().with_writer(std::io::stderr).with_ansi(false)).init();
+            None
+        }
     }
-    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<()> {

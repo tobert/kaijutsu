@@ -1,13 +1,16 @@
 //! Rendering: the ask card, the ledger view and one ask in full, as `Line`s
 //! from rows and a width, with the text helpers they share.
 
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use crate::present::Palette;
-use crate::width::ellipsize;
+use crate::width::{display_width, ellipsize};
 
-use super::fold::context_facts;
-use super::state::{LedgerRow, Offer, RedeemedMark, filtered_rows};
+use super::fold::{context_facts, short_ask};
+use super::state::{LedgerRow, LedgerViewState, Offer, RedeemedMark, filtered_rows};
 
 /// One ask, resolved to what the card needs to render — the fields
 /// [`crate::app::App`] already has to hand (context label/type from
@@ -119,6 +122,138 @@ fn wrap_items(items: &[String], width: usize) -> Vec<String> {
     rows
 }
 
+/// Format one ledger row with an 8-char short ID, deterministic `[kaish]` verbs,
+/// and the command gloss (or Tier-0 shell summary) so 80-col terminals see what
+/// the ask actually runs.
+fn format_ledger_row(row: &LedgerRow, selected: bool, width: usize) -> String {
+    let cursor = if selected { "› " } else { "  " };
+    match row {
+        LedgerRow::Pending(r) => {
+            let id = short_ask(&r.request_id);
+            let ctx = if r.performer.is_empty() || r.performer == crate::app::NO_PERFORMER || r.performer == r.context_label {
+                ellipsize(&r.context_label, 18)
+            } else {
+                ellipsize(&format!("{} ({})", r.context_label, r.performer), 18)
+            };
+            let verbs = kaijutsu_present::kaish::planned_verbs(&r.statement);
+            let verb_chip = if verbs.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", verbs.into_iter().take(3).collect::<Vec<_>>().join(", "))
+            };
+            let head = format!(
+                "{cursor}! {:<8} {:>5}  {:<18} {:<11}  {verb_chip}",
+                ellipsize(id, 8),
+                r.age.as_deref().unwrap_or("—"),
+                ctx,
+                ellipsize(&r.hook, 11),
+            );
+            let room = width.saturating_sub(display_width(&head)).max(8);
+            let body = r
+                .gloss
+                .as_deref()
+                .map(|g| ellipsize(g, room))
+                .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text);
+            ellipsize(&format!("{head}{body}"), width)
+        }
+        LedgerRow::Answered(r) => {
+            let id = short_ask(&r.request_id);
+            let dec_word = r.decision.as_deref().unwrap_or("—");
+            let glyph = if dec_word.starts_with("allow") {
+                "✓"
+            } else if dec_word.starts_with("den") {
+                "✗"
+            } else {
+                "·"
+            };
+            let who_dec = match r.principal.as_deref() {
+                Some(who) if !who.is_empty() && who != "—" => format!("{dec_word} ({who})"),
+                _ => dec_word.to_string(),
+            };
+            let verbs = kaijutsu_present::kaish::planned_verbs(&r.statement);
+            let verb_chip = if verbs.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", verbs.into_iter().take(3).collect::<Vec<_>>().join(", "))
+            };
+            let head = format!(
+                "{cursor}{glyph} {:<8} {:>8}  {:<12} {:<18} {:<14}  {verb_chip}",
+                ellipsize(id, 8),
+                r.time.as_deref().unwrap_or("—"),
+                ellipsize(&r.context_label, 12),
+                ellipsize(&who_dec, 18),
+                r.redeemed.text(),
+            );
+            let room = width.saturating_sub(display_width(&head)).max(8);
+            let body = r
+                .gloss
+                .as_deref()
+                .map(|g| ellipsize(g, room))
+                .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text);
+            ellipsize(&format!("{head}{body}"), width)
+        }
+    }
+}
+
+/// Build the scrollable list lines (`PENDING` and `ANSWERED`) and the line index
+/// of the selected row.
+fn ledger_list_lines(
+    rows: &[LedgerRow],
+    filter: &str,
+    selected: usize,
+    width: usize,
+    palette: &Palette,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let visible = filtered_rows(rows, filter);
+    let mut lines = Vec::new();
+    let mut selected_line = None;
+    let mut section: Option<bool> = None;
+
+    for (idx, row) in visible.iter().enumerate() {
+        let is_pending = matches!(row, LedgerRow::Pending(_));
+        if section != Some(is_pending) {
+            if section.is_some() {
+                lines.push(Line::default());
+            }
+            section = Some(is_pending);
+            lines.push(Line::from(Span::styled(
+                if is_pending { "PENDING" } else { "ANSWERED" }.to_string(),
+                palette.divider().add_modifier(Modifier::BOLD),
+            )));
+        }
+        let is_sel = idx == selected;
+        if is_sel {
+            selected_line = Some(lines.len());
+        }
+        let text = format_ledger_row(row, is_sel, width);
+        let pad_w = width.saturating_sub(display_width(&text));
+        let style = if is_sel {
+            palette.copy_selection()
+        } else if is_pending {
+            palette.warning()
+        } else {
+            palette.status()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{text}{}", " ".repeat(pad_w)),
+            style,
+        )));
+    }
+
+    if visible.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if filter.is_empty() {
+                "  (nothing pending or answered)".to_string()
+            } else {
+                format!("  (nothing matches {filter:?})")
+            },
+            palette.divider(),
+        )));
+    }
+
+    (lines, selected_line)
+}
+
 /// `LEDGER` header, PENDING and ANSWERED sections, and the key-hints line.
 pub fn render_ledger(
     rows: &[LedgerRow],
@@ -141,56 +276,370 @@ pub fn render_ledger(
         palette.status(),
     )));
 
-    let mut section: Option<bool> = None; // Some(true) = pending, Some(false) = answered
-    for (idx, row) in visible.iter().enumerate() {
-        let is_pending = matches!(row, LedgerRow::Pending(_));
-        if section != Some(is_pending) {
-            section = Some(is_pending);
-            lines.push(Line::from(Span::styled(
-                if is_pending { "PENDING" } else { "ANSWERED" }.to_string(),
-                palette.divider(),
-            )));
-        }
-        let text = match row {
-            LedgerRow::Pending(r) => format!(
-                "! {:<36} {:>6}  {:<12} {:<10} {:<14} {:<12} {:<12} {}",
-                r.request_id,
-                r.age.as_deref().unwrap_or("—"),
-                ellipsize(&r.context_label, 12),
-                ellipsize(&r.performer, 10),
-                ellipsize(&r.hook, 14),
-                ellipsize(r.asker.as_deref().unwrap_or("—"), 12),
-                ellipsize(r.reviewer.as_deref().unwrap_or("—"), 12),
-                r.statement,
-            ),
-            LedgerRow::Answered(r) => format!(
-                "  {:<36} {:>6}  {:<12} {:<14} {:<8} {:<16} {}",
-                r.request_id,
-                r.time.as_deref().unwrap_or("—"),
-                ellipsize(&r.context_label, 12),
-                ellipsize(r.decision.as_deref().unwrap_or("—"), 14),
-                ellipsize(r.principal.as_deref().unwrap_or("—"), 8),
-                r.redeemed.text(),
-                r.statement,
-            ),
-        };
-        let style = if idx == selected { palette.warning() } else { palette.status() };
-        lines.push(Line::from(Span::styled(ellipsize(&text, width_usize), style)));
-    }
-    if visible.is_empty() {
-        lines.push(Line::from(Span::styled(
-            if filter.is_empty() {
-                "(nothing pending or answered)".to_string()
-            } else {
-                format!("(nothing matches {filter:?})")
-            },
-            palette.divider(),
-        )));
-    }
+    let (list_lines, _) = ledger_list_lines(rows, filter, selected, width_usize, palette);
+    lines.extend(list_lines);
 
     let hints = ledger_hints(visible.get(selected).copied(), width_usize);
     lines.push(Line::from(Span::styled(hints, palette.divider())));
     lines
+}
+
+/// Draw the full-screen Master/Detail Ledger Browser (`Ctrl+A l`).
+pub fn draw_fullscreen(
+    frame: &mut ratatui::Frame<'_>,
+    app: &crate::app::App,
+    armed: bool,
+) {
+    let Some(view) = app.overlay.ledger() else {
+        return;
+    };
+    let palette = &app.palette;
+    let area = frame.area();
+    let width = usize::from(area.width.max(1));
+
+    // If `Enter` opened a single ask in full-screen detail mode, render it with
+    // a header, scrollable detail body, and footer bar.
+    if let Some(detail) = &view.detail {
+        let [header_area, body_area, footer_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        let title = format!(" ASK {}  ({})", short_ask(&detail.summary.request_id), detail.summary.status.as_str());
+        let right = "j/k scroll · Esc back ";
+        let gap = width.saturating_sub(display_width(&title) + display_width(right));
+        let header = Line::from(vec![
+            Span::styled(ellipsize(&title, width), palette.status_active()),
+            Span::styled(" ".repeat(gap), palette.status_bar()),
+            Span::styled(ellipsize(right, width.saturating_sub(display_width(&title) + gap)), palette.status_bar()),
+        ]);
+        frame.render_widget(Paragraph::new(header), header_area);
+
+        let mut all_lines = build_ask_detail_lines(app, detail, area.width);
+        let footer_hint = all_lines.pop();
+        let view_h = usize::from(body_area.height);
+        let max_scroll = all_lines.len().saturating_sub(view_h);
+        let scroll = view.detail_scroll.min(max_scroll);
+        let visible: Vec<Line<'static>> = all_lines.into_iter().skip(scroll).take(view_h).collect();
+        frame.render_widget(Paragraph::new(visible), body_area);
+
+        let footer = ledger_footer_line(
+            area.width,
+            armed,
+            app.notice(),
+            footer_hint
+                .as_ref()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .unwrap_or_else(|| "Esc back".to_string()),
+            palette,
+        );
+        frame.render_widget(Paragraph::new(footer), footer_area);
+        return;
+    }
+
+    // Master/detail split view: header, list, detail preview pane, and footer.
+    let detail_lines = selected_preview_lines(app, view, width);
+    let show_detail = area.height >= 12 && !detail_lines.is_empty();
+    let max_detail_h = (area.height / 2).clamp(5, 9);
+    let detail_h = if show_detail {
+        u16::try_from(detail_lines.len() + 1).unwrap_or(max_detail_h).min(max_detail_h)
+    } else {
+        0
+    };
+
+    let [header_area, list_area, detail_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(detail_h),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    // 1. Header bar
+    let (header_line, cursor_col) = ledger_fullscreen_header(view, width, palette);
+    frame.render_widget(Paragraph::new(header_line), header_area);
+    if let Some(col) = cursor_col {
+        let x = header_area.x + u16::try_from(col).unwrap_or(u16::MAX).min(header_area.width.saturating_sub(1));
+        frame.set_cursor_position((x, header_area.y));
+    }
+
+    // 2. Centered scrollable list
+    let (list_lines, selected_line) =
+        ledger_list_lines(&view.rows, &view.filter, view.selected, width, palette);
+    let view_h = usize::from(list_area.height);
+    let scroll = if let Some(sel) = selected_line {
+        if list_lines.len() <= view_h {
+            0
+        } else {
+            let max_scroll = list_lines.len().saturating_sub(view_h);
+            sel.saturating_sub(view_h / 2).min(max_scroll)
+        }
+    } else {
+        0
+    };
+    let visible_list: Vec<Line<'static>> = list_lines.into_iter().skip(scroll).take(view_h).collect();
+    frame.render_widget(Paragraph::new(visible_list), list_area);
+
+    // 3. Master/detail preview pane (with `J`/`K` scroll when taller than `detail_h - 1`)
+    if show_detail {
+        let body_cap = usize::from(detail_h.saturating_sub(1));
+        let max_scroll = detail_lines.len().saturating_sub(body_cap);
+        let d_scroll = view.detail_scroll.min(max_scroll);
+        let rule_label = if max_scroll > 0 {
+            let note = format!(" J/K scroll ({}/{}) ─", d_scroll + 1, max_scroll + 1);
+            let fill = width.saturating_sub(display_width(&note));
+            format!("{}{note}", "─".repeat(fill))
+        } else {
+            "─".repeat(width)
+        };
+        let mut pane = Vec::with_capacity(body_cap + 1);
+        pane.push(Line::from(Span::styled(rule_label, palette.divider())));
+        pane.extend(detail_lines.into_iter().skip(d_scroll).take(body_cap));
+        frame.render_widget(Paragraph::new(pane), detail_area);
+    }
+
+    // 4. Footer bar
+    let visible_rows = filtered_rows(&view.rows, &view.filter);
+    let hints = ledger_hints(visible_rows.get(view.selected).copied(), width);
+    let footer = ledger_footer_line(area.width, armed, app.notice(), hints, palette);
+    frame.render_widget(Paragraph::new(footer), footer_area);
+}
+
+fn ledger_fullscreen_header(
+    view: &LedgerViewState,
+    width: usize,
+    palette: &Palette,
+) -> (Line<'static>, Option<usize>) {
+    let visible = filtered_rows(&view.rows, &view.filter);
+    let pending = visible.iter().filter(|r| matches!(r, LedgerRow::Pending(_))).count();
+    let answered = visible.len() - pending;
+    let title = format!(" LEDGER  {pending} pending · {answered} answered");
+    let right = if view.filtering {
+        format!("/ {} ", view.filter)
+    } else if !view.filter.is_empty() {
+        format!("filter: {} ", view.filter)
+    } else {
+        "/ filter · q close ".to_string()
+    };
+
+    let right_w = display_width(&right);
+    let left = ellipsize(&title, width.saturating_sub(right_w + 1));
+    let left_w = display_width(&left);
+    let gap = width.saturating_sub(left_w + right_w);
+    let cursor_col = view.filtering.then(|| left_w + gap + right_w.saturating_sub(1));
+    let right_style = if view.filtering || !view.filter.is_empty() {
+        palette.status_warning()
+    } else {
+        palette.status_bar()
+    };
+    let line = Line::from(vec![
+        Span::styled(left, palette.status_active()),
+        Span::styled(" ".repeat(gap), palette.status_bar()),
+        Span::styled(ellipsize(&right, width.saturating_sub(left_w + gap)), right_style),
+    ]);
+    (line, cursor_col)
+}
+
+fn ledger_footer_line(
+    area_width: u16,
+    armed: bool,
+    notice: Option<&str>,
+    hints: String,
+    palette: &Palette,
+) -> Line<'static> {
+    let width = usize::from(area_width.max(1));
+    if armed {
+        return crate::status::legend_line(area_width, palette);
+    }
+    if let Some(msg) = notice {
+        let clipped = ellipsize(msg, width);
+        let pad = width.saturating_sub(display_width(&clipped));
+        return Line::from(vec![
+            Span::styled(clipped, palette.status_warning()),
+            Span::styled(" ".repeat(pad), palette.status_bar()),
+        ]);
+    }
+    let clipped = ellipsize(&hints, width);
+    let pad = width.saturating_sub(display_width(&clipped));
+    Line::from(vec![
+        Span::styled(clipped, palette.status_bar()),
+        Span::styled(" ".repeat(pad), palette.status_bar()),
+    ])
+}
+
+/// Build the rich master/detail preview lines for the currently selected row:
+/// identity + cwd header, optional gloss summary, parsed `⚖` guardian badge,
+/// verbatim statements, and any extra notes / env / decision facts.
+fn selected_preview_lines(
+    app: &crate::app::App,
+    view: &LedgerViewState,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let palette = &app.palette;
+    let visible = filtered_rows(&view.rows, &view.filter);
+    let Some(sel_row) = visible.get(view.selected).copied() else {
+        return Vec::new();
+    };
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = HOME
+        .get_or_init(|| dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok()))
+        .as_deref();
+
+    if let Some(detail) = view.selected_detail() {
+        let summary = &detail.summary;
+        let (ctx_label, perf) = summary
+            .context_id
+            .map(|ctx| context_facts(app, ctx))
+            .unwrap_or_else(|| ("(unknown)".into(), crate::app::NO_PERFORMER.into()));
+        let hook = detail.tool.as_deref().unwrap_or("-");
+        let asker = summary.performer.as_ref().map(|p| p.name.as_str()).unwrap_or(&perf);
+        let rev = summary.reviewer.as_ref().map(|p| p.name.as_str()).unwrap_or("—");
+        let cwd_part = detail
+            .cwd
+            .as_deref()
+            .map(|c| format!(" · cwd: {}", kaijutsu_present::kaish::compact_path(c, home, 32)))
+            .unwrap_or_default();
+
+        let mut lines = Vec::new();
+        let meta = format!(
+            "  ask {} · {hook} · {ctx_label} ({asker} → {rev}){cwd_part}",
+            short_ask(&summary.request_id),
+        );
+        lines.push(Line::from(Span::styled(ellipsize(&meta, width), palette.compose())));
+
+        let row_gloss = match sel_row {
+            LedgerRow::Pending(r) => r.gloss.as_deref(),
+            LedgerRow::Answered(r) => r.gloss.as_deref(),
+        };
+        if let Some(g) = row_gloss.filter(|s| !s.is_empty()) {
+            lines.push(Line::from(Span::styled(
+                ellipsize(&format!("  summary:   {g}"), width),
+                palette.status(),
+            )));
+        }
+
+        let raw_notes = extra_ask_notes(summary, false);
+        let (badge, other_notes) = kaijutsu_present::kaish::parse_guardian_notes(&raw_notes);
+        if let Some(b) = badge {
+            for (i, w) in wrap_plain(&b.compact_line(), width.saturating_sub(13)).into_iter().enumerate() {
+                let pfx = if i == 0 { "  guardian:  " } else { "             " };
+                lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.warning())));
+            }
+        }
+
+        let stmts: Vec<&str> = if summary.statements.is_empty() {
+            vec![summary.description.split("\n\n").next().unwrap_or("")]
+        } else {
+            summary.statements.iter().map(String::as_str).collect()
+        };
+        let mut first_stmt = true;
+        for stmt in stmts {
+            for w in wrap_plain(stmt, width.saturating_sub(13)) {
+                let pfx = if first_stmt {
+                    first_stmt = false;
+                    "  verbatim:  "
+                } else {
+                    "             "
+                };
+                lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
+            }
+        }
+
+        if let Some(d) = &detail.decision {
+            let (headline, reason) = format_ask_decision(d);
+            let dec_text = match reason {
+                Some(r) if !r.is_empty() => format!("{headline} — {r}"),
+                _ => headline,
+            };
+            lines.push(Line::from(Span::styled(
+                ellipsize(&format!("  decision:  {dec_text}"), width),
+                palette.divider(),
+            )));
+        }
+
+        for note in other_notes {
+            for (i, w) in wrap_plain(&note, width.saturating_sub(13)).into_iter().enumerate() {
+                let pfx = if i == 0 { "  note:      " } else { "             " };
+                lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.divider())));
+            }
+        }
+        return lines;
+    }
+
+    // Fallback when `LedgerViewState` was constructed in a test without `details`.
+    let mut lines = Vec::new();
+    match sel_row {
+        LedgerRow::Pending(r) => {
+            lines.push(Line::from(Span::styled(
+                ellipsize(
+                    &format!("  ask {} · {} · {} ({})", short_ask(&r.request_id), r.hook, r.context_label, r.performer),
+                    width,
+                ),
+                palette.compose(),
+            )));
+            for (i, w) in wrap_plain(&r.statement, width.saturating_sub(13)).into_iter().enumerate() {
+                let pfx = if i == 0 { "  verbatim:  " } else { "             " };
+                lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
+            }
+        }
+        LedgerRow::Answered(r) => {
+            lines.push(Line::from(Span::styled(
+                ellipsize(
+                    &format!("  ask {} · {} · {}", short_ask(&r.request_id), r.context_label, r.redeemed.text()),
+                    width,
+                ),
+                palette.compose(),
+            )));
+            for (i, w) in wrap_plain(&r.statement, width.saturating_sub(13)).into_iter().enumerate() {
+                let pfx = if i == 0 { "  verbatim:  " } else { "             " };
+                lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
+            }
+        }
+    }
+    lines
+}
+
+fn build_ask_detail_lines(
+    app: &crate::app::App,
+    detail: &kaijutsu_types::AskDetail,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let summary = &detail.summary;
+    let (context_label, performer) = summary
+        .context_id
+        .map(|ctx| context_facts(app, ctx))
+        .unwrap_or_else(|| ("(unknown)".to_string(), crate::app::NO_PERFORMER.to_string()));
+    let env: Vec<(String, Option<String>)> = detail
+        .env
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .collect();
+    let notes = extra_ask_notes(summary, false);
+    let view = AskDetailView {
+        request_id: &summary.request_id,
+        status: summary.status.as_str(),
+        origin: summary.origin.as_str(),
+        hook: detail.tool.as_deref(),
+        context_label: &context_label,
+        performer: &performer,
+        requester: summary.requester.as_ref().map(|who| who.name.as_str()),
+        asker: summary.performer.as_ref().map(|who| who.name.as_str()),
+        reviewer: summary.reviewer.as_ref().map(|who| who.name.as_str()),
+        statements: &summary.statements,
+        exec_source: detail.exec_source.as_deref(),
+        cwd: detail.cwd.as_deref(),
+        env: &env,
+        notes: &notes,
+        decision: detail.decision.as_ref(),
+        publication_abandoned: detail.publication_abandoned.as_deref(),
+        redeemed: match detail.redeemed_at_ms {
+            Some(at) => RedeemedMark::At(crate::render::wallclock(at as u64)),
+            None => RedeemedMark::Never,
+        },
+    };
+    render_ask_detail(&view, width, &app.palette)
 }
 
 /// The ledger's key line: the selected pending row's own keys (none on
@@ -394,9 +843,9 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// The overlay an open ask card or the ledger view draws over the foot of
-/// the transcript, above the band — the same treatment the picker gets
-/// (`crate::render::overlay_lines`). `None` when neither is open.
+/// The inline overlay an open ask card draws over the foot of the transcript,
+/// above the band (`crate::render::overlay_lines`). The ledger browser
+/// (`Ctrl+A l`) renders full-screen via [`draw_fullscreen`].
 pub fn active_view_lines(app: &crate::app::App, width: u16) -> Option<Vec<Line<'static>>> {
     if app.repl.is_some() {
         return None;
@@ -423,45 +872,6 @@ pub fn active_view_lines(app: &crate::app::App, width: u16) -> Option<Vec<Line<'
             armed: app.ask_card_armed(),
         };
         return Some(render_ask_card(&view, width, &app.palette));
-    }
-    if let Some(view) = app.overlay.ledger() {
-        if let Some(detail) = &view.detail {
-            let summary = &detail.summary;
-            let (context_label, performer) = summary
-                .context_id
-                .map(|ctx| context_facts(app, ctx))
-                .unwrap_or_else(|| ("(unknown)".to_string(), crate::app::NO_PERFORMER.to_string()));
-            let env: Vec<(String, Option<String>)> = detail
-                .env
-                .iter()
-                .map(|entry| (entry.name.clone(), entry.value.clone()))
-                .collect();
-            let notes = extra_ask_notes(summary, false);
-            let view = AskDetailView {
-                request_id: &summary.request_id,
-                status: summary.status.as_str(),
-                origin: summary.origin.as_str(),
-                hook: detail.tool.as_deref(),
-                context_label: &context_label,
-                performer: &performer,
-                requester: summary.requester.as_ref().map(|who| who.name.as_str()),
-                asker: summary.performer.as_ref().map(|who| who.name.as_str()),
-                reviewer: summary.reviewer.as_ref().map(|who| who.name.as_str()),
-                statements: &summary.statements,
-                exec_source: detail.exec_source.as_deref(),
-                cwd: detail.cwd.as_deref(),
-                env: &env,
-                notes: &notes,
-                decision: detail.decision.as_ref(),
-                publication_abandoned: detail.publication_abandoned.as_deref(),
-                redeemed: match detail.redeemed_at_ms {
-                    Some(at) => RedeemedMark::At(crate::render::wallclock(at as u64)),
-                    None => RedeemedMark::Never,
-                },
-            };
-            return Some(render_ask_detail(&view, width, &app.palette));
-        }
-        return Some(render_ledger(&view.rows, &view.filter, view.selected, width, &app.palette));
     }
     None
 }
@@ -810,6 +1220,7 @@ mod tests {
             principal: None,
             redeemed: RedeemedMark::Never,
             statement: "rm".into(),
+            gloss: None,
         })
     }
 }

@@ -116,6 +116,8 @@ pub enum LedgerAction {
     Show,
     Up,
     Down,
+    DetailScrollUp,
+    DetailScrollDown,
     StartFilter,
     FilterInsert(char),
     FilterBackspace,
@@ -154,8 +156,10 @@ pub fn ledger_key_to_action(key: KeyEvent, filtering: bool) -> LedgerAction {
         KeyCode::Enter => LedgerAction::Show,
         KeyCode::Char('j') | KeyCode::Down => LedgerAction::Down,
         KeyCode::Char('k') | KeyCode::Up => LedgerAction::Up,
+        KeyCode::Char('J') | KeyCode::PageDown => LedgerAction::DetailScrollDown,
+        KeyCode::Char('K') | KeyCode::PageUp => LedgerAction::DetailScrollUp,
         KeyCode::Char('/') => LedgerAction::StartFilter,
-        KeyCode::Esc => LedgerAction::Back,
+        KeyCode::Esc | KeyCode::Char('q') => LedgerAction::Back,
         _ => LedgerAction::Ignored,
     }
 }
@@ -255,10 +259,48 @@ fn clamp_selected(view: &mut LedgerViewState) {
 /// seat flags and the pending count.
 pub fn ledger_key(app: &mut App, key: KeyEvent) {
     if app.overlay.ledger().is_some_and(|view| view.detail.is_some()) {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty()
-            && let Some(view) = app.overlay.ledger_mut()
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if let Some(view) = app.overlay.ledger_mut() {
+                        view.detail = None;
+                        view.detail_scroll = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down | KeyCode::PageDown => {
+                    if let Some(view) = app.overlay.ledger_mut() {
+                        view.detail_scroll = view.detail_scroll.saturating_add(3);
+                    }
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up | KeyCode::PageUp => {
+                    if let Some(view) = app.overlay.ledger_mut() {
+                        view.detail_scroll = view.detail_scroll.saturating_sub(3);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Allow answering a pending ask directly from its full-screen detail view.
+        if let Some(decision) = ask_key_to_decision(key)
+            && decision != AskDecision::ViewLedger
+            && let Some(detail) = app.overlay.ledger().and_then(|v| v.detail.clone())
         {
-            view.detail = None;
+            let offer = Offer::of(&detail.summary, app.principal);
+            let request_id = detail.summary.request_id;
+            if let Some(notice) = offer.refusal(decision, &request_id) {
+                app.note(notice);
+                return;
+            }
+            app.overlay.close();
+            if !dispatch(app, decision, request_id.clone()) {
+                app.asks_set_aside.insert(request_id);
+            }
         }
         return;
     }
@@ -267,7 +309,13 @@ pub fn ledger_key(app: &mut App, key: KeyEvent) {
     let action = ledger_key_to_action(key, filtering);
     let decision = match action {
         LedgerAction::Back => {
-            app.overlay.close();
+            if !view.filter.is_empty() {
+                view.filter.clear();
+                view.detail_scroll = 0;
+                clamp_selected(view);
+            } else {
+                app.overlay.close();
+            }
             return;
         }
         LedgerAction::Up => {
@@ -278,22 +326,39 @@ pub fn ledger_key(app: &mut App, key: KeyEvent) {
             view.move_down();
             return;
         }
+        LedgerAction::DetailScrollDown => {
+            view.detail_scroll = view.detail_scroll.saturating_add(3);
+            return;
+        }
+        LedgerAction::DetailScrollUp => {
+            view.detail_scroll = view.detail_scroll.saturating_sub(3);
+            return;
+        }
         LedgerAction::StartFilter => {
             view.filtering = true;
             return;
         }
         LedgerAction::FilterInsert(c) => {
             view.filter.push(c);
+            view.detail_scroll = 0;
             clamp_selected(view);
             return;
         }
         LedgerAction::FilterBackspace => {
             view.filter.pop();
+            view.detail_scroll = 0;
             clamp_selected(view);
             return;
         }
-        LedgerAction::CommitFilter | LedgerAction::CancelFilter => {
+        LedgerAction::CommitFilter => {
             view.filtering = false;
+            return;
+        }
+        LedgerAction::CancelFilter => {
+            view.filtering = false;
+            view.filter.clear();
+            view.detail_scroll = 0;
+            clamp_selected(view);
             return;
         }
         LedgerAction::Show => {
@@ -488,6 +553,7 @@ mod tests {
                         reviewer: None,
                         offer: Offer { review: true, ..Default::default() },
                         statement: format!("echo {id}"),
+                        gloss: None,
                     })
                 })
                 .collect(),

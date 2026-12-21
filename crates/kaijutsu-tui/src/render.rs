@@ -779,6 +779,21 @@ pub fn draw_picker<B: Backend>(
     Ok(())
 }
 
+/// Draw the full-screen approval ledger browser (`Ctrl+A l`).
+pub fn draw_ledger<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &App,
+    armed: bool,
+) -> Result<(), B::Error> {
+    if app.overlay.ledger().is_none() {
+        return Ok(());
+    }
+    terminal.draw(|frame| {
+        crate::asks::draw_fullscreen(frame, app, armed);
+    })?;
+    Ok(())
+}
+
 /// Draw the full-screen message board browser (`Ctrl+A b`).
 pub fn draw_boards<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -1554,9 +1569,9 @@ mod tests {
         assert!(rows[6].starts_with('❯'), "the draft is the band's second row: {rows:?}");
 
         let status = rows.last().expect("a status line");
-        assert!(status.starts_with("0 kaijutsu*"), "got {status:?}");
-        assert!(status.contains("-- NORMAL --"), "the vi mode is the status line's figure: {status:?}");
-        assert!(status.contains("│  -- NORMAL --  1.0/1.0k  91%  1m"), "got {status:?}");
+        assert!(status.starts_with("kaijutsu*"), "got {status:?}");
+        assert!(status.contains("NORMAL"), "the vi mode is the status line's figure: {status:?}");
+        assert!(status.contains("│  NORMAL  1.0/1.0k  1m"), "got {status:?}");
         assert!(!status.contains('▮') && !status.contains('⟳') && !status.contains('⏱'), "got {status:?}");
         assert!(status.ends_with("○ offline"), "got {status:?}");
     }
@@ -1788,7 +1803,7 @@ mod tests {
             rows: (0..n)
                 .map(|i| {
                     crate::asks::LedgerRow::Pending(crate::asks::PendingRow {
-                        request_id: format!("p{i}"),
+                        request_id: format!("01a04eb{i}-895e-7b31-aa17-e497ed849f67"),
                         age: Some("1s".to_string()),
                         context_label: "kaijutsu".to_string(),
                         performer: "coder".to_string(),
@@ -1797,11 +1812,14 @@ mod tests {
                         reviewer: None,
                         offer: crate::asks::Offer { review: true, ..Default::default() },
                         statement: "git worktree remove --force ~/src/wt/kaish-arith".to_string(),
+                        gloss: None,
                     })
                 })
                 .collect(),
+            details: Default::default(),
             filter: String::new(),
             selected: 0,
+            detail_scroll: 0,
             filtering: false,
             detail: None,
         }
@@ -1827,7 +1845,7 @@ mod tests {
             .position(|l| l.starts_with('❯'))
             .unwrap_or_else(|| panic!("the draft stays: {text:?}"));
         assert!(card < compose, "the card is above the band: {text:?}");
-        assert!(text.last().unwrap().starts_with("0 kaijutsu*"), "status line still renders: {text:?}");
+        assert!(text.last().unwrap().starts_with("kaijutsu*"), "status line still renders: {text:?}");
     }
 
     /// When an ask statement overflows the overlay, the bottom key-hints row stays visible.
@@ -1848,35 +1866,40 @@ mod tests {
         );
     }
 
-    /// A ledger with more rows than the screen loses the same key-hints
-    /// line the same way — `a allow once ... Esc back` must stay visible.
+    /// Full-screen ledger view renders header, compact 8-char IDs with `[verbs]`,
+    /// master/detail preview pane, and footer key hints at 80 cols.
     #[test]
-    fn a_long_ledger_keeps_the_key_hints_line_last() {
+    fn draw_ledger_renders_fullscreen_master_detail_and_footer() {
         let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(10)));
-        let overlay = text_of(&overlay_lines(&mut app, 96));
-        assert!(
-            overlay.last().is_some_and(|l| l.starts_with("a allow once")),
-            "key hints must be the overlay's last row, got {overlay:?}"
-        );
+        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(2)));
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).expect("test backend builds");
+        draw_ledger(&mut terminal, &app, false).expect("draw ledger");
+        let screen = rows(&terminal);
+        assert!(screen[0].contains("LEDGER"), "header on row 0: {screen:?}");
+        assert!(screen.iter().any(|l| l.contains("01a04eb0") && l.contains("[git]")), "8-char id and kaish verb chip fit at 80 cols: {screen:?}");
+        assert!(screen.iter().any(|l| l.contains("verbatim:")), "master/detail preview pane renders: {screen:?}");
+        assert!(screen.last().unwrap().contains("Esc back"), "key hints on footer row: {screen:?}");
     }
 
-    /// A screen too short for the overlay crops it from the FRONT, so the
-    /// key-hints line is what survives, directly above the band.
+    /// A screen too short for an inline ask-card overlay crops it from the FRONT,
+    /// so the key-hints line survives directly above the band.
     #[test]
     fn a_screen_shorter_than_the_overlay_keeps_its_tail() {
-        let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(10)));
+        let (mut app, id) = fixture();
+        app.ask_card = Some(ask_card(id, "one two three four five six seven eight nine ten"));
+        let t0 = std::time::Instant::now();
+        app.tick_ask_arming(t0);
+        app.tick_ask_arming(t0 + kaijutsu_client::ASK_ARM_DELAY);
         let mut terminal = Terminal::new(TestBackend::new(96, 6)).expect("test backend builds");
         app.screen_rows = 6;
         draw_screen(&mut terminal, &mut app, 0, false).expect("draw");
         let text = rows(&terminal);
         assert!(
-            text.last().unwrap().starts_with("0 kaijutsu*"),
+            text.last().unwrap().starts_with("kaijutsu*"),
             "status line still last: {text:?}"
         );
         assert!(
-            text.iter().any(|l| l.starts_with("a allow once")),
+            text.iter().any(|l| l.contains("Esc aside")),
             "the key hints survive the crop: {text:?}"
         );
     }
@@ -1924,30 +1947,18 @@ mod tests {
         assert!(transcript_all_lines(&mut app, 80).is_empty());
     }
 
-    /// The ledger view overlays the transcript with both sections visible.
-    #[test]
-    fn the_ledger_view_draws_over_the_transcript() {
-        let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(1)));
-        let overlay = text_of(&overlay_lines(&mut app, 96));
-        assert!(overlay[0].starts_with("LEDGER"), "got {overlay:?}");
-        assert!(overlay.iter().any(|l| l.contains("p0") && l.contains("shell_write")), "got {overlay:?}");
-    }
-
     /// The key path and the frame divide the screen with one function, so an
-    /// overlay's rows come out of the transcript's for both. Measured
-    /// against the taller screen a page step overshoots, and the reader's
-    /// offset slides the moment an overlay opens.
+    /// inline ask-card overlay's rows come out of the transcript's for both.
     #[test]
     fn an_open_overlay_shortens_the_transcript_for_the_key_path_too() {
-        let (mut app, _id) = fixture();
+        let (mut app, id) = fixture();
         app.screen_rows = 24;
         let bare = transcript_height(&mut app, 80);
         assert_eq!(bare, 24 - usize::from(band_rows(&app, 80)));
 
-        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(2)));
+        app.ask_card = Some(ask_card(id, "git worktree remove --force"));
         let overlay = overlay_lines(&mut app, 80).len();
-        assert!(overlay > 0, "the ledger is open");
+        assert!(overlay > 0, "the ask card overlay is open");
         assert_eq!(
             transcript_height(&mut app, 80),
             bare - overlay,

@@ -22,7 +22,7 @@ use crate::register_outbox::RegisterOutbox;
 use kaijutsu_client::draft_ledger::draft_of;
 use crate::present::{Palette, WrapCache};
 use kaijutsu_present::fold::{AutoFold, collapses_by_default};
-use crate::status::{CacheHealth, SeatCell, StatusModel, cache_health};
+use crate::status::{BounceCell, CacheHealth, HereCell, StatusModel, cache_health};
 
 /// The double-tap window, shared by `Ctrl+C Ctrl+C` and the prefix's
 /// `Ctrl+A Ctrl+A` (`docs/input.md`, the app's `Esc Esc` pattern).
@@ -401,6 +401,42 @@ impl App {
         self.open_asks.values().filter_map(|ask| ask.context_id).collect()
     }
 
+    /// Open-ask headline per context (`⏳ [git, rm] …`) for the picker's rows.
+    fn open_ask_headlines(&self) -> HashMap<ContextId, String> {
+        let mut out = HashMap::new();
+        for ask in self.open_asks.values() {
+            let Some(ctx) = ask.context_id else {
+                continue;
+            };
+            if out.contains_key(&ctx) {
+                continue;
+            }
+            let stmt = ask
+                .statements
+                .first()
+                .map(String::as_str)
+                .unwrap_or_else(|| ask.description.lines().next().unwrap_or(""));
+            let verbs = kaijutsu_present::kaish::planned_verbs(stmt);
+            let badge = if verbs.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", verbs.join(", "))
+            };
+            let watched_gloss = ask.tool_call_block_id.and_then(|bid| {
+                self.views
+                    .get(&ctx)?
+                    .mirror
+                    .block(&bid)
+                    .and_then(|b| kaijutsu_present::kaish::split_tool_summary(b.summary.as_deref()).0)
+                    .map(str::to_string)
+            });
+            let gloss = watched_gloss
+                .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(stmt, 48).text);
+            out.insert(ctx, format!("⏳ {badge}{gloss}"));
+        }
+        out
+    }
+
     /// The picker over what the app holds now.
     fn picker_over(&self, previous: Option<&crate::picker::PickerModel>, now_millis: u64) -> crate::picker::PickerModel {
         let activity = self.activity_set();
@@ -414,10 +450,14 @@ impl App {
             current: self.current,
             now_millis,
         };
-        match previous {
+        let mut model = match previous {
             Some(picker) => picker.refreshed(&inputs),
             None => crate::picker::PickerModel::build(&inputs),
+        };
+        if !self.open_asks.is_empty() {
+            model.set_ask_headlines(&self.open_ask_headlines());
         }
+        model
     }
 
     /// Open the picker over what the app holds now.
@@ -775,42 +815,53 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Whether `id` currently has a turn in flight (locally observed or kernel-listed).
+    pub fn context_running(&self, id: ContextId) -> bool {
+        self.turn_running(id)
+            || self.info(id).is_some_and(|c| {
+                !c.archived && (c.hud.turn_in_flight || c.live_status == kaijutsu_types::Status::Running)
+            })
+    }
+
     /// Everything the status line draws.
     pub fn status_model(&self, now_millis: u64) -> StatusModel {
-        let seats = self
-            .seats
+        let here = self.current.map(|id| HereCell {
+            label: self.label_for(id),
+            ask: self.has_pending_ask(id),
+        });
+        let prev_id = self.previous.filter(|&id| Some(id) != self.current);
+        let previous = prev_id.map(|id| BounceCell {
+            label: self.label_for(id),
+            running: self.context_running(id),
+            activity: self.views.get(&id).is_some_and(|v| v.activity),
+            ask: self.has_pending_ask(id),
+        });
+        let is_shown = |id: ContextId| self.current == Some(id) || prev_id == Some(id);
+        let other_running = self
+            .contexts
             .iter()
-            .enumerate()
-            .take(10)
-            .map(|(digit, seat)| SeatCell {
-                digit,
-                label: self
-                    .info(seat.context_id)
-                    .map(|c| c.label.clone())
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or_else(|| seat.context_id.short()),
-                current: self.current == Some(seat.context_id),
-                activity: self
-                    .views
-                    .get(&seat.context_id)
-                    .is_some_and(|v| v.activity),
-                ask: self.has_pending_ask(seat.context_id),
-            })
-            .collect();
+            .filter(|c| !c.archived && !is_shown(c.id) && self.context_running(c.id))
+            .count();
+        let other_activity = self
+            .views
+            .iter()
+            .filter(|(id, v)| v.activity && !is_shown(**id))
+            .count();
         let info = self.current_info();
         let (mode, repl_status) = match &self.repl {
             Some(repl) => (
                 repl.mode.status_label().to_string(),
                 Some(crate::status::ReplStatus {
-                    cwd: repl.short_cwd(),
-                    bg_jobs: repl.running_bg_jobs(),
                     exit_code: repl.last_exit_code,
                 }),
             ),
             None => (self.compose.mode_banner(), None),
         };
         StatusModel {
-            seats,
+            here,
+            previous,
+            other_running,
+            other_activity,
             mode,
             tokens: info.and_then(|c| {
                 c.context_used_tokens.map(|used| crate::status::TokenFigure { used, window: c.context_window })
@@ -1190,13 +1241,14 @@ mod tests {
     }
 
     #[test]
-    fn a_context_with_no_label_takes_its_short_id_in_the_rank() {
+    fn a_context_with_no_label_takes_its_short_id_on_the_status_line() {
         let mut a = ctx("");
         a.promoted_at = Some(1_000);
         let id = a.id;
         let mut app = App::new("amy");
         app.set_contexts(vec![a]);
-        assert_eq!(app.status_model(0).seats[0].label, id.short());
+        app.switch_to(id);
+        assert_eq!(app.status_model(0).here.unwrap().label, id.short());
     }
 
     #[test]
@@ -1212,13 +1264,23 @@ mod tests {
     }
 
     #[test]
-    fn the_status_model_marks_the_current_seat() {
-        let (mut app, _, bid) = app_with_two();
+    fn the_status_model_tracks_here_bounce_and_offscreen_rollup() {
+        let (mut app, aid, bid) = app_with_two();
+        let mut third = ctx("scout");
+        third.promoted_at = Some(900);
+        let cid = third.id;
+        let mut contexts = app.contexts.clone();
+        contexts.push(third);
+        app.set_contexts(contexts);
+
+        app.switch_to(aid);
         app.switch_to(bid);
+        app.mark_turn_running(cid);
+
         let model = app.status_model(0);
-        assert_eq!(model.seats[0].label, "kaijutsu");
-        assert!(!model.seats[0].current);
-        assert!(model.seats[1].current);
+        assert_eq!(model.here.as_ref().map(|h| h.label.as_str()), Some("kaish"));
+        assert_eq!(model.previous.as_ref().map(|p| p.label.as_str()), Some("kaijutsu"));
+        assert_eq!(model.other_running, 1, "off-screen running context rolled up");
         assert_eq!(model.mode, "-- NORMAL --", "the vi mode is the status line's figure, not the model");
     }
 
@@ -1764,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_digits_match_the_status_lines_seat_digits() {
+    fn the_picker_digits_match_the_ranked_seat_digits() {
         let (mut app, a, b) = app_with_two();
         let mut r = ctx("recent");
         r.created_at = 500;
@@ -1774,9 +1836,9 @@ mod tests {
         app.set_contexts(contexts);
         app.open_picker(5_000);
         let picker = app.overlay.picker().expect("open");
-        for cell in app.status_model(5_000).seats {
-            let row = picker.active.iter().chain(picker.recent.iter()).find(|r| r.digit == Some(cell.digit)).expect("a row per seat");
-            assert_eq!(Some(row.context_id), app.seats.get(cell.digit).map(|s| s.context_id), "digit {}", cell.digit);
+        for (digit, seat) in app.seats.iter().enumerate().take(10) {
+            let row = picker.active.iter().chain(picker.recent.iter()).find(|r| r.digit == Some(digit)).expect("a row per seat");
+            assert_eq!(row.context_id, seat.context_id, "digit {digit}");
         }
         assert!([a, b, rid].iter().all(|id| picker.active.iter().chain(picker.recent.iter()).any(|r| r.context_id == *id)));
     }

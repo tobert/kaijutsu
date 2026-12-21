@@ -292,13 +292,16 @@ impl Palette {
             .add_modifier(Modifier::BOLD)
     }
 
-    /// Distinct mode label on the bottom status bar (`-- INSERT --`, `-- NORMAL --`, etc.).
+    /// Distinct mode label on the bottom status bar (`INSERT`/`I`, `NORMAL`/`N`, etc.).
     pub fn status_mode(&self, mode: &str) -> Style {
-        let fg = if mode.contains("INSERT") {
+        let fg = if mode.contains("INSERT") || mode == "I" {
             self.success
-        } else if mode.contains("VISUAL") {
+        } else if mode.contains("VISUAL")
+            || mode.starts_with("V-")
+            || matches!(mode, "V" | "VL" | "VB")
+        {
             self.drift_push
-        } else if mode.contains("REPLACE") {
+        } else if mode.contains("REPLACE") || mode == "R" {
             self.warning
         } else {
             self.accent

@@ -105,6 +105,7 @@ pub fn row_with(id: &str, offer: Offer) -> LedgerRow {
         reviewer: Some("amy".into()),
         offer,
         statement: format!("echo {id}"),
+        gloss: None,
     })
 }
 
@@ -119,6 +120,7 @@ pub fn pending(id: &str, ctx: &str) -> LedgerRow {
         reviewer: Some("amy".to_string()),
         offer: REVIEWER,
         statement: "git worktree remove --force ~/src/wt/kaish-arith".to_string(),
+        gloss: None,
     })
 }
 
@@ -131,5 +133,6 @@ pub fn answered(id: &str, ctx: &str, redeemed: RedeemedMark) -> LedgerRow {
         principal: Some("amy".to_string()),
         redeemed,
         statement: "git worktree remove …".to_string(),
+        gloss: None,
     })
 }

@@ -203,7 +203,7 @@ fn a_submit_right_after_typing_carries_every_keystroke() {
     assert!(echoed, "{}", session.dump("after the burst"));
     // `Esc` on its own, so it is not read with the next byte as `Alt+`.
     session.send("\x1b");
-    let normal = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "-- NORMAL --"));
+    let normal = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "│  NORMAL"));
     assert!(normal, "{}", session.dump("after Esc"));
     session.send("\r");
     let log = TuiSession::log_path(&key_dir.path().join("id_ed25519"));
@@ -1731,7 +1731,7 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
     // Ctrl+Z opens the REPL immediately in Insert mode.
     session.send("\x1a");
     let opened = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "kaish") && screen_contains_str(screen, "-- INSERT --")
+        screen_contains_str(screen, "kaish") && screen_contains_str(screen, "│  INSERT")
     });
     assert!(opened, "Ctrl+Z did not open kaish REPL: {}", session.dump("after Ctrl+Z"));
 
@@ -1782,17 +1782,17 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
     let tester_seat = seat_of(&session, "tester");
     let mcp_seat = seat_of(&session, "mcp/tester");
     session.send(&format!("\x01{mcp_seat}"));
-    let want_mcp = format!("{mcp_seat} mcp/tester*");
     let switched = session.wait_until(Duration::from_secs(5), |screen| {
-        !screen_contains_str(screen, "[0]+  Stopped") && screen_contains_str(screen, &want_mcp)
+        !screen_contains_str(screen, "[0]+  Stopped")
+            && screen_contains_str(screen, "mcp/tester*")
+            && screen_contains_str(screen, "↔ tester")
     });
     assert!(switched, "Ctrl+A {mcp_seat} did not switch seat from REPL: {}", session.dump("after seat switch"));
 
     // Switching back, Ctrl+Z re-opens the REPL, and Ctrl+D returns to conversation.
     session.send(&format!("\x01{tester_seat}"));
-    let want_tester = format!("{tester_seat} tester*");
     let back_to_tester = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, &want_tester)
+        screen_contains_str(screen, "tester*") && screen_contains_str(screen, "↔ mcp/tester")
     });
     assert!(back_to_tester, "Ctrl+A {tester_seat} did not return to tester: {}", session.dump("after return"));
     session.send("\x1a");
@@ -1877,34 +1877,55 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
 
 // n. Per-context transcripts and the hot set
 
-/// The seat digit the status line gives `label` — what `Ctrl+A <digit>`
-/// switches to. The cells read `0 altplace  1 probe*  2 console`
-/// (`status::SeatCell::text`), the flags being `*@!`.
-fn seat_digit(status: &str, label: &str) -> Option<usize> {
-    let tokens: Vec<&str> = status.split_whitespace().collect();
-    tokens.windows(2).find_map(|pair| {
-        let cell = pair[1].trim_end_matches(['*', '@', '!']);
-        (cell == label).then(|| pair[0].parse().ok()).flatten()
-    })
+/// The seat digit the picker (`Ctrl+A "`) gives `label` — what `Ctrl+A <digit>`
+/// switches to. Picker rows under `ACTIVE` / `RECENT` read
+/// `[›| ] <digit> <label>[*| ] …` (`picker::fullscreen_row_line`).
+fn picker_seat_digit(rows: &[String], label: &str) -> Option<usize> {
+    let start = picker_row(rows)? + 1;
+    for row in &rows[start..] {
+        let trimmed = row.trim_start_matches(['›', ' ']);
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Ok(digit) = first.parse::<usize>() else {
+            continue;
+        };
+        let Some(second) = parts.next() else {
+            continue;
+        };
+        let cell = second.trim_end_matches('*');
+        if cell == label {
+            return Some(digit);
+        }
+    }
+    None
 }
 
-/// A `:kj` line leaves a notice standing where the seat cells go; a shell
-/// statement that runs clears it (`run::handle_colon_line`). The keys queue
-/// behind whatever is still running, so the order holds.
+/// Clear any standing status-line notice via a shell statement (`run::handle_colon_line`).
 fn clear_status_notice(session: &TuiSession) {
     session.send(":!echo seated\r");
 }
 
-/// The seat digit the status line gives `label`, once the row is showing the
-/// seat cells rather than a notice.
+/// Wait until the client has ranked `label` in the picker (`Ctrl+A "`), read
+/// its `0..9` seat digit, and close the picker again with `Ctrl+A "` (which
+/// toggles cleanly over both Conversation and the `Ctrl+Z` REPL without
+/// changing the attached seat or window title).
 fn seat_of(session: &TuiSession, label: &str) -> usize {
+    session.send("\x01\"");
     let seated = session.wait_until(Duration::from_secs(25), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        rows.last().and_then(|row| seat_digit(row, label)).is_some()
+        picker_seat_digit(&rows, label).is_some()
     });
-    assert!(seated, "{label} never took a seat: {}", session.dump("seat"));
+    assert!(seated, "{label} never took a seat in the picker: {}", session.dump("seat"));
     let rows = session.screen_text();
-    seat_digit(rows.last().expect("a status row"), label).expect("the seat was just seen")
+    let digit = picker_seat_digit(&rows, label).expect("the seat was just seen");
+    session.send("\x01\"");
+    let closed = session.wait_until(Duration::from_secs(5), |screen| {
+        !screen_contains_str(screen, "CONTEXTS") && screen_contains(screen, '\u{276f}')
+    });
+    assert!(closed, "picker did not close after reading seat: {}", session.dump("seat close"));
+    digit
 }
 
 /// `Ctrl+A r` opens the `:` bar typed up to `kj context rotate `; `Enter`
@@ -2554,7 +2575,7 @@ fn shift_enter_is_reserved_under_the_kitty_protocol() {
 
     session.send("ishift enter reserved");
     let typed = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "-- INSERT --") && screen_contains_str(screen, "shift enter reserved")
+        screen_contains_str(screen, "│  INSERT") && screen_contains_str(screen, "shift enter reserved")
     });
     assert!(typed, "never entered insert mode with the draft typed: {}", session.dump("insert"));
 
@@ -2588,12 +2609,12 @@ fn a_lone_escape_leaves_insert_mode_under_the_kitty_protocol() {
 
     session.send("ihello");
     let inserted = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "-- INSERT --") && screen_contains_str(screen, "hello")
+        screen_contains_str(screen, "│  INSERT") && screen_contains_str(screen, "hello")
     });
     assert!(inserted, "never entered insert mode with the draft typed: {}", session.dump("insert"));
 
     session.send("\x1b[27u"); // the kitty-encoded lone Esc
-    let normal = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "-- NORMAL --"));
+    let normal = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "│  NORMAL"));
     assert!(normal, "the kitty-encoded lone Esc never left insert mode: {}", session.dump("after kitty Esc"));
 
     quit(&mut session);

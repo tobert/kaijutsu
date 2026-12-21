@@ -77,19 +77,32 @@ pub fn entries<'a>(
         }
         let age = Duration::from_millis(now_millis.saturating_sub(block.created_at));
         match block.kind {
-            BlockKind::ToolCall => out.push((
-                Some(block.id),
-                Entry {
-                    tool: tool_label(block),
-                    arg: short_arg(block.tool_input.as_deref().unwrap_or("")),
-                    doing: if block.status == Status::Waiting || asks.contains_key(&block.id) {
-                        Doing::Waiting { ask: asks.get(&block.id).cloned() }
-                    } else {
-                        Doing::Running
+            BlockKind::ToolCall => {
+                let arg = kaijutsu_present::kaish::split_tool_summary(block.summary.as_deref())
+                    .0
+                    .map(|g| kaijutsu_present::kaish::ellipsize_cols(g, MAX_ARG))
+                    .unwrap_or_else(|| {
+                        kaijutsu_present::kaish::tier0_tool_gloss(
+                            block.tool_name.as_deref(),
+                            block.tool_input.as_deref(),
+                            MAX_ARG,
+                        )
+                        .text
+                    });
+                out.push((
+                    Some(block.id),
+                    Entry {
+                        tool: tool_label(block),
+                        arg,
+                        doing: if block.status == Status::Waiting || asks.contains_key(&block.id) {
+                            Doing::Waiting { ask: asks.get(&block.id).cloned() }
+                        } else {
+                            Doing::Running
+                        },
+                        age,
                     },
-                    age,
-                },
-            )),
+                ));
+            }
             BlockKind::ToolResult => {
                 let doing = Doing::Waiting { ask: block.tool_call_id.and_then(|call| asks.get(&call).cloned()) };
                 match block.tool_call_id.and_then(|call| out.iter_mut().find(|(id, _)| *id == Some(call))) {
@@ -534,6 +547,15 @@ mod tests {
             text(&strip_line(&entries, 80, &Palette::builtin(), 0, false)).trim_end_matches('─'),
             " ◐ shell cargo test -p kaijutsu-kernel · 4s "
         );
+
+        // When a background summarizer lands a gloss on `block.summary`, the
+        // strip smooshes to it while ignoring pure gate verdict stamps.
+        let mut smooshed = c.clone();
+        smooshed.summary = Some("run kernel unit tests · jev-1.13 🌊 ✓ .97".into());
+        assert_eq!(super::entries([&smooshed].into_iter(), 14_000, &NoAsks::new())[0].arg, "run kernel unit tests");
+        let mut gate_only = c.clone();
+        gate_only.summary = Some("jev-1.13 🌊 ✓ .97".into());
+        assert_eq!(super::entries([&gate_only].into_iter(), 14_000, &NoAsks::new())[0].arg, "cargo test -p kaijutsu-kernel");
     }
 
     #[test]

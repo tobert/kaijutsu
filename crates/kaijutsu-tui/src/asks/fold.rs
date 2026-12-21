@@ -216,6 +216,8 @@ pub fn land_show(app: &mut App, request_id: &str, read: Result<Option<AskDetail>
     match read {
         Ok(Some(detail)) => {
             if let Some(view) = app.overlay.ledger_mut() {
+                view.detail_scroll = 0;
+                view.details.insert(request_id.to_string(), detail.clone());
                 view.detail = Some(detail);
             }
         }
@@ -240,6 +242,7 @@ pub fn land_ledger(app: &mut App, reads: Result<LedgerReads, CallError>, now_ms:
         }
     };
     let mut rows = Vec::with_capacity(reads.len());
+    let mut details = std::collections::HashMap::with_capacity(reads.len());
     let mut listed = std::collections::HashSet::new();
     for (request_id, read) in reads {
         match read {
@@ -248,7 +251,8 @@ pub fn land_ledger(app: &mut App, reads: Result<LedgerReads, CallError>, now_ms:
                     LedgerRow::Pending(pending_row(app, &detail, now_ms))
                 } else {
                     LedgerRow::Answered(answered_row(app, &detail))
-                })
+                });
+                details.insert(detail.summary.request_id.clone(), detail);
             }
             Ok(_) => {}
             Err(error) => app.note(format!("cannot read ask {}: {error}", short_ask(&request_id))),
@@ -260,7 +264,24 @@ pub fn land_ledger(app: &mut App, reads: Result<LedgerReads, CallError>, now_ms:
     if let Some(card) = app.ask_card.take() {
         app.asks_set_aside.insert(card.request_id);
     }
-    app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState { rows, filter: String::new(), selected: 0, filtering: false, detail: None }));
+    app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState {
+        rows,
+        details,
+        filter: String::new(),
+        selected: 0,
+        detail_scroll: 0,
+        filtering: false,
+        detail: None,
+    }));
+}
+
+fn watched_call_gloss(app: &App, summary: &kaijutsu_types::AskSummary) -> Option<String> {
+    let ctx = summary.context_id?;
+    let bid = summary.tool_call_block_id?;
+    let block = app.views.get(&ctx)?.mirror.block(&bid)?;
+    kaijutsu_present::kaish::split_tool_summary(block.summary.as_deref())
+        .0
+        .map(str::to_string)
 }
 
 /// One ask's record as the ledger view's PENDING row, its age taken at
@@ -283,6 +304,7 @@ fn pending_row(app: &App, detail: &AskDetail, now_ms: u64) -> PendingRow {
         reviewer: summary.reviewer.as_ref().map(|who| who.name.clone()),
         offer: Offer::of(summary, app.principal),
         statement: summary.statements.first().cloned().unwrap_or_else(|| summary.description.clone()),
+        gloss: watched_call_gloss(app, summary),
     }
 }
 
@@ -310,6 +332,7 @@ fn answered_row(app: &App, detail: &AskDetail) -> AnsweredRow {
         }),
         redeemed,
         statement: summary.statements.first().cloned().unwrap_or_else(|| summary.description.clone()),
+        gloss: watched_call_gloss(app, summary),
     }
 }
 

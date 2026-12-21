@@ -127,6 +127,7 @@ pub(super) fn rearm_beat_wake(app: &App, beat: &mut Beat) {
 /// reader or hold the terminal inside a synchronized update.
 enum PreparedFrame {
     Picker,
+    Ledger,
     Boards,
     Stage(crate::stage::PreparedStage),
     Conversation(render::PreparedScreen),
@@ -160,6 +161,7 @@ fn draw(
     let palette = app.palette;
     let prepared = match &mut app.screen {
         ScreenMode::Conversation if app.overlay.picker().is_some() => PreparedFrame::Picker,
+        ScreenMode::Conversation if app.overlay.ledger().is_some() => PreparedFrame::Ledger,
         ScreenMode::Conversation if app.overlay.boards().is_some() => PreparedFrame::Boards,
         ScreenMode::Conversation if app.overlay.stage().is_some() => {
             PreparedFrame::Stage(crate::stage::prepare_stage(app, size.width, size.height, armed))
@@ -221,6 +223,7 @@ fn write_frame(
     }
     match prepared {
         PreparedFrame::Picker => render::draw_picker(terminal, app, armed)?,
+        PreparedFrame::Ledger => render::draw_ledger(terminal, app, armed)?,
         PreparedFrame::Boards => render::draw_boards(terminal, app, armed)?,
         PreparedFrame::Stage(stage) => crate::stage::draw_prepared_stage(terminal, stage)?,
         PreparedFrame::Conversation(screen) => render::draw_prepared_screen(terminal, screen)?,

@@ -692,15 +692,87 @@ impl ReplState {
         (lines, (row as u16, col as u16))
     }
 
-    /// Render the REPL separator strip above the prompt.
+/// Render the REPL separator strip above the prompt (`─── kaish · <cwd> · <N jobs> ───`).
     pub fn render_separator(&self, width: u16, palette: &Palette) -> Line<'static> {
         let w = usize::from(width.max(1));
-        Line::styled("─".repeat(w), palette.divider())
+        if w < 10 {
+            return Line::styled("─".repeat(w), palette.divider());
+        }
+        let cwd_cap = (w / 2).clamp(12, 40);
+        let short = self.short_cwd();
+        let cwd = compact_path(&short, cwd_cap);
+        let bg = self.running_bg_jobs();
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let lead = if w >= 20 { "─── " } else { "─ " };
+        spans.push(Span::styled(lead.to_string(), palette.divider()));
+        let mut used = display_width(lead);
+
+        let head = if cwd.is_empty() {
+            "kaish".to_string()
+        } else {
+            format!("kaish · {cwd}")
+        };
+        let room_for_tail = if bg > 0 { 12 } else { 2 };
+        let head_clipped = ellipsize(&head, w.saturating_sub(used + room_for_tail).max(1));
+        used += display_width(&head_clipped);
+        spans.push(Span::styled(head_clipped, palette.divider()));
+
+        if bg > 0 {
+            let word = if bg == 1 { "job" } else { "jobs" };
+            let jobs_text = format!("{bg} {word}");
+            let jobs_cost = 3 + display_width(&jobs_text);
+            if used + jobs_cost + 2 <= w {
+                spans.push(Span::styled(" · ".to_string(), palette.divider()));
+                spans.push(Span::styled(jobs_text, palette.warning()));
+                used += jobs_cost;
+            }
+        }
+
+        if used < w {
+            let pad = if used + 2 <= w {
+                format!(" {}", "─".repeat(w - used - 1))
+            } else {
+                "─".repeat(w - used)
+            };
+            spans.push(Span::styled(pad, palette.divider()));
+        }
+        Line::from(spans)
     }
 }
 
 fn has_output(entry: &ReplEntry) -> bool {
     !entry.stdout.is_empty() || !entry.stderr.is_empty()
+}
+
+/// Shorten a path from the middle when wider than `max_cols`, keeping a leading
+/// `~/` or `/` anchor and the trailing leaf components (`~/…/crates/kaijutsu-tui`).
+fn compact_path(path: &str, max_cols: usize) -> String {
+    if display_width(path) <= max_cols {
+        return path.to_string();
+    }
+    let (prefix, rest) = if let Some(r) = path.strip_prefix("~/") {
+        ("~/", r)
+    } else if let Some(r) = path.strip_prefix('/') {
+        ("/", r)
+    } else {
+        ("", path)
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        for keep in (1..parts.len()).rev() {
+            let tail = parts[parts.len() - keep..].join("/");
+            let candidate = if prefix.is_empty() {
+                format!("…/{tail}")
+            } else {
+                format!("{prefix}…/{tail}")
+            };
+            if display_width(&candidate) <= max_cols {
+                return candidate;
+            }
+        }
+    }
+    ellipsize(path, max_cols)
 }
 
 /// Hard-wrap a single line to at most `max_cols` display columns.
@@ -899,5 +971,26 @@ mod tests {
         assert_eq!(repl.handle_key(ctrl('o')), ReplKeyOutcome::Handled);
         let expanded = repl.render_transcript(80, 30, 0, &palette);
         assert!(expanded.iter().any(|l| l.to_string().contains("line 20")));
+    }
+
+    #[test]
+    fn repl_separator_renders_kaish_compact_cwd_and_jobs_within_width() {
+        let mut s = snap();
+        s.cwd = "/work/deep/tree/with/many/nested/segments/crates/kaijutsu-tui".into();
+        s.jobs.push(ReplJobInfo {
+            id: 1,
+            kind: ReplJobKind::Kaish,
+            status: "Running".into(),
+            command: "sleep 30".into(),
+            current: true,
+        });
+        let repl = ReplState::from_snapshot(s, "kaijutsu-tui".into());
+        let palette = Palette::builtin();
+        let line = repl.render_separator(76, &palette);
+        let rendered: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+        assert_eq!(display_width(&rendered), 76, "{rendered:?}");
+        assert!(rendered.contains("kaish · /…/"), "{rendered:?}");
+        assert!(rendered.contains("kaijutsu-tui"), "{rendered:?}");
+        assert!(rendered.contains("1 job"), "{rendered:?}");
     }
 }

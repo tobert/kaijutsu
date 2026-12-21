@@ -1,6 +1,8 @@
 //! The asks' own state: the card, its arming, the ledger view's rows and
 //! cursor, and the kernel work a key asks for.
 
+use std::collections::HashMap;
+
 use kaijutsu_types::{AskDetail, AskVerdict, ContextId, PrincipalId, Remember};
 
 use super::fold::{awaits_reviewer, short_ask};
@@ -58,6 +60,8 @@ pub struct PendingRow {
     /// The keys the viewer has on this ask.
     pub offer: Offer,
     pub statement: String,
+    /// Optional smooshed command gloss from the watched `ToolCall` block.
+    pub gloss: Option<String>,
 }
 
 /// One row of the ledger view's ANSWERED section.
@@ -78,6 +82,8 @@ pub struct AnsweredRow {
     /// `redeemed_at` and this module has no opinion on which a caller used.
     pub redeemed: RedeemedMark,
     pub statement: String,
+    /// Optional smooshed command gloss from the watched `ToolCall` block.
+    pub gloss: Option<String>,
 }
 
 /// How an answered row's redemption renders.
@@ -123,7 +129,7 @@ impl LedgerRow {
     }
 
     /// Substring match across every column a filter might target — the id,
-    /// context, hook (pending only) and statement.
+    /// context, hook (pending only), gloss, and statement.
     fn matches(&self, needle: &str) -> bool {
         if needle.is_empty() {
             return true;
@@ -131,17 +137,21 @@ impl LedgerRow {
         let needle = needle.to_ascii_lowercase();
         let hay = match self {
             Self::Pending(r) => format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 r.request_id,
                 r.context_label,
                 r.hook,
                 r.asker.as_deref().unwrap_or(""),
                 r.reviewer.as_deref().unwrap_or(""),
+                r.gloss.as_deref().unwrap_or(""),
                 r.statement
             ),
             Self::Answered(r) => format!(
-                "{} {} {}",
-                r.request_id, r.context_label, r.statement
+                "{} {} {} {}",
+                r.request_id,
+                r.context_label,
+                r.gloss.as_deref().unwrap_or(""),
+                r.statement
             ),
         };
         hay.to_ascii_lowercase().contains(&needle)
@@ -201,15 +211,18 @@ impl CardArming {
     }
 }
 
-/// The ledger view's live state (`Ctrl+A l`): every row, the cursor, and
-/// whether `/` has put it into filter-typing mode.
+/// The ledger view's live state (`Ctrl+A l`): every row, full records keyed by
+/// request id for the bottom master/detail pane, the cursor, detail scroll,
+/// and whether `/` has put it into filter-typing mode.
 #[derive(Default)]
 pub struct LedgerViewState {
     pub rows: Vec<LedgerRow>,
+    pub details: HashMap<String, AskDetail>,
     pub filter: String,
     pub selected: usize,
+    pub detail_scroll: usize,
     pub filtering: bool,
-    /// The selected ask after `Enter`; `Esc` returns to its row list.
+    /// The selected ask opened full-screen after `Enter`; `Esc` returns to the split list.
     pub detail: Option<AskDetail>,
 }
 
@@ -228,15 +241,29 @@ impl LedgerViewState {
             .map(|r| r.request_id().to_string())
     }
 
+    /// Full record for the currently selected row, when loaded.
+    pub fn selected_detail(&self) -> Option<&AskDetail> {
+        let id = self.selected_request_id()?;
+        self.details.get(&id)
+    }
+
     pub fn move_down(&mut self) {
         let len = self.visible_len();
         if len > 0 {
-            self.selected = (self.selected + 1).min(len - 1);
+            let next = (self.selected + 1).min(len - 1);
+            if next != self.selected {
+                self.selected = next;
+                self.detail_scroll = 0;
+            }
         }
     }
 
     pub fn move_up(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
+        let next = self.selected.saturating_sub(1);
+        if next != self.selected {
+            self.selected = next;
+            self.detail_scroll = 0;
+        }
     }
 }
 

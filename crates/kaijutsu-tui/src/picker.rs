@@ -66,7 +66,13 @@ pub struct Row {
     /// Age of `last_activity_at` (or `created_at` if never touched), in
     /// milliseconds.
     pub age_ms: u64,
-    /// The context's own last line, from [`PickerTails`]. `None` before any
+    /// Persistent session-intent summary (user prompt gloss or synthesis gist).
+    pub intent: Option<String>,
+    /// Live open-ask headline (`⏳ [git, rm] …`) when `ask` is true.
+    pub ask_headline: Option<String>,
+    /// Synthesis keywords for `/` filtering and detail tags.
+    pub keywords: Vec<String>,
+    /// The context's own last live line, from [`PickerTails`]. `None` before any
     /// kernel-wide event has landed for it this session.
     pub tail: Option<String>,
 }
@@ -131,16 +137,25 @@ fn row_from(info: &ContextInfo, digit: Option<usize>, inputs: &PickerInputs<'_>)
         demoted: info.demoted_at.is_some(),
         concluded: info.concluded_at.is_some(),
         age_ms: inputs.now_millis.saturating_sub(info.last_activity_at.unwrap_or(info.created_at)),
+        intent: inputs
+            .tails
+            .intent(info.id)
+            .map(str::to_string)
+            .or_else(|| info.top_block_preview.clone().filter(|s| !s.trim().is_empty())),
+        ask_headline: None,
+        keywords: info.keywords.clone(),
         tail: inputs.tails.last(info.id).map(str::to_string),
     }
 }
 
 // Tails
 
-/// Single-line latest tail per context, fed from the kernel-wide `ServerEvent` stream.
+/// Single-line latest tail and live user-intent per context, fed from the
+/// kernel-wide `ServerEvent` stream.
 #[derive(Debug, Default)]
 pub struct PickerTails {
     lines: HashMap<ContextId, (String, u64)>,
+    intents: HashMap<ContextId, String>,
 }
 
 impl PickerTails {
@@ -149,12 +164,26 @@ impl PickerTails {
     }
 
     /// Fold one kernel-wide event. Returns whether a tail changed (the
-    /// caller's redraw signal) — only `BlockInserted` carries a renderable
-    /// line; every other event is a no-op here.
+    /// caller's redraw signal) — `BlockInserted` updates the live tail and,
+    /// for `Role::User` prompts, the live session intent.
     pub fn observe(&mut self, event: &ServerEvent, now_millis: u64) -> bool {
         let ServerEvent::BlockInserted { context_id, block } = event else {
             return false;
         };
+        if block.role == Role::User
+            && block.kind == BlockKind::Text
+            && !block.ephemeral
+            && block.status != Status::Draft
+        {
+            if let Some(gloss) = block
+                .summary
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| kaijutsu_present::kaish::tier0_prompt_gloss(&block.content, TAIL_CHARS))
+            {
+                self.intents.insert(*context_id, gloss);
+            }
+        }
         let Some(text) = tail_text(block) else {
             return false;
         };
@@ -164,6 +193,10 @@ impl PickerTails {
 
     pub fn last(&self, context_id: ContextId) -> Option<&str> {
         self.lines.get(&context_id).map(|(text, _)| text.as_str())
+    }
+
+    pub fn intent(&self, context_id: ContextId) -> Option<&str> {
+        self.intents.get(&context_id).map(String::as_str)
     }
 
     /// Whether `context_id`'s tail moved within `window_ms` of `now_millis`.
@@ -181,9 +214,7 @@ fn head_line(content: &str) -> Option<String> {
 }
 
 /// Map one inserted block to a tail line, or `None` for a block with no
-/// glanceable signal — the same kind split as the app's `live::tail_line`,
-/// minus its streaming-placeholder resolve (this buffer keeps one line, not
-/// eight, so a "⋯ composing" placeholder would just sit stale).
+/// glanceable signal.
 fn tail_text(block: &BlockSnapshot) -> Option<String> {
     match block.kind {
         BlockKind::Text => {
@@ -192,8 +223,24 @@ fn tail_text(block: &BlockSnapshot) -> Option<String> {
             Some(format!("{glyph} {head}"))
         }
         BlockKind::ToolCall => {
-            let name = block.tool_name.as_deref().unwrap_or("tool");
-            Some(format!("▸ {name}"))
+            let raw_name = block.tool_name.as_deref().unwrap_or("tool");
+            let leaf = raw_name.rsplit('.').next().unwrap_or(raw_name);
+            let gloss = kaijutsu_present::kaish::split_tool_summary(block.summary.as_deref())
+                .0
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    kaijutsu_present::kaish::tier0_tool_gloss(
+                        block.tool_name.as_deref(),
+                        block.tool_input.as_deref(),
+                        56,
+                    )
+                    .text
+                });
+            if gloss.is_empty() {
+                Some(format!("▸ {leaf}"))
+            } else {
+                Some(ellipsize(&format!("▸ {leaf} {gloss}"), TAIL_CHARS))
+            }
         }
         BlockKind::ToolResult => {
             let head = head_line(&block.content)?;
@@ -448,10 +495,42 @@ impl PickerModel {
         }
     }
 
+    /// Attach live open-ask headlines (`⏳ [git, rm] …`) onto matching rows.
+    pub fn set_ask_headlines(&mut self, headlines: &HashMap<ContextId, String>) {
+        for row in self
+            .active
+            .iter_mut()
+            .chain(self.recent.iter_mut())
+            .chain(self.horizon.iter_mut())
+        {
+            if let Some(h) = headlines.get(&row.context_id) {
+                row.ask_headline = Some(h.clone());
+            }
+        }
+    }
+
     /// Whether a row matches the filter: case-insensitively against its
-    /// label, performer, or short id.
+    /// label, performer, short id, intent, live tail, ask headline, or keywords.
     fn matches_row(&self, row: &Row) -> bool {
-        self.matches_any(&[&row.label, &row.performer, &row.context_id.short()])
+        if self.filter.is_empty() {
+            return true;
+        }
+        let mut fields: Vec<&str> = vec![&row.label, &row.performer];
+        let short = row.context_id.short();
+        fields.push(&short);
+        if let Some(intent) = row.intent.as_deref() {
+            fields.push(intent);
+        }
+        if let Some(tail) = row.tail.as_deref() {
+            fields.push(tail);
+        }
+        if let Some(ask_h) = row.ask_headline.as_deref() {
+            fields.push(ask_h);
+        }
+        for kw in &row.keywords {
+            fields.push(kw.as_str());
+        }
+        self.matches_any(&fields)
     }
 
     fn matches_any(&self, haystacks: &[&str]) -> bool {
@@ -883,7 +962,8 @@ pub fn draw_fullscreen(
     let area = frame.area();
     let width = usize::from(area.width.max(1));
     let show_detail = area.height >= 12;
-    let detail_h: u16 = if show_detail { 4 } else { 0 };
+    let tall_detail = area.height >= 15;
+    let detail_h: u16 = if tall_detail { 5 } else if show_detail { 4 } else { 0 };
 
     let [header_area, list_area, detail_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
@@ -923,7 +1003,7 @@ pub fn draw_fullscreen(
 
     // 3. Selected-context detail pane
     if show_detail {
-        let detail_lines = fullscreen_detail_lines(model, detail, width, palette);
+        let detail_lines = fullscreen_detail_lines(model, detail, width, tall_detail, palette);
         frame.render_widget(Paragraph::new(detail_lines), detail_area);
     }
 
@@ -1044,7 +1124,23 @@ fn fullscreen_row_line(row: &Row, band: RowBand, selected: bool, is_current: boo
         format_age(row.age_ms),
     );
     let remaining = width.saturating_sub(display_width(&head_lead) + display_width(&digit) + display_width(&head_rest));
-    let tail = ellipsize(row.tail.as_deref().unwrap_or(""), remaining);
+    // Prefer open-ask headline when waiting on review, live tail while
+    // actively running/errored/chattering, and persistent session intent at rest.
+    let preview = if row.ask
+        && let Some(ask_h) = row.ask_headline.as_deref()
+    {
+        ask_h
+    } else if (row.running || row.errored || row.chatter)
+        && let Some(live) = row.tail.as_deref()
+    {
+        live
+    } else {
+        row.intent
+            .as_deref()
+            .or(row.tail.as_deref())
+            .unwrap_or("")
+    };
+    let tail = ellipsize(preview, remaining);
     let rest = format!("{head_rest}{tail}");
     let used = display_width(&head_lead) + display_width(&digit) + display_width(&rest);
     let fill = " ".repeat(width.saturating_sub(used));
@@ -1166,6 +1262,7 @@ fn fullscreen_detail_lines(
     model: &PickerModel,
     detail: Option<&ContextInfo>,
     width: usize,
+    tall: bool,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled("─".repeat(width), palette.divider()))];
@@ -1188,7 +1285,8 @@ fn fullscreen_detail_lines(
     let cost = info
         .cost
         .as_ref()
-        .map(|c| crate::status::cost_figure(c).text)
+        .and_then(crate::status::cost_figure)
+        .map(|f| f.text)
         .unwrap_or_else(|| "—".to_string());
     // Placement state rides after the performer so the row stays one line.
     let placement: String = [
@@ -1203,31 +1301,57 @@ fn fullscreen_detail_lines(
     let row1 = format!("  {label} ({}) · {performer}{placement} · {model_name} · {tokens} · {cost}", info.id.short());
     lines.push(Line::from(Span::styled(ellipsize(&row1, width), palette.compose())));
 
+    let sel_row = model.selected_row();
+    let intent = sel_row
+        .and_then(|r| r.intent.as_deref())
+        .or(info.top_block_preview.as_deref())
+        .filter(|s| !s.is_empty());
+    let latest = sel_row
+        .and_then(|r| r.ask_headline.as_deref().or(r.tail.as_deref()))
+        .filter(|s| !s.is_empty());
+
+    if tall {
+        let intent_line = format!("  intent: {}", intent.unwrap_or("—"));
+        lines.push(Line::from(Span::styled(ellipsize(&intent_line, width), palette.status())));
+        let latest_line = format!("  latest: {}", latest.or(intent).unwrap_or("—"));
+        lines.push(Line::from(Span::styled(ellipsize(&latest_line, width), palette.divider())));
+    } else {
+        let summary_line = match (intent, latest) {
+            (Some(i), _) => format!("  intent: {i}"),
+            (None, Some(l)) => format!("  latest: {l}"),
+            (None, None) => "  intent: —".to_string(),
+        };
+        lines.push(Line::from(Span::styled(ellipsize(&summary_line, width), palette.status())));
+    }
+
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = HOME
+        .get_or_init(|| dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok()))
+        .as_deref();
     let cwd = info
         .cwd
         .as_deref()
-        .map(|p| p.display().to_string())
+        .map(|p| kaijutsu_present::kaish::compact_path(&p.display().to_string(), home, width.saturating_sub(10).clamp(16, 48)))
         .unwrap_or_else(|| "—".to_string());
-    let row2 = format!("  cwd: {cwd}");
-    lines.push(Line::from(Span::styled(ellipsize(&row2, width), palette.divider())));
-
-    let preview = model
-        .selected_row_tail()
-        .or(info.top_block_preview.as_deref())
-        .unwrap_or("");
-    let row3 = format!("  {preview}");
-    lines.push(Line::from(Span::styled(ellipsize(&row3, width), palette.status())));
+    let tags = if info.keywords.is_empty() {
+        String::new()
+    } else {
+        let joined = info.keywords.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+        format!("  ·  tags: {joined}")
+    };
+    let row_cwd = format!("  cwd: {cwd}{tags}");
+    lines.push(Line::from(Span::styled(ellipsize(&row_cwd, width), palette.divider())));
     lines
 }
 
 impl PickerModel {
-    fn selected_row_tail(&self) -> Option<&str> {
+    fn selected_row(&self) -> Option<&Row> {
         if self.horizon_open {
-            return self.visible_horizon().get(self.index).and_then(|r| r.tail.as_deref());
+            return self.visible_horizon().get(self.index).copied();
         }
         match self.section {
-            Section::Active => self.visible_active().get(self.index).and_then(|r| r.tail.as_deref()),
-            Section::Recent => self.visible_recent().get(self.index).and_then(|r| r.tail.as_deref()),
+            Section::Active => self.visible_active().get(self.index).copied(),
+            Section::Recent => self.visible_recent().get(self.index).copied(),
             Section::Tracks => None,
         }
     }
@@ -2008,15 +2132,23 @@ pub(crate) mod tests {
         let mut c = ctx("x");
         c.paused_at = Some(1);
         c.demoted_at = Some(1);
-        let model = built(&[], &[], 0);
-        let lines = fullscreen_detail_lines(&model, Some(&c), 120, &palette);
-        let text: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("paused") && text.contains("demoted"), "{text:?}");
+        c.top_block_preview = Some("rethink tui status bar".into());
+        c.keywords = vec!["tui".into(), "otel".into()];
+        let model = built(std::slice::from_ref(&c), &[], 0);
+        let lines = fullscreen_detail_lines(&model, Some(&c), 120, true, &palette);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text[1].contains("paused") && text[1].contains("demoted"), "{text:?}");
+        assert!(text[2].contains("intent: rethink tui status bar"), "{text:?}");
+        assert!(text[4].contains("tags: tui, otel"), "{text:?}");
+
         c.paused_at = None;
         c.demoted_at = None;
-        let lines = fullscreen_detail_lines(&model, Some(&c), 120, &palette);
-        let text: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(!text.contains("paused") && !text.contains("demoted"), "{text:?}");
+        let lines = fullscreen_detail_lines(&model, Some(&c), 120, false, &palette);
+        let row1: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!row1.contains("paused") && !row1.contains("demoted"), "{row1:?}");
     }
     /// A demoted context sits in the horizon alongside a promoted one in ACTIVE.
     fn with_one_in_the_horizon() -> (PickerModel, ContextId, ContextId) {

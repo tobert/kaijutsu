@@ -29,7 +29,8 @@ pub use keys::{
 };
 pub use notify::{NotifySeen, ask_notification, notify_target};
 pub use render::{
-    ARMING_KEY_LINE, AskCard, AskDetailView, active_view_lines, render_ask_card, render_ask_detail, render_ledger,
+    ARMING_KEY_LINE, AskCard, AskDetailView, active_view_lines, draw_fullscreen, render_ask_card, render_ask_detail,
+    render_ledger,
 };
 pub use state::{
     AnsweredRow, AskCardState, AskWork, CardArming, LedgerRow, LedgerViewState, Offer, PendingRow, RedeemedMark,
