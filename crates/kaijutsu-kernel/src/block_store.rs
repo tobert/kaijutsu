@@ -69,6 +69,10 @@ pub enum BlockStoreError {
     #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
     CorruptSnapshot { context: ContextId, reason: String },
 
+    /// The block rows disagree with the journal's replay; context refused intact.
+    #[error("context {context} not loaded: block rows disagree with the journal ({detail})")]
+    RowsDiverged { context: ContextId, detail: String },
+
     /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
     #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
     CorruptOplog {
@@ -156,6 +160,20 @@ const COMPACTION_BYTE_THRESHOLD: u64 = 1_048_576; // 1 MiB
 /// hundreds of ops a second, each stamp dirties the `contexts` page in the
 /// WAL, and the readers measure idle age in minutes.
 const ACTIVITY_STAMP_INTERVAL_MS: i64 = 1_000;
+
+/// Environment variable that turns off the load-time comparison of block rows
+/// with the replayed journal (`0`, `off`, `false` or `no`). Rows are still
+/// written and backfilled; only the comparison is skipped.
+pub const BLOCK_ROW_CHECK_ENV: &str = "KAIJUTSU_BLOCK_ROW_CHECK";
+
+/// Whether the comparison runs for this value of [`BLOCK_ROW_CHECK_ENV`]. On
+/// unless the value is one of the off words, so a typo cannot disable it.
+fn block_row_check_enabled(setting: Option<&str>) -> bool {
+    !matches!(
+        setting.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
 
 /// Entry for a document in the store.
 pub struct DocumentEntry {
@@ -754,7 +772,10 @@ impl BlockStore {
                         created_by: principal_id,
                     };
                     let mut db_guard = db.lock();
-                    match db_guard.insert_document_with_op(&row, FIRST_SEQ, &payload_bytes) {
+                    let rows_wanted = kind != DocKind::File;
+                    match db_guard.insert_document_with_op_then(&row, FIRST_SEQ, &payload_bytes, |db| {
+                        if rows_wanted { db.apply_block_rows(context_id, &payload, &entry.doc, version) } else { Ok(()) }
+                    }) {
                         Ok(()) => {
                             db_guard
                                 .touch_context_activity(
@@ -1211,6 +1232,9 @@ impl BlockStore {
         };
         db.in_transaction(|db| {
             db.append_op(context_id, seq as i64, &payload_bytes)?;
+            if entry.kind != DocKind::File {
+                db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
+            }
             record(db)?;
             if stamp { db.touch_context_activity(context_id, now)?; }
             Ok(())
@@ -1265,7 +1289,11 @@ impl BlockStore {
             };
             db.lock().in_transaction(|db| {
                 db.insert_document(&row)?;
-                db.write_snapshot_and_truncate(context_id, 0, entry.version() as i64, &snapshot_bytes)
+                db.write_snapshot_and_truncate(context_id, 0, entry.version() as i64, &snapshot_bytes)?;
+                if entry.kind != DocKind::File {
+                    db.write_document_rows(context_id, &entry.doc, entry.version())?;
+                }
+                Ok(())
             }).map_err(|e| BlockStoreError::Db(e.to_string()))?;
         }
         vacant.insert(entry);
@@ -3396,6 +3424,32 @@ impl BlockStore {
     // Persistence
     // =========================================================================
 
+    /// Bring a loaded document's block rows in line with the document the
+    /// journal produced. A document with no rows yet is written out from it, in
+    /// one transaction; then the rows are read back and compared with it.
+    /// `version` is the version the document resumes at.
+    fn reconcile_block_rows(
+        db: &KernelDb,
+        context_id: ContextId,
+        document: &BlockDocument,
+        version: u64,
+    ) -> BlockStoreResult<()> {
+        let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        if !db.document_has_block_rows(context_id).map_err(db_error)? {
+            db.in_transaction(|db| db.write_document_rows(context_id, document, version))
+                .map_err(db_error)?;
+        }
+        if !block_row_check_enabled(std::env::var(BLOCK_ROW_CHECK_ENV).ok().as_deref()) {
+            return Ok(());
+        }
+        let rows = db.read_block_rows(context_id).map_err(|e| match e {
+            KernelDbError::Corrupt(detail) => BlockStoreError::RowsDiverged { context: context_id, detail },
+            other => db_error(other),
+        })?;
+        crate::kernel_db::compare_block_rows(context_id, &rows, document, version)
+            .map_err(|detail| BlockStoreError::RowsDiverged { context: context_id, detail })
+    }
+
     /// Load documents from database on startup.
     ///
     /// For each document, loads the latest compaction snapshot (if any) then
@@ -3567,6 +3621,9 @@ impl BlockStore {
 
             // Resume version from snapshot version + replayed ops (don't rewind to `document.version()`).
             let version = base_version + replayed;
+            if doc.doc_kind != DocKind::File {
+                Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
+            }
             let entry = DocumentEntry {
                 doc: document,
                 poisoned: false,
@@ -3681,6 +3738,9 @@ impl BlockStore {
         // Every replayed entry applied (any failure returned above), so the
         // entry count is the number of mutations since the snapshot.
         let version = base_version + oplog_entries.len() as u64;
+        if doc.doc_kind != DocKind::File {
+            Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
+        }
         let entry = DocumentEntry {
             doc: document,
             poisoned: false,
@@ -9787,3 +9847,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod block_rows_tests;

@@ -148,6 +148,38 @@ impl BlockDocument {
             .map(|b| b.content_len())
     }
 
+    /// Whether a text edit has landed since an ingest transform tagged this block.
+    pub fn block_edited_since_ingest(&self, id: &BlockId) -> Option<bool> {
+        self.blocks
+            .get(id)
+            .filter(|b| !b.is_deleted())
+            .map(|b| b.edited_since_ingest())
+    }
+
+    /// The order key a live block holds.
+    pub fn block_order_key(&self, id: &BlockId) -> Option<String> {
+        self.blocks
+            .get(id)
+            .filter(|b| !b.is_deleted())
+            .map(|b| b.order_key().to_string())
+    }
+
+    /// Tombstoned blocks, in `BlockId` order. A tombstone restored from a
+    /// compaction snapshot keeps only its id; the rest is a placeholder.
+    pub fn tombstone_snapshots(&self) -> Vec<BlockSnapshot> {
+        self.blocks
+            .values()
+            .filter(|b| b.is_deleted())
+            .map(|b| b.snapshot())
+            .collect()
+    }
+
+    /// Each principal's next seq: one past the highest seq it has issued here,
+    /// counting tombstones.
+    pub fn seq_lanes(&self) -> BTreeMap<PrincipalId, u64> {
+        self.seq_lanes.iter().map(|(principal, next)| (*principal, *next)).collect()
+    }
+
     /// Get block IDs in document order (sorted by order_key, BlockId tiebreak).
     pub fn block_ids_ordered(&self) -> Vec<BlockId> {
         let mut ordered: Vec<_> = self

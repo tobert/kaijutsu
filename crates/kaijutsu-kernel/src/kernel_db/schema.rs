@@ -176,7 +176,12 @@ CREATE TABLE IF NOT EXISTS documents (
     language     TEXT,
     path         TEXT,
     created_at   INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
-    created_by   BLOB NOT NULL
+    created_by   BLOB NOT NULL,
+    -- The document's mutation count as of the last transaction that wrote its
+    -- block rows. Equals the journal's count (snapshot version plus replayed
+    -- ops). A document with no block rows and version 0 has not been
+    -- converted yet.
+    version      INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)
 );
 CREATE INDEX IF NOT EXISTS idx_documents_workspace
     ON documents(workspace_id);
@@ -390,6 +395,109 @@ CREATE TABLE IF NOT EXISTS doc_snapshots (
     created_at  INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
     FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
 );
+
+-- ── Block rows ─────────────────────────────────────────────────
+-- One row per block id ever issued in a document. A block's identity is
+-- (document_id, principal_id, seq); a deleted block keeps its row with
+-- `deleted_at` set and loses its chunks and payload, so a principal's next
+-- seq is MAX(seq) + 1 over live and deleted rows and an id is never reused.
+-- Document order is `ORDER BY order_key, principal_id, seq` over live rows;
+-- equal keys are legal. Enumerated TEXT columns (role, kind, status,
+-- content_type, task_status, tool_kind, drift_kind) hold the type's `as_str`
+-- text (`content_type` its MIME text) and carry no CHECK: SQLite cannot alter
+-- one, so the Rust parse closes each set. A block reference is three columns
+-- that are all NULL or all set; the context part is stored because
+-- `BlockId` carries it and nothing forces it to equal `document_id`.
+CREATE TABLE IF NOT EXISTS blocks (
+    document_id   BLOB    NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    principal_id  BLOB    NOT NULL,
+    seq           INTEGER NOT NULL CHECK (seq >= 0),
+    order_key     TEXT    NOT NULL,
+    tick          INTEGER,
+    track         TEXT,
+    parent_context      BLOB,
+    parent_principal    BLOB,
+    parent_seq          INTEGER,
+    tool_call_context   BLOB,
+    tool_call_principal BLOB,
+    tool_call_seq       INTEGER,
+    edge_context        BLOB,
+    edge_principal      BLOB,
+    edge_seq            INTEGER,
+    edge_shown    INTEGER,
+    role          TEXT    NOT NULL,
+    kind          TEXT    NOT NULL,
+    status        TEXT    NOT NULL,
+    content_type  TEXT    NOT NULL,
+    task_status   TEXT    NOT NULL,
+    collapsed     INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    ephemeral     INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1)),
+    excluded      INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),
+    turn_scoped   INTEGER NOT NULL DEFAULT 0 CHECK (turn_scoped IN (0, 1)),
+    is_error      INTEGER NOT NULL DEFAULT 0 CHECK (is_error IN (0, 1)),
+    edited_since_ingest INTEGER NOT NULL DEFAULT 0 CHECK (edited_since_ingest IN (0, 1)),
+    exit_code     INTEGER,
+    tool_kind     TEXT,
+    tool_name     TEXT,
+    tool_use_id   TEXT,
+    source_context BLOB,
+    source_model  TEXT,
+    drift_kind    TEXT,
+    file_path     TEXT,
+    input_source  TEXT,
+    provenance_transform TEXT,
+    provenance_version   INTEGER,
+    -- Characters of text across the block's chunks.
+    char_len      INTEGER NOT NULL DEFAULT 0 CHECK (char_len >= 0),
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    deleted_at    INTEGER,
+    PRIMARY KEY (document_id, principal_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_blocks_order
+    ON blocks(document_id, order_key, principal_id, seq)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_blocks_open
+    ON blocks(status, document_id)
+    WHERE deleted_at IS NULL AND status IN ('running', 'waiting');
+
+-- A block's text is the concatenation of its chunks in `chunk_no` order. A
+-- chunk is never empty. Appended text adds a chunk; any other edit replaces
+-- the block's chunks.
+CREATE TABLE IF NOT EXISTS block_chunks (
+    document_id  BLOB    NOT NULL,
+    principal_id BLOB    NOT NULL,
+    seq          INTEGER NOT NULL,
+    chunk_no     INTEGER NOT NULL CHECK (chunk_no >= 0),
+    body         TEXT    NOT NULL,
+    PRIMARY KEY (document_id, principal_id, seq, chunk_no),
+    FOREIGN KEY (document_id, principal_id, seq)
+        REFERENCES blocks(document_id, principal_id, seq) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+-- Kind-specific fields that are large or rarely read. A block with none set
+-- has no row. `output`, `error`, `notification`, `resource` and `style_spans`
+-- hold the type's serde JSON text; `style_spans` is NULL when empty.
+CREATE TABLE IF NOT EXISTS block_payloads (
+    document_id    BLOB    NOT NULL,
+    principal_id   BLOB    NOT NULL,
+    seq            INTEGER NOT NULL,
+    tool_input     TEXT,
+    stderr         TEXT,
+    signature      TEXT,
+    summary        TEXT,
+    output         TEXT,
+    error          TEXT,
+    notification   TEXT,
+    resource       TEXT,
+    model_content  TEXT,
+    shell_envelope TEXT,
+    provider_payload TEXT,
+    style_spans    TEXT,
+    PRIMARY KEY (document_id, principal_id, seq),
+    FOREIGN KEY (document_id, principal_id, seq)
+        REFERENCES blocks(document_id, principal_id, seq) ON DELETE CASCADE
+) WITHOUT ROWID;
 
 -- `input_oplog` and `input_doc_snapshots` (the old input-document tables)
 -- are abandoned, not dropped, as of 2026-08-16: the compose scratchpad moved

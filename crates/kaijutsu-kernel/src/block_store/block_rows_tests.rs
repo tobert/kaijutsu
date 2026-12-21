@@ -1,0 +1,590 @@
+//! Block rows written beside the journal: what they hold, and that load
+//! compares them with the journal's replay.
+
+use super::*;
+use kaijutsu_types::{
+    BlockSnapshotBuilder, DriftKind, ErrorCategory, ErrorPayload, ErrorSeverity, NotificationKind,
+    NotificationPayload, ProvenanceTag, ResourcePayload, Role, StyleAttrs, StyleColor, StyleSpan,
+    TaskStatus, Tick, ToolKind, TrackId, WorkspaceId,
+};
+
+struct Rig {
+    db: DbHandle,
+    ws: WorkspaceId,
+    store: BlockStore,
+    _dir: tempfile::TempDir,
+}
+
+fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(dir.path().join("kernel.db")).unwrap()));
+    let creator = PrincipalId::system();
+    let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
+    let store = BlockStore::with_db(db.clone(), ws, creator);
+    Rig { db, ws, store, _dir: dir }
+}
+
+impl Rig {
+    fn conversation(&self) -> ContextId {
+        let ctx = ContextId::new();
+        self.store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        ctx
+    }
+
+    /// A store that has loaded everything the journal and the rows hold.
+    fn reopen(&self) -> BlockStore {
+        let store = BlockStore::with_db(self.db.clone(), self.ws, PrincipalId::system());
+        store.load_from_db().unwrap();
+        store
+    }
+
+    fn rows(&self, ctx: ContextId) -> crate::kernel_db::BlockRows {
+        self.db.lock().read_block_rows(ctx).unwrap()
+    }
+
+    fn sql<T: rusqlite::types::FromSql>(&self, sql: &str, ctx: ContextId) -> T {
+        self.db.lock().conn_for_ledger()
+            .query_row(sql, rusqlite::params![ctx.as_bytes().as_slice()], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn exec(&self, sql: &str) {
+        self.db.lock().conn_for_ledger().execute_batch(sql).unwrap();
+    }
+
+    /// The rows equal the live document, checked without `compare_block_rows`.
+    fn assert_rows_equal_memory(&self, store: &BlockStore, ctx: ContextId) {
+        let rows = self.rows(ctx);
+        let entry = store.get(ctx).unwrap();
+        assert_eq!(rows.live, entry.doc.blocks_ordered(), "live blocks, in document order");
+        assert_eq!(rows.version, entry.version(), "version");
+        let mut tombstones: Vec<_> = entry.doc.tombstone_snapshots().into_iter().map(|b| b.id).collect();
+        tombstones.sort();
+        assert_eq!(rows.tombstones, tombstones, "tombstones");
+        assert_eq!(rows.lanes, entry.doc.seq_lanes(), "next seq per principal");
+        crate::kernel_db::compare_block_rows(ctx, &rows, &entry.doc, entry.version())
+            .unwrap_or_else(|diff| panic!("compare_block_rows disagrees with the direct check: {diff}"));
+    }
+}
+
+fn text_block(ctx: ContextId, principal: PrincipalId, seq: u64, text: &str) -> BlockSnapshotBuilder {
+    BlockSnapshotBuilder::new(BlockId::new(ctx, principal, seq), BlockKind::Text)
+        .role(Role::Model)
+        .content(text)
+}
+
+/// A block with every optional field set, each to a value no default shares.
+fn kitchen_sink(ctx: ContextId, principal: PrincipalId, seq: u64, parent: BlockId, key: &str) -> BlockSnapshot {
+    let mut snapshot = text_block(ctx, principal, seq, "naïve 日本語 text 🦖")
+        .parent_id(parent)
+        .status(Status::Waiting)
+        .collapsed(true)
+        .ephemeral(true)
+        .excluded(true)
+        .turn_scoped(true)
+        .created_at(1_700_000_000_123)
+        .tool_kind(ToolKind::Hosted)
+        .tool_name("web_search")
+        .tool_input("{\"q\":\"rows\"}")
+        .tool_use_id("toolu_01ABC")
+        .tool_call_id(parent)
+        .exit_code(-3)
+        .is_error(true)
+        .stderr("warning: déjà vu")
+        .signature("sig-opaque")
+        .output(kaijutsu_types::OutputData::new().with_rich_json(serde_json::json!({"rows": [1, 2], "k": "v"})))
+        .source_context(ContextId::new())
+        .source_model("model-x")
+        .drift_kind(DriftKind::Distill)
+        .file_path("/work/src/main.rs")
+        .error_payload(ErrorPayload {
+            category: ErrorCategory::Tool,
+            severity: ErrorSeverity::Warning,
+            code: Some("e.code".into()),
+            detail: Some("detail".into()),
+            span: Some(kaijutsu_types::ErrorSpan { line: 1, column: 2, length: 3 }),
+            source_kind: Some(BlockKind::ToolCall),
+        })
+        .notification_payload(NotificationPayload {
+            instance: "builtin.x".into(),
+            kind: NotificationKind::Log,
+            level: Some(kaijutsu_types::LogLevel::Warn),
+            tools: vec!["a".into(), "b".into()],
+            count: Some(2),
+            detail: Some("body".into()),
+        })
+        .resource_payload(ResourcePayload {
+            instance: "builtin.y".into(),
+            uri: "file:///work/x".into(),
+            mime_type: Some("text/plain".into()),
+            size: Some(9),
+            text: Some("resource body".into()),
+            blob_base64: Some("AAEC".into()),
+            parent_resource_block_id: Some(parent),
+        })
+        .task_status(TaskStatus::Cancelled)
+        .content_type(ContentType::Diff)
+        .order_key(key)
+        .tick(Tick::new(41))
+        .track(TrackId::new("lane-1").unwrap())
+        .style_spans(vec![StyleSpan { start: 0, end: 3, fg: Some(StyleColor::Rgb(1, 2, 3)), bg: Some(StyleColor::Indexed(4)), attrs: StyleAttrs::BOLD | StyleAttrs::ITALIC }])
+        .provenance(ProvenanceTag { transform: "ansi-strip".into(), version: 7 })
+        .edited_since_ingest(true)
+        .summary("one line")
+        .edge_block(BlockId::new(ContextId::new(), principal, 9))
+        .edge_shown(12)
+        .model_content("what the model saw")
+        .shell_envelope("{\"exit\":0}")
+        .input_source("android-speech")
+        .build();
+    snapshot.provider_payload = Some("{\"dialect\":\"x\",\"block\":{}}".into());
+    snapshot.updated_at = 1_700_000_000_456;
+    snapshot
+}
+
+const ALL_KINDS: [BlockKind; 11] = [
+    BlockKind::Text, BlockKind::Thinking, BlockKind::ToolCall, BlockKind::ToolResult,
+    BlockKind::Drift, BlockKind::File, BlockKind::Error, BlockKind::Notification,
+    BlockKind::Resource, BlockKind::Trace, BlockKind::Task,
+];
+
+#[test]
+fn rows_round_trip_every_kind_and_every_optional_field() {
+    assert_eq!(
+        kaijutsu_types::KIND_NAMES.split('|').count(), ALL_KINDS.len(),
+        "a block kind was added: extend ALL_KINDS so its rows are exercised",
+    );
+    let rig = rig();
+    let ctx = rig.conversation();
+    let principal = PrincipalId::new();
+    let root = rig.store
+        .insert_block_as(ctx, None, None, Role::User, BlockKind::Text, "root", Status::Done, ContentType::Plain, Some(principal))
+        .unwrap();
+
+    rig.store
+        .insert_from_snapshot_as(ctx, kitchen_sink(ctx, principal, 50, root, "Vsink"), None, Some(principal))
+        .unwrap();
+    for (n, kind) in ALL_KINDS.into_iter().enumerate() {
+        let snapshot = BlockSnapshotBuilder::new(BlockId::new(ctx, principal, 100 + n as u64), kind)
+            .content(format!("{kind:?} body"))
+            .build();
+        rig.store.insert_from_snapshot_as(ctx, snapshot, None, Some(principal)).unwrap();
+    }
+
+    // Header, snapshot-only and text mutations through the ordinary API.
+    let call = rig.store.insert_tool_call(ctx, None, None, "shell", serde_json::json!({"cmd": "ls"}), None).unwrap();
+    let result = rig.store.insert_tool_result(ctx, &call, Some(&call), "out", false, None, None).unwrap();
+    rig.store.set_status(ctx, &result, Status::Running).unwrap();
+    rig.store.set_exit_code(ctx, &result, Some(2)).unwrap();
+    rig.store.set_stderr(ctx, &result, Some("err".into())).unwrap();
+    rig.store.set_signature(ctx, &result, Some("sig".into())).unwrap();
+    rig.store.set_summary(ctx, &result, "summary".into()).unwrap();
+    rig.store.set_content_type(ctx, &result, ContentType::Markdown).unwrap();
+    rig.store.set_ephemeral(ctx, &result, true).unwrap();
+    rig.store.set_excluded(ctx, &result, true).unwrap();
+    rig.store.set_collapsed(ctx, &result, true).unwrap();
+    rig.store.set_provider_payload(ctx, &result, Some("{\"dialect\":\"d\"}".into())).unwrap();
+    rig.store.set_task_status(ctx, &result, TaskStatus::InProgress).unwrap();
+    rig.store.set_output(ctx, &result, Some(&kaijutsu_types::OutputData::new().with_rich_json(serde_json::json!({"a": 1})))).unwrap();
+    rig.store.set_tool_use_id(ctx, &result, Some("toolu_9".into())).unwrap();
+    rig.store.set_style_spans(ctx, &result, vec![StyleSpan { start: 0, end: 1, fg: None, bg: None, attrs: StyleAttrs::BOLD }], Some(ProvenanceTag { transform: "ansi-strip".into(), version: 2 })).unwrap();
+    rig.store.append_text(ctx, &result, " more").unwrap();
+    rig.store.move_block(ctx, &result, None).unwrap();
+    rig.store.delete_block(ctx, &call).unwrap();
+
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+
+    // The sink block survives a restart from the rows' point of view too.
+    let reopened = rig.reopen();
+    rig.assert_rows_equal_memory(&reopened, ctx);
+    assert_eq!(reopened.block_snapshots(ctx).unwrap(), rig.store.block_snapshots(ctx).unwrap());
+}
+
+#[test]
+fn rows_hold_document_order_with_equal_keys_several_principals_and_a_move() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let mut principals = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+    principals.sort();
+    // Seq gaps per principal, and two blocks per key from different principals.
+    let plan: [(usize, u64, &str); 8] = [
+        (2, 9, "Vb"), (0, 0, "Vb"), (1, 5, "Vb"), (0, 7, "Va"),
+        (1, 0, "Vc"), (2, 1, "Vc"), (0, 3, "Vd"), (2, 4, "Va"),
+    ];
+    for (who, seq, key) in plan {
+        let snapshot = text_block(ctx, principals[who], seq, key).order_key(key).build();
+        rig.store.insert_from_snapshot_as(ctx, snapshot, None, Some(principals[who])).unwrap();
+    }
+    let ordered = rig.store.get(ctx).unwrap().doc.block_ids_ordered();
+    assert_eq!(rig.rows(ctx).live.iter().map(|b| b.id).collect::<Vec<_>>(), ordered, "insert order");
+
+    let last = *ordered.last().unwrap();
+    rig.store.move_block(ctx, &last, None).unwrap();
+    let ordered = rig.store.get(ctx).unwrap().doc.block_ids_ordered();
+    assert_eq!(ordered.first(), Some(&last), "the move took effect");
+    assert_eq!(rig.rows(ctx).live.iter().map(|b| b.id).collect::<Vec<_>>(), ordered, "after the move");
+
+    let reopened = rig.reopen();
+    assert_eq!(reopened.get(ctx).unwrap().doc.block_ids_ordered(), ordered);
+    rig.assert_rows_equal_memory(&reopened, ctx);
+}
+
+#[test]
+fn a_tombstone_holding_a_principals_highest_seq_keeps_its_id_reserved() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let principal = PrincipalId::new();
+    let mut ids = Vec::new();
+    for text in ["a", "b", "c"] {
+        ids.push(rig.store
+            .insert_block_as(ctx, None, None, Role::User, BlockKind::Text, text, Status::Done, ContentType::Plain, Some(principal))
+            .unwrap());
+    }
+    let highest = *ids.last().unwrap();
+    rig.store.delete_block(ctx, &highest).unwrap();
+
+    let rows = rig.rows(ctx);
+    assert_eq!(rows.tombstones, vec![highest]);
+    assert_eq!(rows.lanes.get(&principal), Some(&(highest.seq + 1)));
+    let from_rows = BlockDocument::from_snapshot(rows.to_store_snapshot(ctx), PrincipalId::new()).unwrap();
+    assert_eq!(from_rows.next_seq_for(principal), highest.seq + 1, "a document built from the rows must not reissue the id");
+    let tombstone_rows: i64 = rig.sql("SELECT count(*) FROM block_chunks WHERE document_id = ?1", ctx);
+    assert_eq!(tombstone_rows, 2, "the tombstone keeps no chunks");
+
+    let reopened = rig.reopen();
+    let next = reopened
+        .insert_block_as(ctx, None, None, Role::User, BlockKind::Text, "d", Status::Done, ContentType::Plain, Some(principal))
+        .unwrap();
+    assert_eq!(next.seq, highest.seq + 1);
+}
+
+#[test]
+fn draft_excluded_and_ephemeral_blocks_round_trip() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let who = PrincipalId::new();
+    let draft = rig.store.edit_draft(ctx, who, 0, "unsent 草稿", 0).unwrap();
+    let kept = rig.store
+        .insert_block(ctx, None, None, Role::User, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.set_excluded(ctx, &kept, true).unwrap();
+    let scratch = rig.store
+        .insert_block(ctx, None, None, Role::System, BlockKind::Text, "scratch", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.set_ephemeral(ctx, &scratch, true).unwrap();
+
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+    let rows = rig.rows(ctx);
+    let find = |id: BlockId| rows.live.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(find(draft).status, Status::Draft);
+    assert!(find(draft).ephemeral);
+    assert!(find(kept).excluded);
+    assert!(find(scratch).ephemeral);
+    rig.assert_rows_equal_memory(&rig.reopen(), ctx);
+}
+
+#[test]
+fn block_text_rows_follow_appends_a_mid_edit_and_a_full_replace() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
+        .unwrap();
+    let char_len = |rig: &Rig| rig.sql::<i64>(
+        "SELECT char_len FROM blocks WHERE document_id = ?1 AND deleted_at IS NULL", ctx);
+    let chunks = |rig: &Rig| rig.sql::<i64>(
+        "SELECT count(*) FROM block_chunks WHERE document_id = ?1", ctx);
+
+    // Text present at insert is counted in characters too.
+    let opening = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "日本語é", Status::Done, ContentType::Plain)
+        .unwrap();
+    let opening_len: i64 = rig.sql("SELECT char_len FROM blocks WHERE document_id = ?1 AND seq = (SELECT max(seq) FROM blocks WHERE document_id = ?1)", ctx);
+    assert_eq!(opening_len, 4, "{opening}: four characters, eight bytes");
+    rig.store.delete_block(ctx, &opening).unwrap();
+
+    for delta in ["héllo ", "wörld ", "日本語", "🦖"] {
+        rig.store.append_text(ctx, &block, delta).unwrap();
+        rig.assert_rows_equal_memory(&rig.store, ctx);
+    }
+    assert_eq!(rig.rows(ctx).live[0].content, "héllo wörld 日本語🦖");
+    assert_eq!(char_len(&rig), "héllo wörld 日本語🦖".chars().count() as i64, "characters, not bytes");
+    assert_eq!(chunks(&rig), 4, "each appended delta is one chunk");
+
+    rig.store.edit_text(ctx, &block, 6, "W", 1).unwrap();
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+    assert_eq!(rig.rows(ctx).live[0].content, "héllo Wörld 日本語🦖");
+    assert_eq!(chunks(&rig), 1, "a mid-text edit rewrites the block's chunks");
+
+    rig.store.append_text(ctx, &block, "!").unwrap();
+    rig.store.replace_text_as(ctx, &block, "ünï 本", None).unwrap();
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+    assert_eq!(rig.rows(ctx).live[0].content, "ünï 本");
+    assert_eq!(char_len(&rig), 5);
+
+    rig.store.replace_text_as(ctx, &block, "", None).unwrap();
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+    assert_eq!(chunks(&rig), 0, "empty text holds no chunk");
+    assert_eq!(char_len(&rig), 0);
+    rig.assert_rows_equal_memory(&rig.reopen(), ctx);
+}
+
+#[test]
+fn the_row_version_follows_every_mutation_and_survives_a_reopen_after_compaction() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "a", Status::Running, ContentType::Plain)
+        .unwrap();
+    let mut seen = vec![rig.rows(ctx).version];
+    for n in 0..7 {
+        match n % 4 {
+            0 => rig.store.append_text(ctx, &block, "x").unwrap(),
+            1 => rig.store.set_status(ctx, &block, if n % 2 == 0 { Status::Done } else { Status::Running }).unwrap(),
+            2 => rig.store.set_summary(ctx, &block, format!("s{n}")).unwrap(),
+            _ => { rig.store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "y", Status::Done, ContentType::Plain).unwrap(); }
+        }
+        seen.push(rig.rows(ctx).version);
+        assert_eq!(seen.last().copied(), Some(rig.store.get(ctx).unwrap().version()));
+    }
+    assert!(seen.windows(2).all(|w| w[1] == w[0] + 1), "one mutation moves the version by one: {seen:?}");
+
+    // Compaction replaces the journal with a snapshot; the version must carry over.
+    rig.store.get(ctx).unwrap().uncompacted_count.store(COMPACTION_OP_THRESHOLD - 1, Ordering::SeqCst);
+    rig.store.append_text(ctx, &block, "z").unwrap();
+    assert!(rig.db.lock().load_latest_snapshot(ctx).unwrap().is_some(), "the threshold compacted");
+    let before = rig.store.get(ctx).unwrap().version();
+    let reopened = rig.reopen();
+    assert_eq!(reopened.get(ctx).unwrap().version(), before);
+    assert_eq!(rig.rows(ctx).version, before);
+    rig.assert_rows_equal_memory(&reopened, ctx);
+}
+
+/// Append an op straight to the journal, as an older kernel left it.
+fn journal_raw(rig: &Rig, ctx: ContextId, seq: i64, payload: &SyncPayload) {
+    rig.db.lock().append_op(ctx, seq, &codec::encode(payload).unwrap()).unwrap();
+}
+
+fn old_format_document(rig: &Rig) -> (ContextId, BlockId, BlockId) {
+    let ctx = ContextId::new();
+    rig.db.lock().insert_document(&DocumentRow {
+        document_id: ctx, workspace_id: rig.ws, doc_kind: DocKind::Conversation,
+        language: None, path: None, created_at: 1, created_by: PrincipalId::system(),
+    }).unwrap();
+    let principal = PrincipalId::new();
+    // A block from before order keys and ticks: neither is on the snapshot.
+    let legacy = text_block(ctx, principal, 0, "legacy").build();
+    assert!(legacy.order_key.is_none() && legacy.tick.is_none());
+    let keyed = text_block(ctx, principal, 1, "keyed").order_key("Vz").tick(Tick::new(3)).build();
+    journal_raw(rig, ctx, 1, &SyncPayload::from_new_block(legacy.clone()));
+    journal_raw(rig, ctx, 2, &SyncPayload::from_new_block(keyed.clone()));
+    journal_raw(rig, ctx, 3, &SyncPayload::from_text_edit(keyed.id, TextEdit { pos: None, insert: " tail".into(), delete: 0 }));
+    (ctx, legacy.id, keyed.id)
+}
+
+#[test]
+fn a_document_with_no_rows_gets_them_at_load_and_a_second_load_changes_nothing() {
+    let rig = rig();
+    let (ctx, legacy, keyed) = old_format_document(&rig);
+    assert!(!rig.db.lock().document_has_block_rows(ctx).unwrap());
+
+    let store = rig.reopen();
+    assert!(rig.db.lock().document_has_block_rows(ctx).unwrap(), "rows written at load");
+    let rows = rig.rows(ctx);
+    assert_eq!(rows.version, 3, "snapshot version 0 plus three replayed ops");
+    assert_eq!(rows.live.iter().find(|b| b.id == keyed).unwrap().content, "keyed tail");
+    assert_eq!(rows.live.iter().find(|b| b.id == legacy).unwrap().order_key.is_some(), true, "the loader's repair is what the rows hold");
+    rig.assert_rows_equal_memory(&store, ctx);
+
+    let changes = |rig: &Rig| rig.db.lock().conn_for_ledger().total_changes();
+    let before = changes(&rig);
+    let again = rig.reopen();
+    assert_eq!(changes(&rig), before, "a second load writes nothing");
+    rig.assert_rows_equal_memory(&again, ctx);
+}
+
+fn assert_refused(error: BlockStoreError, ctx: ContextId, field: &str, secret: &str) {
+    let message = error.to_string();
+    assert!(matches!(error, BlockStoreError::RowsDiverged { context, .. } if context == ctx), "{message}");
+    assert!(message.contains(&ctx.to_string()), "names the document: {message}");
+    assert!(message.contains(field), "names the field {field}: {message}");
+    assert!(!message.contains(secret), "never shows block text: {message}");
+}
+
+#[test]
+fn a_row_that_differs_from_the_replay_refuses_the_document_naming_block_and_field() {
+    const SECRET: &str = "SECRET-BODY-4242";
+    let build = || {
+        let rig = rig();
+        let ctx = rig.conversation();
+        let a = rig.store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, SECRET, Status::Done, ContentType::Plain)
+            .unwrap();
+        let b = rig.store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "second", Status::Done, ContentType::Plain)
+            .unwrap();
+        (rig, ctx, a, b)
+    };
+    let pk = |ctx: ContextId, id: BlockId| format!(
+        "document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        ctx.to_hex(), id.principal_id.to_hex(), id.seq);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("UPDATE blocks SET status = 'error' WHERE {}", pk(ctx, a)));
+    let error = rig.reopen_result().unwrap_err();
+    assert_refused(error, ctx, "status", SECRET);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(ctx, a)));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "order", SECRET);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(ctx, a)));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "char_len", SECRET);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat(SECRET.len()), pk(ctx, a)));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "content", SECRET);
+
+    let (rig, ctx, _, b) = build();
+    rig.exec(&format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(ctx, b)));
+    let error = rig.store_for_lazy_load().load_one_from_db(ctx).unwrap_err();
+    assert_refused(error, ctx, "content", SECRET);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("DELETE FROM blocks WHERE {}", pk(ctx, a)));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "missing", SECRET);
+
+    let (rig, ctx, _, _) = build();
+    rig.exec(&format!("UPDATE documents SET version = version + 5 WHERE document_id = X'{}'", ctx.to_hex()));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "version", SECRET);
+
+    let (rig, ctx, a, _) = build();
+    rig.exec(&format!("UPDATE blocks SET deleted_at = 1 WHERE {}", pk(ctx, a)));
+    assert_refused(rig.reopen_result().unwrap_err(), ctx, "tombstone", SECRET);
+}
+
+impl Rig {
+    fn reopen_result(&self) -> BlockStoreResult<()> {
+        BlockStore::with_db(self.db.clone(), self.ws, PrincipalId::system()).load_from_db()
+    }
+
+    fn store_for_lazy_load(&self) -> BlockStore {
+        BlockStore::with_db(self.db.clone(), self.ws, PrincipalId::system())
+    }
+}
+
+#[test]
+fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_document() {
+    for (table, mutate) in [
+        ("blocks", 0), ("block_chunks", 1), ("block_payloads", 2), ("documents", 3),
+    ] {
+        let rig = rig();
+        let ctx = rig.conversation();
+        let block = rig.store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "seed", Status::Running, ContentType::Plain)
+            .unwrap();
+        let counts = |rig: &Rig| -> (i64, i64, i64, i64) {
+            (
+                rig.sql("SELECT count(*) FROM oplog WHERE document_id = ?1", ctx),
+                rig.sql("SELECT count(*) FROM blocks WHERE document_id = ?1", ctx),
+                rig.sql("SELECT count(*) FROM block_chunks WHERE document_id = ?1", ctx),
+                rig.sql("SELECT version FROM documents WHERE document_id = ?1", ctx),
+            )
+        };
+        let before = counts(&rig);
+        let trigger = match table {
+            "documents" => "CREATE TRIGGER inject BEFORE UPDATE OF version ON documents BEGIN SELECT RAISE(ABORT, 'injected row fault'); END;".to_string(),
+            _ => format!("CREATE TRIGGER inject BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected row fault'); END;"),
+        };
+        rig.exec(&trigger);
+        let error = match mutate {
+            0 => rig.store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "new", Status::Done, ContentType::Plain).unwrap_err(),
+            1 => rig.store.append_text(ctx, &block, " more").unwrap_err(),
+            2 => rig.store.set_stderr(ctx, &block, Some("e".into())).unwrap_err(),
+            _ => rig.store.set_status(ctx, &block, Status::Done).unwrap_err(),
+        };
+        assert!(error.to_string().contains("injected row fault"), "{table}: {error}");
+        assert_eq!(counts(&rig), before, "{table}: neither op nor rows committed");
+        assert!(rig.store.documents.get(&ctx).unwrap().poisoned, "{table}: the document is poisoned");
+        rig.exec("DROP TRIGGER inject");
+        // The journal agrees with the rows: a restart finds them equal.
+        rig.assert_rows_equal_memory(&rig.reopen(), ctx);
+    }
+}
+
+#[test]
+fn a_failed_row_write_on_the_first_block_leaves_no_document() {
+    let rig = rig();
+    rig.exec("CREATE TRIGGER inject BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected row fault'); END;");
+    let ctx = ContextId::new();
+    let error = rig.store
+        .create_document_with_block(ctx, PrincipalId::system(), DocumentKind::Conversation, None,
+            Role::User, BlockKind::Text, "first", Status::Done, ContentType::Plain)
+        .unwrap_err();
+    assert!(error.to_string().contains("injected row fault"), "{error}");
+    assert!(rig.store.get(ctx).is_none());
+    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM documents WHERE document_id = ?1", ctx), 0, "the document row rolled back");
+    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM oplog WHERE document_id = ?1", ctx), 0, "the op rolled back");
+}
+
+#[test]
+fn a_forked_child_has_rows_that_pass_the_comparison() {
+    let rig = rig();
+    let parent = rig.conversation();
+    let who = PrincipalId::new();
+    let first = rig.store
+        .insert_block_as(parent, None, None, Role::User, BlockKind::Text, "hi 日本", Status::Done, ContentType::Plain, Some(who))
+        .unwrap();
+    rig.store.set_summary(parent, &first, "s".into()).unwrap();
+    let gone = rig.store
+        .insert_block_as(parent, None, None, Role::Model, BlockKind::Text, "bye", Status::Done, ContentType::Plain, Some(who))
+        .unwrap();
+    rig.store.delete_block(parent, &gone).unwrap();
+
+    let child = ContextId::new();
+    rig.store.fork_document(parent, child).unwrap();
+    rig.assert_rows_equal_memory(&rig.store, child);
+    assert_eq!(rig.rows(child).live.len(), 1);
+    let reopened = rig.reopen();
+    rig.assert_rows_equal_memory(&reopened, child);
+    rig.assert_rows_equal_memory(&reopened, parent);
+
+    // A mutation after the fork is journaled and rowed on the child alone.
+    let child_block = rig.rows(child).live[0].id;
+    rig.store.append_text(child, &child_block, "!").unwrap();
+    rig.assert_rows_equal_memory(&rig.store, child);
+    assert_eq!(rig.rows(parent).live[0].content, "hi 日本");
+}
+
+#[test]
+fn file_documents_get_no_rows_and_topic_documents_do() {
+    let rig = rig();
+    let file = ContextId::new();
+    rig.store
+        .create_document_with_block(file, PrincipalId::system(), DocumentKind::File, None,
+            Role::System, BlockKind::Text, "body", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.append_text(file, &rig.store.block_snapshots(file).unwrap()[0].id, " more").unwrap();
+    assert!(!rig.db.lock().document_has_block_rows(file).unwrap());
+    assert_eq!(rig.sql::<i64>("SELECT version FROM documents WHERE document_id = ?1", file), 0);
+    rig.reopen();
+    assert!(!rig.db.lock().document_has_block_rows(file).unwrap(), "load does not backfill a file");
+
+    let topic = ContextId::new();
+    rig.store
+        .create_document_with_block(topic, PrincipalId::system(), DocumentKind::Topic, None,
+            Role::User, BlockKind::Text, "post", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.assert_rows_equal_memory(&rig.store, topic);
+}
+
+#[test]
+fn the_row_check_switch_is_on_unless_clearly_turned_off() {
+    assert!(block_row_check_enabled(None));
+    assert!(block_row_check_enabled(Some("1")));
+    assert!(block_row_check_enabled(Some("of")), "a typo does not disable the check");
+    for off in ["0", "off", "OFF", " false ", "no"] {
+        assert!(!block_row_check_enabled(Some(off)), "{off:?}");
+    }
+}

@@ -115,20 +115,39 @@ impl KernelDb {
         seq: i64,
         payload: &[u8],
     ) -> KernelDbResult<()> {
-        let tx = self.conn.transaction()?;
+        self.insert_document_with_op_then(row, seq, payload, |_| Ok(()))
+    }
+
+    /// [`Self::insert_document_with_op`], with `then` run in the same
+    /// transaction after the op: the first block's rows. An error from `then`
+    /// rolls back the row and the op like a failed op write.
+    pub(crate) fn insert_document_with_op_then(
+        &mut self,
+        row: &DocumentRow,
+        seq: i64,
+        payload: &[u8],
+        then: impl FnOnce(&Self) -> KernelDbResult<()>,
+    ) -> KernelDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
         let doc_err = Self::write_document(&tx, row).err();
         let op_err = match doc_err {
             None => Self::write_op(&tx, row.document_id, seq, payload).err(),
             Some(_) => None,
         };
-        if doc_err.is_none() && op_err.is_none() {
+        let then_err = match (&doc_err, &op_err) {
+            (None, None) => then(self).err(),
+            _ => None,
+        };
+        if doc_err.is_none() && op_err.is_none() && then_err.is_none() {
             tx.commit()?;
             return Ok(());
         }
         tx.rollback()?;
-        match doc_err {
-            Some(e) => Err(self.classify_document_insert_error(e, row)),
-            None => Err(op_err.expect("one of the two writes failed").into()),
+        match (doc_err, op_err, then_err) {
+            (Some(e), _, _) => Err(self.classify_document_insert_error(e, row)),
+            (None, Some(e), _) => Err(e.into()),
+            (None, None, Some(e)) => Err(e),
+            (None, None, None) => unreachable!("one of the three writes failed"),
         }
     }
 

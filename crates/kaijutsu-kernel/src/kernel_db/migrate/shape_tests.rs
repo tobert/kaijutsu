@@ -756,3 +756,67 @@ fn roster_entity_principal_kind_is_not_checked_against_any_table() {
         .unwrap();
 }
 
+
+fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid").unwrap();
+    stmt.query_map([table], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// A database from before block rows has no `documents.version` and none of
+/// the block tables. The next open adds them, keeps the document rows and
+/// starts each at version 0; a second open changes nothing.
+#[test]
+fn a_database_before_block_rows_gains_the_version_column_and_the_block_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let doc = {
+        let db = KernelDb::open(&path).unwrap();
+        let doc = setup_snapshot_document(&db);
+        db.conn
+            .execute_batch(
+                "DROP TABLE block_payloads; DROP TABLE block_chunks; DROP TABLE blocks;
+                 ALTER TABLE documents DROP COLUMN version;",
+            )
+            .unwrap();
+        assert!(!columns_of(&db.conn, "documents").contains(&"version".to_string()));
+        doc
+    };
+
+    for _ in 0..2 {
+        let db = KernelDb::open(&path).unwrap();
+        assert!(columns_of(&db.conn, "documents").contains(&"version".to_string()));
+        let version: i64 = db
+            .conn
+            .query_row("SELECT version FROM documents WHERE document_id = ?1", [blob_param(doc.as_bytes())], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "an existing document starts unconverted");
+        assert!(db.get_document(doc).unwrap().is_some(), "the row survives");
+        assert!(!db.document_has_block_rows(doc).unwrap());
+    }
+}
+
+/// The three block tables hold exactly these columns. Adding a block field is
+/// a schema change, so this list changes with it.
+#[test]
+fn the_block_tables_have_the_columns_the_block_snapshot_needs() {
+    let db = KernelDb::temporary().unwrap();
+    assert_eq!(
+        columns_of(&db.conn, "blocks").join(","),
+        "document_id,principal_id,seq,order_key,tick,track,\
+         parent_context,parent_principal,parent_seq,\
+         tool_call_context,tool_call_principal,tool_call_seq,\
+         edge_context,edge_principal,edge_seq,edge_shown,\
+         role,kind,status,content_type,task_status,\
+         collapsed,ephemeral,excluded,turn_scoped,is_error,edited_since_ingest,\
+         exit_code,tool_kind,tool_name,tool_use_id,\
+         source_context,source_model,drift_kind,file_path,input_source,\
+         provenance_transform,provenance_version,\
+         char_len,created_at,updated_at,deleted_at"
+    );
+    assert_eq!(columns_of(&db.conn, "block_chunks").join(","), "document_id,principal_id,seq,chunk_no,body");
+    assert_eq!(
+        columns_of(&db.conn, "block_payloads").join(","),
+        "document_id,principal_id,seq,tool_input,stderr,signature,summary,output,error,\
+         notification,resource,model_content,shell_envelope,provider_payload,style_spans"
+    );
+}
