@@ -127,6 +127,29 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **File documents are never collected, and one week of them is most of `kernel.db`.** The stopped backup was 5.6 GB, against about 700 MB after the 2026-09-01 vacuum. `oplog` is 4.1 GB (73%) and `doc_snapshots` 1.2 GB (21%). About 3.3 GB of `oplog` was written in the week of 2026-12-14: 148,410 file documents, each a single `seq = 1` row holding the whole file, 124,055 of them Rust sources with a NULL `path`; one hour on 2026-12-20 (15:00 UTC) wrote 90,763 rows across 90,558 documents. Two rows are about 100 MB each. Compaction (`block_store.rs:1222`, 500 ops or 1 MiB) truncates conversation oplogs and works; a file document's one initial op never reaches it, the cache's LRU (`file_tools/cache.rs`) drops only the in-memory entry, and boot repair deletes only empty file documents. The free list is 29 pages, so a vacuum alone returns almost nothing. Find what read 90,000 files in an hour, decide when a file document that nothing references is deleted, and check references and swap markers before deleting any.
 - **Cold contexts and wakes.** See [cold-contexts.md](cold-contexts.md): a ping to a context whose prompt cache has expired should start nothing, and a cold wake is the cheap moment to rotate.
 
+- **A read takes the kernel's database lock to look for an unsaved edit.**
+  `FileDocumentCache::read_text` checks `dirty_file_buffers` on every read of
+  a path with no buffer. The lookup is by primary key, but it uses the one
+  mutex that serializes turns and blocks, so a recursive `grep` takes it once
+  per file. Keep the set of marked paths in memory, or let `buffers.db` own
+  it (`docs/storage.md`, step 3).
+
+- **`kj diff` does not normalize its path argument.** The buffer cache keys
+  on the path string, so `/work//a.txt` or a second spelling of a symlinked
+  path misses an open buffer and diffs disk. Resolve the argument the way the
+  shell does before the lookup.
+
+- **No test covers the SFTP read event,** and it carries no context: an SFTP
+  session has none.
+
+- **`kj system status --storage` scans every page.** On a small fixture it
+  took about 10 ms per MB in a debug build; a multi-gigabyte database is
+  unmeasured. The planned warning on a jump between two reports is not built.
+
+- **`docs/change-feed.md` does not exist,** though `kaijutsu.capnp` and
+  `kj/diff.rs` cite it. Fold what they need into `docs/storage.md` when the
+  text-by-read change lands, and fix the citations.
+
 ## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
