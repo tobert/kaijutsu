@@ -6,12 +6,20 @@ use std::sync::OnceLock;
 
 /// Administration addresses executable scripts and Markdown companion data.
 const RC_FILENAME_PATTERN: &str = r"(S\d{1,3})-([a-z][a-z0-9_-]*)\.(kai|md)";
+const RC_IDENT_PATTERN: &str = r"[a-z][a-z0-9_-]*";
+
+/// Accept only valid lowercase rc directory names (`[a-z][a-z0-9_-]*`).
+pub fn is_rc_dir_name(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(&format!(r"^{RC_IDENT_PATTERN}$")).expect("rc ident regex compiles"))
+        .is_match(name)
+}
 
 fn rc_path_pattern() -> String {
     let verbs = crate::rc::RC_VERBS.join("|");
     let root = paths::RC_ROOT;
     let file = RC_FILENAME_PATTERN;
-    format!(r"^{root}/([a-z][a-z0-9_-]*)/({verbs})/{file}$")
+    format!(r"^{root}/({RC_IDENT_PATTERN})/({verbs})/{file}$")
 }
 
 fn rc_path_regex() -> &'static Regex {

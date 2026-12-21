@@ -40,6 +40,7 @@ use kaijutsu_types::{
 
 use crate::kj::{KjCaller, KjDispatcher};
 
+pub(crate) mod plan;
 pub(crate) mod settlement;
 use settlement::ScriptExecution;
 

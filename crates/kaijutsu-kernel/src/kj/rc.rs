@@ -1,4 +1,4 @@
-//! Run-control (rc) subcommands: add, list, rm, show.
+//! Run-control (rc) subcommands: add, list, plan, rm, show, skip.
 //!
 //! Validates canonical paths `/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`
 //! (`parse_rc_path`) and reports seed status via `kj rc list`. Rc files are
@@ -52,6 +52,19 @@ enum RcCommand {
         /// Filter by verb (create|fork|attach|drift|tick|rotate|submit|archive), or `hooks`
         #[arg(long = "verb")]
         verb_filter: Option<String>,
+    },
+    /// Explain the ordered lifecycle scripts for a character or rc directory.
+    /// Read-only static plan: validates discovery, ordering, and statically
+    /// knowable shared delegations without running scripts or showing bodies.
+    Plan {
+        /// Character name, or rc directory name under /config/rc/
+        name: String,
+        /// Lifecycle verb (create|fork|attach|drift|tick|rotate|submit|archive|done).
+        /// Omit to plan all verbs that have scripts.
+        verb: Option<String>,
+        /// Treat NAME as an rc directory under /config/rc/ without checking characters first
+        #[arg(long)]
+        dir: bool,
     },
     /// Remove a script or data file.
     #[command(alias = "remove")]
@@ -244,6 +257,9 @@ impl KjDispatcher {
             } => {
                 self.rc_list(dir_filter.as_deref(), verb_filter.as_deref())
                     .await
+            }
+            RcCommand::Plan { name, verb, dir } => {
+                self.rc_plan(&name, verb.as_deref(), dir).await
             }
             RcCommand::Rm { path } => self.rc_rm(&path).await,
             RcCommand::Show { path } => self.rc_show(&path).await,
@@ -612,6 +628,13 @@ impl KjDispatcher {
         KjResult::ok_typed_with_data(out, ContentType::Markdown, record)
     }
 
+    async fn rc_plan(&self, name: &str, verb: Option<&str>, dir_only: bool) -> KjResult {
+        match crate::rc::plan::build_plan(self, name, verb, dir_only).await {
+            Ok(plan) => KjResult::ok_with_data(plan.render_text(), plan.to_json()),
+            Err(e) => KjResult::Err(format!("kj rc plan: {e}")),
+        }
+    }
+
     async fn rc_rm(&self, path: &str) -> KjResult {
         use crate::vfs::VfsOps;
 
@@ -671,7 +694,7 @@ impl Classify for RcArgs {
 impl Classify for RcCommand {
     fn effect(&self) -> Effect {
         match self {
-            RcCommand::List { .. } | RcCommand::Show { .. } => Effect::Read,
+            RcCommand::List { .. } | RcCommand::Plan { .. } | RcCommand::Show { .. } => Effect::Read,
             RcCommand::Add { .. } | RcCommand::Rm { .. } | RcCommand::Skip { .. } => Effect::Write,
         }
     }
@@ -1672,5 +1695,394 @@ mod tests {
         let (kernel, _dir) = kernel_with_two_rc_dirs().await;
         let dirs = known_rc_dirs(kernel.vfs()).await.expect("readdir ok");
         assert_eq!(dirs, vec!["kohai".to_string(), "mcp".to_string()]);
+    }
+
+    // ── kj rc plan ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn rc_plan_orders_scripts_and_reports_symlink_and_source_delegations() {
+        use crate::kj::readonly::is_read_only_kj;
+        use crate::kj::test_helpers::*;
+
+        let plan_cmd = kaish_kernel::ast::plan::plan_program("kj rc plan gemini create")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .plan
+            .commands
+            .remove(0);
+        assert!(is_read_only_kj(&plan_cmd), "kj rc plan must classify as Effect::Read");
+        assert!(matches!(
+            crate::kj::effect::classify(&["rc", "plan", "gemini"].map(String::from)),
+            Ok(Effect::Read)
+        ));
+
+        let d = test_dispatcher_rc().await;
+        let caller = test_caller();
+        let help = d.dispatch(&["rc", "plan", "--help"].map(String::from), &caller).await;
+        assert!(help.is_ok(), "{}", help.message());
+        assert!(help.message().contains("Usage: plan"), "{}", help.message());
+        assert!(help.message().contains("--dir"), "{}", help.message());
+        let res = d.dispatch(&["rc", "plan", "gemini", "create"].map(String::from), &caller).await;
+        assert!(res.is_ok(), "{}", res.message());
+
+        let data = match &res {
+            KjResult::Ok { data: Some(v), .. } => v,
+            other => panic!("expected Ok with JSON data, got {other:?}"),
+        };
+        assert_eq!(data["rc_dir"], "gemini");
+        assert_eq!(data["session_placement"], "kernel");
+        let verbs = data["verbs"].as_array().expect("verbs array");
+        assert_eq!(verbs.len(), 1);
+        assert_eq!(verbs[0]["verb"], "create");
+
+        let scripts = verbs[0]["scripts"].as_array().expect("scripts array");
+        let paths: Vec<&str> = scripts.iter().map(|s| s["path"].as_str().unwrap()).collect();
+        // Exact lexical order, and .md data files are excluded.
+        assert_eq!(paths[0], "/config/rc/gemini/create/S00-stance.kai");
+        assert_eq!(paths[1], "/config/rc/gemini/create/S05-env.kai");
+        assert_eq!(paths[2], "/config/rc/gemini/create/S10-binding.kai");
+        assert_eq!(paths[3], "/config/rc/gemini/create/S11-person-input.kai");
+        assert!(paths.iter().all(|p| p.ends_with(".kai")), "non-.kai data must not appear: {paths:?}");
+        assert!(!res.message().contains("S00-stance.md"));
+
+        // S11-person-input.kai conditionally sources /config/rc/lib/create/S11-person-input.kai.
+        let s11 = &scripts[3];
+        let s11_del = s11["delegations"].as_array().unwrap();
+        assert!(
+            s11_del.iter().any(|d| {
+                d["kind"] == "source"
+                    && d["path"] == "/config/rc/lib/create/S11-person-input.kai"
+                    && d["conditional"] == true
+                    && d["shared"] == true
+                    && d["status"] == "ok"
+            }),
+            "expected conditional shared source on S11-person-input.kai: {s11}"
+        );
+
+        // S16-handoff.kai is a symlink to /config/rc/lib/create/S16-handoff.kai.
+        let s16 = scripts
+            .iter()
+            .find(|s| s["path"] == "/config/rc/gemini/create/S16-handoff.kai")
+            .expect("S16-handoff.kai");
+        assert_eq!(s16["resolved_path"], "/config/rc/lib/create/S16-handoff.kai");
+        let s16_del = s16["delegations"].as_array().unwrap();
+        assert!(
+            s16_del.iter().any(|d| {
+                d["kind"] == "symlink"
+                    && d["path"] == "/config/rc/lib/create/S16-handoff.kai"
+                    && d["conditional"] == false
+                    && d["shared"] == true
+                    && d["status"] == "ok"
+            }),
+            "expected symlink delegation on S16-handoff.kai: {s16}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rc_plan_resolves_character_and_dir_flag_overrides_and_reads_rc_toml() {
+        use crate::kj::test_helpers::*;
+
+        let d = test_dispatcher_rc().await;
+        let caller = test_caller();
+
+        // Seed a character whose name differs from its rc_dir, one that shadows a dir name,
+        // one retired character, and one with no rc_dir.
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: kaijutsu_types::PrincipalId::new(),
+                name: "my-scout".into(),
+                created_at: 1,
+                retired_at: None,
+                handoff_ctx: None,
+                root: false,
+                root_ctx: None,
+                rc_dir: Some("kohai".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            })
+            .unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: kaijutsu_types::PrincipalId::new(),
+                name: "senpai".into(),
+                created_at: 2,
+                retired_at: None,
+                handoff_ctx: None,
+                root: false,
+                root_ctx: None,
+                rc_dir: Some("kohai".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            })
+            .unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: kaijutsu_types::PrincipalId::new(),
+                name: "old-scout".into(),
+                created_at: 3,
+                retired_at: Some(99),
+                handoff_ctx: None,
+                root: false,
+                root_ctx: None,
+                rc_dir: Some("kohai".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            })
+            .unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: kaijutsu_types::PrincipalId::new(),
+                name: "no-rc-char".into(),
+                created_at: 4,
+                retired_at: None,
+                handoff_ctx: None,
+                root: false,
+                root_ctx: None,
+                rc_dir: None,
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            })
+            .unwrap();
+        }
+
+        let by_char = d.dispatch(&["rc", "plan", "my-scout", "create"].map(String::from), &caller).await;
+        assert!(by_char.is_ok(), "{}", by_char.message());
+        let KjResult::Ok { data: Some(char_data), .. } = &by_char else { panic!("expected data") };
+        assert_eq!(char_data["resolved_as"], "character");
+        assert_eq!(char_data["character"], "my-scout");
+        assert_eq!(char_data["rc_dir"], "kohai");
+
+        // Without --dir, `senpai` resolves the character pointing to `kohai`.
+        let shadowed = d.dispatch(&["rc", "plan", "senpai", "create"].map(String::from), &caller).await;
+        assert!(shadowed.is_ok(), "{}", shadowed.message());
+        let KjResult::Ok { data: Some(shadow_data), .. } = &shadowed else { panic!("expected data") };
+        assert_eq!(shadow_data["resolved_as"], "character");
+        assert_eq!(shadow_data["rc_dir"], "kohai");
+
+        // With --dir, `senpai` inspects `/config/rc/senpai` directly.
+        let forced_dir = d
+            .dispatch(&["rc", "plan", "--dir", "senpai", "create"].map(String::from), &caller)
+            .await;
+        assert!(forced_dir.is_ok(), "{}", forced_dir.message());
+        let KjResult::Ok { data: Some(dir_data), .. } = &forced_dir else { panic!("expected data") };
+        assert_eq!(dir_data["resolved_as"], "rc_dir");
+        assert_eq!(dir_data["rc_dir"], "senpai");
+
+        // `claude` ships rc.toml with `[sessions] placement = "client"`.
+        let claude = d.dispatch(&["rc", "plan", "claude", "create"].map(String::from), &caller).await;
+        assert!(claude.is_ok(), "{}", claude.message());
+        let KjResult::Ok { data: Some(claude_data), .. } = &claude else { panic!("expected data") };
+        assert_eq!(claude_data["session_placement"], "client");
+
+        // Retired character still plans and marks `retired: true`.
+        let retired = d.dispatch(&["rc", "plan", "old-scout", "create"].map(String::from), &caller).await;
+        assert!(retired.is_ok(), "{}", retired.message());
+        let KjResult::Ok { data: Some(retired_data), .. } = &retired else { panic!("expected data") };
+        assert_eq!(retired_data["retired"], true);
+
+        // Character with no rc_dir fails loudly through performer_rc_dir.
+        let no_rc = d.dispatch(&["rc", "plan", "no-rc-char"].map(String::from), &caller).await;
+        assert!(matches!(no_rc, KjResult::Err(_)), "character without rc_dir must fail: {no_rc:?}");
+    }
+
+    #[tokio::test]
+    async fn rc_plan_all_verbs_and_empty_single_verb_and_validation_refusals() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+
+        let d = test_dispatcher_rc().await;
+        let caller = test_caller();
+
+        // All verbs for kohai: only non-empty verbs appear, in canonical RC_VERBS order.
+        let all = d.dispatch(&["rc", "plan", "kohai"].map(String::from), &caller).await;
+        assert!(all.is_ok(), "{}", all.message());
+        let KjResult::Ok { data: Some(all_data), .. } = &all else { panic!("expected data") };
+        let verb_names: Vec<&str> = all_data["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["verb"].as_str().unwrap())
+            .collect();
+        assert_eq!(verb_names, vec!["create", "fork", "drift", "done"]);
+
+        // Explicit empty verb succeeds and names 0 scripts.
+        let empty = d.dispatch(&["rc", "plan", "kohai", "archive"].map(String::from), &caller).await;
+        assert!(empty.is_ok(), "{}", empty.message());
+        let KjResult::Ok { data: Some(empty_data), .. } = &empty else { panic!("expected data") };
+        assert_eq!(empty_data["verbs"][0]["verb"], "archive");
+        assert!(empty_data["verbs"][0]["scripts"].as_array().unwrap().is_empty());
+
+        // Refusals: unknown verb, reserved `lib`, traversal, missing dir.
+        assert!(matches!(
+            d.dispatch(&["rc", "plan", "kohai", "bogus"].map(String::from), &caller).await,
+            KjResult::Err(_)
+        ));
+        assert!(matches!(
+            d.dispatch(&["rc", "plan", "lib"].map(String::from), &caller).await,
+            KjResult::Err(_)
+        ));
+        assert!(matches!(
+            d.dispatch(&["rc", "plan", "../kernel"].map(String::from), &caller).await,
+            KjResult::Err(_)
+        ));
+        assert!(matches!(
+            d.dispatch(&["rc", "plan", "no-such-dir"].map(String::from), &caller).await,
+            KjResult::Err(_)
+        ));
+
+        // Invalid script filename fails loudly through the existing validated loader.
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new("/config/rc/kohai/create/not-canonical.kai"), b"echo hi\n")
+            .await
+            .unwrap();
+        let bad_name = d.dispatch(&["rc", "plan", "kohai", "create"].map(String::from), &caller).await;
+        assert!(matches!(bad_name, KjResult::Err(_)), "invalid .kai filename must fail: {bad_name:?}");
+        d.kernel()
+            .vfs()
+            .unlink(std::path::Path::new("/config/rc/kohai/create/not-canonical.kai"))
+            .await
+            .unwrap();
+
+        // Dangling symlink fails loudly through the existing validated loader.
+        d.dispatch(&["rc", "rm", "/config/rc/lib/create/S20-cache.kai"].map(String::from), &caller)
+            .await;
+        let dangling = d.dispatch(&["rc", "plan", "kohai", "create"].map(String::from), &caller).await;
+        assert!(matches!(dangling, KjResult::Err(_)), "dangling symlink must fail: {dangling:?}");
+
+        // Malformed rc.toml fails loudly through rc_toml::session_placement.
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new("/config/rc/senpai/rc.toml"), b"[sessions]\nplacement = 'PRIVATE_VALUE'\n")
+            .await
+            .unwrap();
+        let bad_toml = d.dispatch(&["rc", "plan", "senpai", "create"].map(String::from), &caller).await;
+        assert!(matches!(bad_toml, KjResult::Err(_)), "malformed rc.toml must fail: {bad_toml:?}");
+        assert!(bad_toml.message().contains("rc.toml"));
+        assert!(!bad_toml.message().contains("PRIVATE_VALUE"));
+    }
+
+    #[tokio::test]
+    async fn rc_plan_bounds_repeated_sources_across_scripts_and_skips_data() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+        use std::path::Path;
+
+        let d = test_dispatcher_rc().await;
+        let vfs = d.kernel().vfs();
+        vfs.write_all(Path::new("/config/rc/lib/data.md"), b"source /config/rc/lib/private.kai\n").await.unwrap();
+        vfs.write_all(Path::new("/config/rc/lib/leaf.kai"), b"source \"$RUNTIME\"\n").await.unwrap();
+        let repeated = "source /config/rc/lib/leaf.kai\n".repeat(300);
+        vfs.write_all(Path::new("/config/rc/audit/create/S00-many.kai"),
+            format!("source /config/rc/lib/data.md\n{repeated}").as_bytes()).await.unwrap();
+        vfs.write_all(Path::new("/config/rc/audit/create/S01-more.kai"), repeated.as_bytes()).await.unwrap();
+        let res = d.dispatch(&["rc", "plan", "audit", "create"].map(String::from), &test_caller()).await;
+        let KjResult::Ok { message, data: Some(data), .. } = res else { panic!("{res:?}") };
+        let scripts = &data["verbs"][0]["scripts"];
+        assert_eq!(scripts[0]["delegations"][0]["status"], "uninspected");
+        assert!(!data.to_string().contains("private.kai"));
+        assert_eq!(scripts[0]["sources_truncated"], true);
+        assert_eq!(scripts[1]["sources_truncated"], true);
+        assert_eq!(scripts[1]["dynamic_sources"], 0);
+        assert!(message.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn rc_plan_never_executes_mutates_claims_dynamic_outcomes_or_leaks_bodies() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+
+        let d = test_dispatcher_rc().await;
+        let caller = test_caller();
+        let vfs = d.kernel().vfs();
+
+        let body_secret = "SECRET_BODY_SENTINEL_9911";
+        let parse_secret = "SECRET_PARSE_SENTINEL_8822";
+        let lib_secret = "SECRET_LIB_SENTINEL_7733";
+
+        // Shared cycle: a.kai -> b.kai -> a.kai (each containing a body secret).
+        vfs.write_all(
+            std::path::Path::new("/config/rc/lib/test-a.kai"),
+            format!("# {lib_secret}\nsource /config/rc/lib/test-b.kai\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        vfs.write_all(
+            std::path::Path::new("/config/rc/lib/test-b.kai"),
+            b"source /config/rc/lib/test-a.kai\n",
+        )
+        .await
+        .unwrap();
+
+        let script0 = format!(
+            "# {body_secret}\n\
+             SECRET_VAR=\"{body_secret}\"\n\
+             kj rc add /config/rc/audit/create/S99-mutated.kai --content '# mutated'\n\
+             . /config/rc/lib/test-a.kai\n\
+             if test \"$X\" = \"1\"; then\n\
+               source /config/rc/lib/does-not-exist.kai\n\
+               source /config/kernel/outside.kai\n\
+               source ./relative.kai\n\
+               source \"$SECRET_VAR\"\n\
+             fi\n"
+        );
+        vfs.write_all(std::path::Path::new("/config/rc/audit/create/S00-sideeffect.kai"), script0.as_bytes())
+            .await
+            .unwrap();
+        vfs.write_all(
+            std::path::Path::new("/config/rc/audit/create/S10-broken.kai"),
+            format!("if then fi # {parse_secret}\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let runs_before: i64 = {
+            let db = d.kernel_db().lock();
+            db.conn_for_ledger()
+                .query_row("SELECT COUNT(*) FROM rc_runs", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let res = d.dispatch(&["rc", "plan", "audit", "create"].map(String::from), &caller).await;
+        assert!(res.is_ok(), "{}", res.message());
+
+        // No execution or mutation.
+        assert!(
+            !vfs.exists(std::path::Path::new("/config/rc/audit/create/S99-mutated.kai")).await,
+            "rc plan must never execute scripts or mutate VFS"
+        );
+        let runs_after: i64 = {
+            let db = d.kernel_db().lock();
+            db.conn_for_ledger()
+                .query_row("SELECT COUNT(*) FROM rc_runs", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(runs_before, runs_after, "rc plan must not record rc_runs");
+
+        // Zero body leaks in text or JSON.
+        let KjResult::Ok { message, data: Some(data), .. } = &res else {
+            panic!("expected Ok with data");
+        };
+        let serialized = format!("{message}\n{data}");
+        for secret in [body_secret, parse_secret, lib_secret, "SECRET_VAR"] {
+            assert!(!serialized.contains(secret), "rc plan leaked body token {secret}: {serialized}");
+        }
+
+        let scripts = data["verbs"][0]["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 2);
+
+        let s0 = &scripts[0];
+        assert_eq!(s0["dynamic_sources"], 1);
+        assert_eq!(s0["parse_failed"], false);
+        let dels = s0["delegations"].as_array().unwrap();
+        assert!(dels.iter().any(|x| x["path"] == "/config/rc/lib/test-a.kai" && x["status"] == "ok" && x["conditional"] == false));
+        assert!(dels.iter().any(|x| x["path"] == "/config/rc/lib/test-b.kai" && x["status"] == "ok" && x["via"] == "/config/rc/lib/test-a.kai"));
+        assert!(dels.iter().any(|x| x["path"] == "/config/rc/lib/test-a.kai" && x["status"] == "cycle"));
+        assert!(dels.iter().any(|x| x["path"] == "/config/rc/lib/does-not-exist.kai" && x["status"] == "missing" && x["conditional"] == true));
+        assert!(dels.iter().any(|x| x["path"] == "/config/kernel/outside.kai" && x["status"] == "external" && x["conditional"] == true));
+        assert!(dels.iter().any(|x| x["path"] == "./relative.kai" && x["status"] == "relative" && x["conditional"] == true));
+
+        let s1 = &scripts[1];
+        assert_eq!(s1["parse_failed"], true);
     }
 }
