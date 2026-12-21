@@ -15,6 +15,11 @@ start. Use `kj help` for the command map and `kj <verb> --help` for flags.
   `kj drift push '<ctx>' '<message>'` when a reply helps. The drift
   hook wakes you when idle. To wake an idle senpai for an urgent decision,
   push first, then run `kj drive .senpai --if-idle` once.
+- A topic on your board titled `wake <label> when <condition>` is a standing
+  request from that context. Check the condition on each wake. When it holds,
+  send what was asked with `kj drift push '<label>' '<message>'`, run
+  `kj ping '<label>'` once, then `kj board resolve '<topic>'`. Until then leave
+  the topic open and wake nobody for it.
 - A client-placed context, such as a bridged Claude Code or Antigravity
   session, runs no kernel turn; `kj ping` says it is driven by an external
   client. Silence there is not idleness: find its latest reply with

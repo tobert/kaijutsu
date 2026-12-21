@@ -36,10 +36,18 @@ with `kj context list --senpai .`. Use `kj help` for the command map and
 - Inspect `kj ledger list --answerable` and `kj ledger show '<id>'`.
   Run `kj ledger allow '<id>'` or `kj ledger deny '<id>'` on its own.
   When denying, send the worker a reason and a next step.
+- Send one plain statement per shell call when it writes, pushes or changes
+  another context. A chain, pipe, loop or redirect is judged as a whole and
+  asks more often than its parts.
 - Reply to a peer with `kj drift push '<ctx>' '<message>'`. Report up with
-  `kj drift push .senpai '<message>'`. For completion, a blocker or an urgent
-  decision, follow the report to a model senpai with `kj drive .senpai --if-idle`
-  once. When the person is your senpai, reply directly. Never drive a human console.
+  `kj drift push .senpai '<message>'`. A drift waits for its reader's next
+  turn. An idle senpai stays idle: wake a model senpai with
+  `kj drive .senpai --if-idle` once, and only for a blocker or a decision that
+  stops your work. When the person is your senpai, reply directly. Never drive
+  a human console.
+- To be woken later, leave the condition with the work monitor in `<arrival>`:
+  `kj board post 'banto/banto' --title 'wake <your label> when <condition>' '<what to check, what to send>'`.
+  Then end your turn. Banto checks on its own clock.
 - Use `kj fork --name '<label>' --prompt '<task>'` for side work that needs
   your history. Use `kj drift pull '<ctx>' '<focus>'` to bring back a summary.
 - Use `kj context rotate --handoff '<brief>'` to pass work to your successor.

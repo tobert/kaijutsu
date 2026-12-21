@@ -118,6 +118,15 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   evicts the oldest finished job, whoever owns it. Count per owner if players
   other than the House ever hold the verb.
 
+## Deploys of 99a29e30c and 091f3eb38 on zorak: what they surfaced (2026-12-21)
+
+- **A deploy should not wait for the kernel to go idle.** `deploy_check.py prepare` refuses when any turn or operation is in flight, so a restart with work running has no manifest, hold or `after` check; the 091f3eb38 install did the stopped backup and image comparison by hand. Wanted: take the hold, wait a short bounded time for in-flight work to settle, record what is still running, then proceed. A long model call that loses the race is rerun.
+- **A turn cancelled by a restart stays cancelled.** `recovery-finish` came back live with `last_stop_reason: cancelled_immediate` and a notification at its tail, and nothing resumed it. Decide whether the kernel tells the context's senpai, or offers a resume.
+- **Restart resilience needs a harness off the live kernel.** Kill and stop-with-work cases belong in an end-to-end test with a throwaway kernel, not on zorak.
+- **A bridged MCP session answers `not ready: connecting` for about 30 s after a kernel restart**, then reconnects by itself. A client that runs the old `kaijutsu-mcp` keeps it until `/mcp` reconnect.
+- **`kernel.db` was 5.6 GB at the stopped backup**, against about 700 MB after the 2026-09-01 vacuum. Sizing is in progress on the backup copy.
+- **Cold contexts and wakes.** See [cold-contexts.md](cold-contexts.md): a ping to a context whose prompt cache has expired should start nothing, and a cold wake is the cheap moment to rotate.
+
 ## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
