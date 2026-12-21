@@ -1751,7 +1751,7 @@ mod tests {
             assert!(data["notes"].to_string().contains(phrase));
         }
         assert_eq!(data["rc_dir"], "gemini");
-        assert_eq!(data["session_placement"], "kernel");
+        assert_eq!(data["session_placement"], "client");
         let verbs = data["verbs"].as_array().expect("verbs array");
         assert_eq!(verbs.len(), 1);
         assert_eq!(verbs[0]["verb"], "create");
