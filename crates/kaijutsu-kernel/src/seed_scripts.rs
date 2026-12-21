@@ -999,6 +999,11 @@ mod tests {
         assert_eq!(reseed_rc_files(root, false).unwrap().written, 0);
         assert_eq!(diff_rc_tree(root).unwrap().unchanged, seed_files().len());
         std::fs::remove_file(root.join(new)).unwrap();
+        std::fs::write(root.join(new), "echo local").unwrap();
+        assert_eq!(reseed_rc_files(root, true).unwrap().replaced, 1);
+        assert_eq!(std::fs::read_link(root.join(new)).unwrap(), std::path::Path::new("../../lib/create/S16-handoff.kai"));
+        assert!(!root.join(old).exists());
+        std::fs::remove_file(root.join(new)).unwrap();
         std::fs::write(root.join(format!("{new}.keep")), "").unwrap();
         assert_eq!(reseed_rc_files(root, true).unwrap().written, 0);
         let diff = diff_rc_tree(root).unwrap();
@@ -1029,8 +1034,27 @@ mod tests {
         assert!(!root.join(old).exists());
         assert_eq!(read(root, new).as_deref(), seed_body(&format!("{RC_VFS_ROOT}/{old}")));
         std::fs::write(root.join(old), "echo duplicate").unwrap();
+        let earlier = root.join("claude/rc.toml");
+        std::fs::remove_file(&earlier).unwrap();
+        assert!(reseed_rc_files(root, false).is_err());
+        assert!(!earlier.exists(), "must preflight all slots before filling a gap");
         assert!(reseed_rc_files(root, true).is_err());
         assert_eq!(read(root, old).as_deref(), Some("echo duplicate"));
+    }
+
+    #[test]
+    fn rc_compat_reseed_keeps_lib_and_data_paths_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for path in ["lib/create/16-handoff.kai", "gemini/create/00-stance.md"] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), "local").unwrap();
+        }
+        reseed_rc_files(root, true).unwrap();
+        for path in ["lib/create/S16-handoff.kai", "gemini/create/S00-stance.md"] {
+            assert!(root.join(path).is_file());
+            assert_eq!(read(root, &path.replace("/S", "/")).as_deref(), Some("local"));
+        }
     }
 
     /// An rc directory's `rc.toml` is a seed like its scripts, so a fresh
@@ -2254,6 +2278,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.kai"), "x").unwrap();
+        std::fs::create_dir(outside.path().join("create")).unwrap();
+        std::fs::write(outside.path().join("create/S00-stance.kai.keep"), "").unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
         std::fs::remove_dir_all(dir.path().join("kohai")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("kohai")).unwrap();
@@ -2261,6 +2287,8 @@ mod tests {
         let r = diff_rc_tree(dir.path()).unwrap();
         let t = r.type_changes.iter().find(|t| t.path.starts_with("kohai/")).expect("blocked by symlinked parent");
         assert!(t.installed.contains("is a symlink") && t.installed.contains("not followed"));
+        assert!(r.type_changes.iter().any(|t| t.path == "kohai/create/S00-stance.kai" && !t.kept),
+            "a marker behind a blocked parent must not be probed");
         assert!(r.local_only.iter().any(|p| p.starts_with("mine -> ") && p.contains("escapes")), "{:?}", r.local_only);
         assert!(!r.local_only.iter().any(|p| p.contains("secret")));
     }

@@ -406,11 +406,6 @@ impl KjDispatcher {
                 && verb_filter.is_none_or(|v| entry.verb() == v)
         };
         paths.retain(|p| matches_filters(p));
-        fn order(path: &str) -> (&str, &str, &str) {
-            let (dir, name) = path.rsplit_once('/').expect("validated rc path");
-            (dir, crate::rc::script_key(name), name)
-        }
-        paths.sort_by(|a, b| order(a).cmp(&order(b)));
 
         // Anti-join: a seed that ships in this binary with nothing live at its
         // path. The namespace is seeded only when it is entirely empty, so a
@@ -420,13 +415,12 @@ impl KjDispatcher {
         // Reporting it is the whole point: `kaijutsu-server rc reseed` is the
         // install.
         let live: std::collections::HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
-        let mut missing: Vec<String> = crate::seed_scripts::seed_files()
+        let missing: Vec<String> = crate::seed_scripts::seed_files()
             .into_iter()
             .map(|(p, _)| p)
             .filter(|p| !live.contains(p.as_str()) && matches_filters(p))
             .filter(|p| !crate::rc::script_alias(p).is_some_and(|alias| live.contains(alias.as_str())))
             .collect();
-        missing.sort();
 
         // One pass: resolve each live path's symlink target (if any) and its
         // seed staleness.
@@ -444,7 +438,11 @@ impl KjDispatcher {
                 .into_iter()
                 .map(|p| (p, None, RcSeedStatus::NotInstalled)),
         );
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        fn order(path: &str) -> (&str, &str, &str) {
+            let (dir, name) = path.rsplit_once('/').expect("validated rc path");
+            (dir, crate::rc::script_key(name), name)
+        }
+        rows.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)));
         Ok(rows)
     }
 
@@ -1984,6 +1982,25 @@ mod tests {
         assert!(matches!(bad_toml, KjResult::Err(_)), "malformed rc.toml must fail: {bad_toml:?}");
         assert!(bad_toml.message().contains("rc.toml"));
         assert!(!bad_toml.message().contains("PRIVATE_VALUE"));
+    }
+
+    #[tokio::test]
+    async fn rc_compat_list_orders_live_and_missing_scripts_together() {
+        use crate::kj::test_helpers::*;
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let missing = "/config/rc/gemini/create/S05-env.kai";
+        let local = "/config/rc/gemini/create/07-local.kai";
+        assert!(d.dispatch(&["rc", "rm", missing].map(String::from), &c).await.is_ok());
+        assert!(d.dispatch(&["rc", "add", local, "--content", "true"].map(String::from), &c).await.is_ok());
+        let list = d.dispatch(&["rc", "list"].map(String::from), &c).await;
+        let KjResult::Ok { message, data: Some(rows), .. } = list else { panic!("{list:?}") };
+        let live = "/config/rc/gemini/create/S00-stance.kai";
+        assert!(message.find(live).unwrap() < message.find(missing).unwrap());
+        assert!(message.find(missing).unwrap() < message.find(local).unwrap());
+        let rows = rows.as_array().unwrap();
+        assert!(rows.iter().position(|p| p == live).unwrap() < rows.iter().position(|p| p == local).unwrap());
+        assert!(!rows.iter().any(|p| p == missing));
     }
 
     #[tokio::test]
