@@ -187,6 +187,7 @@ impl crate::KaijutsuMcp {
                 None,
             ));
         };
+        self.bind_for_skills().await?;
         let entries = client
             .list_skills()
             .await
@@ -252,6 +253,7 @@ impl crate::KaijutsuMcp {
                 None,
             ));
         };
+        self.bind_for_skills().await?;
         match client.read_skill(uri).await {
             Ok(document) => Ok(document),
             Err(CallError::Rpc(message)) if is_unknown_skill_error(&message) => Err(
@@ -269,8 +271,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::KaijutsuMcp;
-    use kaijutsu_client::{CallError, NotReadyReason};
+    use kaijutsu_client::{CallError, KeySource, NotReadyReason, SshConfig};
+    use kaijutsu_server::{SshServer, SshServerConfig};
     use kaijutsu_types::{Refusal, RefusalKind};
+    use std::net::SocketAddr;
+    use std::time::Duration;
     use rmcp::model::{
         ClientConfig, GetSkillRequestParams, ProtocolVersion, ReadResourceRequestParams,
         SkillResources,
@@ -879,6 +884,277 @@ mod tests {
             "a skill read uses the typed client directly"
         );
         finish(client, server_task).await;
+    }
+
+    const TEST_SKILL_URI: &str = "kj://skills/test-guide/SKILL.md";
+    const TEST_SKILL_DOC: &str = "---\nname: test-guide\ndescription: Guide the test.\n---\n\n# Test guide\n\nRead carefully.\n";
+
+    fn run_remote<F: Future<Output = ()>>(future: F) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let local = tokio::task::LocalSet::new();
+            local.run_until(future).await;
+        });
+    }
+
+    fn seed_test_skill(config: &SshServerConfig) {
+        let dir = config.config_mounts.root().join("skills").join("test-guide");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), TEST_SKILL_DOC).unwrap();
+    }
+
+    async fn spawn_skill_server(
+        listener: tokio::net::TcpListener,
+        config: SshServerConfig,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_local(async move {
+            let _ = SshServer::new(config).run_on_listener(listener).await;
+        })
+    }
+
+    fn remote_of(mcp: &KaijutsuMcp) -> &crate::RemoteState {
+        match mcp.backend() {
+            crate::Backend::Remote(remote) => remote,
+            crate::Backend::Local(_) => panic!("expected a remote backend"),
+        }
+    }
+
+    fn mcp_for(addr: SocketAddr, key_source: KeySource, session: Option<&str>) -> KaijutsuMcp {
+        let ssh = SshConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: "test_user".into(),
+            key_source,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        KaijutsuMcp::connect_with_config(ssh, session)
+            .with_character(Some(SshServerConfig::EPHEMERAL_PERFORMER.into()))
+    }
+
+    async fn skill_rig(
+        session: Option<&str>,
+    ) -> (SocketAddr, KaijutsuMcp, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral(addr.port());
+        seed_test_skill(&config);
+        let server = spawn_skill_server(listener, config.clone()).await;
+        tokio::task::yield_now().await;
+        let mcp = mcp_for(addr, KeySource::InMemory(config.root_key()), session);
+        (addr, mcp, server)
+    }
+
+    async fn wait_connected(mcp: &KaijutsuMcp) -> bool {
+        for _ in 0..200 {
+            if remote_of(mcp).actor.list_contexts().await.is_ok() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Discovery and skill reads bind the process's session before any shell
+    /// call, through the same normal bind shell uses. Falsified by dropping
+    /// `bind_for_skills` from either catalog or read.
+    #[test]
+    fn discovery_before_first_tool_binds_and_reads_the_skill() {
+        run_remote(async {
+            let (_addr, mcp, server) = skill_rig(Some("discovery-session")).await;
+            let listed = mcp
+                .list_skill_manifests()
+                .await
+                .expect("skills/list before any tool call");
+            assert!(
+                listed.skills.iter().any(|skill| skill.frontmatter.name == "test-guide"),
+                "{listed:#?}"
+            );
+            let document = mcp
+                .read_skill_resource(TEST_SKILL_URI)
+                .await
+                .expect("resources/read before any tool call");
+            assert_eq!(document, TEST_SKILL_DOC);
+            let resources = mcp.skill_resources().await;
+            assert!(
+                resources.iter().any(|resource| resource.uri == TEST_SKILL_URI),
+                "{:?}",
+                resources.iter().map(|resource| &resource.uri).collect::<Vec<_>>()
+            );
+            let bound = remote_of(&mcp)
+                .bound("claude-code", "discovery-session")
+                .await
+                .expect("the session bound for skills discovery");
+            let joined = remote_of(&mcp)
+                .joined
+                .read()
+                .await
+                .as_ref()
+                .map(|joined| joined.context_id);
+            assert_eq!(joined, Some(bound.context_id), "the connection joined the bound context");
+            server.abort();
+        });
+    }
+
+    /// Without a session identity the bridge invents none and binds nothing;
+    /// a stale joined context or cached binding is not reused either. The
+    /// kernel's joined-context authorization still gates any direct RPC, and
+    /// `resources/list`'s skills catalog falls back to empty on the failure.
+    #[test]
+    fn missing_session_descriptor_refuses_without_binding_or_reusing_a_stale_identity() {
+        run_remote(async {
+            let (_addr, fresh, server) = skill_rig(None).await;
+            *fresh.agent_name_arc().lock().unwrap() = Some("claude-code".into());
+            let error = fresh
+                .list_skill_manifests()
+                .await
+                .expect_err("no session identity cannot list skills");
+            let message = error.message.to_string();
+            assert!(
+                message.contains("no session id") || message.contains("descriptor"),
+                "{message}"
+            );
+            assert!(
+                remote_of(&fresh).joined.read().await.is_none(),
+                "nothing was joined or bound without an identity"
+            );
+            assert!(
+                fresh.skill_resources().await.is_empty(),
+                "an unjoined catalog publishes no skills"
+            );
+            server.abort();
+
+            // Bind once with an explicit identity, then drop the identity and
+            // let the descriptor lookup miss: the old joined context and
+            // cached binding must not answer the next call.
+            let (_addr, mcp, server) = skill_rig(Some("stale-session")).await;
+            mcp.list_skill_manifests()
+                .await
+                .expect("the explicit identity binds");
+            assert!(remote_of(&mcp).joined.read().await.is_some(), "the connection joined");
+            mcp.session_id_arc().lock().unwrap().take();
+            let error = mcp
+                .read_skill_resource(TEST_SKILL_URI)
+                .await
+                .expect_err("a missing descriptor must not reuse the stale binding");
+            let message = error.message.to_string();
+            assert!(
+                message.contains("no session id") || message.contains("descriptor"),
+                "{message}"
+            );
+            assert!(mcp.skill_resources().await.is_empty(), "stale catalog is not published");
+            server.abort();
+        });
+    }
+
+    /// A kernel restart drops the connection and its cached binding; the next
+    /// skills discovery re-attaches the same session and reads, with no shell
+    /// call in between.
+    #[test]
+    fn skills_discovery_and_read_survive_a_reconnect() {
+        run_remote(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = SshServerConfig::ephemeral(addr.port());
+            seed_test_skill(&config);
+            let first_server = spawn_skill_server(listener, config.clone()).await;
+            tokio::task::yield_now().await;
+            let mcp = mcp_for(
+                addr,
+                KeySource::InMemory(config.root_key()),
+                Some("reconnect-session"),
+            );
+            let before = mcp
+                .list_skill_manifests()
+                .await
+                .expect("skills/list before reconnect");
+            assert!(before.skills.iter().any(|skill| skill.frontmatter.name == "test-guide"));
+            let bound_before = remote_of(&mcp)
+                .bound("claude-code", "reconnect-session")
+                .await
+                .expect("bound before reconnect");
+            let epoch_before = remote_of(&mcp).actor.connection_epoch();
+
+            first_server.abort();
+            let _ = first_server.await;
+            let rebound = tokio::net::TcpListener::bind(addr).await.expect("rebind the kernel port");
+            let second_server = spawn_skill_server(rebound, config.clone()).await;
+            let mut reconnected = false;
+            for _ in 0..600 {
+                if remote_of(&mcp).actor.connection_epoch() != epoch_before
+                    && remote_of(&mcp).actor.list_contexts().await.is_ok()
+                {
+                    reconnected = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(reconnected, "the actor never reconnected");
+            assert!(
+                remote_of(&mcp)
+                    .bound("claude-code", "reconnect-session")
+                    .await
+                    .is_none(),
+                "a reconnect drops the cached binding"
+            );
+
+            let listed = mcp
+                .list_skill_manifests()
+                .await
+                .expect("skills/list after reconnect before any tool call");
+            assert!(listed.skills.iter().any(|skill| skill.frontmatter.name == "test-guide"));
+            let document = mcp
+                .read_skill_resource(TEST_SKILL_URI)
+                .await
+                .expect("resources/read after reconnect");
+            assert_eq!(document, TEST_SKILL_DOC);
+            let bound_after = remote_of(&mcp)
+                .bound("claude-code", "reconnect-session")
+                .await
+                .expect("re-attached after reconnect");
+            assert_eq!(bound_after.context_id, bound_before.context_id, "the same session context");
+            second_server.abort();
+        });
+    }
+
+    /// Two first calls racing before any bind share the single normal bind:
+    /// both succeed and create one session context, not two.
+    #[test]
+    fn concurrent_first_skills_calls_bind_one_session() {
+        run_remote(async {
+            let (_addr, mcp, server) = skill_rig(Some("concurrent-session")).await;
+            assert!(wait_connected(&mcp).await, "the actor connected");
+            let (listed, document) = tokio::join!(
+                mcp.list_skill_manifests(),
+                mcp.read_skill_resource(TEST_SKILL_URI),
+            );
+            let listed = listed.expect("skills/list");
+            assert!(listed.skills.iter().any(|skill| skill.frontmatter.name == "test-guide"));
+            assert_eq!(document.expect("resources/read"), TEST_SKILL_DOC);
+            let bound = remote_of(&mcp)
+                .bound("claude-code", "concurrent-session")
+                .await
+                .expect("the session bound once");
+            let contexts = remote_of(&mcp)
+                .actor
+                .list_contexts()
+                .await
+                .expect("list contexts");
+            let session_contexts: Vec<_> = contexts
+                .iter()
+                .filter(|context| {
+                    !context.archived
+                        && context.performer.as_deref()
+                            == Some(SshServerConfig::EPHEMERAL_PERFORMER)
+                })
+                .collect();
+            assert_eq!(
+                session_contexts.len(),
+                1,
+                "one session context, not a duplicate per racing call: {contexts:#?}"
+            );
+            assert_eq!(session_contexts[0].id, bound.context_id);
+            server.abort();
+        });
     }
 
     #[tokio::test]

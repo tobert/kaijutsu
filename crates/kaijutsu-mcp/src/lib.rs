@@ -981,6 +981,23 @@ impl KaijutsuMcp {
             .map_err(|e| format!("Error binding session {session_id}: {e}"))
     }
 
+    /// Bind this process's session for a skills RPC, through the same lazy
+    /// bind `shell` uses, so skills discovery and reads work before any tool
+    /// call (and after a reconnect) without relaxing the kernel's
+    /// joined-context authorization. A missing session identity fails closed
+    /// rather than reusing a stale binding or joined context.
+    async fn bind_for_skills(&self) -> Result<(), McpError> {
+        if self.remote().is_none() {
+            return Ok(());
+        }
+        self.bind_own_session()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                McpError::internal_error(format!("skills unavailable: {error}"), None)
+            })
+    }
+
     /// Get the actor handle for direct RPC operations.
     fn actor(&self) -> Option<&ActorHandle> {
         match &self.backend {
