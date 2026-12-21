@@ -346,6 +346,23 @@ fn a_context_is_refused_only_while_its_latest_turn_was() {
     db.finish_turn(refused.turn_id, 1_500, "refused").unwrap();
     assert!(db.last_turn_was_refused(ctx.context_id).unwrap());
 
+    // A background summarizer turn starting after the refused conversation
+    // turn began must record spend without lifting the refusal hold or
+    // hiding the conversation turn's stop reason.
+    let gloss = TurnStart {
+        started_at: 1_200,
+        role: "summarizer".into(),
+        ..turn_start(ctx.context_id)
+    };
+    db.begin_turn(&gloss).unwrap();
+    db.finish_turn(gloss.turn_id, 1_600, "end_turn").unwrap();
+    assert!(db.last_turn_was_refused(ctx.context_id).unwrap(), "summarizer turn must not lift refusal hold");
+    assert!(db.contexts_with_refused_latest_turn().unwrap().contains(&ctx.context_id));
+    assert_eq!(
+        db.last_conversation_turn(ctx.context_id).unwrap().and_then(|t| t.stop_reason),
+        Some("refused".into()),
+    );
+
     let next = TurnStart { started_at: 2_000, ..turn_start(ctx.context_id) };
     db.begin_turn(&next).unwrap();
     assert!(!db.last_turn_was_refused(ctx.context_id).unwrap(), "a newer turn lifts the hold");

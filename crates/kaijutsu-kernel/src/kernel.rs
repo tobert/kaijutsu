@@ -178,6 +178,8 @@ pub struct Kernel {
     path_watcher: crate::path_watch::PathWatcher,
     /// Ephemeral per-context HUD telemetry.
     hud: crate::hud::KernelHudStore,
+    /// Rate limiter, concurrency bound, and attempted-block memory for UI glosses.
+    summarizer: crate::runtime::summarizer::SummarizerState,
 }
 
 /// Removes its directory on drop.
@@ -442,6 +444,7 @@ impl Kernel {
             cc_inbox: OnceLock::new(),
             path_watcher: Default::default(),
             hud: Default::default(),
+            summarizer: Default::default(),
         };
         crate::runtime::command::recover_settlements(&kernel).expect("recover shell command projections");
         kernel.rc_settlements.recover().expect("recover rc lifecycle settlements");
@@ -461,6 +464,9 @@ impl Kernel {
 
     /// Ephemeral per-context HUD telemetry.
     pub fn hud(&self) -> &crate::hud::KernelHudStore { &self.hud }
+
+    /// Background UI gloss limiter and attempted-block memory.
+    pub(crate) fn summarizer(&self) -> &crate::runtime::summarizer::SummarizerState { &self.summarizer }
 
     /// Model turns waiting on their own asks.
     pub(crate) fn held_asks(&self) -> &crate::runtime::held_asks::HeldAsks { &self.held_asks }
@@ -485,6 +491,13 @@ impl Kernel {
     /// spawning work. Fails immediately when full.
     pub fn reserve_runtime_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
         self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve()
+    }
+
+    /// Reserve a top-level counted slot in the worker pool even when called
+    /// from inside a pool thread, for detached background tasks that no parent
+    /// turn awaits.
+    pub(crate) fn reserve_admitted_runtime_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_admitted()
     }
 
     /// Occupy all worker pool threads and reservations for tests so subsequent

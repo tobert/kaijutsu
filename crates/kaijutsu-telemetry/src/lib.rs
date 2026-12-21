@@ -35,7 +35,7 @@ pub use metrics::{
     record_metronome_click, record_phasor_slew, record_roster_transition,
     record_stale_cue_dropped,
 };
-pub use otel::{OtelGuard, otel_layer};
+pub use otel::{OtelGuard, otel_layer, try_otel_layer};
 
 /// Environment variable that turns on OTLP JSON-lines file export.
 pub const FILE_DIR_ENV: &str = "KAIJUTSU_OTEL_FILE_DIR";

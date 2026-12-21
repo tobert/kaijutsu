@@ -462,19 +462,10 @@ pub(crate) async fn run_gate_recorded(
         kernel.hud().record_vibe(context_id, judge.vibe.as_deref());
         if let Some(call_id) = tool_call_block {
             let stamp = judge.hud_stamp(outcome.allowed(), None);
-            let existing_gloss = kernel
-                .blocks()
-                .get_block_snapshot(context_id, &call_id)
-                .ok()
-                .flatten()
-                .and_then(|snap| {
-                    kaijutsu_present::kaish::split_tool_summary(snap.summary.as_deref())
-                        .0
-                        .map(str::to_string)
-                });
-            if let Some(merged) = kaijutsu_present::kaish::merge_tool_summary(existing_gloss.as_deref(), Some(&stamp)) {
-                let _ = kernel.blocks().set_summary(context_id, &call_id, merged);
-            }
+            let _ = kernel.blocks().update_summary(context_id, &call_id, |prev| {
+                let (existing_gloss, _) = kaijutsu_present::kaish::split_tool_summary(prev);
+                kaijutsu_present::kaish::merge_tool_summary(existing_gloss, Some(&stamp))
+            });
         }
     }
     if outcome.allowed() && judge.allows() {
@@ -595,19 +586,10 @@ async fn refuse_bump(
             kernel.hud().record_vibe(context, judge.vibe.as_deref());
             if let Some(call_id) = tool_call {
                 let stamp = judge.hud_stamp(false, Some((attempt, limit, &bump.flavor)));
-                let existing_gloss = kernel
-                    .blocks()
-                    .get_block_snapshot(context, &call_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snap| {
-                        kaijutsu_present::kaish::split_tool_summary(snap.summary.as_deref())
-                            .0
-                            .map(str::to_string)
-                    });
-                if let Some(merged) = kaijutsu_present::kaish::merge_tool_summary(existing_gloss.as_deref(), Some(&stamp)) {
-                    let _ = kernel.blocks().set_summary(context, &call_id, merged);
-                }
+                let _ = kernel.blocks().update_summary(context, &call_id, |prev| {
+                    let (existing_gloss, _) = kaijutsu_present::kaish::split_tool_summary(prev);
+                    kaijutsu_present::kaish::merge_tool_summary(existing_gloss, Some(&stamp))
+                });
             }
             let message = crate::council::gate::bump_message(kernel, &bump, attempt, limit).await;
             tracing::info!(attempt, limit = ?limit, flavor = %bump.flavor, "the judge bumped the submission; nothing ran");

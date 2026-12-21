@@ -335,7 +335,7 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let (db, row) = (view.db, view.row);
     let id = row.context_id;
     let in_flight = view.kernel.turn_in_flight(id);
-    let last_turn = db.list_turns(id, 1).map_err(|e| format!("turns: {e}"))?.into_iter().next();
+    let last_turn = db.last_conversation_turn(id).map_err(|e| format!("turns: {e}"))?;
     let last_stop = last_turn.as_ref().and_then(|t| t.stop_reason.clone());
     let held = db.last_turn_was_refused(id).map_err(|e| format!("refusal hold: {e}"))?;
     let conn = db.conn_for_ledger();

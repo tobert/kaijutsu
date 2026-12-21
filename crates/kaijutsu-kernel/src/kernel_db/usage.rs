@@ -140,10 +140,10 @@ pub fn context_used_pct(usage: &ContextUsageRow, window: Option<u64>) -> Option<
         .map(|w| usage.total_tokens() as f64 / w as f64 * 100.0)
 }
 
-/// Contexts whose latest turn ended `refused`; the outer scan rides `idx_turns_refused`.
+/// Contexts whose latest non-summarizer turn ended `refused`; the outer scan rides `idx_turns_refused`.
 const REFUSED_LATEST_SQL: &str = "SELECT t.context_id FROM turns t
-     WHERE t.stop_reason = 'refused' AND t.rowid = (
-         SELECT u.rowid FROM turns u WHERE u.context_id = t.context_id
+     WHERE t.stop_reason = 'refused' AND t.role != 'summarizer' AND t.rowid = (
+         SELECT u.rowid FROM turns u WHERE u.context_id = t.context_id AND u.role != 'summarizer'
          ORDER BY u.started_at DESC, u.rowid DESC LIMIT 1)";
 
 impl KernelDb {
@@ -337,20 +337,23 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
 
-    /// Whether the context's latest turn ended because the provider refused
-    /// its request (stop reason `refused`). A newer turn, such as a person's
-    /// prompt, replaces it, so the answer is `false` as soon as one starts.
+    /// Whether the context's latest conversation turn ended because the
+    /// provider refused its request (stop reason `refused`). Background
+    /// `summarizer` gloss calls record spend in `turns` without lifting or
+    /// setting refusal holds.
     pub fn last_turn_was_refused(&self, context_id: ContextId) -> KernelDbResult<bool> {
         let latest: Option<Option<String>> = self.conn.query_row(
-            "SELECT stop_reason FROM turns WHERE context_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            "SELECT stop_reason FROM turns
+             WHERE context_id = ?1 AND role != 'summarizer'
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
             params![blob_param(context_id.as_bytes())],
             |row| row.get(0),
         ).optional()?;
         Ok(matches!(latest, Some(Some(reason)) if reason == "refused"))
     }
 
-    /// The contexts whose latest turn ended `refused`: [`Self::last_turn_was_refused`]
-    /// for every context in one query.
+    /// The contexts whose latest conversation turn ended `refused`:
+    /// [`Self::last_turn_was_refused`] for every context in one query.
     pub fn contexts_with_refused_latest_turn(&self) -> KernelDbResult<std::collections::HashSet<ContextId>> {
         let mut stmt = self.conn.prepare(REFUSED_LATEST_SQL)?;
         let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
@@ -358,15 +361,16 @@ impl KernelDb {
     }
 
     /// Lift the hold a refusal put on the context: `turn_id`, when it is the
-    /// context's latest turn and ended `refused`, is recorded
+    /// context's latest conversation turn and ended `refused`, is recorded
     /// `refusal_released` instead. The hold stays lifted until a newer turn
     /// ends refused. Returns whether a hold was lifted; a turn that a newer
     /// one replaced lifts nothing.
     pub fn release_refusal_hold(&self, context_id: ContextId, turn_id: TurnId) -> KernelDbResult<bool> {
         Ok(self.conn.execute(
             "UPDATE turns SET stop_reason = 'refusal_released'
-             WHERE stop_reason = 'refused' AND turn_id = ?2 AND turn_id = (
-                 SELECT turn_id FROM turns WHERE context_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1)",
+             WHERE stop_reason = 'refused' AND role != 'summarizer' AND turn_id = ?2 AND turn_id = (
+                 SELECT turn_id FROM turns WHERE context_id = ?1 AND role != 'summarizer'
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1)",
             params![blob_param(context_id.as_bytes()), blob_param(turn_id.as_bytes())],
         )? != 0)
     }
@@ -422,6 +426,21 @@ impl KernelDb {
         let sql = format!("SELECT {} FROM turns WHERE turn_id = ?1", Self::TURN_COLUMNS);
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query_map(params![blob_param(turn_id.as_bytes())], Self::read_turn_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A context's most recent non-summarizer turn, if any.
+    pub fn last_conversation_turn(&self, context_id: ContextId) -> KernelDbResult<Option<TurnRow>> {
+        let sql = format!(
+            "SELECT {} FROM turns WHERE context_id = ?1 AND role != 'summarizer'
+             ORDER BY started_at DESC, turn_id DESC LIMIT 1",
+            Self::TURN_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(params![blob_param(context_id.as_bytes())], Self::read_turn_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),

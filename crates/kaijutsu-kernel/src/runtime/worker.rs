@@ -360,6 +360,19 @@ impl RuntimePool {
         self.reserve()?.spawn(work)
     }
 
+    /// Take a top-level admission reservation even when called from a pool
+    /// thread, for detached background work (such as optional UI glosses) that
+    /// no parent task awaits and that must count against [`ADMISSION_CAPACITY`].
+    pub(crate) fn reserve_admitted(&self) -> Result<RuntimeSlot, String> {
+        if self.shutdown.is_cancelled() { return Err("runtime worker is shut down".into()); }
+        let permit = self.admission.clone().try_reserve_owned().map_err(|_| format!(
+            "kernel runtime worker is at capacity ({} admitted reservations already running or \
+             queued); refused",
+            self.admission_capacity,
+        ))?;
+        Ok(RuntimeSlot(RuntimeSlotInner::Reserved { permit, queue: self.queue.clone() }))
+    }
+
     pub(crate) fn stop(&self) { self.shutdown.cancel(); }
 
     pub(crate) async fn join(&self) -> Result<(), String> {

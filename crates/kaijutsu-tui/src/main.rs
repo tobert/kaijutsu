@@ -160,32 +160,45 @@ fn open_log_sink(file: Option<PathBuf>) -> Result<Option<std::fs::File>> {
 }
 
 /// Quiet by default: `warn` unless `RUST_LOG` says otherwise. Attaches
-/// `kaijutsu_telemetry::otel_layer("kaijutsu-tui")` when OTel export is enabled.
+/// `kaijutsu_telemetry::try_otel_layer("kaijutsu-tui")` when OTel export is
+/// enabled, degrading cleanly to local logging if exporter construction fails.
 fn init_tracing(file: Option<std::fs::File>) -> Option<kaijutsu_telemetry::OtelGuard> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(tracing::Level::WARN.to_string()));
     let registry = tracing_subscriber::registry().with(filter);
     match (file, kaijutsu_telemetry::otel_enabled()) {
-        (Some(file), true) => {
-            let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-tui");
-            registry
-                .with(fmt::layer().with_writer(file).with_ansi(false))
-                .with(otel_layer)
-                .init();
-            Some(guard)
-        }
+        (Some(file), true) => match kaijutsu_telemetry::try_otel_layer("kaijutsu-tui") {
+            Ok((otel_layer, guard)) => {
+                registry
+                    .with(fmt::layer().with_writer(file).with_ansi(false))
+                    .with(otel_layer)
+                    .init();
+                Some(guard)
+            }
+            Err(err) => {
+                registry.with(fmt::layer().with_writer(file).with_ansi(false)).init();
+                tracing::warn!(error = %err, "OpenTelemetry exporter setup failed; continuing without OTel export");
+                None
+            }
+        },
         (Some(file), false) => {
             registry.with(fmt::layer().with_writer(file).with_ansi(false)).init();
             None
         }
-        (None, true) => {
-            let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-tui");
-            registry
-                .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
-                .with(otel_layer)
-                .init();
-            Some(guard)
-        }
+        (None, true) => match kaijutsu_telemetry::try_otel_layer("kaijutsu-tui") {
+            Ok((otel_layer, guard)) => {
+                registry
+                    .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
+                    .with(otel_layer)
+                    .init();
+                Some(guard)
+            }
+            Err(err) => {
+                registry.with(fmt::layer().with_writer(std::io::stderr).with_ansi(false)).init();
+                tracing::warn!(error = %err, "OpenTelemetry exporter setup failed; continuing without OTel export");
+                None
+            }
+        },
         (None, false) => {
             registry.with(fmt::layer().with_writer(std::io::stderr).with_ansi(false)).init();
             None

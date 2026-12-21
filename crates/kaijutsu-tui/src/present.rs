@@ -11,7 +11,7 @@ use kaijutsu_present::markdown::{
     SpanTone, parse_to_rich_spans_with_width, should_render_markdown,
 };
 use kaijutsu_types::{
-    BlockId, BlockKind, BlockSnapshot, ContextId, Role, StyleAttrs, StyleColor, StyleSpan,
+    BlockId, BlockKind, BlockSnapshot, ContextId, StyleAttrs, StyleColor, StyleSpan,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1377,7 +1377,7 @@ mod link_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaijutsu_types::{BlockSnapshotBuilder, PrincipalId, Status};
+    use kaijutsu_types::{BlockSnapshotBuilder, PrincipalId, Role, Status};
 
     fn view<'a>() -> BlockView<'a> {
         BlockView {

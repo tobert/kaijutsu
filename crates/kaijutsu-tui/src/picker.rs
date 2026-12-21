@@ -703,42 +703,98 @@ impl PickerModel {
         Outcome::Placement { context_id: target, argv }
     }
 
+    /// Move the cursor onto the highest-ranked visible label match when the
+    /// filter text changes: exact label match first, then label prefix, then
+    /// label substring, across sections in display order. Falls back to
+    /// [`Self::ensure_valid_selection`] when only non-label fields match.
+    fn select_best_filter_match(&mut self) {
+        if self.filter.is_empty() {
+            self.ensure_valid_selection();
+            return;
+        }
+        let needle = self.filter.to_lowercase();
+        if self.horizon_open {
+            let mut best: Option<(u8, usize)> = None;
+            for (i, row) in self.visible_horizon().iter().enumerate() {
+                let rank = label_match_rank(&row.label, &needle);
+                if rank > best.map_or(0, |(r, _)| r) {
+                    best = Some((rank, i));
+                }
+            }
+            if let Some((_, idx)) = best {
+                self.index = idx;
+            } else {
+                self.ensure_valid_selection();
+            }
+            return;
+        }
+
+        let mut best: Option<(u8, Section, usize)> = None;
+        for (i, row) in self.visible_active().iter().enumerate() {
+            let rank = label_match_rank(&row.label, &needle);
+            if rank > best.map_or(0, |(r, _, _)| r) {
+                best = Some((rank, Section::Active, i));
+            }
+        }
+        for (i, row) in self.visible_recent().iter().enumerate() {
+            let rank = label_match_rank(&row.label, &needle);
+            if rank > best.map_or(0, |(r, _, _)| r) {
+                best = Some((rank, Section::Recent, i));
+            }
+        }
+        for (i, track) in self.visible_tracks().iter().enumerate() {
+            let rank = label_match_rank(&track.id, &needle);
+            if rank > best.map_or(0, |(r, _, _)| r) {
+                best = Some((rank, Section::Tracks, i));
+            }
+        }
+        if let Some((_, section, idx)) = best {
+            self.section = section;
+            self.index = idx;
+        } else {
+            self.ensure_valid_selection();
+        }
+    }
+
     /// A key while the filter input has focus. `Ctrl+U` clears the filter
     /// and `Ctrl+W` deletes its last word; other Ctrl/Alt chords do nothing.
     fn handle_filter_key(&mut self, key: KeyEvent) {
         let chord = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
-        let edited = match key.code {
+        match key.code {
             KeyCode::Esc => {
                 self.filter.clear();
                 self.filter_editing = false;
-                true
+                self.ensure_valid_selection();
             }
             KeyCode::Enter => {
                 self.filter_editing = false;
-                true
+                self.ensure_valid_selection();
             }
-            KeyCode::Backspace if !chord => self.filter.pop().is_some(),
+            KeyCode::Backspace if !chord => {
+                if self.filter.pop().is_some() {
+                    self.select_best_filter_match();
+                }
+            }
             KeyCode::Char('u') if ctrl_only => {
                 self.filter.clear();
-                true
+                self.ensure_valid_selection();
             }
             KeyCode::Char('w') if ctrl_only => {
                 let trimmed = self.filter.trim_end();
                 let kept = trimmed
                     .rfind(char::is_whitespace)
                     .map_or(0, |i| i + trimmed[i..].chars().next().map_or(0, char::len_utf8));
-                self.filter.truncate(kept);
-                true
+                if kept != self.filter.len() {
+                    self.filter.truncate(kept);
+                    self.select_best_filter_match();
+                }
             }
             KeyCode::Char(c) if !chord => {
                 self.filter.push(c);
-                true
+                self.select_best_filter_match();
             }
-            _ => false,
-        };
-        if edited {
-            self.ensure_valid_selection();
+            _ => {}
         }
     }
 
@@ -875,6 +931,19 @@ impl PickerModel {
 }
 
 // Render
+
+fn label_match_rank(label: &str, needle_lower: &str) -> u8 {
+    let lower = label.to_lowercase();
+    if lower == needle_lower {
+        3
+    } else if lower.starts_with(needle_lower) {
+        2
+    } else if lower.contains(needle_lower) {
+        1
+    } else {
+        0
+    }
+}
 
 /// `4s`, `2m`, `41m`, `3h`, `1d` — the picker's compact idle-age column.
 fn format_age(age_ms: u64) -> String {
@@ -2613,5 +2682,64 @@ pub(crate) mod tests {
         let model = refresh(&model, &[score.clone()], &[track], 0);
         assert_eq!(model.section, Section::Tracks, "the cursor did not jump to the ACTIVE row of the same id");
         assert_eq!(model.index, 0);
+    }
+
+    #[test]
+    fn the_filter_ranks_a_label_match_ahead_of_a_tail_or_intent_match() {
+        let mut parent = promoted("kaijutsu", 1_000);
+        parent.top_block_preview = Some("fork alt lane for experiment".into());
+        let sibling = promoted("alt-notes", 2_000);
+        let child = ctx("alt");
+        let mut tails = PickerTails::new();
+        tails.observe(
+            &ServerEvent::BlockInserted {
+                context_id: parent.id,
+                block: Box::new(BlockSnapshot::tool_call(
+                    kaijutsu_types::BlockId::new(
+                        parent.id,
+                        kaijutsu_types::PrincipalId::system(),
+                        1,
+                    ),
+                    None,
+                    kaijutsu_types::ToolKind::Builtin,
+                    "shell",
+                    serde_json::json!({"command": "kj fork --name alt"}),
+                    Role::Model,
+                    None,
+                )),
+            },
+            4_000,
+        );
+        let mut model = PickerModel::build(&PickerInputs {
+            contexts: &[parent.clone(), sibling.clone(), child.clone()],
+            tracks: &[],
+            activity: &HashSet::new(),
+            asks: &HashSet::new(),
+            tails: &tails,
+            current: Some(parent.id),
+            now_millis: 5_000,
+        });
+        assert_eq!(model.selected_context(), Some(parent.id));
+
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "alt");
+        // All three still match the filter, so the parent remains visible,
+        // while the exact label match ("alt" in RECENT) beats both the
+        // parent's tail/intent match and the prefix label match ("alt-notes").
+        assert_eq!(model.visible_active().len(), 2);
+        assert_eq!(model.visible_recent().len(), 1);
+        assert_eq!(model.selected_context(), Some(child.id));
+
+        // Backspacing to "alt-" shifts priority to the prefix label match.
+        typed(&mut model, "-");
+        assert_eq!(model.selected_context(), Some(sibling.id));
+
+        // Applying the filter and stepping with `j`/`k` still moves freely
+        // onto non-label matches without snapping back.
+        key(&mut model, KeyCode::Backspace);
+        assert_eq!(model.selected_context(), Some(child.id));
+        key(&mut model, KeyCode::Enter);
+        key(&mut model, KeyCode::Char('j'));
+        assert_eq!(model.selected_context(), Some(parent.id));
     }
 }

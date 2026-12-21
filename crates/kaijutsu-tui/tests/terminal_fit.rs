@@ -2806,3 +2806,43 @@ fn regpull_reports_the_registers_the_kernel_returned() {
     let pulled = session.wait_until(Duration::from_secs(10), |screen| screen_contains_str(screen, "registers pulled from the kernel"));
     assert!(pulled, "no regpull note: {}", session.dump("after :regpull"));
 }
+
+/// Failing OTLP exporter construction logs to `tui.log` and degrades to local
+/// logging rather than aborting the TUI, and an unreachable OTLP collector
+/// prints no OTel teardown noise onto the pty on exit.
+#[test]
+fn otlp_exporter_failure_and_unreachable_shutdown_stay_off_the_terminal() {
+    let _serial = serial();
+
+    // 1. Failing exporter construction (`https://` without tonic TLS roots)
+    // must not panic at startup; it logs a warning and attaches normally.
+    let (server, key_dir, mut session) = spawn_session_with_env(
+        24,
+        80,
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://127.0.0.1:4317")],
+    );
+    let log_path = TuiSession::log_path(&key_dir.path().join("id_ed25519"));
+    let _ = server;
+    wait_for_attach(&session);
+    quit(&mut session);
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log_text.contains("OpenTelemetry"),
+        "expected degraded OTel startup warning in tui.log, got:\n{log_text}",
+    );
+
+    // 2. An unreachable OTLP collector builds its lazy tonic channel, then
+    // fails during `OtelGuard::drop`; nothing may print onto the pty on exit.
+    let (_server2, _key_dir2, mut session2) = spawn_session_with_env(
+        24,
+        80,
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")],
+    );
+    wait_for_attach(&session2);
+    quit(&mut session2);
+    let screen = session2.screen_text().join("\n");
+    assert!(
+        !screen.contains("OTel") && !screen.contains("panicked"),
+        "OTel error leaked onto the terminal:\n{screen}",
+    );
+}

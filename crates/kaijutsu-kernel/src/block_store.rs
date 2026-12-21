@@ -2568,6 +2568,51 @@ impl BlockStore {
         })
     }
 
+    /// Atomically inspect and update a block's display summary under the
+    /// document's write guard. When `f(current)` returns `None` or a string
+    /// identical to `current`, nothing is mutated, journaled, or broadcast.
+    pub fn update_summary(
+        &self,
+        context_id: ContextId,
+        block_id: &BlockId,
+        f: impl FnOnce(Option<&str>) -> Option<String>,
+    ) -> BlockStoreResult<bool> {
+        let mut entry = self
+            .get_mut(context_id)
+            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        let snap = entry
+            .doc
+            .get_block_snapshot(block_id)
+            .ok_or(crate::blocks::BlockDocumentError::BlockNotFound(*block_id))?;
+        let current = snap.summary.as_deref();
+        let Some(next) = f(current) else {
+            return Ok(false);
+        };
+        if current == Some(next.as_str()) {
+            return Ok(false);
+        }
+        self.accept_locked(context_id, &mut entry, |entry| {
+            let mut events = Vec::new();
+            entry.doc.set_summary(block_id, next)?;
+            entry.touch(self.principal_id());
+            let version = entry.version();
+            let snapshot = entry.doc.get_block_snapshot(block_id).expect(
+                "block must exist: the mutation against it just succeeded under this same guard",
+            );
+            let metadata = snapshot.metadata();
+            let ops = SyncPayload::from_updated_snapshot(snapshot);
+            events.push(BlockFlow::MetadataChanged {
+                context_id,
+                block_id: *block_id,
+                metadata,
+                version,
+                source: OpSource::Local,
+            });
+
+            Ok((ops, events, true))
+        })
+    }
+
     /// Persist the real exit code on a ToolResult block. Shell execution
     /// calls this after the tool returns so `BlockSnapshot::exit_code`
     /// carries the actual value rather than being truncated to the binary

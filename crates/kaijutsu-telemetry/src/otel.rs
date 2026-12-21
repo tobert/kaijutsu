@@ -33,30 +33,47 @@ pub struct OtelGuard {
 
 impl Drop for OtelGuard {
     fn drop(&mut self) {
-        // Flush metrics and logs before traces so final exports land.
+        // Flush metrics and logs before traces so final exports land. Never
+        // write raw lines to stderr here: interactive clients (such as the TUI)
+        // own the terminal and drop this guard on exit.
         if let Err(e) = self.meter_provider.shutdown() {
-            eprintln!("OTel meter shutdown error: {e}");
+            tracing::debug!(error = %e, "OTel meter shutdown failed");
         }
         if let Err(e) = self.logger_provider.shutdown() {
-            eprintln!("OTel logger shutdown error: {e}");
+            tracing::debug!(error = %e, "OTel logger shutdown failed");
         }
         if let Err(e) = self.provider.shutdown() {
-            eprintln!("OTel shutdown error: {e}");
+            tracing::debug!(error = %e, "OTel tracer shutdown failed");
         }
     }
 }
 
-/// Build the OpenTelemetry instrumentation layer and a lifetime guard.
-///
-/// Returns `(layer, guard)`. The layer bundles the trace bridge and the logs
-/// bridge as one tuple-layer for `tracing_subscriber::registry()` — both sit at
-/// the same level so neither re-types the subscriber for the other. Metrics
-/// need no layer (they record through the global meter provider, see
-/// [`crate::metrics`]). The guard must be held for the application's lifetime
-/// so spans, metrics, and logs flush on shutdown.
+/// Build the OpenTelemetry instrumentation layer and a lifetime guard,
+/// panicking if OTLP exporter setup fails. Interactive clients that must
+/// degrade rather than abort when `OTEL_EXPORTER_OTLP_*` is misconfigured
+/// should call [`try_otel_layer`].
 pub fn otel_layer<S>(
     service_name: &str,
 ) -> (Vec<Box<dyn Layer<S> + Send + Sync + 'static>>, OtelGuard)
+where
+    S: tracing::Subscriber
+        + for<'span> tracing_subscriber::registry::LookupSpan<'span>
+        + Send
+        + Sync
+        + 'static,
+{
+    try_otel_layer(service_name).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Fallible counterpart to [`otel_layer`].
+///
+/// Returns `(layer, guard)`, or an error string if the dedicated Tokio runtime
+/// or any OTLP gRPC exporter (`SpanExporter`, `MetricExporter`, `LogExporter`)
+/// cannot be constructed (for example an `https://` endpoint when TLS support
+/// is not compiled in).
+pub fn try_otel_layer<S>(
+    service_name: &str,
+) -> Result<(Vec<Box<dyn Layer<S> + Send + Sync + 'static>>, OtelGuard), String>
 where
     S: tracing::Subscriber
         + for<'span> tracing_subscriber::registry::LookupSpan<'span>
@@ -77,13 +94,13 @@ where
         (None, None, None)
     } else {
         match tokio::runtime::Handle::try_current() {
-            Ok(_handle) => (Some(build_exporters()), None, None),
+            Ok(_handle) => (Some(build_exporters()?), None, None),
             Err(_) => {
-                let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(
-                    tokio::runtime::Runtime::new().expect("failed to create OTel tokio runtime"),
-                ));
+                let rt = tokio::runtime::Runtime::new()
+                    .map_err(|e| format!("failed to create OTel tokio runtime: {e}"))?;
+                let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(rt));
                 let guard = rt.enter();
-                let exporters = rt.block_on(async { build_exporters() });
+                let exporters = rt.block_on(async { build_exporters() })?;
                 (Some(exporters), Some(rt), Some(guard))
             }
         }
@@ -134,7 +151,7 @@ where
     let tracer = provider.tracer(service_name.to_string());
     let trace_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
-    (
+    Ok((
         // Both bridges sit at the same registry level. A Vec of boxed layers
         // composes them without re-typing the subscriber for one another.
         vec![trace_layer.boxed(), logs_layer.boxed()],
@@ -145,26 +162,26 @@ where
             _runtime_enter: enter_guard,
             _runtime: runtime_ref,
         },
-    )
+    ))
 }
 
 /// Build the OTLP gRPC exporters for all three signals. Must run inside a Tokio
 /// runtime context (tonic channel setup). Endpoint/config come from standard
 /// `OTEL_EXPORTER_OTLP_*` env vars.
-fn build_exporters() -> (SpanExporter, MetricExporter, LogExporter) {
+fn build_exporters() -> Result<(SpanExporter, MetricExporter, LogExporter), String> {
     let span = SpanExporter::builder()
         .with_tonic()
         .build()
-        .expect("failed to build OTLP span exporter");
+        .map_err(|e| format!("failed to build OTLP span exporter: {e}"))?;
     let metric = MetricExporter::builder()
         .with_tonic()
         .build()
-        .expect("failed to build OTLP metric exporter");
+        .map_err(|e| format!("failed to build OTLP metric exporter: {e}"))?;
     let log = LogExporter::builder()
         .with_tonic()
         .build()
-        .expect("failed to build OTLP log exporter");
-    (span, metric, log)
+        .map_err(|e| format!("failed to build OTLP log exporter: {e}"))?;
+    Ok((span, metric, log))
 }
 
 // W3C Trace Context propagation
