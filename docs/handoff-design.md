@@ -22,6 +22,12 @@ Show a small recent window of visible tool lifecycle outcomes (kind/status, orde
 
 This does **not** yet answer which files mattered. File reads are optional telemetry, may lack context, and are not evidence of edits. Do not scrape host logs or infer edits from commands. A later file view requires a permission-aware source for reads and writes, current path-level authorization, scoped retention and a way to collapse bulk scans. Until then the author selects safe paths deliberately. Never auto-inject the journal into prompts.
 
+## Review decisions
+
+- Advertise with ordinary text in `assets/defaults/rc/senpai/create/S05-env.md`. The only other shipped consumer is Astra via its seed link. This is a selected hint, not access control or a new RC registry. `kj handoff note` and `kj handoff tail` are for character continuity, not copies of the work queue. S16 can inject those notes even with an explicit brief; S17 skips the predecessor tail for an explicit brief. Compare duplicate notes and transcript reads against today's baseline before expanding the pilot.
+- No existing caller-aware bounded reader was found. `non_draft_snapshots` clones a conversation; `last_block_where` yields one match. Neither hydration eligibility nor `block list` totals are safe substitutes. Test a mock only. A future reader must derive the context from the invocation, fail closed without it, and apply `require_readable_context` at read time. Ordinary callers are `ReadAs::Other`; `privileged` does not prove a user key. The console privacy predicate is not a general per-principal ACL. The pilot denies private contexts entirely.
+- In the synthetic contract, omit foreign, inherited, ephemeral, draft, excluded, hidden, held and dismissed rows before taking the visible window. Treat tool calls and results separately. In chronological order collapse adjacent equal `(kind, status)` pairs without counts. A bounded mock response does not prove that production retrieval is bounded.
+
 ## Gates and rollback
 
 - Verify skill discovery and exact body on fresh seed; ordinary reseed preserves local overrides. Verify selected create output advertises once, not the body; non-selected characters unchanged; exercise missing skill. Review the RC link fanout and existing handoff guidance for conflicts.
