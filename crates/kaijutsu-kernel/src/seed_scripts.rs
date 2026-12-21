@@ -301,12 +301,15 @@ fn reseed_rc_files_with(
     let known: std::collections::HashSet<String> =
         seeds.iter().map(|(p, _)| p.clone()).collect();
     let mut report = RcSeedReport::default();
-    for (path, content) in &seeds {
-        let Some(rel) = rc_relpath(path) else {
-            continue;
-        };
+    // Resolve every slot before writing: a conflict must not leave a partial reseed.
+    let slots = seeds.iter().map(|(path, _)| {
+        let rel = rc_relpath(path).expect("embedded rc seed under rc root");
+        installed_slot(root, path, rel)
+    }).collect::<std::io::Result<Vec<_>>>()?;
+    for ((path, content), (rel, kept)) in seeds.iter().zip(slots) {
+        let rel = rel.as_str();
         let dest = root.join(rel);
-        if is_kept(root, rel) {
+        if kept {
             report.kept.push(rel.to_string());
             continue;
         }
@@ -521,9 +524,30 @@ fn unshipped_files(root: &std::path::Path, dir: &str) -> Vec<String> {
     out
 }
 
+/// Retain the installed script spelling even on a forced refresh. A marker
+/// beside either spelling protects the slot, including an intentional absence.
+fn installed_slot(root: &std::path::Path, path: &str, rel: &str) -> std::io::Result<(String, bool)> {
+    let Some(alias) = crate::rc::script_alias(path) else {
+        return Ok((rel.to_string(), is_kept(root, rel)));
+    };
+    let alt = rc_relpath(&alias).expect("alias in the same rc directory");
+    let present = |name: &str| match std::fs::symlink_metadata(root.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let kept = is_kept(root, rel) || is_kept(root, alt);
+    match (present(rel)?, present(alt)?) {
+        (true, true) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+            format!("duplicate rc script aliases: {rel} and {alt}; remove one before reseeding"))),
+        (false, true) => Ok((alt.to_string(), kept)),
+        _ => Ok((rel.to_string(), kept)),
+    }
+}
+
 /// True if `<rel>.keep` exists beside a seed path: the player owns that entry,
 /// whether they edited it, replaced a link with a file, or removed it. Rc
-/// discovery ignores the marker, since only `SXX-name.kai` names run.
+/// discovery ignores the marker, since only `[S]XX-name.kai` names run.
 fn is_kept(root: &std::path::Path, rel: &str) -> bool {
     std::fs::symlink_metadata(root.join(format!("{rel}.keep"))).is_ok()
 }
@@ -704,8 +728,8 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     // Installed is the before side, shipped the after side. The paths carry
     // the side so a viewer's `a/` and `b/` prefixes read `a/installed/<rel>`.
-    let unified = |rel: &str, old: Option<&str>, new: &str| -> std::io::Result<String> {
-        let (old_path, new_path) = (format!("installed/{rel}"), format!("shipped/{rel}"));
+    let unified = |rel: &str, shipped: &str, old: Option<&str>, new: &str| -> std::io::Result<String> {
+        let (old_path, new_path) = (format!("installed/{rel}"), format!("shipped/{shipped}"));
         let spec = match old {
             Some(before) => kaijutsu_diff::FileSpec {
                 old_path: &old_path,
@@ -732,7 +756,6 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
             report.protected.push(authority_status(root, rel)?);
             continue;
         }
-        let kept = is_kept(root, rel);
         let want_link = seed_link_target(path, content, &known).and_then(|t| {
             let target_rel = rc_relpath(&canonical_link_target(path, &t))?.to_string();
             Some(relative_link(rel, &target_rel))
@@ -770,10 +793,16 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
             }
         }
         if let Some((_, installed)) = blocked {
-            report.type_changes.push(RcTypeChange { path: rel.to_string(), shipped: shipped_desc, installed, kept });
+            report.type_changes.push(RcTypeChange { path: rel.to_string(), shipped: shipped_desc, installed, kept: false });
             continue;
         }
 
+        let shipped = rel;
+        let (installed, kept) = installed_slot(root, path, shipped)?;
+        let rel = installed.as_str();
+        if let Some(alias) = crate::rc::script_alias(path) {
+            claimed.insert(rc_relpath(&alias).unwrap().to_string());
+        }
         let meta = if absent_parent {
             None
         } else {
@@ -789,7 +818,7 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
             } else {
                 let diff = match &want_link {
                     Some(t) => format!("symlink -> {t}\n"),
-                    None => unified(rel, None, content)?,
+                    None => unified(rel, shipped, None, content)?,
                 };
                 report.missing.push(RcDiffFile { path: rel.to_string(), diff });
             }
@@ -826,7 +855,7 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
                 match String::from_utf8(bytes) {
                     Ok(got) if got == *content => report.unchanged += 1,
                     Ok(got) => {
-                        let file = RcDiffFile { path: rel.to_string(), diff: unified(rel, Some(&got), content)? };
+                        let file = RcDiffFile { path: rel.to_string(), diff: unified(rel, shipped, Some(&got), content)? };
                         if kept { report.kept_differs.push(file) } else { report.differs.push(file) }
                     }
                     Err(_) => {
@@ -957,6 +986,51 @@ mod tests {
 
     fn read(root: &std::path::Path, rel: &str) -> Option<String> {
         std::fs::read_to_string(root.join(rel)).ok()
+    }
+
+    #[test]
+    fn rc_compat_reseed_recognizes_numeric_links_and_absent_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        ensure_rc_seed_files(root).unwrap();
+        let old = "gemini/create/S16-handoff.kai";
+        let new = "gemini/create/16-handoff.kai";
+        std::fs::rename(root.join(old), root.join(new)).unwrap();
+        assert_eq!(reseed_rc_files(root, false).unwrap().written, 0);
+        assert_eq!(diff_rc_tree(root).unwrap().unchanged, seed_files().len());
+        std::fs::remove_file(root.join(new)).unwrap();
+        std::fs::write(root.join(format!("{new}.keep")), "").unwrap();
+        assert_eq!(reseed_rc_files(root, true).unwrap().written, 0);
+        let diff = diff_rc_tree(root).unwrap();
+        assert_eq!(diff.absent_kept, [old]);
+        assert!(diff.local_only.is_empty());
+    }
+
+    #[test]
+    fn rc_compat_reseed_preserves_live_spelling_and_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old = "gemini/create/S00-stance.kai";
+        let new = "gemini/create/00-stance.kai";
+        std::fs::create_dir_all(root.join("gemini/create")).unwrap();
+        std::fs::write(root.join(new), "echo local").unwrap();
+        let report = reseed_rc_files(root, false).unwrap();
+        assert!(!root.join(old).exists());
+        assert!(report.diverged.iter().any(|p| p == new));
+        assert_eq!(read(root, new).as_deref(), Some("echo local"));
+        let diff = diff_rc_tree(root).unwrap();
+        assert!(diff.missing.is_empty() && diff.local_only.is_empty());
+        assert!(diff.differs.iter().any(|f| f.path == new));
+        std::fs::write(root.join(format!("{old}.keep")), "").unwrap();
+        reseed_rc_files(root, true).unwrap();
+        assert_eq!(read(root, new).as_deref(), Some("echo local"));
+        std::fs::remove_file(root.join(format!("{old}.keep"))).unwrap();
+        reseed_rc_files(root, true).unwrap();
+        assert!(!root.join(old).exists());
+        assert_eq!(read(root, new).as_deref(), seed_body(&format!("{RC_VFS_ROOT}/{old}")));
+        std::fs::write(root.join(old), "echo duplicate").unwrap();
+        assert!(reseed_rc_files(root, true).is_err());
+        assert_eq!(read(root, old).as_deref(), Some("echo duplicate"));
     }
 
     /// An rc directory's `rc.toml` is a seed like its scripts, so a fresh
