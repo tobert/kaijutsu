@@ -290,40 +290,62 @@ The column list follows `BlockHeader` and `BlockSnapshot`
   Callers that treat "in the store" as "exists" have to be split into
   "exists" and "is loaded".
 
-### 3. Streaming text commits, then publishes
+### 3. Streaming text is read, not pushed
 
-Deltas for a streaming block collect in a pending buffer. A flush writes one
-`block_chunks` row per pending block, bumps each touched document's version,
-commits, and only then makes the text visible and publishes the event with
-the committed version.
+Amy, 2026-12-21: inference writes to storage asynchronously and clients
+read back at a rate they choose. Text needs no notification.
 
-A flush happens:
+**Kernel side.** A streamed delta appends to the block's `String` in memory
+and returns. A background flusher appends pending text to `block_chunks` on
+its own schedule and at the block's terminal status. A delta does not bump
+the document version and commits nothing by itself.
 
-- at once for a block's first delta, so first paint does not wait;
-- then no later than 50 ms after the oldest pending delta. The wait is a
-  fixed maximum from that delta, not a debounce that new deltas extend;
-- when one block's pending text passes 64 KiB;
-- before any other mutation of the same document, in that mutation's
-  transaction, so text precedes the tool call, finish or cancel that
-  follows it;
-- at shutdown.
+**Client side.** A client holds, for each block it shows, the number of
+characters it has. It asks:
 
-A block that ends with many chunks has them merged in the transaction that
-makes it terminal.
+```
+readText(context, [(block, have)], waitMs) ->
+    [(block, text from `have`, len, status, rate, lastDeltaAgeMs)], nextPollMs
+```
 
-**What this changes for a listener.** Streamed text reaches clients in
-batches up to one interval old, not delta by delta. In exchange a read at
-version V never contains text beyond V, and version is durable with no
-special case. A kill loses at most one interval of a turn the restart has
-already cancelled.
+- `text` is everything past `have`. A block whose text was replaced, or
+  that is now shorter than `have`, comes back whole with a `replaced` mark.
+- `rate` is the kernel's running estimate of characters per second for that
+  block, and `lastDeltaAgeMs` how long since it last grew. These are the
+  residual the client tunes against.
+- `nextPollMs` is the kernel's suggestion, derived from the same numbers:
+  short while text is arriving, long when the context is idle. The client
+  may poll sooner for its own reasons, such as active input.
+- `waitMs`, when not zero, lets the call wait until any listed block grows
+  or changes. A client that prefers one outstanding call to a timer uses
+  that; the reply is the same.
 
-Measure before and after, under concurrent turns and including time spent
-waiting for the database: p95 time to first paint, and p95 gap between
-paints.
+**What the change feed still carries.** Structural events only: a block
+inserted, a status change, exclusion, a move, a replaced text. They are
+low-rate, each commits in a transaction and bumps the version. A new
+`running` block is the cue for an idle client to start reading quickly, so
+a backed-off poll does not delay the first paint of a new turn.
+`textAppended` leaves the wire.
 
-This changes when streamed text becomes visible. AGENTS.md asks that
-changes to single-sequencer text semantics be discussed first; this is that
-discussion.
+**Consequences.**
+
+- Version is durable by construction: only transactional changes move it.
+- A burst of text cannot overflow a subscription. There is nothing queued
+  per delta.
+- A client can see text that has not reached disk. After a kill a block may
+  come back shorter than a client held; the restart has cancelled that turn,
+  and the `replaced` mark tells the client to take the shorter text. This is
+  a stated exception to "commit, then publish", limited to the tail of a
+  streaming block.
+- vi buffers can be read the same way.
+
+**The alternative not taken:** commit each batch, then publish its text on
+the feed at the committed version. It keeps push delivery and costs a
+visibility delay, an ordering rule between flush and publish, and a version
+bump per batch.
+
+Measure before and after, under concurrent turns: p95 time to first paint,
+p95 gap between paints, and reads per second per client.
 
 ### 4. What is left of the journal
 
@@ -365,7 +387,7 @@ jump between two reports is logged at warn.
   as a `String` in memory, same events on the wire. Chunking is an at-rest
   encoding.
 - One sequencer still orders every mutation.
-- Streamed text becomes visible at a flush, not at each delta.
+- Streamed text is read by offset. The feed carries structure, not text.
 
 ## Build order
 
@@ -384,9 +406,8 @@ Each step ships and is verified alone.
    A check at load compares rows with the replayed document, including
    order, and fails loudly on a difference. Run on zorak for some days.
 5. **Load from rows.** The journal is still written, as the rollback.
-   Before readers flip, a test proves a read never returns staged text,
-   whether or not batching has shipped yet.
-6. **Streaming flush**, commit before publish.
+6. **Text by read.** Add `readText`; clients move to it; the flusher
+   replaces the per-delta transaction; `textAppended` leaves the wire.
 7. **Fork and rotation in one transaction.**
 8. **Boot reads metadata only.** Apart from step 7, so a regression in
    either is attributable.
@@ -415,7 +436,7 @@ Where they differed, and what this note took:
 | Question | Lead | Second | Taken |
 |---|---|---|---|
 | Block text | one column, rewritten at each flush | append-only chunks | chunks |
-| Streaming and version | publish each delta, flush on a timer, version may trail | commit, then publish | commit, then publish |
+| Streaming and version | publish each delta, flush on a timer, version may trail | commit, then publish | neither: clients read text by offset (Amy) |
 | Fields only some kinds use | one encoded `detail` column | columns and a payload table | columns |
 | Dirty text | a column on `dirty_file_buffers` | base text plus a bounded op log | op log, with the simple form as a first cut |
 | A second database file | none | `buffers.db` | `buffers.db` |
@@ -432,10 +453,12 @@ The second design's citations were spot-checked, not all re-read.
   with equal keys, a tombstone holding a principal's highest seq, several
   principals with gaps, a draft, every optional field set. The dual-write
   comparison in step 4 is the guard on real data.
-- **Visibility and version.** A read at V that contains unflushed text makes
-  a client append it twice. Test with a held flusher, with a randomised
-  producer against the real client mirror, and with a client that
-  disconnects after a commit and before its publish, then reconnects at V.
+- **Text read by offset.** A client must never show text twice or keep text
+  the kernel no longer has. Test with a randomised producer against the
+  real client, a text replacement mid-stream, and a kill that leaves the
+  block shorter than the client's offset.
+- **Idle wake.** A backed-off client must still paint a new turn promptly.
+  Test that a structural event resets the poll.
 - **Dirty buffers across a crash.** `buffers.db` is the only copy of an
   unsaved edit. Kill at each point; assert the text, the refusal when disk
   moved, and no phantom swap after a save.
@@ -445,10 +468,8 @@ The second design's citations were spot-checked, not all re-read.
 
 ## Open questions
 
-1. Is a batch of streamed text, at most 50 ms old, acceptable in the app
-   and TUI?
-   The alternative is publishing each delta and reserving version ahead of
-   the flush.
+1. Poll timing: how the kernel derives `nextPollMs`, and how far an idle
+   client backs off.
 2. Read events: hash every file a bulk walk reads, or record size and
    generation and hash on first use?
 3. Telemetry delivery: best effort, or a local spool that survives a
