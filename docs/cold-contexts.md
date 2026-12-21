@@ -79,6 +79,37 @@ Two options, not exclusive:
 The second one changes what a conversation is across a wake, so it needs the
 same care as any change to hydration (`docs/contexts.md`).
 
+## First measurements (2026-12-21)
+
+Astra checked eleven of her own idle gaps of about two hours (7069 to 7194 s
+from the end of one turn to the start of the next). Ten of the wakes made a
+single model call. Nine of those read over 98 percent of their input from
+cache. One read nothing from cache, on 175,414 input tokens.
+
+So a two-hour gap is not reliably cold on that backend, and one miss in ten
+is not a fixed lifetime either. What follows from it:
+
+- **Measure before suppressing.** Record, for the first call of every turn,
+  the cache-read and cache-write counts and what kind of trigger started the
+  turn. Per-turn totals hide a first-call miss behind later warm calls.
+- **The clock is the last successful provider usage**, with a margin set per
+  backend. A backend with no measured lifetime is "unknown", not cold.
+- **Gate idle pings only.** A drive and the kernel's reviewer wake are
+  deliberate and stay as they are.
+- **A wake request needs structure before the rule can ship.** Banto has no
+  general authority to drive another character, and a board topic's prose
+  cannot grant one. A request has to be bound to its requester, and the
+  wake has to report what happened to it: a ping that was only recorded must
+  not resolve the request.
+- **No automatic rotation on wake yet.** Hydration sends the whole eligible
+  history, and nothing shows which part of the prefix a late turn uses.
+  Compare an opt-in handoff-plus-tail fork on synthetic cases first: whole
+  tool pairs, unfinished and cancelled work, media, no private drift, no
+  duplicated correspondence or cursors. Check self-attribution too: a
+  filtered fork may leave `source_context` naming the predecessor, which
+  hydration would then present as a drive from another context. Reproduce
+  that before changing anything.
+
 ## Questions for research
 
 1. What cache lifetimes do our backends really give us, per provider and per
