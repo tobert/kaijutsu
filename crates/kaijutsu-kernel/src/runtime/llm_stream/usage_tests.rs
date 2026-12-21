@@ -589,6 +589,7 @@ async fn turn_span_records_usage_once_with_the_final_call() {
     }
     #[derive(Default)]
     struct SpanSeen {
+        name: &'static str,
         thread: Option<ThreadId>,
         fields: HashMap<String, Seen>,
     }
@@ -614,17 +615,19 @@ async fn turn_span_records_usage_once_with_the_final_call() {
     }
     impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for RecordCounter {
         fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: Context<'_, S>) {
-            if attrs.metadata().name() != "llm.turn" {
+            let name = attrs.metadata().name();
+            if name != "llm.turn" && name != "llm.call" {
                 return;
             }
             let mut spans = self.0.lock().unwrap();
             let seen = spans.entry(id.into_u64()).or_default();
+            seen.name = name;
             seen.thread = Some(std::thread::current().id());
             attrs.record(&mut Count(&mut seen.fields));
         }
         fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
             let span = ctx.span(id).expect("a recorded span exists");
-            if span.name() != "llm.turn" {
+            if span.name() != "llm.turn" && span.name() != "llm.call" {
                 return;
             }
             let mut spans = self.0.lock().unwrap();
@@ -683,7 +686,10 @@ async fn turn_span_records_usage_once_with_the_final_call() {
         .await;
 
     let spans = counter.0.lock().unwrap();
-    let mine: Vec<&SpanSeen> = spans.values().filter(|s| s.thread == Some(here)).collect();
+    let mine: Vec<&SpanSeen> = spans
+        .values()
+        .filter(|s| s.thread == Some(here) && s.name == "llm.turn")
+        .collect();
     assert_eq!(
         mine.len(),
         1,
@@ -727,4 +733,44 @@ async fn turn_span_records_usage_once_with_the_final_call() {
     assert_eq!(seen["llm.usage.output_tokens"].last, Some(30));
     assert_eq!(seen["llm.stream_cuts"].count, 1, "one cut, recorded once at turn exit");
     assert_eq!(seen["llm.stream_cuts"].last, Some(1));
+
+    // Per-step `llm.call` child spans record each finished call's own usage
+    // without losing intermediate tool-loop steps when the turn ends.
+    let mut call_inputs: Vec<u64> = spans
+        .values()
+        .filter(|s| s.thread == Some(here) && s.name == "llm.call")
+        .filter_map(|s| s.fields.get("llm.usage.input_tokens").and_then(|f| f.last))
+        .collect();
+    call_inputs.sort_unstable();
+    assert_eq!(call_inputs, vec![100, 150], "both completed calls recorded individually");
+}
+
+#[test]
+fn total_prompt_tokens_normalizes_claude_cache_without_double_counting_others() {
+    use crate::llm::{ClaudeUsageExtra, OpenAiCompatUsageExtra, UsageExtra};
+
+    let claude_extra = Some(UsageExtra::Claude(ClaudeUsageExtra {
+        cache_read_input_tokens: 900,
+        cache_creation_input_tokens: 50,
+        ..Default::default()
+    }));
+    let claude_raw = super::raw_usage(Some(50), Some(20), &claude_extra);
+    assert_eq!(claude_raw.input, 50, "turns table keeps uncached input for pricing");
+    assert_eq!(
+        super::total_prompt_tokens(&claude_raw, &claude_extra),
+        1_000,
+        "telemetry normalizes Claude total prompt to miss + cache_read + cache_write"
+    );
+
+    let oai_extra = Some(UsageExtra::OpenAiCompat(OpenAiCompatUsageExtra {
+        prompt_cache_hit_tokens: 900,
+        prompt_cache_miss_tokens: 100,
+        ..Default::default()
+    }));
+    let oai_raw = super::raw_usage(Some(1_000), Some(20), &oai_extra);
+    assert_eq!(
+        super::total_prompt_tokens(&oai_raw, &oai_extra),
+        1_000,
+        "OpenAI/DeepSeek input already includes cache hits"
+    );
 }

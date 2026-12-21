@@ -1664,6 +1664,22 @@ impl Drop for TurnUsageOnSpan {
     }
 }
 
+/// Total prompt size (including cache hits and writes across every provider)
+/// for OTel metrics, spans, and context-usage gauges.
+///
+/// Anthropic excludes `cache_read_input_tokens` and `cache_creation_input_tokens`
+/// from `input_tokens`; OpenAI-compatible, DeepSeek, Gemini, and Council
+/// already include cached tokens inside `input_tokens`. SQLite's `turns` rows
+/// deliberately store `raw.input` untouched so `pricing.rs`'s `InputStyle`
+/// never double-bills.
+pub(crate) fn total_prompt_tokens(
+    raw: &crate::RawUsage,
+    extra: &Option<crate::llm::UsageExtra>,
+) -> u64 {
+    let is_claude = matches!(extra, Some(crate::llm::UsageExtra::Claude(_)));
+    raw.input + if is_claude { raw.cache_read + raw.cache_write } else { 0 }
+}
+
 /// Adds one provider call's spend to the turn's `turns` row (`turn_id`; `None`
 /// for a call no row records) and to the meter, and returns its raw counts.
 /// The row sums every call's raw counts: each call is spend. A call that
@@ -1694,13 +1710,15 @@ pub(crate) fn record_turn_spend(
     }
     // The global meter (no-op until OTel is enabled). Both the completed and
     // cancelled paths spend tokens, so record before branching.
-    // cache_creation maps from the provider extra (Anthropic cache writes);
-    // reasoning rides as its own gen_ai.token.type.
+    // `input` is normalized to total prompt tokens across all providers so
+    // `cache_read / input` and `gen_ai.client.prompt_cache.hit_ratio` compare
+    // apples-to-apples between Claude and OpenAI/Gemini/DeepSeek/Council.
+    let total_input = total_prompt_tokens(&raw, extra);
     kaijutsu_telemetry::record_llm_usage(
         provider_name,
         model_name,
         kaijutsu_telemetry::TokenCounts {
-            input: input_tokens.unwrap_or(0),
+            input: total_input,
             output: output_tokens.unwrap_or(0),
             cache_read: raw.cache_read,
             cache_creation: raw.cache_write,
@@ -1734,6 +1752,7 @@ fn record_call_usage(
     model_name: &str,
     cache_breakpoints: &[crate::llm::stream::CacheTarget],
     usage_on_span: &mut TurnUsageOnSpan,
+    call_span: &tracing::Span,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     extra: &Option<crate::llm::UsageExtra>,
@@ -1746,12 +1765,25 @@ fn record_call_usage(
             input_tokens, output_tokens, extra,
         ).map_err(|error| StreamFailure::TurnRecord(error.to_string()))?;
         let (cache_read, cache_write, reasoning) = (raw.cache_read, raw.cache_write, raw.reasoning);
+        let total_input_tokens = total_prompt_tokens(&raw, extra);
+        let out_tokens = output_tokens.unwrap_or(0);
+
+        // Record per-call usage once on this step's `llm.call` child span so
+        // intermediate tool-loop cache hits/misses are observable individually.
+        call_span.record("llm.usage.input_tokens", total_input_tokens);
+        call_span.record("llm.usage.output_tokens", out_tokens);
+        call_span.record("llm.usage.cache_read_tokens", cache_read);
+        call_span.record("llm.usage.cache_write_tokens", cache_write);
+        call_span.record("llm.usage.reasoning_tokens", reasoning);
+        if let Some(reason) = stop_reason {
+            call_span.record("llm.response.stop_reason", reason.as_str());
+        }
 
         // The turn span gets this call's usage at turn exit, once
         // (`TurnUsageOnSpan`); a later call replaces it.
         usage_on_span.last = Some(TurnUsage {
-            input_tokens: input_tokens.unwrap_or(0),
-            output_tokens: output_tokens.unwrap_or(0),
+            input_tokens: total_input_tokens,
+            output_tokens: out_tokens,
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             reasoning_tokens: reasoning,
@@ -1771,8 +1803,6 @@ fn record_call_usage(
             );
         } else {
             let is_claude = matches!(extra, Some(UsageExtra::Claude(_)));
-            let total_input_tokens = input_tokens.unwrap_or(0)
-                + if is_claude { cache_read + cache_write } else { 0 };
             // Only Claude turns `cache_breakpoints` into wire `cache_control`.
             let cache_ttl_secs = if is_claude {
                 longest_cache_ttl_secs(cache_breakpoints)
@@ -1784,7 +1814,7 @@ fn record_call_usage(
                 provider: provider_name.to_string(),
                 model: model_name.to_string(),
                 input_tokens: total_input_tokens as i64,
-                output_tokens: output_tokens.unwrap_or(0) as i64,
+                output_tokens: out_tokens as i64,
                 cache_read_tokens: cache_read as i64,
                 cache_write_tokens: cache_write as i64,
                 reasoning_tokens: reasoning as i64,
@@ -1903,6 +1933,9 @@ async fn process_llm_stream(
 ) {
     let turn_id = turn_lease.id();
     let records_turn = provenance.is_some();
+    if !assist {
+        crate::runtime::summarizer::spawn_user_prompt_gloss(&kernel, context_id, after_block_id);
+    }
     let panic_anchor = after_block_id;
     // The mailbox lock keeps conversation exclusion through terminal publication.
     // The lease releases liveness first so observers see that this turn ended.
@@ -2410,6 +2443,19 @@ async fn run_llm_stream(
         // one attempt. A mid-stream error is sent again only when the
         // provider marked it transient and the attempt wrote no block; see
         // the `StreamEvent::Error` arm below.
+        let call_span = tracing::info_span!(
+            "llm.call",
+            step = iteration,
+            llm.provider = provider.name(),
+            llm.model = %model_name,
+            llm.usage.input_tokens = tracing::field::Empty,
+            llm.usage.output_tokens = tracing::field::Empty,
+            llm.usage.cache_read_tokens = tracing::field::Empty,
+            llm.usage.cache_write_tokens = tracing::field::Empty,
+            llm.usage.reasoning_tokens = tracing::field::Empty,
+            llm.response.stop_reason = tracing::field::Empty,
+        );
+
         let mut stream = {
             let mut attempt = 0u32;
             loop {
@@ -2432,9 +2478,12 @@ async fn run_llm_stream(
                             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
                             break 'agentic;
                         }
-                        result = provider.stream(
-                            build_opts.clone().with_trace(request_trace.at_step(iteration).at_attempt(step_attempt)),
-                            messages.clone(),
+                        result = tracing::Instrument::instrument(
+                            provider.stream(
+                                build_opts.clone().with_trace(request_trace.at_step(iteration).at_attempt(step_attempt)),
+                                messages.clone(),
+                            ),
+                            call_span.clone(),
                         ) => result,
                     },
                     Err(error) => Err(LlmError::InvalidRequest(format!(
@@ -2743,6 +2792,7 @@ async fn run_llm_stream(
                     if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
                         documents.set_signature(context_id, &call, Some(sig.to_string()))?;
                     }
+                    crate::runtime::summarizer::spawn_tool_call_gloss(&kernel, context_id, call, &name, &input);
                     turn_lease.track_block(call);
                     last_block_id = call;
                     assistant_content.push(ContentBlock::ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), signature });
@@ -2797,6 +2847,7 @@ async fn run_llm_stream(
                         &model_name,
                         &build_opts.cache_breakpoints,
                         &mut usage_on_span,
+                        &call_span,
                         input_tokens,
                         output_tokens,
                         &extra,
@@ -2874,6 +2925,7 @@ async fn run_llm_stream(
                             &model_name,
                             &build_opts.cache_breakpoints,
                             &mut usage_on_span,
+                            &call_span,
                             spent.input_tokens,
                             spent.output_tokens,
                             &spent.extra,

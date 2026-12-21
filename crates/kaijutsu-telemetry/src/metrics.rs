@@ -20,8 +20,12 @@ use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
 /// LLM token-usage and operation-count instruments.
 pub struct LlmMetrics {
     /// `gen_ai.client.token.usage` — tokens per operation, split by
-    /// `gen_ai.token.type` (input / output / cache_read / cache_creation).
+    /// `gen_ai.token.type` (input / output / cache_read / cache_creation / reasoning).
     token_usage: Histogram<u64>,
+    /// `gen_ai.client.prompt_cache.hit_ratio` — fraction (`0.0..=1.0`) of total
+    /// prompt tokens satisfied from prompt cache per operation (recorded even
+    /// when `cache_read == 0`, whenever `input > 0`).
+    cache_hit_ratio: Histogram<f64>,
     /// `gen_ai.client.operation.count` — completed LLM operations.
     operation_count: Counter<u64>,
 }
@@ -35,6 +39,11 @@ impl LlmMetrics {
             .with_unit("{token}")
             .with_description("Tokens used in an LLM operation, by token type")
             .build();
+        let cache_hit_ratio = meter
+            .f64_histogram("gen_ai.client.prompt_cache.hit_ratio")
+            .with_unit("1")
+            .with_description("Fraction of total prompt tokens satisfied from prompt cache (0.0..=1.0)")
+            .build();
         let operation_count = meter
             .u64_counter("gen_ai.client.operation.count")
             .with_unit("{operation}")
@@ -42,23 +51,28 @@ impl LlmMetrics {
             .build();
         Self {
             token_usage,
+            cache_hit_ratio,
             operation_count,
         }
     }
 
     /// Record one completed LLM operation and its token usage.
     ///
-    /// Token types are recorded as separate measurements keyed by
-    /// `gen_ai.token.type`; zero-valued types are skipped to avoid empty
-    /// time series. `cache_read` / `cache_creation` carry the provider-specific
-    /// (e.g. Anthropic) cache accounting and are reported alongside `input`,
-    /// not folded into it.
+    /// `tokens.input` is the normalized total prompt size (cache hits and
+    /// writes included across providers). Token types are recorded as separate
+    /// measurements keyed by `gen_ai.token.type`; zero-valued types are skipped
+    /// to avoid empty time series, while `gen_ai.client.prompt_cache.hit_ratio`
+    /// records every prompt (`tokens.input > 0`) including `0.0` cold misses.
     pub fn record(&self, provider: &str, model: &str, tokens: TokenCounts) {
         let op_attrs = [
             KeyValue::new("gen_ai.system", provider.to_owned()),
             KeyValue::new("gen_ai.request.model", model.to_owned()),
         ];
         self.operation_count.add(1, &op_attrs);
+        if tokens.input > 0 {
+            let ratio = (tokens.cache_read as f64 / tokens.input as f64).clamp(0.0, 1.0);
+            self.cache_hit_ratio.record(ratio, &op_attrs);
+        }
 
         for (kind, n) in [
             ("input", tokens.input),
@@ -587,6 +601,26 @@ mod tests {
         assert_eq!(token_sum(&rm, "cache_read"), 20, "cache_read tokens");
         assert_eq!(token_sum(&rm, "cache_creation"), 10, "cache_creation tokens");
         assert_eq!(token_sum(&rm, "reasoning"), 40, "reasoning tokens");
+
+        // Cache hit ratio records both the 20/100 hit (0.2) and the 0/200 cold miss (0.0).
+        let mut ratio_count = 0u64;
+        let mut ratio_sum = 0.0f64;
+        for r in &rm {
+            for sm in r.scope_metrics() {
+                for m in sm.metrics() {
+                    if m.name() == "gen_ai.client.prompt_cache.hit_ratio"
+                        && let AggregatedMetrics::F64(MetricData::Histogram(h)) = m.data()
+                    {
+                        for dp in h.data_points() {
+                            ratio_count += dp.count();
+                            ratio_sum += dp.sum();
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(ratio_count, 2, "cold misses with input > 0 still record a 0.0 ratio");
+        assert!((ratio_sum - 0.2).abs() < 1e-9, "got ratio_sum={ratio_sum}");
     }
 
     // BeatMetrics tests

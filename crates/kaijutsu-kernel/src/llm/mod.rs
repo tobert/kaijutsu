@@ -1020,7 +1020,7 @@ impl Provider {
     /// Start a streaming completion (validates tool pairing before dispatch).
     #[tracing::instrument(
         skip(self, opts, messages),
-        fields(llm.provider = self.name(), llm.slot_wait_ms = tracing::field::Empty)
+        fields(llm.model = %opts.model, llm.provider = self.name(), llm.slot_wait_ms = tracing::field::Empty)
     )]
     pub async fn stream(
         &self,

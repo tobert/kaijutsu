@@ -27,9 +27,14 @@ pub const AUDIO: &str = "audio";
 /// The slot role that reads video for a character.
 pub const VIDEO: &str = "video";
 
+/// The slot role that produces short UI glosses (commands, user prompts, asks)
+/// for a character (`gpt-plan/gpt-6-luna`, `nagaya/lfm3-omni`, etc.).
+pub const SUMMARIZER: &str = "summarizer";
+
 /// The roles a character's slots may hold: `distill` (a cheaper model for
-/// `kj fork --compact` and `kj drift pull|merge`), and `image` / `audio` /
-/// `video` (the models that read media for the character). The character's
+/// `kj fork --compact` and `kj drift pull|merge`), `image` / `audio` /
+/// `video` (the models that read media for the character), and `summarizer`
+/// (a small fast omni/text model for UI glosses). The character's
 /// chat model (or a guardian character's judging model) is its one model
 /// (`character_models`), not a slot.
 pub const CHARACTER_SLOT_ROLES: &[&str] = &[
@@ -37,6 +42,7 @@ pub const CHARACTER_SLOT_ROLES: &[&str] = &[
     IMAGE,
     AUDIO,
     VIDEO,
+    SUMMARIZER,
 ];
 
 /// The backend kind of a council server. A slot on such a backend names a
@@ -72,7 +78,7 @@ pub fn refuse_character_slot_role(role: &str, character: &str) -> Result<(), Str
     }
     Err(format!(
         "a character has one model; `kj character model set '{character}' '<backend>/<model>'`. \
-         A character's slots are `distill`, `image`, `audio`, and `video`, not `{role}`"
+         A character's slots are `distill`, `image`, `audio`, `video`, and `summarizer`, not `{role}`"
     ))
 }
 

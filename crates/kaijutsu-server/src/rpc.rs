@@ -3394,6 +3394,25 @@ impl kernel::Server for KernelImpl {
                     c.set_background_last_finished_status(bg_last_status);
                     c.set_background_last_exit_code(bg_last_code);
 
+                    let mut preview_set = false;
+                    if let Ok(snaps) = documents.block_snapshots(ctx.id) {
+                        if let Some(user_block) = snaps.iter().rev().find(|b| {
+                            b.role == kaijutsu_types::Role::User
+                                && b.kind == kaijutsu_types::BlockKind::Text
+                                && !b.ephemeral
+                                && b.status != kaijutsu_types::Status::Draft
+                                && b.content_type != kaijutsu_types::ContentType::Media
+                        }) {
+                            if let Some(gloss) = user_block.summary.as_deref().filter(|s| !s.is_empty()) {
+                                c.set_top_block_preview(gloss);
+                                preview_set = true;
+                            } else if let Some(tier0) = kaijutsu_present::kaish::tier0_prompt_gloss(&user_block.content, 72) {
+                                c.set_top_block_preview(&tier0);
+                                preview_set = true;
+                            }
+                        }
+                    }
+
                     if let Some(ref idx) = semantic_index
                         && let Some(synth) = idx.synthesis_cache().get_any(ctx.id)
                     {
@@ -3403,10 +3422,12 @@ impl kernel::Server for KernelImpl {
                         for (j, kw) in kw_strs.iter().enumerate() {
                             kw_list.set(j as u32, kw);
                         }
-                        if let Some(gist) = synth.gist.as_deref().filter(|g| !g.is_empty()) {
-                            c.set_top_block_preview(gist);
-                        } else if let Some((_, _, preview)) = synth.top_blocks.first() {
-                            c.set_top_block_preview(preview);
+                        if !preview_set {
+                            if let Some(gist) = synth.gist.as_deref().filter(|g| !g.is_empty()) {
+                                c.set_top_block_preview(gist);
+                            } else if let Some((_, _, preview)) = synth.top_blocks.first() {
+                                c.set_top_block_preview(preview);
+                            }
                         }
                     }
 
