@@ -150,6 +150,14 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `kj/diff.rs` cite it. Fold what they need into `docs/storage.md` when the
   text-by-read change lands, and fix the citations.
 
+- **Block rows, before they become what loads.** A rebuild that fails at
+  load is logged and the rows stay stale, so the next mutation of that
+  document fails on a missing row and poisons it; `apply_block_rows` could
+  rewrite the document's rows in the same transaction when `rows_written`
+  is 0 or the row write fails. A `block_payloads` row with no `blocks` row is
+  not seen by the comparison. The cutover waits on `block_row_divergences`
+  staying empty on a deployed kernel; see `docs/storage.md`, "Build order".
+
 - **A failed marker clear after a successful save is reported as a failed
   write.** `settle_clean` returns the error, and `mount_backend` and the file
   tools then call `roll_back_failed_write`, which restores the old text in
