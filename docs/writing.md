@@ -190,4 +190,4 @@ collision appears in real prose, not in advance.
 | fail loudly | verb phrase | Report errors explicitly and immediately rather than continuing on a wrong assumption, silently dropping invalid filters, or corrupting state. |
 | headless kernel | noun | A kernel started with `--headless` (`KernelMode::Headless`), enabling harness behavior such as nudging for `done` after a text-only reply. Not a turn property. |
 | autonomous turn | noun | A turn no person directly submitted (`TurnOrigin::Autonomous`): `kj drive`, `kj fork --prompt`, or a `tick` / `drift` wake. Not "headless turn". |
-| rc directory | noun | The directory `/config/rc/<rc_dir>/` whose `<verb>/SXX-*.kai` scripts run on a character's contexts (`characters.rc_dir`). A context has no type; say "rc directory" or "performer" rather than "context type" (`docs/rc.md`). |
+| rc directory | noun | The directory `/config/rc/<rc_dir>/` whose `<verb>/[S]XX-*.kai` scripts (optional `S`) run on a character's contexts (`characters.rc_dir`). A context has no type; say "rc directory" or "performer" rather than "context type" (`docs/rc.md`). |

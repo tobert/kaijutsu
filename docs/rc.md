@@ -87,8 +87,19 @@ character.
   symlinks so a single edit in `lib/` reaches every character that shares it.
 
 ### Lifecycle verbs and execution order
-The kernel runs `/config/rc/<rc_dir>/<verb>/SXX-name.kai` in lexical order
-(`S00` through `S99`) on these lifecycle events:
+The kernel runs scripts in `/config/rc/<rc_dir>/<verb>/`. A filename starts
+with an optional `S` and one to three digits, followed by `-name.kai`.
+The kernel sorts filenames lexically after stripping only the leading `S`:
+`S00-first.kai`, `100-middle.kai`, `S20-last.kai`. Padding matters.
+
+`S10-bind.kai` and `10-bind.kai` occupy the same slot. If both exist, the
+kernel rejects the verb before running any script. Use `kj rc show` and
+`kj rc rm` with the exact paths to inspect and remove the unwanted copy.
+Reseeding keeps the installed spelling; it does not rename shipped files.
+Shared library paths and Markdown companions are literal. If a script derives
+its companion name from `$0`, check that the matching `.md` file exists.
+
+Lifecycle events:
 
 | Verb | When it runs | Typical work |
 |---|---|---|
@@ -138,7 +149,7 @@ newest create run failed reports it in `.data.create_lifecycle`; read the
 run with `kj ledger runs '<run-id>'`.
 
 ### `.kai` scripts vs. `.md` companion data
-- Only `SXX-name.kai` files are executed. Before running a verb, the kernel
+- Only matching `.kai` files execute. Before running a verb, the kernel
   snapshots the `.kai` programs and records a durable run in `rc_runs` and
   `rc_script_runs`.
 - `.md` files are data, never executed directly. Stance and primer scripts read

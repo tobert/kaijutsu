@@ -6,7 +6,7 @@
 /// siblings).
 pub const CONFIG_NAMESPACE_ROOT: &str = "/config";
 
-/// Root of the rc lifecycle-script tree (`/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`).
+/// Root of the rc lifecycle-script tree (`/config/rc/<rc_dir>/<verb>/[S]XX-name.{kai,md}`).
 pub const RC_ROOT: &str = "/config/rc";
 
 /// Default rc directory for a root character (`docs/character.md`).
@@ -71,7 +71,7 @@ pub fn rc_dir(dir: &str, verb: &str) -> String {
 }
 
 /// One rc script's canonical path: `/config/rc/<dir>/<verb>/<name>`.
-/// `name` is the full filename (`SXX-name.{kai,md}`).
+/// `name` is the full filename (`[S]XX-name.{kai,md}`).
 pub fn rc_script_path(dir: &str, verb: &str, name: &str) -> String {
     format!("{}/{name}", rc_dir(dir, verb))
 }

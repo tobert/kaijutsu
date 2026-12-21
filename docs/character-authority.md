@@ -232,7 +232,7 @@ Three callers keep writing:
   installed (`ShellPolicy::Rc`).
 - **The kernel.** Seeding writes every tree. `kj rc add` and `kj rc rm` write
   for a caller who holds `house`, past the character's reach, but only at a
-  canonical script path (`/config/rc/<dir>/<verb>/SXX-name.{kai,md}`): never
+  canonical script path (`/config/rc/<dir>/<verb>/[S]XX-name.{kai,md}`, optional `S`): never
   another tree, a stray file or a grant file. These are the sanctioned route
   for rc scripts. `kj config reset` meets the caller's reach like a file
   write: a person resets, a character needs a grant.
