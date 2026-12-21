@@ -304,12 +304,20 @@ the document version and commits nothing by itself.
 characters it has. It asks:
 
 ```
-readText(context, [(block, have)], waitMs) ->
-    [(block, text from `have`, len, status, rate, lastDeltaAgeMs)], nextPollMs
+readText(context, [(block, gen, have)], waitMs) ->
+    [(block, gen, text from `have`, len, status, rate, lastDeltaAgeMs)], nextPollMs
 ```
 
-- `text` is everything past `have`. A block whose text was replaced, or
-  that is now shorter than `have`, comes back whole with a `replaced` mark.
+- `gen` is an opaque text generation for the block. It changes whenever the
+  text is replaced, and whenever an in-memory tail was lost, as after a
+  kill. An offset alone cannot tell a replacement of the same or greater
+  length from growth, so the cursor is the pair.
+- `text` is everything past `have` when `gen` matches. When it does not,
+  the block comes back whole under its new `gen`. A client drops a reply
+  whose `gen` is older than the one it holds.
+- `have` and `len` count Unicode scalar values, the unit `TextEdit` uses.
+  Every client counts the same way; emoji and combining marks are in the
+  tests.
 - `rate` is the kernel's running estimate of characters per second for that
   block, and `lastDeltaAgeMs` how long since it last grew. These are the
   residual the client tunes against.
@@ -324,7 +332,10 @@ readText(context, [(block, have)], waitMs) ->
 inserted, a status change, exclusion, a move, a replaced text. They are
 low-rate, each commits in a transaction and bumps the version. A new
 `running` block is the cue for an idle client to start reading quickly, so
-a backed-off poll does not delay the first paint of a new turn.
+a backed-off poll does not delay the first paint of a new turn. A
+terminal status is the cue to read once more, so the final suffix is not
+left behind by a client that was waiting. On reconnect a client reads every
+block that is still running; it does not wait for an event.
 `textAppended` leaves the wire.
 
 **Consequences.**
@@ -334,7 +345,7 @@ a backed-off poll does not delay the first paint of a new turn.
   per delta.
 - A client can see text that has not reached disk. After a kill a block may
   come back shorter than a client held; the restart has cancelled that turn,
-  and the `replaced` mark tells the client to take the shorter text. This is
+  and the new `gen` tells the client to take the shorter text. This is
   a stated exception to "commit, then publish", limited to the tail of a
   streaming block.
 - vi buffers can be read the same way.
@@ -455,7 +466,8 @@ The second design's citations were spot-checked, not all re-read.
   comparison in step 4 is the guard on real data.
 - **Text read by offset.** A client must never show text twice or keep text
   the kernel no longer has. Test with a randomised producer against the
-  real client, a text replacement mid-stream, and a kill that leaves the
+  real client, a replacement mid-stream of the same and of greater length,
+  a stale reply arriving after a newer one, and a kill that leaves the
   block shorter than the client's offset.
 - **Idle wake.** A backed-off client must still paint a new turn promptly.
   Test that a structural event resets the poll.
