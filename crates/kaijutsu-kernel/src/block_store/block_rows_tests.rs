@@ -403,74 +403,82 @@ fn a_document_with_no_rows_gets_them_at_load_and_a_second_load_changes_nothing()
     rig.assert_rows_equal_memory(&again, ctx);
 }
 
-fn assert_refused(error: BlockStoreError, ctx: ContextId, field: &str, secret: &str) {
-    let message = error.to_string();
-    assert!(matches!(error, BlockStoreError::RowsDiverged { context, .. } if context == ctx), "{message}");
-    assert!(message.contains(&ctx.to_string()), "names the document: {message}");
-    assert!(message.contains(field), "names the field {field}: {message}");
-    assert!(!message.contains(secret), "never shows block text: {message}");
+/// Tamper with rows, load, and check that the journal won: the document
+/// loads equal to what was journaled, one divergence is recorded naming
+/// `field` (and the block, when given), and the rows are rebuilt to match.
+fn assert_tamper_recovered(
+    tamper: impl Fn(&dyn Fn(BlockId) -> String, ContextId, BlockId, BlockId) -> String,
+    field: &str, names_block: Option<usize>, lazy: bool,
+) {
+    const SECRET: &str = "SECRET-BODY-4242";
+    let rig = rig();
+    let ctx = rig.conversation();
+    let a = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, SECRET, Status::Done, ContentType::Plain)
+        .unwrap();
+    let b = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "second", Status::Done, ContentType::Plain)
+        .unwrap();
+    let journaled = rig.store.block_snapshots(ctx).unwrap();
+    let pk = |id: BlockId| format!(
+        "document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        ctx.to_hex(), id.principal_id.to_hex(), id.seq);
+    rig.exec(&tamper(&pk, ctx, a, b));
+
+    let store = if lazy {
+        let store = rig.store_for_lazy_load();
+        store.load_one_from_db(ctx).unwrap();
+        store
+    } else {
+        rig.reopen()
+    };
+    assert_eq!(store.block_snapshots(ctx).unwrap(), journaled, "{field}: the document is the journal's");
+    let recorded = rig.db.lock().block_row_divergences(5).unwrap();
+    assert_eq!(recorded.count, 1, "{field}: one divergence recorded");
+    let row = &recorded.newest[0];
+    assert_eq!(row.field, field, "{field}: recorded field ({})", row.detail);
+    assert_eq!(row.document, ctx);
+    assert_eq!(row.block, names_block.map(|n| [a, b][n]), "{field}: recorded block");
+    assert!(!row.detail.contains(SECRET), "{field}: never shows block text: {}", row.detail);
+    rig.assert_rows_equal_memory(&store, ctx);
+
+    let again = rig.reopen();
+    assert_eq!(again.block_snapshots(ctx).unwrap(), journaled);
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 1, "{field}: the rebuilt rows load clean");
 }
 
 #[test]
-fn a_row_that_differs_from_the_replay_refuses_the_document_naming_block_and_field() {
-    const SECRET: &str = "SECRET-BODY-4242";
-    let build = || {
-        let rig = rig();
-        let ctx = rig.conversation();
-        let a = rig.store
-            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, SECRET, Status::Done, ContentType::Plain)
-            .unwrap();
-        let b = rig.store
-            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "second", Status::Done, ContentType::Plain)
-            .unwrap();
-        (rig, ctx, a, b)
-    };
-    let pk = |ctx: ContextId, id: BlockId| format!(
-        "document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
-        ctx.to_hex(), id.principal_id.to_hex(), id.seq);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("UPDATE blocks SET status = 'error' WHERE {}", pk(ctx, a)));
-    let error = rig.reopen_result().unwrap_err();
-    assert_refused(error, ctx, "status", SECRET);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(ctx, a)));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "order", SECRET);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(ctx, a)));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "char_len", SECRET);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat(SECRET.len()), pk(ctx, a)));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "content", SECRET);
-
-    let (rig, ctx, _, b) = build();
-    rig.exec(&format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(ctx, b)));
-    let error = rig.store_for_lazy_load().load_one_from_db(ctx).unwrap_err();
-    assert_refused(error, ctx, "content", SECRET);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("DELETE FROM blocks WHERE {}", pk(ctx, a)));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "missing", SECRET);
-
-    let (rig, ctx, _, _) = build();
-    rig.exec(&format!("UPDATE documents SET version = version + 5 WHERE document_id = X'{}'", ctx.to_hex()));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "version", SECRET);
-
-    let (rig, ctx, a, _) = build();
-    rig.exec(&format!("UPDATE blocks SET deleted_at = 1 WHERE {}", pk(ctx, a)));
-    assert_refused(rig.reopen_result().unwrap_err(), ctx, "tombstone", SECRET);
+fn a_row_that_differs_from_the_replay_is_recorded_and_rebuilt_and_the_document_loads() {
+    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 'error' WHERE {}", pk(a)), "status", Some(0), false);
+    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(b)), "order_key", Some(1), false);
+    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(a)), "document_order", Some(0), false);
+    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(a)), "row_read", None, false);
+    assert_tamper_recovered(
+        |pk, _, a, _| format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat("SECRET-BODY-4242".len()), pk(a)),
+        "content", Some(0), false);
+    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamperX' WHERE {}", pk(b)), "row_read", None, true);
+    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(b)), "content", Some(1), true);
+    assert_tamper_recovered(|pk, _, a, _| format!("DELETE FROM blocks WHERE {}", pk(a)), "live_block_missing_from_rows", Some(0), false);
+    assert_tamper_recovered(
+        |_, ctx, _, _| format!("UPDATE documents SET version = version + 5 WHERE document_id = X'{}'", ctx.to_hex()),
+        "version", None, false);
+    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1 WHERE {}", pk(a)), "live_block_tombstoned_in_rows", Some(0), false);
+    assert_tamper_recovered(
+        |pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1, char_len = 0 WHERE {0}; DELETE FROM block_chunks WHERE {0}", pk(a)),
+        "live_block_tombstoned_in_rows", Some(0), false);
 }
 
 impl Rig {
-    fn reopen_result(&self) -> BlockStoreResult<()> {
-        BlockStore::with_db(self.db.clone(), self.ws, PrincipalId::system()).load_from_db()
-    }
-
     fn store_for_lazy_load(&self) -> BlockStore {
         BlockStore::with_db(self.db.clone(), self.ws, PrincipalId::system())
+    }
+
+    /// Drop a document's rows and version, as a database from before block rows holds it.
+    fn strip_rows(&self, ctx: ContextId) {
+        let doc = format!("document_id = X'{}'", ctx.to_hex());
+        self.exec(&format!(
+            "DELETE FROM block_chunks WHERE {doc}; DELETE FROM block_payloads WHERE {doc};
+             DELETE FROM blocks WHERE {doc}; UPDATE documents SET version = 0, rows_written = 0 WHERE {doc};"));
     }
 }
 
@@ -587,4 +595,147 @@ fn the_row_check_switch_is_on_unless_clearly_turned_off() {
     for off in ["0", "off", "OFF", " false ", "no"] {
         assert!(!block_row_check_enabled(Some(off)), "{off:?}");
     }
+}
+
+#[test]
+fn deleted_blocks_that_still_carry_text_backfill_as_empty_tombstones() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let doomed = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "text that outlives the delete in memory", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.delete_block(ctx, &doomed).unwrap();
+    let who = PrincipalId::new();
+    let draft = rig.store.get_or_create_draft(ctx, who).unwrap();
+    rig.store.append_text(ctx, &draft, "typed then cleared").unwrap();
+    rig.store.clear_draft(ctx, who).unwrap();
+    rig.store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
+
+    rig.strip_rows(ctx);
+    let first = rig.reopen();
+    rig.assert_rows_equal_memory(&first, ctx);
+    let tombstone_lengths: i64 = rig.sql("SELECT count(*) FROM blocks WHERE document_id = ?1 AND deleted_at IS NOT NULL AND char_len != 0", ctx);
+    assert_eq!(tombstone_lengths, 0, "a tombstone holds no characters");
+    let second = rig.reopen();
+    rig.assert_rows_equal_memory(&second, ctx);
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0);
+}
+
+#[test]
+fn a_fork_of_a_document_with_a_legacy_block_has_the_rows_the_next_start_replays() {
+    let rig = rig();
+    let (parent, _, _) = old_format_document(&rig);
+    let loaded = rig.reopen();
+    let child = ContextId::new();
+    loaded.fork_document(parent, child).unwrap();
+
+    let reopened = rig.reopen();
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "the fork's rows match the replay");
+    rig.assert_rows_equal_memory(&reopened, child);
+}
+
+#[test]
+fn a_blockless_document_is_backfilled_once() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    assert_eq!(rig.rows(ctx).live.len(), 0);
+    rig.reopen();
+    let changes = |rig: &Rig| rig.db.lock().conn_for_ledger().total_changes();
+    let before = changes(&rig);
+    let again = rig.reopen();
+    assert_eq!(changes(&rig), before, "a second load writes nothing for a blockless document");
+    rig.assert_rows_equal_memory(&again, ctx);
+}
+
+/// The plan SQLite chooses for adding a chunk, as one line per step.
+fn append_chunk_plan(rig: &Rig) -> String {
+    let db = rig.db.lock();
+    let conn = db.conn_for_ledger();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::kernel_db::APPEND_CHUNK_SQL)).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(rusqlite::params![vec![1u8; 16], vec![2u8; 16], 3i64, "x"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|step| step.unwrap())
+        .collect();
+    plan.join("\n")
+}
+
+#[test]
+fn adding_a_chunk_seeks_the_blocks_last_chunk() {
+    let plan = append_chunk_plan(&rig());
+    eprintln!("append_chunk plan:\n{plan}");
+    assert!(!plan.contains("SCAN block_chunks"), "scans the block's chunks:\n{plan}");
+    assert!(plan.contains("SEARCH block_chunks USING PRIMARY KEY (document_id=? AND principal_id=? AND seq=?)"), "seeks by the block's key:\n{plan}");
+}
+
+fn chunk_count(rig: &Rig, ctx: ContextId, block: &BlockId) -> i64 {
+    rig.db.lock().conn_for_ledger()
+        .query_row(
+            "SELECT count(*) FROM block_chunks WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3",
+            rusqlite::params![ctx.as_bytes().as_slice(), block.principal_id.as_bytes().as_slice(), block.seq as i64],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_block_that_finishes_streaming_keeps_one_chunk() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let stream = |text: &str| {
+        let id = rig.store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
+            .unwrap();
+        for n in 0..100 { rig.store.append_text(ctx, &id, &format!("{text}{n} ")).unwrap(); }
+        id
+    };
+    let finishing = stream("a");
+    let open = stream("b");
+    let short = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
+        .unwrap();
+    for _ in 0..10 { rig.store.append_text(ctx, &short, "s").unwrap(); }
+    assert_eq!(chunk_count(&rig, ctx, &finishing), 100);
+
+    rig.store.set_status(ctx, &finishing, Status::Done).unwrap();
+    rig.store.set_status(ctx, &short, Status::Done).unwrap();
+    assert_eq!(chunk_count(&rig, ctx, &finishing), 1, "merged when it finished");
+    assert_eq!(chunk_count(&rig, ctx, &short), 10, "a few chunks are left alone");
+    assert_eq!(chunk_count(&rig, ctx, &open), 100, "a running block keeps its chunks");
+    let expected: String = (0..100).map(|n| format!("a{n} ")).collect();
+    assert_eq!(rig.rows(ctx).live.iter().find(|b| b.id == finishing).unwrap().content, expected);
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+    rig.assert_rows_equal_memory(&rig.reopen(), ctx);
+}
+
+#[test]
+fn the_restart_sweep_leaves_one_chunk_in_each_block_it_closes() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let id = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
+        .unwrap();
+    for _ in 0..40 { rig.store.append_text(ctx, &id, "w").unwrap(); }
+    assert_eq!(rig.store.abandon_open_blocks(ctx, "writer departed").unwrap(), 1);
+    assert_eq!(chunk_count(&rig, ctx, &id), 1);
+    rig.assert_rows_equal_memory(&rig.store, ctx);
+}
+
+#[test]
+fn divergences_are_counted_and_the_newest_come_first() {
+    let rig = rig();
+    let ctx = ContextId::new();
+    let block = BlockId::new(ctx, PrincipalId::new(), 4);
+    let db = rig.db.lock();
+    assert_eq!(db.block_row_divergences(3).unwrap().count, 0);
+    for n in 0..5 {
+        let at = if n == 4 { None } else { Some(block) };
+        db.record_block_row_divergence(&crate::kernel_db::RowDivergence::new(ctx, at, format!("field{n}"), format!("detail {n}"))).unwrap();
+    }
+    let report = db.block_row_divergences(3).unwrap();
+    assert_eq!(report.count, 5);
+    assert_eq!(report.newest.iter().map(|d| d.field.as_str()).collect::<Vec<_>>(), ["field4", "field3", "field2"]);
+    assert_eq!(report.newest[0].block, None);
+    assert_eq!(report.newest[1].block, Some(block));
+    assert_eq!(report.newest[1].document, ctx);
 }

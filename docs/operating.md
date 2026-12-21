@@ -133,6 +133,28 @@ Every read, allowed or refused, writes one row to `cas_reads` in `kernel.db` bef
 
 Not recorded: listing or stat of `/v/cas` (names and sizes only), including `Vfs` `snapshot` and `getattr`, a file tool read or `kj cp` of a `/v/cas` path, and the reads the kernel makes on a verb's or a turn's behalf (media blocks hydrated into a model request, `kj audio render`, `kj play`, track playback, council evidence). The rows are never pruned.
 
+## Block rows
+
+A conversation's blocks are also written as rows (`blocks`, `block_chunks`,
+`block_payloads`) in the transaction that journals each change. The journal
+stays the source of truth: a context always loads from it.
+
+At start, each conversation's rows are read back and compared with the
+replayed journal. A context with no rows yet gets them from the replay. A
+difference, or a row that cannot be read, does not stop the start or refuse
+the context. The kernel logs an error naming the context, the first differing
+block and field (lengths only, never text), adds a row to
+`block_row_divergences`, and rebuilds that context's rows from the replay. A
+recorded divergence means the rows were wrong, not the conversation. One that
+recurs after a rebuild is a bug in how the rows are written; keep the row.
+
+Run an older binary against the same `kernel.db` and it journals changes
+without writing rows. The next start of the newer binary records each such
+context as a divergence and rebuilds its rows.
+
+`KAIJUTSU_BLOCK_ROW_CHECK=0` (also `off`, `false`, `no`) skips the comparison
+and so records and rebuilds nothing. Rows are still backfilled and written.
+
 ## `/config` and the kernel's state
 
 Every `/config` tree is read-only to a character: a model's shell, an agent

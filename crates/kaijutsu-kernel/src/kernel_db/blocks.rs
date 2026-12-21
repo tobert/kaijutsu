@@ -37,6 +37,23 @@ impl BlockRows {
     }
 }
 
+/// A divergence found at load, as recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedDivergence {
+    pub document: ContextId,
+    pub detected_at: i64,
+    pub block: Option<BlockId>,
+    pub field: String,
+    pub detail: String,
+}
+
+/// Every recorded divergence, counted, and the newest few.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockRowDivergences {
+    pub count: u64,
+    pub newest: Vec<RecordedDivergence>,
+}
+
 /// `blocks` columns after the three key columns, in the order [`flatten`]
 /// produces their values.
 const BLOCK_COLUMNS: [&str; 39] = [
@@ -155,7 +172,9 @@ fn flatten<'a>(snapshot: &'a BlockSnapshot, order_key: &str, deleted_at: Option<
     block.push(text(input_source));
     block.push(provenance.as_ref().map_or(Value::Null, |p| Value::Text(p.transform.clone())));
     block.push(provenance.as_ref().map_or(Value::Null, |p| Value::Integer(i64::from(p.version))));
-    block.push(Value::Integer(int(id, "char_len", content.chars().count() as u64)?));
+    // A tombstone keeps no text, whatever the in-memory block still carries.
+    let char_len = if deleted_at.is_some() { 0 } else { content.chars().count() as u64 };
+    block.push(Value::Integer(int(id, "char_len", char_len)?));
     block.push(Value::Integer(int(id, "created_at", *created_at)?));
     block.push(Value::Integer(int(id, "updated_at", *updated_at)?));
     block.push(deleted_at.map_or(Value::Null, Value::Integer));
@@ -222,15 +241,44 @@ fn replace_chunks(conn: &Connection, document: &ContextId, id: &BlockId, content
     Ok(())
 }
 
+/// Add a chunk after the block's last one. Parameters: document, principal,
+/// seq, body.
+pub(crate) const APPEND_CHUNK_SQL: &str =
+    "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body)
+     SELECT ?1, ?2, ?3, COALESCE(MAX(chunk_no) + 1, 0), ?4 FROM block_chunks
+     WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3";
+
 fn append_chunk(conn: &Connection, document: &ContextId, id: &BlockId, body: &str) -> KernelDbResult<()> {
     let [d, p, s] = key(id, document)?;
-    conn.prepare_cached(
-        "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body)
-         SELECT ?1, ?2, ?3, COALESCE(MAX(chunk_no) + 1, 0), ?4 FROM block_chunks
-         WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3",
-    )?
-    .execute(rusqlite::params![d, p, s, body])?;
+    conn.prepare_cached(APPEND_CHUNK_SQL)?.execute(rusqlite::params![d, p, s, body])?;
     Ok(())
+}
+
+/// A block with more chunks than this is merged into one when it finishes.
+const MERGE_CHUNKS_ABOVE: i64 = 16;
+
+/// Merge a finished block's chunks into one, when it has more than
+/// [`MERGE_CHUNKS_ABOVE`]. Streaming adds a chunk per delta; once the block is
+/// done nothing appends to it again.
+fn merge_chunks(conn: &Connection, document: &ContextId, id: &BlockId) -> KernelDbResult<()> {
+    let [d, p, s] = key(id, document)?;
+    let count: i64 = conn
+        .prepare_cached("SELECT count(*) FROM block_chunks WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3")?
+        .query_row(rusqlite::params![d.clone(), p.clone(), s.clone()], |row| row.get(0))?;
+    if count <= MERGE_CHUNKS_ABOVE {
+        return Ok(());
+    }
+    let mut body = String::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT body FROM block_chunks WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3 ORDER BY chunk_no",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![d, p, s])?;
+        while let Some(row) = rows.next()? {
+            body.push_str(&row.get::<_, String>(0)?);
+        }
+    }
+    replace_chunks(conn, document, id, &body)
 }
 
 fn write_payload(conn: &Connection, document: &ContextId, id: &BlockId, payload: Option<Vec<Value>>) -> KernelDbResult<()> {
@@ -318,6 +366,9 @@ fn apply_payload(conn: &Connection, document: &ContextId, payload: &SyncPayload,
             )?
             .execute(rusqlite::params_from_iter(params))?;
         expect_one(&header.id, changed, "a header update")?;
+        if matches!(header.status, Status::Done | Status::Error) {
+            merge_chunks(conn, document, &header.id)?;
+        }
     }
 
     for snapshot in &payload.updated_snapshots {
@@ -400,7 +451,7 @@ fn set_version(conn: &Connection, document: &ContextId, version: u64) -> KernelD
     let version = i64::try_from(version)
         .map_err(|_| KernelDbError::Corrupt(format!("document {document}: version {version} exceeds SQLite's integer range")))?;
     let changed = conn
-        .prepare_cached("UPDATE documents SET version = ?2 WHERE document_id = ?1")?
+        .prepare_cached("UPDATE documents SET version = ?2, rows_written = 1 WHERE document_id = ?1")?
         .execute(rusqlite::params![blob_param(document.as_bytes()), version])?;
     if changed == 1 { Ok(()) } else { Err(KernelDbError::NotFound(format!("document {document} has no row to hold its version"))) }
 }
@@ -421,6 +472,7 @@ impl KernelDb {
     pub(crate) fn write_document_rows(
         &self, document_id: ContextId, doc: &BlockDocument, version: u64,
     ) -> KernelDbResult<()> {
+        self.clear_document_rows(document_id)?;
         for snapshot in doc.blocks_ordered() {
             let order_key = snapshot.order_key.clone().ok_or_else(|| corrupt(&snapshot.id, "a document block has no order key"))?;
             insert_block(&self.conn, &document_id, &snapshot, &order_key, None)?;
@@ -432,12 +484,69 @@ impl KernelDb {
         set_version(&self.conn, &document_id, version)
     }
 
-    /// Whether the document has been written as rows: it has a block row, or a
-    /// version above zero.
+    /// Record that `divergence` was found at load. Its own statement, so the
+    /// record stands even when the rebuild that follows it fails.
+    pub(crate) fn record_block_row_divergence(&self, divergence: &RowDivergence) -> KernelDbResult<()> {
+        let (principal, seq) = match &divergence.block {
+            Some(id) => (blob(id.principal_id.as_bytes()), Value::Integer(int(id, "seq", id.seq)?)),
+            None => (Value::Null, Value::Null),
+        };
+        self.conn.execute(
+            "INSERT INTO block_row_divergences (document_id, detected_at, principal_id, seq, field, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                blob(divergence.document.as_bytes()), kaijutsu_types::now_millis() as i64,
+                principal, seq, divergence.field, divergence.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // No caller outside tests yet: a status surface reads this.
+    #[allow(dead_code)]
+    /// How many divergences have been recorded, and the `recent` newest, newest first.
+    pub(crate) fn block_row_divergences(&self, recent: usize) -> KernelDbResult<BlockRowDivergences> {
+        let count: i64 = self.conn.query_row("SELECT count(*) FROM block_row_divergences", [], |row| row.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT document_id, detected_at, principal_id, seq, field, detail FROM block_row_divergences
+             ORDER BY divergence_id DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([i64::try_from(recent).unwrap_or(i64::MAX)])?;
+        let mut newest = Vec::new();
+        while let Some(row) = rows.next()? {
+            let document = read_context_id(row, 0)?;
+            let block = match row.get::<_, Option<i64>>(3)? {
+                Some(seq) => Some(BlockId::new(document, read_principal_id(row, 2)?, seq as u64)),
+                None => None,
+            };
+            newest.push(RecordedDivergence {
+                document, detected_at: row.get(1)?, block, field: row.get(4)?, detail: row.get(5)?,
+            });
+        }
+        Ok(BlockRowDivergences { count: count as u64, newest })
+    }
+
+    /// Delete every block row of the document, with its chunks and payloads.
+    fn clear_document_rows(&self, document_id: ContextId) -> KernelDbResult<()> {
+        let doc = blob_param(document_id.as_bytes());
+        for table in ["block_chunks", "block_payloads", "blocks"] {
+            self.conn.execute(&format!("DELETE FROM {table} WHERE document_id = ?1"), [doc])?;
+        }
+        Ok(())
+    }
+
+    /// Replace the document's rows with those of `doc`, in one transaction.
+    pub(crate) fn rebuild_document_rows(
+        &self, document_id: ContextId, doc: &BlockDocument, version: u64,
+    ) -> KernelDbResult<()> {
+        self.in_transaction(|db| db.write_document_rows(document_id, doc, version))
+    }
+
+    /// Whether the document's rows have been written: `documents.rows_written`.
+    /// A document with no blocks has been written once it is marked.
     pub(crate) fn document_has_block_rows(&self, document_id: ContextId) -> KernelDbResult<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM blocks WHERE document_id = ?1)
-                 OR (SELECT version FROM documents WHERE document_id = ?1) > 0",
+            "SELECT rows_written FROM documents WHERE document_id = ?1",
             rusqlite::params![blob_param(document_id.as_bytes())],
             |row| row.get(0),
         )?)
@@ -661,18 +770,18 @@ fn describe_text(name: &str, rows: Option<&str>, journal: Option<&str>) -> Strin
 /// no `..`, so a new field stops the build until it is placed in a group.
 /// `scalar` fields print both values, `text` fields their length and hash,
 /// `opaque` fields only that they differ.
-fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Option<String> {
+fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Option<(&'static str, String)> {
     macro_rules! fields {
         (scalar [$($s:ident),*]; text [$($t:ident),*]; opaque [$($o:ident),*]) => {{
             let BlockSnapshot { $($s: _,)* $($t: _,)* $($o: _,)* } = rows;
             $( if rows.$s != journal.$s {
-                return Some(format!("{}: rows {:?}, journal replay {:?}", stringify!($s), rows.$s, journal.$s));
+                return Some((stringify!($s), format!("{}: rows {:?}, journal replay {:?}", stringify!($s), rows.$s, journal.$s)));
             } )*
             $( if rows.$t != journal.$t {
-                return Some(describe_text(stringify!($t), rows.$t.text_field(), journal.$t.text_field()));
+                return Some((stringify!($t), describe_text(stringify!($t), rows.$t.text_field(), journal.$t.text_field())));
             } )*
             $( if rows.$o != journal.$o {
-                return Some(format!("{}: differs", stringify!($o)));
+                return Some((stringify!($o), format!("{}: differs", stringify!($o))));
             } )*
         }};
     }
@@ -692,16 +801,39 @@ fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Opti
     None
 }
 
+/// The first difference between a document's rows and its journal replay:
+/// the block it concerns when there is one, the field (or kind of difference)
+/// and a description of both sides that never holds block text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowDivergence {
+    pub document: ContextId,
+    pub block: Option<BlockId>,
+    pub field: String,
+    pub detail: String,
+}
+
+impl RowDivergence {
+    pub(crate) fn new(document: ContextId, block: Option<BlockId>, field: impl Into<String>, detail: String) -> Self {
+        Self { document, block, field: field.into(), detail }
+    }
+}
+
+impl std::fmt::Display for RowDivergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "document {}: {}", self.document, self.detail)
+    }
+}
+
 /// `Ok` when `rows` are the document `doc` at `version`: the same live blocks
 /// in the same order with the same fields, the same tombstones, the same next
 /// seq per principal. Otherwise the first difference, naming the document, the
 /// block and the field, and never block text.
 pub(crate) fn compare_block_rows(
     document_id: ContextId, rows: &BlockRows, doc: &BlockDocument, version: u64,
-) -> Result<(), String> {
-    let at = |detail: String| format!("document {document_id}: {detail}");
+) -> Result<(), RowDivergence> {
+    let diverged = |block: Option<BlockId>, field: &str, detail: String| Err(RowDivergence::new(document_id, block, field, detail));
     if rows.version != version {
-        return Err(at(format!("version: rows {}, journal replay {version}", rows.version)));
+        return diverged(None, "version", format!("version: rows {}, journal replay {version}", rows.version));
     }
 
     let expected = doc.block_ids_ordered();
@@ -709,47 +841,51 @@ pub(crate) fn compare_block_rows(
     let in_doc: std::collections::HashSet<BlockId> = expected.iter().copied().collect();
     for id in &expected {
         if !in_rows.contains(id) {
-            return Err(at(if rows.tombstones.contains(id) {
-                format!("block {}: tombstone in the rows, live in the journal replay", id.to_key())
+            return if rows.tombstones.contains(id) {
+                diverged(Some(*id), "live_block_tombstoned_in_rows",
+                    format!("block {}: tombstone in the rows, live in the journal replay", id.to_key()))
             } else {
-                format!("block {}: missing from the rows", id.to_key())
-            }));
+                diverged(Some(*id), "live_block_missing_from_rows", format!("block {}: missing from the rows", id.to_key()))
+            };
         }
     }
     for block in &rows.live {
         if !in_doc.contains(&block.id) {
-            return Err(at(format!("block {}: in the rows, absent from the journal replay", block.id.to_key())));
+            return diverged(Some(block.id), "block_absent_from_journal",
+                format!("block {}: in the rows, absent from the journal replay", block.id.to_key()));
         }
     }
     if let Some(position) = (0..expected.len()).find(|n| rows.live[*n].id != expected[*n]) {
-        return Err(at(format!(
+        return diverged(Some(expected[position]), "document_order", format!(
             "document order, position {position}: rows have block {}, journal replay has block {}",
             rows.live[position].id.to_key(), expected[position].to_key(),
-        )));
+        ));
     }
     for block in &rows.live {
         let replayed = doc.get_block_snapshot(&block.id).expect("listed in document order");
-        if let Some(difference) = first_field_difference(block, &replayed) {
-            return Err(at(format!("block {}, {difference}", block.id.to_key())));
+        if let Some((field, difference)) = first_field_difference(block, &replayed) {
+            return diverged(Some(block.id), field, format!("block {}, {difference}", block.id.to_key()));
         }
     }
 
     let tombstones: std::collections::BTreeSet<BlockId> = doc.tombstone_snapshots().into_iter().map(|b| b.id).collect();
     let row_tombstones: std::collections::BTreeSet<BlockId> = rows.tombstones.iter().copied().collect();
     if let Some(id) = row_tombstones.difference(&tombstones).next() {
-        return Err(at(format!("block {}: tombstone in the rows, not in the journal replay", id.to_key())));
+        return diverged(Some(*id), "tombstone_not_in_journal",
+            format!("block {}: tombstone in the rows, not in the journal replay", id.to_key()));
     }
     if let Some(id) = tombstones.difference(&row_tombstones).next() {
-        return Err(at(format!("block {}: tombstone in the journal replay, not in the rows", id.to_key())));
+        return diverged(Some(*id), "tombstone_missing_from_rows",
+            format!("block {}: tombstone in the journal replay, not in the rows", id.to_key()));
     }
 
     let lanes = doc.seq_lanes();
     if rows.lanes != lanes {
         let principal = lanes.keys().chain(rows.lanes.keys()).find(|p| rows.lanes.get(p) != lanes.get(p)).expect("the maps differ");
-        return Err(at(format!(
+        return diverged(None, "next_seq", format!(
             "next seq for principal {principal}: rows {:?}, journal replay {:?}",
             rows.lanes.get(principal), lanes.get(principal),
-        )));
+        ));
     }
     Ok(())
 }

@@ -131,6 +131,7 @@ impl KernelDb {
             "ALTER TABLE contexts ADD COLUMN placement TEXT CHECK (placement IS NULL OR placement = 'client')",
             "ALTER TABLE characters ADD COLUMN reads_cas INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)",
+            "ALTER TABLE documents ADD COLUMN rows_written INTEGER NOT NULL DEFAULT 0 CHECK (rows_written IN (0, 1))",
         ];
         for sql in alters {
             match conn.execute(sql, []) {

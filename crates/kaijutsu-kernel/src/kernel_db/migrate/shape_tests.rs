@@ -775,16 +775,19 @@ fn a_database_before_block_rows_gains_the_version_column_and_the_block_tables() 
         db.conn
             .execute_batch(
                 "DROP TABLE block_payloads; DROP TABLE block_chunks; DROP TABLE blocks;
-                 ALTER TABLE documents DROP COLUMN version;",
+                 ALTER TABLE documents DROP COLUMN version;
+                 ALTER TABLE documents DROP COLUMN rows_written;",
             )
             .unwrap();
         assert!(!columns_of(&db.conn, "documents").contains(&"version".to_string()));
+        assert!(!columns_of(&db.conn, "documents").contains(&"rows_written".to_string()));
         doc
     };
 
     for _ in 0..2 {
         let db = KernelDb::open(&path).unwrap();
         assert!(columns_of(&db.conn, "documents").contains(&"version".to_string()));
+        assert!(columns_of(&db.conn, "documents").contains(&"rows_written".to_string()));
         let version: i64 = db
             .conn
             .query_row("SELECT version FROM documents WHERE document_id = ?1", [blob_param(doc.as_bytes())], |row| row.get(0))

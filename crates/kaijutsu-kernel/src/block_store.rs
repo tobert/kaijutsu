@@ -69,10 +69,6 @@ pub enum BlockStoreError {
     #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
     CorruptSnapshot { context: ContextId, reason: String },
 
-    /// The block rows disagree with the journal's replay; context refused intact.
-    #[error("context {context} not loaded: block rows disagree with the journal ({detail})")]
-    RowsDiverged { context: ContextId, detail: String },
-
     /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
     #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
     CorruptOplog {
@@ -1291,7 +1287,11 @@ impl BlockStore {
                 db.insert_document(&row)?;
                 db.write_snapshot_and_truncate(context_id, 0, entry.version() as i64, &snapshot_bytes)?;
                 if entry.kind != DocKind::File {
-                    db.write_document_rows(context_id, &entry.doc, entry.version())?;
+                    // The rows are the document a restart replays from the
+                    // snapshot just written, which re-keys a block with no tick.
+                    let replayed = BlockDocument::from_snapshot(entry.doc.snapshot(), entry.doc.principal_id())
+                        .map_err(|e| KernelDbError::Corrupt(format!("fork snapshot does not restore: {e}")))?;
+                    db.write_document_rows(context_id, &replayed, entry.version())?;
                 }
                 Ok(())
             }).map_err(|e| BlockStoreError::Db(e.to_string()))?;
@@ -3425,9 +3425,16 @@ impl BlockStore {
     // =========================================================================
 
     /// Bring a loaded document's block rows in line with the document the
-    /// journal produced. A document with no rows yet is written out from it, in
-    /// one transaction; then the rows are read back and compared with it.
-    /// `version` is the version the document resumes at.
+    /// journal produced. A document whose rows have not been written is
+    /// written out from it, in one transaction; then the rows are read back
+    /// and compared with it. `version` is the version the document resumes at.
+    ///
+    /// The journal is the source of truth, so a document is never refused for
+    /// its rows. A difference, or a row that cannot be read, is logged,
+    /// recorded in `block_row_divergences`, and the document's rows are rebuilt
+    /// from the replayed document. A failure to write, record or rebuild is
+    /// logged and the document still loads. Only a failure that is not about
+    /// this document's rows (the database itself) is an error.
     fn reconcile_block_rows(
         db: &KernelDb,
         context_id: ContextId,
@@ -3436,18 +3443,36 @@ impl BlockStore {
     ) -> BlockStoreResult<()> {
         let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
         if !db.document_has_block_rows(context_id).map_err(db_error)? {
-            db.in_transaction(|db| db.write_document_rows(context_id, document, version))
-                .map_err(db_error)?;
+            if let Err(e) = db.rebuild_document_rows(context_id, document, version) {
+                tracing::error!(document_id = %context_id, error = %e, "Could not write block rows for a document; it loads from the journal");
+                return Ok(());
+            }
         }
         if !block_row_check_enabled(std::env::var(BLOCK_ROW_CHECK_ENV).ok().as_deref()) {
             return Ok(());
         }
-        let rows = db.read_block_rows(context_id).map_err(|e| match e {
-            KernelDbError::Corrupt(detail) => BlockStoreError::RowsDiverged { context: context_id, detail },
-            other => db_error(other),
-        })?;
-        crate::kernel_db::compare_block_rows(context_id, &rows, document, version)
-            .map_err(|detail| BlockStoreError::RowsDiverged { context: context_id, detail })
+        let divergence = match db.read_block_rows(context_id) {
+            Ok(rows) => match crate::kernel_db::compare_block_rows(context_id, &rows, document, version) {
+                Ok(()) => return Ok(()),
+                Err(divergence) => divergence,
+            },
+            Err(KernelDbError::Corrupt(detail)) => crate::kernel_db::RowDivergence::new(context_id, None, "row_read", detail),
+            Err(other) => return Err(db_error(other)),
+        };
+        tracing::error!(
+            document_id = %context_id,
+            block = ?divergence.block.map(|id| id.to_key()),
+            field = %divergence.field,
+            detail = %divergence.detail,
+            "Block rows differ from the journal; loading from the journal and rebuilding the rows"
+        );
+        if let Err(e) = db.record_block_row_divergence(&divergence) {
+            tracing::error!(document_id = %context_id, error = %e, "Could not record a block row divergence");
+        }
+        if let Err(e) = db.rebuild_document_rows(context_id, document, version) {
+            tracing::error!(document_id = %context_id, error = %e, "Could not rebuild block rows; the document loads from the journal");
+        }
+        Ok(())
     }
 
     /// Load documents from database on startup.

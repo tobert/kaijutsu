@@ -179,9 +179,12 @@ CREATE TABLE IF NOT EXISTS documents (
     created_by   BLOB NOT NULL,
     -- The document's mutation count as of the last transaction that wrote its
     -- block rows. Equals the journal's count (snapshot version plus replayed
-    -- ops). A document with no block rows and version 0 has not been
-    -- converted yet.
-    version      INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)
+    -- ops).
+    version      INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
+    -- 1 once the document's block rows have been written, even when it has no
+    -- blocks. Distinguishes a blockless document that was converted from one
+    -- that was not.
+    rows_written INTEGER NOT NULL DEFAULT 0 CHECK (rows_written IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_documents_workspace
     ON documents(workspace_id);
@@ -498,6 +501,24 @@ CREATE TABLE IF NOT EXISTS block_payloads (
     FOREIGN KEY (document_id, principal_id, seq)
         REFERENCES blocks(document_id, principal_id, seq) ON DELETE CASCADE
 ) WITHOUT ROWID;
+
+-- One row per time a document's block rows were found to differ from the
+-- journal's replay, or could not be read, when the document loaded. `field`
+-- is the column or kind of difference (`order_key`, `version`,
+-- `row_read`, ...); `principal_id` and `seq` name the block when one is
+-- known. `detail` carries lengths and hashes, never block text. Not keyed to
+-- `documents`: the record outlives the document it describes.
+CREATE TABLE IF NOT EXISTS block_row_divergences (
+    divergence_id INTEGER PRIMARY KEY,
+    document_id   BLOB    NOT NULL,
+    detected_at   INTEGER NOT NULL,
+    principal_id  BLOB,
+    seq           INTEGER,
+    field         TEXT    NOT NULL,
+    detail        TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_block_row_divergences_detected
+    ON block_row_divergences(detected_at);
 
 -- `input_oplog` and `input_doc_snapshots` (the old input-document tables)
 -- are abandoned, not dropped, as of 2026-08-16: the compose scratchpad moved
