@@ -309,31 +309,76 @@ fn pending_row(app: &App, detail: &AskDetail, now_ms: u64) -> PendingRow {
 }
 
 /// One ask's record as the ledger view's ANSWERED row: when it was decided,
-/// how (`allow once`/`allow always`/`deny`, or the status for an expired or
-/// abandoned ask), and by whom (`you`, the decider's name, or `—` for a
-/// rule's decision).
+/// compact decision mode (`once`, `always`, `char`, `session`, `auto`, `deny`,
+/// `cancel`, `expired`, `abandoned`), and decider (`user`, reviewer name, or
+/// `rule`).
 fn answered_row(app: &App, detail: &AskDetail) -> AnsweredRow {
     let summary = &detail.summary;
     let (context_label, _performer) = summary
         .context_id
         .map(|ctx| context_facts(app, ctx))
         .unwrap_or_else(|| ("(unknown)".to_string(), crate::app::NO_PERFORMER.to_string()));
-    let redeemed = match detail.redeemed_at_ms {
-        Some(at) => RedeemedMark::At(crate::render::wallclock(at as u64)),
-        None => RedeemedMark::Never,
-    };
     AnsweredRow {
         request_id: summary.request_id.clone(),
         time: summary.decided_at_ms.map(|at| crate::render::wallclock(at as u64)),
         context_label,
-        decision: Some(decision_words(detail)),
-        principal: detail.decision.as_ref().and_then(|decision| decision.decided_by.as_ref()).map(|by| {
-            if app.principal == Some(by.id) { "you".to_string() } else { by.name.clone() }
-        }),
-        redeemed,
+        decision: Some(compact_decision_word(detail)),
+        principal: decision_actor(app.principal, detail),
+        redeemed: RedeemedMark::from_detail(detail),
         statement: summary.statements.first().cloned().unwrap_or_else(|| summary.description.clone()),
         gloss: watched_call_gloss(app, summary),
     }
+}
+
+/// Compact decision mode for the `ANSWERED` table's `DECISION` column, folding
+/// `remember_scope` (`always` / `character` / `session`) so standing rules are
+/// distinguished from one-off allows without repeating `"allow "` after `✓`.
+pub fn compact_decision_word(detail: &AskDetail) -> String {
+    let opt = detail.decision.as_ref().and_then(|d| d.option.as_deref());
+    let scope = detail
+        .decision
+        .as_ref()
+        .and_then(|d| d.remember_scope.as_deref());
+    match opt {
+        Some("auto_allow") => return "auto".to_string(),
+        Some("cancel" | "prompt_cancelled") => return "cancel".to_string(),
+        _ => {}
+    }
+    match (detail.summary.status, opt, scope) {
+        (kaijutsu_types::AskStatus::Allowed, _, Some("always"))
+        | (_, Some("allow_always"), _) => "always".to_string(),
+        (kaijutsu_types::AskStatus::Allowed, _, Some("character")) => "char".to_string(),
+        (kaijutsu_types::AskStatus::Allowed, _, Some("session")) => "session".to_string(),
+        (kaijutsu_types::AskStatus::Allowed, _, _)
+        | (_, Some("allow_once" | "allow"), _) => "once".to_string(),
+        (kaijutsu_types::AskStatus::Denied, _, Some("always")) => "deny·always".to_string(),
+        (kaijutsu_types::AskStatus::Denied, _, Some("character")) => "deny·char".to_string(),
+        (kaijutsu_types::AskStatus::Denied, _, Some("session")) => "deny·sess".to_string(),
+        (kaijutsu_types::AskStatus::Denied, _, _) | (_, Some("deny"), _) => "deny".to_string(),
+        (status, _, _) => status.as_str().to_string(),
+    }
+}
+
+/// Compact actor label for a decided ask: `"user"` for the viewer's own
+/// principal, the reviewer's name for another principal, `"rule"` for an
+/// automatic rule match, or `None` when nobody decided (e.g. `expired`).
+pub fn decision_actor(me: Option<PrincipalId>, detail: &AskDetail) -> Option<String> {
+    if let Some(by) = detail.decision.as_ref().and_then(|d| d.decided_by.as_ref()) {
+        return Some(if me == Some(by.id) {
+            "user".to_string()
+        } else {
+            by.name.clone()
+        });
+    }
+    if detail
+        .decision
+        .as_ref()
+        .and_then(|d| d.option.as_deref())
+        == Some("auto_allow")
+    {
+        return Some("rule".to_string());
+    }
+    None
 }
 
 /// The status-line notice for a card whose ask left the open set without
@@ -683,5 +728,60 @@ mod tests {
         assert!(app.asks_set_aside.contains("a-1"));
         app.asks_set_aside.clear();
         assert_eq!(card_candidate(&app), None, "no card rises under an open ledger");
+    }
+
+    #[test]
+    fn answered_rows_fold_remember_scope_user_actor_and_redemption_states() {
+        let ctx = ContextId::new();
+        let me = PrincipalId::new();
+        let senpai = PrincipalId::new();
+        let mut app = App::new("amy");
+        app.principal = Some(me);
+
+        // 1. Character rule approved by viewer -> `char` + `user`, redeemed `+4s` later.
+        let mut char_rule = detail("a-char", ctx, "cargo test");
+        char_rule.summary.status = kaijutsu_types::AskStatus::Allowed;
+        char_rule.summary.decided_at_ms = Some(10_000);
+        char_rule.redeemed_at_ms = Some(14_200);
+        char_rule.decision = Some(Decision {
+            decided_by: reviewer(me, "amy"),
+            option: Some("allow_once".into()),
+            remember_scope: Some("character".into()),
+            auto_reason: None,
+        });
+        let r1 = answered_row(&app, &char_rule);
+        assert_eq!(r1.decision.as_deref(), Some("char"));
+        assert_eq!(r1.principal.as_deref(), Some("user"));
+        assert!(matches!(r1.redeemed, RedeemedMark::AtLag { ref lag, .. } if lag == "+4s"));
+
+        // 2. Standing rule auto-allow queued for approval worker -> `auto` + `rule` + `Queued` (`W`).
+        let mut auto_queued = detail("a-auto", ctx, "rg -n foo");
+        auto_queued.summary.status = kaijutsu_types::AskStatus::Allowed;
+        auto_queued.exec_source = Some("rg -n foo".into());
+        auto_queued.decision = Some(Decision {
+            decided_by: None,
+            option: Some("auto_allow".into()),
+            remember_scope: None,
+            auto_reason: Some("matched standing rule".into()),
+        });
+        let r2 = answered_row(&app, &auto_queued);
+        assert_eq!(r2.decision.as_deref(), Some("auto"));
+        assert_eq!(r2.principal.as_deref(), Some("rule"));
+        assert_eq!(r2.redeemed, RedeemedMark::Queued);
+
+        // 3. Denied by another reviewer and retired before publish -> `deny` + `senpai` + `Retired` (`⊘`).
+        let mut retired = detail("a-ret", ctx, "rm -rf target");
+        retired.summary.status = kaijutsu_types::AskStatus::Denied;
+        retired.publication_abandoned = Some("caller exited".into());
+        retired.decision = Some(Decision {
+            decided_by: reviewer(senpai, "senpai"),
+            option: Some("deny".into()),
+            remember_scope: None,
+            auto_reason: None,
+        });
+        let r3 = answered_row(&app, &retired);
+        assert_eq!(r3.decision.as_deref(), Some("deny"));
+        assert_eq!(r3.principal.as_deref(), Some("senpai"));
+        assert_eq!(r3.redeemed, RedeemedMark::Retired);
     }
 }

@@ -122,15 +122,45 @@ fn wrap_items(items: &[String], width: usize) -> Vec<String> {
     rows
 }
 
-/// Format one ledger row with an 8-char short ID, deterministic `[kaish]` verbs,
-/// and the command gloss (or Tier-0 shell summary) so 80-col terminals see what
-/// the ask actually runs.
+fn normalize_decision_word(raw: &str) -> &str {
+    match raw {
+        "allow once" | "allow_once" | "allow" => "once",
+        "allow always" | "allow_always" => "always",
+        "auto_allow" => "auto",
+        "prompt_cancelled" => "cancel",
+        other => other,
+    }
+}
+
+fn normalize_actor_word(raw: &str) -> &str {
+    if raw == "you" { "user" } else { raw }
+}
+
+fn pending_columns_header() -> String {
+    format!(
+        "    {:<8} {:>4}  {:<18}  {:<11}  COMMAND",
+        "ID", "AGE", "CONTEXT", "HOOK",
+    )
+}
+
+fn answered_columns_header() -> String {
+    format!(
+        "    {:<8} {:<5}  {:<12}  {:<15}  {:<4}  COMMAND",
+        "ID", "TIME", "CONTEXT", "DECISION", "R",
+    )
+}
+
+/// Format one ledger row with an 8-char short ID, compact decision + `R`
+/// redemption state, deterministic `[kaish]` verbs, and the command gloss.
 fn format_ledger_row(row: &LedgerRow, selected: bool, width: usize) -> String {
     let cursor = if selected { "› " } else { "  " };
     match row {
         LedgerRow::Pending(r) => {
             let id = short_ask(&r.request_id);
-            let ctx = if r.performer.is_empty() || r.performer == crate::app::NO_PERFORMER || r.performer == r.context_label {
+            let ctx = if r.performer.is_empty()
+                || r.performer == crate::app::NO_PERFORMER
+                || r.performer == r.context_label
+            {
                 ellipsize(&r.context_label, 18)
             } else {
                 ellipsize(&format!("{} ({})", r.context_label, r.performer), 18)
@@ -142,9 +172,9 @@ fn format_ledger_row(row: &LedgerRow, selected: bool, width: usize) -> String {
                 format!("[{}] ", verbs.into_iter().take(3).collect::<Vec<_>>().join(", "))
             };
             let head = format!(
-                "{cursor}! {:<8} {:>5}  {:<18} {:<11}  {verb_chip}",
+                "{cursor}! {:<8} {:>4}  {:<18}  {:<11}  {verb_chip}",
                 ellipsize(id, 8),
-                r.age.as_deref().unwrap_or("—"),
+                ellipsize(r.age.as_deref().unwrap_or("—"), 4),
                 ctx,
                 ellipsize(&r.hook, 11),
             );
@@ -153,20 +183,28 @@ fn format_ledger_row(row: &LedgerRow, selected: bool, width: usize) -> String {
                 .gloss
                 .as_deref()
                 .map(|g| ellipsize(g, room))
-                .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text);
+                .unwrap_or_else(|| {
+                    kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text
+                });
             ellipsize(&format!("{head}{body}"), width)
         }
         LedgerRow::Answered(r) => {
             let id = short_ask(&r.request_id);
-            let dec_word = r.decision.as_deref().unwrap_or("—");
-            let glyph = if dec_word.starts_with("allow") {
+            let dec_word = normalize_decision_word(r.decision.as_deref().unwrap_or("—"));
+            let glyph = if matches!(
+                dec_word,
+                "once" | "always" | "char" | "session" | "auto" | "allowed"
+            ) || dec_word.starts_with("allow")
+            {
                 "✓"
             } else if dec_word.starts_with("den") {
                 "✗"
+            } else if matches!(dec_word, "cancel" | "expired" | "abandoned") {
+                "⊘"
             } else {
                 "·"
             };
-            let who_dec = match r.principal.as_deref() {
+            let who_dec = match r.principal.as_deref().map(normalize_actor_word) {
                 Some(who) if !who.is_empty() && who != "—" => format!("{dec_word} ({who})"),
                 _ => dec_word.to_string(),
             };
@@ -177,26 +215,28 @@ fn format_ledger_row(row: &LedgerRow, selected: bool, width: usize) -> String {
                 format!("[{}] ", verbs.into_iter().take(3).collect::<Vec<_>>().join(", "))
             };
             let head = format!(
-                "{cursor}{glyph} {:<8} {:>8}  {:<12} {:<18} {:<14}  {verb_chip}",
+                "{cursor}{glyph} {:<8} {:<5}  {:<12}  {:<15}  {:<4}  {verb_chip}",
                 ellipsize(id, 8),
-                r.time.as_deref().unwrap_or("—"),
+                ellipsize(r.time.as_deref().unwrap_or("—"), 5),
                 ellipsize(&r.context_label, 12),
-                ellipsize(&who_dec, 18),
-                r.redeemed.text(),
+                ellipsize(&who_dec, 15),
+                ellipsize(r.redeemed.cell(), 4),
             );
             let room = width.saturating_sub(display_width(&head)).max(8);
             let body = r
                 .gloss
                 .as_deref()
                 .map(|g| ellipsize(g, room))
-                .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text);
+                .unwrap_or_else(|| {
+                    kaijutsu_present::kaish::tier0_shell_command_gloss(&r.statement, room).text
+                });
             ellipsize(&format!("{head}{body}"), width)
         }
     }
 }
 
-/// Build the scrollable list lines (`PENDING` and `ANSWERED`) and the line index
-/// of the selected row.
+/// Build the scrollable list lines (`PENDING` and `ANSWERED`, each with aligned
+/// column headers and a thin divider rule) and the line index of the selected row.
 fn ledger_list_lines(
     rows: &[LedgerRow],
     filter: &str,
@@ -219,6 +259,19 @@ fn ledger_list_lines(
             lines.push(Line::from(Span::styled(
                 if is_pending { "PENDING" } else { "ANSWERED" }.to_string(),
                 palette.divider().add_modifier(Modifier::BOLD),
+            )));
+            let cols = if is_pending {
+                pending_columns_header()
+            } else {
+                answered_columns_header()
+            };
+            lines.push(Line::from(Span::styled(
+                ellipsize(&cols, width),
+                palette.divider(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "─".repeat(width),
+                palette.divider(),
             )));
         }
         let is_sel = idx == selected;
@@ -469,9 +522,131 @@ fn ledger_footer_line(
     ])
 }
 
+fn cached_home_dir() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok()))
+        .as_deref()
+}
+
+fn actor_label<'a>(
+    who: &'a kaijutsu_types::PrincipalRef,
+    viewer: Option<kaijutsu_types::PrincipalId>,
+) -> &'a str {
+    if viewer == Some(who.id) {
+        "user"
+    } else {
+        who.name.as_str()
+    }
+}
+
+fn format_actor_chain(
+    asker: Option<&str>,
+    reviewer: Option<&str>,
+    requester: Option<&str>,
+    reassignments: &[kaijutsu_types::AskReassignment],
+    viewer: Option<kaijutsu_types::PrincipalId>,
+    performer_fallback: &str,
+) -> String {
+    let first = asker
+        .filter(|s| !s.is_empty())
+        .unwrap_or(performer_fallback);
+    let mut chain = vec![first.to_string()];
+    if !reassignments.is_empty() {
+        for hop in reassignments {
+            if let Some(from) = hop.from.as_ref() {
+                let lbl = actor_label(from, viewer);
+                if chain.last().map(String::as_str) != Some(lbl) {
+                    chain.push(lbl.to_string());
+                }
+            }
+            let to_lbl = actor_label(&hop.to, viewer);
+            if chain.last().map(String::as_str) != Some(to_lbl) {
+                chain.push(to_lbl.to_string());
+            }
+        }
+    } else if let Some(rev) = reviewer.filter(|s| !s.is_empty() && *s != "—")
+        && chain.last().map(String::as_str) != Some(rev)
+    {
+        chain.push(rev.to_string());
+    }
+    let mut joined = chain.join(" → ");
+    if let Some(req) = requester.filter(|s| !s.is_empty())
+        && Some(req) != asker
+        && Some(req) != reviewer
+        && !chain.iter().any(|c| c == req)
+    {
+        joined.push_str(&format!(", req {req}"));
+    }
+    joined
+}
+
+fn format_decision_lifecycle<'a>(
+    status: &str,
+    decided_time: Option<&str>,
+    decision: Option<&'a kaijutsu_types::AskDecision>,
+    viewer: Option<kaijutsu_types::PrincipalId>,
+    redeemed: &RedeemedMark,
+) -> (Option<String>, Option<&'a str>) {
+    if matches!(status, "pending" | "claimed") && decision.is_none() {
+        return (None, None);
+    }
+    let opt = decision.and_then(|d| d.option.as_deref());
+    let scope = decision.and_then(|d| d.remember_scope.as_deref());
+    let actor = decision
+        .and_then(|d| d.decided_by.as_ref())
+        .map(|by| actor_label(by, viewer));
+    let reason = decision
+        .and_then(|d| d.auto_reason.as_deref())
+        .filter(|r| !r.is_empty());
+
+    let core = match opt {
+        Some("auto_allow") => "✓ auto rule".to_string(),
+        Some("cancel" | "prompt_cancelled") => match actor {
+            Some(who) => format!("⊘ cancelled by {who}"),
+            None => "⊘ cancelled".to_string(),
+        },
+        _ if status == "allowed" || matches!(opt, Some("allow_once" | "allow_always" | "allow")) => {
+            let mode = match (opt, scope) {
+                (Some("allow_always"), _) | (_, Some("always")) => "global rule",
+                (_, Some("character")) => "character rule",
+                (_, Some("session")) => "session rule",
+                _ => "once",
+            };
+            match actor {
+                Some(who) => format!("✓ {mode} by {who}"),
+                None => format!("✓ allowed ({mode})"),
+            }
+        }
+        _ if status == "denied" || opt == Some("deny") => {
+            let scope_note = match scope {
+                Some("always") => " (global rule)",
+                Some("character") => " (character rule)",
+                Some("session") => " (session rule)",
+                _ => "",
+            };
+            match actor {
+                Some(who) => format!("✗ denied{scope_note} by {who}"),
+                None => format!("✗ denied{scope_note}"),
+            }
+        }
+        _ if status == "expired" => "⊘ expired".to_string(),
+        _ if status == "abandoned" => "⊘ abandoned".to_string(),
+        _ => format!("· {status}"),
+    };
+
+    let mut line = core;
+    if let Some(t) = decided_time.filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" at {t}"));
+    }
+    if let Some(clause) = redeemed.detail_clause(status) {
+        line.push_str(&format!(" · {clause}"));
+    }
+    (Some(line), reason)
+}
+
 /// Build the rich master/detail preview lines for the currently selected row:
-/// identity + cwd header, optional gloss summary, parsed `⚖` guardian badge,
-/// verbatim statements, and any extra notes / env / decision facts.
+/// identity + lineage + compact cwd header, one-line decision + redemption
+/// lifecycle, parsed `⚖` guardian badge, optional gloss summary, and command.
 fn selected_preview_lines(
     app: &crate::app::App,
     view: &LedgerViewState,
@@ -482,10 +657,7 @@ fn selected_preview_lines(
     let Some(sel_row) = visible.get(view.selected).copied() else {
         return Vec::new();
     };
-    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let home = HOME
-        .get_or_init(|| dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok()))
-        .as_deref();
+    let home = cached_home_dir();
 
     if let Some(detail) = view.selected_detail() {
         let summary = &detail.summary;
@@ -494,29 +666,55 @@ fn selected_preview_lines(
             .map(|ctx| context_facts(app, ctx))
             .unwrap_or_else(|| ("(unknown)".into(), crate::app::NO_PERFORMER.into()));
         let hook = detail.tool.as_deref().unwrap_or("-");
-        let asker = summary.performer.as_ref().map(|p| p.name.as_str()).unwrap_or(&perf);
-        let rev = summary.reviewer.as_ref().map(|p| p.name.as_str()).unwrap_or("—");
+        let asker = summary.performer.as_ref().map(|p| actor_label(p, app.principal));
+        let rev = summary.reviewer.as_ref().map(|p| actor_label(p, app.principal));
+        let req = summary.requester.as_ref().map(|p| actor_label(p, app.principal));
+        let chain = format_actor_chain(
+            asker,
+            rev,
+            req,
+            &detail.reassignments,
+            app.principal,
+            &perf,
+        );
         let cwd_part = detail
             .cwd
             .as_deref()
-            .map(|c| format!(" · cwd: {}", kaijutsu_present::kaish::compact_path(c, home, 32)))
+            .map(|c| format!(" · {}", kaijutsu_present::kaish::compact_path(c, home, 34)))
             .unwrap_or_default();
 
         let mut lines = Vec::new();
         let meta = format!(
-            "  ask {} · {hook} · {ctx_label} ({asker} → {rev}){cwd_part}",
+            "  {} · {hook} · {ctx_label} ({chain}){cwd_part}",
             short_ask(&summary.request_id),
         );
         lines.push(Line::from(Span::styled(ellipsize(&meta, width), palette.compose())));
 
-        let row_gloss = match sel_row {
-            LedgerRow::Pending(r) => r.gloss.as_deref(),
-            LedgerRow::Answered(r) => r.gloss.as_deref(),
-        };
-        if let Some(g) = row_gloss.filter(|s| !s.is_empty()) {
+        let decided_time = summary
+            .decided_at_ms
+            .map(|at| crate::render::wallclock(at.max(0) as u64));
+        let redeemed = RedeemedMark::from_detail(detail);
+        let (dec_line, dec_reason) = format_decision_lifecycle(
+            summary.status.as_str(),
+            decided_time.as_deref(),
+            detail.decision.as_ref(),
+            app.principal,
+            &redeemed,
+        );
+        if let Some(headline) = dec_line {
+            let dec_text = match dec_reason {
+                Some(r) => format!("{headline} — {r}"),
+                None => headline,
+            };
             lines.push(Line::from(Span::styled(
-                ellipsize(&format!("  summary:   {g}"), width),
+                ellipsize(&format!("  decision:  {dec_text}"), width),
                 palette.status(),
+            )));
+        }
+        if let Some(abandoned) = detail.publication_abandoned.as_deref() {
+            lines.push(Line::from(Span::styled(
+                ellipsize(&format!("  retired:   {abandoned}"), width),
+                palette.warning(),
             )));
         }
 
@@ -529,6 +727,17 @@ fn selected_preview_lines(
             }
         }
 
+        let row_gloss = match sel_row {
+            LedgerRow::Pending(r) => r.gloss.as_deref(),
+            LedgerRow::Answered(r) => r.gloss.as_deref(),
+        };
+        if let Some(g) = row_gloss.filter(|s| !s.is_empty()) {
+            lines.push(Line::from(Span::styled(
+                ellipsize(&format!("  summary:   {g}"), width),
+                palette.status(),
+            )));
+        }
+
         let stmts: Vec<&str> = if summary.statements.is_empty() {
             vec![summary.description.split("\n\n").next().unwrap_or("")]
         } else {
@@ -539,24 +748,12 @@ fn selected_preview_lines(
             for w in wrap_plain(stmt, width.saturating_sub(13)) {
                 let pfx = if first_stmt {
                     first_stmt = false;
-                    "  verbatim:  "
+                    "  command:   "
                 } else {
                     "             "
                 };
                 lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
             }
-        }
-
-        if let Some(d) = &detail.decision {
-            let (headline, reason) = format_ask_decision(d);
-            let dec_text = match reason {
-                Some(r) if !r.is_empty() => format!("{headline} — {r}"),
-                _ => headline,
-            };
-            lines.push(Line::from(Span::styled(
-                ellipsize(&format!("  decision:  {dec_text}"), width),
-                palette.divider(),
-            )));
         }
 
         for note in other_notes {
@@ -574,26 +771,26 @@ fn selected_preview_lines(
         LedgerRow::Pending(r) => {
             lines.push(Line::from(Span::styled(
                 ellipsize(
-                    &format!("  ask {} · {} · {} ({})", short_ask(&r.request_id), r.hook, r.context_label, r.performer),
+                    &format!("  {} · {} · {} ({})", short_ask(&r.request_id), r.hook, r.context_label, r.performer),
                     width,
                 ),
                 palette.compose(),
             )));
             for (i, w) in wrap_plain(&r.statement, width.saturating_sub(13)).into_iter().enumerate() {
-                let pfx = if i == 0 { "  verbatim:  " } else { "             " };
+                let pfx = if i == 0 { "  command:   " } else { "             " };
                 lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
             }
         }
         LedgerRow::Answered(r) => {
             lines.push(Line::from(Span::styled(
                 ellipsize(
-                    &format!("  ask {} · {} · {}", short_ask(&r.request_id), r.context_label, r.redeemed.text()),
+                    &format!("  {} · {} · {}", short_ask(&r.request_id), r.context_label, r.redeemed.cell()),
                     width,
                 ),
                 palette.compose(),
             )));
             for (i, w) in wrap_plain(&r.statement, width.saturating_sub(13)).into_iter().enumerate() {
-                let pfx = if i == 0 { "  verbatim:  " } else { "             " };
+                let pfx = if i == 0 { "  command:   " } else { "             " };
                 lines.push(Line::from(Span::styled(format!("{pfx}{w}"), palette.status())));
             }
         }
@@ -617,6 +814,9 @@ fn build_ask_detail_lines(
         .map(|entry| (entry.name.clone(), entry.value.clone()))
         .collect();
     let notes = extra_ask_notes(summary, false);
+    let decided_time = summary
+        .decided_at_ms
+        .map(|at| crate::render::wallclock(at.max(0) as u64));
     let view = AskDetailView {
         request_id: &summary.request_id,
         status: summary.status.as_str(),
@@ -624,20 +824,20 @@ fn build_ask_detail_lines(
         hook: detail.tool.as_deref(),
         context_label: &context_label,
         performer: &performer,
-        requester: summary.requester.as_ref().map(|who| who.name.as_str()),
-        asker: summary.performer.as_ref().map(|who| who.name.as_str()),
-        reviewer: summary.reviewer.as_ref().map(|who| who.name.as_str()),
+        requester: summary.requester.as_ref().map(|who| actor_label(who, app.principal)),
+        asker: summary.performer.as_ref().map(|who| actor_label(who, app.principal)),
+        reviewer: summary.reviewer.as_ref().map(|who| actor_label(who, app.principal)),
         statements: &summary.statements,
         exec_source: detail.exec_source.as_deref(),
         cwd: detail.cwd.as_deref(),
         env: &env,
         notes: &notes,
         decision: detail.decision.as_ref(),
+        decided_time: decided_time.as_deref(),
+        viewer_principal: app.principal,
+        reassignments: &detail.reassignments,
         publication_abandoned: detail.publication_abandoned.as_deref(),
-        redeemed: match detail.redeemed_at_ms {
-            Some(at) => RedeemedMark::At(crate::render::wallclock(at as u64)),
-            None => RedeemedMark::Never,
-        },
+        redeemed: RedeemedMark::from_detail(detail),
     };
     render_ask_detail(&view, width, &app.palette)
 }
@@ -700,86 +900,130 @@ pub fn extra_ask_notes(summary: &kaijutsu_types::AskSummary, include_env_note: b
     notes
 }
 
-/// Format an ask decision into headline and optional reason.
-pub fn format_ask_decision(d: &kaijutsu_types::AskDecision) -> (String, Option<&str>) {
-    let who = d.decided_by.as_ref().map(|p| p.name.as_str()).unwrap_or("policy");
-    let opt = d.option.as_deref().map(|o| format!(" ({o})")).unwrap_or_default();
-    let scope = d.remember_scope.as_deref().map(|s| format!(" [remember: {s}]")).unwrap_or_default();
-    let headline = format!("{who}{opt}{scope}");
-    (headline, d.auto_reason.as_deref())
-}
-
-/// One ask shown in full (`Enter` on a ledger row, or the ask card's
-/// `[v]iew ledger` having answered nothing yet): every field
-/// [`kaijutsu_types::AskDetail`] carries, laid out one per line, including
-/// the env snapshot an approval runs with.
+/// One ask shown in full (`Enter` on a ledger row): dense 2-line identity and
+/// lineage header, single-line decision + redemption lifecycle, parsed `⚖`
+/// guardian probabilities, command statements (omitting duplicate `exec_source`),
+/// and horizontally packed environment bindings.
 pub fn render_ask_detail(detail: &AskDetailView<'_>, width: u16, palette: &Palette) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
+    let body_w = width.saturating_sub(11).max(8);
+    let home = cached_home_dir();
+
+    let hook_part = match detail.hook.filter(|h| !h.is_empty() && *h != "-") {
+        Some(h) => format!(" / {h}"),
+        None => String::new(),
+    };
+    let head = format!(
+        "ask:       {} · {} · {}{hook_part}",
+        detail.request_id, detail.status, detail.origin,
+    );
+    let chain = format_actor_chain(
+        detail.asker,
+        detail.reviewer,
+        detail.requester,
+        detail.reassignments,
+        detail.viewer_principal,
+        detail.performer,
+    );
+    let cwd_part = detail
+        .cwd
+        .map(|c| format!(" · cwd {}", kaijutsu_present::kaish::compact_path(c, home, 48)))
+        .unwrap_or_default();
+    let lane = format!("lane:      {} ({chain}){cwd_part}", detail.context_label);
+
     let mut lines = vec![
-        Line::from(Span::styled(format!("ask:        {}", detail.request_id), palette.status())),
-        Line::from(Span::styled(format!("status:     {}", detail.status), palette.status())),
-        Line::from(Span::styled(format!("origin:     {}", detail.origin), palette.status())),
-        Line::from(Span::styled(
-            format!("context:    {} ({})", detail.context_label, detail.performer),
-            palette.status(),
-        )),
+        Line::from(Span::styled(ellipsize(&head, width), palette.compose())),
+        Line::from(Span::styled(ellipsize(&lane, width), palette.status())),
     ];
-    if let Some(reason) = detail.publication_abandoned {
-        lines.push(Line::from(Span::styled("publication: abandoned", palette.warning())));
-        for row in wrap_plain(reason, width) {
-            lines.push(Line::from(Span::styled(row, palette.warning())));
+
+    let (dec_line, dec_reason) = format_decision_lifecycle(
+        detail.status,
+        detail.decided_time,
+        detail.decision,
+        detail.viewer_principal,
+        &detail.redeemed,
+    );
+    if let Some(headline) = dec_line {
+        for (i, row) in wrap_plain(&headline, body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "decision:  " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.status())));
         }
-    }
-    if let Some(hook) = detail.hook {
-        lines.push(Line::from(Span::styled(format!("hook:       {hook}"), palette.status())));
-    }
-    if let Some(requester) = detail.requester {
-        lines.push(Line::from(Span::styled(format!("requester:  {requester}"), palette.status())));
-    }
-    if let Some(asker) = detail.asker {
-        lines.push(Line::from(Span::styled(format!("asker:      {asker}"), palette.status())));
-    }
-    if let Some(reviewer) = detail.reviewer {
-        lines.push(Line::from(Span::styled(format!("reviewer:   {reviewer}"), palette.status())));
-    }
-    for statement in detail.statements {
-        for row in wrap_plain(statement, width.saturating_sub(12)) {
-            lines.push(Line::from(Span::styled(format!("statement:  {row}"), palette.status())));
-        }
-    }
-    if let Some(source) = detail.exec_source {
-        lines.push(Line::from(Span::styled(format!("exec_source: {source}"), palette.status())));
-    }
-    if let Some(cwd) = detail.cwd {
-        lines.push(Line::from(Span::styled(format!("cwd:        {cwd}"), palette.status())));
-    }
-    for (name, value) in detail.env {
-        let text = match value {
-            Some(v) => format!("env:        {name}={v}"),
-            None => format!("env:        {name} unset"),
-        };
-        lines.push(Line::from(Span::styled(text, palette.divider())));
-    }
-    for note in detail.notes {
-        for row in wrap_plain(note, width.saturating_sub(12)) {
-            lines.push(Line::from(Span::styled(format!("note:       {row}"), palette.divider())));
-        }
-    }
-    if let Some(d) = detail.decision {
-        let (headline, reason) = format_ask_decision(d);
-        lines.push(Line::from(Span::styled(format!("decision:   {headline}"), palette.status())));
-        if let Some(r) = reason {
-            for row in wrap_plain(r, width.saturating_sub(12)) {
-                lines.push(Line::from(Span::styled(format!("reason:     {row}"), palette.divider())));
+        if let Some(r) = dec_reason {
+            for (i, row) in wrap_plain(r, body_w).into_iter().enumerate() {
+                let pfx = if i == 0 { "reason:    " } else { "           " };
+                lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.divider())));
             }
         }
     }
+
+    if let Some(reason) = detail.publication_abandoned {
+        for (i, row) in wrap_plain(reason, body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "retired:   " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.warning())));
+        }
+    }
+
+    let (badge, other_notes) = kaijutsu_present::kaish::parse_guardian_notes(detail.notes);
+    if let Some(b) = badge {
+        for (i, row) in wrap_plain(&b.compact_line(), body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "guardian:  " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.warning())));
+        }
+    }
+    for note in other_notes {
+        for (i, row) in wrap_plain(&note, body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "note:      " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.divider())));
+        }
+    }
+
+    let mut first_cmd = true;
+    for statement in detail.statements {
+        for row in wrap_plain(statement, body_w) {
+            let pfx = if first_cmd {
+                first_cmd = false;
+                "command:   "
+            } else {
+                "           "
+            };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.status())));
+        }
+    }
+
+    let joined_stmts = detail.statements.join("\n");
+    if let Some(source) = detail
+        .exec_source
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != joined_stmts.trim())
+    {
+        for (i, row) in wrap_plain(source, body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "source:    " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.divider())));
+        }
+    }
+
+    if !detail.env.is_empty() {
+        let env_items: Vec<String> = detail
+            .env
+            .iter()
+            .map(|(name, value)| match value {
+                Some(v) => format!("{name}={v}"),
+                None => format!("{name} unset"),
+            })
+            .collect();
+        for (i, row) in wrap_items(&env_items, body_w).into_iter().enumerate() {
+            let pfx = if i == 0 { "env:       " } else { "           " };
+            lines.push(Line::from(Span::styled(format!("{pfx}{row}"), palette.divider())));
+        }
+    }
+
     lines.push(Line::from(Span::styled(
-        format!("redeemed:   {}", detail.redeemed.text()),
-        palette.status(),
-    )));
-    lines.push(Line::from(Span::styled(
-        if matches!(detail.status, "pending" | "claimed") { "a allow once  A allow always  d deny  Esc back" } else { "Esc back" }.to_string(),
+        if matches!(detail.status, "pending" | "claimed") {
+            "a allow once  A allow always  d deny  Esc back"
+        } else {
+            "Esc back"
+        }
+        .to_string(),
         palette.divider(),
     )));
     lines
@@ -804,6 +1048,9 @@ pub struct AskDetailView<'a> {
     pub env: &'a [(String, Option<String>)],
     pub notes: &'a [&'a str],
     pub decision: Option<&'a kaijutsu_types::AskDecision>,
+    pub decided_time: Option<&'a str>,
+    pub viewer_principal: Option<kaijutsu_types::PrincipalId>,
+    pub reassignments: &'a [kaijutsu_types::AskReassignment],
     pub redeemed: RedeemedMark,
     pub publication_abandoned: Option<&'a str>,
 }
@@ -1036,21 +1283,49 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_view_carries_both_sections_and_the_key_line() {
+    fn the_ledger_view_carries_both_sections_column_headers_and_the_key_line() {
         let rows = vec![
             pending("p1", "kaijutsu"),
             pending("p2", "scorer"),
             answered("a1", "kaijutsu", RedeemedMark::At("13:58".to_string())),
+            LedgerRow::Answered(AnsweredRow {
+                request_id: "a2-char".into(),
+                time: Some("13:54".into()),
+                context_label: "monday-rc".into(),
+                decision: Some("char".into()),
+                principal: Some("user".into()),
+                redeemed: RedeemedMark::AtLag {
+                    when: "13:54".into(),
+                    lag: "+4s".into(),
+                },
+                statement: "cargo test -p kaijutsu-tui".into(),
+                gloss: None,
+            }),
+            LedgerRow::Answered(AnsweredRow {
+                request_id: "a3-worker".into(),
+                time: Some("13:51".into()),
+                context_label: "kaijutsu".into(),
+                decision: Some("auto".into()),
+                principal: Some("rule".into()),
+                redeemed: RedeemedMark::Queued,
+                statement: "rg -n status_line crates/".into(),
+                gloss: None,
+            }),
         ];
         let lines = render_ledger(&rows, "", 0, 100, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(text[0].starts_with("LEDGER"), "got {text:?}");
         assert!(text[0].contains("pending 2"), "got {text:?}");
-        assert!(text[0].contains("answered 1"), "got {text:?}");
+        assert!(text[0].contains("answered 3"), "got {text:?}");
         assert!(text.iter().any(|l| l == "PENDING"));
+        assert!(text.iter().any(|l| l.contains("ID") && l.contains("AGE") && l.contains("HOOK") && l.contains("COMMAND")));
         assert!(text.iter().any(|l| l == "ANSWERED"));
+        assert!(text.iter().any(|l| l.contains("ID") && l.contains("TIME") && l.contains("DECISION") && l.contains("  R ") && l.contains("COMMAND")));
+        assert!(text.iter().any(|l| l.starts_with("────")), "expected section divider rule: {text:?}");
         assert!(text.iter().any(|l| l.contains("p1") && l.contains("shell_write")));
-        assert!(text.iter().any(|l| l.contains("a1") && l.contains("redeemed 13:58")));
+        assert!(text.iter().any(|l| l.contains("a1") && l.contains("once (user)") && l.contains("  R ")), "got {text:?}");
+        assert!(text.iter().any(|l| l.contains("a2") && l.contains("char (user)") && l.contains(" +4s ")), "got {text:?}");
+        assert!(text.iter().any(|l| l.contains("a3") && l.contains("auto (rule)") && l.contains("  W ")), "got {text:?}");
         assert_eq!(text.last().unwrap(), "a allow once  A allow always (global)  d deny  Enter show  j/k move  / filter  Esc back");
     }
 
@@ -1059,7 +1334,7 @@ mod tests {
         let rows = vec![answered("a1", "kaish", RedeemedMark::Never)];
         let lines = render_ledger(&rows, "", 0, 100, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
-        assert!(text.iter().any(|l| l.trim_end().ends_with('—') || l.contains(" —  ")), "got {text:?}");
+        assert!(text.iter().any(|l| l.contains("a1") && l.contains("  —   ")), "got {text:?}");
     }
 
     #[test]
@@ -1086,29 +1361,38 @@ mod tests {
             requester: Some("amy"),
             asker: Some("coder"),
             reviewer: Some("amy"),
-            statements: &["rm -rf ~/src/wt/kaish-arith".to_string()],
-            exec_source: Some("kaish"),
-            cwd: Some("/home/amy/src/wt/kaish-arith"),
+            statements: &["rm -rf /work/wt/kaish-arith".to_string()],
+            // Identical `exec_source` is omitted; a distinct one renders as `source:`.
+            exec_source: Some("rm -rf /work/wt/kaish-arith"),
+            cwd: Some("/work/wt/kaish-arith"),
             env: &env,
             notes: &[],
             decision: None,
+            decided_time: None,
+            viewer_principal: None,
+            reassignments: &[],
             redeemed: RedeemedMark::Never,
             publication_abandoned: None,
         };
         let lines = render_ask_detail(&detail, 100, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
-        assert!(text.iter().any(|l| l.contains("cwd:") && l.contains("kaish-arith")));
-        assert!(text.iter().any(|l| l == "env:        TARGET=kaish-arith"));
-        assert!(text.iter().any(|l| l == "env:        FORCE unset"));
-        assert!(text.iter().any(|l| l.contains("redeemed:   —")));
-        assert!(text.iter().any(|l| l == "asker:      coder"));
-        assert!(text.iter().any(|l| l == "reviewer:   amy"));
+        assert!(text[0].contains("01a04eb6 · pending · shell_gate / shell_write"), "{text:?}");
+        assert!(text[1].contains("kaijutsu (coder → amy)") && text[1].contains("cwd /work/wt/kaish-arith"), "{text:?}");
+        assert!(!text.iter().any(|l| l.starts_with("source:")), "duplicate exec_source must be omitted: {text:?}");
+        assert!(!text.iter().any(|l| l.starts_with("decision:")), "open pending ask has no decision row: {text:?}");
+        assert!(text.iter().any(|l| l == "env:       TARGET=kaish-arith  FORCE unset"), "{text:?}");
         for status in ["allowed", "denied", "abandoned"] {
-            let retired = AskDetailView { status, redeemed: RedeemedMark::At("12:00".into()),
-                publication_abandoned: Some("Caller stopped. Source did not run."), ..detail };
-            let text: Vec<String> = render_ask_detail(&retired, 45, &Palette::builtin()).iter().map(line_text).collect();
-            assert!(text.iter().any(|line| line.contains(&format!("status:     {status}"))));
-            assert!(text.iter().any(|line| line.contains("publication: abandoned")), "{text:?}");
+            let retired = AskDetailView {
+                status,
+                decided_time: Some("12:00"),
+                redeemed: RedeemedMark::At("12:00".into()),
+                publication_abandoned: Some("Caller stopped. Source did not run."),
+                ..detail
+            };
+            let text: Vec<String> = render_ask_detail(&retired, 60, &Palette::builtin()).iter().map(line_text).collect();
+            assert!(text[0].contains(&format!(" · {status} · ")), "{text:?}");
+            assert!(text.iter().any(|line| line.starts_with("decision:") && line.contains("redeemed 12:00")), "{text:?}");
+            assert!(text.iter().any(|line| line.starts_with("retired:")), "{text:?}");
             assert!(text.join(" ").contains("Source did not run."), "{text:?}");
             assert_eq!(text.last().unwrap(), "Esc back", "an answered ask offers no decision keys");
         }
@@ -1138,11 +1422,12 @@ mod tests {
     }
 
     #[test]
-    fn render_ask_detail_renders_notes_and_decision() {
+    fn render_ask_detail_renders_parsed_guardian_badge_and_compact_decision() {
+        let me = PrincipalId::new();
         let decision = kaijutsu_types::AskDecision {
-            decided_by: Some(kaijutsu_types::PrincipalRef { id: PrincipalId::new(), name: "jev".into() }),
+            decided_by: Some(kaijutsu_types::PrincipalRef { id: me, name: "amy".into() }),
             option: Some("allow_once".into()),
-            remember_scope: None,
+            remember_scope: Some("character".into()),
             auto_reason: Some("high confidence".into()),
         };
         let detail = AskDetailView {
@@ -1152,23 +1437,37 @@ mod tests {
             hook: Some("shell_write"),
             context_label: "kaijutsu",
             performer: "coder",
-            requester: Some("amy"),
+            requester: Some("user"),
             asker: Some("coder"),
-            reviewer: Some("amy"),
+            reviewer: Some("user"),
             statements: &["rm -rf target".into()],
-            exec_source: Some("kaish"),
-            cwd: Some("/home/amy/src/wt/kaish"),
+            exec_source: Some("rm -rf target"),
+            cwd: Some("/work/wt/kaish"),
             env: &[],
-            notes: &["decisions judge: p(allow) 0.9"],
+            notes: &[
+                "decisions judge (openrouter/jev) answered ask: p(allow) 0.120, p(ask) 0.850, p(report) 0.030; allowing requires a choice of allow and p(allow) >= 0.9",
+            ],
             decision: Some(&decision),
-            redeemed: RedeemedMark::At("12:00".into()),
+            decided_time: Some("11:59"),
+            viewer_principal: Some(me),
+            reassignments: &[],
+            redeemed: RedeemedMark::AtLag {
+                when: "12:00".into(),
+                lag: "+4s".into(),
+            },
             publication_abandoned: None,
         };
         let lines = render_ask_detail(&detail, 100, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
-        assert!(text.iter().any(|l| l.contains("note:       decisions judge")));
-        assert!(text.iter().any(|l| l.contains("decision:   jev (allow_once)")));
-        assert!(text.iter().any(|l| l.contains("reason:     high confidence")));
+        assert!(
+            text.iter().any(|l| l == "decision:  ✓ character rule by user at 11:59 · redeemed 12:00 (+4s)"),
+            "got {text:?}",
+        );
+        assert!(text.iter().any(|l| l == "reason:    high confidence"), "got {text:?}");
+        assert!(
+            text.iter().any(|l| l == "guardian:  ⚖ jev · ask 85% (allow 12%, report 3%)"),
+            "got {text:?}",
+        );
     }
 
     #[test]

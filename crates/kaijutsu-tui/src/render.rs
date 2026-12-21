@@ -1876,8 +1876,10 @@ mod tests {
         draw_ledger(&mut terminal, &app, false).expect("draw ledger");
         let screen = rows(&terminal);
         assert!(screen[0].contains("LEDGER"), "header on row 0: {screen:?}");
+        assert!(screen[2].contains("ID") && screen[2].contains("COMMAND"), "aligned column header: {screen:?}");
+        assert!(screen[3].starts_with("────"), "divider rule under column header: {screen:?}");
         assert!(screen.iter().any(|l| l.contains("01a04eb0") && l.contains("[git]")), "8-char id and kaish verb chip fit at 80 cols: {screen:?}");
-        assert!(screen.iter().any(|l| l.contains("verbatim:")), "master/detail preview pane renders: {screen:?}");
+        assert!(screen.iter().any(|l| l.contains("command:")), "master/detail preview pane renders: {screen:?}");
         assert!(screen.last().unwrap().contains("Esc back"), "key hints on footer row: {screen:?}");
     }
 

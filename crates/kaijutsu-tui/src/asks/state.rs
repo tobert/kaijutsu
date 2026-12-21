@@ -71,35 +71,87 @@ pub struct AnsweredRow {
     /// no stamp.
     pub time: Option<String>,
     pub context_label: String,
-    /// `"allow once"`, `"allow always"`, `"deny"` — or `None` when the wire
-    /// carried only `status` (`allowed`/`denied`) and not `decided_option`.
+    /// Compact decision token (`"once"`, `"always"`, `"char"`, `"session"`,
+    /// `"auto"`, `"deny"`, `"cancel"`, `"expired"`, `"abandoned"`), or `None`
+    /// when unknown.
     pub decision: Option<String>,
-    /// Who decided it — `you`, a principal's short id, or `None` for a
-    /// rule's auto-decision.
+    /// Who decided it — `"user"` for the viewer's own principal, a reviewer's
+    /// name (`"senpai"`), `"rule"` for standing-rule auto-allow, or `None`.
     pub principal: Option<String>,
-    /// `redeemed <time>` / `redeemed ×N` / `—`, pre-formatted by the caller
-    /// because a rule's redeem count is a different query than the ask's own
-    /// `redeemed_at` and this module has no opinion on which a caller used.
+    /// Multi-state redemption indicator for the `R` table column and detail line.
     pub redeemed: RedeemedMark,
     pub statement: String,
     /// Optional smooshed command gloss from the watched `ToolCall` block.
     pub gloss: Option<String>,
 }
 
-/// How an answered row's redemption renders.
+/// Multi-state redemption status of an answered ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedeemedMark {
-    /// This exact ask's decision was never redeemed.
+    /// Answer has not been consumed (`—`).
     Never,
-    /// This exact ask's decision was redeemed once, at this wallclock.
+    /// Allowed stored command waiting on the approval worker (`W`).
+    Queued,
+    /// Invocation retired before result publication (`⊘`).
+    Retired,
+    /// Consumed within `<2s` of decision at `wallclock` (`R` in table).
     At(String),
+    /// Consumed `>=2s` after decision (`+4s`, `+2m` in table).
+    AtLag { when: String, lag: String },
 }
 
 impl RedeemedMark {
-    pub(super) fn text(&self) -> String {
+    /// Derive the redemption state from a full [`AskDetail`] record.
+    pub fn from_detail(detail: &AskDetail) -> Self {
+        if let Some(at) = detail.redeemed_at_ms {
+            let when = crate::render::wallclock(at.max(0) as u64);
+            let lag_ms = detail
+                .summary
+                .decided_at_ms
+                .and_then(|d| u64::try_from(at.saturating_sub(d)).ok())
+                .filter(|&ms| ms >= 2_000);
+            if let Some(ms) = lag_ms {
+                let lag = format!(
+                    "+{}",
+                    crate::status::format_age(std::time::Duration::from_millis(ms))
+                );
+                return Self::AtLag { when, lag };
+            }
+            return Self::At(when);
+        }
+        if detail.publication_abandoned.is_some() {
+            return Self::Retired;
+        }
+        if detail.exec_source.is_some()
+            && detail.summary.status == kaijutsu_types::AskStatus::Allowed
+        {
+            return Self::Queued;
+        }
+        Self::Never
+    }
+
+    /// Compact 1-to-4 char token for the `ANSWERED` table's `R` column.
+    pub(super) fn cell(&self) -> &str {
         match self {
-            Self::Never => "—".to_string(),
-            Self::At(when) => format!("redeemed {when}"),
+            Self::Never => "—",
+            Self::Queued => "W",
+            Self::Retired => "⊘",
+            Self::At(_) => "R",
+            Self::AtLag { lag, .. } => lag.as_str(),
+        }
+    }
+
+    /// Human-dense clause appended to a decision lifecycle line in detail views.
+    pub(super) fn detail_clause(&self, status: &str) -> Option<String> {
+        match self {
+            Self::At(when) => Some(format!("redeemed {when}")),
+            Self::AtLag { when, lag } => Some(format!("redeemed {when} ({lag})")),
+            Self::Queued => Some("queued on worker".to_string()),
+            Self::Retired => Some("retired before publish".to_string()),
+            Self::Never if matches!(status, "allowed" | "denied") => {
+                Some("unredeemed".to_string())
+            }
+            Self::Never => None,
         }
     }
 }
@@ -147,9 +199,12 @@ impl LedgerRow {
                 r.statement
             ),
             Self::Answered(r) => format!(
-                "{} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 r.request_id,
                 r.context_label,
+                r.decision.as_deref().unwrap_or(""),
+                r.principal.as_deref().unwrap_or(""),
+                r.redeemed.cell(),
                 r.gloss.as_deref().unwrap_or(""),
                 r.statement
             ),

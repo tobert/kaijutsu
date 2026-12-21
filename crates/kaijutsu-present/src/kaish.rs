@@ -548,22 +548,57 @@ pub fn parse_guardian_notes(notes: &[&str]) -> (Option<GuardianBadge>, Vec<Strin
 
 fn try_parse_guardian_line(note: &str) -> Option<GuardianBadge> {
     // Matches e.g.:
-    // `judge (decisions) answered ask: p(allow) 0.412, p(ask) 0.571, p(report) 0.017; allowing requires...`
-    // or `guardian (luna-guardian) answered deny: medium risk — writes outside cwd`
+    // `decisions judge (openrouter/jev) answered ask: p(allow) 0.412, p(ask) 0.571, p(report) 0.017; allowing requires...`
+    // `decisions judge (openrouter/jev): p(allow) 0.120, p(ask) 0.850, p(report) 0.030`
+    // `decisions judge: p(allow) 0.9`
+    // `guardian (luna-guardian) answered deny: medium risk — writes outside cwd`
     let trimmed = note.trim();
-    let open = trimmed.find('(')?;
-    let kind_word = trimmed[..open].trim();
-    if !matches!(kind_word, "judge" | "guardian" | "council") {
+    let (kind_word, judge_raw, rest) = if let Some(open) = trimmed.find('(')
+        && trimmed[..open]
+            .trim()
+            .pipe_is_judge_noun()
+    {
+        let kind = trimmed[..open].trim();
+        let after_open = &trimmed[open + 1..];
+        let close = after_open.find(')')?;
+        let inside = after_open[..close].trim();
+        let after_close = after_open[close + 1..].trim();
+        (kind, inside, after_close)
+    } else if let Some((kind, after_colon)) = trimmed.split_once(':')
+        && kind.trim().pipe_is_judge_noun()
+    {
+        (kind.trim(), kind.trim(), after_colon.trim())
+    } else {
         return None;
-    }
-    let after_open = &trimmed[open + 1..];
-    let close = after_open.find(')')?;
-    let judge = after_open[..close].trim();
-    let after_close = after_open[close + 1..].trim();
-    let answered = after_close.strip_prefix("answered ")?;
-    let (verdict_raw, detail_raw) = answered.split_once(':')?;
-    let verdict = verdict_raw.trim().to_string();
-    let detail = detail_raw.trim();
+    };
+
+    let judge_leaf = judge_raw.rsplit('/').next().unwrap_or(judge_raw).trim();
+    let judge = if judge_leaf.is_empty() {
+        kind_word.to_string()
+    } else {
+        judge_leaf.to_string()
+    };
+
+    let (explicit_verdict, detail_raw) = if let Some(answered) = rest.strip_prefix("answered ") {
+        let (v, d) = answered.split_once(':')?;
+        (Some(v.trim().to_string()), d.trim())
+    } else if let Some(stripped) = rest.strip_prefix(':') {
+        (None, stripped.trim())
+    } else if !trimmed[..trimmed.find(':').unwrap_or(0)].contains('(') {
+        (None, rest)
+    } else {
+        return None;
+    };
+
+    // Strip trailing retry timing suffix like `(2 attempts in 140 ms)`.
+    let detail = if let Some(idx) = detail_raw.rfind(" (")
+        && detail_raw.ends_with(" ms)")
+        && detail_raw[idx..].contains("attempt")
+    {
+        detail_raw[..idx].trim()
+    } else {
+        detail_raw
+    };
 
     let parse_pct = |key: &str| -> Option<u8> {
         let idx = detail.find(key)?;
@@ -579,26 +614,51 @@ fn try_parse_guardian_line(note: &str) -> Option<GuardianBadge> {
     let p_allow = parse_pct("p(allow)");
     let p_ask = parse_pct("p(ask)");
     let p_report = parse_pct("p(report)");
+    if explicit_verdict.is_none() && p_allow.is_none() && p_ask.is_none() && p_report.is_none() {
+        return None;
+    }
+
+    let verdict = explicit_verdict.unwrap_or_else(|| {
+        let a = p_allow.unwrap_or(0);
+        let k = p_ask.unwrap_or(0);
+        let r = p_report.unwrap_or(0);
+        if r > a && r >= k {
+            "report".to_string()
+        } else if a >= k {
+            "allow".to_string()
+        } else {
+            "ask".to_string()
+        }
+    });
+
     let rationale = if p_allow.is_some() {
         // Strip boilerplate `; allowing requires a choice of allow...`
-        detail
-            .split_once(';')
-            .and_then(|(_, after)| {
-                let r = after.trim();
-                (!r.starts_with("allowing requires")).then(|| r.to_string())
-            })
+        detail.split_once(';').and_then(|(_, after)| {
+            let r = after.trim();
+            (!r.is_empty() && !r.starts_with("allowing requires")).then(|| r.to_string())
+        })
     } else {
         (!detail.is_empty()).then(|| detail.to_string())
     };
 
     Some(GuardianBadge {
-        judge: judge.to_string(),
+        judge,
         verdict,
         p_allow,
         p_ask,
         p_report,
         rationale,
     })
+}
+
+trait JudgeNounExt {
+    fn pipe_is_judge_noun(&self) -> bool;
+}
+
+impl JudgeNounExt for str {
+    fn pipe_is_judge_noun(&self) -> bool {
+        matches!(self, "decisions judge" | "judge" | "guardian" | "council")
+    }
 }
 
 #[cfg(test)]
@@ -713,5 +773,14 @@ mod tests {
         assert_eq!(badge.p_report, Some(2));
         assert_eq!(badge.compact_line(), "⚖ decisions · ask 57% (allow 41%, report 2%)");
         assert_eq!(rest, vec!["Deletes /work/wt/old outside context cwd."]);
+
+        let real_decisions = [
+            "decisions judge (openrouter/jev) answered ask: p(allow) 0.120, p(ask) 0.850, p(report) 0.030; allowing requires a choice of allow and p(allow) >= 0.9 (2 attempts in 140 ms)",
+        ];
+        let (b2, rest2) = parse_guardian_notes(&real_decisions);
+        let b2 = b2.expect("parsed decisions judge note");
+        assert_eq!(b2.judge, "jev");
+        assert_eq!(b2.compact_line(), "⚖ jev · ask 85% (allow 12%, report 3%)");
+        assert!(rest2.is_empty());
     }
 }
