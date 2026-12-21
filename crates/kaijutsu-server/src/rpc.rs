@@ -3395,8 +3395,11 @@ impl kernel::Server for KernelImpl {
                     c.set_background_last_exit_code(bg_last_code);
 
                     let mut preview_set = false;
-                    if let Ok(snaps) = documents.block_snapshots(ctx.id) {
-                        if let Some(user_block) = snaps.iter().rev().find(|b| {
+                    // Every listing visits every loaded context, and clients
+                    // list every few seconds: find the one block by header and
+                    // copy only it.
+                    {
+                        if let Ok(Some(user_block)) = documents.last_block_where(ctx.id, |b| {
                             b.role == kaijutsu_types::Role::User
                                 && b.kind == kaijutsu_types::BlockKind::Text
                                 && !b.ephemeral

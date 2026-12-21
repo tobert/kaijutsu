@@ -103,6 +103,10 @@ async fn drive_turn_offering(
             Some(player),
         )
         .unwrap();
+    // A turn glosses a short prompt that has no summary, and that write
+    // would take the first armed refusal. Gloss it here so the countdown
+    // counts the model's own writes.
+    documents.set_summary(ctx, &after, "write a phrase".to_string()).unwrap();
 
     documents.arm_accept_fault(rejected_write);
 

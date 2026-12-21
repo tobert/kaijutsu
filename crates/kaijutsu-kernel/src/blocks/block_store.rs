@@ -108,6 +108,18 @@ impl BlockDocument {
             .map(|b| b.snapshot())
     }
 
+    /// The last live block in document order whose header `pick` accepts.
+    ///
+    /// Compares headers and order keys in place and copies one block, so a
+    /// caller that wants one block does not pay for a snapshot of them all.
+    pub fn last_block_where(&self, pick: impl Fn(&BlockHeader) -> bool) -> Option<BlockSnapshot> {
+        self.blocks
+            .iter()
+            .filter(|(_, b)| !b.is_deleted() && pick(b.header()))
+            .max_by(|a, b| a.1.order_key().cmp(b.1.order_key()).then(a.0.cmp(b.0)))
+            .map(|(_, b)| b.snapshot())
+    }
+
     pub(crate) fn draft_revision(&self, id: &BlockId) -> Option<uuid::Uuid> {
         self.blocks.get(id).filter(|b| !b.is_deleted()).and_then(|b| b.draft_revision())
     }

@@ -225,6 +225,11 @@ pub fn spawn_user_prompt_gloss(
     let Ok(blocks) = kernel.blocks().block_snapshots(context_id) else {
         return;
     };
+    // This runs on the turn task outside its panic guard, and a panic there
+    // stops admission for the whole pool. An empty document has no prompt.
+    if blocks.is_empty() {
+        return;
+    }
     // Locate the latest settled non-ephemeral `Role::User` text block at or before `trigger_block_id`.
     let pos = blocks
         .iter()

@@ -3203,6 +3203,19 @@ impl BlockStore {
         Ok(block.and_then(|block| self.without_held_private(context_id, vec![block]).pop()))
     }
 
+    /// The last live block in document order whose header `pick` accepts,
+    /// found without copying the document's other blocks.
+    pub fn last_block_where(
+        &self,
+        context_id: ContextId,
+        pick: impl Fn(&kaijutsu_types::BlockHeader) -> bool,
+    ) -> BlockStoreResult<Option<BlockSnapshot>> {
+        let entry = self
+            .get(context_id)
+            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        Ok(entry.doc.last_block_where(pick))
+    }
+
     /// Get block snapshots for a document.
     pub fn block_snapshots(&self, context_id: ContextId) -> BlockStoreResult<Vec<BlockSnapshot>> {
         let entry = self
@@ -7189,6 +7202,54 @@ mod tests {
                 i
             );
         }
+    }
+
+    /// `last_block_where` has to agree with a scan of `block_snapshots` in
+    /// document order, which is what callers used before it existed.
+    #[test]
+    fn last_block_where_agrees_with_a_scan_in_document_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, store, ctx, _ws) = fresh_db_store(dir.path());
+        let is_user_text = |role: Role, kind: BlockKind| role == Role::User && kind == BlockKind::Text;
+
+        assert!(store.last_block_where(ctx, |_| true).unwrap().is_none(), "an empty document has no last block");
+
+        let mut prev: Option<BlockId> = None;
+        let mut ids = Vec::new();
+        for (i, role) in [Role::User, Role::Model, Role::User, Role::Model].into_iter().enumerate() {
+            let id = store
+                .insert_block(ctx, None, prev.as_ref(), role, BlockKind::Text, format!("b{i}"), Status::Done, ContentType::Plain)
+                .unwrap();
+            ids.push(id);
+            prev = Some(id);
+        }
+        let scan = |store: &BlockStore| {
+            store
+                .block_snapshots(ctx)
+                .unwrap()
+                .into_iter()
+                .rev()
+                .find(|b| is_user_text(b.role, b.kind))
+                .map(|b| (b.id, b.content))
+        };
+        let direct = |store: &BlockStore| {
+            store
+                .last_block_where(ctx, |h| is_user_text(h.role, h.kind))
+                .unwrap()
+                .map(|b| (b.id, b.content))
+        };
+        assert_eq!(direct(&store), scan(&store));
+        assert_eq!(direct(&store).unwrap().0, ids[2], "the later user block, not the model block after it");
+
+        // Moving the first user block to the end changes document order
+        // without changing any block id, so id order and document order differ.
+        store.move_block(ctx, &ids[0], Some(&ids[3])).unwrap();
+        assert_eq!(direct(&store), scan(&store));
+        assert_eq!(direct(&store).unwrap().0, ids[0]);
+
+        store.delete_block(ctx, &ids[0]).unwrap();
+        assert_eq!(direct(&store), scan(&store));
+        assert_eq!(direct(&store).unwrap().0, ids[2], "a deleted block is not a candidate");
     }
 
     /// T8 (design §8 Phase 3) — the locked ordering+tick regression, exercised
