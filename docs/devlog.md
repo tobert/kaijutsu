@@ -1219,3 +1219,35 @@ could run it. A telemetry span was rejected as the record because it cannot fail
 the read.
 `kj cas log` reads the rows back by character and by object; what is not yet
 recorded or watched is in `issues.md`.
+
+## A player hears the human's MIDI (December 20)
+
+Amy asked that model musicians respond to what she plays on the KeyStep.
+She decided the form: ABC on the transport's grid plus one line of feel in
+words, because players already read and write ABC and words cost fewer tokens
+than tables of numbers. `kaijutsu_abc::transcribe` converts raw MIDI stamped in
+track beats into one tune per MIDI channel. Each tune is a single voice with its
+own `%%MIDI channel`, because this crate's generator maps voices to channels by
+order. A 2-bar lookback recovers notes held into the window and the sustain
+pedal; Amy asked whether a buffer could catch ties, and the node's retained
+history already is that buffer.
+
+`kj audio notes` reads the window through a new read-only `midi_window` node
+action (JSON over the existing invoke, so no capnp change; it keeps only note
+and controller kinds, so the KeyStep's clock stream does not fill the reply
+cap). It writes nothing to CAS. The musician tick passes `--end-beat
+"$KJ_TICK"`, so the window is exactly the phrase that just ended. It clamps the
+lookback to the node's coverage, and marks the read partial rather than
+failing. No authority changed: rc lifecycle shells are privileged and pass the
+`audio` house gate, as `kj audio render` already does in the tick, while a
+model-facing musician shell stays refused. The KeyStep leads the clock
+(`kj transport clock modeled`).
+
+Reviews by Kaibo (DeepSeek) and Opus found, and the branch fixed:
+- a window anchored to wall-clock now, which added a future bar to every phrase;
+- a tick that could abort before `kj drive`;
+- chord ties the parser dropped;
+- two older chord bugs in `midi.rs`: `[C^C]` left a note hanging, and chord ties ignored the carried accidental.
+
+Two lanes (Claude Sonnet) built it in worktrees; the lead (Claude Opus)
+merged and verified it. A live run is pending.

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Accidental, Bar, Clef, Element, Key, Note, NoteName, Tune, UnitLength, Voice};
+use crate::ast::{Accidental, Bar, Chord, Clef, Element, Key, Note, NoteName, Tune, UnitLength, Voice};
 use crate::MidiParams;
 
 /// Get the combined pitch offset from voice properties (transpose + octave)
@@ -404,36 +404,17 @@ fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
                         pending_grace.clear();
                     }
 
-                    // Note on for all notes
-                    for note in &chord.notes {
-                        let base_pitch = note_to_midi_pitch(
-                            note.pitch,
-                            note.octave,
-                            note.accidental,
-                            &bar_accidentals,
-                        );
-                        let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                        writer.note_on(midi_pitch, params.velocity);
-
-                        if let Some(acc) = note.accidental {
-                            bar_accidentals.insert(note.pitch, acc);
-                        }
-                    }
-
-                    // Advance time
-                    writer.advance(ticks);
-
-                    // Note off for all notes
-                    for note in &chord.notes {
-                        let base_pitch = note_to_midi_pitch(
-                            note.pitch,
-                            note.octave,
-                            note.accidental,
-                            &bar_accidentals,
-                        );
-                        let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                        writer.note_off(midi_pitch);
-                    }
+                    play_chord(
+                        &mut writer,
+                        chord,
+                        ticks,
+                        &mut bar_accidentals,
+                        pitch_offset,
+                        params.velocity,
+                        channel,
+                        &mut held_notes,
+&mut tie_carry,
+                    );
                 }
 
                 Element::Rest(rest) => {
@@ -499,31 +480,17 @@ fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
                             }
                             Element::Chord(chord) => {
                                 let ticks = chord.duration.to_ticks(unit_ticks) * q / p;
-                                for note in &chord.notes {
-                                    let base_pitch = note_to_midi_pitch(
-                                        note.pitch,
-                                        note.octave,
-                                        note.accidental,
-                                        &bar_accidentals,
-                                    );
-                                    writer.note_on(
-                                        apply_pitch_offset(base_pitch, pitch_offset),
-                                        params.velocity,
-                                    );
-                                    if let Some(acc) = note.accidental {
-                                        bar_accidentals.insert(note.pitch, acc);
-                                    }
-                                }
-                                writer.advance(ticks);
-                                for note in &chord.notes {
-                                    let base_pitch = note_to_midi_pitch(
-                                        note.pitch,
-                                        note.octave,
-                                        note.accidental,
-                                        &bar_accidentals,
-                                    );
-                                    writer.note_off(apply_pitch_offset(base_pitch, pitch_offset));
-                                }
+                                play_chord(
+                                    &mut writer,
+                                    chord,
+                                    ticks,
+                                    &mut bar_accidentals,
+                                    pitch_offset,
+                                    params.velocity,
+                                    channel,
+                                    &mut held_notes,
+&mut tie_carry,
+                                );
                             }
                             _ => {}
                         }
@@ -665,30 +632,17 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
                         ticks = ticks.saturating_sub(stolen);
                         pending_grace.clear();
                     }
-                    for note in &chord.notes {
-                        let base_pitch = note_to_midi_pitch(
-                            note.pitch,
-                            note.octave,
-                            note.accidental,
-                            &bar_accidentals,
-                        );
-                        let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                        writer.note_on_channel(midi_pitch, params.velocity, channel);
-                        if let Some(acc) = note.accidental {
-                            bar_accidentals.insert(note.pitch, acc);
-                        }
-                    }
-                    writer.advance(ticks);
-                    for note in &chord.notes {
-                        let base_pitch = note_to_midi_pitch(
-                            note.pitch,
-                            note.octave,
-                            note.accidental,
-                            &bar_accidentals,
-                        );
-                        let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                        writer.note_off_channel(midi_pitch, channel);
-                    }
+                    play_chord(
+                        &mut writer,
+                        chord,
+                        ticks,
+                        &mut bar_accidentals,
+                        pitch_offset,
+                        params.velocity,
+                        channel,
+                        &mut held_notes,
+&mut tie_carry,
+                    );
                 }
 
                 Element::Rest(rest) => {
@@ -748,35 +702,17 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
                             }
                             Element::Chord(chord) => {
                                 let ticks = chord.duration.to_ticks(unit_ticks) * q / p;
-                                for note in &chord.notes {
-                                    let base_pitch = note_to_midi_pitch(
-                                        note.pitch,
-                                        note.octave,
-                                        note.accidental,
-                                        &bar_accidentals,
-                                    );
-                                    writer.note_on_channel(
-                                        apply_pitch_offset(base_pitch, pitch_offset),
-                                        params.velocity,
-                                        channel,
-                                    );
-                                    if let Some(acc) = note.accidental {
-                                        bar_accidentals.insert(note.pitch, acc);
-                                    }
-                                }
-                                writer.advance(ticks);
-                                for note in &chord.notes {
-                                    let base_pitch = note_to_midi_pitch(
-                                        note.pitch,
-                                        note.octave,
-                                        note.accidental,
-                                        &bar_accidentals,
-                                    );
-                                    writer.note_off_channel(
-                                        apply_pitch_offset(base_pitch, pitch_offset),
-                                        channel,
-                                    );
-                                }
+                                play_chord(
+                                    &mut writer,
+                                    chord,
+                                    ticks,
+                                    &mut bar_accidentals,
+                                    pitch_offset,
+                                    params.velocity,
+                                    channel,
+                                    &mut held_notes,
+&mut tie_carry,
+                                );
                             }
                             _ => {}
                         }
@@ -827,6 +763,56 @@ pub(crate) fn effective_accidental(
     note_accidental
         .or_else(|| bar_accidentals.get(&pitch).copied())
         .or(carried)
+}
+
+/// Sound a chord: resolve every pitch once, in order, so a bar accidental set
+/// by one note reaches the later ones, and the note-offs use the same pitches
+/// as the note-ons. A note tied inside the chord (`[C-E]`, ABC 2.1 §4.11) stays
+/// on in `held` instead of turning off; a later chord that holds the same pitch
+/// continues it without a new attack. As with a single tied note, a tied pitch
+/// the next chord does not repeat stays held until the voice ends.
+#[allow(clippy::too_many_arguments)]
+fn play_chord(
+    writer: &mut MidiWriter,
+    chord: &Chord,
+    ticks: u32,
+    bar_accidentals: &mut HashMap<NoteName, Accidental>,
+    pitch_offset: i16,
+    velocity: u8,
+    channel: u8,
+    held: &mut HashMap<u8, u32>,
+    tie_carry: &mut HashMap<(NoteName, i8), Accidental>,
+) {
+    let mut pitches = Vec::new();
+    for note in &chord.notes {
+        // Own accidental, else bar, else the one a tie carried over a bar line.
+        let carried = tie_carry.remove(&(note.pitch, note.octave));
+        let acc = effective_accidental(note.pitch, note.accidental, bar_accidentals, carried);
+        let base_pitch = midi_pitch_with_accidental(note.pitch, note.octave, acc);
+        pitches.push((apply_pitch_offset(base_pitch, pitch_offset), note.tie));
+        if note.tie
+            && let Some(acc) = acc
+        {
+            tie_carry.insert((note.pitch, note.octave), acc);
+        }
+        if let Some(acc) = note.accidental {
+            bar_accidentals.insert(note.pitch, acc);
+        }
+    }
+    for &(p, _) in &pitches {
+        if !held.contains_key(&p) {
+            writer.note_on_channel(p, velocity, channel);
+        }
+    }
+    writer.advance(ticks);
+    for &(p, tie) in &pitches {
+        if tie {
+            held.insert(p, ticks);
+        } else {
+            held.remove(&p);
+            writer.note_off_channel(p, channel);
+        }
+    }
 }
 
 /// Convert note to MIDI pitch, applying accidentals from context

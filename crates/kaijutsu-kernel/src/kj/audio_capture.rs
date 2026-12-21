@@ -105,6 +105,12 @@ async fn select_instance(kernel: &Kernel, node: &str) -> Result<String, String> 
 }
 
 async fn invoke(kernel: &Kernel, node: &str, instance: &str, action: &str, params: Value) -> Result<Value, String> {
+    invoke_within(kernel, node, instance, action, params, kaijutsu_types::timeout::audio_node::KERNEL_WAIT, "audio peer timed out; keep acknowledgement may be pending").await
+}
+
+/// [`invoke`] with its own wait, for a read a caller cannot stall on. A reply
+/// that arrives after `wait` finds its receiver gone and is dropped.
+async fn invoke_within(kernel: &Kernel, node: &str, instance: &str, action: &str, params: Value, wait: Duration, timed_out: &str) -> Result<Value, String> {
     if !AUDIO_ACTIONS.contains(&action) { return Err(format!("'{action}' is not an audio node action")); }
     let (sender, principal) = kernel.audio_nodes().read().sender_for(node, instance)
         .ok_or_else(|| format!("audio instance '{instance}' of '{node}' is disconnected; protected material has not been released"))?;
@@ -115,10 +121,10 @@ async fn invoke(kernel: &Kernel, node: &str, instance: &str, action: &str, param
     }
     let (reply, receiver) = tokio::sync::oneshot::channel();
     let request = AudioRequest { action: action.into(), params: serde_json::to_vec(&params).map_err(|e| e.to_string())?, reply };
-    let response = tokio::time::timeout(kaijutsu_types::timeout::audio_node::KERNEL_WAIT, async {
+    let response = tokio::time::timeout(wait, async {
         sender.send(request).await.map_err(|_| "audio peer disconnected".to_string())?;
         receiver.await.map_err(|_| "audio peer dropped reply".to_string())
-    }).await.map_err(|_| "audio peer timed out; keep acknowledgement may be pending".to_string())??;
+    }).await.map_err(|_| timed_out.to_string())??;
     let bytes = response.map_err(|e| e.to_string())?;
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid audio peer reply: {e}"))
 }
@@ -322,6 +328,96 @@ async fn new_staging(kernel: &Kernel) -> Result<PathBuf, String> {
     }
 }
 
+/// What `kj audio notes` asks of the node and the transport.
+pub(super) struct NotesRequest {
+    pub node: String,
+    pub source: String,
+    pub track: String,
+    pub beats: u32,
+    pub bar_beats: u32,
+    /// Beats fetched before the window, so the transcriber can recover notes
+    /// held into it. Default: two bars.
+    pub lookback_beats: Option<u32>,
+    pub end_beat: Option<i64>,
+}
+
+/// The whole of `kj audio notes` waits this long on the node and the beat
+/// scheduler together, so a phrase's tick never stalls on a cold node.
+const NOTES_WAIT: Duration = Duration::from_secs(1);
+/// Grid steps per beat handed to the transcriber (sixteenth notes in 4/4).
+const NOTES_GRID: u32 = 4;
+
+/// A track's beat grid: `playhead` fell at `anchor_ns` on the kernel clock and
+/// beats are `period_ns` apart. The transport keeps this anchor current under
+/// either clock; under `modeled` its period and phase follow the external
+/// clock, so a played event maps onto the beat the band heard it on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BeatGrid {
+    pub playhead: i64,
+    pub anchor_ns: u64,
+    pub period_ns: u64,
+}
+
+impl BeatGrid {
+    pub fn beat_at(&self, epoch_ns: u64) -> f64 {
+        self.playhead as f64 + (epoch_ns as i128 - self.anchor_ns as i128) as f64 / self.period_ns as f64
+    }
+    pub fn ns_at(&self, beat: f64) -> u64 {
+        (self.anchor_ns as i128 + ((beat - self.playhead as f64) * self.period_ns as f64).round() as i128).max(0) as u64
+    }
+}
+
+/// The window `kj audio notes` reads, as (start beat, end beat, beats): exactly
+/// `[end - beats, end)`. An explicit `end_beat` is taken as given, and refused
+/// when it is later than the beat `now_ns` falls on. Without one the window
+/// ends at the last whole bar line at or before now, so it holds finished bars
+/// and never the future.
+pub(super) fn notes_window(grid: &BeatGrid, now_ns: u64, beats: u32, bar_beats: u32, end_beat: Option<i64>) -> Result<(i64, i64, u32), String> {
+    let now_beat = grid.beat_at(now_ns);
+    let end = match end_beat {
+        Some(end) if end as f64 > now_beat => {
+            return Err(format!("--end-beat {end} is in the future: this track is at beat {now_beat:.1}"));
+        }
+        Some(end) => end,
+        None => {
+            let bar = i64::from(bar_beats.max(1));
+            (now_beat / bar as f64).floor() as i64 * bar
+        }
+    };
+    Ok((end - i64::from(beats), end, beats))
+}
+
+/// `covered_seconds` the inventory reports for MIDI source `address`.
+fn covered_seconds(inventory: &Value, address: &str) -> f64 {
+    inventory["sources"].as_array().into_iter().flatten()
+        .find(|s| s["address"] == address)
+        .and_then(|s| s["covered_seconds"].as_f64()).unwrap_or(0.0)
+}
+
+/// The listening MIDI source `wanted` names in a node's inventory: its address,
+/// or a case-insensitive part of its port's client or port name.
+fn match_midi_source(inventory: &Value, wanted: &str) -> Result<String, String> {
+    let ports = inventory["ports"].as_array().cloned().unwrap_or_default();
+    let known: Vec<(String, String)> = inventory["sources"].as_array().into_iter().flatten()
+        .filter(|s| s["listening"] == true)
+        .filter_map(|s| s["address"].as_str())
+        .map(|address| {
+            let port = ports.iter().find(|p| p["address"] == address);
+            let name = ["client_name", "port_name"].iter().filter_map(|k| port.and_then(|p| p[*k].as_str())).collect::<Vec<_>>().join(" ");
+            (address.to_string(), name)
+        }).collect();
+    if let Some((address, _)) = known.iter().find(|(a, _)| a == wanted) { return Ok(address.clone()); }
+    let needle = wanted.to_lowercase();
+    let hits: Vec<_> = known.iter().filter(|(_, name)| !needle.is_empty() && name.to_lowercase().contains(&needle)).collect();
+    match hits.as_slice() {
+        [(address, _)] => Ok(address.clone()),
+        [] => Err(format!("no listening MIDI source matches '{wanted}'; available: {}",
+            if known.is_empty() { "none".to_string() } else { known.iter().map(|(a, n)| format!("{a} ({n})")).collect::<Vec<_>>().join(", ") })),
+        many => Err(format!("'{wanted}' matches {} MIDI ports: {}; name one by address (--source <address>)", many.len(),
+            many.iter().map(|(a, n)| format!("{a} ({n})")).collect::<Vec<_>>().join(", "))),
+    }
+}
+
 impl KjDispatcher {
     pub(super) async fn audio_devices(&self, node: String) -> KjResult {
         let queried = async {
@@ -329,6 +425,83 @@ impl KjDispatcher {
             invoke(self.kernel(), &node, &instance, "inventory", json!({})).await
         }.await;
         match queried { Ok(value) => result(value), Err(e) => KjResult::Err(e) }
+    }
+
+    /// `kj audio notes`: the human's recent MIDI as text. Read-only: nothing
+    /// is kept, reserved or written to CAS.
+    pub(super) async fn audio_notes(&self, request: NotesRequest) -> KjResult {
+        match tokio::time::timeout(NOTES_WAIT, self.notes_inner(&request)).await {
+            Ok(Ok(value)) => {
+                let mut text = format!("{}\n{}", value["abc"].as_str().unwrap_or_default().trim_end(), value["feel"].as_str().unwrap_or_default());
+                if value["partial"] == true {
+                    text.push_str(&format!("\n(partial: the node's MIDI history for this source starts at beat {:.1}; earlier playing is missing)",
+                        value["covered_start_beat"].as_f64().unwrap_or(0.0)));
+                }
+                KjResult::ok_with_data(text, value)
+            }
+            Ok(Err(e)) => KjResult::Err(format!("kj audio notes: {e}")),
+            Err(_) => KjResult::Err(format!("kj audio notes: no answer from '{}' or the beat scheduler within {} ms", request.node, NOTES_WAIT.as_millis())),
+        }
+    }
+
+    async fn notes_inner(&self, request: &NotesRequest) -> Result<Value, String> {
+        let kernel = self.kernel();
+        let Some(reply) = kernel.request_track_snapshot() else {
+            return Err(format!("no beat scheduler is running, so track '{}' has no live state", request.track));
+        };
+        let snapshots = reply.await.map_err(|_| "the beat scheduler dropped the snapshot request without a reply".to_string())?;
+        let Some(track) = snapshots.iter().find(|t| t.id.as_str() == request.track) else {
+            let live: Vec<&str> = snapshots.iter().map(|t| t.id.as_str()).collect();
+            return Err(format!("unknown track '{}' (live tracks: {})", request.track, if live.is_empty() { "none".into() } else { live.join(", ") }));
+        };
+        if !track.playing || track.last_epoch_ns == 0 || track.period.is_zero() {
+            return Err(format!("track '{}' is not playing, so its beats do not map onto the clock", request.track));
+        }
+        let grid = BeatGrid { playhead: track.playhead, anchor_ns: track.last_epoch_ns, period_ns: track.period.as_nanos() as u64 };
+        let clock = track.clock_kind.clone();
+        let instance = select_instance(kernel, &request.node).await?;
+        let inventory = invoke_within(kernel, &request.node, &instance, "inventory", json!({}), NOTES_WAIT, "audio node did not answer its inventory").await?;
+        let source = match_midi_source(&inventory, &request.source)?;
+        let now_ns = epoch_now_ns();
+        let (start_beat, end_beat, width) = notes_window(&grid, now_ns, request.beats, request.bar_beats, request.end_beat)?;
+        let (start_ns, end_ns) = (grid.ns_at(start_beat as f64), grid.ns_at(end_beat as f64));
+        // Coverage resets when the daemon starts, a port is replugged or input is
+        // lost, and the node refuses a read that starts before it. Clamp to what
+        // the inventory says it holds (less the edge margin, as a snapshot does)
+        // and mark the result partial rather than fail.
+        let covered_from = now_ns.saturating_sub((covered_seconds(&inventory, &source) * 1e9) as u64) + EDGE_MARGIN.as_nanos() as u64;
+        if end_ns <= covered_from {
+            return Err(format!("the node holds MIDI from '{source}' only for the last {:.1} s, which starts after this window ends (beat {end_beat})",
+                covered_seconds(&inventory, &source)));
+        }
+        let partial = start_ns < covered_from;
+        // Fetch from before the window so a note held into it is not lost; the
+        // converter gets every event, with beats before the window earlier than
+        // `start_beat`.
+        let lookback = request.lookback_beats.unwrap_or(2 * request.bar_beats);
+        let fetch_ns = grid.ns_at((start_beat - i64::from(lookback)) as f64).max(covered_from);
+        let reply = invoke_within(kernel, &request.node, &instance, "midi_window",
+            json!({"source": source, "start_ns": fetch_ns, "end_ns": end_ns, "kinds": [0x8, 0x9, 0xB]}), NOTES_WAIT, "audio node did not answer midi_window")
+            .await.map_err(|e| if e.contains("unknown audio peer action") {
+                format!("audio node '{}' is too old for kj audio notes (no midi_window action); restart it on a current kaijutsu-audiod", request.node)
+            } else { e })?;
+        let events: Vec<kaijutsu_abc::transcribe::PlayedEvent> = reply["events"].as_array().into_iter().flatten()
+            .filter_map(|e| Some(kaijutsu_abc::transcribe::PlayedEvent {
+                beat: grid.beat_at(e["epoch_ns"].as_u64()?),
+                data: e["bytes"].as_array()?.iter().filter_map(|b| b.as_u64().map(|b| b as u8)).collect(),
+            })).collect();
+        let transcription = kaijutsu_abc::transcribe::transcribe(&events, &kaijutsu_abc::transcribe::TranscribeOptions {
+            start_beat: start_beat as f64, beats: width, beats_per_bar: request.bar_beats, grid: NOTES_GRID,
+            title: Some(format!("{} bars {}", request.track, start_beat / i64::from(request.bar_beats.max(1)) + 1)),
+        });
+        Ok(json!({
+            "node": request.node, "source": source, "track": request.track, "clock": clock,
+            "start_beat": start_beat, "end_beat": end_beat, "beats": width,
+            "lookback_beats": lookback, "start_ns": start_ns, "end_ns": reply["end_ns"].as_u64().unwrap_or(end_ns),
+            "partial": partial, "covered_start_ns": covered_from, "covered_start_beat": grid.beat_at(covered_from),
+            "events": events.len(), "notes": transcription.notes, "off_grid": transcription.off_grid,
+            "lost": reply["lost"], "abc": transcription.abc, "feel": transcription.feel,
+        }))
     }
 
     pub(super) fn audio_keep_status(&self, id: Uuid, caller: &KjCaller) -> KjResult {
@@ -2416,5 +2589,256 @@ mod tests {
         assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 1);
         assert!(seen.iter().filter(|action| *action == "keep_status").count() >= 2);
         assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
+    }
+
+    // ── kj audio notes ──────────────────────────────────────────────────────
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn the_beat_grid_maps_kernel_time_both_ways_and_the_window_starts_on_a_bar() {
+        // Beat 100 fell at t = 10 s; beats are 500 ms apart (120 BPM).
+        let grid = BeatGrid { playhead: 100, anchor_ns: 10_000 * MS, period_ns: 500 * MS };
+        assert_eq!(grid.beat_at(10_000 * MS), 100.0);
+        assert_eq!(grid.beat_at(10_750 * MS), 101.5);
+        assert_eq!(grid.beat_at(9_000 * MS), 98.0, "before the anchor maps to earlier beats");
+        assert_eq!(grid.ns_at(98.0), 9_000 * MS);
+        assert_eq!(grid.ns_at(grid.beat_at(10_333 * MS)), 10_333 * MS);
+        // Now is 250 ms into beat 100. By default the window ends at the last
+        // whole bar line at or before now (beat 100), never at the future.
+        assert_eq!(notes_window(&grid, 10_250 * MS, 8, 4, None).unwrap(), (92, 100, 8));
+        assert_eq!(notes_window(&grid, 10_250 * MS, 8, 4, Some(100)).unwrap(), (92, 100, 8));
+        // An explicit end is the window's end exactly, with no bar re-alignment.
+        assert_eq!(notes_window(&grid, 10_250 * MS, 8, 4, Some(99)).unwrap(), (91, 99, 8));
+        assert_eq!(notes_window(&grid, 10_250 * MS, 6, 4, Some(98)).unwrap(), (92, 98, 6));
+        // Mid-bar (beat 103.5) the default still ends on the bar line, beat 100.
+        assert_eq!(notes_window(&grid, 10_000 * MS + 1_750 * MS, 4, 4, None).unwrap(), (96, 100, 4));
+        // 3/4 meter: the last bar line at or before beat 100.5 is beat 99.
+        assert_eq!(notes_window(&grid, 10_250 * MS, 4, 3, None).unwrap(), (95, 99, 4));
+        // The future is refused, naming how far.
+        let future = notes_window(&grid, 10_250 * MS, 8, 4, Some(101)).unwrap_err();
+        assert!(future.contains("beat 101") && future.contains("100.5"), "{future}");
+    }
+
+    #[test]
+    fn a_midi_source_matches_by_address_or_name_and_a_miss_lists_the_choices() {
+        let inventory = inventory_fixture();
+        assert_eq!(match_midi_source(&inventory, "36:0").unwrap(), "36:0");
+        assert_eq!(match_midi_source(&inventory, "keystep").unwrap(), "36:0");
+        let missing = match_midi_source(&inventory, "jdxi").unwrap_err();
+        assert!(missing.contains("no listening MIDI source matches 'jdxi'") && missing.contains("36:0 (KeyStep Pro"), "{missing}");
+        let mut two = inventory_fixture();
+        two["ports"] = json!([{"address": "36:0", "client_name": "KeyStep Pro"}, {"address": "32:0", "client_name": "KeyStep 37"}]);
+        let ambiguous = match_midi_source(&two, "keystep").unwrap_err();
+        assert!(ambiguous.contains("matches 2 MIDI ports") && ambiguous.contains("32:0 (KeyStep 37") && ambiguous.contains("36:0 (KeyStep Pro"), "{ambiguous}");
+        assert!(match_midi_source(&inventory, "").is_err(), "an empty name matches nothing");
+    }
+
+    fn serve_track(d: &crate::kj::KjDispatcher, playing: bool, anchor_ns: u64) {
+        use crate::hyoushigi::{BeatRequest, TrackSnapshot};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        d.kernel().set_beat_ingress(tx);
+        let snapshot = TrackSnapshot {
+            id: kaijutsu_types::TrackId::new("jam").unwrap(), score_context: kaijutsu_types::ContextId::new(), playing,
+            playhead: 100, period: Duration::from_millis(500), beats_per_phrase: 16, beat_count: 100,
+            last_epoch_ns: anchor_ns, clock_kind: "modeled".into(), attached: vec![],
+        };
+        tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                if let BeatRequest::Snapshot { reply } = request { let _ = reply.send(vec![snapshot.clone()]); }
+            }
+        });
+    }
+
+    fn notes_request(source: &str) -> NotesRequest {
+        NotesRequest { node: "audio/test".into(), source: source.into(), track: "jam".into(), beats: 8, bar_beats: 4, lookback_beats: None, end_beat: None }
+    }
+
+    #[tokio::test]
+    async fn notes_asks_the_node_for_the_bar_aligned_window_and_returns_text_without_writing_cas() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let anchor = epoch_now_ns() - 250 * MS;
+        serve_track(&d, true, anchor);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let windows = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = windows.clone();
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                let params: Value = serde_json::from_slice(&request.params).unwrap();
+                let reply = match request.action.as_str() {
+                    "inventory" => inventory_fixture(),
+                    "midi_window" => {
+                        seen.lock().push(params);
+                        json!({"source": "36:0", "generation": "00000000-0000-0000-0000-000000000036", "lost": 2,
+                            "events": [
+                                {"epoch_ns": anchor - 5_000 * MS, "bytes": [0x90, 55, 80]},
+                                {"epoch_ns": anchor - 1_000 * MS, "bytes": [0x90, 60, 100]},
+                                {"epoch_ns": anchor - 900 * MS, "bytes": [0x80, 60, 0]},
+                                {"epoch_ns": anchor, "bytes": [0x90, 64, 90]}]})
+                    }
+                    other => panic!("unexpected action {other}"),
+                };
+                let _ = request.reply.send(Ok(serde_json::to_vec(&reply).unwrap()));
+            }
+        });
+        let result = d.audio_notes(notes_request("keystep")).await;
+        let KjResult::Ok { data: Some(data), .. } = &result else { panic!("notes failed: {result:?}") };
+        // Beat 100 fell 250 ms ago, so now is beat 100.5. The window ends on the
+        // bar line at beat 100 (the anchor), and 8 beats back is beat 92, 4 s
+        // before it.
+        let asked = windows.lock().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["source"], "36:0", "the name resolved to the inventory's address");
+        // The request reaches two bars (8 beats, 4 s) before the window start.
+        assert_eq!(asked[0]["start_ns"].as_u64().unwrap(), anchor - 8_000 * MS);
+        assert_eq!(data["lookback_beats"], 8);
+        assert_eq!(data["start_ns"].as_u64().unwrap(), anchor - 4_000 * MS, "the reported window is the true one");
+        assert_eq!(asked[0]["end_ns"].as_u64().unwrap(), anchor, "the window ends at the phrase, not at wall-clock now");
+        assert_eq!(asked[0]["kinds"], json!([8, 9, 11]), "only notes and controllers are asked for");
+        assert_eq!((data["start_beat"].as_i64(), data["end_beat"].as_i64(), data["beats"].as_u64(), data["clock"].as_str()), (Some(92), Some(100), Some(8), Some("modeled")));
+        assert_eq!(data["partial"], false);
+        // Plumbing, not the transcriber's output: every event was passed and the
+        // text is the ABC then the feel line.
+        assert_eq!((data["events"].as_u64(), data["lost"].as_u64()), (Some(4), Some(2)),
+            "all four events reach the converter, the one before the window included");
+        assert_eq!(result.message(), format!("{}\n{}", data["abc"].as_str().unwrap().trim_end(), data["feel"].as_str().unwrap()));
+        for text in [data["abc"].as_str().unwrap(), result.message()] {
+            assert!(!kaijutsu_cas::ContentStore::exists(d.kernel().cas().as_ref(), &kaijutsu_cas::ContentHash::from_data(text.as_bytes())), "notes writes nothing to CAS");
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_fails_fast_and_says_why_for_a_missing_node_an_old_node_and_a_bad_track_or_source() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        serve_track(&d, true, epoch_now_ns());
+        let missing = d.audio_notes(notes_request("keystep")).await;
+        assert!(missing.message().contains("kj audio notes") && missing.message().contains("0 connected instances"), "{}", missing.message());
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                let reply = match request.action.as_str() {
+                    "inventory" => Ok(serde_json::to_vec(&inventory_fixture()).unwrap()),
+                    other => Err(format!("unknown audio peer action '{other}'; use status, inventory, keep or keep_status")),
+                };
+                let _ = request.reply.send(reply);
+            }
+        });
+        let old = d.audio_notes(notes_request("keystep")).await;
+        assert!(old.message().contains("too old") && old.message().contains("midi_window"), "{}", old.message());
+        let nothing = d.audio_notes(notes_request("jdxi")).await;
+        assert!(nothing.message().contains("no listening MIDI source matches 'jdxi'") && nothing.message().contains("36:0"), "{}", nothing.message());
+        let mut ghost = notes_request("keystep");
+        ghost.track = "ghost".into();
+        let unknown = d.audio_notes(ghost).await;
+        assert!(unknown.message().contains("unknown track 'ghost'") && unknown.message().contains("jam"), "{}", unknown.message());
+    }
+
+    #[tokio::test]
+    async fn notes_refuses_a_stopped_track() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        serve_track(&d, false, epoch_now_ns());
+        let stopped = d.audio_notes(notes_request("keystep")).await;
+        assert!(stopped.message().contains("is not playing"), "{}", stopped.message());
+    }
+
+    #[tokio::test]
+    async fn notes_gives_up_on_a_silent_node_within_its_wait() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        serve_track(&d, true, epoch_now_ns());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        // The node takes requests and never answers.
+        let held = tokio::spawn(async move { let mut held = Vec::new(); while let Some(r) = receiver.recv().await { held.push(r); } });
+        let started = std::time::Instant::now();
+        let silent = d.audio_notes(notes_request("keystep")).await;
+        held.abort();
+        assert!(silent.message().contains("did not answer") || silent.message().contains("no answer"), "{}", silent.message());
+        assert!(started.elapsed() < Duration::from_secs(3), "waited {:?}", started.elapsed());
+    }
+
+    /// A fake node that answers the inventory with `covered` seconds of
+    /// coverage for 36:0 and records each `midi_window` request.
+    fn covered_node(d: &crate::kj::KjDispatcher, covered: f64) -> Arc<Mutex<Vec<Value>>> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
+        attach_node(d, "audio/test", "one", Some(sender));
+        let windows = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = windows.clone();
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                let params: Value = serde_json::from_slice(&request.params).unwrap();
+                let reply = match request.action.as_str() {
+                    "inventory" => { let mut inv = inventory_fixture(); inv["sources"][0]["covered_seconds"] = json!(covered); inv }
+                    "midi_window" => { seen.lock().push(params); json!({"events": [], "lost": 0}) }
+                    other => panic!("unexpected action {other}"),
+                };
+                let _ = request.reply.send(Ok(serde_json::to_vec(&reply).unwrap()));
+            }
+        });
+        windows
+    }
+
+    #[tokio::test]
+    async fn notes_clamps_its_lookback_to_what_the_node_still_holds() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let anchor = epoch_now_ns() - 250 * MS;
+        serve_track(&d, true, anchor);
+        // The window starts 4 s before the anchor; its lookback would reach 8 s
+        // back. The node holds 6 s (from 5.75 s before the anchor, less the edge
+        // margin), so the lookback is cut and the window itself is whole.
+        let windows = covered_node(&d, 6.0);
+        let result = d.audio_notes(notes_request("keystep")).await;
+        let KjResult::Ok { data: Some(data), .. } = &result else { panic!("notes failed: {result:?}") };
+        let asked = windows.lock().clone();
+        let fetched = asked[0]["start_ns"].as_u64().unwrap();
+        assert!(fetched.abs_diff(anchor - 5_250 * MS) < 300 * MS, "fetch started {} ms before the anchor", (anchor - fetched) / MS);
+        assert_eq!(data["partial"], false);
+        assert!(!result.message().contains("partial"), "{}", result.message());
+    }
+
+    #[tokio::test]
+    async fn notes_marks_a_window_the_node_only_partly_holds_instead_of_failing() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let anchor = epoch_now_ns() - 250 * MS;
+        serve_track(&d, true, anchor);
+        // The node holds 2 s: coverage begins about 1.75 s before the anchor, after
+        // the window's start at 4 s before it.
+        let windows = covered_node(&d, 2.0);
+        let result = d.audio_notes(notes_request("keystep")).await;
+        let KjResult::Ok { data: Some(data), .. } = &result else { panic!("notes failed: {result:?}") };
+        let asked = windows.lock().clone();
+        assert!(asked[0]["start_ns"].as_u64().unwrap().abs_diff(anchor - 1_250 * MS) < 800 * MS, "{asked:?}");
+        assert_eq!(data["partial"], true);
+        assert!(data["covered_start_ns"].as_u64().unwrap() > anchor - 4_000 * MS);
+        assert_eq!(data["start_beat"], 92, "the window itself stays the true one");
+        assert!(result.message().contains("partial"), "{}", result.message());
+        // A node that holds nothing before the window's end has nothing to read.
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        serve_track(&d, true, epoch_now_ns() - 250 * MS);
+        covered_node(&d, 0.2);
+        let nothing = d.audio_notes(notes_request("keystep")).await;
+        assert!(nothing.message().contains("only for the last 0.2 s"), "{}", nothing.message());
+    }
+
+    #[tokio::test]
+    async fn notes_refuses_an_end_beat_in_the_future_and_ends_exactly_at_an_explicit_one() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let anchor = epoch_now_ns() - 250 * MS;
+        serve_track(&d, true, anchor);
+        let windows = covered_node(&d, 600.0);
+        let mut request = notes_request("keystep");
+        request.end_beat = Some(96);
+        let result = d.audio_notes(request).await;
+        let KjResult::Ok { data: Some(data), .. } = &result else { panic!("notes failed: {result:?}") };
+        let asked = windows.lock().clone();
+        assert_eq!(asked[0]["end_ns"].as_u64().unwrap(), anchor - 2_000 * MS);
+        assert_eq!((data["start_beat"].as_i64(), data["end_beat"].as_i64()), (Some(88), Some(96)));
+        let mut future = notes_request("keystep");
+        future.end_beat = Some(104);
+        let refused = d.audio_notes(future).await;
+        assert!(refused.message().contains("beat 104") && refused.message().contains("future"), "{}", refused.message());
+        assert_eq!(windows.lock().len(), 1, "a refused end asks the node nothing");
     }
 }

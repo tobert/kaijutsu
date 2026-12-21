@@ -61,9 +61,48 @@ enum AudioCommand {
     /// PCM sources appear under `pcm.sources` with format, generation and
     /// supported duration; no input is opened by default.
     Devices {
-        /// Connected audio node, audio/<host>, such as audio/moltar.
+        /// Connected audio node, audio/<host>, such as audio/studio.
         #[arg(long)]
         node: String,
+    },
+    /// Read what was just played on a MIDI source as text: ABC for a window
+    /// of `--beats` beats, then one line on the feel (dynamics and timing).
+    /// The window is `[end-beat - beats, end-beat)` on `--track`'s beat grid;
+    /// without `--end-beat` it ends at the last whole bar line at or before
+    /// now. An end-beat later than the beat now falls on is refused. Read-only:
+    /// nothing is kept or written to CAS. Event times map onto the track's
+    /// beat grid, so they are only as good as the track's clock; under `kj
+    /// transport clock modeled` the grid follows the external clock the player
+    /// follows. Waits about a second for the node, so a cold node fails fast.
+    /// If the node holds less history than the window needs, the read covers
+    /// what it holds and says so (`partial` in --json). With --json, the
+    /// structured fields (start_beat, end_beat, notes, off_grid, lost, partial).
+    Notes {
+        /// Connected audio node, audio/<host>, such as audio/studio.
+        #[arg(long)]
+        node: String,
+        /// A listening MIDI source: its address from `kj audio devices`, such
+        /// as 36:0, or part of its client name, such as keystep.
+        #[arg(long)]
+        source: String,
+        /// Live track whose beat grid the notes are placed on.
+        #[arg(long)]
+        track: String,
+        /// Beats in the window (1-256).
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=256))]
+        beats: u32,
+        /// The beat the window ends at, exclusive; the tick passes its own
+        /// KJ_TICK. Default: the last whole bar line at or before now.
+        #[arg(long, allow_hyphen_values = true)]
+        end_beat: Option<i64>,
+        /// Beats per bar of the track's meter.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=16))]
+        bar_beats: u32,
+        /// Beats read before the window, the span that recovers notes held
+        /// into it (a note struck in the bar before and still sounding).
+        /// Default: two bars.
+        #[arg(long)]
+        lookback_beats: Option<u32>,
     },
     /// Protect recent MIDI or PCM in daemon RAM, then upload it to kernel CAS.
     /// MIDI uploads a JSON history artifact; a `pcm:` source uploads an
@@ -71,7 +110,7 @@ enum AudioCommand {
     /// started with --hold-pcm-keep refuses PCM. PCM windows longer than the
     /// format allows in 16 MiB are refused, not truncated.
     Keep {
-        /// Connected audio node, audio/<host>, such as audio/moltar.
+        /// Connected audio node, audio/<host>, such as audio/studio.
         #[arg(long)]
         node: String,
         /// Source address from the node inventory.
@@ -814,6 +853,8 @@ impl KjDispatcher {
         }
         match parsed.command {
             AudioCommand::Devices { node } => self.audio_devices(node).await,
+            AudioCommand::Notes { node, source, track, beats, end_beat, bar_beats, lookback_beats } => self.audio_notes(
+                super::audio_capture::NotesRequest { node, source, track, beats, bar_beats, lookback_beats, end_beat }).await,
             AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds, caller).await,
             AudioCommand::Snapshot { nodes, last, ago, sources, into, all } => self.audio_snapshot(
                 super::audio_capture::SnapshotRequest { nodes, sources, last, ago, into, all }, caller).await,
@@ -893,6 +934,7 @@ impl Classify for AudioCommand {
     fn effect(&self) -> Effect {
         match self {
             AudioCommand::Devices { .. }
+            | AudioCommand::Notes { .. }
             | AudioCommand::KeepStatus { .. }
             | AudioCommand::Beats { .. } => Effect::Read,
             AudioCommand::Keep { .. }
@@ -933,7 +975,7 @@ mod tests {
 
     #[test]
     fn audio_help_is_inspectable() {
-        for verb in ["devices", "keep", "keep-status", "keep-retry", "keep-cancel", "beats", "render"] {
+        for verb in ["devices", "notes", "keep", "keep-status", "keep-retry", "keep-cancel", "beats", "render"] {
             let help = AudioArgs::try_parse_from([verb, "--help"]).unwrap_err();
             assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
             println!("{help}");
@@ -1180,6 +1222,27 @@ mod tests {
         assert!(!reached.is_ok(), "no audio peer is connected: {reached:?}");
         assert!(reached.message().contains("connected instances"), "{reached:?}");
         assert!(!reached.message().contains("not part of this context's work"), "{reached:?}");
+    }
+
+    #[tokio::test]
+    async fn audio_notes_is_house_gated_for_a_model_seat_and_open_to_the_privileged_rc_caller() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
+        let d = test_dispatcher().await;
+        let argv: Vec<String> = ["audio", "notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]
+            .iter().map(|s| s.to_string()).collect();
+        // A musician seat: it drives and drifts but holds no `house`.
+        let seat = register_context(&d, Some("musician-seat"), None, kaijutsu_types::PrincipalId::new());
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Drive);
+        binding.grant(Capability::Drift);
+        d.kernel_db().lock().upsert_context_binding(seat, &binding).unwrap();
+        let refused = d.dispatch(&argv, &caller_with_context(seat)).await;
+        assert!(refused.message().contains("not part of this context's work"), "{refused:?}");
+        // The tick's rc shell is privileged, as `kj audio render` already relies on.
+        let reached = d.dispatch(&argv, &crate::kj::test_helpers::test_caller()).await;
+        assert!(!reached.message().contains("not part of this context's work"), "{reached:?}");
+        assert!(reached.message().contains("kj audio notes"), "reaches the verb: {reached:?}");
     }
 
     // ── render ──────────────────────────────────────────────────────────────

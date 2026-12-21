@@ -1039,6 +1039,85 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         );
     }
 
+    /// The shipped musician tick's `KJ_LISTEN_INPUT` block, run as its own tick
+    /// script against a fake audio node and a fake beat scheduler: the real
+    /// kaish parse, the real `kj audio notes` and the script's own `jq`. The
+    /// whole tick needs a live scheduler to drive; this is the part of it that
+    /// reads the human's notes. Asserts the label and that an ABC header follows
+    /// it, not the converter's text.
+    #[tokio::test]
+    async fn the_shipped_ticks_input_block_adds_the_human_notes_and_reports_a_failed_read() {
+        use crate::hyoushigi::{BeatRequest, TrackSnapshot};
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let tick = crate::seed_scripts::seed_body("/config/rc/musician/tick/S10-drive.kai").expect("tick script");
+        let start = tick.find("if test -n \"${KJ_LISTEN_INPUT:-}\"").expect("the input block");
+        let end = start + tick[start..].find("\nfi\n").expect("the block's end") + 4;
+        let script = format!("bars=2\nextra=\"\"\nnotes_failed=\"\"\n{}\necho \"extra=[$extra]\"\necho \"failed=[$notes_failed]\"\n", &tick[start..end]);
+        install_rc_script_file(&d, "/config/rc/test/create/S00-noop.kai", "true").await;
+        install_rc_script_file(&d, "/config/rc/test/tick/S00-input.kai", &script).await;
+        let caller = console_caller(&d);
+        let result = d.dispatch(&argv(&["context", "create", rc_performer(&d, "test").as_str(), "--name", "ctx-input"]), &caller).await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let ctx = lookup_context_id(&d, "ctx-input");
+
+        let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let anchor = now_ns - 250_000_000;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        d.kernel().set_beat_ingress(tx);
+        let snapshot = TrackSnapshot {
+            id: kaijutsu_types::TrackId::new("jam").unwrap(), score_context: kaijutsu_types::ContextId::new(), playing: true,
+            playhead: 100, period: std::time::Duration::from_millis(500), beats_per_phrase: 8, beat_count: 100,
+            last_epoch_ns: anchor, clock_kind: "modeled".into(), attached: vec![],
+        };
+        tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                if let BeatRequest::Snapshot { reply } = request { let _ = reply.send(vec![snapshot.clone()]); }
+            }
+        });
+        let principal = kaijutsu_types::PrincipalId::new();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: None, console_ctx: None, mcp_hub_ctx: None, principal_id: principal, name: "audio/test".into(),
+            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        }).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<crate::audio_nodes::AudioRequest>(8);
+        d.kernel().audio_nodes().write().attach("audio/test", "one", principal, sender).unwrap();
+        tokio::spawn(async move {
+            while let Some(request) = receiver.recv().await {
+                let reply = match request.action.as_str() {
+                    "inventory" => serde_json::json!({"ports": [{"address": "36:0", "client_name": "KeyStep Pro"}],
+                        "sources": [{"address": "36:0", "generation": "00000000-0000-0000-0000-000000000036", "listening": true, "retained_events": 9, "covered_seconds": 600.0}]}),
+                    _ => serde_json::json!({"lost": 0, "events": [
+                        {"epoch_ns": anchor - 1_000_000_000, "bytes": [0x90, 60, 100]},
+                        {"epoch_ns": anchor - 500_000_000, "bytes": [0x80, 60, 0]}]}),
+                };
+                let _ = request.reply.send(Ok(serde_json::to_vec(&reply).unwrap()));
+            }
+        });
+
+        let run = |source: &str| {
+            let vars: std::collections::HashMap<String, String> = [
+                ("KJ_TRACK", "jam"), ("KJ_TICK", "100"), ("KJ_PHRASE_BEATS", "8"),
+                ("KJ_LISTEN_INPUT", "audio/test"), ("KJ_LISTEN_INPUT_SOURCE", source),
+            ].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let admission = admit(&d, ctx);
+            let d = d.clone();
+            let caller = caller.clone();
+            async move {
+                crate::rc::run(&d, crate::rc::RcInvocation { vars, ..test_invocation("tick", &admission) }, &caller).await.expect("tick lifecycle");
+                let traces: Vec<String> = d.block_store().block_snapshots(ctx).unwrap().into_iter()
+                    .filter(|b| b.kind == kaijutsu_types::BlockKind::Trace).map(|b| b.content).collect();
+                traces.last().cloned().expect("a trace")
+            }
+        };
+        let heard = run("keystep").await;
+        assert!(heard.contains("The human just played (last 2 bars; for listening only, keep your own chair header):\nX:"), "{heard}");
+        assert!(heard.contains("failed=[]"), "{heard}");
+        let missed = run("jdxi").await;
+        assert!(!missed.contains("The human just played"), "{missed}");
+        assert!(missed.contains("no listening MIDI source matches 'jdxi'") && missed.contains("36:0"), "a failed read is kept for the report: {missed}");
+    }
+
     /// An rc lifecycle runs outside any turn (`invocation.rs`), so even when
     /// triggered from inside a turn it must not leak the caller's `KJ_TURN`.
     #[tokio::test]

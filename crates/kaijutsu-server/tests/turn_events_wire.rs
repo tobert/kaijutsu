@@ -1359,6 +1359,70 @@ fn a_slow_performer_gets_a_later_target_and_no_second_open_phrase() {
     });
 }
 
+/// `KJ_LISTEN_INPUT` and `KJ_LISTEN_INPUT_SOURCE` name an audio node and MIDI
+/// source the tick reads with `kj audio notes`. A node that is not attached does
+/// not stop the phrase: the drive is admitted and the script then fails with the
+/// cause. Unset, the tick runs as before; one var alone also changes nothing.
+/// The success path needs a live node and is covered at the verb in
+/// `kj::audio_capture` tests.
+#[test]
+fn kj_listen_input_reports_a_missing_node_after_driving_and_unset_changes_nothing() {
+    run_local(|| async {
+        use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider}};
+        use kaijutsu_server::beat::BeatScheduler;
+        use kaijutsu_types::TrackId;
+        let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&kj, "input-listener").await.unwrap();
+        let performer = PrincipalId::new();
+        assign_turn_identity(&server, context, performer);
+        kj.join_context(context, "input-listener").await.unwrap();
+        let (callback, mut events) = turn_events_channel(64);
+        kj.subscribe_turn_events(callback).await.unwrap();
+        server.kernel.llm().write().await.register("mock", std::sync::Arc::new(Provider::Mock(MockClient::new("X:1\nK:C\nCDEF|\n"))));
+        let track = TrackId::new("input-score").unwrap();
+        let mut scheduler = BeatScheduler::new(server.kernel.clone(), server.documents.clone());
+        let mut attachment = Attachment::musician_default();
+        attachment.ooda_armed = false;
+        scheduler.attach(track.clone(), context, attachment, BeatPolicy {
+            period: Duration::from_secs(1), beats_per_phrase: 4,
+        }).unwrap();
+        let timeline = server.kernel.track_timeline(&track).unwrap();
+        let base = tokio::time::Instant::now();
+        scheduler.play(&track, base);
+        common::perform_with_rc_dir(&server, context, "musician");
+        let errors = |server: &kaijutsu_server::SharedKernel| server.documents.block_snapshots(context).unwrap()
+            .into_iter().filter(|b| b.kind == BlockKind::Error).map(|b| b.content).collect::<Vec<_>>();
+        let session = server.kernel.turns().conversations().get_or_create(context);
+        let mut beat = 0u64;
+
+        // Both set, no such node: the drive runs, then the script fails with the cause.
+        server.kernel_db.lock().set_context_env(context, "KJ_LISTEN_INPUT", "audio/ghost").unwrap();
+        server.kernel_db.lock().set_context_env(context, "KJ_LISTEN_INPUT_SOURCE", "keystep").unwrap();
+        let held = session.lock().await;
+        run_shipped_tick(&server, &scheduler, context, performer).await;
+        assert!(timeline.lock().future_len() >= 1, "the drive still runs: {:?}", errors(&server));
+        assert!(errors(&server).iter().any(|e| e.contains("audio notes") && e.contains("audio/ghost")), "{:?}", errors(&server));
+        while timeline.lock().future_len() > 0 {
+            beat += 1;
+            scheduler.fire_due(base + Duration::from_secs(beat));
+        }
+        drop(held);
+        recv_turn_event(&mut events, context).await;
+
+        // Unset: no read is attempted and nothing is reported.
+        let before = errors(&server).len();
+        server.kernel_db.lock().set_context_env(context, "KJ_LISTEN_INPUT", "").unwrap();
+        server.kernel_db.lock().set_context_env(context, "KJ_LISTEN_INPUT_SOURCE", "").unwrap();
+        let held = session.lock().await;
+        run_shipped_tick(&server, &scheduler, context, performer).await;
+        assert!(timeline.lock().future_len() >= 1, "the drive runs: {:?}", errors(&server));
+        assert_eq!(errors(&server).len(), before, "unset reports nothing: {:?}", errors(&server));
+        drop(held);
+    });
+}
+
 /// `KJ_LISTEN` names a track whose last phrase the tick renders and places in
 /// the context before it drives. A track with nothing committed in that phrase
 /// is skipped quietly and the drive still runs; an unknown track is reported

@@ -40,6 +40,29 @@ pub(crate) struct KeepWindow {
     pub end_epoch_ns: u64,
 }
 
+/// A read-only look at retained MIDI, in kernel epoch nanoseconds. Unlike a
+/// keep it reserves no take RAM and uploads nothing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MidiWindowRequest {
+    pub source: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    /// Channel-message kinds to return, as status high nibbles (0x8 note-off,
+    /// 0x9 note-on, 0xB control change, ...). Applied before the cap, so a clock
+    /// leader's stream cannot push a phrase past it. Realtime and system
+    /// messages (0xF0..=0xFF) are dropped whenever this is given. Absent: all.
+    #[serde(default)]
+    pub kinds: Option<Vec<u8>>,
+}
+
+/// The longest window `midi_window` serves, in seconds.
+const MIDI_WINDOW_MAX_SECONDS: u64 = 120;
+/// The most events, and MIDI bytes, one `midi_window` reply carries. A reply
+/// past either is refused, not truncated: a cut phrase reads as a different one.
+const MIDI_WINDOW_MAX_EVENTS: usize = 4096;
+const MIDI_WINDOW_MAX_BYTES: usize = 64 * 1024;
+
 /// The longest window one keep may name (a snapshot splits longer ones).
 const MAX_WINDOW_SECONDS: u64 = 3600;
 
@@ -189,6 +212,10 @@ impl CaptureControl {
                 let request: KeepRequest = serde_json::from_slice(params).map_err(|e| e.to_string())?;
                 validate_request(&request)?;
                 self.keep(request).await?
+            }
+            "midi_window" => {
+                let request: MidiWindowRequest = serde_json::from_slice(params).map_err(|e| e.to_string())?;
+                self.midi_window(request).await?
             }
             "keep_status" | "keep_cancel" | "keep_release" | "keep_retry" => {
                 let params: serde_json::Value = serde_json::from_slice(params).map_err(|e| e.to_string())?;
@@ -341,6 +368,70 @@ impl CaptureControl {
             serde_json::to_writer(&mut writer, &artifact).map_err(|e| e.to_string())?;
             Ok::<Arc<[u8]>, String>(writer.0.into())
         }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
+    }
+
+    /// The events of one MIDI source received in `[start_ns, end_ns)` on the
+    /// kernel clock, inline. The history lock is held only to find the source
+    /// and copy the window; an end just past the read head is the head.
+    async fn midi_window(&self, request: MidiWindowRequest) -> Result<serde_json::Value, String> {
+        if request.end_ns <= request.start_ns { return Err("MIDI window must end after it starts".into()); }
+        if request.end_ns - request.start_ns > MIDI_WINDOW_MAX_SECONDS * 1_000_000_000 {
+            return Err(format!("MIDI window is longer than the {MIDI_WINDOW_MAX_SECONDS} s a midi_window reply serves"));
+        }
+        if let Some(kinds) = &request.kinds
+            && (kinds.is_empty() || kinds.iter().any(|k| !(0x8..=0xE).contains(k)))
+        {
+            return Err("midi_window kinds must be a non-empty list of status nibbles 8 to 14 (0xF system and realtime messages are never returned)".into());
+        }
+        let observation = self.observation.clone().ok_or("MIDI is disabled")?;
+        let clock = self.clock.snapshot();
+        tokio::task::spawn_blocking(move || {
+            let captured_at = std::time::Instant::now();
+            let kernel_now_ns = kernel_now_from_snapshot(kaijutsu_client::local_epoch_ns(), &clock);
+            let mut observation = observation.lock().expect("MIDI observation lock poisoned");
+            let (head, _) = observation.head.ok_or("MIDI input has not reported a complete read head")?;
+            if head.elapsed() > std::time::Duration::from_secs(1) { return Err("MIDI read head is stale; input may not be keeping up".into()); }
+            let sources = observation.history.inventory(head);
+            let Some(status) = sources.iter().find(|s| s.address == request.source) else {
+                let known: Vec<&str> = sources.iter().map(|s| s.address.as_str()).collect();
+                return Err(format!("unknown MIDI source '{}'; this node holds: {}", request.source,
+                    if known.is_empty() { "none".to_string() } else { known.join(", ") }));
+            };
+            let (generation, lost) = (status.generation, status.lost);
+            let start = local_instant(captured_at, kernel_now_ns, request.start_ns)
+                .ok_or("MIDI window start is outside the local clock")?;
+            let end = local_instant(captured_at, kernel_now_ns, request.end_ns)
+                .ok_or("MIDI window end is outside the local clock")?;
+            let end = if end > head && end.duration_since(head) <= crate::pcm_history::WINDOW_END_SLACK { head } else { end };
+            let window = observation.history.keep_between(&request.source, generation, start, end, head)?;
+            drop(observation);
+            let mut window = window;
+            if let Some(kinds) = &request.kinds {
+                let keep: Vec<bool> = window.events.iter()
+                    .map(|e| e.bytes.first().is_some_and(|status| *status < 0xF0 && kinds.contains(&(status >> 4)))).collect();
+                let mut flags = keep.iter();
+                window.events.retain(|_| *flags.next().unwrap());
+                let mut flags = keep.iter();
+                window.event_elapsed_ns.retain(|_| *flags.next().unwrap());
+            }
+            let bytes: usize = window.events.iter().map(|e| e.bytes.len()).sum();
+            if window.events.len() > MIDI_WINDOW_MAX_EVENTS || bytes > MIDI_WINDOW_MAX_BYTES {
+                return Err(format!("MIDI window holds {} events, {bytes} bytes; a midi_window reply is capped at {MIDI_WINDOW_MAX_EVENTS} events and {MIDI_WINDOW_MAX_BYTES} bytes; ask for a shorter window",
+                    window.events.len()));
+            }
+            // Event times on the kernel clock, from the node's monotonic
+            // stamps relative to the window start, so a wall-clock step on
+            // the node cannot move them.
+            let at = |elapsed: u64| request.start_ns as i128 + (elapsed as i128 - window.start_elapsed_ns as i128);
+            let events: Vec<_> = window.events.iter().zip(&window.event_elapsed_ns)
+                .map(|(e, elapsed)| serde_json::json!({"epoch_ns": at(*elapsed).max(0) as u64, "bytes": e.bytes}))
+                .collect();
+            Ok(serde_json::json!({
+                "source": request.source, "generation": generation, "lost": lost,
+                "start_ns": request.start_ns, "end_ns": at(window.end_elapsed_ns).max(0) as u64,
+                "events": events,
+            }))
+        }).await.unwrap_or_else(|e| Err(format!("midi_window worker failed: {e}")))
     }
 
     async fn prepare_pcm(&self, selection: &KeepRequest) -> Result<Arc<[u8]>, String> {
@@ -1229,4 +1320,102 @@ mod tests {
         assert!(error.contains("future"), "{error}");
     }
 
+
+    /// A node holding MIDI source `24:0` with one event per second, the first
+    /// `ago` seconds back, and a fresh read head.
+    fn midi_controller(events: usize, ago: u64, spacing_ms: u64) -> (CaptureControl, u64) {
+        midi_controller_with(events, ago, spacing_ms, |i| vec![0x90, 60 + (i % 60) as u8, 100])
+    }
+
+    fn midi_controller_with(events: usize, ago: u64, spacing_ms: u64, message: impl Fn(usize) -> Vec<u8>) -> (CaptureControl, u64) {
+        use kaijutsu_audio::CaptureEvent;
+        let mut control = controller();
+        let base = std::time::Instant::now() - std::time::Duration::from_secs(ago + 1);
+        let mut observation = crate::observer::Observation::new();
+        let port = crate::midi_in::ObservedPort {
+            facts: crate::midi_match::PortFacts { client_name: "KeyStep Pro".into(), port_name: "MIDI".into(), address: "24:0".into(), usb_id: None },
+            readable: true, writable: false, listening: true, error: None,
+        };
+        observation.history.reconcile(&[port], base).unwrap();
+        for i in 0..events {
+            let at = base + std::time::Duration::from_millis(1000 + i as u64 * spacing_ms);
+            observation.history.ingest(CaptureEvent { epoch_ns: 0, source: "24:0".into(), bytes: message(i) }, at).unwrap();
+        }
+        observation.head = Some((std::time::Instant::now(), 0));
+        control.observation = Some(Arc::new(Mutex::new(observation)));
+        (control, kaijutsu_client::local_epoch_ns())
+    }
+
+    fn window_params(source: &str, start_ns: u64, end_ns: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"source": source, "start_ns": start_ns, "end_ns": end_ns})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn midi_window_returns_exactly_the_events_inside_it_on_the_kernel_clock() {
+        // Events at 8, 7, 6, 5, 4 and 3 s ago (spacing 1 s, oldest first).
+        let (control, now_ns) = midi_controller(6, 8, 1000);
+        let s = 1_000_000_000u64;
+        // [6.5 s ago, 3.5 s ago) holds the events 6, 5 and 4 s ago.
+        let (start, end) = (now_ns - 6 * s - s / 2, now_ns - 3 * s - s / 2);
+        let reply: serde_json::Value = serde_json::from_slice(&control.handle("midi_window", &window_params("24:0", start, end)).await.unwrap()).unwrap();
+        let events = reply["events"].as_array().unwrap();
+        let notes: Vec<u64> = events.iter().map(|e| e["bytes"][1].as_u64().unwrap()).collect();
+        assert_eq!(notes, [62, 63, 64], "{reply}");
+        assert_eq!(reply["lost"], 0);
+        assert_eq!((reply["start_ns"].as_u64().unwrap(), reply["end_ns"].as_u64().unwrap()), (start, end));
+        assert!(reply["generation"].as_str().is_some());
+        // Times are on the kernel clock: 6, 5, 4 s before now, within scheduling slack.
+        for (event, ago) in events.iter().zip([6u64, 5, 4]) {
+            let want = now_ns - ago * s;
+            let got = event["epoch_ns"].as_u64().unwrap();
+            assert!(got.abs_diff(want) < s / 5, "event {ago} s ago landed {} ms off", got.abs_diff(want) / 1_000_000);
+        }
+        // Read-only: no take reserved.
+        assert!(control.pool.lock().unwrap().takes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn midi_window_kinds_filter_a_dense_clock_stream_before_the_cap() {
+        // A clock leader sends 0xF8 every 10 ms; a note-on rides every 50th slot.
+        // Unfiltered, 4100 events trip the cap; asked for notes and controllers
+        // only, the reply holds just those.
+        let message = |i: usize| if i.is_multiple_of(50) { vec![0x90, 60, 100] } else { vec![0xF8] };
+        let (control, now_ns) = midi_controller_with(MIDI_WINDOW_MAX_EVENTS + 4, 43, 10, message);
+        let s = 1_000_000_000u64;
+        let (start, end) = (now_ns - 44 * s, now_ns);
+        let error = control.handle("midi_window", &window_params("24:0", start, end)).await.unwrap_err();
+        assert!(error.contains("capped at 4096 events"), "{error}");
+        let params = serde_json::to_vec(&serde_json::json!({"source": "24:0", "start_ns": start, "end_ns": end, "kinds": [8, 9, 11]})).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&control.handle("midi_window", &params).await.unwrap()).unwrap();
+        let events = reply["events"].as_array().unwrap();
+        assert!(!events.is_empty() && events.len() <= 82, "{} events", events.len());
+        assert!(events.iter().all(|e| e["bytes"][0] == 0x90), "only the note-ons remain: {reply}");
+        // A system or realtime nibble is never a kind.
+        for bad in [serde_json::json!([15]), serde_json::json!([7]), serde_json::json!([])] {
+            let params = serde_json::to_vec(&serde_json::json!({"source": "24:0", "start_ns": start, "end_ns": end, "kinds": bad})).unwrap();
+            let error = control.handle("midi_window", &params).await.unwrap_err();
+            assert!(error.contains("kinds"), "{bad}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn midi_window_refuses_an_unknown_source_a_bad_window_and_a_reply_past_the_cap() {
+        let (control, now_ns) = midi_controller(3, 4, 1000);
+        let s = 1_000_000_000u64;
+        let error = control.handle("midi_window", &window_params("99:9", now_ns - 3 * s, now_ns - s)).await.unwrap_err();
+        assert!(error.contains("unknown MIDI source '99:9'") && error.contains("24:0"), "{error}");
+        let error = control.handle("midi_window", &window_params("24:0", now_ns, now_ns)).await.unwrap_err();
+        assert!(error.contains("must end after"), "{error}");
+        let error = control.handle("midi_window", &window_params("24:0", now_ns - 121 * s, now_ns)).await.unwrap_err();
+        assert!(error.contains("120 s"), "{error}");
+        let error = control.handle("midi_window", br#"{"source":"24:0","start_ns":1,"end_ns":2,"extra":1}"#).await.unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+        // 4100 events 10 ms apart fit the 120 s window but not the reply.
+        let (flooded, now_ns) = midi_controller(MIDI_WINDOW_MAX_EVENTS + 4, 43, 10);
+        let error = flooded.handle("midi_window", &window_params("24:0", now_ns - 44 * s, now_ns)).await.unwrap_err();
+        assert!(error.contains("capped at 4096 events"), "{error}");
+        let ok = flooded.handle("midi_window", &window_params("24:0", now_ns - 44 * s, now_ns - 3 * s)).await.unwrap();
+        let ok: serde_json::Value = serde_json::from_slice(&ok).unwrap();
+        assert!(ok["events"].as_array().unwrap().len() <= MIDI_WINDOW_MAX_EVENTS);
+    }
 }

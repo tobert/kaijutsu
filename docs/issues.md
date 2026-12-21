@@ -950,6 +950,14 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
   - A rate under 16 kHz is made by averaging sample pairs with no filter.
   - The render uses its own soundfont (`~/.local/share/kaijutsu/models/soundfont/default.sf2`); the speakers use the audio node's synth. They can differ.
   - The second source is not built: a clip taken from an audio node's buffer (microphone, eurorack) should feed the same step.
+- **Hearing the human's MIDI: what `kj audio notes` leaves open (2026-12-20).** With `KJ_LISTEN_INPUT` and `KJ_LISTEN_INPUT_SOURCE` set, a musician's tick adds what the human played in the last phrase to its prompt, as ABC plus a feel line (`docs/audio-io.md`). Open:
+  - Not run live. A real KeyStep, a real audiod and the `modeled` clock have not been tested together, and the whole tick from the read to `kj drive` has no test: only its input block runs in a test, against a fake node.
+  - The KeyStep Pro's ALSA port layout is unverified. If it lists several listening ports, `keystep` is refused as ambiguous, and the env must name one address.
+  - Tokens are not measured. Every extra MIDI channel adds a full tune header of about 40 characters, and the notes are space-separated, with explicit `^` and `=` signs.
+  - The feel line's thresholds (dynamics, accents, swing, density) are guesses, to be tuned against real playing.
+  - The coverage clamp's 500 ms edge margin is borrowed from the snapshot code, not measured.
+- **`midi.rs` scopes bar accidentals by letter, and ABC 2.1 scopes them by octave.** A `^C` sharpens every C in the bar, in any octave, so a model's `^C c` plays 73 where ABC 2.1 means 72. `transcribe` writes explicit naturals so that its output reads the same under both rules; players' ABC is still played under the letter rule. Changing it changes how existing ABC sounds, so decide it on purpose.
+- **A tied note that nothing continues sounds to the end of its voice.** This holds for a single note and, since 2026-12-20, for a note in a chord (`[C-E]2 | G2` holds C). Models write dangling ties, so this can produce long held notes in playback.
 - **Decision turns: what is open.** A character model with `--decide <program>` on a council backend builds its reply from `choice` decisions (`llm/council/decide.rs`; the shipped program is `rc/musician/programs/bass-bars.json`). Remaining open items:
   - Individual decision requests send no `timeout_ms`, and a transient failure inside a slot re-runs that decision via `call_classified` rather than resuming partial slot progress across stream retries.
   - Any 404 from a decision is read as a spec the server lost; a server with no decisions route gets a spec post per decision before the turn fails.

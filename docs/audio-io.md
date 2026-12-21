@@ -11,7 +11,7 @@ Kaijutsu keeps kernel coordination, model execution, and hardware timing separat
 
 - **Node registration:** Audio and MIDI interfaces register with `audiod` at startup, advertising capabilities, channel counts, and sample rates.
 - **Node identity:** `audiod` attaches to the kernel with `attachAudioNode(node, instance, commands)`. `node` is `audio/<host>` (a non-empty host of one path segment: not `.`, `..`, or anything with whitespace) and must equal the name of a live character the connection authenticated as. The daemon's key carries the identity (`kaijutsu-server add-key <key> --as audio/<host>`); its SSH username does not. `kaijutsu-audiod` derives its node from the hostname, so an install whose identity differs from `audio/<hostname>` (`contrib/install-audiod.py --identity`, which becomes audiod's `--user`) is refused at startup. `reportAudioInventory` applies the same check. A new instance of a node by the same principal replaces older ones (a restarted daemon with a half-open connection), the same instance reconnecting replaces its own entry, and a stale connection's teardown never detaches a newer attach. `audio/` nicks cannot be taken through `attachPeer`.
-- **Kernel requests:** `commands` is an `AudioNodeCommands` capability only kernel code calls, for a closed action set: `inventory`, `keep`, `keep_status`, `keep_retry`, `keep_cancel`, `keep_release`. No client method forwards a request to a node, and every send re-checks that the instance belongs to the selected node and its live character. An older `audiod` attaches through `attachPeer`, which the kernel refuses for an `audio/` nick, so it stops at startup. An older kernel lacks `attachAudioNode`, and the new `audiod` stops at startup saying so.
+- **Kernel requests:** `commands` is an `AudioNodeCommands` capability only kernel code calls, for a closed action set: `inventory`, `midi_window`, `keep`, `keep_status`, `keep_retry`, `keep_cancel`, `keep_release`. No client method forwards a request to a node, and every send re-checks that the instance belongs to the selected node and its live character. An older `audiod` attaches through `attachPeer`, which the kernel refuses for an `audio/` nick, so it stops at startup. An older kernel lacks `attachAudioNode`, and the new `audiod` stops at startup saying so.
 - **Clock offset tracking:** `audiod` tracks clock drift and offset against the kernel timebase and applies small adjustments to avoid buffer underruns and overruns.
 - **Pinned buffer pools:** Audio buffer memory is pre-allocated and pinned so real-time audio callbacks do not allocate.
 - **`kj audio`:** Inspects audio node status, routing graphs, buffer latencies, and device health.
@@ -186,6 +186,51 @@ durable CAS, readable by any context that has the hash, and nothing collects the
 A snapshot is a `write` house verb like
 keep, needs a joined context, and its parts count against the keep job limits
 (48 active, 128 remembered) and the daemon's RAM take pool (512 MiB).
+
+### Reading what was just played
+
+`kj audio notes --node audio/<host> --source <MIDI source> --track <track>
+--beats <N>` turns the last N beats of a MIDI source into ABC and one line on
+the feel, for a musician that should hear the human. It is a read: nothing is
+reserved, kept or written to CAS. `--source` is a listening source's address
+(`36:0`) or part of its client name (`keystep`); a name that matches nothing
+lists the sources, and one that matches several is refused. `--json` adds the
+window, `notes`, `off_grid` and the node's `lost` count.
+
+The window is exactly `[end-beat - beats, end-beat)`. `--end-beat` is a beat
+tick (the musician tick passes its own `KJ_TICK`, so it reads the phrase that
+just ended); one later than the beat now falls on is refused. Without it the
+window ends at the last whole bar line at or before now (`--bar-beats` sets the
+meter, default 4). `--beats` is 1 to 256. `--lookback-beats` (default two bars)
+is the span read before the window so a note held into it is recovered; the
+transcriber receives those earlier events with beats before the window start. If
+the node holds less history than that (coverage resets when `audiod` starts, a
+port is replugged or input is lost) the lookback is clamped, and if the window
+start itself is uncovered the read still runs and is marked `partial`, with the
+covered start in `--json` and a note line in the text. The kernel asks only for
+note-off, note-on and control-change messages (`kinds` on `midi_window`), so a
+clock leader's 0xF8 stream and aftertouch do not count against the reply cap. The kernel reads the track's beat anchor (the
+playhead, the wall time of its last beat and its period) through the beat
+scheduler's snapshot, turns the window into kernel-clock nanoseconds, and asks
+the node's `midi_window` action for the events in it. The node returns each
+event's time on the kernel clock, derived from its monotonic stamps, and the
+kernel maps it back to a beat on the same anchor before transcribing. A stopped
+track has no anchor and is refused.
+
+Under `kj transport clock modeled` the anchor's period and phase follow the
+external clock the player follows (the KeyStep Pro), so notes land on the beats
+the band heard. Under `system` the anchor is the kernel's own grid, and a player
+who is not following it reads as off the grid.
+
+The verb waits about a second in all, so a phrase's tick never stalls on a cold
+node. A `midi_window` reply is capped at 120 s, 4096 events and 64 KiB; past the
+cap it is refused with the cap in the message. A node that predates the action
+is reported as too old. Like the rest of `kj audio` it needs `house`, which an
+rc lifecycle shell (the musician tick) has and a model-facing shell does not.
+The tick adds the text to its prompt when `KJ_LISTEN_INPUT` and
+`KJ_LISTEN_INPUT_SOURCE` are set; see `assets/defaults/rc/musician/tick/S10-drive.kai`.
+Deploy the audio daemon and the kernel together: a new kernel against an old
+daemon fails with that message, and a new daemon alone has no caller.
 
 `kj audio devices --node '<node>'` reports MIDI `sources` and a `pcm` object
 with `state`, `export_scope`, `keep_available`, supported formats,

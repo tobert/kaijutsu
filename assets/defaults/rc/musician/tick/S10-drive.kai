@@ -20,6 +20,17 @@
 # the tick still drives, then ends with status 1 and the cause, so the player
 # keeps playing and the failure is on record. Unset, nothing changes.
 #
+# KJ_LISTEN_INPUT, from the context env, names an audio node (audio/<host>), and
+# KJ_LISTEN_INPUT_SOURCE a MIDI source on it, by address or client name. When
+# both are set, the tick reads what the human just played with `kj audio notes`
+# over the KJ_PHRASE_BEATS before KJ_TICK (the phrase that just ended) and adds
+# it to the prompt: a label, the ABC, and a line on the feel, with a note when
+# the node held only part of that phrase. The label tells the model the text is
+# for listening, so it keeps its own chair header. Nothing is kept or stored. The track's beat grid places the
+# notes, so the track should follow the player's clock (`kj transport clock
+# modeled`). A failed read does not stop the phrase: the tick still drives,
+# then ends with status 1 and the cause. Unset, nothing changes.
+#
 # One phrase is open at a time. While this performer still has unsettled work
 # on the track (KJ_OPEN_WORK above 0), the tick admits nothing and ends with
 # status 0. A repeat is not open work.
@@ -43,6 +54,7 @@ if [[ "${KJ_OPEN_WORK:-0}" -gt 0 ]]; then
   exit 0
 fi
 listen_failed=""
+notes_failed=""
 if [[ -n "$KJ_LISTEN" ]]; then
   keep="${KJ_LISTEN_KEEP:-1}"
   case "$keep" in
@@ -105,6 +117,25 @@ Ensemble vibe:
 $vibe"
   fi
 fi
+if test -n "${KJ_LISTEN_INPUT:-}" && test -n "${KJ_LISTEN_INPUT_SOURCE:-}"; then
+  # The window is the phrase that just ended: the KJ_PHRASE_BEATS before this tick.
+  # A failed read, or output that is not the JSON, leaves played_ok unset and
+  # ends the script only after the drive. kaish takes no pipe in a condition.
+  played="$(kj audio notes --node "$KJ_LISTEN_INPUT" --source "$KJ_LISTEN_INPUT_SOURCE" --track "$KJ_TRACK" --beats "$KJ_PHRASE_BEATS" --end-beat "$KJ_TICK" --json 2>&1 || true)"
+  played_ok="$(echo "$played" | jq -r 'if (.abc | type) == "string" then "yes" else "no" end' 2>/dev/null || true)"
+  if [[ "$played_ok" = "yes" ]]; then
+    played_abc="$(echo "$played" | jq -r '.abc' || true)"
+    played_feel="$(echo "$played" | jq -r '.feel' || true)"
+    played_note="$(echo "$played" | jq -r 'if .partial then "(partial: the node holds the history only from beat \(.covered_start_beat | floor))" else "" end' || true)"
+    extra="$extra
+The human just played (last $bars bars; for listening only, keep your own chair header):
+$played_abc
+$played_feel
+$played_note"
+  else
+    notes_failed="$played"
+  fi
+fi
 kj drive --track "$KJ_TRACK" --score-at "$target" --fallback last-good --prompt "Commit at tick $target. Transport: tick $KJ_TICK, phrase $KJ_PHRASE, $KJ_TEMPO BPM, 4/4. Recently played (oldest to newest JSON): $KJ_HEARD. Play the next $KJ_PHRASE_BEATS beats ($bars bars), continuing seamlessly from what we just played. Your header and register come from your chair. Output raw ABC only.$extra"
 if test -n "$cursor"; then
   kj context set --env "$cursor_key=$cursor"
@@ -116,5 +147,9 @@ if [[ "$uncovered" = "repeat" ]] && [[ "$phrases" -gt 1 ]]; then
 fi
 if [[ -n "$listen_failed" ]]; then
   echo "tick: drove without listening; `kj audio render --track '$KJ_LISTEN'` failed: $listen_failed"
+  exit 1
+fi
+if [[ -n "$notes_failed" ]]; then
+  echo "tick: drove without the human's notes; `kj audio notes --node '$KJ_LISTEN_INPUT'` failed: $notes_failed"
   exit 1
 fi

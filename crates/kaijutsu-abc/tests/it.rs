@@ -5,6 +5,7 @@
 
 mod alt_decorations;
 mod beam_break;
+mod chord_midi;
 mod broken_rhythm;
 mod clefs_and_voices;
 mod continuation_lines;
@@ -25,6 +26,7 @@ mod repeats_and_endings;
 mod robustness;
 mod spec_fixtures;
 mod symbol_lines;
+mod transcribe;
 mod ties_and_slurs;
 mod voice_overlay;
 

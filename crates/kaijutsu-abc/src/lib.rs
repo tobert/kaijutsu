@@ -31,6 +31,7 @@ pub mod engrave;
 pub mod feedback;
 pub mod midi;
 pub mod parser;
+pub mod transcribe;
 
 pub use ast::*;
 pub use feedback::{Feedback, FeedbackLevel, ParseResult};

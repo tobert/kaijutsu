@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 /// before it leaves the kernel.
 pub const AUDIO_ACTIONS: &[&str] = &[
     "inventory",
+    "midi_window",
     "keep",
     "keep_status",
     "keep_retry",
