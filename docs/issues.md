@@ -150,6 +150,37 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `kj/diff.rs` cite it. Fold what they need into `docs/storage.md` when the
   text-by-read change lands, and fix the citations.
 
+- **The prompt gloss costs a conversation copy per turn, and its spend is
+  invisible.** `runtime/summarizer.rs` takes `block_snapshots` of the whole
+  context at the start of every turn, with or without a `summarizer` slot,
+  and writes a gloss for a short prompt as a journaled mutation. With a slot
+  bound it calls a model for every long prompt and complex tool call in every
+  context of that character, client-driven ones included; it has no rate
+  limit, retries the same prompt each turn after a failure, and records spend
+  with no turn id, so `turns`, `kj price` and the per-context cost never see
+  it. Its `tokio::spawn` runs outside the worker pool's admission count. It
+  reads a tool call's summary and writes it back in two steps, so it can drop
+  the gate's verdict stamp, or lose its own gloss to it. Use
+  `last_block_where`, bound and account the calls, and do not bind the slot
+  on a shared host before that.
+
+- **The picker filter can put the cursor on the wrong context.** It matches a
+  row's intent, live tail and keywords as well as its label, and a tool
+  call's tail shows its input. After `kj fork --name alt`, filtering for
+  `alt` lists the parent too and the cursor lands on whichever sorts first.
+  Rank a label match ahead of the rest.
+
+- **The TUI aborts at start when OTLP is configured and the exporter cannot
+  be built** (`kaijutsu-telemetry/src/otel.rs`, three `expect`s), and
+  `OtelGuard::drop` prints to the terminal on exit.
+
+- **Three tests failed once each under a loaded host on 2026-12-21 and
+  passed on rerun:** `rpc_integration::test_execute_returns_immediately`
+  (a 500 ms bound), `chomosuke_score_wire::score_observer_publishes_once_for_new_music_on_two_tracks`,
+  and `llm::openai::build::tests::dialect_mapping::a_dropped_thinking_budget_warns_once`
+  (a `with_default` log capture). Each asserts on timing or on
+  thread-local tracing state that a busy run can disturb.
+
 ## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
