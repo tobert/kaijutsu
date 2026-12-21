@@ -253,6 +253,65 @@ impl MountBackend {
         Ok(())
     }
 
+    /// The bytes a shell read returns. Document-backs nothing: an ordinary
+    /// read of a file creates no kernel document, and an open or unsaved
+    /// buffer still shadows disk (`FileDocumentCache::read_text`).
+    async fn read_served(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {
+        // A stored object is read only after the read is decided and
+        // recorded (`docs/operating.md`, "Stored objects").
+        if let Some(hash) = crate::vfs::cas_object_at(path) {
+            self.docs_tools.admit_cas_read(&hash.to_string()).map_err(|stop| match stop {
+                crate::kernel_db::CasReadStop::Refused(why) => BackendError::PermissionDenied(format!("{}: {why}", path.display())),
+                crate::kernel_db::CasReadStop::Unrecorded(why) => BackendError::Io(format!("{}: {why}", path.display())),
+            })?;
+        }
+        // Only writable mounts can hold a buffer that shadows disk; a
+        // read-only/OS path goes straight through the VFS.
+        if self.mount_table.is_writable(path).await {
+            let key = self.cache_key(path)?;
+            match self.file_cache.read_text(&key).await {
+                Ok(text) => return Ok(apply_range(text.into_bytes(), range)),
+                Err(CacheReadError::NotCached) => {
+                    // Missing or binary: fall through to a raw read so `cat`
+                    // on a binary or absent file still works as expected.
+                }
+                Err(CacheReadError::Backend(e)) => {
+                    // A real store error: refuse to serve stale disk bytes
+                    // in its place — that would be silent data corruption.
+                    return Err(BackendError::Io(e));
+                }
+            }
+        }
+        if !self.mount_table.exists(path).await {
+            return Err(BackendError::NotFound(path.display().to_string()));
+        }
+        let data = self
+            .mount_table
+            .read_all(path)
+            .await
+            .map_err(vfs_to_backend)?;
+        Ok(apply_range(data, range))
+    }
+
+    /// Emit the read event for bytes about to be returned to the shell.
+    async fn log_read(&self, path: &Path, range: Option<String>, served: &[u8]) {
+        if !crate::file_read_event::enabled() {
+            return;
+        }
+        let identity = self.docs_tools.shell_identity();
+        let generation = self.mount_table.getattr(path).await.ok().map(|a| a.generation);
+        crate::file_read_event::emit(&crate::file_read_event::FileRead {
+            route: crate::file_read_event::ReadRoute::Shell,
+            path: &path.display().to_string(),
+            served,
+            range,
+            performer: Some(identity.performer),
+            requester: Some(identity.requester),
+            context: Some(identity.context),
+            generation,
+        });
+    }
+
     fn log_mutation(&self, operation: &str, path: &Path, destination: Option<&Path>) {
         let identity = self.docs_tools.shell_identity();
         let (destination, target) = if operation == "symlink" {
@@ -316,6 +375,14 @@ impl MountBackend {
             .await
             .map_err(vfs_to_backend)?;
         Ok(())
+    }
+}
+
+/// A `ReadRange` as the read event records it.
+fn describe_range(r: &ReadRange) -> String {
+    match (r.start_line, r.end_line, r.offset, r.limit) {
+        (Some(s), Some(e), _, _) => format!("lines {s}-{e}"),
+        (_, _, off, lim) => format!("bytes {}+{}", off.unwrap_or(0), lim.map_or("end".to_string(), |l| l.to_string())),
     }
 }
 
@@ -452,40 +519,10 @@ impl KernelBackend for MountBackend {
     // =========================================================================
 
     async fn read(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {
-        // A stored object is read only after the read is decided and
-        // recorded (`docs/operating.md`, "Stored objects").
-        if let Some(hash) = crate::vfs::cas_object_at(path) {
-            self.docs_tools.admit_cas_read(&hash.to_string()).map_err(|stop| match stop {
-                crate::kernel_db::CasReadStop::Refused(why) => BackendError::PermissionDenied(format!("{}: {why}", path.display())),
-                crate::kernel_db::CasReadStop::Unrecorded(why) => BackendError::Io(format!("{}: {why}", path.display())),
-            })?;
-        }
-        // Document-back only writable mounts. Reading a read-only/OS path shouldn't
-        // mint a kernel document — pass it straight through the VFS.
-        if self.mount_table.is_writable(path).await {
-            let key = self.cache_key(path)?;
-            match self.file_cache.try_read_content(&key).await {
-                Ok(text) => return Ok(apply_range(text.into_bytes(), range)),
-                Err(CacheReadError::NotCached) => {
-                    // Missing or binary: fall through to a raw read so `cat`
-                    // on a binary or absent file still works as expected.
-                }
-                Err(CacheReadError::Backend(e)) => {
-                    // A real store error: refuse to serve stale disk bytes
-                    // in its place — that would be silent data corruption.
-                    return Err(BackendError::Io(e));
-                }
-            }
-        }
-        if !self.mount_table.exists(path).await {
-            return Err(BackendError::NotFound(path.display().to_string()));
-        }
-        let data = self
-            .mount_table
-            .read_all(path)
-            .await
-            .map_err(vfs_to_backend)?;
-        Ok(apply_range(data, range))
+        let window = range.as_ref().map(describe_range);
+        let served = self.read_served(path, range).await?;
+        self.log_read(path, window, &served).await;
+        Ok(served)
     }
 
     async fn write(&self, path: &Path, content: &[u8], mode: WriteMode) -> BackendResult<()> {
@@ -1549,6 +1586,93 @@ mod tests {
                 entry.name
             );
         }
+    }
+
+    /// A backend whose block store persists to a real database, with files
+    /// placed straight on the mount so no write has touched the cache.
+    async fn backend_with_files(
+        files: &[(&str, &str)],
+    ) -> (MountBackend, Arc<parking_lot::Mutex<KernelDb>>, kaijutsu_types::ContextId, PrincipalId) {
+        let db = test_kernel_db();
+        let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let blocks = crate::block_store::shared_block_store_with_db(db.clone(), ws, PrincipalId::system());
+        let kernel = Arc::new(KaijutsuKernel::new_ephemeral("test-read-event").await);
+        let sid = kaijutsu_types::SessionId::new();
+        let context = kaijutsu_types::ContextId::new();
+        let session_contexts = crate::runtime::context_engine::session_context_map();
+        session_contexts.insert(sid, context);
+        let mount_table = Arc::new(MountTable::new());
+        mount_table.mount("/tmp", MemoryBackend::new()).await;
+        for (path, text) in files {
+            mount_table.write_all(Path::new(path), text.as_bytes()).await.unwrap();
+        }
+        let file_cache = Arc::new(FileDocumentCache::new(blocks.clone(), mount_table.clone(), db.clone()));
+        let performer = PrincipalId::new();
+        let docs = Arc::new(KaijutsuBackend::new(
+            blocks,
+            kernel,
+            crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer, reviewer: None, context, session: sid },
+            session_contexts,
+        ));
+        (MountBackend::new(mount_table, docs, file_cache, performer, ConfigWrites::Open), db, context, performer)
+    }
+
+    /// Reading files does not make them kernel state: no document row appears,
+    /// and each read says so once in telemetry.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shell_reads_mint_no_documents_and_each_emits_one_read_event() {
+        let names: Vec<String> = (0..5).map(|i| format!("/tmp/f{i}.txt")).collect();
+        let files: Vec<(&str, String)> = names.iter().map(|n| (n.as_str(), format!("text of {n}\n"))).collect();
+        let borrowed: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let (backend, db, context, performer) = backend_with_files(&borrowed).await;
+        let before = db.lock().list_documents().unwrap().len();
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        for (name, text) in &files {
+            let bytes = backend.read(Path::new(name), None).await.unwrap();
+            assert_eq!(bytes, text.as_bytes());
+        }
+
+        assert_eq!(db.lock().list_documents().unwrap().len(), before, "a read must not persist a document");
+        let events = captured.events();
+        assert_eq!(events.len(), files.len(), "{events:?}");
+        let first = &events[0];
+        assert_eq!(first["route"], "shell");
+        assert_eq!(first["path"], files[0].0);
+        assert_eq!(first["size"], files[0].1.len().to_string());
+        assert_eq!(first["content_hash"], kaijutsu_cas::ContentHash::from_data(files[0].1.as_bytes()).to_string());
+        assert_eq!(first["performer"], performer.to_hex());
+        assert_eq!(first["requester"], PrincipalId::system().to_hex());
+        assert_eq!(first["context"], context.to_hex());
+        assert!(!first.contains_key("range"), "{first:?}");
+    }
+
+    /// A ranged read hashes the window it served and says which window.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ranged_shell_read_hashes_the_served_window_and_records_the_range() {
+        let (backend, _db, _context, _performer) = backend_with_files(&[("/tmp/r.txt", "a\nb\nc\nd\n")]).await;
+        let (captured, _guard) = crate::file_read_event::capture::install();
+        let range = ReadRange { start_line: Some(2), end_line: Some(3), offset: None, limit: None };
+        let served = backend.read(Path::new("/tmp/r.txt"), Some(range)).await.unwrap();
+        assert_eq!(served, b"b\nc");
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["size"], "3");
+        assert_eq!(events[0]["content_hash"], kaijutsu_cas::ContentHash::from_data(b"b\nc").to_string());
+        assert_eq!(events[0]["range"], "lines 2-3");
+    }
+
+    /// A buffer with unsaved text shadows disk for a shell read, and reading
+    /// it adds no document of its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dirty_buffer_reads_back_its_unsaved_text_through_the_shell() {
+        let (backend, db, _context, _performer) = backend_with_files(&[("/tmp/d.txt", "disk\n")]).await;
+        backend.file_cache.create_or_replace("/tmp/d.txt", "unsaved\n", PrincipalId::system()).await.unwrap();
+        backend.file_cache.mark_dirty("/tmp/d.txt").unwrap();
+        let documents = db.lock().list_documents().unwrap().len();
+        let served = backend.read(Path::new("/tmp/d.txt"), None).await.unwrap();
+        assert_eq!(served, b"unsaved\n");
+        assert_eq!(db.lock().list_documents().unwrap().len(), documents);
     }
 
     #[tokio::test]

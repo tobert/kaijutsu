@@ -748,6 +748,23 @@ impl Handler for SftpSession {
             return Err(StatusReply::new(StatusCode::Eof));
         }
         tracing::Span::current().record("sftp.bytes", data.len());
+        // One event per opened file, at its first window: a bulk copy reads
+        // in 256 KiB windows and would otherwise emit thousands. The window
+        // is recorded as the range. SFTP names no context, and the session
+        // knows only the authenticated principal, which is both requester
+        // and performer here.
+        if offset == 0 {
+            kaijutsu_kernel::file_read_event::emit(&kaijutsu_kernel::file_read_event::FileRead {
+                route: kaijutsu_kernel::file_read_event::ReadRoute::Sftp,
+                path: &path.display().to_string(),
+                served: &data,
+                range: Some(format!("bytes 0+{}", data.len())),
+                performer: Some(self.principal),
+                requester: Some(self.principal),
+                context: None,
+                generation: None,
+            });
+        }
         Ok(Data { id, data })
     }
 

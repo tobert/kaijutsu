@@ -132,7 +132,7 @@ struct Resolved {
 }
 
 impl KjDispatcher {
-    pub(crate) async fn dispatch_diff(&self, argv: &[String], _caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_diff(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<DiffArgs>();
         }
@@ -155,11 +155,11 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
 
-        let old_side = match self.resolve_source(&old).await {
+        let old_side = match self.resolve_source(&old, caller).await {
             Ok(r) => r,
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
-        let new_side = match self.resolve_source(&new).await {
+        let new_side = match self.resolve_source(&new, caller).await {
             Ok(r) => r,
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
@@ -206,11 +206,11 @@ impl KjDispatcher {
     }
 
     /// Resolve one side to its label + content.
-    async fn resolve_source(&self, source: &DiffSource) -> Result<Resolved, String> {
+    async fn resolve_source(&self, source: &DiffSource, caller: &KjCaller) -> Result<Resolved, String> {
         let label = source.path().trim_start_matches('/').to_string();
         let text = match source {
-            DiffSource::Disk(path) => self.read_disk(path).await?,
-            DiffSource::Document(path) => Some(self.read_document(path).await?),
+            DiffSource::Disk(path) => self.read_disk(path, caller).await?,
+            DiffSource::Document(path) => Some(self.read_document(path, caller).await?),
             DiffSource::DocumentAt { path, seq } => Some(self.read_document_at(path, *seq).await?),
         };
         Ok(Resolved { label, text })
@@ -220,16 +220,19 @@ impl KjDispatcher {
     ///
     /// Deliberately a raw VFS read, bypassing the file-doc cache: this side
     /// exists to answer "what would a cold reader see?".
-    async fn read_disk(&self, path: &str) -> Result<Option<String>, String> {
+    async fn read_disk(&self, path: &str, caller: &KjCaller) -> Result<Option<String>, String> {
         match self
             .kernel()
             .vfs()
             .read_all(std::path::Path::new(path))
             .await
         {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| format!("{path} is not UTF-8 text; binary diffs are not supported")),
+            Ok(bytes) => {
+                self.log_read(path, &bytes, caller);
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| format!("{path} is not UTF-8 text; binary diffs are not supported"))
+            }
             Err(crate::vfs::VfsError::NotFound(_)) => Ok(None),
             Err(crate::vfs::VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(None)
@@ -238,14 +241,37 @@ impl KjDispatcher {
         }
     }
 
-    /// The text of the kernel document that owns `path`.
-    async fn read_document(&self, path: &str) -> Result<String, String> {
-        let target = self.editor_target(path).await?;
-        self.block_store()
-            .get_block_snapshot(target.context_id, &target.block_id)
-            .map_err(|e| format!("read {path}: {e}"))?
-            .map(|s| s.content)
-            .ok_or_else(|| format!("no block holds the text of {path}"))
+    /// The read event for one side of a diff; both sides are reads the caller
+    /// asked for.
+    fn log_read(&self, path: &str, served: &[u8], caller: &KjCaller) {
+        crate::file_read_event::emit(&crate::file_read_event::FileRead {
+            route: crate::file_read_event::ReadRoute::KjDiff,
+            path,
+            served,
+            range: None,
+            performer: Some(caller.inv.actor_id),
+            requester: Some(caller.inv.principal_id),
+            context: caller.inv.context_id,
+            generation: None,
+        });
+    }
+
+    /// The current text of `path`: its buffer when it has one (open or
+    /// unsaved), otherwise disk. Reading it creates no document.
+    async fn read_document(&self, path: &str, caller: &KjCaller) -> Result<String, String> {
+        let text = self
+            .kernel()
+            .file_cache()
+            .read_text(path)
+            .await
+            .map_err(|e| match e {
+                crate::file_tools::CacheReadError::NotCached => {
+                    format!("read {path}: not found or not a text file")
+                }
+                crate::file_tools::CacheReadError::Backend(e) => format!("read {path}: {e}"),
+            })?;
+        self.log_read(path, text.as_bytes(), caller);
+        Ok(text)
     }
 
     /// The text of `path`'s owning document as of oplog sequence `seq`.
@@ -477,6 +503,26 @@ mod tests {
             .mount("/mnt/diff", crate::vfs::LocalBackend::new(dir.path()))
             .await;
         (dispatcher, dir)
+    }
+
+    /// Diffing a file nobody has opened reads disk on both sides: no document
+    /// is created, and each side is one read event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn diffing_an_untouched_file_creates_no_document_and_emits_read_events() {
+        let (dispatcher, dir) = dispatcher_with_mount().await;
+        std::fs::write(dir.path().join("u.txt"), "same\n").expect("write");
+        let documents = dispatcher.kernel_db().lock().list_documents().unwrap().len();
+        let (captured, _guard) = crate::file_read_event::capture::install();
+        let caller = test_caller();
+
+        let result = dispatcher.dispatch_diff(&argv(&["/mnt/diff/u.txt"]), &caller).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(dispatcher.kernel_db().lock().list_documents().unwrap().len(), documents);
+        let events = captured.events();
+        assert_eq!(events.len(), 2, "one per side: {events:?}");
+        assert!(events.iter().all(|e| e["route"] == "kj diff" && e["path"] == "/mnt/diff/u.txt"), "{events:?}");
+        assert_eq!(events[0]["performer"], caller.inv.actor_id.to_hex());
     }
 
     #[tokio::test]

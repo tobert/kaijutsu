@@ -40,6 +40,8 @@
 use clap::{Parser, Subcommand};
 use kaijutsu_types::ContentType;
 
+use crate::kernel_db::storage_report::{human_bytes, scan_tables};
+
 use super::effect::{Classify, Effect};
 use super::{KjCaller, KjDispatcher, KjResult};
 
@@ -58,8 +60,15 @@ pub(crate) struct SystemArgs {
 #[derive(Subcommand, Debug)]
 enum SystemCommand {
     /// Report whether the kernel is quiesced, how many turns are in flight,
-    /// and how many asks are waiting on their reviewers.
-    Status,
+    /// and how many asks are waiting on their reviewers. Also reports the
+    /// kernel database's file size, freelist and write-ahead log.
+    Status {
+        /// Also list the largest tables, by bytes. Reads every page of the
+        /// database file on a separate connection, so it can take seconds
+        /// on a large file; the default report does not.
+        #[arg(long)]
+        storage: bool,
+    },
     /// List the kernel's own processes: turns in flight and the child
     /// processes kaijutsu spawned, longest-running first. Not the host's
     /// process table.
@@ -87,6 +96,9 @@ enum SystemCommand {
         force: bool,
     },
 }
+
+/// How many tables `status --storage` lists.
+const STORAGE_TABLES: usize = 8;
 
 /// Render a duration the way a process table should: short, fixed-ish
 /// width, and never more precision than the reader can use.
@@ -126,7 +138,7 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            SystemCommand::Status => self.system_status(caller),
+            SystemCommand::Status { storage } => self.system_status(caller, storage).await,
             SystemCommand::Ps => self.system_ps(caller),
             SystemCommand::Quiesce { reason, if_running } => self.system_quiesce(caller, reason.as_deref(), if_running),
             SystemCommand::Resume { if_reason, force } => self.system_resume(caller, if_reason.as_deref(), force),
@@ -145,7 +157,7 @@ impl KjDispatcher {
         }
     }
 
-    fn system_status(&self, caller: &KjCaller) -> KjResult {
+    async fn system_status(&self, caller: &KjCaller, storage: bool) -> KjResult {
         let turns = self.kernel().turns_in_flight();
         // One lock, both reads. The quiesce flag comes from disk every time:
         // status is what an operator checks to see whether a stop took, so a
@@ -191,7 +203,59 @@ impl KjDispatcher {
         }
         lines.push(format!("turns in flight: {}", turns.len()));
         lines.push(format!("asks waiting on reviewers: {}", pending.len()));
+
+        // File size is two pragmas; take it under the lock like the reads
+        // above. A failure is reported, not dropped: a missing number here
+        // looks like a small database.
+        let summary = match self.kernel_db().lock().storage_summary() {
+            Ok(s) => s,
+            Err(e) => return KjResult::Err(format!("kj system status: storage: {e}")),
+        };
+        let mut db_line = format!(
+            "database: {} ({} free)",
+            human_bytes(summary.file_bytes),
+            human_bytes(summary.freelist_bytes())
+        );
+        if let Some(wal) = summary.wal_bytes {
+            db_line.push_str(&format!(", wal {}", human_bytes(wal)));
+        }
+        lines.push(db_line);
+        let mut storage_data = serde_json::json!({
+            "file_bytes": summary.file_bytes,
+            "page_size": summary.page_size,
+            "freelist_pages": summary.freelist_pages,
+            "freelist_bytes": summary.freelist_bytes(),
+            "wal_bytes": summary.wal_bytes,
+        });
+        if storage {
+            let Some(path) = summary.path.clone() else {
+                return KjResult::Err("kj system status --storage: the database is not a file".into());
+            };
+            // The scan reads the whole file; keep it off the async workers
+            // and off the shared connection.
+            let started = std::time::Instant::now();
+            let scanned = tokio::task::spawn_blocking(move || scan_tables(&path, STORAGE_TABLES)).await;
+            let (method, tables) = match scanned {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return KjResult::Err(format!("kj system status --storage: {e}")),
+                Err(e) => return KjResult::Err(format!("kj system status --storage: scan task: {e}")),
+            };
+            lines.push(format!("largest tables ({}, scanned in {}):", method.as_str(), elapsed(started.elapsed())));
+            for t in &tables {
+                lines.push(match (t.bytes, t.rows) {
+                    (Some(b), _) => format!("  {:<28} {}", t.name, human_bytes(b)),
+                    (None, Some(r)) => format!("  {:<28} {r} rows", t.name),
+                    (None, None) => format!("  {}", t.name),
+                });
+            }
+            storage_data["scan_method"] = method.as_str().into();
+            storage_data["tables"] = tables
+                .iter()
+                .map(|t| serde_json::json!({ "name": t.name, "bytes": t.bytes, "rows": t.rows }))
+                .collect();
+        }
         let data = serde_json::json!({
+            "storage": storage_data,
             "quiesced": quiesced.is_some(),
             "quiesced_by": quiesced.as_ref().map(|q| q.quiesced_by.to_hex()),
             "quiesced_by_name": owner,
@@ -360,7 +424,7 @@ impl Classify for SystemArgs {
 impl Classify for SystemCommand {
     fn effect(&self) -> Effect {
         match self {
-            SystemCommand::Status | SystemCommand::Ps => Effect::Read,
+            SystemCommand::Status { .. } | SystemCommand::Ps => Effect::Read,
             SystemCommand::Quiesce { .. } | SystemCommand::Resume { .. } => Effect::Write,
         }
     }
@@ -412,6 +476,31 @@ mod tests {
         let person = test_caller().with_actor(root_character(&d), None);
         assert!(system(&d, &person, &["resume", "--force"]).await.is_ok());
         assert!(d.kernel_db().lock().quiesce_state().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn status_reports_database_size_and_storage_lists_tables_on_request() {
+        let d = test_dispatcher().await;
+        let caller = test_caller();
+        let super::KjResult::Ok { message, data: Some(data), .. } = system(&d, &caller, &["status"]).await else {
+            panic!("status")
+        };
+        assert!(message.contains("database: "), "{message}");
+        assert!(data["storage"]["file_bytes"].as_u64().unwrap() > 0, "{data}");
+        assert!(data["storage"].get("tables").is_none(), "default status must not scan: {data}");
+
+        let super::KjResult::Ok { message, data: Some(data), .. } = system(&d, &caller, &["status", "--storage"]).await else {
+            panic!("status --storage")
+        };
+        assert!(message.contains("largest tables (dbstat"), "{message}");
+        let tables = data["storage"]["tables"].as_array().unwrap();
+        assert!(!tables.is_empty() && tables[0]["bytes"].as_u64().unwrap() > 0, "{data}");
+    }
+
+    #[test]
+    fn status_help_names_the_storage_flag() {
+        let help = super::super::effect::render_help(&["system".into(), "status".into(), "--help".into()]).unwrap();
+        assert!(help.contains("--storage"), "{help}");
     }
 
     #[tokio::test]

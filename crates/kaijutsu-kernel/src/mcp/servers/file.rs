@@ -218,8 +218,23 @@ impl McpServerLike for FileToolsServer {
                 {
                     denied
                 } else {
-                    match self.cache.try_read_content(&path).await {
-                        Ok(content) => ExecResult::success(render_file(&content, &path, p.offset, p.limit)),
+                    match self.cache.read_text(&path).await {
+                        Ok(content) => {
+                            if crate::file_read_event::enabled() {
+                                let (window, range) = served_window(&content, p.offset, p.limit);
+                                crate::file_read_event::emit(&crate::file_read_event::FileRead {
+                                    route: crate::file_read_event::ReadRoute::FileTool,
+                                    path: &path,
+                                    served: window.as_bytes(),
+                                    range,
+                                    performer: Some(tool_ctx.inv.actor_id),
+                                    requester: Some(tool_ctx.inv.principal_id),
+                                    context: tool_ctx.inv.context_id,
+                                    generation: None,
+                                });
+                            }
+                            ExecResult::success(render_file(&content, &path, p.offset, p.limit))
+                        }
                         Err(CacheReadError::NotCached) => ExecResult::failure(
                             1,
                             format!("{}: not found or not a text file", path),
@@ -724,6 +739,20 @@ impl FileToolsServer {
 
 const DEFAULT_LINE_LIMIT: u32 = 2000;
 const MAX_LINE_CHARS: usize = 2000;
+
+/// The file text a `read` call serves, without the per-line hashline
+/// decoration, and the line range when it is not the whole file. The read
+/// event hashes this, so the hash compares with the file's own hash.
+fn served_window(content: &str, offset: Option<u32>, limit: Option<u32>) -> (String, Option<String>) {
+    let total = content.lines().count();
+    let start = offset.map(|o| o.saturating_sub(1)).unwrap_or(0) as usize;
+    let end = start.saturating_add(limit.unwrap_or(DEFAULT_LINE_LIMIT) as usize).min(total);
+    if start == 0 && end >= total {
+        return (content.to_string(), None);
+    }
+    let window = content.lines().skip(start).take(end.saturating_sub(start)).collect::<Vec<_>>().join("\n");
+    (window, Some(format!("lines {}-{}", start + 1, end)))
+}
 
 fn render_file(content: &str, path: &str, offset: Option<u32>, limit: Option<u32>) -> String {
     if content.is_empty() {
@@ -2462,6 +2491,41 @@ mod tests {
         .await;
         assert!(!res2.is_error, "follow-up anchor edit failed: {}", text_of(&res2));
         assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"line1\nLINE2\n");
+    }
+
+    /// The `read` tool serves disk without minting a document, and emits one
+    /// event that hashes the lines served and carries the call's identity.
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_creates_no_document_and_emits_one_event_for_the_served_window() {
+        let path = "/tmp/read-event.txt";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        vfs.write_all(std::path::Path::new(path), b"l1\nl2\nl3\nl4\n").await.unwrap();
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache.clone(), vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+        let performer = PrincipalId::new();
+        let ctx = default_ctx().with_actor(performer, None);
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        let res = call_with_ctx(&broker, "read", serde_json::json!({ "path": path, "offset": 2, "limit": 2 }), &ctx).await;
+
+        assert!(!res.is_error, "{}", text_of(&res));
+        assert!(
+            cache.block_store().get(crate::file_tools::cache::file_context_id(path)).is_none(),
+            "a read must not create the file's document"
+        );
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["route"], "file tool");
+        assert_eq!(events[0]["path"], path);
+        assert_eq!(events[0]["range"], "lines 2-3");
+        assert_eq!(events[0]["size"], "5");
+        assert_eq!(events[0]["content_hash"], kaijutsu_cas::ContentHash::from_data(b"l2\nl3").to_string());
+        assert_eq!(events[0]["performer"], performer.to_hex());
+        assert_eq!(events[0]["requester"], ctx.inv.principal_id.to_hex());
     }
 
     #[tokio::test]

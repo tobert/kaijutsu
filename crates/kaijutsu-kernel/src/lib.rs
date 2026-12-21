@@ -24,6 +24,7 @@ pub(crate) mod council;
 pub mod drift;
 pub mod editor;
 pub mod execution;
+pub mod file_read_event;
 pub mod file_tools;
 pub mod flows;
 pub mod hud;

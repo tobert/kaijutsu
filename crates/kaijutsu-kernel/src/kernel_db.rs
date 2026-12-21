@@ -74,6 +74,7 @@ mod authority_denials;
 mod cas_reads;
 mod context_placement;
 mod shadows;
+pub mod storage_report;
 #[cfg(any(test, feature = "test-util"))]
 mod fixtures;
 mod context_fork;

@@ -19,7 +19,7 @@ use kaijutsu_types::DocKind;
 /// Default maximum cached file documents.
 const DEFAULT_MAX_CACHED: usize = 64;
 
-/// Typed error from [`FileDocumentCache::try_read_content`].
+/// Typed error from [`FileDocumentCache::try_read_content`] and [`FileDocumentCache::read_text`].
 #[derive(Debug)]
 pub enum CacheReadError {
     /// Benign miss: file is absent, binary, or non-UTF-8; callers may fall through to raw VFS read.
@@ -263,7 +263,40 @@ impl FileDocumentCache {
         self.vfs.exists(std::path::Path::new(path)).await
     }
 
-    /// Read current content (reflects uncommitted edits).
+    /// Read the text of `path` for a caller that only wants to look at it:
+    /// creates no document and writes nothing to the database.
+    ///
+    /// A path with a buffer (cached, so open in an editor or edited) or a
+    /// durable dirty marker (unsaved text surviving a restart) reads through
+    /// the buffer, which is where its unsaved text lives. Every other path
+    /// reads straight from the VFS. The outcomes match
+    /// [`Self::try_read_content`]: `NotCached` for an absent, binary or
+    /// non-UTF-8 file, `Backend` for a real failure.
+    pub async fn read_text(&self, path: &str) -> Result<String, CacheReadError> {
+        let buffered = self.cache.read().contains_key(&file_context_id(path));
+        let marked = !buffered
+            && self
+                .db
+                .lock()
+                .get_dirty_file_buffer(path)
+                .map_err(|e| CacheReadError::Backend(format!("failed to check swap marker for {path}: {e}")))?
+                .is_some();
+        if buffered || marked {
+            return self.try_read_content(path).await;
+        }
+        match self.vfs.read_all(std::path::Path::new(path)).await {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|_| CacheReadError::NotCached),
+            Err(crate::vfs::VfsError::NotFound(_)) => Err(CacheReadError::NotCached),
+            Err(crate::vfs::VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(CacheReadError::NotCached)
+            }
+            Err(e) => Err(CacheReadError::Backend(format!("failed to read {path}: {e}"))),
+        }
+    }
+
+    /// Open `path` for editing: read current content (reflects uncommitted
+    /// edits), creating the file's document on first touch. A caller that
+    /// only reads uses [`Self::read_text`].
     pub async fn try_read_content(&self, path: &str) -> Result<String, CacheReadError> {
         let (ctx_id, block_id) = self
             .try_get_or_load(path)
@@ -2174,6 +2207,52 @@ mod tests {
             cache.swap_recovered("/tmp/swap.md"),
             "a recovered swap must be flagged, not served as silently authoritative"
         );
+    }
+
+    /// A plain read of an untouched file serves disk and leaves no document
+    /// behind; a binary or absent file is a benign miss as before.
+    #[tokio::test]
+    async fn read_text_creates_no_document_and_keeps_the_miss_outcomes() {
+        let db = tmp_db();
+        let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let blocks = shared_block_store_with_db(db.clone(), ws, PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        let cache = FileDocumentCache::new(blocks, vfs.clone(), db.clone());
+        vfs.write_all(p("/tmp/plain.md"), b"disk text").await.unwrap();
+        vfs.write_all(p("/tmp/bin.dat"), &[0xff, 0xfe, 0x00]).await.unwrap();
+        let before = db.lock().list_documents().unwrap().len();
+
+        assert_eq!(cache.read_text("/tmp/plain.md").await.unwrap(), "disk text");
+        assert!(matches!(cache.read_text("/tmp/bin.dat").await, Err(CacheReadError::NotCached)));
+        assert!(matches!(cache.read_text("/tmp/absent.md").await, Err(CacheReadError::NotCached)));
+
+        assert_eq!(db.lock().list_documents().unwrap().len(), before);
+        assert!(!cache.cache.read().contains_key(&file_context_id("/tmp/plain.md")), "a read leaves no buffer");
+    }
+
+    #[tokio::test]
+    async fn read_text_serves_a_dirty_buffer_not_disk() {
+        let (vfs, cache) = tmp_cache().await;
+        vfs.write_all(p("/tmp/live.md"), b"disk-v1").await.unwrap();
+        cache.create_or_replace("/tmp/live.md", "unsaved-edit", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/tmp/live.md").unwrap();
+        assert_eq!(cache.read_text("/tmp/live.md").await.unwrap(), "unsaved-edit");
+    }
+
+    /// After a restart the cache is cold; the dirty marker and the stored
+    /// document are all that remain, and a plain read must still return the
+    /// unsaved text rather than disk.
+    #[tokio::test]
+    async fn read_text_honors_a_dirty_marker_on_a_cold_cache() {
+        let (vfs, cache) = tmp_cache().await;
+        vfs.write_all(p("/tmp/cold.md"), b"disk-v1").await.unwrap();
+        cache.create_or_replace("/tmp/cold.md", "unsaved-edit", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/tmp/cold.md").unwrap();
+        cache.invalidate("/tmp/cold.md").unwrap();
+        assert!(!cache.cache.read().contains_key(&file_context_id("/tmp/cold.md")));
+
+        assert_eq!(cache.read_text("/tmp/cold.md").await.unwrap(), "unsaved-edit");
     }
 
     /// Proves the swap-recovery check (above) does not break slice 1's

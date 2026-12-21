@@ -1762,6 +1762,7 @@ impl Kernel {
         // Resolve (the only async step) BEFORE taking the sync mutex, so the
         // `!Send` `EditorCore` never coexists with an await.
         let target = crate::editor::resolve_editor_target(first, &file_cache).await?;
+        self.log_editor_read(first, &target, opener);
         let (id, mut state) = self.editor_sessions.lock().0.open(paths, target, blocks, opener)?;
         if let Err(e) = file_cache.pin(first, id.as_u64()) {
             // Unpinned, the entry could be evicted under the session: drop
@@ -1782,6 +1783,32 @@ impl Kernel {
             state.message = join_notes(state.message.take(), self.write_editor_recovery(id));
         }
         Ok((id, state))
+    }
+
+    /// The read event for an editor loading `path`'s buffer. The text is the
+    /// buffer the editor will show, which is disk or the unsaved edit.
+    fn log_editor_read(
+        &self,
+        path: &str,
+        target: &crate::editor::EditorTarget,
+        opener: Option<crate::editor::EditorOpener>,
+    ) {
+        if !crate::file_read_event::enabled() {
+            return;
+        }
+        let Ok(Some(snapshot)) = self.blocks().get_block_snapshot(target.context_id, &target.block_id) else {
+            return;
+        };
+        crate::file_read_event::emit(&crate::file_read_event::FileRead {
+            route: crate::file_read_event::ReadRoute::EditorOpen,
+            path,
+            served: snapshot.content.as_bytes(),
+            range: None,
+            performer: opener.map(|o| o.performer),
+            requester: opener.map(|o| o.principal),
+            context: None,
+            generation: None,
+        });
     }
 
     /// Join an open session on `path`, appending the other `paths` to its
@@ -1825,6 +1852,8 @@ impl Kernel {
             Ok(target) => target,
             Err(e) => return Ok(Err(e)),
         };
+        // A move names no opener, so this read has no identity.
+        self.log_editor_read(&path, &target, None);
         // A file a recovery brought back loads against its disk text when it
         // has a swap: the buffer is the swap's text, unsaved.
         let recovering = self.editor_sessions.lock().0.is_recovering(id, &path);
