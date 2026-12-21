@@ -1342,7 +1342,7 @@ mod tests {
         backend.write(file, b"disk\n", WriteMode::Overwrite).await.unwrap();
         cache.create_or_replace("/tmp/unsaved.txt", "unsaved\n", PrincipalId::system()).await.unwrap();
         cache.mark_dirty("/tmp/unsaved.txt").unwrap();
-        let row = || cache.buffers_for_test().lock().get("/tmp/unsaved.txt").unwrap().map(|r| r.text);
+        let row = || cache.buffers_for_test().lock().get("/tmp/unsaved.txt").unwrap().and_then(|r| r.text);
         assert_eq!(row().as_deref(), Some("unsaved\n"));
 
         faults.fail_writes(true);

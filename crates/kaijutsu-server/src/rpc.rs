@@ -1510,7 +1510,7 @@ pub async fn create_shared_kernel_in(
     // Create the kaijutsu kernel with shared FlowBus + the block store/db it
     // owns — builds its one `FileDocumentCache` (`file_cache()`) right here,
     // so nothing can reach the kernel before that cache exists.
-    let kernel = Kernel::with_flows(
+    let kernel = Kernel::try_with_flows(
         id,
         &id_str,
         block_flows_for_kernel,
@@ -1519,6 +1519,7 @@ pub async fn create_shared_kernel_in(
         kernel_db_arc.clone(),
     )
     .await
+    .map_err(|e| capnp::Error::failed(format!("cannot start the file buffers: {e}")))?
     .with_mode(mode);
 
     // Every host mount goes through `AuthorityGuard`: character authority files

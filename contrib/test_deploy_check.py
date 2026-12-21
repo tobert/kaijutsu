@@ -246,21 +246,53 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         with self.assertRaisesRegex(RuntimeError, 'backup'):
             check.verify(self.stage, self.pin, 'recover', self.backup, self.backup_pin)
 
-    def test_buffers_db_is_pinned_where_it_exists_and_must_be_backed_up_with_kernel_db(self):
-        self.prepare()
-        self.image.return_value = None
-        buffers = self.data / 'kernel/buffers.db'
-        db = sqlite3.connect(buffers)
+    def make_buffers(self, path, version=1):
+        db = sqlite3.connect(path)
         db.execute('CREATE TABLE file_buffers (path TEXT)')
+        db.execute(f'PRAGMA user_version = {version}')
+        db.commit()
         db.close()
+
+    def test_buffers_db_must_be_backed_up_with_kernel_db_when_it_exists(self):
+        self.make_buffers(self.data / 'kernel/buffers.db')
         with self.assertRaisesRegex(RuntimeError, 'backup'):
-            check.verify(self.stage, self.pin, 'seal', self.backup)
-        shutil.copyfile(buffers, self.backup / 'buffers.db')
-        sealed = check.verify(self.stage, self.pin, 'seal', self.backup)
+            self.prepare()
+
+    def test_buffers_db_is_pinned_and_its_schema_and_version_recorded(self):
+        self.make_buffers(self.data / 'kernel/buffers.db')
+        shutil.copyfile(self.data / 'kernel/buffers.db', self.backup / 'buffers.db')
+        self.prepare()
+        self.assertIsNotNone(self.record['buffers'])
+        self.image.return_value = None
         with sqlite3.connect(self.backup / 'buffers.db') as db:
             db.execute("INSERT INTO file_buffers VALUES ('/work/unsaved')")
         with self.assertRaisesRegex(RuntimeError, 'backup'):
-            check.verify(self.stage, self.pin, 'recover', self.backup, sealed)
+            check.verify(self.stage, self.pin, 'recover', self.backup, self.backup_pin)
+        # Rows are pinned by content; the recorded schema and user_version are
+        # checked on their own.
+        newer = self.backup / 'newer.db'
+        self.make_buffers(newer, version=2)
+        self.assertNotEqual(check.buffers_schema(newer), self.record['buffers'])
+        corrupt = self.backup / 'corrupt.db'
+        corrupt.write_bytes(b'not a database ' * 20)
+        with self.assertRaises((RuntimeError, sqlite3.DatabaseError)):
+            check.buffers_schema(corrupt)
+        self.assertIsNone(check.buffers_schema(self.backup / 'absent.db'))
+
+    def test_a_backup_buffers_db_must_match_the_schema_recorded_at_prepare(self):
+        self.prepare()
+        self.image.return_value = None
+        self.make_buffers(self.backup / 'buffers.db')
+        with self.assertRaisesRegex(RuntimeError, 'backup'):
+            check.verify(self.stage, self.pin, 'recover', self.backup, self.backup_pin)
+
+    def test_orphan_buffers_db_sidecars_are_pinned_without_the_main_file(self):
+        plain = check.database_pin(self.data)
+        (self.data / 'kernel/buffers.db-wal').write_bytes(b'committed rows')
+        self.assertNotEqual(check.database_pin(self.data), plain)
+        (self.data / 'kernel/buffers.db-wal').unlink()
+        (self.data / 'kernel/buffers.db-journal').write_bytes(b'rollback')
+        self.assertNotEqual(check.database_pin(self.data), plain)
 
     def test_failed_start_preserves_previous_binary_and_backup(self):
         self.prepare()

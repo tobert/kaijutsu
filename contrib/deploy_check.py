@@ -65,6 +65,11 @@ def schemas(data, backup=False):
             'auth': schema(data / 'auth.db', 'credentials')}
 
 
+def buffers_schema(path):
+    # buffers.db is absent until the first kernel that has it runs.
+    return schema(path, 'file_buffers') if os.path.lexists(path) else None
+
+
 def rc_changes(server, rc):
     require(rc.is_dir(), f'rc directory missing at {rc}')
     result = {'add': [], 'differ': []}
@@ -124,7 +129,7 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None, previou
     image = running_image()
     require(image, 'service is not running')
     record = dict(revision=revision, files=files, previous=digest(image), data=str(data.resolve()), rc_root=str(rc.resolve()),
-                  schemas=schemas(data), rc=rc_changes(stage / 'kaijutsu-server', rc),
+                  schemas=schemas(data), buffers=buffers_schema(data / 'kernel/buffers.db'), rc=rc_changes(stage / 'kaijutsu-server', rc),
                   context=context, console=probe(stage, context, console, None, before), before_client=before,
                   hold='deploy-' + secrets.token_hex(16))
     if migrate_as:
@@ -181,6 +186,12 @@ def database_pin(data, backup=False):
         root = data if backup or name == 'auth.db' else data / 'kernel'
         path = root / name
         if name == 'buffers.db' and not os.path.lexists(path):
+            # Its sidecars still count: a WAL can hold committed rows.
+            for suffix in ('-wal', '-journal'):
+                side = root / (name + suffix)
+                if os.path.lexists(side):
+                    require(side.is_file() and not side.is_symlink(), f'invalid sidecar {side}')
+                    files[side.name] = digest(side)
             continue
         require(path.is_file() and not path.is_symlink(), f'missing database or link at {path}')
         files[name] = digest(path)
@@ -216,6 +227,13 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
             require(actual == backup_pin, 'backup content changed after sealing')
         require(schemas(backup, backup=True) == record['schemas'], 'backup schema mismatch')
         require(schemas(data) == record['schemas'], 'schema changed, a restore decision is required')
+        # buffers.db: the backup must pass quick_check and keep the schema and
+        # user_version recorded at prepare (none recorded: none in the
+        # backup). The live file is compared only when one was recorded,
+        # because a candidate that started may have created it.
+        require(buffers_schema(backup / 'buffers.db') == record.get('buffers'), 'backup buffers.db mismatch')
+        if record.get('buffers') is not None:
+            require(buffers_schema(data / 'kernel/buffers.db') == record['buffers'], 'buffers.db schema changed, a restore decision is required')
         require(running_image() is None, 'service restarted during recovery check')
         return actual
     require(image, 'service is not running, inspect the journal and stopped backup')

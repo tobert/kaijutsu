@@ -383,10 +383,8 @@ impl Kernel {
             let _ = self.editor_sessions.lock().0.forget(id);
             return Err(e);
         }
-        if swapped && let Err(e) = file_cache.acknowledge_swap(&current_file.path) {
-            file_cache.unpin(&current_file.path, id.as_u64());
-            let _ = self.editor_sessions.lock().0.forget(id);
-            return Err(e);
+        if swapped {
+            file_cache.acknowledge_swap(&current_file.path);
         }
 
         let mut message = state.message.take();

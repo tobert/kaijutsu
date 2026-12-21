@@ -71,7 +71,14 @@ A failed check exits nonzero. Read the error and inspect pending work with
    running executable as `server.running` in the private backup before it
    exits. While stopped, copy the databases and any sidecars into the same
    directory as `kernel.db*`, `buffers.db*` (when the kernel has one) and
-   `auth.db*`. Back up config separately.
+   `auth.db*`. Back up config separately. For `buffers.db` the checker does
+   this and no more: it hashes the file and any `-wal` or `-journal` (also
+   when the main file is absent), requires the backup to match the stopped
+   source, and requires the backup to pass `quick_check` and keep the schema
+   and `user_version` recorded at `prepare` (no record, no file). It does not
+   compare the schema of the live `buffers.db` unless one was recorded, and
+   it does not inspect or repair rows: a kernel that finds a row differing
+   from its file document logs it and keeps the document's text.
    Before installing, check the stopped copy against its source with
    `python3 'contrib/deploy_check.py' seal "$stage" "$pin" "$backup"`.
    Keep the printed SHA-256 as `backup_pin` outside the backup. The digest

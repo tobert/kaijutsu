@@ -1246,7 +1246,8 @@ mod tests {
     }
 
     /// An edit whose unsaved text cannot be recorded in `buffers.db` fails
-    /// loudly and leaves neither a swap marker nor a row.
+    /// loudly. The swap marker stands: with the file document it still
+    /// recovers the edit.
     #[tokio::test]
     async fn edit_fails_loudly_when_buffers_db_cannot_record_the_text() {
         let path = "/tmp/buffers_fault.txt";
@@ -1265,7 +1266,35 @@ mod tests {
         assert!(result.is_error, "the edit must fail: {}", text_of(&result));
         assert!(text_of(&result).contains("buffer write fault"), "{}", text_of(&result));
         assert!(cache.buffers_for_test().lock().get(path).unwrap().is_none());
-        assert!(cache.db_for_test().lock().get_dirty_file_buffer(path).unwrap().is_none());
+        assert!(cache.db_for_test().lock().get_dirty_file_buffer(path).unwrap().is_some());
+    }
+
+    /// One file-tool edit writes its `buffers.db` row once.
+    #[tokio::test]
+    async fn an_edit_writes_its_buffers_db_row_once() {
+        let path = "/tmp/buffers_once.txt";
+        let (broker, cache) = broker_with_file(path, "before").await;
+        cache
+            .buffers_for_test()
+            .lock()
+            .conn_for_test()
+            .execute_batch(
+                "CREATE TABLE writes (n INTEGER);
+                 CREATE TRIGGER count_insert AFTER INSERT ON file_buffers BEGIN INSERT INTO writes VALUES (1); END;
+                 CREATE TRIGGER count_update AFTER UPDATE ON file_buffers BEGIN INSERT INTO writes VALUES (2); END;",
+            )
+            .unwrap();
+        let result = call(&broker, "edit", serde_json::json!({
+            "path": path, "old_string": "before", "new_string": "after",
+        })).await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        let writes: i64 = cache
+            .buffers_for_test()
+            .lock()
+            .conn_for_test()
+            .query_row("SELECT COUNT(*) FROM writes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(writes, 1);
     }
 
     /// A file-tool edit records its text before it flushes and removes the

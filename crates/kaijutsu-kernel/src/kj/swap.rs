@@ -157,9 +157,7 @@ impl KjDispatcher {
         if !cache.swap_recovered(path) {
             return KjResult::Err(format!("kj swap ack: no swap for {path}"));
         }
-        if let Err(e) = cache.acknowledge_swap(path) {
-            return KjResult::Err(format!("kj swap ack: {path}: {e}"));
-        }
+        cache.acknowledge_swap(path);
         match cache.flush_one(path).await {
             Ok(()) => KjResult::ok_with_data(
                 format!("kept the unsaved buffer for {path} and wrote it to disk"),

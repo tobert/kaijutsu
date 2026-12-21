@@ -354,6 +354,9 @@ impl Kernel {
     }
 
     /// [`Self::with_flows`] with an explicit worker-pool thread count.
+    ///
+    /// Panics when `buffers.db` cannot be opened; a server uses
+    /// [`Self::try_with_flows`] so that failure is a start-up error.
     pub async fn with_flows_and_threads(
         id: kaijutsu_types::KernelId,
         name: impl Into<String>,
@@ -363,14 +366,47 @@ impl Kernel {
         db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
         runtime_threads: usize,
     ) -> Self {
+        let buffers = crate::file_tools::FileDocumentCache::open_buffers(&db).expect("cannot open buffers.db");
+        Self::with_flows_threads_and_buffers(id, name, block_flows, data_dir, blocks, db, runtime_threads, buffers).await
+    }
+
+    /// [`Self::with_flows`], returning the failure to open `buffers.db`
+    /// (unopenable, corrupt, or written by a newer build) instead of
+    /// panicking.
+    pub async fn try_with_flows(
+        id: kaijutsu_types::KernelId,
+        name: impl Into<String>,
+        block_flows: SharedBlockFlowBus,
+        data_dir: &Path,
+        blocks: crate::block_store::SharedBlockStore,
+        db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
+    ) -> Result<Self, String> {
+        let buffers = crate::file_tools::FileDocumentCache::open_buffers(&db)?;
+        Ok(Self::with_flows_threads_and_buffers(
+            id, name, block_flows, data_dir, blocks, db,
+            crate::runtime::worker::default_pool_threads(), buffers,
+        ).await)
+    }
+
+    async fn with_flows_threads_and_buffers(
+        id: kaijutsu_types::KernelId,
+        name: impl Into<String>,
+        block_flows: SharedBlockFlowBus,
+        data_dir: &Path,
+        blocks: crate::block_store::SharedBlockStore,
+        db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
+        runtime_threads: usize,
+        buffers: crate::buffers_db::BuffersDb,
+    ) -> Self {
         let name = name.into();
         let vfs = Arc::new(MountTable::new());
         // Verbs that write host paths without the VFS refuse the data dir.
         vfs.set_kernel_state([data_dir.to_path_buf()]);
-        let file_cache = Arc::new(crate::file_tools::FileDocumentCache::new(
+        let file_cache = Arc::new(crate::file_tools::FileDocumentCache::with_buffers(
             blocks.clone(),
             vfs.clone(),
             db.clone(),
+            buffers,
         ));
         let rc_settlements = crate::rc::settlement::RcSettlements::new(
             db.clone(),
@@ -1893,9 +1929,8 @@ impl Kernel {
             .finish_load_over(id, &path, target, force, self.blocks(), disk_text.as_deref());
         match loaded {
             Ok(LoadStep::Loaded { message }) => {
-                if swapped && let Err(e) = file_cache.acknowledge_swap(&path) {
-                    file_cache.unpin(&path, id.as_u64());
-                    return Err(e);
+                if swapped {
+                    file_cache.acknowledge_swap(&path);
                 }
                 Ok(Ok(message))
             }
@@ -3164,7 +3199,7 @@ mod tests {
         let kernel = kernel_with_mem_fs().await;
         kernel.vfs().write_all(Path::new("/mem/note.txt"), "hello 改善".as_bytes()).await.unwrap();
         let row_text = |kernel: &Kernel| {
-            kernel.file_cache().buffers_for_test().lock().get("/mem/note.txt").unwrap().map(|r| r.text)
+            kernel.file_cache().buffers_for_test().lock().get("/mem/note.txt").unwrap().and_then(|r| r.text)
         };
 
         let (id, _) = kernel.editor_open("/mem/note.txt").await.unwrap();
@@ -3172,6 +3207,12 @@ mod tests {
         kernel.editor_keys(id, "iX<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
         assert_eq!(row_text(&kernel).as_deref(), Some("Xhello 改善"));
         kernel.editor_keys(id, "AY<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert_eq!(row_text(&kernel).as_deref(), Some("Xhello 改善Y"));
+        // A batch that only moves the cursor writes nothing to buffers.db.
+        let changes = || kernel.file_cache().buffers_for_test().lock().total_changes_for_test();
+        let before = changes();
+        kernel.editor_keys(id, "hh0<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert_eq!(changes(), before, "cursor movement must not rewrite the whole text");
         assert_eq!(row_text(&kernel).as_deref(), Some("Xhello 改善Y"));
         kernel.editor_keys(id, ":w<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();
         assert_eq!(row_text(&kernel), None, ":w deletes the row with the marker");
