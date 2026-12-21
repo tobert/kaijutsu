@@ -1320,6 +1320,33 @@ fn wait_for_cursor_on(session: &TuiSession, label: &str) {
     assert!(landed, "the picker's cursor never reached {label}: {}", session.dump("cursor"));
 }
 
+/// Put the picker's cursor on `label`'s row. The filter also matches a row's
+/// intent and live tail, so the fork's parent (whose last tool call names the
+/// fork) stays listed and may hold the cursor; step down until it is the
+/// fork's row, then require it.
+fn move_cursor_onto(session: &TuiSession, label: &str) {
+    let cursor_row = |screen: &vt100::Screen| -> Option<usize> {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        rows.iter().position(|l| l.trim_start().starts_with('\u{203a}'))
+    };
+    for _ in 0..8 {
+        let on_label = {
+            let rows = session.screen_text();
+            picker_row_for(&rows, label)
+                .is_some_and(|i| rows[i].trim_start().starts_with('\u{203a}'))
+        };
+        if on_label {
+            break;
+        }
+        let rows = session.screen_text();
+        let before = rows.iter().position(|l| l.trim_start().starts_with('\u{203a}'));
+        session.send("j");
+        let moved = session.wait_until(Duration::from_secs(5), |screen| cursor_row(screen) != before);
+        assert!(moved, "`j` did not move the picker's cursor toward {label}: {}", session.dump("j"));
+    }
+    wait_for_cursor_on(session, label);
+}
+
 /// `p` moves a RECENT row into ACTIVE while open, and `d` moves it back.
 #[test]
 fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
@@ -1346,7 +1373,7 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     // Editing the filter snapped the cursor onto the only section with a
     // match, and a refresh round keeps it on the row it follows. Press the
     // verb only once the cursor is seen on the fork's row.
-    wait_for_cursor_on(&session, "seatme");
+    move_cursor_onto(&session, "seatme");
 
     // Whichever section the fork starts in, the verb that moves it out.
     let started_active = in_active(&session.screen_text(), "seatme").expect("the fork is listed");
@@ -1390,7 +1417,7 @@ fn a_picker_placement_verb_authors_no_blocks() {
     });
     assert!(listed, "the fork never reached the open picker: {}", session.dump("picker"));
     session.send("/quietme\r");
-    wait_for_cursor_on(&session, "quietme");
+    move_cursor_onto(&session, "quietme");
 
     let before = support::kernel_block_count(&server);
     let started_active = in_active(&session.screen_text(), "quietme").expect("the fork is listed");
@@ -1811,12 +1838,25 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
 
 // j. A context switch takes the new context's draft with it
 
-/// Row index of a picker row naming `label` — a row below the `ACTIVE`
-/// header, never the `kj fork` output that named the same label in the
-/// transcript above it.
+/// Row index of the picker row whose label cell is `label` — a row below the
+/// `ACTIVE` header, never the `kj fork` output that named the same label in the
+/// transcript above it. The label cell is matched exactly (`[›| ] [<digit>]
+/// <label>[*| ] …`): a row's intent and tail previews are filterable and
+/// shown, so another context's row can mention `label` without being it.
 fn picker_row_for(rows: &[String], label: &str) -> Option<usize> {
     let active = picker_row(rows)?;
-    rows.iter().enumerate().position(|(i, l)| i > active && l.contains(label))
+    rows.iter().enumerate().position(|(i, l)| {
+        if i <= active {
+            return false;
+        }
+        let mut cells = l.trim_start_matches(['›', ' ']).split_whitespace();
+        let first = cells.next();
+        let cell = match first {
+            Some(f) if f.parse::<usize>().is_ok() => cells.next(),
+            other => other,
+        };
+        cell.is_some_and(|c| c.trim_end_matches('*') == label)
+    })
 }
 
 /// Switching through the picker loads the new context's draft via `switch_seat`,
@@ -1858,7 +1898,7 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
             && rows[0].contains("filter: altseat")
     });
     assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    wait_for_cursor_on(&session, "altseat");
+    move_cursor_onto(&session, "altseat");
     session.send("\r");
 
     let switched = session.wait_until(Duration::from_secs(10), |screen| {
