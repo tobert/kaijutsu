@@ -21,7 +21,10 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 # `preserve_order`: a JSON object keeps its member order, so a tool call goes
 # back to a model as it wrote it (the council server re-renders it).
-serde_json = { workspace = true, features = ["preserve_order"] }
+# `float_roundtrip`: a float parsed from JSON text is the nearest f64, as the
+# one written was. Without it some 16-17 digit values parse one ulp off, so a
+# block's `output.rich_json` read back from its row differs from the original.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 # ChatGPT sign-in (`llm/chatgpt/oauth.rs`): PKCE secrets and the authorize URL.
 rand = { workspace = true }

@@ -41,13 +41,17 @@ impl BlockRows {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordedDivergence {
     pub document: ContextId,
+    /// When it was first found.
     pub detected_at: i64,
+    pub last_seen_at: i64,
+    /// How many loads found it.
+    pub seen_count: u64,
     pub block: Option<BlockId>,
     pub field: String,
     pub detail: String,
 }
 
-/// Every recorded divergence, counted, and the newest few.
+/// Every recorded divergence, counted (one per document, block and field), and the newest few.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockRowDivergences {
     pub count: u64,
@@ -484,21 +488,29 @@ impl KernelDb {
         set_version(&self.conn, &document_id, version)
     }
 
-    /// Record that `divergence` was found at load. Its own statement, so the
+    /// Record that `divergence` was found at load. A difference already
+    /// recorded for the same document, block and field is not recorded again:
+    /// its `last_seen_at` and `seen_count` move. Its own statement, so the
     /// record stands even when the rebuild that follows it fails.
     pub(crate) fn record_block_row_divergence(&self, divergence: &RowDivergence) -> KernelDbResult<()> {
         let (principal, seq) = match &divergence.block {
             Some(id) => (blob(id.principal_id.as_bytes()), Value::Integer(int(id, "seq", id.seq)?)),
             None => (Value::Null, Value::Null),
         };
-        self.conn.execute(
-            "INSERT INTO block_row_divergences (document_id, detected_at, principal_id, seq, field, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                blob(divergence.document.as_bytes()), kaijutsu_types::now_millis() as i64,
-                principal, seq, divergence.field, divergence.detail,
-            ],
+        let now = kaijutsu_types::now_millis() as i64;
+        let document = blob(divergence.document.as_bytes());
+        let seen = self.conn.execute(
+            "UPDATE block_row_divergences SET last_seen_at = ?5, seen_count = seen_count + 1, detail = ?6
+             WHERE document_id = ?1 AND principal_id IS ?2 AND seq IS ?3 AND field = ?4",
+            rusqlite::params![document, principal, seq, divergence.field, now, divergence.detail],
         )?;
+        if seen == 0 {
+            self.conn.execute(
+                "INSERT INTO block_row_divergences (document_id, detected_at, last_seen_at, principal_id, seq, field, detail)
+                 VALUES (?1, ?5, ?5, ?2, ?3, ?4, ?6)",
+                rusqlite::params![document, principal, seq, divergence.field, now, divergence.detail],
+            )?;
+        }
         Ok(())
     }
 
@@ -508,8 +520,8 @@ impl KernelDb {
     pub(crate) fn block_row_divergences(&self, recent: usize) -> KernelDbResult<BlockRowDivergences> {
         let count: i64 = self.conn.query_row("SELECT count(*) FROM block_row_divergences", [], |row| row.get(0))?;
         let mut stmt = self.conn.prepare(
-            "SELECT document_id, detected_at, principal_id, seq, field, detail FROM block_row_divergences
-             ORDER BY divergence_id DESC LIMIT ?1",
+            "SELECT document_id, detected_at, principal_id, seq, field, detail, last_seen_at, seen_count
+             FROM block_row_divergences ORDER BY divergence_id DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query([i64::try_from(recent).unwrap_or(i64::MAX)])?;
         let mut newest = Vec::new();
@@ -520,7 +532,8 @@ impl KernelDb {
                 None => None,
             };
             newest.push(RecordedDivergence {
-                document, detected_at: row.get(1)?, block, field: row.get(4)?, detail: row.get(5)?,
+                document, detected_at: row.get(1)?, last_seen_at: row.get(6)?, seen_count: row.get::<_, i64>(7)? as u64,
+                block, field: row.get(4)?, detail: row.get(5)?,
             });
         }
         Ok(BlockRowDivergences { count: count as u64, newest })

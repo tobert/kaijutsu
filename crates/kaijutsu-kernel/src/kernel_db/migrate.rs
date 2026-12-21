@@ -132,6 +132,8 @@ impl KernelDb {
             "ALTER TABLE characters ADD COLUMN reads_cas INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)",
             "ALTER TABLE documents ADD COLUMN rows_written INTEGER NOT NULL DEFAULT 0 CHECK (rows_written IN (0, 1))",
+            "ALTER TABLE block_row_divergences ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE block_row_divergences ADD COLUMN seen_count INTEGER NOT NULL DEFAULT 1 CHECK (seen_count >= 1)",
         ];
         for sql in alters {
             match conn.execute(sql, []) {

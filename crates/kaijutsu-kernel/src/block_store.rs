@@ -3464,7 +3464,7 @@ impl BlockStore {
             block = ?divergence.block.map(|id| id.to_key()),
             field = %divergence.field,
             detail = %divergence.detail,
-            "Block rows differ from the journal; loading from the journal and rebuilding the rows"
+            "Block rows diverge from the journal; loading from the journal and rebuilding the rows"
         );
         if let Err(e) = db.record_block_row_divergence(&divergence) {
             tracing::error!(document_id = %context_id, error = %e, "Could not record a block row divergence");

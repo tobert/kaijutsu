@@ -425,6 +425,8 @@ fn assert_tamper_recovered(
         ctx.to_hex(), id.principal_id.to_hex(), id.seq);
     rig.exec(&tamper(&pk, ctx, a, b));
 
+    crate::test_logs::pin_interest();
+    let (logs, _guard) = crate::test_logs::capture_logs();
     let store = if lazy {
         let store = rig.store_for_lazy_load();
         store.load_one_from_db(ctx).unwrap();
@@ -432,6 +434,12 @@ fn assert_tamper_recovered(
     } else {
         rig.reopen()
     };
+    let logged = logs.text();
+    assert!(
+        logged.contains("ERROR") && logged.contains("diverge") && logged.contains(&ctx.to_string()) && logged.contains(field),
+        "{field}: an error line names the divergence, the document and the field: {logged}",
+    );
+    assert!(!logged.contains(SECRET), "{field}: the log never shows block text");
     assert_eq!(store.block_snapshots(ctx).unwrap(), journaled, "{field}: the document is the journal's");
     let recorded = rig.db.lock().block_row_divergences(5).unwrap();
     assert_eq!(recorded.count, 1, "{field}: one divergence recorded");
@@ -738,4 +746,124 @@ fn divergences_are_counted_and_the_newest_come_first() {
     assert_eq!(report.newest[0].block, None);
     assert_eq!(report.newest[1].block, Some(block));
     assert_eq!(report.newest[1].document, ctx);
+}
+
+/// Finite f64s from every region of the bit space (normal, subnormal, huge,
+/// tiny, 17-digit), from a fixed xorshift seed.
+fn awkward_floats(count: usize) -> Vec<f64> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut floats = vec![
+        0.1 + 0.2, 1.0 / 3.0, -0.0, f64::MAX, f64::MIN, f64::MIN_POSITIVE, f64::EPSILON,
+        5e-324, 2.2250738585072011e-308, 1e21, 1e-7, 123456789.12345678, 0.30000000000000004,
+    ];
+    while floats.len() < count {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let value = f64::from_bits(state);
+        if value.is_finite() {
+            floats.push(value);
+        }
+    }
+    floats
+}
+
+fn number(value: f64) -> serde_json::Value {
+    serde_json::Value::Number(serde_json::Number::from_f64(value).expect("finite"))
+}
+
+/// OutputData values covering every field and the numeric edge cases of
+/// `rich_json`.
+fn representative_outputs() -> Vec<kaijutsu_types::OutputData> {
+    use kaijutsu_types::{OutputData, OutputEntryType, OutputNode};
+    let floats = awkward_floats(3000);
+    let mut node = OutputNode::new("name").with_entry_type(OutputEntryType::Symlink)
+        .with_cells(vec!["a".into(), String::new()]).at_line(u64::MAX).with_hash("202b");
+    node.children = vec![OutputNode::text(""), OutputNode::new("kid"), OutputNode::text("body").at_line(1)];
+    let mut outputs = vec![
+        OutputData::new(),
+        OutputData::text("plain"),
+        OutputData::text(""),
+        OutputData::new().with_headers(vec![]),
+        OutputData::new().with_headers(vec!["h".into(), String::new()]),
+        { let mut data = OutputData::new(); data.root = vec![node]; data },
+        OutputData::new().with_rich_json(serde_json::json!(null)),
+        OutputData::new().with_rich_json(serde_json::json!({})),
+        OutputData::new().with_rich_json(serde_json::json!([])),
+        OutputData::new().with_rich_json(serde_json::json!("text with \u{0} and 日本語 and \"quotes\"")),
+        OutputData::new().with_rich_json(serde_json::json!({
+            "i64_min": i64::MIN, "i64_max": i64::MAX, "u64_max": u64::MAX, "zero": 0, "neg": -1,
+            "z": 1, "a": 2, "m": {"z": [1, 2.5, null, true], "a": {}},
+        })),
+    ];
+    for chunk in floats.chunks(50) {
+        outputs.push(OutputData::new().with_rich_json(serde_json::Value::Array(chunk.iter().map(|f| number(*f)).collect())));
+    }
+    outputs
+}
+
+fn insert_outputs(rig: &Rig, ctx: ContextId, outputs: Vec<kaijutsu_types::OutputData>) {
+    let principal = PrincipalId::new();
+    for (n, output) in outputs.into_iter().enumerate() {
+        let snapshot = text_block(ctx, principal, n as u64, "out").output(output).build();
+        rig.store.insert_from_snapshot_as(ctx, snapshot, None, Some(principal)).unwrap();
+    }
+}
+
+#[test]
+fn every_output_data_the_type_holds_reads_back_from_its_row_as_it_was_written() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    insert_outputs(&rig, ctx, representative_outputs());
+    // Rows written by the dual write, then rows rebuilt at load, each against
+    // the document the journal replays.
+    let reopened = rig.reopen();
+    let recorded = rig.db.lock().block_row_divergences(3).unwrap();
+    let described: Vec<_> = recorded.newest.iter().map(|d| (d.field.clone(), d.block.map(|b| b.seq), d.detail.clone())).collect();
+    assert_eq!(recorded.count, 0, "the rows written alongside the journal equal its replay: {described:?}");
+    rig.assert_rows_equal_memory(&reopened, ctx);
+}
+
+#[test]
+fn a_divergence_found_again_is_one_record_that_counts_its_sightings() {
+    let rig = rig();
+    let ctx = ContextId::new();
+    let block = BlockId::new(ctx, PrincipalId::new(), 4);
+    let other = BlockId::new(ctx, PrincipalId::new(), 4);
+    let db = rig.db.lock();
+    let record = |at: Option<BlockId>, field: &str| {
+        db.record_block_row_divergence(&crate::kernel_db::RowDivergence::new(ctx, at, field, format!("{field} differs"))).unwrap();
+    };
+    for _ in 0..3 { record(Some(block), "output"); }
+    for _ in 0..2 { record(None, "version"); }
+    record(Some(block), "status");
+    record(Some(other), "output");
+    let report = db.block_row_divergences(10).unwrap();
+    assert_eq!(report.count, 4, "distinct (document, block, field)");
+    let seen = |at: Option<BlockId>, field: &str| {
+        let row = report.newest.iter().find(|d| d.block == at && d.field == field).expect("recorded");
+        assert!(row.last_seen_at >= row.detected_at);
+        row.seen_count
+    };
+    assert_eq!((seen(Some(block), "output"), seen(None, "version"), seen(Some(block), "status"), seen(Some(other), "output")), (3, 2, 1, 1));
+}
+
+#[test]
+fn a_difference_the_rebuild_cannot_repair_is_one_record_however_many_starts_find_it() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 'error' WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
+         CREATE TRIGGER no_rebuild BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected rebuild fault'); END;",
+        ctx.to_hex(), block.principal_id.to_hex(), block.seq));
+    for _ in 0..4 {
+        let store = rig.reopen();
+        assert_eq!(store.block_snapshots(ctx).unwrap()[0].status, Status::Done, "the document loads from the journal");
+    }
+    let report = rig.db.lock().block_row_divergences(5).unwrap();
+    assert_eq!(report.count, 1);
+    assert_eq!((report.newest[0].field.as_str(), report.newest[0].seen_count), ("status", 4));
 }

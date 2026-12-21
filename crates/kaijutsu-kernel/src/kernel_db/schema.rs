@@ -507,7 +507,10 @@ CREATE TABLE IF NOT EXISTS block_payloads (
 -- is the column or kind of difference (`order_key`, `version`,
 -- `row_read`, ...); `principal_id` and `seq` name the block when one is
 -- known. `detail` carries lengths and hashes, never block text. Not keyed to
--- `documents`: the record outlives the document it describes.
+-- `documents`: the record outlives the document it describes. One row per
+-- (document, block, field): a difference found again updates `last_seen_at`
+-- and `seen_count`, so the table's size counts distinct problems and
+-- `detected_at` is the first sighting.
 CREATE TABLE IF NOT EXISTS block_row_divergences (
     divergence_id INTEGER PRIMARY KEY,
     document_id   BLOB    NOT NULL,
@@ -515,7 +518,9 @@ CREATE TABLE IF NOT EXISTS block_row_divergences (
     principal_id  BLOB,
     seq           INTEGER,
     field         TEXT    NOT NULL,
-    detail        TEXT    NOT NULL
+    detail        TEXT    NOT NULL,
+    last_seen_at  INTEGER NOT NULL DEFAULT 0,
+    seen_count    INTEGER NOT NULL DEFAULT 1 CHECK (seen_count >= 1)
 );
 CREATE INDEX IF NOT EXISTS idx_block_row_divergences_detected
     ON block_row_divergences(detected_at);
