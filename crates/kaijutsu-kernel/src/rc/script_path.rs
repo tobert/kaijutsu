@@ -5,7 +5,7 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 /// Administration addresses executable scripts and Markdown companion data.
-const RC_FILENAME_PATTERN: &str = r"(S\d{1,3})-([a-z][a-z0-9_-]*)\.(kai|md)";
+const RC_FILENAME_PATTERN: &str = r"(S?\d{1,3})-([a-z][a-z0-9_-]*)\.(kai|md)";
 const RC_IDENT_PATTERN: &str = r"[a-z][a-z0-9_-]*";
 
 /// Accept only valid lowercase rc directory names (`[a-z][a-z0-9_-]*`).
@@ -27,7 +27,26 @@ fn rc_path_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(&rc_path_pattern()).expect("rc path regex compiles"))
 }
 
-/// Accept only canonical executable entries: `SXX-name.kai`.
+/// Preserve padding and lexical order. Only the legacy prefix is optional.
+pub(crate) fn script_key(filename: &str) -> &str {
+    filename.strip_prefix('S').unwrap_or(filename)
+}
+
+/// The alternate spelling of a lifecycle entry. Shared fragments and data
+/// have literal paths: a script may source or read them by name.
+pub(crate) fn script_alias(path: &str) -> Option<String> {
+    let parts = parse_rc_path(path).ok()?;
+    if parts.rc_dir == "lib" || parts.extension != "kai" {
+        return None;
+    }
+    let (dir, file) = path.rsplit_once('/')?;
+    Some(match file.strip_prefix('S') {
+        Some(bare) => format!("{dir}/{bare}"),
+        None => format!("{dir}/S{file}"),
+    })
+}
+
+/// Accept only canonical executable entries: `[S]XX-name.kai`.
 pub fn is_rc_script_filename(name: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     name.ends_with(".kai") && RE.get_or_init(|| {
@@ -47,18 +66,18 @@ pub struct RcPathParts {
 
 /// Validate and split a canonical rc path.
 ///
-/// Format: `/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`. The directory and
+/// Format: `/config/rc/<rc_dir>/<verb>/[S]XX-name.{kai,md}`. The directory and
 /// name are lowercase identifiers (`[a-z][a-z0-9_-]*`); sort_key matches
-/// `S\d{1,3}`. Valid verbs are [`crate::rc::RC_VERBS`].
+/// `S?\d{1,3}`. Valid verbs are [`crate::rc::RC_VERBS`].
 pub fn parse_rc_path(path: &str) -> Result<RcPathParts, String> {
     let caps = rc_path_regex().captures(path).ok_or_else(|| {
         let verbs = crate::rc::RC_VERBS.join(", ");
         format!(
             "invalid rc path: '{path}'\n\
-             expected /config/rc/<dir>/<verb>/SXX-name.{{kai,md}}\n\
+             expected /config/rc/<dir>/<verb>/[S]XX-name.{{kai,md}}\n\
              - dir and name must be lowercase ([a-z][a-z0-9_-]*)\n\
              - verb must be one of: {verbs}\n\
-             - sort_key must be S followed by 1-3 digits (e.g. S00, S05, S100)\n\
+             - sort_key must be 1-3 digits with optional S (e.g. 00, S05, 100)\n\
              - extension must be 'kai' or 'md'"
         )
     })?;

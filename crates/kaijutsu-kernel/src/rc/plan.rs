@@ -172,13 +172,16 @@ pub(crate) async fn build_plan(
     for v in verbs_to_check {
         let dir = paths::rc_dir(&rc_dir, v);
         let loaded = load_scripts(dispatcher.kernel().vfs(), &rc_dir, v).await.map_err(|err| {
+            if err.starts_with("rc lifecycle: duplicate script aliases in ") {
+                return format!("duplicate script aliases in {dir}; remove one spelling with kj rc rm");
+            }
             // Only the loader's filename diagnostic starts with the virtual directory.
             // Backend errors can include canonical host paths; fail closed on new formats.
             if let Some(entry) = err.strip_prefix(&format!("rc lifecycle: {dir}/"))
                 && let Some((name, _)) = entry.split_once(" is not a valid rc script name;")
                 && !name.contains('/') && !name.chars().any(char::is_control)
             {
-                return format!("{dir}/{name} is not a valid rc script name; expected SXX-name.kai");
+                return format!("{dir}/{name} is not a valid rc script name; expected [S]XX-name.kai");
             }
             format!("cannot discover or read scripts in {dir}")
         })?;

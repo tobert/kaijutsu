@@ -4193,13 +4193,38 @@ esac
         );
     }
 
-    /// Discovery and admin parsing keep the legacy `SXX-name.{kai,md}` grammar:
-    /// one to three digits after an uppercase `S`, lowercase names, and only
+    #[tokio::test]
+    async fn rc_compat_mixed_prefix_plan_matches_run_order() {
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        let names = ["S01-x", "1-x", "S10-alpha", "10-beta", "100-middle", "S20-last"];
+        for name in names.iter().rev() {
+            install_rc_script_file(&d, &format!("/config/rc/mixed/create/{name}.kai"),
+                &format!("kj block create --role system --kind text --content-type text/markdown --content 'slot-{name}'")).await;
+        }
+        let caller = console_caller(&d);
+        let plan = d.dispatch(&argv(&["rc", "plan", "mixed", "create", "--dir"]), &caller).await;
+        let crate::kj::KjResult::Ok { data: Some(data), .. } = plan else { panic!("{}", plan.message()) };
+        let planned: Vec<_> = data["verbs"][0]["scripts"].as_array().unwrap().iter()
+            .map(|s| s["path"].as_str().unwrap()).collect();
+        let created = d.dispatch(&argv(&["context", "create", rc_performer(&d, "mixed").as_str(), "--name", "mixed-ctx"]), &caller).await;
+        assert!(created.is_ok(), "{}", created.message());
+        let id = lookup_context_id(&d, "mixed-ctx");
+        let authored: Vec<_> = block_contents_in(&d, id).into_iter().filter(|v| v.starts_with("slot-")).collect();
+        assert_eq!(authored, names.map(|name| format!("slot-{name}")));
+        let run = find_run_for_context(&d, id, "create").unwrap();
+        let db = d.kernel_db().lock();
+        let rows = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).unwrap();
+        assert_eq!(planned, rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>());
+    }
+
+    /// Discovery and admin parsing accept one to three digits with an
+    /// optional uppercase `S`, lowercase names, and only
     /// `kai` or `md`. Both pieces must accept the same path shapes so `kj rc`
     /// still names what discovery runs.
     #[test]
     fn rc_compat_legacy_filename_grammar() {
-        for name in ["S0-noop.kai", "S00-stance.kai", "S100-many.kai", "S05-also_ok.kai"] {
+        for name in ["S0-noop.kai", "S00-stance.kai", "S100-many.kai", "S05-also_ok.kai", "00-foo.kai"] {
             assert!(crate::rc::is_rc_script_filename(name), "{name}");
             let path = format!("/config/rc/console/create/{name}");
             let parts = crate::rc::parse_rc_path(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -4214,7 +4239,7 @@ esac
             "S00-.kai",
             "S00-foo.txt",
             "create/S00-foo.kai",
-            "00-foo.kai",
+            "1234-foo.kai",
         ] {
             assert!(!crate::rc::is_rc_script_filename(name), "{name} must not be executable");
         }
@@ -4230,7 +4255,7 @@ esac
             "/config/rc/Console/create/S00-foo.kai",
             "/config/rc/console/spawn/S00-foo.kai",
             "/config/rc/console/create/S00-Foo.kai",
-            "/config/rc/console/create/00-foo.kai",
+            "/config/rc/console/create/00-Foo.kai",
         ] {
             assert!(crate::rc::parse_rc_path(path).is_err(), "{path} must be rejected");
         }
@@ -4543,12 +4568,9 @@ esac
         assert_eq!(run.script_count, Some(2));
     }
 
-    /// A stray non-grammar `.kai` entry fails discovery before any earlier
-    /// valid script executes. The directory also holds the S-padded name, so
-    /// a later exact-collision policy can keep this assertion without pinning
-    /// the current grammar reason.
+    /// Two names for the same step fail discovery before any earlier script runs.
     #[tokio::test]
-    async fn rc_compat_discovery_rejects_bare_kai_before_earlier_scripts_run() {
+    async fn rc_compat_rejects_duplicate_aliases_before_earlier_scripts_run() {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         install_rc_script_file(

@@ -1,7 +1,7 @@
 //! Run-control (rc) lifecycle dispatch.
 //!
 //! Runs at create, fork, attach, drift, tick, rotate, submit, and archive.
-//! Scripts under `/config/rc/<rc_dir>/<verb>/SXX-name.kai` run in lexical
+//! Scripts under `/config/rc/<rc_dir>/<verb>/[S]XX-name.kai` run in lexical
 //! order, where `rc_dir` is the directory the context's performer names
 //! (`characters.rc_dir`). A context with no performer runs none.
 //! Other files are data. Scripts use the shared runtime constructor
@@ -45,6 +45,7 @@ pub(crate) mod settlement;
 use settlement::ScriptExecution;
 
 mod script_path;
+pub(crate) use script_path::{script_alias, script_key};
 pub mod rc_toml;
 pub use script_path::{RcPathParts, is_rc_script_filename, parse_rc_path};
 
@@ -655,14 +656,17 @@ async fn load_scripts(
         if !is_rc_script_filename(&name) {
             return Err(format!(
                 "rc lifecycle: {dir}/{name} is not a valid rc script name; \
-                 expected SXX-name.kai — use another extension for data"
+                 expected [S]XX-name.kai — use another extension for data"
             ));
         }
         names.push(name);
     }
-    // Lexical filename sort == (sort_key, name) order: the filename is
-    // `{sort_key}-{name}.{ext}`, so S00 < S10 and ties break on name.
-    names.sort();
+    names.sort_by(|a, b| script_key(a).cmp(script_key(b)).then(a.cmp(b)));
+    for pair in names.windows(2) {
+        if script_key(&pair[0]) == script_key(&pair[1]) {
+            return Err(format!("rc lifecycle: duplicate script aliases in {dir}: {} and {}", pair[0], pair[1]));
+        }
+    }
 
     let mut scripts = Vec::with_capacity(names.len());
     for name in names {

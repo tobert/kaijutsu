@@ -1,6 +1,6 @@
 //! Run-control (rc) subcommands: add, list, plan, rm, show, skip.
 //!
-//! Validates canonical paths `/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`
+//! Validates canonical paths `/config/rc/<rc_dir>/<verb>/[S]XX-name.{kai,md}`
 //! (`parse_rc_path`) and reports seed status via `kj rc list`. Rc files are
 //! plain host files edited directly or reseeded via `kaijutsu-server rc reseed`.
 
@@ -18,7 +18,7 @@ use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
 #[derive(Parser, Debug)]
 #[command(
     name = "rc",
-    about = "Rc scripts (.kai) and companion data (.md) at /config/rc/<dir>/<verb>/SXX-name.{kai,md}",
+    about = "Rc scripts (.kai) and companion data (.md) at /config/rc/<dir>/<verb>/[S]XX-name.{kai,md}",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -30,8 +30,11 @@ pub(crate) struct RcArgs {
 #[derive(Subcommand, Debug)]
 enum RcCommand {
     /// Install a script (.kai) or data file (.md) from --content or stdin.
+    /// Scripts sort lexically without the optional S. Keep only one spelling;
+    /// remove duplicates by exact path with `kj rc rm`. Companion paths are
+    /// literal: check scripts deriving a .md path from $0 before renaming.
     Add {
-        /// Canonical path: /config/rc/<dir>/<verb>/SXX-name.{kai,md}
+        /// Canonical path: /config/rc/<dir>/<verb>/[S]XX-name.{kai,md}
         path: String,
         /// File content. Reads stdin when omitted; explicit content takes precedence.
         #[arg(long, allow_hyphen_values = true)]
@@ -309,6 +312,11 @@ impl KjDispatcher {
                  `kj rc rm '{path}'` first, then add it again; a person can also rewrite it in place with `vi '{path}'`"
             ));
         }
+        if let Some(alias) = crate::rc::script_alias(path)
+            && self.rc_exists(&alias).await
+        {
+            return KjResult::Err(format!("kj rc add: '{alias}' already names this script; remove it first"));
+        }
         if let Err(e) = self.write_rc_file(path, content).await {
             return KjResult::Err(format!("kj rc add: {e}"));
         }
@@ -398,7 +406,11 @@ impl KjDispatcher {
                 && verb_filter.is_none_or(|v| entry.verb() == v)
         };
         paths.retain(|p| matches_filters(p));
-        paths.sort();
+        fn order(path: &str) -> (&str, &str, &str) {
+            let (dir, name) = path.rsplit_once('/').expect("validated rc path");
+            (dir, crate::rc::script_key(name), name)
+        }
+        paths.sort_by(|a, b| order(a).cmp(&order(b)));
 
         // Anti-join: a seed that ships in this binary with nothing live at its
         // path. The namespace is seeded only when it is entirely empty, so a
@@ -412,6 +424,7 @@ impl KjDispatcher {
             .into_iter()
             .map(|(p, _)| p)
             .filter(|p| !live.contains(p.as_str()) && matches_filters(p))
+            .filter(|p| !crate::rc::script_alias(p).is_some_and(|alias| live.contains(alias.as_str())))
             .collect();
         missing.sort();
 
@@ -496,7 +509,9 @@ impl KjDispatcher {
         {
             return RcSeedStatus::Dangling;
         }
-        let Some(seed) = crate::seed_scripts::seed_body(path) else {
+        let Some(seed) = crate::seed_scripts::seed_body(path).or_else(|| {
+            crate::rc::script_alias(path).and_then(|alias| crate::seed_scripts::seed_body(&alias))
+        }) else {
             return RcSeedStatus::NoSeed;
         };
         let known: std::collections::HashSet<String> = crate::seed_scripts::seed_files()
@@ -533,7 +548,7 @@ impl KjDispatcher {
         }
     }
 
-    /// Walk the `/config/rc` tree (`<type>/<verb>/SXX-name.ext`) and return all
+    /// Walk the `/config/rc` tree (`<type>/<verb>/[S]XX-name.ext`) and return all
     /// canonical script paths. A missing tree yields an empty list.
     async fn walk_rc_paths(&self) -> Result<Vec<String>, String> {
         let vfs = self.kernel().vfs();
@@ -811,8 +826,8 @@ mod tests {
     }
 
     #[test]
-    fn path_rejects_missing_s_prefix() {
-        assert!(parse_rc_path("/config/rc/planner/create/00-foo.md").is_err());
+    fn path_requires_digits_not_the_s_prefix() {
+        assert!(parse_rc_path("/config/rc/planner/create/00-foo.md").is_ok());
         assert!(parse_rc_path("/config/rc/planner/create/foo.md").is_err());
     }
 
@@ -1969,6 +1984,28 @@ mod tests {
         assert!(matches!(bad_toml, KjResult::Err(_)), "malformed rc.toml must fail: {bad_toml:?}");
         assert!(bad_toml.message().contains("rc.toml"));
         assert!(!bad_toml.message().contains("PRIVATE_VALUE"));
+    }
+
+    #[tokio::test]
+    async fn rc_compat_admin_repairs_aliases_and_compares_the_live_spelling() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let old = "/config/rc/gemini/create/S00-stance.kai";
+        let new = "/config/rc/gemini/create/00-stance.kai";
+        assert!(d.dispatch(&["rc", "rm", old].map(String::from), &c).await.is_ok());
+        assert!(d.dispatch(&["rc", "add", new, "--content", "echo local"].map(String::from), &c).await.is_ok());
+        assert!(d.dispatch(&["rc", "show", new].map(String::from), &c).await.message().contains("echo local"));
+        let list = d.dispatch(&["rc", "list"].map(String::from), &c).await;
+        assert!(list.message().contains(&format!("{new} [differs from seed]")));
+        assert!(!list.message().contains(old));
+        assert!(!d.dispatch(&["rc", "add", old, "--content", "echo other"].map(String::from), &c).await.is_ok());
+        d.kernel().vfs().write_all(std::path::Path::new(old), b"echo duplicate").await.unwrap();
+        let plan = d.dispatch(&["rc", "plan", "gemini", "create"].map(String::from), &c).await;
+        assert!(!plan.is_ok() && plan.message().contains("duplicate"), "{}", plan.message());
+        assert!(d.dispatch(&["rc", "rm", new].map(String::from), &c).await.is_ok());
+        assert!(d.dispatch(&["rc", "show", old].map(String::from), &c).await.message().contains("echo duplicate"));
     }
 
     #[tokio::test]
