@@ -271,6 +271,18 @@ fn in_kernel_state(state: &[PathBuf], served: &[PathBuf], host: &Path, resolved:
     })
 }
 
+/// Whether `host` or `resolved` (the path as given and with links followed)
+/// names a character's host-only grant file, `authority.toml` or
+/// `config-writes.toml`, in any letter case. No caller's reach or grants
+/// admit one through a verb.
+fn is_host_only_grant(host: &Path, resolved: &Path) -> bool {
+    [host, resolved].iter().any(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.eq_ignore_ascii_case("authority.toml") || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE)
+        })
+    })
+}
+
 /// Refuse a host path a verb reads without the VFS (`kj cas put`) when it
 /// resolves, following links, at or below the kernel's own state
 /// ([`MountTable::kernel_state`]), or to a character's host-only
@@ -281,11 +293,7 @@ pub async fn refuse_host_read(vfs: &MountTable, host: &Path) -> VfsResult<()> {
     let shown = host.clone();
     let (in_state, host_only) = tokio::task::spawn_blocking(move || {
         let resolved = resolve_host(&host, Reach::Follow);
-        let host_only = [&host, &resolved].iter().any(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.eq_ignore_ascii_case("authority.toml") || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE)
-            })
-        });
+        let host_only = is_host_only_grant(&host, &resolved);
         (in_kernel_state(&state, &served, &host, &resolved), host_only)
     })
     .await
@@ -303,20 +311,30 @@ pub async fn refuse_host_read(vfs: &MountTable, host: &Path) -> VfsResult<()> {
 }
 
 /// Refuse a host path a verb writes without the VFS (`kj cas get --out`):
-/// the kernel's own state for every caller, and a `/config` tree outside
-/// `writes`. Links are followed and a missing leaf is judged by its parent.
+/// the kernel's own state and a character's host-only grant file for every
+/// caller, and a `/config` tree outside `writes`. Links are followed and a
+/// missing leaf is judged by its parent.
 pub async fn refuse_host_write(vfs: &MountTable, writes: &ConfigWrites, host: &Path) -> VfsResult<()> {
     let (state, served) = state_and_served(vfs).await;
     let abs = absolute(host);
     let shown = abs.clone();
-    let in_state = tokio::task::spawn_blocking(move || {
+    let (in_state, host_only) = tokio::task::spawn_blocking(move || {
         let resolved = resolve_host(&abs, Reach::Follow);
-        in_kernel_state(&state, &served, &abs, &resolved) || state.iter().any(|dir| dir.starts_with(&resolved))
+        let in_state =
+            in_kernel_state(&state, &served, &abs, &resolved) || state.iter().any(|dir| dir.starts_with(&resolved));
+        (in_state, is_host_only_grant(&abs, &resolved))
     })
     .await
     .map_err(|e| VfsError::other(format!("judging {} failed, so nothing was written: {e}", shown.display())))?;
     if in_state {
         return Err(kernel_state_refusal(&shown));
+    }
+    // Before any grant: no reach, and no grant, lets a verb write a grant file.
+    if host_only {
+        return Err(VfsError::permission_denied(format!(
+            "{} is a character's host-only grant file; it is changed on the host, not by a verb",
+            shown.display()
+        )));
     }
     writes.check_host(vfs, host).await
 }
@@ -586,6 +604,42 @@ mod tests {
         std::fs::create_dir_all(&inside).unwrap();
         t.mount("/config/client", LocalBackend::new(state.join("config"))).await;
         refuse_host_write(&t, &ConfigWrites::Open, &inside.join("x.toml")).await.unwrap();
+    }
+
+    /// A character's host-only grant files are refused to every host write,
+    /// whatever the caller's reach or grants, by name, case variant or link.
+    /// An ordinary file beside them is still admitted.
+    ///
+    /// Falsified by dropping the `host_only` check in `refuse_host_write`.
+    #[tokio::test]
+    async fn a_host_write_never_lands_on_a_grant_file() {
+        let (t, dir) = table().await;
+        let rc = dir.path().join("config/rc/kohai");
+        std::fs::write(rc.join("authority.toml"), "version = 1\n").unwrap();
+        std::fs::write(rc.join(CONFIG_WRITES_FILE), "version = 1\n").unwrap();
+        std::os::unix::fs::symlink(rc.join("authority.toml"), dir.path().join("other/innocent")).unwrap();
+        std::os::unix::fs::symlink(rc.join(CONFIG_WRITES_FILE), dir.path().join("other/also-innocent")).unwrap();
+        let covered = agent(&["/config/rc/kohai"]);
+        let callers = [ConfigWrites::Open, covered.clone(), agent(&[])];
+        for host in [
+            rc.join("authority.toml"),
+            rc.join(CONFIG_WRITES_FILE),
+            rc.join("Authority.TOML"),
+            rc.join("CONFIG-WRITES.toml"),
+            dir.path().join("other/innocent"),
+            dir.path().join("other/also-innocent"),
+            dir.path().join("config/rc/lib/authority.toml"),
+        ] {
+            for writes in &callers {
+                let err = refuse_host_write(&t, writes, &host).await.expect_err(&host.display().to_string());
+                assert!(err.to_string().contains("host-only grant file"), "{host:?}: {err}");
+            }
+        }
+        // The fence is narrow: a neighbor the grant covers, and a plain file, still write.
+        refuse_host_write(&t, &covered, &rc.join("notes.toml")).await.unwrap();
+        refuse_host_write(&t, &covered, &rc.join("create/S00.kai")).await.unwrap();
+        refuse_host_write(&t, &ConfigWrites::Open, &rc.join("notes.toml")).await.unwrap();
+        refuse_host_write(&t, &agent(&[]), &dir.path().join("other/plain.txt")).await.unwrap();
     }
 
     #[test]
