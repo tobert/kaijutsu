@@ -77,6 +77,28 @@ fn rc_reseed_diff_reads_a_customized_tree_and_writes_nothing() {
 }
 
 #[test]
+fn client_placement_tomls_seed_fresh_and_reseed_preserves_local_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("rc");
+    kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&root).unwrap();
+    for name in ["claude", "gemini"] {
+        let path = root.join(name).join("rc.toml");
+        let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("fresh {name}/rc.toml: {e}"));
+        let manifest: toml::Value = toml::from_str(&contents).unwrap();
+        assert_eq!(manifest["sessions"]["placement"].as_str(), Some("client"), "{name}");
+        // The absence of a [sessions] table deliberately keeps kernel placement.
+        std::fs::write(path, "# Local override: use kernel placement for sessions.\n").unwrap();
+    }
+
+    let out = server(&["rc", "reseed", "--dir", root.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for name in ["claude", "gemini"] {
+        let contents = std::fs::read_to_string(root.join(name).join("rc.toml")).unwrap();
+        assert_eq!(contents, "# Local override: use kernel placement for sessions.\n", "{name}");
+    }
+}
+
+#[test]
 fn rc_reseed_diff_with_force_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let out = server(&["rc", "reseed", "--diff", "--force", "--dir", tmp.path().to_str().unwrap()]);

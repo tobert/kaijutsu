@@ -2,7 +2,7 @@
 //! and `docs/gemini-character.md`).
 //!
 //! Exercises:
-//! 1. Seed invariants and absence of shipped `authority.toml` / `rc.toml`.
+//! 1. Seed invariants: client placement ships in `rc.toml`; `authority.toml` does not ship.
 //! 2. Native placement: stance and `<environment>` loading, prompt rendering,
 //!    minimal native loadout (no `exec` or inherited administration), loaded tools.
 //! 3. Client placement (`rc.toml` `[sessions] placement = "client"`): distinct
@@ -230,7 +230,9 @@ async fn latest_rc_outcome(h: &Harness, caller: &KjCaller, ctx: ContextId, verb:
 fn gemini_seed_invariants_and_no_shipped_authority_file() {
     assert!(shipped_characters().contains(&"gemini"), "gemini must ship as a character");
     assert!(seed_body("/config/rc/gemini/authority.toml").is_none(), "authority.toml must not ship active");
-    assert!(seed_body("/config/rc/gemini/rc.toml").is_none(), "rc.toml is not shipped active yet");
+    let rc_toml = seed_body("/config/rc/gemini/rc.toml").expect("gemini declares client sessions");
+    let manifest: toml::Value = toml::from_str(rc_toml).expect("valid gemini rc.toml");
+    assert_eq!(manifest["sessions"]["placement"].as_str(), Some("client"));
 
     let stance = seed_body("/config/rc/gemini/create/S00-stance.md").expect("gemini stance");
     assert!(!stance.trim().is_empty());

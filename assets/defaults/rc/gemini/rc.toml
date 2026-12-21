@@ -1,0 +1,4 @@
+# Antigravity sessions attach client-driven: the client runs inference and
+# the kernel runs no turns in them (docs/rc.md, "`rc.toml`: what a directory declares").
+[sessions]
+placement = "client"

@@ -1,9 +1,8 @@
 # The `gemini` character
 
-Status: rc directory and documentation built on branch `feat/gemini-character`
-(based on `character-authority`). Host `authority.toml`, host `rc.toml`, SSH
-key provisioning, and live Antigravity cutover are operator steps; none of them
-ship active in the repository.
+The shipped `gemini` rc directory declares client placement for new sessions.
+Host `authority.toml`, SSH key provisioning, and live Antigravity cutover remain
+operator steps.
 
 `gemini` is one non-root character with two performance environments, following
 the dual-mode placement model (`docs/claude-character.md`) and character
@@ -62,25 +61,22 @@ through `KJ_PLACEMENT` and `kj binding profile`:
 | `fork/S30-cache.kai`, `S40-datetime.kai`, `S50-council-seats.kai` | Cache, datetime, council seats on fork | Client contexts refuse `kj fork` |
 | `done/S10-notify.kai` | Reports autonomous turn completion to `.senpai` and wakes a model senpai with `kj drive .senpai --if-idle \|\| true` | Client contexts run no kernel turns |
 
-### Why `authority.toml` and `rc.toml` are not shipped active
+### Why `authority.toml` is not shipped
 
-1. **No shipped `authority.toml`.** `kaijutsu-server rc reseed` installs any
-   missing shipped file. Shipping `authority.toml` in `assets/defaults/rc/gemini/`
-   would convert and latch `gemini` on every host at the next reseed without
-   operator review (`docs/character-authority.md`, "Opting in"). The operator
-   authors `<config-root>/rc/gemini/authority.toml` by hand on each host.
-2. **No shipped `rc.toml` yet.** `seed_scripts` currently collects only `.kai`,
-   `.md`, and `.json` files. Until `.toml` seeding is decided, the operator
-   writes `<config-root>/rc/gemini/rc.toml` on the host alongside
-   `authority.toml`.
+`kaijutsu-server rc reseed` installs any missing shipped file. Shipping
+`authority.toml` in `assets/defaults/rc/gemini/` would convert and latch
+`gemini` on every host at the next reseed without operator review
+(`docs/character-authority.md`, "Opting in"). The operator authors
+`<config-root>/rc/gemini/authority.toml` by hand on each host.
 
-## Intended host files
+## RC declaration and host files
 
-### Host `rc.toml` (`<config-root>/rc/gemini/rc.toml`)
+### Shipped `rc.toml` (`<config-root>/rc/gemini/rc.toml`)
 
-Opt `gemini` MCP sessions into persisted client placement so bridged sessions
-receive no `model` or `distill` slot and refuse kernel turns, `kj fork`, and
-`kj context rotate`:
+New `gemini` MCP session contexts are client-placed. They receive no `model`
+or `distill` slot and refuse kernel turns, `kj fork`, and `kj context rotate`.
+Native `kj context create 'gemini'` still uses kernel placement.
+See `docs/rc.md`, "`rc.toml`: what a directory declares".
 
 ```toml
 [sessions]
@@ -254,9 +250,11 @@ kj character model set 'gemini' '<backend>/<model>' --max-tokens 16384
 its `backend_models` row.) Reverse with `kj character model unset 'gemini'` for
 future contexts.
 
-### 4. Write host `rc.toml`, `authority.toml`, and local gate rules
+### 4. Check `rc.toml` and write host `authority.toml` and local gate rules
 
-1. Create `<config-root>/rc/gemini/rc.toml` with the `[sessions]` table above.
+1. Verify `<config-root>/rc/gemini/rc.toml` declares client placement for new
+   sessions. Non-force reseed installs the file if missing but leaves any
+   local override in place.
 2. Create `<config-root>/rc/gemini/authority.toml` with the `[native]` and
    `[client]` tables above (adjusting grants to match local policy).
 3. Add `[rc.gemini]` to `/config/kernel/gate.toml` if desired, and optionally
@@ -339,5 +337,5 @@ Verified in isolation in `crates/kaijutsu-kernel/tests/gemini_character.rs`:
 Remaining items outside this branch:
 - `character-authority` merge to `main`.
 - Bootstrap `character.toml` (`model = "none"`) support for fresh installs.
-- Operator key generation, `add-key --as 'gemini'`, host `rc.toml` and
-  `authority.toml` creation, and live Antigravity cutover.
+- Operator key generation, `add-key --as 'gemini'`, host `authority.toml`
+  creation, and live Antigravity cutover.

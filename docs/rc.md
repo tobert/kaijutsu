@@ -131,8 +131,10 @@ it (`docs/contexts.md`, "Agent sessions"). A subagent takes its session's
 stored placement. No `rc.toml`, or none with `[sessions]`, keeps kernel
 placement. An unknown key, a `placement` other than `"client"`, or a file the
 kernel cannot read refuses the attach with exit 1, names the file and the
-key, and creates nothing. `claude/` ships the declaration for Claude Code
-sessions; reseed installs an `rc.toml` like any other seed.
+key, and creates nothing. `claude/` and `gemini/` ship this declaration.
+Non-force reseed installs a missing `rc.toml` and preserves a local override.
+The declaration affects new session contexts, not native `kj context create`
+or contexts that already exist.
 
 `kj binding profile 'session'|'native'` exits 1 when the profile does not fit
 the stored placement, so a create script grants a profile only after the
