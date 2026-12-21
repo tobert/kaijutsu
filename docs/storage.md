@@ -489,3 +489,24 @@ The second design's citations were spot-checked, not all re-read.
 4. Dirty buffers: op log from the start, or the simple form first?
 5. Does anyone rely on file text appearing in semantic search?
 6. `cas_reads` retention.
+
+- **A bounded read of recent visible activity.** A context reading its own
+  last N tool events (kind and status only) is one query if the filter sits
+  in a partial index on `blocks (document_id, order_key DESC)` over live,
+  included, non-ephemeral, non-draft tool rows: the scan never visits a
+  hidden row, so hidden rows cannot shift the window or shape its timing.
+  That index does not exist. A call and its result are independent rows,
+  even at the window's edge. The reply carries no total, no "more" flag and
+  no document version, since a raw version would reveal hidden edits.
+- **Visibility that is not a block column.** Private, held and dismissed
+  live in the approval, drift and ask state. A bounded reader needs them
+  either as a flag on the row, written in the transaction that changes the
+  state, or as a join with a refill loop, and the refill loop is where
+  hidden rows start to cost time.
+- **Inherited rows are not marked.** A fork's copied blocks look like its
+  own; only the context row says where it forked from. Excluding inherited
+  rows needs the parent's block count at fork time or a column.
+- **One hydration predicate.** A plan-only preview of what a model would be
+  sent, with a reason for each omission, should run the same function over
+  block headers that hydration runs. Reasons are computed only for rows the
+  caller may see.

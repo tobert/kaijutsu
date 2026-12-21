@@ -94,6 +94,10 @@ async fn fixture_with_slots(
     }
     let after = kernel.blocks().insert_block_as(context, None, None, Role::User,
         BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(reviewer)).unwrap();
+    // A turn glosses a short prompt that has no summary on its own task, and
+    // that write takes an armed acceptance refusal at an unpredictable
+    // moment. Gloss it here so a countdown counts only the turn's writes.
+    kernel.blocks().set_summary(context, &after, "answer".to_string()).unwrap();
     let call = crate::mcp::CallContext::new(reviewer, context, SessionId::new(), kernel.id())
         .with_cwd(std::path::PathBuf::from("/"));
     (kernel, context, after, call)
