@@ -299,11 +299,13 @@ the committed version.
 
 A flush happens:
 
-- every 50 to 100 ms while anything is pending, in one transaction for all
-  contexts;
+- at once for a block's first delta, so first paint does not wait;
+- then no later than 50 ms after the oldest pending delta. The wait is a
+  fixed maximum from that delta, not a debounce that new deltas extend;
 - when one block's pending text passes 64 KiB;
 - before any other mutation of the same document, in that mutation's
-  transaction, so text precedes the status or signature that follows it;
+  transaction, so text precedes the tool call, finish or cancel that
+  follows it;
 - at shutdown.
 
 A block that ends with many chunks has them merged in the transaction that
@@ -314,6 +316,10 @@ batches up to one interval old, not delta by delta. In exchange a read at
 version V never contains text beyond V, and version is durable with no
 special case. A kill loses at most one interval of a turn the restart has
 already cancelled.
+
+Measure before and after, under concurrent turns and including time spent
+waiting for the database: p95 time to first paint, and p95 gap between
+paints.
 
 This changes when streamed text becomes visible. AGENTS.md asks that
 changes to single-sequencer text semantics be discussed first; this is that
@@ -365,27 +371,32 @@ jump between two reports is logged at warn.
 
 Each step ships and is verified alone.
 
-1. **Read event**, with no storage change. Measure volume for a week.
+1. **Growth report and read event**, with no storage change. The report is
+   the baseline every later step is measured against. Measure event volume
+   for a week.
 2. **Reads stop minting documents.** Split the cache's read from
    open-for-edit. Test: a recursive `grep` over a fixture tree leaves
    `documents` unchanged and emits one event per file.
 3. **`buffers.db`.** Dirty text moves there; existing dirty buffers are
    migrated; `kj swap` and `kj diff` read it. Test with a child process
    killed at each point of an edit and a save.
-4. **Growth report.**
-5. **Block tables and `documents.version`, written alongside the journal.**
+4. **Block tables and `documents.version`, written alongside the journal.**
    A check at load compares rows with the replayed document, including
    order, and fails loudly on a difference. Run on zorak for some days.
-6. **Load from rows.** The journal is still written, as the rollback.
-7. **Streaming flush**, commit before publish.
-8. **Fork and rotation in one transaction; boot reads metadata only.**
+5. **Load from rows.** The journal is still written, as the rollback.
+   Before readers flip, a test proves a read never returns staged text,
+   whether or not batching has shipped yet.
+6. **Streaming flush**, commit before publish.
+7. **Fork and rotation in one transaction.**
+8. **Boot reads metadata only.** Apart from step 7, so a regression in
+   either is attributable.
 9. **Remove journal, snapshots, compaction and replay.** About 1,000 lines
    of production code and 2,000 of tests, by an unverified estimate.
 10. **Delete file documents and vacuum**, on a stopped kernel with a sealed
     backup. Their paths are not recorded, so this is a delete, not an
     archive.
 
-Migration for step 5 runs the existing loader as the decoder. It already
+Migration for step 4 runs the existing loader as the decoder. It already
 repairs old documents that lack order keys and ticks; a second decoder would
 reorder them. It converts one document per transaction and can resume.
 Rehearse on a copy of the production database and record load time and size
@@ -420,10 +431,11 @@ The second design's citations were spot-checked, not all re-read.
   id. Test with a corpus in the old format: blocks with no order key, two
   with equal keys, a tombstone holding a principal's highest seq, several
   principals with gaps, a draft, every optional field set. The dual-write
-  comparison in step 5 is the guard on real data.
+  comparison in step 4 is the guard on real data.
 - **Visibility and version.** A read at V that contains unflushed text makes
-  a client append it twice. Test with a held flusher, and with a randomised
-  producer against the real client mirror.
+  a client append it twice. Test with a held flusher, with a randomised
+  producer against the real client mirror, and with a client that
+  disconnects after a commit and before its publish, then reconnects at V.
 - **Dirty buffers across a crash.** `buffers.db` is the only copy of an
   unsaved edit. Kill at each point; assert the text, the refusal when disk
   moved, and no phantom swap after a save.
@@ -433,7 +445,8 @@ The second design's citations were spot-checked, not all re-read.
 
 ## Open questions
 
-1. Is a 50 to 100 ms batch of streamed text acceptable in the app and TUI?
+1. Is a batch of streamed text, at most 50 ms old, acceptable in the app
+   and TUI?
    The alternative is publishing each delta and reserving version ahead of
    the flush.
 2. Read events: hash every file a bulk walk reads, or record size and
