@@ -53,7 +53,17 @@ fn skills_reseed_installs_missing_preserves_edits_and_force_restores() {
 
     let (ok, stdout, stderr) = skills_cmd(&root, &[]);
     assert!(ok, "plain reseed of a fresh tree failed: {stderr}");
-    assert!(stdout.contains("1 written"), "{stdout}");
+    let seeds = kaijutsu_kernel::seed_skills::seed_files();
+    assert!(stdout.contains(&format!("{} written", seeds.len())), "{stdout}");
+    let catalog = kaijutsu_kernel::skills::SkillCatalog::new(root.clone());
+    let entries = catalog.list().expect("read the installed catalog");
+    assert_eq!(entries.len(), seeds.len(), "{entries:?}");
+    for (path, body) in &seeds {
+        let rel = path.strip_prefix("/config/skills/").unwrap();
+        let (name, _) = rel.split_once('/').unwrap();
+        assert!(entries.iter().any(|entry| entry.name == name), "missing {name}: {entries:?}");
+        assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), *body, "{rel}");
+    }
     let file = root.join(SKILL_REL);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_skill());
     assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
@@ -82,7 +92,7 @@ fn skills_reseed_installs_missing_preserves_edits_and_force_restores() {
     // A second force run reports no churn.
     let (ok, stdout, stderr) = skills_cmd(&root, &["--force"]);
     assert!(ok, "idempotent force reseed failed: {stderr}");
-    assert!(stdout.contains("1 unchanged"), "{stdout}");
+    assert!(stdout.contains(&format!("{} unchanged", seeds.len())), "{stdout}");
 }
 
 #[test]
