@@ -150,6 +150,43 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `kj/diff.rs` cite it. Fold what they need into `docs/storage.md` when the
   text-by-read change lands, and fix the citations.
 
+- **A failed marker clear after a successful save is reported as a failed
+  write.** `settle_clean` returns the error, and `mount_backend` and the file
+  tools then call `roll_back_failed_write`, which restores the old text in
+  the buffer while disk holds the new text. A restart recovers the old text
+  as a swap. A post-write failure needs its own `FlushError` variant so
+  callers keep the buffer.
+
+- **Discard and rollback drop the file document before clearing its marker.**
+  If the clear fails or the process dies in between, the next start reads
+  disk, the marker stays, and the start after that reports a swap of text
+  that was already discarded (`discard_swap`, `roll_back_failed_write` with
+  no prior buffer).
+
+- **`buffers.db` follow-ups.** A row write that fails blocks the save even
+  though the document and marker hold the edit; the error should say the
+  edit is safe. `record_buffer_row` clones and hashes the whole text on every
+  dirty vi key batch. `editor_close` skips `settle_if_disk_matches` when the
+  quit returns that error. `owner` is never written and `base_hash` is never
+  compared with disk. `docs/storage.md` still describes `file_buffer_ops`.
+  No test kills a process between the steps of an edit or a save.
+
+- **Before a `summarizer` slot is bound on a shared host.** The gloss task
+  runs in the worker pool, where a panicking task stops admission for every
+  thread; `update_summary` panics on a poisoned document.
+  `spawn_user_prompt_gloss` runs before the turn's `catch_unwind`. A model
+  gloss containing a gate stamp's marks is taken for the stamp and replaced
+  by the next verdict. Gloss rows count in `kj context info` totals and
+  `kj context turns`.
+
+- **The server, ACP, app and MCP binaries panic at start when the OTLP
+  exporter cannot be built** (`kaijutsu_telemetry::otel_layer`). The TUI
+  degrades to local logging through `try_otel_layer`; the others should.
+
+- **`a_picker_placement_verb_authors_no_blocks` (TUI `terminal_fit`) fails
+  intermittently** on a loaded host; seen twice on 2026-12-21 on different
+  commits.
+
 - **Three tests failed once each under a loaded host on 2026-12-21 and
   passed on rerun:** `rpc_integration::test_execute_returns_immediately`
   (a 500 ms bound), `chomosuke_score_wire::score_observer_publishes_once_for_new_music_on_two_tracks`,
