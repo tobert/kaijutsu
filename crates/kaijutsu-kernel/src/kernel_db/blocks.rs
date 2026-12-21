@@ -153,9 +153,12 @@ fn flatten<'a>(snapshot: &'a BlockSnapshot, order_key: &str, deleted_at: Option<
     reference(&mut block, id, "parent_id", parent_id)?;
     reference(&mut block, id, "tool_call_id", tool_call_id)?;
     reference(&mut block, id, "edge_block", edge_block)?;
+    // A pure value, never ordered or summed: a journal may hold a `u64` above
+    // `i64::MAX`, so its bits are stored as the signed integer and read back
+    // as `u64`.
     block.push(match edge_shown {
         None => Value::Null,
-        Some(shown) => Value::Integer(int(id, "edge_shown", *shown)?),
+        Some(shown) => Value::Integer(*shown as i64),
     });
     block.push(Value::Text(role.as_str().to_string()));
     block.push(Value::Text(kind.as_str().to_string()));
@@ -460,6 +463,12 @@ fn set_version(conn: &Connection, document: &ContextId, version: u64) -> KernelD
     if changed == 1 { Ok(()) } else { Err(KernelDbError::NotFound(format!("document {document} has no row to hold its version"))) }
 }
 
+/// Count another sighting of a recorded divergence. Parameters: document,
+/// principal, seq, field, now, detail.
+pub(crate) const DIVERGENCE_SEEN_SQL: &str =
+    "UPDATE block_row_divergences SET last_seen_at = ?5, seen_count = seen_count + 1, detail = ?6
+     WHERE document_id = ?1 AND principal_id IS ?2 AND seq IS ?3 AND field = ?4";
+
 impl KernelDb {
     /// Apply one journaled mutation to the document's block rows and set the
     /// document's version, inside the caller's transaction. `doc` and
@@ -500,8 +509,7 @@ impl KernelDb {
         let now = kaijutsu_types::now_millis() as i64;
         let document = blob(divergence.document.as_bytes());
         let seen = self.conn.execute(
-            "UPDATE block_row_divergences SET last_seen_at = ?5, seen_count = seen_count + 1, detail = ?6
-             WHERE document_id = ?1 AND principal_id IS ?2 AND seq IS ?3 AND field = ?4",
+            DIVERGENCE_SEEN_SQL,
             rusqlite::params![document, principal, seq, divergence.field, now, divergence.detail],
         )?;
         if seen == 0 {
@@ -555,6 +563,19 @@ impl KernelDb {
         self.in_transaction(|db| db.write_document_rows(document_id, doc, version))
     }
 
+    /// Whether this connection can keep block rows: it can write, and the
+    /// database has the row tables and `documents.rows_written`. A read-only
+    /// open for an offline tool, or a database no server has migrated yet,
+    /// has nothing to reconcile.
+    pub(crate) fn block_rows_available(&self) -> KernelDbResult<bool> {
+        if self.conn.is_readonly("main")? {
+            return Ok(false);
+        }
+        Ok(Self::has_table(&self.conn, "blocks")?
+            && Self::has_table(&self.conn, "block_row_divergences")?
+            && Self::has_column(&self.conn, "documents", "rows_written")?)
+    }
+
     /// Whether the document's rows have been written: `documents.rows_written`.
     /// A document with no blocks has been written once it is marked.
     pub(crate) fn document_has_block_rows(&self, document_id: ContextId) -> KernelDbResult<bool> {
@@ -570,7 +591,13 @@ impl KernelDb {
     /// is an error naming the block.
     pub(crate) fn read_block_rows(&self, document_id: ContextId) -> KernelDbResult<BlockRows> {
         let doc_param = blob_param(document_id.as_bytes());
-        let version: i64 = self.conn.query_row("SELECT version FROM documents WHERE document_id = ?1", [doc_param], |row| row.get(0))?;
+        let version: i64 = self.conn
+            .query_row("SELECT version FROM documents WHERE document_id = ?1", [doc_param], |row| row.get(0))
+            .map_err(|e| match e {
+                rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) =>
+                    KernelDbError::Corrupt(format!("document {document_id}: version cannot be read: {e}")),
+                other => other.into(),
+            })?;
         let version = u64::try_from(version).map_err(|_| KernelDbError::Corrupt(format!("document {document_id}: negative version")))?;
 
         let mut chunks: HashMap<(PrincipalId, u64), String> = HashMap::new();
@@ -581,9 +608,11 @@ impl KernelDb {
             )?;
             let mut rows = stmt.query([doc_param])?;
             while let Some(row) = rows.next()? {
-                let principal = read_principal_id(row, 0)?;
-                let seq = row.get::<_, i64>(1)? as u64;
-                chunks.entry((principal, seq)).or_default().push_str(&row.get::<_, String>(2)?);
+                let (principal, seq, body) = (|| -> rusqlite::Result<_> {
+                    Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64, row.get::<_, String>(2)?))
+                })()
+                .map_err(|e| KernelDbError::Corrupt(format!("document {document_id}: a block_chunks row cannot be read: {e}")))?;
+                chunks.entry((principal, seq)).or_default().push_str(&body);
             }
         }
 
@@ -601,13 +630,18 @@ impl KernelDb {
         let mut lanes: BTreeMap<PrincipalId, u64> = BTreeMap::new();
         let mut rows = stmt.query([doc_param])?;
         while let Some(row) = rows.next()? {
-            let principal = read_principal_id(row, 0)?;
-            let seq = row.get::<_, i64>(1)? as u64;
+            let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
+                .map_err(|e| KernelDbError::Corrupt(format!("document {document_id}: a blocks row has no readable key: {e}")))?;
             let id = BlockId::new(document_id, principal, seq);
             let lane = lanes.entry(principal).or_insert(0);
             *lane = (*lane).max(seq + 1);
             let content = chunks.remove(&(principal, seq)).unwrap_or_default();
-            let (snapshot, deleted) = snapshot_from_row(row, id, content)?;
+            // A column of the wrong type or a malformed id is a fault in this
+            // row, not in the connection.
+            let (snapshot, deleted) = snapshot_from_row(row, id, content).map_err(|e| match e {
+                KernelDbError::Db(e) => corrupt(&id, format_args!("a row column cannot be read: {e}")),
+                other => other,
+            })?;
             if deleted {
                 tombstones.push(id);
             } else {

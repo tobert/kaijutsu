@@ -524,6 +524,8 @@ CREATE TABLE IF NOT EXISTS block_row_divergences (
 );
 CREATE INDEX IF NOT EXISTS idx_block_row_divergences_detected
     ON block_row_divergences(detected_at);
+CREATE INDEX IF NOT EXISTS idx_block_row_divergences_block
+    ON block_row_divergences(document_id, principal_id, seq, field);
 
 -- `input_oplog` and `input_doc_snapshots` (the old input-document tables)
 -- are abandoned, not dropped, as of 2026-08-16: the compose scratchpad moved

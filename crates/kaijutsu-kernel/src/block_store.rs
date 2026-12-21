@@ -157,20 +157,6 @@ const COMPACTION_BYTE_THRESHOLD: u64 = 1_048_576; // 1 MiB
 /// WAL, and the readers measure idle age in minutes.
 const ACTIVITY_STAMP_INTERVAL_MS: i64 = 1_000;
 
-/// Environment variable that turns off the load-time comparison of block rows
-/// with the replayed journal (`0`, `off`, `false` or `no`). Rows are still
-/// written and backfilled; only the comparison is skipped.
-pub const BLOCK_ROW_CHECK_ENV: &str = "KAIJUTSU_BLOCK_ROW_CHECK";
-
-/// Whether the comparison runs for this value of [`BLOCK_ROW_CHECK_ENV`]. On
-/// unless the value is one of the off words, so a typo cannot disable it.
-fn block_row_check_enabled(setting: Option<&str>) -> bool {
-    !matches!(
-        setting.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
 /// Entry for a document in the store.
 pub struct DocumentEntry {
     /// Per-block store (each block owns its content as a plain `String`).
@@ -309,6 +295,10 @@ pub struct BlockStore {
     before_publish: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_compose_selection: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test only: journal ops without writing block rows, as a binary from
+    /// before block rows does.
+    #[cfg(test)]
+    skip_block_rows: std::sync::atomic::AtomicBool,
 }
 
 /// Name the block each inserted event follows.
@@ -354,6 +344,8 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -377,6 +369,8 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -404,6 +398,8 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -432,6 +428,8 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -768,7 +766,7 @@ impl BlockStore {
                         created_by: principal_id,
                     };
                     let mut db_guard = db.lock();
-                    let rows_wanted = kind != DocKind::File;
+                    let rows_wanted = kind != DocKind::File && self.block_rows_wanted();
                     match db_guard.insert_document_with_op_then(&row, FIRST_SEQ, &payload_bytes, |db| {
                         if rows_wanted { db.apply_block_rows(context_id, &payload, &entry.doc, version) } else { Ok(()) }
                     }) {
@@ -1228,7 +1226,7 @@ impl BlockStore {
         };
         db.in_transaction(|db| {
             db.append_op(context_id, seq as i64, &payload_bytes)?;
-            if entry.kind != DocKind::File {
+            if entry.kind != DocKind::File && self.block_rows_wanted() {
                 db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
             }
             record(db)?;
@@ -3009,6 +3007,16 @@ impl BlockStore {
         principal_id: PrincipalId,
         edge: Option<InputEdge>,
     ) -> BlockStoreResult<(BlockId, String)> {
+        // `shown` is a count of characters or blocks the player had seen; a
+        // value no row can hold is a bad request, refused before any change.
+        if let Some(shown) = edge.and_then(|e| e.shown)
+            && shown > i64::MAX as u64
+        {
+            return Err(BlockStoreError::Validation(format!(
+                "edge shown {shown} exceeds the largest supported value {}",
+                i64::MAX
+            )));
+        }
         let (id, text, content_type) = self.accept(context_id, |entry| {
             let mut events = Vec::new();
             let ordered = entry.doc.blocks_ordered();
@@ -3424,6 +3432,16 @@ impl BlockStore {
     // Persistence
     // =========================================================================
 
+    /// Whether ops write block rows: always, outside tests that stand in for
+    /// a binary from before block rows.
+    fn block_rows_wanted(&self) -> bool {
+        #[cfg(test)]
+        if self.skip_block_rows.load(Ordering::SeqCst) {
+            return false;
+        }
+        true
+    }
+
     /// Bring a loaded document's block rows in line with the document the
     /// journal produced. A document whose rows have not been written is
     /// written out from it, in one transaction; then the rows are read back
@@ -3442,14 +3460,14 @@ impl BlockStore {
         version: u64,
     ) -> BlockStoreResult<()> {
         let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        if !db.block_rows_available().map_err(db_error)? {
+            return Ok(());
+        }
         if !db.document_has_block_rows(context_id).map_err(db_error)? {
             if let Err(e) = db.rebuild_document_rows(context_id, document, version) {
                 tracing::error!(document_id = %context_id, error = %e, "Could not write block rows for a document; it loads from the journal");
                 return Ok(());
             }
-        }
-        if !block_row_check_enabled(std::env::var(BLOCK_ROW_CHECK_ENV).ok().as_deref()) {
-            return Ok(());
         }
         let divergence = match db.read_block_rows(context_id) {
             Ok(rows) => match crate::kernel_db::compare_block_rows(context_id, &rows, document, version) {

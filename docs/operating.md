@@ -143,17 +143,22 @@ At start, each conversation's rows are read back and compared with the
 replayed journal. A context with no rows yet gets them from the replay. A
 difference, or a row that cannot be read, does not stop the start or refuse
 the context. The kernel logs an error naming the context, the first differing
-block and field (lengths only, never text), adds a row to
-`block_row_divergences`, and rebuilds that context's rows from the replay. A
-recorded divergence means the rows were wrong, not the conversation. One that
-recurs after a rebuild is a bug in how the rows are written; keep the row.
+block and field (lengths only, never text), adds or counts a row in
+`block_row_divergences`, and rebuilds that context's rows from the replay.
+The comparison always runs; it cannot be switched off, because rows left stale
+would fail the next change to a block they lack.
+
+A recorded divergence means the rows were wrong, not the conversation. The
+table holds one row per context, block and field, with `seen_count` and
+`last_seen_at`; a count that keeps rising across starts is a rebuild that does
+not converge, which is a bug in how the rows are written.
 
 Run an older binary against the same `kernel.db` and it journals changes
 without writing rows. The next start of the newer binary records each such
 context as a divergence and rebuilds its rows.
 
-`KAIJUTSU_BLOCK_ROW_CHECK=0` (also `off`, `false`, `no`) skips the comparison
-and so records and rebuilds nothing. Rows are still backfilled and written.
+An offline tool that opens `kernel.db` read-only, or a database no server has
+migrated yet, skips this entirely.
 
 ## `/config` and the kernel's state
 
