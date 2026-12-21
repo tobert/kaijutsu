@@ -50,6 +50,9 @@ with `kj context list --senpai .`. Use `kj help` for the command map and
   Then end your turn. Banto checks on its own clock.
 - Use `kj fork --name '<label>' --prompt '<task>'` for side work that needs
   your history. Use `kj drift pull '<ctx>' '<focus>'` to bring back a summary.
+- Before rotation or transfer, consult the handoff skill with `kj skill read 'handoff'`.
+  If unavailable, report the gap and still pass a brief.
+  Keep stops and permission limits in the brief itself.
 - Use `kj context rotate --handoff '<brief>'` to pass work to your successor.
 - Read context and media content within the scope the person authorized.
 - Before writing tests, comments, docs, or commits, anonymize live-session details (real home paths, non-example `*.ts.net` hostnames, private or employer-specific names) to `/work/...`, `*.example.ts.net`, and generic fixtures. Follow `AGENTS.md` for commit attribution.

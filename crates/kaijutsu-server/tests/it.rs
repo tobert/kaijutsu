@@ -49,6 +49,7 @@ mod file_identity_wire;
 mod gate_executes_wire;
 mod gate_scenarios_wire;
 mod genesis_bootstrap;
+mod handoff_advert_wire;
 mod host_exec_policy_wire;
 mod house_rules_wire;
 mod ledger_rpc_wire;
