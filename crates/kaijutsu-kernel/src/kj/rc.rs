@@ -54,8 +54,9 @@ enum RcCommand {
         verb_filter: Option<String>,
     },
     /// Explain the ordered lifecycle scripts for a character or rc directory.
-    /// Read-only static plan: validates discovery, ordering, and statically
-    /// knowable shared delegations without running scripts or showing bodies.
+    /// Read-only, best-effort static plan. No scripts run. Link targets show
+    /// one lexical hop. The create flag counts candidates only. Inspection
+    /// can miss nested sources and cannot predict runtime decisions.
     Plan {
         /// Character name, or rc directory name under /config/rc/
         name: String,
@@ -1731,6 +1732,11 @@ mod tests {
             KjResult::Ok { data: Some(v), .. } => v,
             other => panic!("expected Ok with JSON data, got {other:?}"),
         };
+        for phrase in ["best-effort", "one lexical hop", "candidates", "nested sources"] {
+            assert!(help.message().contains(phrase), "{}", help.message());
+            assert!(res.message().contains(phrase), "{}", res.message());
+            assert!(data["notes"].to_string().contains(phrase));
+        }
         assert_eq!(data["rc_dir"], "gemini");
         assert_eq!(data["session_placement"], "kernel");
         let verbs = data["verbs"].as_array().expect("verbs array");
@@ -1950,6 +1956,9 @@ mod tests {
         let dangling = d.dispatch(&["rc", "plan", "kohai", "create"].map(String::from), &caller).await;
         assert!(matches!(dangling, KjResult::Err(_)), "dangling symlink must fail: {dangling:?}");
 
+        assert!(bad_name.message().contains("not-canonical.kai"));
+        assert_eq!(dangling.message(), "kj rc plan: cannot discover or read scripts in /config/rc/kohai/create");
+
         // Malformed rc.toml fails loudly through rc_toml::session_placement.
         d.kernel()
             .vfs()
@@ -1960,6 +1969,25 @@ mod tests {
         assert!(matches!(bad_toml, KjResult::Err(_)), "malformed rc.toml must fail: {bad_toml:?}");
         assert!(bad_toml.message().contains("rc.toml"));
         assert!(!bad_toml.message().contains("PRIVATE_VALUE"));
+    }
+
+    #[tokio::test]
+    async fn rc_plan_hides_host_paths_in_candidate_and_loader_failures() {
+        use crate::kj::test_helpers::*;
+        use crate::vfs::VfsOps;
+        use std::path::Path;
+
+        let d = test_dispatcher_rc().await;
+        let outside = tempfile::tempdir().unwrap();
+        for (name, tail) in [("candidate", "create"), ("loader", "create/S00-link.kai")] {
+            let path = format!("/config/rc/{name}/{tail}");
+            d.kernel().vfs().symlink(Path::new(&path), outside.path()).await.unwrap();
+            let res = d.dispatch(&["rc", "plan", name, "create", "--dir"].map(String::from), &test_caller()).await;
+            assert!(matches!(res, KjResult::Err(_)));
+            assert!(res.message().contains(&format!("/config/rc/{name}/create")));
+            assert!(!res.message().contains(outside.path().to_str().unwrap()));
+            assert!(!res.message().contains("kj-rc-test-"));
+        }
     }
 
     #[tokio::test]

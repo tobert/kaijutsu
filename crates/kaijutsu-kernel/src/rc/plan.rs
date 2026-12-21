@@ -36,6 +36,13 @@ use super::{
 /// Upper bound on transitive static `source` inspection under `/config/rc/`.
 const MAX_SOURCE_DEPTH: usize = 4;
 
+const PLAN_NOTES: &[&str] = &[
+    "Static, best-effort plan only; runtime conditions, early exits, skips and dynamic targets are not evaluated.",
+    "Link targets show one lexical hop, not the final filesystem destination.",
+    "has_create_scripts reports .kai candidates only, not whether creation will succeed.",
+    "Inspection can miss nested sources; it follows at most four levels and examines 256 references per plan.",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetKind {
     Character { name: String, retired: bool },
@@ -153,7 +160,8 @@ pub(crate) async fn build_plan(
         .map_err(|_| format!("cannot read or validate {}/{rc_dir}/rc.toml", paths::RC_ROOT))?;
     // Charge every edge across all verbs, including repeated and diamond includes.
     let mut remaining = 256usize;
-    let has_create_scripts = create_bucket_has_candidates(dispatcher, &rc_dir).await?;
+    let has_create_scripts = create_bucket_has_candidates(dispatcher, &rc_dir).await
+        .map_err(|_| format!("cannot list create candidates in {}/{rc_dir}/create", paths::RC_ROOT))?;
 
     let verbs_to_check: Vec<&str> = match verb {
         Some(v) => vec![v],
@@ -162,7 +170,18 @@ pub(crate) async fn build_plan(
 
     let mut verbs = Vec::new();
     for v in verbs_to_check {
-        let loaded = load_scripts(dispatcher.kernel().vfs(), &rc_dir, v).await?;
+        let dir = paths::rc_dir(&rc_dir, v);
+        let loaded = load_scripts(dispatcher.kernel().vfs(), &rc_dir, v).await.map_err(|err| {
+            // Only the loader's filename diagnostic starts with the virtual directory.
+            // Backend errors can include canonical host paths; fail closed on new formats.
+            if let Some(entry) = err.strip_prefix(&format!("rc lifecycle: {dir}/"))
+                && let Some((name, _)) = entry.split_once(" is not a valid rc script name;")
+                && !name.contains('/') && !name.chars().any(char::is_control)
+            {
+                return format!("{dir}/{name} is not a valid rc script name; expected SXX-name.kai");
+            }
+            format!("cannot discover or read scripts in {dir}")
+        })?;
         if verb.is_none() && loaded.is_empty() {
             continue;
         }
@@ -173,7 +192,7 @@ pub(crate) async fn build_plan(
         }
         verbs.push(PlannedVerb {
             verb: v.to_string(),
-            dir: paths::rc_dir(&rc_dir, v),
+            dir,
             scripts,
         });
     }
@@ -201,7 +220,7 @@ async fn resolve_target(
         let maybe_char = {
             let db = dispatcher.kernel_db().lock();
             db.get_character_by_name(name)
-                .map_err(|e| format!("could not look up character '{name}': {e}"))?
+                .map_err(|_| format!("could not look up character '{name}'"))?
         };
         if let Some(sheet) = maybe_char {
             let rc_dir = performer_rc_dir(&sheet)?;
@@ -215,8 +234,8 @@ async fn resolve_target(
             let exists = vfs
                 .getattr(Path::new(&dir_path))
                 .await
-                .map(|a| a.is_dir())
-                .unwrap_or(false);
+                .map_err(|_| format!("cannot inspect rc directory {dir_path}"))?
+                .is_dir();
             if !exists {
                 return Err(format!(
                     "character '{}' points to rc directory '{rc_dir}', which does not exist at {dir_path}",
@@ -239,7 +258,8 @@ async fn resolve_target(
         ));
     }
 
-    let known = known_rc_dirs(vfs).await?;
+    let known = known_rc_dirs(vfs).await
+        .map_err(|_| format!("cannot list rc directories at {}", paths::RC_ROOT))?;
     if !known.iter().any(|d| d == name) {
         let known_list = if known.is_empty() {
             "(none)".to_string()
@@ -643,13 +663,8 @@ impl RcPlan {
             SessionPlacement::Client => "client (rc.toml)",
         };
         lines.push(format!("session placement: {placement}"));
-        if !self.has_create_scripts {
-            lines.push("warning: no create scripts (new contexts cannot be created for this rc dir)".to_string());
-        }
-        lines.push(
-            "note: static plan only; runtime conditions, early exits, skips, and dynamic sources are not evaluated"
-                .to_string(),
-        );
+        lines.push(format!("has_create_scripts: {}", self.has_create_scripts));
+        lines.extend(PLAN_NOTES.iter().map(|note| format!("note: {note}")));
 
         if self.verbs.is_empty() {
             lines.push(String::new());
@@ -787,6 +802,7 @@ impl RcPlan {
             "rc_root": self.rc_root,
             "session_placement": session_placement,
             "has_create_scripts": self.has_create_scripts,
+            "notes": PLAN_NOTES,
             "verb_filter": self.verb_filter,
             "verbs": verbs,
         })
