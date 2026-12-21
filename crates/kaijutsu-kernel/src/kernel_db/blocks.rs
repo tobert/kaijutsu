@@ -26,8 +26,42 @@ pub(crate) struct BlockRows {
     pub live: Vec<BlockSnapshot>,
     /// Tombstoned ids, in id order.
     pub tombstones: Vec<BlockId>,
+    /// Tombstones whose row keeps what a deleted block must not: characters,
+    /// chunks or a payload row.
+    pub tombstone_faults: BTreeMap<BlockId, String>,
     /// Each principal's next seq: one past its highest row, live or deleted.
     pub lanes: BTreeMap<PrincipalId, u64>,
+}
+
+/// Why a document's rows could not be read back.
+#[derive(Debug)]
+pub(crate) enum ReadRowsError {
+    /// The rows cannot be read as blocks, or their tables cannot be queried:
+    /// a fault in this document's rows, with the block when its key was read.
+    Unreadable { block: Option<BlockId>, detail: String },
+    /// Anything else: the database itself.
+    Db(KernelDbError),
+}
+
+impl From<KernelDbError> for ReadRowsError {
+    fn from(e: KernelDbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl From<rusqlite::Error> for ReadRowsError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Db(e.into())
+    }
+}
+
+impl std::fmt::Display for ReadRowsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable { detail, .. } => f.write_str(detail),
+            Self::Db(e) => e.fmt(f),
+        }
+    }
 }
 
 impl BlockRows {
@@ -110,14 +144,18 @@ fn json<T: serde::Serialize>(id: &BlockId, field: &str, value: &Option<T>) -> Ke
     }
 }
 
-/// A block reference as three values: context, principal, seq.
-fn reference(values: &mut Vec<Value>, id: &BlockId, field: &str, target: &Option<BlockId>) -> KernelDbResult<()> {
+/// A block reference as three values: context, principal, seq. `wrapping`
+/// stores a `seq` above `i64::MAX` as its signed bits instead of refusing it:
+/// an input edge names whatever block the client says it showed, and a journal
+/// written before edges were checked may hold one that no block has. The other
+/// references name blocks the document holds, whose `seq` the kernel minted.
+fn reference(values: &mut Vec<Value>, id: &BlockId, field: &str, target: &Option<BlockId>, wrapping: bool) -> KernelDbResult<()> {
     match target {
         None => values.extend([Value::Null, Value::Null, Value::Null]),
         Some(target) => values.extend([
             blob(target.context_id.as_bytes()),
             blob(target.principal_id.as_bytes()),
-            Value::Integer(int(id, field, target.seq)?),
+            Value::Integer(if wrapping { target.seq as i64 } else { int(id, field, target.seq)? }),
         ]),
     }
     Ok(())
@@ -150,9 +188,9 @@ fn flatten<'a>(snapshot: &'a BlockSnapshot, order_key: &str, deleted_at: Option<
     block.push(Value::Text(order_key.to_string()));
     block.push(tick.map_or(Value::Null, |t| Value::Integer(t.get())));
     block.push(track.as_ref().map_or(Value::Null, |t| Value::Text(t.as_str().to_string())));
-    reference(&mut block, id, "parent_id", parent_id)?;
-    reference(&mut block, id, "tool_call_id", tool_call_id)?;
-    reference(&mut block, id, "edge_block", edge_block)?;
+    reference(&mut block, id, "parent_id", parent_id, false)?;
+    reference(&mut block, id, "tool_call_id", tool_call_id, false)?;
+    reference(&mut block, id, "edge_block", edge_block, true)?;
     // A pure value, never ordered or summed: a journal may hold a `u64` above
     // `i64::MAX`, so its bits are stored as the signed integer and read back
     // as `u64`.
@@ -348,7 +386,7 @@ fn apply_payload(conn: &Connection, document: &ContextId, payload: &SyncPayload,
         let [d, p, s] = key(&header.id, document)?;
         let mut params = vec![d, p, s];
         let mut parent = Vec::new();
-        reference(&mut parent, &header.id, "parent_id", &header.parent_id)?;
+        reference(&mut parent, &header.id, "parent_id", &header.parent_id, false)?;
         params.extend(parent);
         params.extend([
             Value::Text(header.role.as_str().to_string()),
@@ -476,6 +514,9 @@ impl KernelDb {
     pub(crate) fn apply_block_rows(
         &self, document_id: ContextId, payload: &SyncPayload, doc: &BlockDocument, version: u64,
     ) -> KernelDbResult<()> {
+        if !self.block_rows_available()? {
+            return Ok(());
+        }
         apply_payload(&self.conn, &document_id, payload, doc)?;
         set_version(&self.conn, &document_id, version)
     }
@@ -485,6 +526,9 @@ impl KernelDb {
     pub(crate) fn write_document_rows(
         &self, document_id: ContextId, doc: &BlockDocument, version: u64,
     ) -> KernelDbResult<()> {
+        if !self.block_rows_available()? {
+            return Ok(());
+        }
         self.clear_document_rows(document_id)?;
         for snapshot in doc.blocks_ordered() {
             let order_key = snapshot.order_key.clone().ok_or_else(|| corrupt(&snapshot.id, "a document block has no order key"))?;
@@ -563,17 +607,47 @@ impl KernelDb {
         self.in_transaction(|db| db.write_document_rows(document_id, doc, version))
     }
 
-    /// Whether this connection can keep block rows: it can write, and the
-    /// database has the row tables and `documents.rows_written`. A read-only
-    /// open for an offline tool, or a database no server has migrated yet,
-    /// has nothing to reconcile.
+    /// Whether this connection keeps block rows: it can write, and the
+    /// database has every row table and column. A read-only open for an
+    /// offline tool, or a database no server has migrated yet, has nothing to
+    /// reconcile. Answered once per open. A read-write connection that finds
+    /// the rows unavailable logs it once: a migrated database always has them.
     pub(crate) fn block_rows_available(&self) -> KernelDbResult<bool> {
-        if self.conn.is_readonly("main")? {
-            return Ok(false);
+        if let Some(known) = self.block_rows_ok.get() {
+            return Ok(*known);
         }
-        Ok(Self::has_table(&self.conn, "blocks")?
-            && Self::has_table(&self.conn, "block_row_divergences")?
-            && Self::has_column(&self.conn, "documents", "rows_written")?)
+        let readonly = self.conn.is_readonly("main")?;
+        let missing = if readonly { None } else { self.missing_block_row_shape()? };
+        let available = !readonly && missing.is_none();
+        if self.block_rows_ok.set(available).is_ok()
+            && let Some(missing) = missing
+        {
+            tracing::error!(missing = %missing, "Block rows are unavailable on a read-write database; changes are journaled without rows");
+        }
+        Ok(available)
+    }
+
+    /// The first table or column the block rows need that the database lacks.
+    fn missing_block_row_shape(&self) -> KernelDbResult<Option<String>> {
+        let key = ["document_id", "principal_id", "seq"];
+        let needs: [(&str, Vec<&str>); 5] = [
+            ("documents", vec!["version", "rows_written"]),
+            ("blocks", key.iter().copied().chain(BLOCK_COLUMNS).collect()),
+            ("block_chunks", key.iter().copied().chain(["chunk_no", "body"]).collect()),
+            ("block_payloads", key.iter().copied().chain(PAYLOAD_COLUMNS).collect()),
+            ("block_row_divergences", vec!["document_id", "principal_id", "seq", "field", "detail", "last_seen_at", "seen_count"]),
+        ];
+        for (table, columns) in needs {
+            if !Self::has_table(&self.conn, table)? {
+                return Ok(Some(format!("table {table}")));
+            }
+            for column in columns {
+                if !Self::has_column(&self.conn, table, column)? {
+                    return Ok(Some(format!("column {table}.{column}")));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the document's rows have been written: `documents.rows_written`.
@@ -587,31 +661,36 @@ impl KernelDb {
     }
 
     /// Read a document's rows back into memory. A row that cannot be read as
-    /// the block it claims to be, or whose `char_len` is not its text's length,
-    /// is an error naming the block.
-    pub(crate) fn read_block_rows(&self, document_id: ContextId) -> KernelDbResult<BlockRows> {
+    /// the block it claims to be is [`ReadRowsError::Unreadable`], naming the
+    /// block when its key could be read; so is a row table that cannot be
+    /// queried. A tombstone that is not empty is kept in
+    /// [`BlockRows::tombstone_faults`] for the comparison to report.
+    pub(crate) fn read_block_rows(&self, document_id: ContextId) -> Result<BlockRows, ReadRowsError> {
         let doc_param = blob_param(document_id.as_bytes());
+        let unreadable = |block: Option<BlockId>, what: &str, e: &dyn std::fmt::Display| ReadRowsError::Unreadable {
+            block, detail: format!("document {document_id}: {what}: {e}"),
+        };
         let version: i64 = self.conn
             .query_row("SELECT version FROM documents WHERE document_id = ?1", [doc_param], |row| row.get(0))
             .map_err(|e| match e {
                 rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) =>
-                    KernelDbError::Corrupt(format!("document {document_id}: version cannot be read: {e}")),
-                other => other.into(),
+                    unreadable(None, "version cannot be read", &e),
+                other => ReadRowsError::Db(other.into()),
             })?;
-        let version = u64::try_from(version).map_err(|_| KernelDbError::Corrupt(format!("document {document_id}: negative version")))?;
+        let version = u64::try_from(version).map_err(|_| unreadable(None, "negative version", &version))?;
 
         let mut chunks: HashMap<(PrincipalId, u64), String> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT principal_id, seq, body FROM block_chunks WHERE document_id = ?1
                  ORDER BY principal_id, seq, chunk_no",
-            )?;
-            let mut rows = stmt.query([doc_param])?;
-            while let Some(row) = rows.next()? {
-                let (principal, seq, body) = (|| -> rusqlite::Result<_> {
-                    Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64, row.get::<_, String>(2)?))
-                })()
-                .map_err(|e| KernelDbError::Corrupt(format!("document {document_id}: a block_chunks row cannot be read: {e}")))?;
+            ).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
+            let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
+            while let Some(row) = rows.next().map_err(|e| unreadable(None, "block_chunks cannot be read", &e))? {
+                let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
+                    .map_err(|e| unreadable(None, "a block_chunks row has no readable key", &e))?;
+                let body: String = row.get(2)
+                    .map_err(|e| unreadable(Some(BlockId::new(document_id, principal, seq)), "a chunk cannot be read", &e))?;
                 chunks.entry((principal, seq)).or_default().push_str(&body);
             }
         }
@@ -619,40 +698,47 @@ impl KernelDb {
         let columns = BLOCK_COLUMNS.iter().map(|c| format!("b.{c}")).collect::<Vec<_>>().join(", ");
         let payload_columns = PAYLOAD_COLUMNS.iter().map(|c| format!("p.{c}")).collect::<Vec<_>>().join(", ");
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT b.principal_id, b.seq, {columns}, {payload_columns}
+            "SELECT b.principal_id, b.seq, {columns}, {payload_columns}, p.document_id IS NOT NULL
              FROM blocks b LEFT JOIN block_payloads p
                ON p.document_id = b.document_id AND p.principal_id = b.principal_id AND p.seq = b.seq
              WHERE b.document_id = ?1
              ORDER BY b.deleted_at IS NOT NULL, b.order_key, b.principal_id, b.seq",
-        ))?;
+        )).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
         let mut live = Vec::new();
         let mut tombstones = Vec::new();
+        let mut tombstone_faults = BTreeMap::new();
         let mut lanes: BTreeMap<PrincipalId, u64> = BTreeMap::new();
-        let mut rows = stmt.query([doc_param])?;
-        while let Some(row) = rows.next()? {
+        let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
+        while let Some(row) = rows.next().map_err(|e| unreadable(None, "blocks cannot be read", &e))? {
             let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
-                .map_err(|e| KernelDbError::Corrupt(format!("document {document_id}: a blocks row has no readable key: {e}")))?;
+                .map_err(|e| unreadable(None, "a blocks row has no readable key", &e))?;
             let id = BlockId::new(document_id, principal, seq);
             let lane = lanes.entry(principal).or_insert(0);
             *lane = (*lane).max(seq + 1);
             let content = chunks.remove(&(principal, seq)).unwrap_or_default();
             // A column of the wrong type or a malformed id is a fault in this
             // row, not in the connection.
-            let (snapshot, deleted) = snapshot_from_row(row, id, content).map_err(|e| match e {
-                KernelDbError::Db(e) => corrupt(&id, format_args!("a row column cannot be read: {e}")),
-                other => other,
+            let (snapshot, tombstone) = snapshot_from_row(row, id, content).map_err(|e| match e {
+                KernelDbError::Db(e) => unreadable(Some(id), "a row column cannot be read", &e),
+                KernelDbError::Corrupt(what) => ReadRowsError::Unreadable { block: Some(id), detail: what },
+                other => ReadRowsError::Db(other),
             })?;
-            if deleted {
-                tombstones.push(id);
-            } else {
-                live.push(snapshot);
+            match tombstone {
+                Some(fault) => {
+                    tombstones.push(id);
+                    if let Some(fault) = fault {
+                        tombstone_faults.insert(id, fault);
+                    }
+                }
+                None => live.push(snapshot),
             }
         }
         if let Some(((principal, seq), _)) = chunks.into_iter().next() {
-            return Err(corrupt(&BlockId::new(document_id, principal, seq), "has chunks but no block row"));
+            let id = BlockId::new(document_id, principal, seq);
+            return Err(unreadable(Some(id), "has chunks but no block row", &"orphan chunks"));
         }
         tombstones.sort();
-        Ok(BlockRows { version, live, tombstones, lanes })
+        Ok(BlockRows { version, live, tombstones, tombstone_faults, lanes })
     }
 }
 
@@ -660,7 +746,7 @@ fn parse<T>(id: &BlockId, field: &str, value: &str, parsed: Option<T>) -> Kernel
     parsed.ok_or_else(|| corrupt(id, format_args!("unknown {field} '{value}'")))
 }
 
-fn read_reference(row: &rusqlite::Row<'_>, at: usize, id: &BlockId, field: &str) -> KernelDbResult<Option<BlockId>> {
+fn read_reference(row: &rusqlite::Row<'_>, at: usize, id: &BlockId, field: &str, wrapping: bool) -> KernelDbResult<Option<BlockId>> {
     let context: Option<Vec<u8>> = row.get(at)?;
     let principal: Option<Vec<u8>> = row.get(at + 1)?;
     let seq: Option<i64> = row.get(at + 2)?;
@@ -669,7 +755,7 @@ fn read_reference(row: &rusqlite::Row<'_>, at: usize, id: &BlockId, field: &str)
         (Some(context), Some(principal), Some(seq)) => {
             let context = ContextId::try_from_slice(&context).ok_or_else(|| corrupt(id, format_args!("{field} context is not an id")))?;
             let principal = PrincipalId::try_from_slice(&principal).ok_or_else(|| corrupt(id, format_args!("{field} principal is not an id")))?;
-            let seq = u64::try_from(seq).map_err(|_| corrupt(id, format_args!("{field} seq is negative")))?;
+            let seq = if wrapping { seq as u64 } else { u64::try_from(seq).map_err(|_| corrupt(id, format_args!("{field} seq is negative")))? };
             Ok(Some(BlockId::new(context, principal, seq)))
         }
         _ => Err(corrupt(id, format_args!("{field} is partly set"))),
@@ -683,8 +769,10 @@ fn read_json<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>, at: usize,
 }
 
 /// Read one joined row (key columns, then [`BLOCK_COLUMNS`], then
-/// [`PAYLOAD_COLUMNS`]) as a snapshot, and whether the row is a tombstone.
-fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> KernelDbResult<(BlockSnapshot, bool)> {
+/// [`PAYLOAD_COLUMNS`], then whether a payload row exists) as a snapshot.
+/// The second value is `None` for a live block; for a tombstone it holds what
+/// the row keeps that a deleted block must not, if anything.
+fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> KernelDbResult<(BlockSnapshot, Option<Option<String>>)> {
     // Column positions: 0 principal, 1 seq, then BLOCK_COLUMNS from 2.
     let b = |name: &str| 2 + BLOCK_COLUMNS.iter().position(|c| *c == name).expect("a block column");
     let p = |name: &str| 2 + BLOCK_COLUMNS.len() + PAYLOAD_COLUMNS.iter().position(|c| *c == name).expect("a payload column");
@@ -707,7 +795,16 @@ fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> K
     let deleted_at: Option<i64> = row.get(b("deleted_at"))?;
     let flag = |name: &str| -> KernelDbResult<bool> { Ok(row.get::<_, i64>(b(name))? != 0) };
 
-    if char_len != content.chars().count() as i64 {
+    // A tombstone keeps no text: what it does keep is reported, not read.
+    let tombstone_fault = deleted_at.is_some().then(|| {
+        let has_payload = row.get::<_, bool>(2 + BLOCK_COLUMNS.len() + PAYLOAD_COLUMNS.len()).unwrap_or(true);
+        let mut kept = Vec::new();
+        if char_len != 0 { kept.push(format!("char_len {char_len}")); }
+        if !content.is_empty() { kept.push(format!("{} characters of chunks", content.chars().count())); }
+        if has_payload { kept.push("a payload row".to_string()); }
+        (!kept.is_empty()).then(|| format!("block {}: a tombstone keeps {}", id.to_key(), kept.join(", ")))
+    });
+    if tombstone_fault.is_none() && char_len != content.chars().count() as i64 {
         return Err(corrupt(&id, format_args!("char_len {char_len} but its chunks hold {} characters", content.chars().count())));
     }
 
@@ -722,7 +819,7 @@ fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> K
 
     let snapshot = BlockSnapshot {
         id,
-        parent_id: read_reference(row, b("parent_context"), &id, "parent")?,
+        parent_id: read_reference(row, b("parent_context"), &id, "parent", false)?,
         role: parse(&id, "role", &role, role_parsed)?,
         status: parse(&id, "status", &status, status_parsed)?,
         kind: parse(&id, "kind", &kind, kind_parsed)?,
@@ -736,7 +833,7 @@ fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> K
         tool_name: row.get(b("tool_name"))?,
         tool_input: row.get(p("tool_input"))?,
         tool_use_id: row.get(b("tool_use_id"))?,
-        tool_call_id: read_reference(row, b("tool_call_context"), &id, "tool_call")?,
+        tool_call_id: read_reference(row, b("tool_call_context"), &id, "tool_call", false)?,
         exit_code: exit_code.map(|c| i32::try_from(c).map_err(|_| corrupt(&id, "exit_code out of range"))).transpose()?,
         is_error: flag("is_error")?,
         stderr: row.get(p("stderr"))?,
@@ -768,14 +865,14 @@ fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> K
         },
         edited_since_ingest: flag("edited_since_ingest")?,
         summary: row.get(p("summary"))?,
-        edge_block: read_reference(row, b("edge_context"), &id, "edge")?,
+        edge_block: read_reference(row, b("edge_context"), &id, "edge", true)?,
         edge_shown: edge_shown.map(|s| s as u64),
         model_content: row.get(p("model_content"))?,
         shell_envelope: row.get(p("shell_envelope"))?,
         provider_payload: row.get(p("provider_payload"))?,
         input_source: row.get(b("input_source"))?,
     };
-    Ok((snapshot, deleted_at.is_some()))
+    Ok((snapshot, tombstone_fault))
 }
 
 // ── Comparison ─────────────────────────────────────────────────────────
@@ -924,6 +1021,10 @@ pub(crate) fn compare_block_rows(
     if let Some(id) = tombstones.difference(&row_tombstones).next() {
         return diverged(Some(*id), "tombstone_missing_from_rows",
             format!("block {}: tombstone in the journal replay, not in the rows", id.to_key()));
+    }
+
+    if let Some((id, fault)) = rows.tombstone_faults.iter().next() {
+        return diverged(Some(*id), "tombstone_not_empty", fault.clone());
     }
 
     let lanes = doc.seq_lanes();

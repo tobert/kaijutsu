@@ -410,6 +410,16 @@ fn assert_tamper_recovered(
     tamper: impl Fn(&dyn Fn(BlockId) -> String, ContextId, BlockId, BlockId) -> String,
     field: &str, names_block: Option<usize>, lazy: bool,
 ) {
+    assert_tamper_recovered_after(false, tamper, field, names_block, lazy)
+}
+
+/// [`assert_tamper_recovered`], with the first block deleted before the tamper
+/// when `delete_first`, so its row is a tombstone.
+fn assert_tamper_recovered_after(
+    delete_first: bool,
+    tamper: impl Fn(&dyn Fn(BlockId) -> String, ContextId, BlockId, BlockId) -> String,
+    field: &str, names_block: Option<usize>, lazy: bool,
+) {
     const SECRET: &str = "SECRET-BODY-4242";
     let rig = rig();
     let ctx = rig.conversation();
@@ -419,6 +429,9 @@ fn assert_tamper_recovered(
     let b = rig.store
         .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "second", Status::Done, ContentType::Plain)
         .unwrap();
+    if delete_first {
+        rig.store.delete_block(ctx, &a).unwrap();
+    }
     let journaled = rig.store.block_snapshots(ctx).unwrap();
     let pk = |id: BlockId| format!(
         "document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
@@ -458,13 +471,13 @@ fn assert_tamper_recovered(
 #[test]
 fn a_row_of_the_wrong_type_or_with_a_malformed_id_is_recorded_as_unreadable_and_rebuilt() {
     for lazy in [false, true] {
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 5 WHERE {}", pk(a)), "row_read", None, lazy);
-        assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = X'0102' WHERE {}", pk(b)), "row_read", None, lazy);
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = X'ff00fe' WHERE {}", pk(a)), "row_read", None, lazy);
+        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 5 WHERE {}", pk(a)), "row_read", Some(0), lazy);
+        assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = X'0102' WHERE {}", pk(b)), "row_read", Some(1), lazy);
+        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = X'ff00fe' WHERE {}", pk(a)), "row_read", Some(0), lazy);
         assert_tamper_recovered(
             |pk, _, a, _| format!("PRAGMA foreign_keys = OFF; UPDATE blocks SET principal_id = X'01' WHERE {}; PRAGMA foreign_keys = ON;", pk(a)),
             "row_read", None, lazy);
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET created_at = 'soon' WHERE {}", pk(a)), "row_read", None, lazy);
+        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET created_at = 'soon' WHERE {}", pk(a)), "row_read", Some(0), lazy);
     }
 }
 
@@ -473,11 +486,11 @@ fn a_row_that_differs_from_the_replay_is_recorded_and_rebuilt_and_the_document_l
     assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 'error' WHERE {}", pk(a)), "status", Some(0), false);
     assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(b)), "order_key", Some(1), false);
     assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(a)), "document_order", Some(0), false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(a)), "row_read", None, false);
+    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(a)), "row_read", Some(0), false);
     assert_tamper_recovered(
         |pk, _, a, _| format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat("SECRET-BODY-4242".len()), pk(a)),
         "content", Some(0), false);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamperX' WHERE {}", pk(b)), "row_read", None, true);
+    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamperX' WHERE {}", pk(b)), "row_read", Some(1), true);
     assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(b)), "content", Some(1), true);
     assert_tamper_recovered(|pk, _, a, _| format!("DELETE FROM blocks WHERE {}", pk(a)), "live_block_missing_from_rows", Some(0), false);
     assert_tamper_recovered(
@@ -1078,4 +1091,98 @@ fn a_database_without_block_row_columns_loads_through_a_read_only_open() {
     assert!(store.load_one_from_db(ctx).unwrap());
     assert_eq!(store.block_snapshots(ctx).unwrap().len(), 1);
     store.load_from_db().unwrap();
+}
+
+#[test]
+fn a_tampered_tombstone_is_recorded_and_rebuilt() {
+    let a_chunk = |pk: &dyn Fn(BlockId) -> String, a: BlockId| format!(
+        "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body) SELECT document_id, principal_id, seq, 0, 'x' FROM blocks WHERE {}",
+        pk(a));
+    for lazy in [false, true] {
+        assert_tamper_recovered_after(true, |pk, _, a, _| format!("UPDATE blocks SET char_len = 4 WHERE {}", pk(a)), "tombstone_not_empty", Some(0), lazy);
+        assert_tamper_recovered_after(true, |pk, _, a, _| a_chunk(pk, a), "tombstone_not_empty", Some(0), lazy);
+        assert_tamper_recovered_after(
+            true,
+            |pk, _, a, _| format!(
+                "INSERT INTO block_payloads (document_id, principal_id, seq, summary) SELECT document_id, principal_id, seq, 's' FROM blocks WHERE {}",
+                pk(a)),
+            "tombstone_not_empty", Some(0), lazy);
+    }
+}
+
+#[test]
+fn an_edge_naming_a_block_beyond_sqlite_integers_is_refused_before_anything_changes() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let who = PrincipalId::new();
+    let draft = rig.store.get_or_create_draft(ctx, who).unwrap();
+    rig.store.append_text(ctx, &draft, "question").unwrap();
+    let version = rig.store.get(ctx).unwrap().version();
+
+    let far = BlockId::new(ctx, who, i64::MAX as u64 + 1);
+    let error = rig.store.submit_draft(ctx, who, Some(kaijutsu_types::InputEdge { block: far, shown: None })).unwrap_err();
+    assert!(matches!(error, BlockStoreError::Validation(_)), "{error}");
+    assert!(error.to_string().contains("edge"), "names the field: {error}");
+    assert_eq!(rig.store.get(ctx).unwrap().version(), version, "nothing changed");
+    assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "the document is not poisoned");
+    rig.store.submit_draft(ctx, who, Some(kaijutsu_types::InputEdge { block: BlockId::new(ctx, who, i64::MAX as u64), shown: None })).unwrap();
+}
+
+#[test]
+fn an_edge_block_already_in_a_journal_beyond_sqlite_integers_backfills_rewrites_and_forks() {
+    let rig = rig();
+    let ctx = ContextId::new();
+    rig.db.lock().insert_document(&DocumentRow {
+        document_id: ctx, workspace_id: rig.ws, doc_kind: DocKind::Conversation,
+        language: None, path: None, created_at: 1, created_by: PrincipalId::system(),
+    }).unwrap();
+    let principal = PrincipalId::new();
+    let far = BlockId::new(ctx, principal, u64::MAX);
+    let asked = text_block(ctx, principal, 1, "asked").order_key("V1").tick(Tick::new(1)).edge_block(far).build();
+    journal_raw(&rig, ctx, 1, &SyncPayload::from_new_block(text_block(ctx, principal, 0, "t").order_key("V0").tick(Tick::new(0)).build()));
+    journal_raw(&rig, ctx, 2, &SyncPayload::from_new_block(asked.clone()));
+
+    let store = rig.reopen();
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "backfilled and equal");
+    assert_eq!(rig.rows(ctx).live.iter().find(|b| b.id == asked.id).unwrap().edge_block, Some(far));
+    store.set_summary(ctx, &asked.id, "rewritten".into()).unwrap();
+    rig.assert_rows_equal_memory(&store, ctx);
+    let child = ContextId::new();
+    store.fork_document(ctx, child).unwrap();
+    rig.assert_rows_equal_memory(&rig.reopen(), child);
+}
+
+#[test]
+fn a_database_missing_a_row_table_keeps_journaling_and_loads() {
+    for dropped in ["block_chunks", "block_payloads"] {
+        crate::test_logs::pin_interest();
+        let (logs, _guard) = crate::test_logs::capture_logs();
+        let rig = rig();
+        let ctx = rig.conversation();
+        rig.exec(&format!("DROP TABLE {dropped}"));
+        let block = rig.store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "journaled only", Status::Running, ContentType::Plain)
+            .unwrap();
+        rig.store.append_text(ctx, &block, "!").unwrap();
+        rig.store.set_status(ctx, &block, Status::Done).unwrap();
+        let store = rig.reopen();
+        let logged = logs.text();
+        assert_eq!(logged.matches("Block rows are unavailable").count(), 1, "{dropped}: one error line, not one per mutation: {logged}");
+        assert!(logged.contains(dropped), "{dropped}: names what is missing: {logged}");
+        assert_eq!(store.block_snapshots(ctx).unwrap()[0].content, "journaled only!", "{dropped}");
+        assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "{dropped}: nothing to compare");
+    }
+}
+
+#[test]
+fn a_row_table_that_vanishes_after_the_start_is_an_unreadable_row_not_a_refused_start() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    rig.store.insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
+    let journaled = rig.store.block_snapshots(ctx).unwrap();
+    rig.exec("DROP TABLE block_chunks");
+    let store = rig.reopen();
+    assert_eq!(store.block_snapshots(ctx).unwrap(), journaled);
+    let recorded = rig.db.lock().block_row_divergences(5).unwrap();
+    assert_eq!((recorded.count, recorded.newest[0].field.as_str()), (1, "row_read"));
 }

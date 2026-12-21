@@ -49,7 +49,7 @@ mod editor_recovery;
 mod editor_registers;
 mod watches;
 pub use watches::WatchRow;
-pub(crate) use blocks::{RowDivergence, compare_block_rows};
+pub(crate) use blocks::{ReadRowsError, RowDivergence, compare_block_rows};
 // Reads of recorded divergences have no caller outside tests yet.
 #[allow(unused_imports)]
 pub(crate) use blocks::{APPEND_CHUNK_SQL, DIVERGENCE_SEEN_SQL, BlockRowDivergences, BlockRows, RecordedDivergence};
@@ -524,6 +524,9 @@ pub struct KernelDb {
     /// authority-file change). A broker cache entry is current only while its
     /// recorded count equals this one ([`KernelDb::binding_generation`]).
     binding_generations: std::sync::Mutex<std::collections::HashMap<ContextId, u64>>,
+    /// Whether block rows can be kept on this connection, answered on first
+    /// use ([`KernelDb::block_rows_available`]).
+    block_rows_ok: std::sync::OnceLock<bool>,
     /// Owns the throwaway directory a `temporary()` database was opened
     /// under; `None` for every `open()`. Held only for its `Drop` — removing
     /// the directory (and the `.db` file inside it) once nothing can reach
@@ -586,6 +589,7 @@ impl KernelDb {
             conn,
             authority: None,
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            block_rows_ok: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -607,6 +611,7 @@ impl KernelDb {
             conn,
             authority: None,
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            block_rows_ok: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })

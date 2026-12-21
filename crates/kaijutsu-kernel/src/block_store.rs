@@ -2988,6 +2988,27 @@ impl BlockStore {
         Ok(id)
     }
 
+    /// Refuse an input edge no row can hold, before anything changes: `shown`
+    /// is a count the player had seen and `block.seq` a per-principal counter,
+    /// neither can exceed `i64::MAX`. The kernel does not otherwise check that
+    /// the edge names a block.
+    pub fn check_input_edge(edge: Option<InputEdge>) -> BlockStoreResult<()> {
+        let Some(edge) = edge else { return Ok(()); };
+        if edge.block.seq > i64::MAX as u64 {
+            return Err(BlockStoreError::Validation(format!(
+                "edge block seq {} exceeds the largest supported value {}", edge.block.seq, i64::MAX
+            )));
+        }
+        if let Some(shown) = edge.shown
+            && shown > i64::MAX as u64
+        {
+            return Err(BlockStoreError::Validation(format!(
+                "edge shown {shown} exceeds the largest supported value {}", i64::MAX
+            )));
+        }
+        Ok(())
+    }
+
     /// Promote this principal's draft into a submitted user message, storing
     /// `edge` (the client's edge of context at submit time — see
     /// [`kaijutsu_types::InputEdge`]) on the same block. `None` when the
@@ -3007,16 +3028,7 @@ impl BlockStore {
         principal_id: PrincipalId,
         edge: Option<InputEdge>,
     ) -> BlockStoreResult<(BlockId, String)> {
-        // `shown` is a count of characters or blocks the player had seen; a
-        // value no row can hold is a bad request, refused before any change.
-        if let Some(shown) = edge.and_then(|e| e.shown)
-            && shown > i64::MAX as u64
-        {
-            return Err(BlockStoreError::Validation(format!(
-                "edge shown {shown} exceeds the largest supported value {}",
-                i64::MAX
-            )));
-        }
+        Self::check_input_edge(edge)?;
         let (id, text, content_type) = self.accept(context_id, |entry| {
             let mut events = Vec::new();
             let ordered = entry.doc.blocks_ordered();
@@ -3474,8 +3486,10 @@ impl BlockStore {
                 Ok(()) => return Ok(()),
                 Err(divergence) => divergence,
             },
-            Err(KernelDbError::Corrupt(detail)) => crate::kernel_db::RowDivergence::new(context_id, None, "row_read", detail),
-            Err(other) => return Err(db_error(other)),
+            Err(crate::kernel_db::ReadRowsError::Unreadable { block, detail }) => {
+                crate::kernel_db::RowDivergence::new(context_id, block, "row_read", detail)
+            }
+            Err(crate::kernel_db::ReadRowsError::Db(other)) => return Err(db_error(other)),
         };
         tracing::error!(
             document_id = %context_id,

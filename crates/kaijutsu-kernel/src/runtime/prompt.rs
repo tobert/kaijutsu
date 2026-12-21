@@ -125,6 +125,8 @@ pub async fn submit(
             (block, Some(tool_ctx), None)
         }
         PromptSource::Draft { edge } => {
+            // A refused edge leaves no watch notice behind.
+            crate::block_store::BlockStore::check_input_edge(edge).map_err(|error| format!("submit: {error}"))?;
             // The draft moves after blocks inserted while it was typed, so the
             // notice lands before it.
             deliver_watches(kernel, context)?;

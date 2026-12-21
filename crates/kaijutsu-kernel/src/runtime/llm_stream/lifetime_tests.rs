@@ -1615,6 +1615,28 @@ async fn a_submitted_draft_follows_the_watch_notice() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
+/// A refused edge leaves nothing behind: no watch notice, and the draft as typed.
+#[tokio::test]
+async fn a_draft_submitted_with_an_unstorable_edge_is_refused_before_any_watch_notice() {
+    let (kernel, context, _after, call) = fixture(Some(MockClient::new("ack"))).await;
+    let player = call.inv.principal_id;
+    kernel.blocks().edit_draft(context, player, 0, "typed", 0).unwrap();
+    {
+        let db = kernel.kernel_db().lock();
+        db.add_path_watch(context, "/w/a", "/h/a", player).unwrap();
+        db.record_path_event("/h/a", false, 1, true).unwrap();
+    }
+    let landed = kernel.blocks().non_draft_snapshots(context).unwrap().len();
+    let far = BlockId::new(context, player, i64::MAX as u64 + 1);
+    let error = crate::runtime::prompt::submit(&kernel, context, player, SessionId::new(),
+        crate::runtime::prompt::PromptSource::Draft { edge: Some(kaijutsu_types::InputEdge { block: far, shown: None }) })
+        .await.unwrap_err().to_string();
+    assert!(error.contains("edge"), "{error}");
+    assert_eq!(kernel.blocks().non_draft_snapshots(context).unwrap().len(), landed, "no watch notice landed");
+    assert_eq!(kernel.blocks().draft_block(context, player).unwrap().expect("the draft survives").content, "typed");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
 fn done(stop: &str) -> StreamEvent {
     StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: Some(1), output_tokens: Some(1), extra: None }
 }
