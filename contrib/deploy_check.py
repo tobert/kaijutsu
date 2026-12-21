@@ -175,9 +175,13 @@ def migrated_schemas(stage, data, root, expected, *, isolate=None):
 def database_pin(data, backup=False):
     # The WAL carries committed changes. SQLite can regenerate the shared index.
     files = {}
-    for name in ('kernel.db', 'auth.db'):
+    # buffers.db sits beside kernel.db and holds unsaved file text. A kernel
+    # from before it existed has none, so it is pinned only where it exists.
+    for name in ('kernel.db', 'buffers.db', 'auth.db'):
         root = data if backup or name == 'auth.db' else data / 'kernel'
         path = root / name
+        if name == 'buffers.db' and not os.path.lexists(path):
+            continue
         require(path.is_file() and not path.is_symlink(), f'missing database or link at {path}')
         files[name] = digest(path)
         for suffix in ('-wal', '-journal'):
@@ -198,7 +202,7 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
         require(image is None, 'stop the service before checking a restore')
         require(os.access(installed, os.X_OK) and digest(installed) == record['previous'], 'installed executable mismatch')
         require(database_pin(data) == backup_pin, 'restored database or sidecar mismatch')
-        for shm in (data / 'kernel/kernel.db-shm', data / 'auth.db-shm'):
+        for shm in (data / 'kernel/kernel.db-shm', data / 'kernel/buffers.db-shm', data / 'auth.db-shm'):
             require(not os.path.lexists(shm), f'unexpected shared index {shm}')
         require(running_image() is None, 'service restarted during restore check')
         return

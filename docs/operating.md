@@ -30,6 +30,14 @@ the candidate. Run `kaijutsu-server rc reseed` while stopped and review
 local differences. After starting, verify the executable, console identity,
 databases, work and hold from outside the kernel before resuming.
 
+The kernel keeps the unsaved text of edited files in `buffers.db`, beside
+`kernel.db`. It is the second copy of an unsaved edit while the file's
+document stays the first, so back it up and restore it together with
+`kernel.db` and its sidecars, and never restore one without the other. A
+kernel started from an older backup records any row that disagrees with the
+document it recovers in `file_buffer_divergences` and logs an error naming
+the path. The deploy check pins `buffers.db` when it exists.
+
 ### Ownership of a maintenance hold
 
 `kj system quiesce` stops new turns. The performer that took the hold can

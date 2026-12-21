@@ -1332,6 +1332,27 @@ mod tests {
         assert_eq!(backend.read(file, None).await.unwrap(), b"three\n");
     }
 
+    /// A shell write onto a dirty buffer records its text in `buffers.db`; when
+    /// its flush fails and the write is rolled back, the row goes back to the
+    /// unsaved text it held before.
+    #[tokio::test]
+    async fn a_rolled_back_write_restores_the_unsaved_text_in_buffers_db() {
+        let (backend, cache, _db, faults) = faulty_mount_backend().await;
+        let file = Path::new("/tmp/unsaved.txt");
+        backend.write(file, b"disk\n", WriteMode::Overwrite).await.unwrap();
+        cache.create_or_replace("/tmp/unsaved.txt", "unsaved\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/tmp/unsaved.txt").unwrap();
+        let row = || cache.buffers_for_test().lock().get("/tmp/unsaved.txt").unwrap().map(|r| r.text);
+        assert_eq!(row().as_deref(), Some("unsaved\n"));
+
+        faults.fail_writes(true);
+        assert!(backend.write(file, b"two\n", WriteMode::Overwrite).await.is_err());
+        faults.fail_writes(false);
+
+        assert_eq!(row().as_deref(), Some("unsaved\n"), "the failed write must not stay in buffers.db");
+        assert_eq!(cache.try_read_content("/tmp/unsaved.txt").await.unwrap(), "unsaved\n");
+    }
+
     /// Under an editor pin, a failed flush still takes its text back, so the
     /// session's next `:w` cannot write it.
     #[tokio::test]

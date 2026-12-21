@@ -1245,6 +1245,42 @@ mod tests {
             .unwrap()
     }
 
+    /// An edit whose unsaved text cannot be recorded in `buffers.db` fails
+    /// loudly and leaves neither a swap marker nor a row.
+    #[tokio::test]
+    async fn edit_fails_loudly_when_buffers_db_cannot_record_the_text() {
+        let path = "/tmp/buffers_fault.txt";
+        let (broker, cache) = broker_with_file(path, "before").await;
+        cache
+            .buffers_for_test()
+            .lock()
+            .conn_for_test()
+            .execute_batch("CREATE TRIGGER fault BEFORE INSERT ON file_buffers BEGIN SELECT RAISE(ABORT, 'buffer write fault'); END;")
+            .unwrap();
+
+        let result = call(&broker, "edit", serde_json::json!({
+            "path": path, "old_string": "before", "new_string": "after",
+        })).await;
+
+        assert!(result.is_error, "the edit must fail: {}", text_of(&result));
+        assert!(text_of(&result).contains("buffer write fault"), "{}", text_of(&result));
+        assert!(cache.buffers_for_test().lock().get(path).unwrap().is_none());
+        assert!(cache.db_for_test().lock().get_dirty_file_buffer(path).unwrap().is_none());
+    }
+
+    /// A file-tool edit records its text before it flushes and removes the
+    /// row when the flush lands, so nothing is left behind.
+    #[tokio::test]
+    async fn a_write_that_flushes_leaves_no_row_behind() {
+        let path = "/tmp/buffers_flushed.txt";
+        let (broker, cache) = broker_with_file(path, "before").await;
+        let result = call(&broker, "edit", serde_json::json!({
+            "path": path, "old_string": "before", "new_string": "after",
+        })).await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        assert!(cache.buffers_for_test().lock().get(path).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn edit_attributes_the_file_document_to_the_current_performer() {
         let path = "/tmp/attribution.txt";

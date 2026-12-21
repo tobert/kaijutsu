@@ -16,6 +16,7 @@ pub mod shell_operations;
 pub mod block_store;
 pub mod blocks;
 pub mod block_tools;
+pub mod buffers_db;
 pub mod cc_inbox;
 pub mod image;
 pub mod config_seed;

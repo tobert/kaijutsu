@@ -69,8 +69,9 @@ A failed check exits nonzero. Read the error and inspect pending work with
    that hold, zero pending asks and no work except the check itself.
 3. Follow [the operating guide](../docs/operating.md). Save the previous
    running executable as `server.running` in the private backup before it
-   exits. While stopped, copy both databases and any sidecars into the same
-   directory as `kernel.db*` and `auth.db*`. Back up config separately.
+   exits. While stopped, copy the databases and any sidecars into the same
+   directory as `kernel.db*`, `buffers.db*` (when the kernel has one) and
+   `auth.db*`. Back up config separately.
    Before installing, check the stopped copy against its source with
    `python3 'contrib/deploy_check.py' seal "$stage" "$pin" "$backup"`.
    Keep the printed SHA-256 as `backup_pin` outside the backup. The digest

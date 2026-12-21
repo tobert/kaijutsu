@@ -536,6 +536,12 @@ impl KernelDb {
         &self.conn
     }
 
+    /// The file this database was opened from, or `None` for an in-memory
+    /// connection.
+    pub fn file_path(&self) -> Option<std::path::PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+    }
+
     /// The connection, mutably, for tests that install a SQLite authorizer
     /// to inject a read or write fault (`Connection::authorizer` takes
     /// `&mut self`).

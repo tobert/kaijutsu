@@ -1893,8 +1893,9 @@ impl Kernel {
             .finish_load_over(id, &path, target, force, self.blocks(), disk_text.as_deref());
         match loaded {
             Ok(LoadStep::Loaded { message }) => {
-                if swapped {
-                    file_cache.acknowledge_swap(&path);
+                if swapped && let Err(e) = file_cache.acknowledge_swap(&path) {
+                    file_cache.unpin(&path, id.as_u64());
+                    return Err(e);
                 }
                 Ok(Ok(message))
             }
@@ -3150,6 +3151,30 @@ mod tests {
             "an edit to a file-backed session must record a dirty_file_buffers \
              row — unsaved editor work must survive a restart, got rows: {rows:?}"
         );
+    }
+
+    /// The vi path records the buffer's text in `buffers.db` once per key
+    /// batch (the same point that records the swap marker), and `:w` removes
+    /// the row with the marker.
+    #[tokio::test]
+    async fn editor_edits_record_the_buffer_text_in_buffers_db_until_written() {
+        use crate::vfs::VfsOps as _;
+        use std::path::Path;
+
+        let kernel = kernel_with_mem_fs().await;
+        kernel.vfs().write_all(Path::new("/mem/note.txt"), "hello 改善".as_bytes()).await.unwrap();
+        let row_text = |kernel: &Kernel| {
+            kernel.file_cache().buffers_for_test().lock().get("/mem/note.txt").unwrap().map(|r| r.text)
+        };
+
+        let (id, _) = kernel.editor_open("/mem/note.txt").await.unwrap();
+        assert_eq!(row_text(&kernel), None, "opening clean records nothing");
+        kernel.editor_keys(id, "iX<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert_eq!(row_text(&kernel).as_deref(), Some("Xhello 改善"));
+        kernel.editor_keys(id, "AY<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert_eq!(row_text(&kernel).as_deref(), Some("Xhello 改善Y"));
+        kernel.editor_keys(id, ":w<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert_eq!(row_text(&kernel), None, ":w deletes the row with the marker");
     }
 
     #[tokio::test]

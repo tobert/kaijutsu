@@ -12,6 +12,7 @@ use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, PrincipalId, Ro
 use parking_lot::{Mutex, RwLock};
 
 use crate::block_store::SharedBlockStore;
+use crate::buffers_db::{BufferWrite, BuffersDb, DivergenceKind, DivergenceReport, text_hash};
 use crate::kernel_db::KernelDb;
 use crate::vfs::{FilePreimage, MountTable, VfsOps};
 use kaijutsu_types::DocKind;
@@ -102,6 +103,10 @@ struct CachedFileDoc {
     pinned_by: Vec<u64>,
     /// Monotonic `mark_dirty` counter; flushes/rollbacks only clear `dirty` if unchanged.
     marks: u64,
+    /// Content hash of the disk bytes this buffer was last loaded from or
+    /// flushed to; `None` when they were not seen (a new file, or a buffer
+    /// recovered from a row that never knew its base).
+    base_hash: Option<String>,
 }
 
 /// Snapshot of a cached buffer before a write, for [`FileDocumentCache::roll_back_failed_write`].
@@ -123,17 +128,167 @@ pub struct FileDocumentCache {
     max_cached: usize,
     /// Durable swap-file marker table (`dirty_file_buffers`).
     db: Arc<Mutex<KernelDb>>,
+    /// `buffers.db`, beside `kernel.db`: the unsaved text of each dirty
+    /// buffer. Behind its own lock so an edit never waits for `db`.
+    buffers: Arc<Mutex<BuffersDb>>,
 }
 
 impl FileDocumentCache {
+    /// A cache whose `buffers.db` sits beside the file `db` was opened from,
+    /// or is private and in memory when `db` has no file.
+    ///
+    /// Panics when `buffers.db` cannot be opened: a kernel that cannot keep
+    /// unsaved text must not start taking edits.
     pub fn new(block_store: SharedBlockStore, vfs: Arc<MountTable>, db: Arc<Mutex<KernelDb>>) -> Self {
-        Self {
+        Self::try_new(block_store, vfs, db).expect("cannot open buffers.db")
+    }
+
+    /// [`Self::new`], returning the failure to open `buffers.db`.
+    pub fn try_new(
+        block_store: SharedBlockStore,
+        vfs: Arc<MountTable>,
+        db: Arc<Mutex<KernelDb>>,
+    ) -> Result<Self, String> {
+        let file = db.lock().file_path();
+        let buffers = match file {
+            Some(file) => {
+                let path = BuffersDb::path_beside(&file);
+                BuffersDb::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?
+            }
+            None => BuffersDb::open_in_memory().map_err(|e| format!("open in-memory buffers db: {e}"))?,
+        };
+        Ok(Self {
             cache: RwLock::new(HashMap::new()),
             block_store,
             vfs,
             max_cached: DEFAULT_MAX_CACHED,
             db,
-        }
+            buffers: Arc::new(Mutex::new(buffers)),
+        })
+    }
+
+    /// The count of recoveries whose `buffers.db` row disagreed with the file
+    /// document, and the newest `limit` of them.
+    pub fn buffer_divergences(&self, limit: usize) -> Result<DivergenceReport, String> {
+        self.buffers
+            .lock()
+            .divergences(limit)
+            .map_err(|e| format!("cannot read buffers.db divergences: {e}"))
+    }
+
+    /// Record the current text of `path`'s buffer in `buffers.db`.
+    ///
+    /// Takes only the entry table's read lock and `buffers.db`'s own lock,
+    /// never `kernel.db`'s. The row is written before the marker, so a failed
+    /// write leaves the marker (if any) beside the row it already had.
+    pub(crate) fn record_buffer_row(&self, path: &str) -> Result<(), String> {
+        let ctx_id = file_context_id(path);
+        let (block_id, generation, base_hash, recovered) = self
+            .cache
+            .read()
+            .get(&ctx_id)
+            .map(|e| (e.block_id, e.loaded_generation, e.base_hash.clone(), e.swap_recovered))
+            .ok_or_else(|| format!("{path} is not in the file-document cache"))?;
+        let text = self.buffer_text(path, ctx_id, &block_id)?;
+        self.buffers
+            .lock()
+            .upsert(&BufferWrite {
+                path,
+                buffer_id: &ctx_id.as_bytes()[..],
+                context_id: &ctx_id.as_bytes()[..],
+                text: &text,
+                base_hash: base_hash.as_deref(),
+                base_generation: generation,
+                acknowledged: !recovered,
+            })
+            .map_err(|e| format!("failed to record the unsaved text in buffers.db: {e}"))
+    }
+
+    /// The buffer's current text, read from its file document.
+    fn buffer_text(&self, path: &str, ctx_id: ContextId, block_id: &BlockId) -> Result<String, String> {
+        self.block_store
+            .block_snapshots(ctx_id)
+            .map_err(|e| format!("cannot read the buffer of {path}: {e}"))?
+            .into_iter()
+            .find(|s| s.id == *block_id)
+            .map(|s| s.content)
+            .ok_or_else(|| format!("the buffer of {path} has no text block"))
+    }
+
+    /// Delete `path`'s `buffers.db` row, then its swap marker. The row goes
+    /// first: if the delete fails, the marker still names the row.
+    fn clear_buffer_and_marker(&self, path: &str) -> Result<bool, String> {
+        self.buffers
+            .lock()
+            .delete(path)
+            .map_err(|e| format!("failed to delete the unsaved text from buffers.db: {e}"))?;
+        self.db
+            .lock()
+            .clear_dirty_file_buffer(path)
+            .map_err(|e| format!("failed to clear the swap marker: {e}"))
+    }
+
+    /// Compare the `buffers.db` row of a buffer being recovered with the text
+    /// of its file document. The document is authoritative: on a missing row
+    /// or a different text the difference is logged and stored, and the row
+    /// is rewritten from the document. Returns the row's base hash.
+    fn compare_recovered_buffer(
+        &self,
+        path: &str,
+        ctx_id: ContextId,
+        document_text: &str,
+        loaded_generation: Option<u64>,
+    ) -> Result<Option<String>, String> {
+        let buffers = self.buffers.lock();
+        let row = buffers
+            .get(path)
+            .map_err(|e| format!("cannot read the buffers.db row of {path}: {e}"))?;
+        let base_hash = row.as_ref().and_then(|r| r.base_hash.clone());
+        let kind = match &row {
+            Some(r) if r.text == document_text => {
+                buffers
+                    .unacknowledge(path)
+                    .map_err(|e| format!("cannot update the buffers.db row of {path}: {e}"))?;
+                return Ok(base_hash);
+            }
+            Some(_) => DivergenceKind::TextDiffers,
+            None => DivergenceKind::RowMissing,
+        };
+        let buffer_text = row.as_ref().map(|r| r.text.as_str());
+        tracing::error!(
+            path,
+            kind = kind.as_str(),
+            document_len = document_text.len(),
+            buffer_len = buffer_text.map(str::len),
+            document_hash = %text_hash(document_text),
+            buffer_hash = buffer_text.map(text_hash).as_deref(),
+            "the buffers.db row of a recovered buffer disagrees with its file document; the document wins"
+        );
+        buffers
+            .record_divergence(path, kind, document_text, buffer_text)
+            .map_err(|e| format!("cannot record a buffers.db divergence for {path}: {e}"))?;
+        buffers
+            .rewrite_recovered(&BufferWrite {
+                path,
+                buffer_id: &ctx_id.as_bytes()[..],
+                context_id: &ctx_id.as_bytes()[..],
+                text: document_text,
+                base_hash: None,
+                base_generation: loaded_generation,
+                acknowledged: false,
+            })
+            .map_err(|e| format!("cannot rewrite the buffers.db row of {path}: {e}"))?;
+        Ok(base_hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_for_test(&self) -> &Arc<Mutex<KernelDb>> {
+        &self.db
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffers_for_test(&self) -> &Arc<Mutex<BuffersDb>> {
+        &self.buffers
     }
 
     /// Reload a clean cached block from disk if still clean and at `expected_marks`.
@@ -230,6 +385,7 @@ impl FileDocumentCache {
             entry.disk_changed_since_load = false;
             entry.needs_reload = false;
             entry.swap_recovered = false;
+            entry.base_hash = Some(text_hash(&text));
         }
         Ok(())
     }
@@ -464,6 +620,7 @@ impl FileDocumentCache {
 
         let loaded_generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
         let language = detect_language(path);
+        let base_hash = text_hash(&text);
 
         // Document row and first block commit together: a row without its op
         // is the contentless document every later read reports as "exists but
@@ -521,6 +678,10 @@ impl FileDocumentCache {
                     }
                 };
                 if let Some(row) = dirty_row {
+                    let document_text = snapshots.first().map(|s| s.content.as_str()).unwrap_or_default();
+                    let base_hash = self
+                        .compare_recovered_buffer(path, ctx_id, document_text, row.loaded_generation)
+                        .map_err(CacheReadError::Backend)?;
                     let mut cache = self.cache.write();
                     self.evict_if_needed(&mut cache);
                     cache.insert(
@@ -536,6 +697,7 @@ impl FileDocumentCache {
                             swap_recovered: true,
                             pinned_by: Vec::new(),
                             marks: 0,
+                            base_hash,
                         },
                     );
                     return Ok((ctx_id, existing_block_id));
@@ -569,6 +731,7 @@ impl FileDocumentCache {
                     swap_recovered: false,
                     pinned_by: Vec::new(),
                     marks: 0,
+                    base_hash: Some(base_hash),
                 },
             );
         }
@@ -611,20 +774,35 @@ impl FileDocumentCache {
         let ctx_id = file_context_id(path);
         self.refuse_if_swap_recovered(path)?;
 
-        {
+        let replaced = {
             let cache = self.cache.read();
-            if let Some(entry) = cache.get(&ctx_id) {
-                self.block_store
-                    .replace_text_as(
-                        ctx_id,
-                        &entry.block_id,
-                        content,
-                        Some(actor),
-                    )
-                    .map_err(|e| e.to_string())?;
-
-                return Ok((entry.context_id, entry.block_id));
+            match cache.get(&ctx_id) {
+                Some(entry) => {
+                    self.block_store
+                        .replace_text_as(
+                            ctx_id,
+                            &entry.block_id,
+                            content,
+                            Some(actor),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Some((entry.context_id, entry.block_id))
+                }
+                None => None,
             }
+        };
+        if let Some(ids) = replaced {
+            // A buffer that is already dirty keeps its row current. A clean
+            // one gets its row from the `mark_dirty` that follows the edit.
+            let has_row = self
+                .buffers
+                .lock()
+                .has(path)
+                .map_err(|e| format!("create_or_replace({path}): cannot read buffers.db: {e}"))?;
+            if has_row {
+                self.record_buffer_row(path).map_err(|e| format!("create_or_replace({path}): {e}"))?;
+            }
+            return Ok(ids);
         }
 
         self.get_or_load_with_content(path, content, actor).await
@@ -680,6 +858,7 @@ impl FileDocumentCache {
                  NOT recorded (load the file before editing it)"
             )
         })?;
+        self.record_buffer_row(path).map_err(|e| format!("mark_dirty({path}): {e}"))?;
         self.db
             .lock()
             .record_dirty_file_buffer(path, entry_ctx_id, loaded_generation)
@@ -744,6 +923,9 @@ impl FileDocumentCache {
         // during the write keeps the entry dirty, but disk still holds what
         // this flush wrote, so the stamp applies either way.
         let generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
+        if let Some(entry) = self.cache.write().get_mut(&ctx_id) {
+            entry.base_hash = Some(text_hash(&content));
+        }
         self.settle_clean(path, marks, Some(generation))
             .map_err(|e| FlushError::Backend(format!("flush_one({path}): flushed to disk but {e}")))?;
         Ok(preimage)
@@ -753,10 +935,7 @@ impl FileDocumentCache {
     /// Marker is cleared before checking `marks` so crashes don't leave stale markers for flushed text.
     fn settle_clean(&self, path: &str, marks: u64, stamp: Option<Option<u64>>) -> Result<(), String> {
         let ctx_id = file_context_id(path);
-        self.db
-            .lock()
-            .clear_dirty_file_buffer(path)
-            .map_err(|e| format!("failed to clear the swap marker: {e}"))?;
+        self.clear_buffer_and_marker(path)?;
         let still_dirty = {
             let mut cache = self.cache.write();
             match cache.get_mut(&ctx_id) {
@@ -777,6 +956,8 @@ impl FileDocumentCache {
             }
         };
         if let Some((entry_ctx_id, loaded_generation)) = still_dirty {
+            self.record_buffer_row(path)
+                .map_err(|e| format!("failed to keep the unsaved text of a newer edit: {e}"))?;
             self.db
                 .lock()
                 .record_dirty_file_buffer(path, entry_ctx_id, loaded_generation)
@@ -815,6 +996,9 @@ impl FileDocumentCache {
             return Ok(false);
         }
         let generation = self.vfs.getattr(std::path::Path::new(path)).await.ok().map(|a| a.generation);
+        if let Some(entry) = self.cache.write().get_mut(&ctx_id) {
+            entry.base_hash = Some(text_hash(&disk));
+        }
         self.settle_clean(path, marks, Some(generation))?;
         Ok(true)
     }
@@ -886,10 +1070,8 @@ impl FileDocumentCache {
                 ));
             }
             self.invalidate_document(path)?;
-            self.db
-                .lock()
-                .clear_dirty_file_buffer(path)
-                .map_err(|e| format!("dropped the buffer of {path} but failed to clear its swap marker: {e}"))?;
+            self.clear_buffer_and_marker(path)
+                .map_err(|e| format!("dropped the buffer of {path} but {e}"))?;
             return Ok(());
         };
         let block_id = self
@@ -904,7 +1086,9 @@ impl FileDocumentCache {
                 format!("the buffer of {path} changed after the write, so it keeps this write's text as unsaved work: {e}")
             })?;
         if before.dirty {
-            return Ok(());
+            return self
+                .record_buffer_row(path)
+                .map_err(|e| format!("{path}: rolled the buffer back but {e}"));
         }
         // This write's own mark_dirty is the one expected since `before`.
         self.settle_clean(path, before.marks + 1, None)
@@ -952,12 +1136,19 @@ impl FileDocumentCache {
     }
 
     /// Clear `swap_recovered` so a recovered swap can be flushed.
-    pub fn acknowledge_swap(&self, path: &str) {
+    pub fn acknowledge_swap(&self, path: &str) -> Result<(), String> {
         let ctx_id = file_context_id(path);
-        let mut cache = self.cache.write();
-        if let Some(entry) = cache.get_mut(&ctx_id) {
-            entry.swap_recovered = false;
+        {
+            let mut cache = self.cache.write();
+            if let Some(entry) = cache.get_mut(&ctx_id) {
+                entry.swap_recovered = false;
+            }
         }
+        self.buffers
+            .lock()
+            .acknowledge(path)
+            .map_err(|e| format!("acknowledge_swap({path}): cannot update buffers.db: {e}"))?;
+        Ok(())
     }
 
     /// Discard a recovered swap: drop the document first, then clear its swap row.
@@ -972,11 +1163,8 @@ impl FileDocumentCache {
             return Err(format!("discard_swap({path}): no swap for this path"));
         }
         self.invalidate_document(path)?;
-        self.db.lock().clear_dirty_file_buffer(path).map_err(|e| {
-            format!(
-                "discard_swap({path}): dropped the buffer but failed to clear its swap marker: {e}"
-            )
-        })?;
+        self.clear_buffer_and_marker(path)
+            .map_err(|e| format!("discard_swap({path}): dropped the buffer but {e}"))?;
         Ok(())
     }
 
@@ -1090,6 +1278,7 @@ impl FileDocumentCache {
                     swap_recovered: false,
                     pinned_by: Vec::new(),
                     marks: 0,
+                    base_hash: None,
                 },
             );
         }
@@ -2426,7 +2615,7 @@ mod tests {
             "disk-v1"
         );
 
-        cache.acknowledge_swap("/tmp/ack.md");
+        cache.acknowledge_swap("/tmp/ack.md").unwrap();
         assert!(!cache.swap_recovered("/tmp/ack.md"));
         cache
             .flush_one("/tmp/ack.md")
@@ -2854,3 +3043,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod buffers_tests;

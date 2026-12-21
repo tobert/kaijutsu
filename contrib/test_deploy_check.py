@@ -246,6 +246,22 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         with self.assertRaisesRegex(RuntimeError, 'backup'):
             check.verify(self.stage, self.pin, 'recover', self.backup, self.backup_pin)
 
+    def test_buffers_db_is_pinned_where_it_exists_and_must_be_backed_up_with_kernel_db(self):
+        self.prepare()
+        self.image.return_value = None
+        buffers = self.data / 'kernel/buffers.db'
+        db = sqlite3.connect(buffers)
+        db.execute('CREATE TABLE file_buffers (path TEXT)')
+        db.close()
+        with self.assertRaisesRegex(RuntimeError, 'backup'):
+            check.verify(self.stage, self.pin, 'seal', self.backup)
+        shutil.copyfile(buffers, self.backup / 'buffers.db')
+        sealed = check.verify(self.stage, self.pin, 'seal', self.backup)
+        with sqlite3.connect(self.backup / 'buffers.db') as db:
+            db.execute("INSERT INTO file_buffers VALUES ('/work/unsaved')")
+        with self.assertRaisesRegex(RuntimeError, 'backup'):
+            check.verify(self.stage, self.pin, 'recover', self.backup, sealed)
+
     def test_failed_start_preserves_previous_binary_and_backup(self):
         self.prepare()
         with self.assertRaisesRegex(RuntimeError, 'image'):
