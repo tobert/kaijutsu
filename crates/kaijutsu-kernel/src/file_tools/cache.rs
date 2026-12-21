@@ -67,7 +67,7 @@ impl std::fmt::Display for FlushError {
                 f,
                 "{path}: recovered from a swap after a cold cache and not yet \
                  acknowledged — call acknowledge_swap before flushing \
-                 (docs/file-buffers.md)"
+                 (docs/input.md, \"File buffers and swap recovery\")"
             ),
             FlushError::NotCached { path } => write!(
                 f,
@@ -273,25 +273,58 @@ impl FileDocumentCache {
     /// [`Self::try_read_content`]: `NotCached` for an absent, binary or
     /// non-UTF-8 file, `Backend` for a real failure.
     pub async fn read_text(&self, path: &str) -> Result<String, CacheReadError> {
-        let buffered = self.cache.read().contains_key(&file_context_id(path));
-        let marked = !buffered
-            && self
-                .db
-                .lock()
-                .get_dirty_file_buffer(path)
-                .map_err(|e| CacheReadError::Backend(format!("failed to check swap marker for {path}: {e}")))?
-                .is_some();
-        if buffered || marked {
-            return self.try_read_content(path).await;
+        self.read_text_origin(path).await.map(|(text, _)| text)
+    }
+
+    /// [`Self::read_text`], also reporting whether the text came from the
+    /// backing store (`true`) or from a buffer (`false`).
+    pub async fn read_text_origin(&self, path: &str) -> Result<(String, bool), CacheReadError> {
+        if self.has_buffer_or_marker(path)? {
+            return Ok((self.try_read_content(path).await?, false));
         }
-        match self.vfs.read_all(std::path::Path::new(path)).await {
-            Ok(bytes) => String::from_utf8(bytes).map_err(|_| CacheReadError::NotCached),
+        let read = self.vfs.read_all(std::path::Path::new(path)).await;
+        // An edit may have landed while the read was in flight; the bytes
+        // just read are then older than the buffer and must not be served.
+        if self.has_buffer_or_marker(path)? {
+            return Ok((self.try_read_content(path).await?, false));
+        }
+        match read {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(|t| (t, true))
+                .map_err(|_| CacheReadError::NotCached),
             Err(crate::vfs::VfsError::NotFound(_)) => Err(CacheReadError::NotCached),
             Err(crate::vfs::VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(CacheReadError::NotCached)
             }
             Err(e) => Err(CacheReadError::Backend(format!("failed to read {path}: {e}"))),
         }
+    }
+
+    /// Whether `path` has a cached buffer or a durable dirty marker, so its
+    /// text lives in a document rather than only on disk.
+    fn has_buffer_or_marker(&self, path: &str) -> Result<bool, CacheReadError> {
+        if self.cache.read().contains_key(&file_context_id(path)) {
+            return Ok(true);
+        }
+        Ok(self
+            .db
+            .lock()
+            .get_dirty_file_buffer(path)
+            .map_err(|e| CacheReadError::Backend(format!("failed to check swap marker for {path}: {e}")))?
+            .is_some())
+    }
+
+    /// The document that already holds `path`'s text, or `None` when the path
+    /// has no buffer and no dirty marker. Never creates a document; a
+    /// backend failure is an error, not `None`.
+    pub async fn existing_target(
+        &self,
+        path: &str,
+    ) -> Result<Option<(ContextId, BlockId)>, CacheReadError> {
+        if !self.has_buffer_or_marker(path)? {
+            return Ok(None);
+        }
+        self.try_get_or_load(path).await.map(Some)
     }
 
     /// Open `path` for editing: read current content (reflects uncommitted
@@ -2238,6 +2271,28 @@ mod tests {
         cache.create_or_replace("/tmp/live.md", "unsaved-edit", PrincipalId::system()).await.unwrap();
         cache.mark_dirty("/tmp/live.md").unwrap();
         assert_eq!(cache.read_text("/tmp/live.md").await.unwrap(), "unsaved-edit");
+    }
+
+    /// An edit that lands while the disk read is in flight is newer than the
+    /// bytes read; the plain read must serve the edit, not the pre-edit disk.
+    #[tokio::test]
+    async fn read_text_serves_an_edit_that_landed_during_the_disk_read() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/read_race.md";
+        vfs.write_all(p(path), b"disk-v1").await.unwrap();
+
+        backend.pause_next(Pause::ReadHeld);
+        let reading = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.read_text(path).await })
+        };
+        backend.holding().await;
+
+        cache.create_or_replace(path, "unsaved-edit", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+
+        backend.release();
+        assert_eq!(reading.await.unwrap().unwrap(), "unsaved-edit");
     }
 
     /// After a restart the cache is cold; the dirty marker and the stored

@@ -237,7 +237,7 @@ fn flush_error_message(
         }
         FlushError::UnacknowledgedSwap { .. } => format!(
             "{path}: a recovered unsaved buffer is waiting at {}/{}{path} \
-             (docs/file-buffers.md) — `kj swap ack '{path}'` keeps it and allows \
+             (docs/input.md, \"File buffers and swap recovery\") — `kj swap ack '{path}'` keeps it and allows \
              the write, or `kj swap discard '{path}'` drops it",
             kaijutsu_types::paths::SWAP_ROOT,
             kernel_id.to_hex(),
@@ -3726,6 +3726,29 @@ mod tests {
     async fn disk(kernel: &Kernel, path: &str) -> String {
         use crate::vfs::VfsOps as _;
         String::from_utf8(kernel.vfs().read_all(Path::new(path)).await.unwrap()).unwrap()
+    }
+
+    /// Opening an editor is a read: one event naming the route, the path, the
+    /// buffer's bytes and the opener's identities. The opener carries no
+    /// context into the event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn opening_an_editor_emits_one_read_event_with_the_openers_identity() {
+        let kernel = kernel_with_three_files().await;
+        let who = PrincipalId::new();
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        kernel.editor_open_as("/mem/a.txt", Some(opener_for(who))).await.unwrap();
+
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let e = &events[0];
+        assert_eq!(e["route"], "editor open");
+        assert_eq!(e["path"], "/mem/a.txt");
+        assert_eq!(e["size"], "9");
+        assert_eq!(e["content_hash"], kaijutsu_cas::ContentHash::from_data(b"alpha\none").to_string());
+        assert_eq!(e["requester"], who.to_hex());
+        assert_eq!(e["performer"], who.to_hex());
+        assert!(!e.contains_key("context"), "{e:?}");
     }
 
     #[tokio::test]

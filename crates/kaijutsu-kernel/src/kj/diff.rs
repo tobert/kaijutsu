@@ -155,11 +155,13 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
 
-        let old_side = match self.resolve_source(&old, caller).await {
+        // Paths already reported as a disk read, so a path never emits twice.
+        let mut read_paths: Vec<String> = Vec::new();
+        let old_side = match self.resolve_source(&old, caller, &mut read_paths).await {
             Ok(r) => r,
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
-        let new_side = match self.resolve_source(&new, caller).await {
+        let new_side = match self.resolve_source(&new, caller, &mut read_paths).await {
             Ok(r) => r,
             Err(e) => return KjResult::Err(format!("kj diff: {e}")),
         };
@@ -192,6 +194,10 @@ impl KjDispatcher {
         }
 
         let text = kaijutsu_diff::format(&model);
+        let history = match self.history_hint(&new).await {
+            Ok(h) => h,
+            Err(e) => return KjResult::Err(format!("kj diff: {e}")),
+        };
         let data = serde_json::json!({
             "old": old.describe(),
             "new": new.describe(),
@@ -200,17 +206,27 @@ impl KjDispatcher {
             "deletions": stat.deletions,
             "stat": stat.to_string(),
             "bytes": text.len(),
-            "history": self.history_hint(&new).await,
+            "history": history,
         });
         KjResult::ok_typed_with_data(text, ContentType::Diff, data)
     }
 
     /// Resolve one side to its label + content.
-    async fn resolve_source(&self, source: &DiffSource, caller: &KjCaller) -> Result<Resolved, String> {
+    async fn resolve_source(
+        &self,
+        source: &DiffSource,
+        caller: &KjCaller,
+        read_paths: &mut Vec<String>,
+    ) -> Result<Resolved, String> {
         let label = source.path().trim_start_matches('/').to_string();
         let text = match source {
-            DiffSource::Disk(path) => self.read_disk(path, caller).await?,
-            DiffSource::Document(path) => Some(self.read_document(path, caller).await?),
+            DiffSource::Disk(path) => {
+                read_paths.push(path.clone());
+                self.read_disk(path, caller).await?
+            }
+            DiffSource::Document(path) => {
+                Some(self.read_document(path, caller, read_paths).await?)
+            }
             DiffSource::DocumentAt { path, seq } => Some(self.read_document_at(path, *seq).await?),
         };
         Ok(Resolved { label, text })
@@ -241,8 +257,8 @@ impl KjDispatcher {
         }
     }
 
-    /// The read event for one side of a diff; both sides are reads the caller
-    /// asked for.
+    /// The read event for text read from disk; a side served from a buffer
+    /// reads no file and emits nothing.
     fn log_read(&self, path: &str, served: &[u8], caller: &KjCaller) {
         crate::file_read_event::emit(&crate::file_read_event::FileRead {
             route: crate::file_read_event::ReadRoute::KjDiff,
@@ -257,12 +273,19 @@ impl KjDispatcher {
     }
 
     /// The current text of `path`: its buffer when it has one (open or
-    /// unsaved), otherwise disk. Reading it creates no document.
-    async fn read_document(&self, path: &str, caller: &KjCaller) -> Result<String, String> {
-        let text = self
+    /// unsaved), otherwise disk. Reading it creates no document, and it emits
+    /// a read event only when the text came from disk and the path has not
+    /// already been reported.
+    async fn read_document(
+        &self,
+        path: &str,
+        caller: &KjCaller,
+        read_paths: &mut Vec<String>,
+    ) -> Result<String, String> {
+        let (text, from_disk) = self
             .kernel()
             .file_cache()
-            .read_text(path)
+            .read_text_origin(path)
             .await
             .map_err(|e| match e {
                 crate::file_tools::CacheReadError::NotCached => {
@@ -270,7 +293,10 @@ impl KjDispatcher {
                 }
                 crate::file_tools::CacheReadError::Backend(e) => format!("read {path}: {e}"),
             })?;
-        self.log_read(path, text.as_bytes(), caller);
+        if from_disk && !read_paths.iter().any(|p| p == path) {
+            read_paths.push(path.to_string());
+            self.log_read(path, text.as_bytes(), caller);
+        }
         Ok(text)
     }
 
@@ -288,33 +314,44 @@ impl KjDispatcher {
             })
     }
 
-    /// Shared resolution step. Both document sources go through it so
-    /// neither can drift from the editor's notion of ownership.
+    /// The document that already holds `path`'s text. Reading history never
+    /// creates one: a path with no buffer and no dirty marker has no journal.
     async fn editor_target(&self, path: &str) -> Result<crate::editor::EditorTarget, String> {
-        let file_cache = self.kernel().file_cache().clone();
-        crate::editor::resolve_editor_target(path, &file_cache).await
+        match self.kernel().file_cache().existing_target(path).await {
+            Ok(Some((context_id, block_id))) => Ok(crate::editor::EditorTarget {
+                context_id,
+                block_id,
+            }),
+            Ok(None) => Err(format!("no kernel document holds history for {path}")),
+            Err(e) => Err(format!("open document for '{path}': {e}")),
+        }
     }
 
     /// The seq range a `--from`/`--to` may address for this side's document,
     /// reported in `.data` so the historical source is discoverable without a
     /// separate history command. `None` when the kernel keeps no journal.
-    async fn history_hint(&self, source: &DiffSource) -> Option<serde_json::Value> {
-        // A path that doesn't resolve to a document is an expected miss — the
-        // hint just doesn't apply. But past that point, only "this kernel
-        // keeps no journal" legitimately means None; a real DB failure must
-        // not be silently flattened into "no hint" or storage degradation
-        // becomes invisible.
-        let target = self.editor_target(source.path()).await.ok()?;
+    async fn history_hint(
+        &self,
+        source: &DiffSource,
+    ) -> Result<Option<serde_json::Value>, String> {
+        // A path with no document has no history: the hint does not apply. A
+        // backend failure looking for the document is an error, and so is a
+        // journal lookup failure; only "this kernel keeps no journal" is None.
+        let path = source.path();
+        let target = match self.kernel().file_cache().existing_target(path).await {
+            Ok(Some((context_id, block_id))) => crate::editor::EditorTarget {
+                context_id,
+                block_id,
+            },
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(format!("open document for '{path}': {e}")),
+        };
         match self.block_store().oplog_seq_range(target.context_id) {
             Ok((oldest, head)) => {
-                Some(serde_json::json!({ "oldest_seq": oldest, "head_seq": head }))
+                Ok(Some(serde_json::json!({ "oldest_seq": oldest, "head_seq": head })))
             }
-            Err(BlockStoreError::NoDatabaseConfigured) => None,
-            Err(e) => {
-                tracing::warn!(path = %source.path(), error = %e,
-                    "history hint lookup failed; omitting from kj diff data");
-                None
-            }
+            Err(BlockStoreError::NoDatabaseConfigured) => Ok(None),
+            Err(e) => Err(format!("history lookup for {path}: {e}")),
         }
     }
 }
@@ -505,8 +542,9 @@ mod tests {
         (dispatcher, dir)
     }
 
-    /// Diffing a file nobody has opened reads disk on both sides: no document
-    /// is created, and each side is one read event.
+    /// Diffing a file nobody has opened creates no document and emits one read
+    /// event: the disk side. The document side is served from the same disk
+    /// bytes and is not a second read.
     #[tokio::test(flavor = "current_thread")]
     async fn diffing_an_untouched_file_creates_no_document_and_emits_read_events() {
         let (dispatcher, dir) = dispatcher_with_mount().await;
@@ -520,9 +558,93 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(dispatcher.kernel_db().lock().list_documents().unwrap().len(), documents);
         let events = captured.events();
-        assert_eq!(events.len(), 2, "one per side: {events:?}");
+        assert_eq!(events.len(), 1, "one disk read: {events:?}");
         assert!(events.iter().all(|e| e["route"] == "kj diff" && e["path"] == "/mnt/diff/u.txt"), "{events:?}");
         assert_eq!(events[0]["performer"], caller.inv.actor_id.to_hex());
+    }
+
+    /// Two different untouched files: the diff reads both from disk and
+    /// persists nothing, and each path emits exactly once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn diffing_two_untouched_files_creates_no_document() {
+        let (dispatcher, dir) = dispatcher_with_mount().await;
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").expect("write a");
+        std::fs::write(dir.path().join("b.txt"), "beta\n").expect("write b");
+        let documents = dispatcher.kernel_db().lock().list_documents().unwrap().len();
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        let result = dispatcher
+            .dispatch_diff(&argv(&["/mnt/diff/a.txt", "/mnt/diff/b.txt"]), &test_caller())
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            dispatcher.kernel_db().lock().list_documents().unwrap().len(),
+            documents,
+            "kj diff must not persist a copy of either file"
+        );
+        let mut paths: Vec<_> = captured.events().iter().map(|e| e["path"].clone()).collect();
+        paths.sort();
+        assert_eq!(paths, ["/mnt/diff/a.txt", "/mnt/diff/b.txt"]);
+    }
+
+    /// `--from` needs a document's journal; an untouched file has none, and
+    /// asking must not create one.
+    #[tokio::test]
+    async fn from_on_an_untouched_file_errors_and_creates_no_document() {
+        let (dispatcher, dir) = dispatcher_with_mount().await;
+        std::fs::write(dir.path().join("u.txt"), "same\n").expect("write");
+        let documents = dispatcher.kernel_db().lock().list_documents().unwrap().len();
+
+        let result = dispatcher
+            .dispatch_diff(&argv(&["/mnt/diff/u.txt", "--from", "1"]), &test_caller())
+            .await;
+
+        assert!(!result.is_ok(), "expected an error, got {result:?}");
+        assert!(
+            result.message().contains("no kernel document holds history for /mnt/diff/u.txt"),
+            "got: {}",
+            result.message()
+        );
+        assert_eq!(dispatcher.kernel_db().lock().list_documents().unwrap().len(), documents);
+    }
+
+    /// A file with an unsaved edit has a document: the diff against disk
+    /// carries its history hint, and only the disk side is a read event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unsaved_edit_keeps_its_history_hint_and_emits_only_the_disk_read() {
+        use crate::kj::test_helpers::test_dispatcher_rc;
+
+        let dispatcher = Arc::new(test_dispatcher_rc().await);
+        dispatcher.set_self_arc();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        std::fs::write(dir.path().join("e.txt"), "one\ntwo\n").expect("write");
+        dispatcher
+            .kernel()
+            .mount("/mnt/edit", crate::vfs::LocalBackend::new(dir.path()))
+            .await;
+        let cache = dispatcher.kernel().file_cache().clone();
+        let (ctx, block) = cache.try_get_or_load("/mnt/edit/e.txt").await.expect("load");
+        dispatcher
+            .block_store()
+            .edit_text(ctx, &block, 4, "TWO\n", 4)
+            .expect("edit");
+        cache.mark_dirty("/mnt/edit/e.txt").unwrap();
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        let result = dispatcher
+            .dispatch_diff(&argv(&["/mnt/edit/e.txt"]), &test_caller())
+            .await;
+
+        let KjResult::Ok { message, data, .. } = result else {
+            panic!("expected Ok, got {result:?}");
+        };
+        assert!(message.contains("-two") && message.contains("+TWO"), "{message}");
+        let history = &data.expect("data")["history"];
+        assert!(history["head_seq"].is_i64(), "history hint present: {history}");
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "only the disk side reads a file: {events:?}");
+        assert_eq!(events[0]["size"], "8", "the disk bytes, not the buffer's: {events:?}");
     }
 
     #[tokio::test]

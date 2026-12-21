@@ -307,7 +307,7 @@ impl MountBackend {
             range,
             performer: Some(identity.performer),
             requester: Some(identity.requester),
-            context: Some(identity.context),
+            context: self.docs_tools.current_context(),
             generation,
         });
     }
@@ -1645,6 +1645,39 @@ mod tests {
         assert_eq!(first["requester"], PrincipalId::system().to_hex());
         assert_eq!(first["context"], context.to_hex());
         assert!(!first.contains_key("range"), "{first:?}");
+    }
+
+    /// The event names the context the session has joined now, not the one the
+    /// shell was built in.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_shell_read_event_carries_the_sessions_current_context() {
+        let blocks = shared_block_store(PrincipalId::system());
+        let kernel = Arc::new(KaijutsuKernel::new_ephemeral("test-read-context").await);
+        let sid = kaijutsu_types::SessionId::new();
+        let built_in = kaijutsu_types::ContextId::new();
+        let session_contexts = crate::runtime::context_engine::session_context_map();
+        session_contexts.insert(sid, built_in);
+        let mount_table = Arc::new(MountTable::new());
+        mount_table.mount("/tmp", MemoryBackend::new()).await;
+        mount_table.write_all(Path::new("/tmp/c.txt"), b"x").await.unwrap();
+        let file_cache = Arc::new(FileDocumentCache::new(blocks.clone(), mount_table.clone(), test_kernel_db()));
+        let performer = PrincipalId::new();
+        let docs = Arc::new(KaijutsuBackend::new(
+            blocks,
+            kernel,
+            crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer, reviewer: None, context: built_in, session: sid },
+            session_contexts.clone(),
+        ));
+        let backend = MountBackend::new(mount_table, docs, file_cache, performer, ConfigWrites::Open);
+        let (captured, _guard) = crate::file_read_event::capture::install();
+
+        let switched = kaijutsu_types::ContextId::new();
+        session_contexts.insert(sid, switched);
+        backend.read(Path::new("/tmp/c.txt"), None).await.unwrap();
+
+        let events = captured.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["context"], switched.to_hex());
     }
 
     /// A ranged read hashes the window it served and says which window.

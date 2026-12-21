@@ -90,13 +90,19 @@ impl KaijutsuBackend {
         self.identity
     }
 
+    /// The context the session has joined now. A shell's `identity.context`
+    /// is the one it was built in and goes stale when the session switches.
+    pub(super) fn current_context(&self) -> Option<ContextId> {
+        self.session_contexts.current(&self.identity.session)
+    }
+
     /// Decide and record a shell read of the stored object `hash` by this
     /// shell's performer, from the context it has joined.
     pub(super) fn admit_cas_read(&self, hash: &str) -> Result<(), crate::kernel_db::CasReadStop> {
         let read = crate::kernel_db::CasRead {
             requester: self.identity.requester,
             performer: self.identity.performer,
-            context: self.session_contexts.current(&self.identity.session),
+            context: self.current_context(),
             hash: Some(hash),
             route: crate::kernel_db::CasReadRoute::Shell,
         };
