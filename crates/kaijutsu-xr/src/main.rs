@@ -47,9 +47,31 @@ enum Command {
         /// Initial distance step on the shared 1..9 scale (5 = 4.0 m).
         #[arg(long, default_value_t = 5)]
         dist: u8,
+        /// Optional SSH server host[:port] for read-only live attach (e.g. zorak or zorak:2222).
+        #[arg(long)]
+        connect: Option<String>,
+        /// SSH username when using `--connect` (defaults to current user).
+        #[arg(long)]
+        user: Option<String>,
+        /// Optional track name to watch when using `--connect` (defaults to first playing track).
+        #[arg(long)]
+        track: Option<String>,
+        #[cfg(feature = "openxr")]
+        #[command(flatten)]
+        key: kaijutsu_client::KeyArgs,
     },
     /// Report local OpenXR runtime environment details.
     Probe,
+}
+
+#[cfg(feature = "openxr")]
+fn parse_host_port(raw: &str) -> (String, u16) {
+    if let Some((host, port)) = raw.rsplit_once(':')
+        && let Ok(p) = port.parse::<u16>()
+    {
+        return (host.to_string(), p);
+    }
+    (raw.to_string(), kaijutsu_client::constants::DEFAULT_SSH_PORT)
 }
 
 fn main() -> Result<()> {
@@ -60,6 +82,11 @@ fn main() -> Result<()> {
             voice,
             bpm,
             dist,
+            connect,
+            user,
+            track,
+            #[cfg(feature = "openxr")]
+            key,
         } => {
             let source = match abc {
                 Some(path) => std::fs::read_to_string(&path)
@@ -68,17 +95,38 @@ fn main() -> Result<()> {
             };
             #[cfg(feature = "openxr")]
             {
+                let live = match connect {
+                    Some(target) => {
+                        let (host, port) = parse_host_port(&target);
+                        let key_source = kaijutsu_client::resolve_key_source(
+                            key.key_fingerprint,
+                            key.key_file,
+                            std::env::var("KAIJUTSU_KEY_FINGERPRINT").ok(),
+                            std::env::var("KAIJUTSU_KEY_FILE").ok(),
+                        )
+                        .map_err(|e| anyhow::anyhow!("resolving SSH key: {e}"))?;
+                        Some(kaijutsu_xr::live::LiveConfig {
+                            host,
+                            port,
+                            username: user.unwrap_or_else(whoami::username),
+                            key_source,
+                            track,
+                        })
+                    }
+                    None => None,
+                };
                 kaijutsu_xr::xr_session::run(kaijutsu_xr::xr_session::RunOptions {
                     abc_source: source,
                     initial_voice: voice,
                     bpm,
                     initial_dist: dist,
                     voice_backend: VoiceBackend::Lfm3Omni,
+                    live,
                 })?;
             }
             #[cfg(not(feature = "openxr"))]
             {
-                let _ = (source, voice, bpm, dist);
+                let _ = (source, voice, bpm, dist, connect, user, track);
                 anyhow::bail!(
                     "kaijutsu-xr was built without the `openxr` feature; rebuild with `cargo build -p kaijutsu-xr --features openxr`"
                 );

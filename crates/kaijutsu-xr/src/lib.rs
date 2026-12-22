@@ -15,4 +15,6 @@ pub mod term_slot;
 pub mod voice;
 
 #[cfg(feature = "openxr")]
+pub mod live;
+#[cfg(feature = "openxr")]
 pub mod xr_session;

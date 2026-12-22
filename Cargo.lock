@@ -4693,12 +4693,16 @@ dependencies = [
  "clap",
  "gilrs",
  "kaijutsu-abc",
+ "kaijutsu-audio",
  "kaijutsu-client",
+ "kaijutsu-types",
  "openxr",
  "resvg",
  "serde",
  "tiny-skia",
+ "tokio",
  "vt100",
+ "whoami",
 ]
 
 [[package]]

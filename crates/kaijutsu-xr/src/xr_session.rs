@@ -16,11 +16,13 @@ use ash::{
 };
 use gilrs::{Button, EventType, Gilrs};
 use kaijutsu_abc::engrave::EngravingOptions;
+use kaijutsu_audio::{BeatRef, LocalBeat};
 use openxr as xr;
 
 use crate::distance;
 use crate::gate::{AgentGate, CALM_SECS_DEFAULT};
 use crate::input::{PadButton, XrAction, map_gamepad_button, parse_control_line};
+use crate::live::{self, LiveConfig, LiveEvent};
 use crate::pose::{Quat, corner_rays, recenter_gaze, recenter_yaw};
 use crate::score_panel::ScorePanel;
 use crate::voice::{VoiceBackend, XrVoice};
@@ -374,6 +376,62 @@ unsafe fn write_descriptor(
     }
 }
 
+struct RasterRequest {
+    abc_source: String,
+    voice_filter: Option<String>,
+    label: String,
+}
+
+struct ReadyScore {
+    panel: ScorePanel,
+    raster: RasterizedScore,
+    label: String,
+}
+
+fn spawn_raster_worker(
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
+) -> (mpsc::Sender<RasterRequest>, mpsc::Receiver<ReadyScore>) {
+    let (req_tx, req_rx) = mpsc::channel::<RasterRequest>();
+    let (res_tx, res_rx) = mpsc::channel::<ReadyScore>();
+    let opts = score_options();
+    std::thread::Builder::new()
+        .name("kaijutsu-xr-raster".into())
+        .spawn(move || {
+            while let Ok(first) = req_rx.recv() {
+                // Coalesce queued requests so rapid part switching only rasterizes the latest.
+                let mut latest = first;
+                while let Ok(newer) = req_rx.try_recv() {
+                    latest = newer;
+                }
+                match ScorePanel::from_abc(
+                    &latest.abc_source,
+                    SCORE_ENGRAVE_WIDTH,
+                    &opts,
+                    latest.voice_filter.as_deref(),
+                ) {
+                    Ok(panel) => match rasterize_score(&panel, &fontdb, SCORE_TEX_WIDTH_PX) {
+                        Ok(raster) => {
+                            if res_tx
+                                .send(ReadyScore {
+                                    panel,
+                                    raster,
+                                    label: latest.label,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => eprintln!("score raster failed: {e:#}"),
+                    },
+                    Err(e) => eprintln!("voice filter failed: {e}"),
+                }
+            }
+        })
+        .expect("spawning raster worker");
+    (req_tx, res_rx)
+}
+
 /// Options passed into the live OpenXR session.
 pub struct RunOptions {
     pub abc_source: String,
@@ -381,6 +439,7 @@ pub struct RunOptions {
     pub bpm: f64,
     pub initial_dist: u8,
     pub voice_backend: VoiceBackend,
+    pub live: Option<LiveConfig>,
 }
 
 /// Run the OpenXR + Vulkan headset session until `quit` / `Start` / runtime exit.
@@ -389,8 +448,13 @@ pub fn run(opts: RunOptions) -> Result<()> {
     fontdb_inner.load_system_fonts();
     let fontdb = Arc::new(fontdb_inner);
     let engrave_opts = score_options();
+    let mut abc_source = opts.abc_source;
+    let live_rx = match opts.live {
+        Some(cfg) => Some(live::spawn(cfg).context("spawning live kernel bridge")?),
+        None => None,
+    };
 
-    let full_panel = ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, None)
+    let full_panel = ScorePanel::from_abc(&abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, None)
         .map_err(|e| anyhow::anyhow!(e))?;
     // Part index 0 = Full score; 1..=voices.len() = isolated voice id.
     let mut part_choices: Vec<Option<String>> = vec![None];
@@ -401,7 +465,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
         None => 0,
         Some(wanted) => {
             // Fail loudly if the requested voice does not exist (never substitute full score).
-            ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(wanted))
+            ScorePanel::from_abc(&abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(wanted))
                 .map_err(|e| anyhow::anyhow!(e))?;
             let wanted_lower = wanted.trim().to_ascii_lowercase();
             full_panel
@@ -416,11 +480,12 @@ pub fn run(opts: RunOptions) -> Result<()> {
         }
     };
     let mut active_panel = match &part_choices[current_part] {
-        Some(id) => ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(id))
+        Some(id) => ScorePanel::from_abc(&abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(id))
             .map_err(|e| anyhow::anyhow!(e))?,
         None => full_panel,
     };
     let mut pending_raster = Some(rasterize_score(&active_panel, &fontdb, SCORE_TEX_WIDTH_PX)?);
+    let (raster_tx, raster_rx) = spawn_raster_worker(Arc::clone(&fontdb));
 
     let (line_tx, line_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -480,7 +545,9 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let mut dist_step: u8 = opts.initial_dist.clamp(1, 9);
     let mut bpm = opts.bpm.clamp(30.0, 300.0);
     let mut calm_active = false;
-    let mut beat_acc: f64 = 0.0;
+    let mut local_beat = LocalBeat::new(BeatRef::new(0.0, bpm / 60.0), Instant::now());
+    let mut beat_offset: f64 = 0.0;
+    let mut live_locked = false;
     let mut react_flash: f32 = 0.0;
     let mut react_kind = ReactKind::Good;
     let mut recenter = Quat::IDENTITY;
@@ -754,12 +821,75 @@ pub fn run(opts: RunOptions) -> Result<()> {
         while !quit {
             let now = epoch.elapsed().as_secs_f64();
             let dt = last_frame.elapsed().as_secs_f32().min(0.25);
-            last_frame = Instant::now();
-            beat_acc += f64::from(dt) * (bpm / 60.0);
+            let frame_now = Instant::now();
+            last_frame = frame_now;
             react_flash = (react_flash - dt * 2.5).max(0.0);
             if calm_active && gate.held_for(now) <= 0.0 {
                 calm_active = false;
                 eprintln!("calm: expired");
+            }
+
+            // Drain live kernel events without blocking the frame loop.
+            if let Some(rx) = live_rx.as_ref() {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        LiveEvent::Status(msg) => eprintln!("live: {msg}"),
+                        LiveEvent::Snapshot {
+                            track_count,
+                            playing_count,
+                            context_count,
+                        } => {
+                            eprintln!(
+                                "live: {track_count} track(s) ({playing_count} playing), {context_count} context(s)"
+                            );
+                        }
+                        LiveEvent::Beat {
+                            track_id,
+                            beat_ref,
+                            at,
+                        } => {
+                            if !live_locked {
+                                local_beat = LocalBeat::new(beat_ref, at);
+                                beat_offset = 0.0;
+                                live_locked = true;
+                                eprintln!(
+                                    "live beat locked on '{track_id}' ({:.1} bpm)",
+                                    beat_ref.tempo_bps * 60.0
+                                );
+                            } else {
+                                local_beat.observe(beat_ref, at);
+                            }
+                            bpm = beat_ref.tempo_bps * 60.0;
+                        }
+                        LiveEvent::ScoreAbc { track_id, abc } => {
+                            abc_source = abc;
+                            if let Ok(parsed) = ScorePanel::from_abc(
+                                &abc_source,
+                                SCORE_ENGRAVE_WIDTH,
+                                &engrave_opts,
+                                None,
+                            ) {
+                                part_choices = vec![None];
+                                for v in &parsed.voices {
+                                    part_choices.push(Some(v.id.clone()));
+                                }
+                                current_part = current_part.min(part_choices.len() - 1);
+                                let wanted = part_choices[current_part].clone();
+                                let label = format!(
+                                    "track '{track_id}' ({})",
+                                    wanted.as_deref().unwrap_or("full score")
+                                );
+                                let _ = raster_tx.send(RasterRequest {
+                                    abc_source: abc_source.clone(),
+                                    voice_filter: wanted,
+                                    label,
+                                });
+                            } else {
+                                eprintln!("live: failed to parse ABC from track '{track_id}'");
+                            }
+                        }
+                    }
+                }
             }
 
             let mut actions = Vec::new();
@@ -840,13 +970,17 @@ pub fn run(opts: RunOptions) -> Result<()> {
                     }
                     XrAction::PrevBar => {
                         let total = active_panel.total_beats().max(1.0);
-                        beat_acc = step_bar_beat(&active_panel, beat_acc.rem_euclid(total), -1);
-                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(beat_acc));
+                        let cur = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
+                        let target = step_bar_beat(&active_panel, cur, -1);
+                        beat_offset = target - local_beat.position(frame_now);
+                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(target));
                     }
                     XrAction::NextBar => {
                         let total = active_panel.total_beats().max(1.0);
-                        beat_acc = step_bar_beat(&active_panel, beat_acc.rem_euclid(total), 1);
-                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(beat_acc));
+                        let cur = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
+                        let target = step_bar_beat(&active_panel, cur, 1);
+                        beat_offset = target - local_beat.position(frame_now);
+                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(target));
                     }
                     XrAction::PrevPart => {
                         let next = current_part.saturating_sub(1);
@@ -875,28 +1009,31 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         eprintln!("dist: {dist_step} ({:.2} m)", distance::metres(dist_step as f32));
                     }
                     XrAction::SetBpm(n) => {
+                        let cur = local_beat.position(frame_now);
                         bpm = n as f64;
+                        local_beat = LocalBeat::new(BeatRef::new(cur, bpm / 60.0), frame_now);
+                        live_locked = false;
                         eprintln!("bpm: {bpm:.0}");
                     }
                     XrAction::ReactGood => {
                         react_kind = ReactKind::Good;
                         react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = beat_acc.rem_euclid(total);
+                        let b = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
                         eprintln!("react :) at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactNeutral => {
                         react_kind = ReactKind::Neutral;
                         react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = beat_acc.rem_euclid(total);
+                        let b = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
                         eprintln!("react :| at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactBad => {
                         react_kind = ReactKind::Bad;
                         react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = beat_acc.rem_euclid(total);
+                        let b = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
                         eprintln!("react :( at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::Quit => {
@@ -913,29 +1050,30 @@ pub fn run(opts: RunOptions) -> Result<()> {
             }
 
             if part_changed {
-                let wanted = part_choices[current_part].as_deref();
-                match ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, wanted) {
-                    Ok(panel) => {
-                        match rasterize_score(&panel, &fontdb, SCORE_TEX_WIDTH_PX) {
-                            Ok(raster) => {
-                                device.device_wait_idle()?;
-                                let new_tex = GpuScoreTexture::upload(
-                                    &vk_instance, phys, &device, queue, pool, &raster,
-                                )?;
-                                write_descriptor(&device, desc_set, new_tex.view, sampler);
-                                let old_tex = std::mem::replace(&mut score_tex, new_tex);
-                                old_tex.destroy(&device);
-                                active_panel = panel;
-                                eprintln!(
-                                    "part: {}",
-                                    wanted.unwrap_or("full score")
-                                );
-                            }
-                            Err(e) => eprintln!("score raster failed: {e:#}"),
-                        }
-                    }
-                    Err(e) => eprintln!("voice filter failed: {e}"),
-                }
+                let wanted = part_choices[current_part].clone();
+                let label = wanted.clone().unwrap_or_else(|| "full score".to_string());
+                let _ = raster_tx.send(RasterRequest {
+                    abc_source: abc_source.clone(),
+                    voice_filter: wanted,
+                    label,
+                });
+            }
+
+            // Pick up any finished off-thread score raster without stalling the HMD.
+            let mut latest_ready = None;
+            while let Ok(ready) = raster_rx.try_recv() {
+                latest_ready = Some(ready);
+            }
+            if let Some(ready) = latest_ready {
+                device.wait_for_fences(&[fence], true, u64::MAX)?;
+                let new_tex = GpuScoreTexture::upload(
+                    &vk_instance, phys, &device, queue, pool, &ready.raster,
+                )?;
+                write_descriptor(&device, desc_set, new_tex.view, sampler);
+                let old_tex = std::mem::replace(&mut score_tex, new_tex);
+                old_tex.destroy(&device);
+                active_panel = ready.panel;
+                eprintln!("score: {} ({}x{} px)", ready.label, ready.raster.width, ready.raster.height);
             }
 
             while let Some(event) = xr_instance.poll_event(&mut event_storage)? {
@@ -991,10 +1129,11 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 did_startup_recenter = true;
             }
 
-            let beat_phase = beat_acc.rem_euclid(1.0) as f32;
+            let beat_now = local_beat.position(frame_now) + beat_offset;
+            let beat_phase = beat_now.rem_euclid(1.0) as f32;
             let total_beats = active_panel.total_beats();
             let cursor_uv = if total_beats > 0.0 {
-                active_panel.cursor_uv(beat_acc.rem_euclid(total_beats))
+                active_panel.cursor_uv(beat_now.rem_euclid(total_beats))
             } else {
                 None
             };
