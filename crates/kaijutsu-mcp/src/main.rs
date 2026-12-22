@@ -55,6 +55,9 @@ struct Cli {
 enum Command {
     /// One-shot hook client: reads stdin JSON, sends to daemon socket, prints response.
     Hook(HookArgs),
+    /// Read, wake or press Enter in a tmux pane listed in KJ_WAKE_PANES.
+    #[command(subcommand)]
+    Pane(kaijutsu_mcp::pane::PaneCommand),
 }
 
 /// Connection and server arguments. Declared once, at the top level.
@@ -166,6 +169,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Some(Command::Hook(args)) => run_hook_client(args).await,
+        Some(Command::Pane(command)) => kaijutsu_mcp::pane::run(command),
         None => run_serve(cli.serve).await,
     }
 }

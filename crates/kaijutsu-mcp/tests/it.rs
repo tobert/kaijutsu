@@ -12,6 +12,7 @@ mod hook_client_deadline;
 mod mcp_handshake;
 mod mcp_startup;
 mod mrtr_tasks;
+mod pane;
 mod session_bind_gate_e2e;
 mod session_mirror_e2e;
 mod subscriptions;
