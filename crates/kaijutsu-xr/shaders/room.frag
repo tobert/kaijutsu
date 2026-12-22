@@ -1,10 +1,10 @@
 #version 450
 // Linear-light VR room for kaijutsu-xr.
 // Push constants stay strictly within Vulkan's 128-byte guaranteed minimum:
-//   corner[0..4].xyz = TL, TR, BL, BR world ray directions (after recenter)
+//   corner[0..4].xyz = TL, TR, BL, BR unnormalized world rays on z = -1 plane
 //   corner[0].w      = score texture aspect (width / height)
-//   corner[1].w      = signed/encoded reaction ring (0 none; (0..=1] good, (1..=2] neutral, (2..=3] bad)
-//   corner[2].w      = stand half-width factor (dist_m * width_scale)
+//   corner[1].w      = encoded reaction ring (0 none; (0..=1] good, (1..=2] neutral, (2..=3] bad)
+//   corner[2].w      = stand width factor (half_w = dist_m * width_scale)
 //   corner[3].w      = stand y offset (m)
 
 layout(location = 0) in vec2 uv;
@@ -24,6 +24,143 @@ vec3 qrotate_inv(vec4 q, vec3 v) {
     vec3 u = -q.xyz;
     float s = q.w;
     return 2.0 * dot(u, v) * u + (s * s - dot(u, u)) * v + 2.0 * s * cross(u, v);
+}
+
+// ── Cute Spore-like SDF buddy (inspired by kaibo's dino mascot) ──────────────
+
+float smin(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
+    vec3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+float sdEllipsoid(vec3 p, vec3 r) {
+    float k0 = length(p / r);
+    float k1 = length(p / (r * r));
+    return k0 * (k0 - 1.0) / max(k1, 1e-4);
+}
+
+float sdRoundCone(vec3 p, vec3 a, vec3 b, float r1, float r2) {
+    vec3 ba = b - a;
+    float l2 = dot(ba, ba);
+    float rr = r1 - r2;
+    float a2 = l2 - rr * rr;
+    float il2 = 1.0 / max(l2, 1e-5);
+    vec3 pa = p - a;
+    float y = dot(pa, ba);
+    float z = y - l2;
+    vec3 xvec = pa * l2 - ba * y;
+    float x2 = dot(xvec, xvec);
+    float y2 = y * y * l2;
+    float z2 = z * z * l2;
+    float k = sign(rr) * rr * rr * x2;
+    if (sign(z) * a2 * z2 > k) return sqrt(x2 + z2) * il2 - r2;
+    if (sign(y) * a2 * y2 < k) return sqrt(x2 + y2) * il2 - r1;
+    return (sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+}
+
+// Returns vec2(distance, material_id):
+//   0 = teal dino body, 1 = glossy dark eyes, 2 = cream belly/tie/teeth,
+//   3 = rosy cheeks, 4 = soft parchment thought bubbles
+vec2 buddyMap(vec3 p, float time, float beat_env, float calm, float mic) {
+    // Gentle breathing + beat bounce (softens during calm).
+    float breath = sin(time * mix(2.2, 0.9, calm)) * 0.02;
+    float bounce = beat_env * 0.055 * (1.0 - calm);
+    p.y -= bounce;
+    float sq = 1.0 + breath + bounce * 0.45;
+    p.y /= sq;
+    p.xz *= sqrt(sq);
+
+    // Chubby bean body + head smoothly blended together.
+    float belly = sdEllipsoid(p - vec3(0.0, -0.06, 0.0), vec3(0.36, 0.40, 0.34));
+    float head = sdEllipsoid(p - vec3(0.0, 0.25, 0.06), vec3(0.32, 0.29, 0.30));
+    float body = smin(belly, head, 0.16);
+
+    // Cozy snout bump so the smile reads clearly in 3D.
+    float snout = sdEllipsoid(p - vec3(0.0, 0.21, 0.22), vec3(0.24, 0.15, 0.19));
+    body = smin(body, snout, 0.11);
+
+    // Swept dino tail behind (-z).
+    float tail = sdRoundCone(p, vec3(0.0, -0.22, -0.18), vec3(0.0, -0.28, -0.62), 0.21, 0.07);
+    body = smin(body, tail, 0.14);
+
+    // Cute stubby arms tucked forward.
+    vec3 pa = vec3(abs(p.x), p.y, p.z);
+    float arm = sdCapsule(pa, vec3(0.28, -0.02, 0.14), vec3(0.23, -0.11, 0.29), 0.072);
+    body = smin(body, arm, 0.08);
+
+    // Little round feet resting underneath.
+    float foot = sdEllipsoid(pa - vec3(0.16, -0.43, 0.07), vec3(0.12, 0.075, 0.15));
+    body = smin(body, foot, 0.07);
+
+    // Three soft crest spikes on top of the head + two tiny tail spikes.
+    float sp1 = sdRoundCone(p, vec3(0.0, 0.49, 0.08), vec3(0.0, 0.65, 0.05), 0.075, 0.022);
+    float sp2 = sdRoundCone(p, vec3(0.0, 0.45, -0.07), vec3(0.0, 0.59, -0.12), 0.068, 0.020);
+    float sp3 = sdRoundCone(p, vec3(0.0, 0.36, -0.20), vec3(0.0, 0.48, -0.27), 0.060, 0.018);
+    float tsp1 = sdRoundCone(p, vec3(0.0, -0.14, -0.40), vec3(0.0, -0.03, -0.44), 0.052, 0.016);
+    float tsp2 = sdRoundCone(p, vec3(0.0, -0.18, -0.52), vec3(0.0, -0.09, -0.56), 0.044, 0.014);
+    body = smin(body, sp1, 0.05);
+    body = smin(body, sp2, 0.05);
+    body = smin(body, sp3, 0.05);
+    body = smin(body, tsp1, 0.04);
+    body = smin(body, tsp2, 0.04);
+
+    // Smile groove carved into the snout.
+    float smile_y = 0.165 + (p.x * p.x) * 1.15;
+    float smile = length(vec3(clamp(abs(p.x) - 0.14, 0.0, 1.0), p.y - smile_y, p.z - 0.365)) - 0.022;
+    body = max(body, -smile * 0.75);
+
+    vec2 res = vec2(body, 0.0);
+
+    // Tiny cream chest tie (classic kaibo nod!).
+    float knot = sdEllipsoid(p - vec3(0.0, 0.03, 0.335), vec3(0.042, 0.036, 0.028));
+    float blade = sdRoundCone(p, vec3(0.0, 0.00, 0.34), vec3(0.0, -0.18, 0.355), 0.026, 0.050);
+    float tie = smin(knot, blade, 0.02);
+    if (tie < res.x) res = vec2(tie, 2.0);
+
+    // Two tiny cute top teeth peeking out of the smile.
+    float tooth = sdRoundCone(pa, vec3(0.062, 0.175, 0.375), vec3(0.062, 0.145, 0.372), 0.020, 0.006);
+    if (tooth < res.x) res = vec2(tooth, 2.0);
+
+    // Tall glossy vertical-oval eyes with occasional blink (sleepier in calm).
+    float blink_phase = mod(time, 4.3);
+    float blink = smoothstep(0.0, 0.06, blink_phase) * (1.0 - smoothstep(0.06, 0.14, blink_phase));
+    float eye_open = mix(mix(0.088, 0.018, blink), 0.024, calm);
+    float eyes = sdEllipsoid(pa - vec3(0.115, 0.315, 0.305), vec3(0.044, eye_open, 0.040));
+    if (eyes < res.x) res = vec2(eyes, 1.0);
+
+    // Soft rosy cheek puffs (brighten gently when mic is listening).
+    float cheek = sdEllipsoid(pa - vec3(0.205, 0.215, 0.265), vec3(0.058, 0.038, 0.034));
+    if (cheek < res.x) res = vec2(cheek, 3.0);
+
+    // Drifting thought bubbles rising lazily from above the crest.
+    float t1 = fract(time * 0.22);
+    float t2 = fract(time * 0.22 + 0.34);
+    float t3 = fract(time * 0.22 + 0.67);
+    float b_scale = mix(0.85, 1.25, mic) * mix(1.0, 0.65, calm);
+    float b1 = length(p - vec3(0.26 + sin(time * 1.1) * 0.04, 0.64 + t1 * 0.52, 0.05)) - (0.048 + 0.022 * sin(t1 * 3.14159)) * b_scale;
+    float b2 = length(p - vec3(0.36 + cos(time * 0.9) * 0.05, 0.66 + t2 * 0.66, 0.08)) - (0.072 + 0.034 * sin(t2 * 3.14159)) * b_scale;
+    float b3 = length(p - vec3(0.46 + sin(time * 0.7) * 0.06, 0.70 + t3 * 0.80, 0.04)) - (0.105 + 0.045 * sin(t3 * 3.14159)) * b_scale;
+    float bubbles = min(b1, min(b2, b3));
+    if (bubbles < res.x) res = vec2(bubbles, 4.0);
+
+    return res;
+}
+
+vec3 buddyNormal(vec3 p, float time, float beat_env, float calm, float mic) {
+    const float e = 0.0025;
+    vec2 k = vec2(1.0, -1.0);
+    return normalize(
+        k.xyy * buddyMap(p + k.xyy * e, time, beat_env, calm, mic).x +
+        k.yyx * buddyMap(p + k.yyx * e, time, beat_env, calm, mic).x +
+        k.yxy * buddyMap(p + k.yxy * e, time, beat_env, calm, mic).x +
+        k.xxx * buddyMap(p + k.xxx * e, time, beat_env, calm, mic).x
+    );
 }
 
 void main() {
@@ -75,11 +212,12 @@ void main() {
     }
 
     // Forward music stand panel textured directly from the engraved `lay_out` SVG.
+    float stand_t = 1e9;
+    float half_w = dist_m * width_scale;
     if (dir.z < -0.01) {
         float t = (-dist_m - eye.z) / dir.z;
         if (t > 0.0) {
             vec3 p = eye + dir * t;
-            float half_w = dist_m * width_scale;
             float half_h = half_w / aspect;
             float py = p.y - y_offset;
             float dx = abs(p.x) - half_w;
@@ -87,6 +225,7 @@ void main() {
             float box_dist = length(max(vec2(dx, dy), 0.0)) + min(max(dx, dy), 0.0);
             float border = exp(-abs(box_dist) * (70.0 / dist_m));
             if (box_dist <= 0.0) {
+                stand_t = t;
                 vec2 suv = vec2(
                     (p.x + half_w) / (2.0 * half_w),
                     (half_h - py) / (2.0 * half_h)
@@ -108,6 +247,75 @@ void main() {
         }
     }
 
+    // Raymarch our cute SDF buddy beside the right edge of the score stand,
+    // turned slightly inward toward the wearer. Tight bounding-sphere early-out
+    // keeps rays that miss him virtually free.
+    float buddy_scale = max(dist_m * 0.22, 0.32);
+    vec3 buddy_center = vec3(half_w + buddy_scale * 1.15, -0.32, -dist_m + buddy_scale * 0.35);
+    float bound_r = buddy_scale * 2.1;
+    vec3 oc = eye - buddy_center;
+    float proj = dot(oc, dir);
+    float disc = proj * proj - (dot(oc, oc) - bound_r * bound_r);
+    if (disc > 0.0) {
+        float t_near = max(-proj - sqrt(disc), 0.0);
+        float t_far = min(-proj + sqrt(disc), stand_t);
+        if (t_near < t_far) {
+            // Turn buddy inward ~28 deg to face the wearer warmly.
+            const float ca = cos(0.49);
+            const float sa = sin(0.49);
+            float t = t_near;
+            float hit_mat = -1.0;
+            vec3 hit_lp = vec3(0.0);
+            for (int i = 0; i < 48; i++) {
+                vec3 wp = eye + dir * t - buddy_center;
+                vec3 lp = vec3(ca * wp.x + sa * wp.z, wp.y, -sa * wp.x + ca * wp.z) / buddy_scale;
+                vec2 d = buddyMap(lp, time, beat_env, calm, mic);
+                if (d.x < 0.004) {
+                    hit_mat = d.y;
+                    hit_lp = lp;
+                    break;
+                }
+                t += d.x * buddy_scale;
+                if (t > t_far) break;
+            }
+            if (hit_mat >= 0.0) {
+                vec3 ln = buddyNormal(hit_lp, time, beat_env, calm, mic);
+                vec3 wn = normalize(vec3(ca * ln.x - sa * ln.z, ln.y, sa * ln.x + ca * ln.z));
+                vec3 ldir = normalize(vec3(-0.45, 0.72, 0.55));
+                vec3 hvec = normalize(ldir - dir);
+                float diff = max(dot(wn, ldir), 0.0);
+                float rim = pow(1.0 - max(dot(wn, -dir), 0.0), 3.0);
+                float spec = pow(max(dot(wn, hvec), 0.0), 32.0);
+
+                // Linear-light vinyl-toy palette (kaibo teal + cream + soft blush).
+                vec3 base_col = mix(vec3(0.04, 0.28, 0.26), vec3(0.03, 0.16, 0.20), calm);
+                float spec_amt = 0.22;
+                float rim_amt = 0.40;
+                if (hit_mat > 3.5) {
+                    // Thought bubbles: luminous warm parchment (soft orange when mic open).
+                    base_col = mix(vec3(0.55, 0.48, 0.38), vec3(0.85, 0.36, 0.18), mic * 0.65);
+                    spec_amt = 0.55;
+                    rim_amt = 0.75;
+                } else if (hit_mat > 2.5) {
+                    // Rosy cheeks (warm up gently when mic is listening).
+                    base_col = mix(vec3(0.55, 0.19, 0.20), vec3(0.85, 0.28, 0.18), mic * 0.5);
+                } else if (hit_mat > 1.5) {
+                    // Cream tie & cute teeth.
+                    base_col = vec3(0.68, 0.60, 0.45);
+                } else if (hit_mat > 0.5) {
+                    // Glossy dark eyes.
+                    base_col = vec3(0.012, 0.015, 0.020);
+                    spec_amt = 1.15;
+                }
+
+                vec3 bcol = base_col * (0.28 + 0.85 * diff)
+                    + vec3(0.45, 0.75, 0.72) * rim * rim_amt * (1.0 - 0.35 * calm)
+                    + vec3(0.95, 0.92, 0.86) * spec * spec_amt;
+                col = bcol;
+            }
+        }
+    }
+
     // Reticle, mic-open halo, and reaction ring anchored at stand depth (`dist_m`)
     // along the head-forward ray so both eyes converge cleanly without diplopia.
     vec3 head_fwd = qrotate_inv(vec4(-pc.head.xyz, pc.head.w), vec3(0.0, 0.0, -1.0));
@@ -116,7 +324,6 @@ void main() {
         float t_ret = dist_m / denom;
         vec3 target = head_fwd * dist_m;
         vec3 hit = eye + dir * t_ret;
-        // Angular offset as seen from the stand-depth convergence point.
         float angle = length(hit - target) / dist_m;
         float dot_reticle = smoothstep(0.0055, 0.0022, angle);
         col = mix(col, vec3(0.55, 0.62, 0.70), dot_reticle * 0.55);
