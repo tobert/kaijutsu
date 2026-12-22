@@ -4,6 +4,13 @@ use crate::ast::{Accidental, Clef, Key, Mode, NoteName};
 use crate::feedback::FeedbackCollector;
 
 /// Parse a K: field value (e.g., "G", "Am", "D dorian", "F#m", "Bb")
+/// Whether an inline `K:` value names a key. `[K:bass]` and other bare
+/// attributes leave the key as it was.
+pub(crate) fn names_key(value: &str) -> bool {
+    let mut attrs = KeyAttrs::default();
+    value.split_whitespace().any(|token| !attrs.absorb_token(token) && !token.eq_ignore_ascii_case("perc"))
+}
+
 pub fn parse_key_field(value: &str, collector: &mut FeedbackCollector) -> Key {
     // Pre-extract attribute clauses (clef=, transpose=, octave=,
     // stafflines=, middle=) and bare clef shorthands (bass, treble,

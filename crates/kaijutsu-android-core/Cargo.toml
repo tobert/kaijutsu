@@ -28,6 +28,7 @@ kaijutsu-types.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 rand.workspace = true
+png = "0.18"
 resvg = "0.47"
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "ogg", "vorbis"] }
 tiny-skia = "0.12"

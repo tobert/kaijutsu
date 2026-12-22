@@ -82,6 +82,8 @@ fn parse_body_inner(
     // vec takes its place; on `)` we pop, wrap the inner as
     // `Element::SlurGroup`, and resume the outer.
     let mut slur_stack: Vec<Vec<Element>> = Vec::new();
+    // Open slurs past `DEEPEST_NESTING`, whose `)` must be dropped too.
+    let mut dropped_slurs = 0usize;
     // Tracks whether `remaining` is positioned at the start of a body
     // line. Field-style markers like `w:` are only valid at line start,
     // so this flag is what distinguishes the lyric line `w: doh re mi`
@@ -187,13 +189,9 @@ fn parse_body_inner(
             continue;
         }
 
-        // Backtick beam-break per §4.7. A run of ` chars collapses to
-        // a single `Element::BeamBreak` — renderers use it to split
-        // beam/flag groups; consumers that don't care can ignore it.
+        // Back quotes only make the source easier to read (§4.7).
         if remaining.starts_with('`') {
-            let n = remaining.chars().take_while(|c| *c == '`').count();
-            remaining = &remaining[n..];
-            elements.push(Element::BeamBreak);
+            remaining = remaining.trim_start_matches('`');
             at_line_start = false;
             continue;
         }
@@ -267,6 +265,22 @@ fn parse_body_inner(
             continue;
         }
 
+        // `(3(abc)` opens a slur at the first note of a tuplet. Read it as
+        // `((3abc)`, which marks the same notes.
+        if remaining.starts_with('(') && slur_stack.len() < DEEPEST_NESTING {
+            let mut ahead = remaining;
+            if let Some(ratio) = try_parse_tuplet_ratio(&mut ahead, &mut FeedbackCollector::new())
+                && ahead.starts_with('(')
+                && !ahead[1..].starts_with(|c: char| c.is_ascii_digit())
+            {
+                remaining = &ahead[1..];
+                slur_stack.push(std::mem::take(&mut elements));
+                elements.push(Element::Tuplet(parse_tuplet_elements(&mut remaining, collector, ratio, 0)));
+                at_line_start = false;
+                continue;
+            }
+        }
+
         // Slur open: `(` not followed by a digit (tuplets `(3…` are
         // matched later by `try_parse_element`). Push the current
         // scope and accumulate inner elements into a fresh vec.
@@ -274,8 +288,12 @@ fn parse_body_inner(
             && !remaining.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
         {
             remaining = &remaining[1..];
-            let outer = std::mem::take(&mut elements);
-            slur_stack.push(outer);
+            if slur_stack.len() < DEEPEST_NESTING {
+                slur_stack.push(std::mem::take(&mut elements));
+            } else {
+                if dropped_slurs == 0 { collector.warning("Slurs nested too deeply — ignoring the inner ones"); }
+                dropped_slurs += 1;
+            }
             at_line_start = false;
             continue;
         }
@@ -285,7 +303,9 @@ fn parse_body_inner(
         // and is silently dropped.
         if remaining.starts_with(')') {
             remaining = &remaining[1..];
-            if let Some(outer) = slur_stack.pop() {
+            if dropped_slurs > 0 {
+                dropped_slurs -= 1;
+            } else if let Some(outer) = slur_stack.pop() {
                 let inner = std::mem::replace(&mut elements, outer);
                 elements.push(Element::SlurGroup { elements: inner });
             } else {
@@ -764,8 +784,22 @@ fn parse_ending_list(input: &str) -> (Vec<u8>, usize) {
     (nums, i)
 }
 
+/// Slurs and tuplets nest this deep at most. Readers of the tree recurse, so
+/// a run of open parentheses must not decide how deep.
+const DEEPEST_NESTING: usize = 32;
+
 /// Try to parse a tuplet (3abc
 fn try_parse_tuplet(input: &mut &str, collector: &mut FeedbackCollector) -> Option<Tuplet> {
+    try_parse_nested_tuplet(input, collector, 0)
+}
+
+fn try_parse_nested_tuplet(input: &mut &str, collector: &mut FeedbackCollector, depth: usize) -> Option<Tuplet> {
+    let ratio = try_parse_tuplet_ratio(input, collector)?;
+    Some(parse_tuplet_elements(input, collector, ratio, depth))
+}
+
+/// Parse `(p:q:r` into its three numbers.
+fn try_parse_tuplet_ratio(input: &mut &str, collector: &mut FeedbackCollector) -> Option<(u8, u8, u8)> {
     if !input.starts_with('(') {
         return None;
     }
@@ -839,7 +873,12 @@ fn try_parse_tuplet(input: &mut &str, collector: &mut FeedbackCollector) -> Opti
     } else {
         (default_q, p)
     };
+    Some((p, q, r))
+}
 
+fn parse_tuplet_elements(
+    input: &mut &str, collector: &mut FeedbackCollector, (p, q, r): (u8, u8, u8), depth: usize,
+) -> Tuplet {
     // Parse r elements. A voice switch can't appear inside a tuplet, so
     // discovered voice defs are routed to a throwaway sink here.
     let mut elements = Vec::new();
@@ -848,14 +887,18 @@ fn try_parse_tuplet(input: &mut &str, collector: &mut FeedbackCollector) -> Opti
         // Skip spaces
         skip_spaces(input);
 
-        if let Some(elem) = try_parse_element(input, collector, &mut tuplet_voice_defs) {
+        if input.starts_with('(') {
+            if depth >= DEEPEST_NESTING { break; }
+            let Some(inner) = try_parse_nested_tuplet(input, collector, depth + 1) else { break };
+            elements.push(Element::Tuplet(inner));
+        } else if let Some(elem) = try_parse_element(input, collector, &mut tuplet_voice_defs) {
             elements.push(elem);
         } else {
             break;
         }
     }
 
-    Some(Tuplet { p, q, elements })
+    Tuplet { p, q, elements }
 }
 
 /// Try to parse grace notes {g} or {/g}
@@ -995,7 +1038,7 @@ fn is_decoration_target(c: char) -> bool {
         | 'z' | 'x' | 'Z' | 'X'        // rests
         | '[' | '{'                    // chord, grace group
         | '.' | '~' | '!' | '+'        // stacked symbol decorations
-        | 'H' | 'T' | 'u' | 'v'        // stacked letter decorations
+        | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' // stacked letter decorations
     )
 }
 
@@ -1011,26 +1054,24 @@ fn try_parse_decoration(input: &mut &str) -> Option<crate::ast::Decoration> {
         *input = &input[1..];
         return Some(Decoration::Roll);
     }
-    // Letter decorations H/T/u/v (§4.14). They are never note names, so they
-    // fire whenever followed by something they can decorate — a note, accidental,
-    // rest, chord, grace group, or another (stacked) decoration. The old guard
-    // rejected *any* alphabetic follower, which meant they never fired before a
-    // note (the whole point), so the short forms were dead.
-    if input.starts_with('H') && input.chars().nth(1).is_some_and(is_decoration_target) {
+    // Letter decorations (§4.14). They are never note names, so they fire
+    // whenever followed by something they can decorate.
+    let mut chars = input.chars();
+    let name = match chars.next() {
+        Some('H') => "fermata",
+        Some('L') => "accent",
+        Some('M') => "lowermordent",
+        Some('O') => "coda",
+        Some('P') => "uppermordent",
+        Some('S') => "segno",
+        Some('T') => "trill",
+        Some('u') => "upbow",
+        Some('v') => "downbow",
+        _ => "",
+    };
+    if !name.is_empty() && chars.next().is_some_and(is_decoration_target) {
         *input = &input[1..];
-        return Some(Decoration::Fermata);
-    }
-    if input.starts_with('T') && input.chars().nth(1).is_some_and(is_decoration_target) {
-        *input = &input[1..];
-        return Some(Decoration::Trill);
-    }
-    if input.starts_with('u') && input.chars().nth(1).is_some_and(is_decoration_target) {
-        *input = &input[1..];
-        return Some(Decoration::UpBow);
-    }
-    if input.starts_with('v') && input.chars().nth(1).is_some_and(is_decoration_target) {
-        *input = &input[1..];
-        return Some(Decoration::DownBow);
+        return Some(decoration_from_name(name));
     }
 
     // Long form decorations !trill!, !fermata!, etc. — and the
@@ -1071,14 +1112,14 @@ fn decoration_from_name(name: &str) -> crate::ast::Decoration {
     match name {
         "trill" => Decoration::Trill,
         "fermata" => Decoration::Fermata,
-        "accent" => Decoration::Accent,
+        "accent" | "emphasis" | ">" => Decoration::Accent,
         "staccato" => Decoration::Staccato,
         "roll" => Decoration::Roll,
         "upbow" => Decoration::UpBow,
         "downbow" => Decoration::DownBow,
         "turn" => Decoration::Turn,
-        "mordent" => Decoration::Mordent { upper: true },
-        "lowermordent" => Decoration::Mordent { upper: false },
+        "mordent" | "lowermordent" => Decoration::Mordent { upper: false },
+        "uppermordent" | "pralltriller" => Decoration::Mordent { upper: true },
         "p" => Decoration::Dynamic(crate::ast::Dynamic::P),
         "pp" => Decoration::Dynamic(crate::ast::Dynamic::PP),
         "ppp" => Decoration::Dynamic(crate::ast::Dynamic::PPP),

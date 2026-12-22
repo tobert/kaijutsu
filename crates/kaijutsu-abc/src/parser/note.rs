@@ -176,6 +176,10 @@ pub fn parse_chord(input: &mut &str) -> PResult<Chord> {
         numerator: first.numerator * outer.numerator,
         denominator: first.denominator * outer.denominator,
     };
+    // A tie after the chord ties every note in it (§4.11).
+    if opt('-').parse_next(input)?.is_some() {
+        notes.iter_mut().for_each(|note| note.tie = true);
+    }
 
     Ok(Chord { notes, duration })
 }

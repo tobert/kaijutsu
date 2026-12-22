@@ -6665,7 +6665,6 @@ dependencies = [
  "pretty_assertions",
  "serde",
  "skrifa 0.42.1",
- "thiserror 2.0.21",
  "winnow 0.6.26",
 ]
 
@@ -6716,6 +6715,7 @@ dependencies = [
  "kaijutsu-server",
  "kaijutsu-types",
  "parking_lot",
+ "png",
  "rand 0.10.4",
  "resvg",
  "russh",

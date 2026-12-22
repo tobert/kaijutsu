@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 winnow = "0.6"
 serde = { workspace = true }
-thiserror = { workspace = true }
 skrifa = "0.42"
 kurbo.workspace = true
 

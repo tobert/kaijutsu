@@ -13,9 +13,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kaijutsu_abc::ast::Tune;
 use kaijutsu_abc::engrave::{
     EngravingOptions,
-    ir::engraving_bounds,
+    ir::system_bounds,
     layout::engrave_systems,
-    svg::to_svg,
+    svg::to_svg_in,
 };
 use kaijutsu_types::{BlockId, BlockSnapshot, ContentType, Status};
 use ratatui::style::Modifier;
@@ -242,7 +242,8 @@ pub(crate) fn engrave_measured_systems(
         .iter()
         .enumerate()
         .filter_map(|(idx, elems)| {
-            let bounds = engraving_bounds(elems, opts.margin);
+            // One page width for every system keeps the staff size constant.
+            let bounds = system_bounds(elems, opts.margin, svg_width);
             let (_, rows, _) = fit_svg_cells(
                 bounds.width.round() as f32,
                 bounds.height.round() as f32,
@@ -250,7 +251,7 @@ pub(crate) fn engrave_measured_systems(
                 max_rows_per_system,
                 cell_px,
             )?;
-            let svg = to_svg(elems, opts.margin, &opts.color);
+            let svg = to_svg_in(elems, &bounds, &opts.color);
             let key = cache_key(raw, tune_idx, idx, cols, max_rows_per_system, fg_hex);
             Some(EngravedSystem { svg, rows, key })
         })

@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use kaijutsu_abc::engrave::{
     EngravingOptions,
-    ir::engraving_bounds,
+    ir::system_bounds,
     layout::engrave_systems,
-    svg::{to_svg, write_elements},
+    svg::{to_svg_in, write_elements},
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -281,14 +281,9 @@ fn get_or_build_abc_layout(
             }
         };
         for elems in engrave_systems(&engraved_tune, &opts, svg_width) {
-            if elems.is_empty() {
-                continue;
-            }
-            let bounds = engraving_bounds(&elems, opts.margin);
-            if bounds.width <= 0.0 || bounds.height <= 0.0 {
-                continue;
-            }
-            let svg = to_svg(&elems, opts.margin, &opts.color);
+            // One page width for every system keeps the staff size constant.
+            let bounds = system_bounds(&elems, opts.margin, svg_width);
+            let svg = to_svg_in(&elems, &bounds, &opts.color);
             let px_scale = (width_clamped as f64 / bounds.width).min(MAX_RASTER_HEIGHT as f64 / bounds.height);
             let px_w = ((bounds.width * px_scale).round() as u32).clamp(1, MAX_RASTER_WIDTH);
             let px_h = ((bounds.height * px_scale).round() as u32).clamp(1, MAX_RASTER_HEIGHT);
@@ -378,7 +373,7 @@ pub fn render_abc_system_png_for_voice(
         .systems
         .get(system_index)
         .ok_or_else(|| format!("system index {system_index} out of range ({})", layout.systems.len()))?;
-    let png = render_svg_to_png(&sys.svg, target_width_px, Some(SCORE_PAPER_BG))?;
+    let png = render_svg_to_png(&sys.svg, sys.meta.width, Some(SCORE_PAPER_BG))?;
     LAST_ABC_ENGRAVE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     Ok(png)
 }
@@ -484,9 +479,32 @@ pub fn render_svg_to_png(
     }
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    pixmap
-        .encode_png()
-        .map_err(|e| format!("PNG encode failed: {e}"))
+    encode_png(&pixmap)
+}
+
+/// Encode a pixmap as PNG. Encoding takes most of the time to show a score,
+/// so this trades file size for speed: the bytes only cross JNI to be decoded
+/// again. An opaque picture drops its alpha channel.
+fn encode_png(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
+    let opaque = pixmap.pixels().iter().all(|p| p.alpha() == u8::MAX);
+    let mut data = Vec::with_capacity(pixmap.data().len());
+    for pixel in pixmap.pixels() {
+        let c = pixel.demultiply();
+        data.extend_from_slice(&[c.red(), c.green(), c.blue()]);
+        if !opaque {
+            data.push(c.alpha());
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, pixmap.width(), pixmap.height());
+    encoder.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&data))
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
 }
 
 /// Engrave an ABC notation string into a stacked multi-system SVG sized for
@@ -518,13 +536,7 @@ pub fn engrave_abc_to_svg(abc_source: &str, target_width_px: u32) -> Result<Stri
     for tune in &parsed.value {
         let systems = engrave_systems(tune, &opts, svg_width);
         for elems in &systems {
-            if elems.is_empty() {
-                continue;
-            }
-            let bounds = engraving_bounds(elems, opts.margin);
-            if bounds.width <= 0.0 || bounds.height <= 0.0 {
-                continue;
-            }
+            let bounds = system_bounds(elems, opts.margin, svg_width);
             let mut inner = String::with_capacity(2048);
             write_elements(&mut inner, elems, &opts.color);
             if !system_blocks.is_empty() {
@@ -577,12 +589,59 @@ K:G
 GABc dedB|cBAG D2D2|
 ";
 
+    /// Decode a PNG to its size and RGB pixels.
+    fn decode(png: &[u8]) -> (usize, usize, Vec<[u8; 3]>) {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().expect("PNG header");
+        let mut data = vec![0; reader.output_buffer_size().expect("PNG size")];
+        let info = reader.next_frame(&mut data).expect("PNG pixels");
+        let step = info.color_type.samples();
+        let pixels = data[..info.buffer_size()].chunks_exact(step).map(|p| [p[0], p[1], p[2]]).collect();
+        (info.width as usize, info.height as usize, pixels)
+    }
+
+    /// Rows of the staff lines, read just right of the margin, where nothing
+    /// else is drawn on a single staff.
+    fn staff_rows(png: &[u8], margin: usize) -> Vec<usize> {
+        let (width, height, pixels) = decode(png);
+        let dark = |y: usize| pixels[y * width + margin + 3][0] < 200;
+        (1..height).filter(|&y| dark(y) && !dark(y - 1)).collect()
+    }
+
     #[test]
-    fn engraves_and_rasterizes_abc_to_valid_png() {
-        let png = render_abc_to_png(SAMPLE_ABC, 960).expect("render ABC to PNG");
-        // PNG magic header
-        assert!(png.len() > 256, "expected non-trivial PNG, got {} bytes", png.len());
-        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    fn a_whole_tune_renders_at_the_requested_width() {
+        let (width, height, pixels) = decode(&render_abc_to_png(SAMPLE_ABC, 960).expect("render ABC to PNG"));
+        assert_eq!(width, 960);
+        assert!(height > 100, "{height}");
+        let dark = pixels.iter().filter(|p| p[0] < 100).count();
+        assert!(dark > 1000 && dark < pixels.len() / 4, "{dark} dark pixels");
+    }
+
+    /// A view narrower than the smallest layout still gets the size it was told.
+    #[test]
+    fn a_narrow_view_gets_the_measured_size() {
+        let page = measure_abc_systems(SAMPLE_ABC, 200, 100).expect("measure");
+        let (width, height, _) = decode(&render_abc_system_png(SAMPLE_ABC, 0, 200, 100).expect("render"));
+        assert_eq!((width, height), (page.systems[0].width as usize, page.systems[0].height as usize));
+    }
+
+    /// Every system of a page is drawn at one scale, including a last one
+    /// that does not fill its line.
+    #[test]
+    fn all_systems_share_one_staff_size() {
+        let abc = "X:1\nT:A title that is a good deal wider than the page it goes on\nM:4/4\nL:1/8\nK:Bb clef=bass\nB,CDE FGAB|c,d,e,f, g,4|B,8|]\n";
+        let page = measure_abc_systems(abc, 500, 100).expect("measure");
+        assert!(page.system_count >= 2);
+        let mut gaps = Vec::new();
+        for i in 0..page.system_count {
+            let png = render_abc_system_png(abc, i, 500, 100).expect("render");
+            let (width, height, _) = decode(&png);
+            assert_eq!((width, height), (page.systems[i as usize].width as usize, page.systems[i as usize].height as usize));
+            assert_eq!(width, 500);
+            let rows = staff_rows(&png, 14 * 500 / 250);
+            let lines = &rows[rows.len() - 5..];
+            gaps.push(lines[4] - lines[0]);
+        }
+        assert!(gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1, "{gaps:?}");
     }
 
     #[test]
@@ -600,23 +659,23 @@ K:F#m
         let compact = measure_abc_systems(longer_abc, 960, 80).expect("measure 80%");
         let large = measure_abc_systems(longer_abc, 960, 140).expect("measure 140%");
         assert_eq!(compact.title, "Anime OST Jam");
-        assert!(compact.system_count >= 1);
         assert!(
-            large.system_count >= compact.system_count,
-            "larger staff scale ({}) should reflow into at least as many systems as smaller ({})",
+            large.system_count > compact.system_count,
+            "larger staff scale ({}) should take more systems than smaller ({})",
             large.system_count,
             compact.system_count
         );
         let sys0_png = render_abc_system_png(longer_abc, 0, 960, 110).expect("render system 0");
-        assert_eq!(&sys0_png[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(decode(&sys0_png).0, 960);
     }
 
     #[test]
     fn rasterizes_plain_svg_to_valid_png() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" width="120" height="60"><rect x="4" y="4" width="112" height="52" rx="8" fill="#4f46e5"/></svg>"##;
         let png = render_svg_to_png(svg, 480, None).expect("render SVG to PNG");
-        assert!(png.len() > 64);
-        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        let (width, height, pixels) = decode(&png);
+        assert_eq!((width, height), (480, 240));
+        assert_eq!(pixels[120 * width + 240], [0x4f, 0x46, 0xe5]);
     }
 
     #[test]
@@ -660,7 +719,8 @@ K:Bb
         );
 
         let png2 = render_abc_system_png_for_voice(duet, 0, 960, 105, Some("2")).expect("render part 2");
-        assert_eq!(&png2[0..8], b"\x89PNG\r\n\x1a\n");
+        let rows = staff_rows(&png2, 28);
+        assert!((5..10).contains(&rows.len()), "one staff under a title: {rows:?}");
 
         // Missing requested voice must NOT silently substitute another part or full score.
         let missing = measure_abc_systems_for_voice(duet, 960, 105, Some("Tuba")).expect("missing voice manifest");

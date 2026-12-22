@@ -4,30 +4,25 @@
 //! file in `tests/` must be added here or it never runs.
 
 mod alt_decorations;
-mod beam_break;
 mod chord_midi;
 mod broken_rhythm;
-mod clefs_and_voices;
 mod continuation_lines;
-mod decorations;
 mod drums_chair;
-mod engrave_tests;
+mod engraving;
 mod file_header_inheritance;
 mod fixture_tests;
-mod grace_notes;
 mod inline_info_fields;
 mod key_attributes;
 mod line_continuation;
 mod lyrics;
-mod lyrics_render;
 mod nth_ending;
 mod parse_mode;
-mod repeats_and_endings;
+mod reflow;
 mod robustness;
+mod score;
 mod spec_fixtures;
 mod symbol_lines;
 mod transcribe;
-mod ties_and_slurs;
 mod voice_overlay;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.
@@ -56,7 +51,7 @@ fn every_test_file_is_built() {
             wrong.push(stem);
         }
     }
-    assert!(checked > 20, "read only {checked} files from tests/");
+    assert!(checked > 15, "read only {checked} files from tests/");
     assert!(
         wrong.is_empty(),
         "each of these tests/ files must be a `mod` in tests/it.rs or a `[[test]]` in \

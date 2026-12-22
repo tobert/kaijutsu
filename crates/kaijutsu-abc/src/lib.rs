@@ -268,6 +268,9 @@ fn format_element(output: &mut String, element: &Element) {
                         output.push(',');
                     }
                 }
+                if note.tie {
+                    output.push('-');
+                }
             }
             output.push(']');
             format_duration(output, &chord.duration);
@@ -304,7 +307,6 @@ fn format_element(output: &mut String, element: &Element) {
         },
         Element::LineBreak => output.push('\n'),
         Element::Space => output.push(' '),
-        Element::BeamBreak => output.push('`'),
         Element::ChordSymbol(symbol) => {
             output.push('"');
             output.push_str(symbol);

@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-use kurbo::{Affine, BezPath, Point};
+use kurbo::{Affine, Point};
 use peniko::Brush;
 
 use kaijutsu_abc::engrave::font::{font_bytes, font_cache};
@@ -50,7 +50,7 @@ static WARNED_MISSING: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 /// * `offset` — block-local (pad_left, pad_top) offset, added after the
 ///   origin-relative, block-scaled position
 /// * `origin` — `(origin_x, origin_y)` from
-///   `text::abc::compute_engraving_bounds` — the same origin
+///   `kaijutsu_abc::engrave::ir::engraving_bounds` — the same origin
 ///   `collect_music_geometry`/`collect_music_text_glyphs` subtract, so
 ///   glyphs, geometry, and text all land in the same coordinate space
 /// * `block_scale` — the width/`SVG_MAX_HEIGHT` scale-to-fit factor applied
@@ -125,13 +125,6 @@ pub fn collect_music_glyphs(
 /// geometry, glyphs, and text all land in one coordinate space.
 /// `raster_scale` is the target's physical pixels per logical pixel. Lines
 /// are at least one physical pixel wide so they cover a pixel center.
-///
-/// A `Path` whose `d` fails to parse, or that specifies `fill: false` (no
-/// current engraver emitter produces a stroked Path — stroking an
-/// arbitrary outline as a ribbon is a materially different problem from
-/// filling one, not worth guessing at for input that doesn't exist yet),
-/// is skipped and logged once, never panics: ABC input is arbitrary text,
-/// not vetted before it reaches engraving.
 pub fn collect_music_geometry(
     elements: &[EngravingElement],
     offset: (f64, f64),
@@ -177,23 +170,8 @@ pub fn collect_music_geometry(
                 );
                 vertices.extend_from_slice(&quad);
             }
-            EngravingElement::Path { d, fill, .. } => {
-                if !*fill {
-                    bevy::log::warn_once!(
-                        "music geometry bridge: Path with fill=false is not \
-                         supported (no current engraver emitter produces \
-                         one) — skipping"
-                    );
-                    continue;
-                }
-                let Ok(path) = BezPath::from_svg(d) else {
-                    bevy::log::warn_once!(
-                        "music geometry bridge: failed to parse Path d={d:?} \
-                         — skipping"
-                    );
-                    continue;
-                };
-                let path = transform * &path;
+            EngravingElement::Path { path } => {
+                let path = transform * path;
                 for polygon in geometry::flatten_to_polygons(&path, TOLERANCE_PX) {
                     for tri in geometry::triangulate_polygon(&polygon) {
                         for p in tri {
@@ -313,7 +291,7 @@ mod tests {
     use super::*;
     use bevy::prelude::Assets;
     use bevy::prelude::Image;
-    use kaijutsu_abc::engrave::EngravingElement;
+    use kurbo::{BezPath, Circle, Shape};
 
     fn glyph_elem(codepoint: u32, x: f64, y: f64, scale: f64) -> EngravingElement {
         EngravingElement::Glyph {
@@ -321,7 +299,6 @@ mod tests {
             x,
             y,
             scale,
-            source_span: (0, 0),
         }
     }
 
@@ -445,20 +422,14 @@ mod tests {
                 x2: 10.0,
                 y2: 0.0,
                 width: 0.5,
-                source_span: (0, 0),
             },
             EngravingElement::Text {
                 content: "Title".to_string(),
                 x: 0.0,
                 y: 0.0,
                 size: 12.0,
-                source_span: (0, 0),
             },
-            EngravingElement::Path {
-                d: "M0 0 L1 1".to_string(),
-                fill: false,
-                source_span: (0, 0),
-            },
+            EngravingElement::Path { path: BezPath::new() },
         ];
         let brush = Brush::Solid(peniko::Color::WHITE);
 
@@ -485,7 +456,7 @@ mod tests {
                 x1: 0.0, y1: 0.0,
                 x2: if horizontal { 100.0 } else { 0.0 },
                 y2: if horizontal { 0.0 } else { 100.0 },
-                width: 0.5, source_span: (0, 0),
+                width: 0.5,
             };
             let verts = collect_music_geometry(&[line], (0.0, 0.0), (0.0, 0.0), 0.4, &brush, raster_scale);
             let coord = |v: &GeometryVertex| (if horizontal { v.y } else { v.x }) * raster_scale as f32;
@@ -504,7 +475,7 @@ mod tests {
         let tune = kaijutsu_abc::parse(abc).value.remove(0);
         let options = kaijutsu_abc::engrave::EngravingOptions::default();
         let elements = kaijutsu_abc::engrave::layout::engrave(&tune, &options);
-        let bounds = crate::text::abc::compute_engraving_bounds(&elements, options.margin);
+        let bounds = kaijutsu_abc::engrave::ir::engraving_bounds(&elements, options.margin);
         let scale = 930.0 / bounds.width;
         let brush = Brush::Solid(peniko::Color::WHITE);
         let verts = collect_music_geometry(&elements[..5], (0.0, 0.0), (bounds.origin_x, bounds.origin_y), scale, &brush, 1.0);
@@ -530,7 +501,6 @@ mod tests {
             x2: 12.0,
             y2: 4.0,
             width: 1.0,
-            source_span: (0, 0),
         }];
         let brush = Brush::Solid(peniko::Color::new([1.0, 1.0, 1.0, 1.0]));
 
@@ -545,19 +515,14 @@ mod tests {
         assert!(ys.iter().any(|&y| (y - 4.0).abs() < 1e-4), "{ys:?}");
     }
 
-    /// A beam's parallelogram path (matches `emit_beam`'s "M L L L Z"
-    /// shape exactly) has no curves, so `collect_music_geometry` must
+    /// A beam's parallelogram path has no curves, so `collect_music_geometry` must
     /// triangulate it exactly — 2 triangles, 6 vertices, area preserved
     /// under the offset/origin/block_scale transform.
     #[test]
     fn straight_path_beam_triangulates_to_two_triangles_with_scaled_area() {
         // A 10x2 rectangle at the origin, in IR units.
-        let d = "M 0 0 L 10 0 L 10 2 L 0 2 Z".to_string();
-        let elements = vec![EngravingElement::Path {
-            d,
-            fill: true,
-            source_span: (0, 0),
-        }];
+        let path = BezPath::from_svg("M 0 0 L 10 0 L 10 2 L 0 2 Z").unwrap();
+        let elements = vec![EngravingElement::Path { path }];
         let brush = Brush::Solid(peniko::Color::WHITE);
 
         let block_scale = 3.0;
@@ -577,24 +542,15 @@ mod tests {
         assert!((area - expected).abs() < 1e-6, "area={area} expected={expected}");
     }
 
-    /// A repeat-dot circle (matches `emit_repeat_dots`'s "M A A Z" shape —
-    /// the same SVG-arc encoding a real tune emits) must flatten and
+    /// A repeat-dot circle must flatten and
     /// triangulate to a filled polygon whose area approximates the true
     /// circle, not silently vanish just because it has no straight-line
     /// fast path.
     #[test]
     fn circular_repeat_dot_path_triangulates_to_a_circle_shaped_area() {
         let r = 4.0;
-        let (cx, cy) = (0.0, 0.0);
-        let d = format!(
-            "M {:.3} {:.3} A {:.3} {:.3} 0 1 0 {:.3} {:.3} A {:.3} {:.3} 0 1 0 {:.3} {:.3} Z",
-            cx - r, cy, r, r, cx + r, cy, r, r, cx - r, cy,
-        );
-        let elements = vec![EngravingElement::Path {
-            d,
-            fill: true,
-            source_span: (0, 0),
-        }];
+        let path = Circle::new((0.0, 0.0), r).to_path(0.01);
+        let elements = vec![EngravingElement::Path { path }];
         let brush = Brush::Solid(peniko::Color::WHITE);
 
         let verts = collect_music_geometry(&elements, (0.0, 0.0), (0.0, 0.0), 1.0, &brush, 1.0);
@@ -621,17 +577,12 @@ mod tests {
         assert!(relative_err < 0.2, "area={area} expected={expected} relative_err={relative_err}");
     }
 
-    /// A tie/slur lens (the exact "M Q Q Z" shape `emit_tie_or_slur`
-    /// produces) is the genuinely non-convex case — must not panic and
+    /// A tie/slur lens is the genuinely non-convex case — must not panic and
     /// must produce a plausible (nonzero, bounded) filled area.
     #[test]
     fn tie_slur_lens_path_triangulates_without_panicking() {
-        let d = "M 0 0 Q 10 -6 20 0 Q 10 -4 0 0 Z".to_string();
-        let elements = vec![EngravingElement::Path {
-            d,
-            fill: true,
-            source_span: (0, 0),
-        }];
+        let path = BezPath::from_svg("M 0 0 Q 10 -6 20 0 Q 10 -4 0 0 Z").unwrap();
+        let elements = vec![EngravingElement::Path { path }];
         let brush = Brush::Solid(peniko::Color::WHITE);
 
         let verts = collect_music_geometry(&elements, (0.0, 0.0), (0.0, 0.0), 1.0, &brush, 1.0);
@@ -650,35 +601,6 @@ mod tests {
         assert!(area > 0.0 && area < 120.0, "area={area}");
     }
 
-    /// A stroke-only Path (`fill: false`) is not supported (nothing emits
-    /// one today) — must be skipped, not silently mis-rendered as filled.
-    #[test]
-    fn unfilled_path_is_skipped_not_mis_rendered_as_filled() {
-        let elements = vec![EngravingElement::Path {
-            d: "M 0 0 L 10 0 L 10 10 Z".to_string(),
-            fill: false,
-            source_span: (0, 0),
-        }];
-        let brush = Brush::Solid(peniko::Color::WHITE);
-
-        let verts = collect_music_geometry(&elements, (0.0, 0.0), (0.0, 0.0), 1.0, &brush, 1.0);
-        assert!(verts.is_empty());
-    }
-
-    /// A Path whose `d` fails to parse must be skipped, never panic.
-    #[test]
-    fn unparseable_path_is_skipped_not_panicking() {
-        let elements = vec![EngravingElement::Path {
-            d: "not an svg path at all".to_string(),
-            fill: true,
-            source_span: (0, 0),
-        }];
-        let brush = Brush::Solid(peniko::Color::WHITE);
-
-        let verts = collect_music_geometry(&elements, (0.0, 0.0), (0.0, 0.0), 1.0, &brush, 1.0);
-        assert!(verts.is_empty());
-    }
-
     /// Glyph and Text elements are ignored by `collect_music_geometry` —
     /// `collect_music_glyphs`/`collect_music_text_glyphs` handle those.
     #[test]
@@ -690,7 +612,6 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 size: 12.0,
-                source_span: (0, 0),
             },
         ];
         let brush = Brush::Solid(peniko::Color::WHITE);
@@ -712,7 +633,6 @@ mod tests {
             x: 0.0,
             y: 0.0,
             size: 12.0,
-            source_span: (0, 0),
         }];
         let brush = Brush::Solid(peniko::Color::WHITE);
 
@@ -743,7 +663,6 @@ mod tests {
                 x2: 1.0,
                 y2: 0.0,
                 width: 0.5,
-                source_span: (0, 0),
             },
         ];
         let brush = Brush::Solid(peniko::Color::WHITE);

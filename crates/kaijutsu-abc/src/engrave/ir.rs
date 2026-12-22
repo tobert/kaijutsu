@@ -1,22 +1,17 @@
-//! Intermediate representation for music engraving with source spans.
-//!
-//! The IR maps rendered elements back to ABC source positions,
-//! enabling future click-to-edit interactivity.
+//! Positioned notation: what the layout produces and every renderer consumes.
+
+use kurbo::{Affine, BezPath, Point, Rect, Shape};
 
 use super::font::font_cache;
-
-/// Byte offset range into ABC source text.
-pub type SourceSpan = (usize, usize);
 
 /// Options controlling the engraving layout.
 #[derive(Debug, Clone)]
 pub struct EngravingOptions {
-    /// Distance between adjacent staff lines in SVG units.
+    /// Distance between adjacent staff lines. Every other size follows it.
     pub staff_spacing: f64,
-    /// Page margin around the entire score.
+    /// Space around the score.
     pub margin: f64,
-    /// Foreground color for all notation elements (CSS color string).
-    /// Default: `"white"` (for dark backgrounds).
+    /// CSS color of the notation.
     pub color: String,
 }
 
@@ -30,43 +25,55 @@ impl Default for EngravingOptions {
     }
 }
 
-/// A positioned element in the engraving.
+/// One positioned mark, with y pointing down.
 #[derive(Debug, Clone)]
 pub enum EngravingElement {
-    /// A music glyph (notehead, clef, rest, accidental, etc.)
-    Glyph {
-        codepoint: u32,
-        x: f64,
-        y: f64,
-        scale: f64,
-        source_span: SourceSpan,
-    },
-    /// A straight line (staff line, stem, barline, ledger line).
-    Line {
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
-        width: f64,
-        source_span: SourceSpan,
-    },
-    /// An SVG path element.
-    Path {
-        d: String,
-        fill: bool,
-        source_span: SourceSpan,
-    },
-    /// Text (title, tempo, chord symbols — rendered with system font).
-    Text {
-        content: String,
-        x: f64,
-        y: f64,
-        size: f64,
-        source_span: SourceSpan,
-    },
+    /// A glyph of the music font, at its font origin.
+    Glyph { codepoint: u32, x: f64, y: f64, scale: f64 },
+    /// A straight stroke with flat ends (staff line, stem, barline, ledger).
+    Line { x1: f64, y1: f64, x2: f64, y2: f64, width: f64 },
+    /// A filled shape (beam, tie, slur, repeat dot).
+    Path { path: BezPath },
+    /// Text in the reader's own font, starting at `x` on baseline `y`.
+    Text { content: String, x: f64, y: f64, size: f64 },
 }
 
-/// Padded dimensions and origin of an engraving.
+/// Estimated width of `text`. The renderer picks the font, so the layout
+/// allows for a wide one.
+pub(super) fn text_width(text: &str, size: f64) -> f64 {
+    text.chars().map(|c| if u32::from(c) >= 0x1100 { 1.0 } else { 0.55 }).sum::<f64>() * size
+}
+
+impl EngravingElement {
+    /// The box this mark covers. Text width is an estimate.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Self::Glyph { codepoint, x, y, scale } => {
+                let ink = font_cache().glyph_ink(*codepoint).unwrap_or(Rect::ZERO);
+                Rect::new(x + ink.x0 * scale, y + ink.y0 * scale, x + ink.x1 * scale, y + ink.y1 * scale)
+            }
+            Self::Line { x1, y1, x2, y2, width } => {
+                let length = (x2 - x1).hypot(y2 - y1).max(f64::MIN_POSITIVE);
+                let (dx, dy) = ((y2 - y1).abs() / length * width / 2.0, (x2 - x1).abs() / length * width / 2.0);
+                Rect::from_points(Point::new(*x1, *y1), Point::new(*x2, *y2)).inflate(dx, dy)
+            }
+            Self::Path { path } => path.bounding_box(),
+            Self::Text { content, x, y, size } =>
+                Rect::new(*x, y - size * 0.8, x + text_width(content, *size), y + size * 0.25),
+        }
+    }
+
+    pub(super) fn move_down(&mut self, by: f64) {
+        match self {
+            Self::Glyph { y, .. } | Self::Text { y, .. } => *y += by,
+            Self::Line { y1, y2, .. } => { *y1 += by; *y2 += by; }
+            Self::Path { path } => path.apply_affine(Affine::translate((0.0, by))),
+        }
+    }
+}
+
+/// Size and origin of a drawing, margins included.
+#[derive(Debug, Clone, Copy)]
 pub struct EngravingBounds {
     pub width: f64,
     pub height: f64,
@@ -74,58 +81,24 @@ pub struct EngravingBounds {
     pub origin_y: f64,
 }
 
-/// Measure positioned notation with space for the margins. Stroke paths are
-/// represented by their surrounding staff and glyph extents.
+/// The box around `elements` with `margin` on each side.
 pub fn engraving_bounds(elements: &[EngravingElement], margin: f64) -> EngravingBounds {
-    let fc = font_cache();
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-
-    for elem in elements {
-        match elem {
-            EngravingElement::Glyph {
-                x,
-                y,
-                scale,
-                codepoint,
-                ..
-            } => {
-                let advance = fc.glyph_advance(*codepoint).unwrap_or(500.0) * scale;
-                let glyph_height = fc.upem() * scale;
-                min_x = min_x.min(*x);
-                min_y = min_y.min(y - glyph_height);
-                max_x = max_x.max(x + advance);
-                max_y = max_y.max(y + glyph_height * 0.5);
-            }
-            EngravingElement::Line { x1, y1, x2, y2, .. } => {
-                min_x = min_x.min(*x1).min(*x2);
-                min_y = min_y.min(*y1).min(*y2);
-                max_x = max_x.max(*x1).max(*x2);
-                max_y = max_y.max(*y1).max(*y2);
-            }
-            EngravingElement::Text {
-                x, y, size, content, ..
-            } => {
-                min_x = min_x.min(*x);
-                min_y = min_y.min(y - size);
-                max_x = max_x.max(x + content.len() as f64 * size * 0.6);
-                max_y = max_y.max(*y);
-            }
-            EngravingElement::Path { .. } => {}
-        }
-    }
-
-    // Guard against empty
-    if min_x > max_x {
-        min_x = 0.0;
-        max_x = 100.0;
-        min_y = 0.0;
-        max_y = 100.0;
-    }
-
+    let ink = elements.iter().map(EngravingElement::bounds).reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::new(0.0, 0.0, 100.0, 100.0));
     EngravingBounds {
-        width: (max_x - min_x) + margin * 2.0,
-        height: (max_y - min_y) + margin * 2.0,
-        origin_x: min_x - margin,
-        origin_y: min_y - margin,
+        width: ink.width() + margin * 2.0,
+        height: ink.height() + margin * 2.0,
+        origin_x: ink.x0 - margin,
+        origin_y: ink.y0 - margin,
     }
+}
+
+/// Bounds of one system on a page `width` wide. Every system that fits gets
+/// the same width and origin, so drawing each at page width keeps one staff
+/// size down the page. A system too wide for the page keeps its own width.
+pub fn system_bounds(elements: &[EngravingElement], margin: f64, width: f64) -> EngravingBounds {
+    let ink = engraving_bounds(elements, margin);
+    let left = ink.origin_x.min(-margin);
+    let right = (ink.origin_x + ink.width).max(width - margin);
+    EngravingBounds { origin_x: left, width: right - left, ..ink }
 }

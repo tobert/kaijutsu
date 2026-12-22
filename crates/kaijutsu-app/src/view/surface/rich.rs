@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy::prelude::*;
-use kaijutsu_abc::engrave::{EngravingOptions, ir::engraving_bounds, layout::engrave_systems};
+use kaijutsu_abc::engrave::{EngravingOptions, ir::system_bounds, layout::engrave_systems};
 use kaijutsu_types::BlockId;
 
 use crate::cell::{ConversationScrollState, EditorEntities};
@@ -128,7 +128,7 @@ impl RichShaper<'_> {
         let brush = bevy_color_to_brush(self.theme.block_assistant);
         let mut out = ShapeOutput::default();
         for elements in systems {
-            let bounds = engraving_bounds(&elements, opts.margin);
+            let bounds = system_bounds(&elements, opts.margin, wrap_width as f64);
             let scale = (wrap_width as f64 / bounds.width).min(1.0);
             let height = (bounds.height * scale) as f32;
             let origin = (bounds.origin_x, bounds.origin_y);
@@ -595,7 +595,8 @@ mod tests {
         assert!(!wide.chunks[0].glyphs.is_empty(), "noteheads are MSDF glyphs");
         assert!(wide.text_height > 0.0);
         assert_eq!(medium.chunks.len(), 1);
-        assert_eq!(medium.text_height, wide.text_height);
+        // Beams tilt a little differently as the notes spread out.
+        assert!((medium.text_height - wide.text_height).abs() < 2.0, "one system at either width");
         assert_eq!(narrow.chunks.len(), 2);
         assert_eq!(narrow.text_height, narrow.chunks.iter().map(|chunk| chunk.height).sum::<f32>());
     }

@@ -161,51 +161,24 @@ pub(crate) fn expand_repeats(elements: &[Element]) -> Vec<Element> {
     }
 
     let mut result = Vec::new();
-    let mut repeat_start_idx: Option<usize> = None;
+    // Where the current repeat plays from: the last `|:`, or the end of the
+    // last repeat.
+    let mut start = 0;
 
     for element in elements {
         match element {
             Element::Bar(Bar::RepeatStart) => {
-                // Mark start position, add the bar
-                repeat_start_idx = Some(result.len());
                 result.push(element.clone());
+                start = result.len();
             }
-            Element::Bar(Bar::RepeatEnd) => {
-                // Add the end bar, then copy from repeat start
-                result.push(element.clone());
-
-                let start = repeat_start_idx.unwrap_or(0);
-                // Skip the RepeatStart bar itself in the copy
-                let copy_start = if repeat_start_idx.is_some() {
-                    start + 1
-                } else {
-                    start
-                };
-
-                // Copy elements (excluding the RepeatEnd we just added)
-                let to_copy: Vec<_> = result[copy_start..result.len() - 1].to_vec();
-                result.extend(to_copy);
-
-                // Reset repeat start (don't repeat again unless new |:)
-                repeat_start_idx = None;
-            }
-            Element::Bar(Bar::RepeatBoth) => {
-                // :: means end repeat then start new repeat
-                // First, do the repeat
+            Element::Bar(bar @ (Bar::RepeatEnd | Bar::RepeatBoth)) => {
+                let end = result.len();
                 result.push(Element::Bar(Bar::RepeatEnd));
-
-                let start = repeat_start_idx.unwrap_or(0);
-                let copy_start = if repeat_start_idx.is_some() {
-                    start + 1
-                } else {
-                    start
-                };
-                let to_copy: Vec<_> = result[copy_start..result.len() - 1].to_vec();
-                result.extend(to_copy);
-
-                // Then mark new start
-                repeat_start_idx = Some(result.len());
-                result.push(Element::Bar(Bar::RepeatStart));
+                result.extend_from_within(start..end);
+                if *bar == Bar::RepeatBoth {
+                    result.push(Element::Bar(Bar::RepeatStart));
+                }
+                start = result.len();
             }
             _ => {
                 result.push(element.clone());
@@ -436,7 +409,7 @@ fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
                 // Mid-tune inline field changes (§3.2): K: swaps the signature,
                 // L: the unit length, M: the meter (multi-measure-rest length).
                 Element::InlineField(field) => match field.field_type {
-                    'K' => {
+                    'K' if crate::parser::key::names_key(&field.value) => {
                         voice_key_acc = inline_key_accidentals(&field.value);
                         bar_accidentals = voice_key_acc.clone();
                     }
@@ -660,7 +633,7 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
                 }
 
                 Element::InlineField(field) => match field.field_type {
-                    'K' => {
+                    'K' if crate::parser::key::names_key(&field.value) => {
                         voice_key_acc = inline_key_accidentals(&field.value);
                         bar_accidentals = voice_key_acc.clone();
                     }

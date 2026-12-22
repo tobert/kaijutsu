@@ -5,7 +5,7 @@ use std::fmt::Write;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use kaijutsu_abc::ast::Meter;
-use kaijutsu_abc::engrave::{EngravingElement, font::font_cache, layout::engrave_timed_staff, svg::write_elements};
+use kaijutsu_abc::engrave::{EngravingElement, layout::engrave_timed_staff, svg::write_elements};
 
 use crate::text::{SvgFontDb, svg_raster::rasterize_svg};
 
@@ -31,21 +31,10 @@ pub(super) struct EngravedBand {
 /// Horizontal ink bounds including the outline of a glyph, line or curve.
 fn ink_extent(mark: &EngravingElement) -> (f64, f64) {
     match mark {
-        EngravingElement::Glyph { x, scale, codepoint, .. } => {
-            if let Some(path) = font_cache().glyph_bezpath(*codepoint) {
-                let b = path.control_box();
-                (x + b.x0 * scale, x + b.x1 * scale)
-            } else {
-                (*x, *x)
-            }
-        }
-        EngravingElement::Line { x1, x2, width, .. } => (x1.min(*x2) - width, x1.max(*x2) + width),
-        EngravingElement::Path { d, .. } => kurbo::BezPath::from_svg(d).map_or(
-            (f64::NEG_INFINITY, f64::INFINITY),
-            |p| { let b = p.control_box(); (b.x0 - 1.0, b.x1 + 1.0) },
-        ),
         EngravingElement::Text { x, content, size, .. } =>
             (x - size * 2.0, x + size * (content.chars().count() + 1) as f64 * 2.0),
+        EngravingElement::Line { x1, x2, width, .. } => (x1.min(*x2) - width, x1.max(*x2) + width),
+        mark => { let b = mark.bounds(); (b.x0, b.x1) }
     }
 }
 

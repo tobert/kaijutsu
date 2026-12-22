@@ -39,11 +39,6 @@ pub use generator::MsdfGenerator;
 pub use geometry::GeometryVertex;
 pub use glyph::{FontId, PositionedGlyph};
 pub use layout_bridge::{collect_msdf_glyphs, collect_msdf_glyphs_styled};
-// Only `text::abc::golden_tests` (cfg(test)) still reaches these through the
-// short path — every production caller is `view::surface::rich`, via
-// `text::msdf::music_bridge::` directly.
-#[cfg(test)]
-pub use music_bridge::{collect_music_geometry, collect_music_glyphs};
 // MsdfBlockRenderer is used directly in the render world via crate::text::msdf::renderer
 
 use bevy::prelude::*;

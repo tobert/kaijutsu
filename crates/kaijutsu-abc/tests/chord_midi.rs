@@ -61,3 +61,16 @@ fn a_chord_tie_carries_its_accidental_across_the_bar_line() {
     assert_eq!(attacks, vec![61, 64]);
     assert!(hanging.is_empty(), "nothing hangs: {hanging:?}");
 }
+
+/// §4.11: a tie after a chord ties each of its notes.
+#[test]
+fn a_tied_chord_sounds_once() {
+    let tune = kaijutsu_abc::parse("X:1\nM:4/4\nL:1/4\nK:C\n[CE]2-[CE]2|\n").value.remove(0);
+    for tune in [&tune, &kaijutsu_abc::parse(&kaijutsu_abc::to_abc(&tune)).value[0]] {
+        let params = MidiParams::default();
+        let notes: Vec<_> = kaijutsu_abc::midi::events(tune, &params).iter()
+            .map(|e| e.tick / u32::from(params.ticks_per_beat)).filter(|beat| *beat != 0).collect();
+        assert_eq!(notes.iter().filter(|b| **b == 2).count(), 0, "nothing restarts at beat 2: {notes:?}");
+        assert_eq!(notes.iter().filter(|b| **b == 4).count(), 2, "both end at beat 4: {notes:?}");
+    }
+}

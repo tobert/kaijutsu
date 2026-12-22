@@ -186,3 +186,23 @@ fn round_trip_preserves_pitch_sequence() {
         );
     }
 }
+
+/// An unmatched `:|` repeats from the last repeat, not from the start each
+/// time, which would double the tune for every sign.
+#[test]
+fn repeated_repeat_signs_do_not_double_the_tune() {
+    let tune = &parse(&format!("X:1\nK:C\nA2{}", ":|".repeat(12))).value[0];
+    let attacks = events(tune, &MidiParams::default()).iter().filter(|e| e.data[0] & 0xF0 == 0x90).count();
+    assert_eq!(attacks, 2);
+}
+
+#[test]
+fn deep_nesting_does_not_exhaust_the_stack() {
+    for (open, close) in [("(", ")"), ("(3", ""), ("(", "")] {
+        let source = format!("X:1\nK:C\n{}AB{}|", open.repeat(20_000), close.repeat(20_000));
+        for tune in &parse(&source).value {
+            assert!(!events(tune, &MidiParams::default()).is_empty(), "{open}");
+            kaijutsu_abc::engrave::layout::engrave(tune, &Default::default());
+        }
+    }
+}
