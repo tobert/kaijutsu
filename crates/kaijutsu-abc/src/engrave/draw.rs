@@ -7,6 +7,7 @@ use kurbo::{Affine, BezPath, Circle, Rect, Shape};
 
 use super::font::font_cache;
 use super::ir::{EngravingElement, text_width};
+use super::layout::BarTime;
 use super::plan::{
     self, BAR_GAP, BarPart, Change, Curve, Direction, Value, GRACE_SCALE, Head, Item, LYRIC_SIZE, Mark, Opening,
     Place, REPEAT_DOT, SYMBOL_SIZE, Sound, VoicePlan, bar_before_break, bar_parts, bar_width, changes_width,
@@ -122,20 +123,21 @@ pub(super) struct Page<'a> {
     pub composer: &'a str,
     /// One per voice.
     pub names: Vec<&'a str>,
-    /// Bars before bar 1: one when the tune starts with a pickup.
-    pub pickup: usize,
+    pub bars: &'a [BarTime],
     /// Page width in scene units, where the title wraps.
     pub width: Option<f64>,
 }
 
 /// Draw every staff of a system. The first system carries the title, the
-/// composer and the voice names, and later ones their bar number.
+/// composer and the voice names, and later ones their bar number. Also returns
+/// the y of each staff's top line.
 pub(super) fn draw_page(
     text: &Page<'_>, plans: &[VoicePlan<'_>], system: &System, spacing: f64,
-) -> Vec<EngravingElement> {
+) -> (Vec<EngravingElement>, Vec<f64>) {
     let mut page = Pen::new(spacing);
     let mut top = 0.0;
     let mut below = f64::NEG_INFINITY;
+    let mut staves = Vec::with_capacity(plans.len());
     for (index, plan) in plans.iter().enumerate() {
         let mut staff = Pen::new(spacing);
         for line in 0..5 {
@@ -148,7 +150,7 @@ pub(super) fn draw_page(
         draw_voice(&mut staff, plan, first..last, &xs, system.prefix.end, system.end, last < plan.items.len());
         let label = match system.measures.start {
             0 => text.names[index].to_string(),
-            start if index == 0 => (start + 1 - text.pickup).to_string(),
+            start if index == 0 => text.bars[start].number.to_string(),
             _ => String::new(),
         };
         // A lower staff's name stands clear of the line that joins the staves.
@@ -159,6 +161,7 @@ pub(super) fn draw_page(
         if index > 0 { top = f64::max(top + STAFF_STEP, below + 1.2 - staff_top); }
         below = top + staff_bottom;
         page.append(staff, top);
+        staves.push(top * spacing);
     }
     if plans.len() > 1 {
         page.line((plan::BAR_THIN / 2.0, 0.0), (plan::BAR_THIN / 2.0, top + 4.0), plan::BAR_THIN);
@@ -173,7 +176,7 @@ pub(super) fn draw_page(
             page.text(line, 0.0, ink_top - 1.0 - i as f64 * TITLE_SIZE * 1.2, TITLE_SIZE);
         }
     }
-    page.finish()
+    (page.finish(), staves)
 }
 
 /// Break a title into lines at most `width` long, at spaces where it can.

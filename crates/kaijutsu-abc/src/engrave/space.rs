@@ -67,6 +67,14 @@ impl System {
         let i = self.xs.binary_search_by_key(&key, |(k, _)| *k).expect("every item has a column");
         self.xs[i].1
     }
+
+    /// Measure, onset in whole notes, and x of every moment something starts.
+    pub fn onsets(&self) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+        self.xs.iter().filter_map(|(key, x)| match key.place {
+            Place::At(onset) => Some((key.measure as usize, onset as f64 / 1e6, *x)),
+            _ => None,
+        })
+    }
 }
 
 /// Room for a note of `length` when `sounding` is the shortest note heard.

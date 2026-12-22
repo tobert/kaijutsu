@@ -1291,3 +1291,8 @@ The next pass asked what a player needs besides the notes. The page now shows
 tempo, bar numbers, section letters, hairpins, fingerings and slide positions,
 glissandi, voice names, the composer, and signs on barlines. `engraving.md`
 records what the engraver promises and the order of what follows.
+
+The layout now knows when each spot on the page sounds (`lay_out`). It is the
+common ground for a cursor, for tapping a bar, and for tying a reaction to the
+music. `frames.md` designs how a person's settings and reactions reach a model
+with the score, as reference and delta frames.

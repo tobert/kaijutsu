@@ -296,12 +296,15 @@ pub(super) struct VoicePlan<'a> {
 }
 
 impl VoicePlan<'_> {
-    /// Length of the first measure, in whole notes.
-    pub fn first_measure(&self) -> f64 {
-        self.items.iter().take_while(|item| item.key.measure == 0).filter_map(|item| match item.key.place {
-            Place::At(onset) => Some(onset as f64 / 1e6 + item.length),
-            _ => None,
-        }).fold(0.0, f64::max)
+    /// Grow `lengths` to hold this voice: the length of each measure in whole
+    /// notes.
+    pub fn measure(&self, lengths: &mut [f64]) {
+        for item in &self.items {
+            let Place::At(onset) = item.key.place else { continue };
+            let bars = match item.mark { Mark::Measures { count, .. } => count.max(1) as usize, _ => 1 };
+            let end = onset as f64 / 1e6 + item.length / bars as f64;
+            for length in lengths.iter_mut().skip(item.key.measure as usize).take(bars) { *length = length.max(end); }
+        }
     }
 }
 

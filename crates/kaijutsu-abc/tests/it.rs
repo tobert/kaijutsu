@@ -21,6 +21,7 @@ mod reflow;
 mod robustness;
 mod score;
 mod spec_fixtures;
+mod time_map;
 mod symbol_lines;
 mod transcribe;
 mod voice_overlay;

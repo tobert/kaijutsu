@@ -33,15 +33,16 @@ must show, read back from the marks by `tests/score`.
 
 In order. Each step is useful alone.
 
-1. **A time map.** Engraving returns the beat of each column and where each
-   staff sits, with the order repeats are played in. A client can then move a
-   cursor with the beat, start from a tapped bar, and loop a passage. The stand
-   already follows the transport's beat.
+1. **Use the time map.** `lay_out` returns when each spot on the page sounds
+   and which bar it is in. Next: a cursor that moves with the beat, starting
+   from a tapped bar, looping a passage, and reactions tied to a bar
+   ([`frames.md`](frames.md)). It counts beats as written, so the order repeats
+   are played in is still missing.
 2. **Playback that follows the page.** Dynamics, hairpins, accents, staccato,
    tempo changes, swing and D.C./D.S. The page shows them and `midi.rs` ignores
    them, so a player hears something other than what they read.
-3. **Transposition for the reader.** The same tune in the player's key, clef
-   and octave, with new chord symbols and sensible spelling.
+3. **Clef and transposition for the reader.** The same tune in the clef, key
+   and octave the player chose on their device, with new chord symbols and sensible spelling.
 4. **A page as well as a scroll.** Breaks chosen for a page height, at places
    where a player has a rest to turn, with a size suited to the reading
    distance.
