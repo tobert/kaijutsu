@@ -10,7 +10,7 @@ use std::fmt::Write;
 use kaijutsu_abc::ast::Tune;
 use kaijutsu_abc::engrave::{
     EngravingOptions,
-    ir::system_bounds,
+    ir::{EngravingBounds, system_bounds},
     layout::{BarTime, Layout, lay_out},
     svg::write_elements,
 };
@@ -43,7 +43,8 @@ pub struct VoiceSummary {
     pub name: String,
 }
 
-/// Prepared score panel with exact `lay_out` timing data.
+/// Prepared score panel with exact `lay_out` timing data and cached bounds
+/// so per-frame cursor queries stay O(1) with zero glyph/Bezier re-walks.
 pub struct ScorePanel {
     pub title: String,
     pub width: f64,
@@ -53,6 +54,9 @@ pub struct ScorePanel {
     pub voices: Vec<VoiceSummary>,
     pub selected_voice: Option<String>,
     pub layout: Layout,
+    system_offsets: Vec<(f64, EngravingBounds)>,
+    page_w: f64,
+    total_height: f64,
 }
 
 impl ScorePanel {
@@ -77,6 +81,16 @@ impl ScorePanel {
         };
         let target = filtered.as_ref().unwrap_or(tune);
         let layout = lay_out(target, options, width);
+        let mut system_offsets = Vec::with_capacity(layout.systems.len());
+        let mut total_height = 0.0_f64;
+        // `lay_out` expects `width` margins-included; widen only if a dense bar exceeds it.
+        let mut page_w = width;
+        for system in &layout.systems {
+            let bounds = system_bounds(&system.marks, options.margin, width);
+            page_w = page_w.max(bounds.width);
+            system_offsets.push((total_height, bounds));
+            total_height += bounds.height;
+        }
         Ok(Self {
             title: target.header.title.clone(),
             width,
@@ -86,6 +100,9 @@ impl ScorePanel {
             voices,
             selected_voice: voice_filter.map(str::to_string),
             layout,
+            system_offsets,
+            page_w,
+            total_height,
         })
     }
 
@@ -136,28 +153,19 @@ impl ScorePanel {
     }
 
     /// Locate the GPU beat cursor in normalized `[0, 1]` texture UVs (matching
-    /// [`Self::to_svg`]'s stacked multi-system layout).
+    /// [`Self::to_svg`]'s stacked multi-system layout). O(1) via cached bounds.
     pub fn cursor_uv(&self, beat: f64) -> Option<ScoreCursorUv> {
         let cursor = self.cursor_at(beat)?;
-        let page_w = self.width + self.margin * 2.0;
-        let mut offset_y = 0.0_f64;
-        let mut target = None;
-        for (idx, system) in self.layout.systems.iter().enumerate() {
-            let bounds = system_bounds(&system.marks, self.margin, self.width);
-            if idx == cursor.system_index {
-                target = Some((offset_y, bounds.origin_x, bounds.origin_y));
-            }
-            offset_y += bounds.height;
-        }
-        let (sys_y, origin_x, origin_y) = target?;
-        if page_w <= 0.0 || offset_y <= 0.0 {
+        let (sys_y, bounds) = self.system_offsets.get(cursor.system_index)?;
+        if self.page_w <= 0.0 || self.total_height <= 0.0 {
             return None;
         }
         let pad = self.staff_spacing * 0.6;
-        let u = ((cursor.x - origin_x) / page_w).clamp(0.0, 1.0) as f32;
-        let v_top = ((sys_y + (cursor.top_y - pad) - origin_y) / offset_y).clamp(0.0, 1.0) as f32;
-        let v_bottom =
-            ((sys_y + (cursor.bottom_y + pad) - origin_y) / offset_y).clamp(0.0, 1.0) as f32;
+        let u = ((cursor.x - bounds.origin_x) / self.page_w).clamp(0.0, 1.0) as f32;
+        let v_top = ((sys_y + (cursor.top_y - pad) - bounds.origin_y) / self.total_height)
+            .clamp(0.0, 1.0) as f32;
+        let v_bottom = ((sys_y + (cursor.bottom_y + pad) - bounds.origin_y) / self.total_height)
+            .clamp(0.0, 1.0) as f32;
         Some(ScoreCursorUv { u, v_top, v_bottom })
     }
 
@@ -165,10 +173,19 @@ impl ScorePanel {
     /// optional beat cursor line.
     pub fn to_svg(&self, bg_hex: &str, cursor: Option<(f64, &str)>) -> String {
         let cursor_pos = cursor.and_then(|(b, color)| self.cursor_at(b).map(|c| (c, color)));
-        let mut total_height = 0.0_f64;
-        let mut blocks = Vec::with_capacity(self.layout.systems.len());
+        let page_w = self.page_w;
+        let total_height = self.total_height;
+        let mut out = String::with_capacity(4096);
+        let _ = writeln!(
+            out,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {page_w:.2} {total_height:.2}" width="{page_w:.0}" height="{total_height:.0}">"#,
+        );
+        let _ = writeln!(
+            out,
+            r#"<rect x="0" y="0" width="{page_w:.2}" height="{total_height:.2}" fill="{bg_hex}"/>"#,
+        );
         for (idx, system) in self.layout.systems.iter().enumerate() {
-            let bounds = system_bounds(&system.marks, self.margin, self.width);
+            let (offset_y, bounds) = &self.system_offsets[idx];
             let mut inner = String::with_capacity(2048);
             write_elements(&mut inner, &system.marks, &self.color);
             if let Some((c, cursor_color)) = cursor_pos.filter(|(c, _)| c.system_index == idx) {
@@ -181,20 +198,6 @@ impl ScorePanel {
                     c.bottom_y + self.staff_spacing * 0.6,
                 );
             }
-            blocks.push((total_height, bounds, inner));
-            total_height += bounds.height;
-        }
-        let page_w = self.width + self.margin * 2.0;
-        let mut out = String::with_capacity(4096);
-        let _ = writeln!(
-            out,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {page_w:.2} {total_height:.2}" width="{page_w:.0}" height="{total_height:.0}">"#,
-        );
-        let _ = writeln!(
-            out,
-            r#"<rect x="0" y="0" width="{page_w:.2}" height="{total_height:.2}" fill="{bg_hex}"/>"#,
-        );
-        for (offset_y, bounds, inner) in blocks {
             let _ = writeln!(
                 out,
                 r#"<g transform="translate({:.2}, {:.2})">{inner}</g>"#,
@@ -243,11 +246,14 @@ fn filter_tune_voice(tune: &Tune, wanted: &str) -> Result<Tune, String> {
     let matched: Vec<_> = tune
         .voices
         .iter()
-        .filter(|v| {
+        .enumerate()
+        .filter(|(idx, v)| {
+            let synth_id = (idx + 1).to_string();
             let id_match = v
                 .id
                 .as_ref()
-                .is_some_and(|id| id.to_ascii_lowercase() == wanted_lower);
+                .map(|id| id.to_ascii_lowercase() == wanted_lower)
+                .unwrap_or_else(|| synth_id == wanted_lower);
             let name_match = v
                 .name
                 .as_ref()
@@ -260,7 +266,7 @@ fn filter_tune_voice(tune: &Tune, wanted: &str) -> Result<Tune, String> {
             });
             id_match || name_match || def_name_match
         })
-        .cloned()
+        .map(|(_, v)| v.clone())
         .collect();
     if matched.is_empty() {
         let available: Vec<_> = list_voices(tune)
@@ -320,10 +326,19 @@ mod tests {
     fn cursor_uv_stays_inside_texture_and_advances() {
         let opts = EngravingOptions::default();
         let panel = ScorePanel::from_abc(DUET, 320.0, &opts, None).unwrap();
+        assert_eq!(panel.page_w, 320.0, "margins are already included in layout width");
         let a = panel.cursor_uv(1.0).unwrap();
         let b = panel.cursor_uv(2.0).unwrap();
         assert!((0.0..=1.0).contains(&a.u) && (0.0..=1.0).contains(&a.v_top));
         assert!(a.v_top < a.v_bottom && a.v_bottom <= 1.0);
         assert!(b.u > a.u, "beat 2 should sit right of beat 1 on the same system");
+    }
+
+    #[test]
+    fn single_voice_without_v_header_selects_as_part_one() {
+        let opts = EngravingOptions::default();
+        let single = "X:1\nT:Solo\nM:4/4\nL:1/4\nK:C\nCDEF|G4|\n";
+        let panel = ScorePanel::from_abc(single, 640.0, &opts, Some("1")).unwrap();
+        assert_eq!(panel.layout.systems[0].staves.len(), 1);
     }
 }

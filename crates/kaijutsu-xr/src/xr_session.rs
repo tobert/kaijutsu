@@ -130,7 +130,11 @@ fn rasterize_score(
     let tree = resvg::usvg::Tree::from_str(&svg, &opts)
         .context("parsing engraved ABC SVG for Vulkan upload")?;
     let size = tree.size();
-    let scale = (target_width_px as f32 / size.width().max(1.0)).max(0.25);
+    // Fit both width and height within 4096 px before rounding so tall scores
+    // never clip bottom systems and desync `cursor_uv`.
+    let scale = (target_width_px as f32 / size.width().max(1.0))
+        .min(4096.0 / size.height().max(1.0))
+        .max(0.1);
     let width = ((size.width() * scale).round() as u32).clamp(1, 4096);
     let height = ((size.height() * scale).round() as u32).clamp(1, 4096);
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
@@ -465,7 +469,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let reqs = xr_instance.graphics_requirements::<xr::Vulkan>(system)?;
     ensure!(
         xr::Version::new(1, 3, 0) >= reqs.min_api_version_supported
-            && reqs.max_api_version_supported.major() >= 1,
+            && xr::Version::new(1, 3, 0) <= reqs.max_api_version_supported,
         "runtime wants Vulkan {}..{}, kaijutsu-xr needs 1.3",
         reqs.min_api_version_supported,
         reqs.max_api_version_supported
@@ -480,8 +484,10 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let mut react_flash: f32 = 0.0;
     let mut react_kind = ReactKind::Good;
     let mut recenter = Quat::IDENTITY;
+    let mut recenter_pos = [0.0f32; 3];
     let mut did_startup_recenter = false;
     let mut last_head = Quat::IDENTITY;
+    let mut last_head_pos = [0.0f32; 3];
     let epoch = Instant::now();
     let mut last_frame = epoch;
 
@@ -502,6 +508,21 @@ pub fn run(opts: RunOptions) -> Result<()> {
         };
         let phys = vk::PhysicalDevice::from_raw(
             xr_instance.vulkan_graphics_device(system, vk_instance.handle().as_raw() as _)? as _,
+        );
+        let dev_props = vk_instance.get_physical_device_properties(phys);
+        ensure!(
+            dev_props.api_version >= vk_version,
+            "GPU reports Vulkan {}.{}.{}, kaijutsu-xr needs 1.3",
+            vk::api_version_major(dev_props.api_version),
+            vk::api_version_minor(dev_props.api_version),
+            vk::api_version_patch(dev_props.api_version)
+        );
+        let mut supported_f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut supported_feats = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_f13);
+        vk_instance.get_physical_device_features2(phys, &mut supported_feats);
+        ensure!(
+            supported_f13.dynamic_rendering == vk::TRUE,
+            "GPU lacks Vulkan 1.3 dynamicRendering"
         );
         let queue_props = vk_instance.get_physical_device_queue_family_properties(phys);
         let qfi = queue_props
@@ -551,6 +572,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
         ensure!(view_confs.len() == EYES, "expected {EYES} stereo views, got {}", view_confs.len());
 
         let mut swapchains = Vec::with_capacity(EYES);
+        let mut eye_images: Vec<Vec<vk::Image>> = Vec::with_capacity(EYES);
         let mut eye_views = Vec::with_capacity(EYES);
         let mut eye_extents = Vec::with_capacity(EYES);
         for vc in &view_confs {
@@ -569,11 +591,14 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 array_size: 1,
                 mip_count: 1,
             })?;
-            let images = sc.enumerate_images()?;
-            let views: Vec<vk::ImageView> = images
+            let images: Vec<vk::Image> = sc
+                .enumerate_images()?
                 .into_iter()
-                .map(|raw| {
-                    let img = vk::Image::from_raw(raw);
+                .map(vk::Image::from_raw)
+                .collect();
+            let views: Vec<vk::ImageView> = images
+                .iter()
+                .map(|&img| {
                     device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(img)
@@ -591,6 +616,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 })
                 .collect::<std::result::Result<_, _>>()?;
             swapchains.push(sc);
+            eye_images.push(images);
             eye_views.push(views);
             eye_extents.push(extent);
         }
@@ -724,6 +750,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             part_choices.len()
         );
 
+        let loop_result: Result<()> = (|| -> Result<()> {
         while !quit {
             let now = epoch.elapsed().as_secs_f64();
             let dt = last_frame.elapsed().as_secs_f32().min(0.25);
@@ -759,10 +786,12 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 match action {
                     XrAction::RecenterYaw => {
                         recenter = recenter_yaw(last_head);
+                        recenter_pos = last_head_pos;
                         eprintln!("recenter: yaw");
                     }
                     XrAction::RecenterGaze => {
                         recenter = recenter_gaze(last_head);
+                        recenter_pos = last_head_pos;
                         eprintln!("recenter: gaze");
                     }
                     XrAction::ToggleCalm => {
@@ -794,12 +823,15 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         }
                     }
                     XrAction::SendDraft => {
+                        // Do not enter `DraftPhase::Sending` offline or the draft wedges until discard.
                         if calm_active {
                             eprintln!("draft send refused while calm is active");
-                        } else if let Some(text) = voice.draft.begin_send(format!("xr-{now:.3}")) {
-                            eprintln!("draft send requested ({} chars; pending live context bridge)", text.len());
                         } else {
-                            eprintln!("draft send ignored: no sendable draft in phase {:?}", voice.phase());
+                            eprintln!(
+                                "draft send unavailable: live kernel bridge is not connected (phase {:?}, {} chars kept)",
+                                voice.phase(),
+                                voice.draft.committed_text.len()
+                            );
                         }
                     }
                     XrAction::DiscardDraft => {
@@ -867,7 +899,16 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         let b = beat_acc.rem_euclid(total);
                         eprintln!("react :( at {:?}", active_panel.layout.bar_at(b));
                     }
-                    XrAction::Quit => quit = true,
+                    XrAction::Quit => {
+                        if session_running {
+                            if let Err(e) = session.request_exit() {
+                                eprintln!("request_exit failed ({e}); exiting loop");
+                                quit = true;
+                            }
+                        } else {
+                            quit = true;
+                        }
+                    }
                 }
             }
 
@@ -882,8 +923,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
                                     &vk_instance, phys, &device, queue, pool, &raster,
                                 )?;
                                 write_descriptor(&device, desc_set, new_tex.view, sampler);
-                                score_tex.destroy(&device);
-                                score_tex = new_tex;
+                                let old_tex = std::mem::replace(&mut score_tex, new_tex);
+                                old_tex.destroy(&device);
                                 active_panel = panel;
                                 eprintln!(
                                     "part: {}",
@@ -909,15 +950,22 @@ pub fn run(opts: RunOptions) -> Result<()> {
                             session_running = false;
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            session_running = false;
                             quit = true;
                         }
                         _ => {}
                     },
-                    xr::Event::InstanceLossPending(_) => quit = true,
+                    xr::Event::InstanceLossPending(_) => {
+                        session_running = false;
+                        quit = true;
+                    }
                     _ => {}
                 }
             }
 
+            if quit {
+                break;
+            }
             if !session_running {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 continue;
@@ -932,8 +980,14 @@ pub fn run(opts: RunOptions) -> Result<()> {
 
             let (_, views) = session.locate_views(VIEW_TYPE, state.predicted_display_time, &local)?;
             last_head = xr_quat(views[0].pose.orientation);
+            last_head_pos = [
+                0.5 * (views[0].pose.position.x + views[1].pose.position.x),
+                0.5 * (views[0].pose.position.y + views[1].pose.position.y),
+                0.5 * (views[0].pose.position.z + views[1].pose.position.z),
+            ];
             if !did_startup_recenter {
                 recenter = recenter_yaw(last_head);
+                recenter_pos = last_head_pos;
                 did_startup_recenter = true;
             }
 
@@ -965,10 +1019,33 @@ pub fn run(opts: RunOptions) -> Result<()> {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
+            let subresource = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
             for eye in 0..EYES {
                 let idx = swapchains[eye].acquire_image()?;
                 swapchains[eye].wait_image(xr::Duration::INFINITE)?;
                 let extent = eye_extents[eye];
+                let to_color = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .image(eye_images[eye][idx as usize])
+                    .subresource_range(subresource)];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_color,
+                );
                 let att = [vk::RenderingAttachmentInfo::default()
                     .image_view(eye_views[eye][idx as usize])
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -1018,9 +1095,9 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 );
                 let view_orient = recenter.mul(xr_quat(views[eye].pose.orientation));
                 let pos = recenter.rotate([
-                    views[eye].pose.position.x,
-                    views[eye].pose.position.y,
-                    views[eye].pose.position.z,
+                    views[eye].pose.position.x - recenter_pos[0],
+                    views[eye].pose.position.y - recenter_pos[1],
+                    views[eye].pose.position.z - recenter_pos[2],
                 ]);
                 let mut corner = corner_rays(
                     view_orient,
@@ -1085,8 +1162,11 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 .views(&proj_views);
             frame_stream.end(state.predicted_display_time, blend, &[&layer])?;
         }
+        Ok(())
+        })();
 
-        device.device_wait_idle()?;
+        // Wait for all GPU work before releasing Vulkan resources or OpenXR handles.
+        let _ = device.device_wait_idle();
         score_tex.destroy(&device);
         device.destroy_descriptor_pool(desc_pool, None);
         device.destroy_descriptor_set_layout(dsl, None);
@@ -1102,6 +1182,17 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 device.destroy_image_view(v, None);
             }
         }
+        // Under XR_KHR_vulkan_enable2, drop all OpenXR objects touching VkDevice
+        // before destroy_device, and drop xr_instance before destroy_instance.
+        drop(swapchains);
+        drop(local);
+        drop(frame_stream);
+        drop(frame_wait);
+        drop(session);
+        device.destroy_device(None);
+        drop(xr_instance);
+        vk_instance.destroy_instance(None);
+        loop_result?;
     }
     Ok(())
 }

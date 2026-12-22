@@ -1,226 +1,209 @@
 # Kaijutsu XR design: indirect authority, live score, and ensemble room
 
-Status: design, revised after adversarial review (`docs/xr.md` tracks what is
-built and how to run it).
+Status: design, revised after two independent reviews (`docs/xr.md` tracks what
+is built and how to run it).
 
 `kaijutsu-xr` is a VR-first client for watching and steering a busy Kaijutsu
 alongside sibling agents (Claude Code, Codex, Google Antigravity, and local
 models). It replaces the Bevy desktop app (`kaijutsu-app`, kept in git history).
-`kaijutsu-tui` remains the desk surface for editing, diffs, ledger triage,
-break-glass console access, and kitty previews; Android remains the pocket and
-piano stand.
+`kaijutsu-tui` stays the desk surface for editing, diffs, ledger triage,
+`user`-key confirmations, break-glass console access, and kitty previews;
+Android stays the pocket and piano stand.
 
 ## 1. Authority and the intermediary context ("agent + person")
 
 A person increasingly works through a bounded helper or coordinator rather than
-living in a root console (`console` becomes rare / break-glass). A VR helper
-and a coordinator driving many agents share the same shape: the person speaks
-or gestures to an intermediary context, the intermediary cleans up and clarifies,
-and downstream contexts receive an intentional, bounded handoff.
+living in a root console (`console` becomes rare / break-glass). This design
+reuses mechanisms already built in Kaijutsu — `banto`/`senpai` coordination,
+`console_assist` (`HumanOrigin`), and `guardian.rs` prompt provenance — instead
+of inventing a second authority or mediation schema.
 
-### What the kernel enforces today (grounded, no assumptions)
+### What the kernel enforces today
 
 - **Reads and subscriptions:** `list_contexts`, `list_tracks`,
   `subscribe_blocks`, `subscribe_blocks_filtered`, `subscribe_context`,
   `subscribe_turn_events`, `get_context_history`, and `Vfs` `/v/cas` reads
   require only `Reader::may_read` (open for non-private contexts) or
   `reads_cas`. Quiet `executeKj` reads on `QUIET_READS` are also open on
-  non-private contexts. They do **not** require a `user` key or an enrolled
+  non-private contexts. They need **neither** a `user` key nor an enrolled
   helper context.
-- **Filter widening caveat:** `filtered_subscribe_pattern` widens any filter
-  other than lone `[RenderCue]` or lone `[BeatSync]` to `"block.*"`. Subscribe
-  to `BeatSync` and `RenderCue` on two separate streams. Note that `BeatSync`
-  emits every 8 beats (`BEAT_SYNC_EVERY = 8`) with `tempo_bps` (not `bpm`).
+- **`ActorHandle` subscription behavior (Step 2 trap):** `ActorHandle` does
+  not expose raw `subscribe_blocks_filtered` or `subscribe_turn_events`.
+  `connect_handshake` already opens one internal filtered block stream plus
+  the mandatory turn-events stream (`BlockFlow::matches_filter` passes both
+  `BeatSync` and `RenderCue` unconditionally on its dedicated timing ring,
+  `BEAT_SYNC_EVERY = 8`, carrying `tempo_bps`). Calling
+  `subscribe_blocks_filtered` twice with one `instance` UUID would abort the
+  first stream. When connecting with `context_id = None` and an empty watch
+  list, `ActorHandle` sends an empty filter and floods its 1024-slot broadcast
+  channel with every streaming token on the kernel. Call
+  `actor.watch_contexts(vec![score_ctx], vec![])` and read score blocks through
+  `actor.subscribe_context(score_ctx)` (`ContextMirror`).
+- **`kj transport list|work` is a `HOUSE_VERB`:** `KjDispatcher::dispatch`
+  checks `house::allows(&binding, "transport")` before the read-only shortcut
+  runs, so even `senpai` is refused and neither verb is in `QUIET_READS`.
+  `list_tracks` RPC works read-only today; `kj transport work` requires either
+  a `transport` grant (which also exposes mutation verbs) or a narrow kernel
+  carve-out for read-only `transport list|work` in `house::allows` +
+  `QUIET_READS` before Step 2/4 uses it.
 - **Enrolled agent keys (`docs/operating.md`, "Agent key enrollment"):**
-  - On the owner's root console, an enrolled key is restricted to 6 exact
-    bootstrap/lifecycle argv shapes (`session attach`, `context create`,
-    `character show`, `session show`, `session list`, and
-    `context archive '<full-id>' --confirm` — full ID required, targeted at
+  - On the owner's root console, restricted to 6 exact bootstrap/lifecycle argv
+    shapes (`session attach`, `context create`, `character show`,
+    `session show`, `session list`, and
+    `context archive '<full-id>' --confirm` — full ID required, sent against
     the owner's root console, never from inside the helper context).
-  - Inside the helper's own live context (`own_seat`), **any** authenticated key
-    of the helper character has full `shell_execute` and non-quiet `executeKj`
-    (including `kj transport work`, `kj transport list`, and `kj handoff tail`
-    with explicit character names), bounded only by `authority.toml`, loadout,
-    and `gate.toml`.
-  - Even on its own context, an enrolled key is **denied** `authorBlock` (except
+  - Inside the helper's own live context (`own_seat`), any authenticated key of
+    the helper character has full `shell_execute` and non-quiet `executeKj`,
+    bounded by `authority.toml`, loadout, and `gate.toml`.
+  - Even on its own context, an enrolled key is denied `authorBlock` (except
     `agent_session`-shaped mirrors), `submit`, `prompt`, `edit`, and `repl*`.
-- **Host-only authority file (`docs/character-authority.md`):**
-  `<config-root>/rc/<character>/authority.toml` (named for the character, not
-  `rc_dir`). Because `xr-helper` does not exist yet, introducing it also
-  requires `assets/defaults/rc/xr-helper/` (`rc.toml` choosing native vs
-  `placement = "client"`, plus `create/` scripts) and explicit `gate.toml`
-  rules.
-  - Note: `authority.toml` has **no** separate "read-only board/context"
-    capability names — those reads are ungated.
-  - `facade:shell` projects writable `builtin.shell`; `kj drift push` checks
-    only `drift`; `kj board post` on an open board needs no capability at all.
-    Without `gate.toml` rules, a native helper model turn could send drifts or
-    board posts autonomously.
-  - `drive` alone targets only self and `.senpai`, and the person's root
-    console unconditionally refuses `drive`. Driving sibling contexts under
-    the root console requires either a `senpai` edge (helper owns direct
-    kohai) or `operator` (which we do not grant `xr-helper`).
-  - `reads_cas` gates `Vfs` `/v/cas` reads: turning it off with `--no-cas`
-    blocks XR from reading audio clips over `Vfs`.
+- **`gate.toml` baseline reality:** in `assets/defaults/gate.toml`,
+  `kj drift push` is `uncovered = "ask"` (unless a default-on model guardian
+  allows it), while `[global].allow` **actively allows** `kj board post`,
+  `kj board reply`, `kj board edit`, `kj board resolve`, `kj board reopen`,
+  `kj ping`, `kj handoff note`, `rg`, and `wc`. Any `[rc.xr-helper]` policy
+  must explicitly override unwanted `[global].allow` entries with `ask`/`deny`
+  and set `[rc.xr-helper.guardian] enabled = false`.
+- **Scope of `drive`:** `drive` alone targets only self and `.senpai`, and the
+  root console unconditionally refuses `kj drive`. Driving siblings requires a
+  `senpai` edge (helper owns direct kohai) or `operator` (never granted to
+  `xr-helper`).
+- **CAS reads:** `--no-cas` on `xr-helper` would also block XR from fetching
+  audio clips over `Vfs` `/v/cas`.
 
-### Three design decisions to settle before helper-context code (Step 4)
+### Recommended resolution (3-tier daily workflow, no `user` key in XR)
 
-1. **How cleaned dictation lands in `xr-helper`:** `authorBlock` as the person
-   is denied without a `user` key. Choose one explicitly:
-   - own-seat `kj block create` authored by `xr-helper` (clearly labeled as
-     helper-recorded dictation, not direct `user`-key authorship),
-   - a `session_mirror` block authored under `PrincipalId::for_agent_session`,
-   - or explicit `user`-key confirmation from TUI/Android (or an opt-in
-     elevated key held outside the helper context).
-2. **How outbound coordination is bounded:** do **not** put `drive` in
-   `xr-helper` expecting it to reach arbitrary siblings. Either give
-   `xr-helper` its own direct kohai under `senpai`, restrict outbound writes
-   to confirmed `drift` via `gate.toml` rules, or escalate sibling drives to
-   a coordinator/person surface.
-3. **Where mediated-intent confirmation lives:** while `kaijutsu-xr` holds only
-   an enrolled agent key, it **cannot** mint a confirmation receipt signed by
-   the person's `user` key. Either confirmation happens on a second `user`-key
-   device (TUI — including mirrored inside VR — or Android), or the XR app
-   carries a separately unlocked `user` key strictly for confirmation prompts.
-   Never forge `principal_id`, and keep `TurnOrigin::Interactive`
-   (`prompt`/`submit`) distinct from `kj drive` (`TurnOrigin::Autonomous`,
-   `principal_id = caller.inv.actor_id`).
+1. **Placement & dictation authorship:** create `assets/defaults/rc/xr-helper/`
+   with `[sessions] placement = "client"` and an `authority.toml` containing
+   **only** a `[client]` table (`grants = ["facade:shell", "drift"]` — no
+   `drive`, no `senpai`, no `operator`, no `transport`). Because XR runs batch
+   `lfm3-omni` transcription locally into `LocalDraft`, `xr-helper` needs no
+   kernel LLM turns. Explicit Send runs on `own_seat` attributed honestly to
+   `actor_id = xr-helper` (never `PrincipalId::for_agent_session` and never a
+   `user` key).
+2. **Outbound coordination through `banto` / `senpai`:** `xr-helper` pushes
+   cleaned drafts via `kj drift push 'banto' '<cleaned draft>'` (or `senpai`).
+   Downstream guardians see `source_context = xr-helper`, which does **not**
+   match the kohai's `senpai`, so guardians automatically mark it
+   `trusted: false` — built-in defense against ASR hallucinations or ambient
+   audio injection. Lock `[rc.xr-helper]` in `gate.toml`:
+   `allow = ["kj drift push", "kj block create"]`,
+   `deny = ["rg", "wc", "kj board edit", "kj board resolve", "kj board reopen"]`,
+   and `[rc.xr-helper.guardian] enabled = false`.
+3. **Never load an unlocked `user` key into `kaijutsu-xr`:** the XR process
+   links vendor OpenXR C runtimes, Vulkan drivers, and audio/ASR stacks.
+   - **90% (routine steering):** dictate in VR -> review `LocalDraft` -> Send
+     -> `xr-helper` drifts to `banto`/`senpai`. Zero `user` key needed.
+   - **9% (asks & new collaborators):** answer asks in the mirrored
+     `kaijutsu-tui` pane (separate process holding the `user` key, `AskArming`,
+     and `console_assist`) or on Android.
+   - **1% (break-glass root console / `/config` / `quiesce`):** switch to the
+     root console inside `kaijutsu-tui`.
+   - **Defer kernel mediated-intent provenance schema:** with `actor_id = xr-helper`
+     on the drift and `reviewer_id = person` on TUI `kj ledger allow`, the
+     ledger already records exact 3-party provenance with zero new wire/DB
+     schema.
 
-### Proposed future provenance record (Step 7)
-
-Once real helper and coordinator sessions expose concrete friction, add an
-optional, kernel-verified mediation record alongside `principal_id` and
-`actor_id` (`docs/approval-identity.md`): helper `source_context`, confirmed
-`draft_block_id`, and the confirming person's `user`-key receipt. Guardians and
-UI surfaces then display three distinct provenances:
-
-1. direct person input (`user` key at target, `TurnOrigin::Interactive`),
-2. person-confirmed mediated input (`actor` + confirming person + draft ref),
-3. autonomous agent input (`TurnOrigin::Autonomous`).
-
-Note: `kj stand set` and `kj stand react` (`docs/frames.md`) are **design-only**
-and not yet built or in the enrolled-key allowlist. Define their exact scope
-before wiring them.
+Note: `kj stand set` and `kj stand react` (`docs/frames.md`) are design-only
+and not yet in the kernel or enrolled-key allowlist.
 
 ## 2. Spatial layout of the VR room
 
 Follows `beyondsky`'s comfort rules: seated 3DoF, shared 1–9 distance scale
 (`0.6 m`..`42 m`, step 5 = `4.0 m`), micro-OLED-safe linear-light palette
 (warm parchment `#e6dec8` on deep obsidian `#0e1015`), yaw-only `recenter` plus
-full `recenter gaze` for lying back, OpenXR `-z` forward everywhere, and
+full `recenter gaze` for lying back, OpenXR `-z` forward everywhere,
+unnormalized `z = -1` frustum corner rays for asymmetric stereo HMDs (BSB2),
+stand-depth convergence for reticles/halos (no infinity diplopia), and
 `AgentGate` (2 s minimum gap between agent-driven scene batches; expiring
 `calm` hold that never blocks read-only queries).
 
-Four spatial layers:
-
 1. **Front stand (distance 3.5–5): score + tracker state.**
-   - Backed by `kaijutsu_abc::engrave::layout::lay_out` (`Layout::bar_at` for
-     bar lookup, `EngravedSystem::x_at` / `beat_at` for cursor & tap mapping,
-     wrapped by `ScorePanel::bar_at_x`). Missing voice filters fail loudly and
-     never substitute another part.
+   - Backed by `kaijutsu_abc::engrave::layout::lay_out` (`Layout::bar_at`,
+     `EngravedSystem::x_at` / `beat_at`, wrapped by `ScorePanel::bar_at_x`),
+     with cached per-system bounds so per-frame `cursor_uv` is O(1) and margins
+     are never double-counted. Missing voice filters fail loudly (single-voice
+     tunes without `V:` match synthesized id `"1"`).
    - Live beat cursor blended with `BeatSync` / `LocalBeat` via
-     **`kaijutsu_audio::timebase`** (free-running phasor, back-dating, stale
-     rejection). One-shot `RenderCue` audio deadlines and WAV validation use
-     `kaijutsu_audio::cue_sched`.
-   - Tracker overlay reads `kj transport work`: in-flight `readiness`
-     (`queued` / `running` / `ready` / `failed`) and point-tick
-     `disposition` (`committed` / `cancelled` / `superseded` / `fallback`,
-     distinguishing `FallbackReason::Requested` from a miss). Because the
-     kernel's 256-row history is process-local and wiped on restart, XR retains
-     observed fallbacks client-side while connected so later commits do not
-     hide them.
-   - (`planned` and `open` ahead-of-playhead spans from `docs/frames.md` are
-     future work — not emitted by `kj transport work` today.)
+     `kaijutsu_audio::timebase`, filtering `BeatSync` by the active track's
+     `score_context` and always passing `actor.clock_handle().now_ns()` (never
+     local `SystemTime::now()`) so cross-host clock skew never mis-ages stamps.
+     One-shot `RenderCue` audio deadlines use `kaijutsu_audio::cue_sched`.
+   - Rasterize off the render thread and retire old textures after the frame
+     fence signals (no `device_wait_idle()` mid-loop). Add mipmaps + sampler
+     anisotropy or submit flat panels as native `xr::CompositionLayerQuad`
+     layers so 1–2 px staff lines and glyphs do not shimmer on BSB2 micro-OLED.
+   - Tracker overlay (once read-only `transport list|work` carve-out lands)
+     shows `readiness` and point-tick `disposition` (distinguishing
+     `FallbackReason::Requested` from a miss), with client-side fallback
+     retention because the kernel's 256-row history resets on restart.
 
-2. **Mirrored `tmux` TUI pane (`term_slot` + `cosmic-text`, ahead of FFT).**
-   - Floats the real `kaijutsu-tui` inside VR for editing, diffs, ledger asks,
-     `user`-key confirmations, and break-glass console access. (Any new
-     `Command::new` path for `tmux` will be discussed per `AGENTS.md`.)
+2. **Mirrored `kaijutsu-tui` panel (Step 3, ahead of FFT).**
+   - Prefer evaluating **in-process `ratatui::buffer::Buffer`** rendering
+     (zero `tmux`, zero `Command::new`, zero `vt100` re-parse) if VR only needs
+     `kaijutsu-tui`. If mirroring a full desk `tmux` session is wanted, discuss
+     one long-lived `portable-pty` session first per `AGENTS.md`.
+   - Rasterize an 80×24 monospace glyph atlas via `resvg::usvg::fontdb` +
+     `tiny-skia` (already linked) rather than re-adding `cosmic-text` to the
+     workspace. Extend `TermCell` for `italic`, `underline`, and wide chars.
 
-3. **Low view-locked strip (peripheral, like `beyondsky`'s `say`): helper strip.**
-   - Always answers three questions in words and shape, not color alone:
-     - Is the mic open? (Starts closed; pulsing halo when open; auto-closes on
-       `calm` keeping partial text.)
-     - Which context/performer receives the next confirmed action?
-     - What is the draft/delivery state? (Reuses `kaijutsu_client::local_draft::LocalDraft`.)
+3. **Low view-locked helper strip (peripheral, like `beyondsky`'s `say`).**
+   - Shows mic state (starts closed; pulsing halo at stand depth when open;
+     auto-closes on `calm` keeping partial text), target context/performer, and
+     `LocalDraft` phase.
    - First voice-input backend: local nagaya `lfm3-omni` as **push-to-talk
-     batch transcription** (record clip -> transcribe -> land once in
-     `LocalDraft`), not streaming partial ASR, because `lfm3-omni` reads whole
-     `audio/wav` objects today. Swappable to Gemini/OpenAI once checked.
+     batch transcription** (record WAV clip -> transcribe -> land once in
+     `LocalDraft`), not streaming partial ASR.
 
 4. **Mid-arc horizon & side canopy (distance 5–7): ensemble and memory.**
-   - **Ensemble horizon:** one stable bearing per active track (`list_tracks`),
-     native Kaijutsu context (`list_contexts`), or bridged coding agent
-     (Claude Code, Codex, Google Antigravity — noting Antigravity mirrors lack
-     subagent ID/type fields and require strict protojson). Track live turns
-     via `TurnLiveness` fed by `subscribe_turn_events` + `list_contexts`.
-     Merge bursts into one calm update per item per frame; respect `AgentGate`
-     (2 s minimum gap) for agent-initiated layout changes.
-   - **Boards & handoffs (canopy):** board posts and explicit-character
-     `kj handoff tail` views alongside CAS artifact previews.
+   - Use a **1D horizontal azimuth ring** for the ensemble horizon (active
+     tracks via `list_tracks`, native contexts via `list_contexts`, turn state
+     via `TurnLiveness`, and bridged coding agents — noting Antigravity lacks
+     subagent ID/type fields and requires strict protojson).
+   - Reserve `canopy.rs` (with an inner exclusion cone `min_theta > 32°` so
+     panels never overlap the front score stand) for lying-back boards and
+     explicit-character `kj handoff tail` views.
 
-5. **Woven beneath/behind the score (later): homelab FFT analysis ribbon.**
-   - Derived audio analysis artifacts (not context-shadow `rendition`s:
-     `rendition_index` has a foreign key to `shadow_renditions` and cannot
-     store bare CAS blobs).
-   - Prerequisites before building:
-     1. A scoped CAS upload path for the homelab worker (`kj cas put`
-        requires `operator`, and `/v/cas` is read-only with no `put_cas` RPC).
-     2. A `kaijutsu-abc` repeat-expansion + tempo-map alignment API (`lay_out`
-        counts written quarter-note beats with no repeat expansion and no tempo
-        map today, so a single scalar BPM cannot align real performed audio).
-     3. A complete binary header: `source_cas_hash`, `schema_version`,
-        `sample_rate`, `n_fft` and `hop_samples` (in samples, not ms),
-        channel layout, quantization scale/offset (dB floor/ceiling),
-        `track_id` / `tick_start`, meter/beat-unit, `score_block_id`, and
-        `repeat_expanded` flag.
-     4. Explicit separation between offline batch FFT computation and
-        *Hyoushigi*'s beat-path `Resolver` contract (`docs/time.md`).
+5. **Homelab FFT analysis ribbon (later, after all 4 prerequisites).**
+   - Separate from `rendition_index` (which has a foreign key to
+     `shadow_renditions` and cannot store bare CAS blobs).
+   - Prerequisites:
+     1. Scoped CAS upload path without `operator` (`/v/cas` is read-only and
+        no `put_cas` RPC exists).
+     2. `kaijutsu-abc` repeat-expansion + tempo-map alignment API (`lay_out`
+        counts written quarter-note beats with no repeats or tempo map).
+     3. Sample-domain binary header: `source_cas_hash`, `schema_version`,
+        `sample_rate`, `n_fft`, `hop_samples`, channel layout, quantization
+        scale/offset (dB floor/ceiling), `track_id` / `tick_start`,
+        meter/beat-unit, `score_block_id`, and `repeat_expanded`.
+     4. Explicit separation from *Hyoushigi*'s beat-path `Resolver` contract.
 
-## 3. Input progression
+## 3. Build order
 
-- **Current hardware:** Bigscreen Beyond 2 (BSB2 via Monado/OpenXR or
-  SteamVR), 3DoF head tracking, keyboard, gamepads / 1st-gen Steam Controller
-  in gamepad mode (`gilrs`).
-- **Near term:** push-to-talk batch voice input (`lfm3-omni`), plus gamepad +
-  3DoF gaze targeting on score bars (`ScorePanel::bar_at_x`) and horizon lanes.
-- **Later:** Steam Frame controllers (6DoF pointing and direct panel moves).
-
-## 4. Build order (revised)
-
-1. **Harden `kaijutsu-xr` standalone bugs (done).** OpenXR `-z` forward in
-   `canopy.rs`, loud refusal on missing `--voice`, automatic `calm` expiry,
-   `Push` strictly 128 B, phase-continuous `SetBpm`, meter-aware bar stepping,
-   distinct reaction ring colors, and `calm` check on `SendDraft`.
-2. **Read-only live kernel attach.** Connect via `kaijutsu-client::ActorHandle`
-   (no `xr-helper` context or `own_seat` needed yet): `list_tracks`,
-   `list_contexts`, two separate `subscribe_blocks_filtered` streams
-   (`BeatSync` and `RenderCue`), `subscribe_turn_events` + `TurnLiveness`, and
-   `score-<track>` live score updates (rasterize off the render thread to
-   avoid stalling the HMD).
-3. **Mirrored `tmux` TUI pane (`term_slot` + `cosmic-text`).** Gives VR
-   editing, diffs, ledger triage, `user`-key confirmation, and break-glass
-   console access before building voice forwarding or FFT.
-4. **`xr-helper` ephemeral context + `lfm3-omni` push-to-talk.** Settle the
-   three authority decisions in §1, create `assets/defaults/rc/xr-helper/`
-   (`rc.toml`, `create/`, `authority.toml`, `gate.toml`), decide ALSA vs
-   PipeWire mic ownership alongside `kaijutsu-audiod` (which takes an
-   exclusive ALSA lock today), and add crash/stale-session cleanup on
-   `InstanceLossPending`.
-5. **Homelab FFT worker + aligned score ribbon.** Once all four prerequisites
-   in §2.5 are met.
-6. **Direct GPU vector score marks + Steam Frame controllers.**
-7. **Mediated-intent provenance (kernel + guardian).**
-
-## 5. Open risks
-
-- **Audio capture contention:** `kaijutsu-audiod` opens ALSA directly with an
-  exclusive lock file; decide whether XR captures via PipeWire on a separate
-  device or shares an input daemon.
-- **Stale score/audio overlay:** never draw an FFT ribbon over a score revision
-  whose `score_block_id`, `onset_beat`/`tick_start`, or `source_cas_hash` does
-  not match.
-- **BSB2 frame budget:** add `beyondsky`-style GPU pass timing once the TUI
-  billboard, ensemble horizon, and FFT ribbon share the frame loop.
-- **Dense fleet comfort:** cap simultaneous ripples, soften marker luminance on
-  micro-OLED, and group inactive contexts at far distances.
+1. **Standalone XR hardening (done).** OpenXR `-z` canopy, loud missing-voice
+   refusal (with solo `V:`-less fix), automatic `calm` expiry, 128 B `Push`,
+   phase-continuous `SetBpm`, meter/pickup-aware bar stepping, distinct
+   reaction rings, unnormalized asymmetric stereo FOV rays, stand-depth
+   reticle/halo, `ScorePanel` margin/cache/4096-height fixes, explicit Vulkan
+   layout barriers, clean `EXITING`/`LOSS_PENDING` exit, and ordered
+   `VkDevice`/`VkInstance` teardown.
+2. **Read-only live kernel attach.** Add optional narrow kernel carve-out for
+   read-only `transport list|work` if tracker items are wanted now; connect
+   via `ActorHandle` with `watch_contexts([score_ctx])`, filter `BeatSync` by
+   `score_context` + `actor.clock_handle().now_ns()`, replace `beat_acc` with
+   `LocalBeat`, move `resvg` rasterization off the render thread, and add
+   mipmaps/anisotropy or `CompositionLayerQuad`.
+3. **Mirrored `kaijutsu-tui` panel.** In-process `ratatui` buffer or one
+   discussed `portable-pty` `tmux` attach; monospace atlas via `fontdb` +
+   `tiny-skia`.
+4. **`xr-helper` context + `lfm3-omni` push-to-talk.** Rename `src/voice.rs` to
+   `dictation.rs` (`docs/writing.md` reserves "voice" for musical voices),
+   add `assets/defaults/rc/xr-helper/` (`placement = "client"`, `[client]`
+   `authority.toml`, `[rc.xr-helper]` `gate.toml`), resolve ALSA contention
+   with `kaijutsu-audiod`'s exclusive lock, and handle stale-session cleanup
+   on `InstanceLossPending`.
+5. **Homelab FFT worker + aligned score ribbon** (once prerequisites in §2.5
+   are met).
+6. **Direct GPU vector score marks + Steam Frame 6DoF controllers.**
+7. **Mediated-intent provenance** (only if real `xr-helper` + `banto` usage
+   reveals a gap the 3-party ledger cannot cover).

@@ -49,7 +49,7 @@ pointing, and music-room presence.
 |---|---|---|
 | Recenter (yaw) | `recenter` / `r` | `North` (Y) |
 | Recenter (gaze) | `recenter gaze` / `R` | — |
-| Toggle `calm` | `calm` / `resume` / `Esc` | `East` (B) |
+| Toggle `calm` | `calm` / `resume` / `esc` | `East` (B) |
 | Toggle mic (voice) | `mic` / `v` | `West` (X) |
 | Gaze tap / react `:)` | `react good` / `1` | `South` (A) |
 | React `:|` / `:(` | `react neutral` / `2`, `react bad` / `3` | — |

@@ -108,29 +108,37 @@ void main() {
         }
     }
 
-    // Subtle gaze reticle + unmistakable mic-open halo in head-locked view space.
-    vec3 vdir = normalize(qrotate_inv(pc.head, dir));
-    float angle = acos(clamp(-vdir.z, -1.0, 1.0));
-    float dot_reticle = smoothstep(0.0055, 0.0022, angle);
-    col = mix(col, vec3(0.55, 0.62, 0.70), dot_reticle * 0.55);
+    // Reticle, mic-open halo, and reaction ring anchored at stand depth (`dist_m`)
+    // along the head-forward ray so both eyes converge cleanly without diplopia.
+    vec3 head_fwd = qrotate_inv(vec4(-pc.head.xyz, pc.head.w), vec3(0.0, 0.0, -1.0));
+    float denom = dot(dir, head_fwd);
+    if (denom > 0.1) {
+        float t_ret = dist_m / denom;
+        vec3 target = head_fwd * dist_m;
+        vec3 hit = eye + dir * t_ret;
+        // Angular offset as seen from the stand-depth convergence point.
+        float angle = length(hit - target) / dist_m;
+        float dot_reticle = smoothstep(0.0055, 0.0022, angle);
+        col = mix(col, vec3(0.55, 0.62, 0.70), dot_reticle * 0.55);
 
-    if (mic > 0.01) {
-        float pulse = 0.75 + 0.25 * sin(time * 4.5);
-        float halo = exp(-abs(angle - 0.032) * 240.0);
-        col += vec3(0.95, 0.30, 0.12) * halo * mic * pulse;
-    }
-
-    if (react_code > 0.001) {
-        float flash = fract(react_code);
-        if (flash == 0.0) { flash = 1.0; }
-        vec3 rcol = vec3(0.32, 0.78, 0.45); // :) good
-        if (react_code > 2.001) {
-            rcol = vec3(0.90, 0.28, 0.24); // :( bad
-        } else if (react_code > 1.001) {
-            rcol = vec3(0.88, 0.68, 0.24); // :| neutral
+        if (mic > 0.01) {
+            float pulse = 0.75 + 0.25 * sin(time * 4.5);
+            float halo = exp(-abs(angle - 0.032) * 240.0);
+            col += vec3(0.95, 0.30, 0.12) * halo * mic * pulse;
         }
-        float ring = exp(-abs(angle - mix(0.02, 0.18, 1.0 - flash)) * 120.0);
-        col += rcol * ring * flash * 0.8;
+
+        if (react_code > 0.001) {
+            float flash = fract(react_code);
+            if (flash == 0.0) { flash = 1.0; }
+            vec3 rcol = vec3(0.32, 0.78, 0.45); // :) good
+            if (react_code > 2.001) {
+                rcol = vec3(0.90, 0.28, 0.24); // :( bad
+            } else if (react_code > 1.001) {
+                rcol = vec3(0.88, 0.68, 0.24); // :| neutral
+            }
+            float ring = exp(-abs(angle - mix(0.02, 0.18, 1.0 - flash)) * 120.0);
+            col += rcol * ring * flash * 0.8;
+        }
     }
 
     col = clamp(col, 0.0, 1.0);

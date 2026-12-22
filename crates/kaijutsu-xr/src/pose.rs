@@ -99,7 +99,13 @@ pub fn recenter_gaze(head: Quat) -> Quat {
     head.conjugate()
 }
 
-/// Four world-space corner ray directions `[TL, TR, BL, BR]` for an OpenXR view FOV.
+/// Four unnormalized world-space pinhole ray directions `[TL, TR, BL, BR]`
+/// on the `z = -1` plane for an OpenXR view FOV.
+///
+/// Leaving these unnormalized is essential for asymmetric stereo HMDs (like
+/// BSB2): bilinear interpolation is projectively linear on the `z = -1` plane
+/// and must only be normalized per pixel in the fragment shader, otherwise
+/// center rays shift horizontally in opposite directions per eye.
 pub fn corner_rays(
     view_orient: Quat,
     angle_left: f32,
@@ -112,8 +118,7 @@ pub fn corner_rays(
     let u = angle_up.tan();
     let d = angle_down.tan();
     let ray = |x: f32, y: f32| {
-        let len = (x * x + y * y + 1.0).sqrt();
-        let v = view_orient.rotate([x / len, y / len, -1.0 / len]);
+        let v = view_orient.rotate([x, y, -1.0]);
         [v[0], v[1], v[2], 0.0]
     };
     [ray(l, u), ray(r, u), ray(l, d), ray(r, d)]
@@ -139,5 +144,21 @@ mod tests {
         let head = Quat::from_xyzw(0.3, 0.2, -0.1, 0.9);
         let fwd = recenter_gaze(head).mul(head).rotate([0.0, 0.0, -1.0]);
         assert!(fwd[0].abs() < 1e-4 && fwd[1].abs() < 1e-4 && (fwd[2] + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn corner_rays_stay_on_pinhole_plane_for_asymmetric_fov() {
+        // Asymmetric eye: wider temporal left (-50 deg) than nasal right (+35 deg).
+        let rays = corner_rays(
+            Quat::IDENTITY,
+            (-50.0_f32).to_radians(),
+            35.0_f32.to_radians(),
+            40.0_f32.to_radians(),
+            (-40.0_f32).to_radians(),
+        );
+        for r in rays {
+            assert!((r[2] + 1.0).abs() < 1e-5, "must stay on z = -1 plane: {r:?}");
+        }
+        assert!(rays[0][0].abs() > rays[1][0].abs());
     }
 }
