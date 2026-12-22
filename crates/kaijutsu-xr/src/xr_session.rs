@@ -38,12 +38,44 @@ const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/room.frag.spv"
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
+    /// `corner[i].xyz` = ray direction; `.w` packs `[aspect, react_code, width_scale, y_offset]`.
     corner: [[f32; 4]; 4],
     origin: [f32; 4], // xyz: eye offset (m), w: beat phase (0..1)
     state: [f32; 4],  // x: time (s), y: dist_m, z: calm (0..1), w: mic_open (0..1)
     head: [f32; 4],   // head orientation in recentered frame
     cursor: [f32; 4], // x: u, y: v_top, z: v_bottom, w: active (0 or 1)
-    stand: [f32; 4],  // x: aspect (w/h), y: react_flash (0..1), z: width_scale, w: y_offset (m)
+}
+
+// Vulkan guarantees at least 128 bytes of push constant space on every driver.
+const _: () = assert!(std::mem::size_of::<Push>() == 128);
+
+#[derive(Clone, Copy)]
+enum ReactKind {
+    Good = 0,
+    Neutral = 1,
+    Bad = 2,
+}
+
+fn encode_react(kind: ReactKind, flash: f32) -> f32 {
+    if flash <= 0.001 {
+        0.0
+    } else {
+        kind as u8 as f32 + flash.clamp(0.01, 1.0)
+    }
+}
+
+/// Step to the start of the previous or next engraved bar (meter- and pickup-aware).
+fn step_bar_beat(panel: &ScorePanel, beat: f64, delta: isize) -> f64 {
+    let bars = panel.bars();
+    if bars.is_empty() {
+        return beat;
+    }
+    let idx = bars
+        .iter()
+        .rposition(|b| b.start <= beat + 1e-6)
+        .unwrap_or(0);
+    let target = (idx as isize + delta).rem_euclid(bars.len() as isize) as usize;
+    bars[target].start
 }
 
 fn push_bytes(p: &Push) -> &[u8] {
@@ -361,16 +393,24 @@ pub fn run(opts: RunOptions) -> Result<()> {
     for v in &full_panel.voices {
         part_choices.push(Some(v.id.clone()));
     }
-    let mut current_part: usize = opts
-        .initial_voice
-        .as_deref()
-        .and_then(|wanted| {
-            part_choices.iter().position(|c| {
-                c.as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(wanted))
-            })
-        })
-        .unwrap_or(0);
+    let mut current_part: usize = match opts.initial_voice.as_deref() {
+        None => 0,
+        Some(wanted) => {
+            // Fail loudly if the requested voice does not exist (never substitute full score).
+            ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(wanted))
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let wanted_lower = wanted.trim().to_ascii_lowercase();
+            full_panel
+                .voices
+                .iter()
+                .position(|v| {
+                    v.id.to_ascii_lowercase() == wanted_lower
+                        || v.name.to_ascii_lowercase() == wanted_lower
+                })
+                .map(|i| i + 1)
+                .ok_or_else(|| anyhow::anyhow!("voice '{wanted}' could not be matched to a part index"))?
+        }
+    };
     let mut active_panel = match &part_choices[current_part] {
         Some(id) => ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(id))
             .map_err(|e| anyhow::anyhow!(e))?,
@@ -436,8 +476,9 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let mut dist_step: u8 = opts.initial_dist.clamp(1, 9);
     let mut bpm = opts.bpm.clamp(30.0, 300.0);
     let mut calm_active = false;
-    let mut play_beat_offset: f64 = 0.0;
+    let mut beat_acc: f64 = 0.0;
     let mut react_flash: f32 = 0.0;
+    let mut react_kind = ReactKind::Good;
     let mut recenter = Quat::IDENTITY;
     let mut did_startup_recenter = false;
     let mut last_head = Quat::IDENTITY;
@@ -687,7 +728,12 @@ pub fn run(opts: RunOptions) -> Result<()> {
             let now = epoch.elapsed().as_secs_f64();
             let dt = last_frame.elapsed().as_secs_f32().min(0.25);
             last_frame = Instant::now();
+            beat_acc += f64::from(dt) * (bpm / 60.0);
             react_flash = (react_flash - dt * 2.5).max(0.0);
+            if calm_active && gate.held_for(now) <= 0.0 {
+                calm_active = false;
+                eprintln!("calm: expired");
+            }
 
             let mut actions = Vec::new();
             while let Ok(line) = line_rx.try_recv() {
@@ -748,19 +794,27 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         }
                     }
                     XrAction::SendDraft => {
-                        eprintln!("draft send requested (pending nagaya/kernel bridge)");
+                        if calm_active {
+                            eprintln!("draft send refused while calm is active");
+                        } else if let Some(text) = voice.draft.begin_send(format!("xr-{now:.3}")) {
+                            eprintln!("draft send requested ({} chars; pending live context bridge)", text.len());
+                        } else {
+                            eprintln!("draft send ignored: no sendable draft in phase {:?}", voice.phase());
+                        }
                     }
                     XrAction::DiscardDraft => {
                         voice.draft.discard();
                         eprintln!("draft discarded");
                     }
                     XrAction::PrevBar => {
-                        play_beat_offset -= 4.0;
-                        eprintln!("seek: -1 bar");
+                        let total = active_panel.total_beats().max(1.0);
+                        beat_acc = step_bar_beat(&active_panel, beat_acc.rem_euclid(total), -1);
+                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(beat_acc));
                     }
                     XrAction::NextBar => {
-                        play_beat_offset += 4.0;
-                        eprintln!("seek: +1 bar");
+                        let total = active_panel.total_beats().max(1.0);
+                        beat_acc = step_bar_beat(&active_panel, beat_acc.rem_euclid(total), 1);
+                        eprintln!("seek: bar {:?}", active_panel.layout.bar_at(beat_acc));
                     }
                     XrAction::PrevPart => {
                         let next = current_part.saturating_sub(1);
@@ -793,21 +847,24 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         eprintln!("bpm: {bpm:.0}");
                     }
                     XrAction::ReactGood => {
+                        react_kind = ReactKind::Good;
                         react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        let b = beat_acc.rem_euclid(total);
                         eprintln!("react :) at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactNeutral => {
-                        react_flash = 0.6;
+                        react_kind = ReactKind::Neutral;
+                        react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        let b = beat_acc.rem_euclid(total);
                         eprintln!("react :| at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactBad => {
-                        react_flash = 0.4;
+                        react_kind = ReactKind::Bad;
+                        react_flash = 1.0;
                         let total = active_panel.total_beats().max(1.0);
-                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        let b = beat_acc.rem_euclid(total);
                         eprintln!("react :( at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::Quit => quit = true,
@@ -880,11 +937,10 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 did_startup_recenter = true;
             }
 
-            let raw_beat = now * (bpm / 60.0) + play_beat_offset;
-            let beat_phase = raw_beat.rem_euclid(1.0) as f32;
+            let beat_phase = beat_acc.rem_euclid(1.0) as f32;
             let total_beats = active_panel.total_beats();
             let cursor_uv = if total_beats > 0.0 {
-                active_panel.cursor_uv(raw_beat.rem_euclid(total_beats))
+                active_panel.cursor_uv(beat_acc.rem_euclid(total_beats))
             } else {
                 None
             };
@@ -966,19 +1022,23 @@ pub fn run(opts: RunOptions) -> Result<()> {
                     views[eye].pose.position.y,
                     views[eye].pose.position.z,
                 ]);
+                let mut corner = corner_rays(
+                    view_orient,
+                    views[eye].fov.angle_left,
+                    views[eye].fov.angle_right,
+                    views[eye].fov.angle_up,
+                    views[eye].fov.angle_down,
+                );
+                corner[0][3] = score_tex.aspect;
+                corner[1][3] = encode_react(react_kind, react_flash);
+                corner[2][3] = 0.56;
+                corner[3][3] = 0.0;
                 let push = Push {
-                    corner: corner_rays(
-                        view_orient,
-                        views[eye].fov.angle_left,
-                        views[eye].fov.angle_right,
-                        views[eye].fov.angle_up,
-                        views[eye].fov.angle_down,
-                    ),
+                    corner,
                     origin: [pos[0], pos[1], pos[2], beat_phase],
                     state: [now as f32, dist_m, calm_f, mic_f],
                     head: view_orient.to_array(),
                     cursor: cursor_vec,
-                    stand: [score_tex.aspect, react_flash, 0.56, 0.0],
                 };
                 device.cmd_push_constants(
                     cmd,
@@ -1044,4 +1104,30 @@ pub fn run(opts: RunOptions) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_react_keeps_kinds_distinct_and_push_fits_vulkan_min() {
+        assert_eq!(std::mem::size_of::<Push>(), 128);
+        assert_eq!(encode_react(ReactKind::Good, 0.0), 0.0);
+        assert!(encode_react(ReactKind::Good, 1.0) <= 1.0);
+        assert!(encode_react(ReactKind::Neutral, 1.0) > 1.001);
+        assert!(encode_react(ReactKind::Neutral, 1.0) <= 2.0);
+        assert!(encode_react(ReactKind::Bad, 1.0) > 2.001);
+    }
+
+    #[test]
+    fn step_bar_beat_respects_pickup_and_mixed_meters() {
+        let abc = "X:1\nM:4/4\nL:1/4\nK:C\nG|ABcd|[M:3/4]ABc|A3|\n";
+        let panel = ScorePanel::from_abc(abc, 680.0, &score_options(), None).unwrap();
+        // Bar 0 pickup: 0..1, Bar 1: 1..5, Bar 2 (3/4): 5..8, Bar 3 (3/4): 8..11
+        assert_eq!(step_bar_beat(&panel, 1.2, 1), 5.0);
+        assert_eq!(step_bar_beat(&panel, 5.2, 1), 8.0);
+        assert_eq!(step_bar_beat(&panel, 8.2, -1), 5.0);
+        assert_eq!(step_bar_beat(&panel, 0.5, -1), 8.0);
+    }
 }

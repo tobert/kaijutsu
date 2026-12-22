@@ -4,7 +4,8 @@ A VR-first spatial client for Kaijutsu, replacing the Bevy desktop app
 (`kaijutsu-app`, preserved in git history before this branch). It follows
 the seated 3DoF model from `beyondsky` (`ash` + `openxr` + `gilrs` + `vt100`),
 paired with `kaijutsu-abc`, `kaijutsu-audio`, `kaijutsu-client`, and
-`kaijutsu-present`.
+`kaijutsu-present`. See [`xr-design.md`](xr-design.md) for the indirect-user
+authority model, tracker/FFT overlays, and full build order.
 
 There is no desktop preview window: `kaijutsu-tui` already covers 2D preview
 (including kitty images). `kaijutsu-xr` focuses on headset ergonomics, 3DoF

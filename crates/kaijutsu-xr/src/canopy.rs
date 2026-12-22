@@ -9,7 +9,8 @@ use crate::distance;
 const GOLDEN_ANGLE: f32 = 2.399_963_2; // pi * (3 - sqrt(5))
 
 /// Unit-direction + distance pose for one spatial panel in the wearer's frame.
-/// Positive `z` is straight ahead, positive `x` is right, positive `y` is up.
+/// Negative `z` is straight ahead (OpenXR right-handed frame), positive `x` is
+/// right, positive `y` is up.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CanopyPose {
     pub index: usize,
@@ -19,7 +20,7 @@ pub struct CanopyPose {
 }
 
 /// Distribute `count` panels over a spherical cap of half-angle `cone_deg`
-/// around straight-ahead (`+z`) at `dist` on the shared 1..=9 scale.
+/// around straight-ahead (`-z`) at `dist` on the shared 1..=9 scale.
 pub fn layout_canopy(count: usize, cone_deg: f32, dist: f32) -> Result<Vec<CanopyPose>, String> {
     distance::check("dist", dist)?;
     if !cone_deg.is_finite() || !(5.0..=120.0).contains(&cone_deg) {
@@ -41,7 +42,7 @@ pub fn layout_canopy(count: usize, cone_deg: f32, dist: f32) -> Result<Vec<Canop
         let phi = i as f32 * GOLDEN_ANGLE;
         let x = sin_theta * phi.cos() * radius_m;
         let y = sin_theta * phi.sin() * radius_m;
-        let z = cos_theta * radius_m;
+        let z = -cos_theta * radius_m;
         let rim_fade = ((1.0 - t) / 0.2).clamp(0.0, 1.0);
         poses.push(CanopyPose {
             index: i,
@@ -64,7 +65,7 @@ mod tests {
             let [x, y, z] = p.position_m;
             let r = (x * x + y * y + z * z).sqrt();
             assert!((r - 4.0).abs() < 1e-3, "expected 4.0 m, got {r}");
-            assert!(z > 0.0);
+            assert!(z < 0.0, "OpenXR forward is -z, got z={z}");
         }
     }
 

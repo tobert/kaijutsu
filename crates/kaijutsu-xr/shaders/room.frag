@@ -1,10 +1,11 @@
 #version 450
-// Linear-light VR room for kaijutsu-xr:
-// - Calm dark dome with subtle horizon ring and bearing ticks (no vection).
-// - Floor beat ring at the active 1..9 distance scale.
-// - Real engraved ABC score panel (sampled from `scoreTex`) with a live
-//   `lay_out`-positioned beat cursor composited directly on the GPU.
-// - Subtle gaze reticle, pulsing mic-open halo, and calm tint.
+// Linear-light VR room for kaijutsu-xr.
+// Push constants stay strictly within Vulkan's 128-byte guaranteed minimum:
+//   corner[0..4].xyz = TL, TR, BL, BR world ray directions (after recenter)
+//   corner[0].w      = score texture aspect (width / height)
+//   corner[1].w      = signed/encoded reaction ring (0 none; (0..=1] good, (1..=2] neutral, (2..=3] bad)
+//   corner[2].w      = stand half-width factor (dist_m * width_scale)
+//   corner[3].w      = stand y offset (m)
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 outColor;
@@ -12,12 +13,11 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D scoreTex;
 
 layout(push_constant) uniform Push {
-    vec4 corner[4]; // TL, TR, BL, BR world ray directions (after recenter)
+    vec4 corner[4];
     vec4 origin;    // xyz: eye offset (m), w: beat phase (0..1)
     vec4 state;     // x: time (s), y: dist_m, z: calm (0..1), w: mic_open (0..1)
     vec4 head;      // head quaternion in recentered frame (x, y, z, w)
     vec4 cursor;    // x: u, y: v_top, z: v_bottom, w: active (0 or 1)
-    vec4 stand;     // x: aspect (w/h), y: react_flash (0..1), z: width_scale, w: y_offset (m)
 } pc;
 
 vec3 qrotate_inv(vec4 q, vec3 v) {
@@ -38,10 +38,10 @@ void main() {
     float mic = pc.state.w;
     float beat_phase = pc.origin.w;
     float beat_env = exp(-beat_phase * 4.5);
-    float aspect = max(pc.stand.x, 0.2);
-    float react_flash = pc.stand.y;
-    float width_scale = max(pc.stand.z, 0.4);
-    float y_offset = pc.stand.w;
+    float aspect = max(pc.corner[0].w, 0.2);
+    float react_code = pc.corner[1].w;
+    float width_scale = max(pc.corner[2].w, 0.4);
+    float y_offset = pc.corner[3].w;
 
     // Base dark dome gradient (linear light; swapchain is sRGB).
     float elev = clamp(dir.y, -1.0, 1.0);
@@ -92,7 +92,6 @@ void main() {
                     (half_h - py) / (2.0 * half_h)
                 );
                 vec3 score_rgb = texture(scoreTex, suv).rgb;
-                // Gentle dim during calm so reading softens without disappearing.
                 score_rgb *= mix(1.0, 0.55, calm);
                 col = score_rgb;
 
@@ -121,9 +120,17 @@ void main() {
         col += vec3(0.95, 0.30, 0.12) * halo * mic * pulse;
     }
 
-    if (react_flash > 0.001) {
-        float ring = exp(-abs(angle - mix(0.02, 0.18, 1.0 - react_flash)) * 120.0);
-        col += vec3(0.32, 0.78, 0.45) * ring * react_flash * 0.8;
+    if (react_code > 0.001) {
+        float flash = fract(react_code);
+        if (flash == 0.0) { flash = 1.0; }
+        vec3 rcol = vec3(0.32, 0.78, 0.45); // :) good
+        if (react_code > 2.001) {
+            rcol = vec3(0.90, 0.28, 0.24); // :( bad
+        } else if (react_code > 1.001) {
+            rcol = vec3(0.88, 0.68, 0.24); // :| neutral
+        }
+        float ring = exp(-abs(angle - mix(0.02, 0.18, 1.0 - flash)) * 120.0);
+        col += rcol * ring * flash * 0.8;
     }
 
     col = clamp(col, 0.0, 1.0);
