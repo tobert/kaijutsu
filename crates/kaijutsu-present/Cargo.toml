@@ -15,11 +15,6 @@ default = ["kaish"]
 # that never run kaish syntax highlighting opt out via `default-features = false`
 # to avoid pulling `kaish-kernel` into the native shared library.
 kaish = ["dep:kaish-kernel", "dep:kaish-types"]
-# Adds `bevy_reflect::Reflect` to `Action` so the Bevy client can
-# `register_type::<Action>()` and carry it inside its own reflected types
-# (`Binding`, `ActionFired`). Off by default: the default feature set must
-# stay free of Bevy so a terminal client can link this crate.
-bevy = ["dep:bevy_reflect"]
 
 [dependencies]
 kaijutsu-types.workspace = true
@@ -34,7 +29,3 @@ unicode-width.workspace = true
 # same grammar the kernel executes, no subprocess.
 kaish-kernel = { workspace = true, optional = true }
 kaish-types = { workspace = true, optional = true }
-
-# Version-locked to the `bevy` the app depends on: `register_type` only
-# accepts a registration built by the same bevy_reflect.
-bevy_reflect = { version = "0.20", optional = true }

@@ -1,0 +1,16 @@
+[package]
+name = "kaijutsu-xr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lean spatial/XR client inspired by beyondsky (replaces Bevy kaijutsu-app)"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kaijutsu-abc.workspace = true
+serde.workspace = true
+vt100.workspace = true

@@ -7,7 +7,7 @@ members = [
     "crates/kaijutsu-kernel",
     "crates/kaijutsu-client",
     "crates/kaijutsu-server",
-    "crates/kaijutsu-app",
+    "crates/kaijutsu-xr",
     "crates/kaijutsu-mcp",
     "crates/kaijutsu-present",
     "crates/kaijutsu-acp",
@@ -159,17 +159,7 @@ parking_lot = "0.12"
 rand = "0.10"
 shellexpand = "3"
 
-# Bevy Remote Protocol (debugging)
-bevy_remote = "0.20"
-# NOTE: bevy_brp_extras' version number tracks its own releases, NOT bevy's —
-# 0.19.0 wanted bevy 0.18.1 and was what pinned us to 0.18. 0.23.0 wants bevy
-# ^0.20. Read its manifest, never its version number, before bumping bevy.
-bevy_brp_extras = "0.23"
-bevy_mesh = "0.20"
-
-# Geometry primitives (used directly by kaijutsu-abc's engraving IR; also a
-# direct kaijutsu-app dependency, not a vello re-export — vello itself is
-# gone, retired 2026-08-12, docs/issues.md)
+# Geometry primitives (used directly by kaijutsu-abc's engraving IR).
 kurbo = "0.13"
 
 # Text rendering
@@ -226,13 +216,9 @@ unicode-width = "0.2"
 # one of these for the terminal-fit integration harness (`tests/support/`).
 portable-pty = "0.9"
 
-# System clipboard
-arboard = { version = "3", features = ["wayland-data-control"] }
-
 # Tracing + OpenTelemetry
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace", "metrics", "logs"] }

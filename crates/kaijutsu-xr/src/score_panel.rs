@@ -1,0 +1,268 @@
+//! Live `kaijutsu-abc` score panel backed directly by `lay_out` (no PNG hop).
+//!
+//! Keeps vector engraving marks, staff geometry, bar timing, and beat-to-x
+//! conversion together so an XR renderer can draw staves straight to GPU
+//! geometry, drive a beat cursor from `BeatSync`, and map gaze/tap hits back
+//! to `(bar, beat)` for looping or `frames.md` reactions.
+
+use std::fmt::Write;
+
+use kaijutsu_abc::ast::Tune;
+use kaijutsu_abc::engrave::{
+    EngravingOptions,
+    ir::system_bounds,
+    layout::{BarTime, Layout, lay_out},
+    svg::write_elements,
+};
+use serde::{Deserialize, Serialize};
+
+/// Beat cursor position within an engraved score panel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScoreCursor {
+    pub system_index: usize,
+    pub x: f64,
+    pub top_y: f64,
+    pub bottom_y: f64,
+    pub bar_number: usize,
+    pub beat_in_bar: f64,
+}
+
+/// Summary of one selectable voice in a tune.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceSummary {
+    pub id: String,
+    pub name: String,
+}
+
+/// Prepared score panel with exact `lay_out` timing data.
+pub struct ScorePanel {
+    pub title: String,
+    pub width: f64,
+    pub staff_spacing: f64,
+    pub margin: f64,
+    pub color: String,
+    pub voices: Vec<VoiceSummary>,
+    pub selected_voice: Option<String>,
+    pub layout: Layout,
+}
+
+impl ScorePanel {
+    /// Parse and lay out the first tune in `abc`, optionally restricting to an
+    /// exact voice id or name. Refuses a missing voice loudly instead of
+    /// silently substituting another part or the full score.
+    pub fn from_abc(
+        abc: &str,
+        width: f64,
+        options: &EngravingOptions,
+        voice_filter: Option<&str>,
+    ) -> Result<Self, String> {
+        let parsed = kaijutsu_abc::parse(abc);
+        let tune = parsed
+            .value
+            .first()
+            .ok_or_else(|| "ABC input contains no tunes".to_string())?;
+        let voices = list_voices(tune);
+        let filtered = match voice_filter {
+            Some(wanted) => Some(filter_tune_voice(tune, wanted)?),
+            None => None,
+        };
+        let target = filtered.as_ref().unwrap_or(tune);
+        let layout = lay_out(target, options, width);
+        Ok(Self {
+            title: target.header.title.clone(),
+            width,
+            staff_spacing: options.staff_spacing,
+            margin: options.margin,
+            color: options.color.clone(),
+            voices,
+            selected_voice: voice_filter.map(str::to_string),
+            layout,
+        })
+    }
+
+    /// Bar timing entries (quarter-note beats as written).
+    pub fn bars(&self) -> &[BarTime] {
+        &self.layout.bars
+    }
+
+    /// Locate the playhead cursor at `beat`, or `None` if outside the tune.
+    pub fn cursor_at(&self, beat: f64) -> Option<ScoreCursor> {
+        let (bar_number, beat_in_bar) = self.layout.bar_at(beat)?;
+        for (system_index, system) in self.layout.systems.iter().enumerate() {
+            if let Some(x) = system.x_at(beat) {
+                let top_y = system.staves.first().copied().unwrap_or(0.0);
+                let bottom_y = system
+                    .staves
+                    .last()
+                    .copied()
+                    .unwrap_or(top_y)
+                    + self.staff_spacing * 4.0;
+                return Some(ScoreCursor {
+                    system_index,
+                    x,
+                    top_y,
+                    bottom_y,
+                    bar_number,
+                    beat_in_bar,
+                });
+            }
+        }
+        None
+    }
+
+    /// Convert a tap/gaze x-coordinate inside `system_index` into `(bar, beat_in_bar)`.
+    pub fn bar_at_x(&self, system_index: usize, x: f64) -> Option<(usize, f64)> {
+        let system = self.layout.systems.get(system_index)?;
+        let beat = system.beat_at(x);
+        self.layout.bar_at(beat)
+    }
+
+    /// Render a stacked multi-system SVG preview with an optional beat cursor line.
+    /// Useful for headless inspection before wiring the live Vulkan/OpenXR pass.
+    pub fn to_preview_svg(&self, beat: Option<f64>, cursor_color: &str) -> String {
+        let cursor = beat.and_then(|b| self.cursor_at(b));
+        let mut total_height = 0.0_f64;
+        let mut blocks = Vec::with_capacity(self.layout.systems.len());
+        for (idx, system) in self.layout.systems.iter().enumerate() {
+            let bounds = system_bounds(&system.marks, self.margin, self.width);
+            let mut inner = String::with_capacity(2048);
+            write_elements(&mut inner, &system.marks, &self.color);
+            if let Some(c) = cursor.filter(|c| c.system_index == idx) {
+                let _ = writeln!(
+                    inner,
+                    r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{cursor_color}" stroke-width="2.5" stroke-linecap="round"/>"#,
+                    c.x,
+                    c.top_y - self.staff_spacing * 0.6,
+                    c.x,
+                    c.bottom_y + self.staff_spacing * 0.6,
+                );
+            }
+            blocks.push((total_height, bounds, inner));
+            total_height += bounds.height;
+        }
+        let page_w = self.width + self.margin * 2.0;
+        let mut out = String::with_capacity(4096);
+        let _ = writeln!(
+            out,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {page_w:.2} {total_height:.2}" width="{page_w:.0}" height="{total_height:.0}">"#,
+        );
+        let _ = writeln!(
+            out,
+            r##"<rect x="0" y="0" width="{page_w:.2}" height="{total_height:.2}" fill="#f6f1e7"/>"##,
+        );
+        for (offset_y, bounds, inner) in blocks {
+            let _ = writeln!(
+                out,
+                r#"<g transform="translate({:.2}, {:.2})">{inner}</g>"#,
+                -bounds.origin_x,
+                offset_y - bounds.origin_y,
+            );
+        }
+        out.push_str("</svg>\n");
+        out
+    }
+}
+
+fn list_voices(tune: &Tune) -> Vec<VoiceSummary> {
+    tune.voices
+        .iter()
+        .enumerate()
+        .map(|(i, voice)| {
+            let id = voice
+                .id
+                .clone()
+                .unwrap_or_else(|| (i + 1).to_string());
+            let name = voice
+                .name
+                .clone()
+                .or_else(|| {
+                    tune.header
+                        .voice_defs
+                        .iter()
+                        .find(|d| Some(&d.id) == voice.id.as_ref())
+                        .and_then(|d| d.name.clone())
+                })
+                .unwrap_or_else(|| id.clone());
+            VoiceSummary { id, name }
+        })
+        .collect()
+}
+
+fn filter_tune_voice(tune: &Tune, wanted: &str) -> Result<Tune, String> {
+    let wanted_lower = wanted.trim().to_ascii_lowercase();
+    let matched: Vec<_> = tune
+        .voices
+        .iter()
+        .filter(|v| {
+            let id_match = v
+                .id
+                .as_ref()
+                .is_some_and(|id| id.to_ascii_lowercase() == wanted_lower);
+            let name_match = v
+                .name
+                .as_ref()
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted_lower);
+            let def_name_match = tune.header.voice_defs.iter().any(|d| {
+                Some(&d.id) == v.id.as_ref()
+                    && d.name
+                        .as_ref()
+                        .is_some_and(|n| n.to_ascii_lowercase() == wanted_lower)
+            });
+            id_match || name_match || def_name_match
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        let available: Vec<_> = list_voices(tune)
+            .into_iter()
+            .map(|v| format!("{} ({})", v.id, v.name))
+            .collect();
+        return Err(format!(
+            "voice '{wanted}' not found in tune (available: {})",
+            available.join(", ")
+        ));
+    }
+    let mut out = tune.clone();
+    out.voices = matched;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DUET: &str = "X:1\nT:Trombone Check\nM:4/4\nL:1/4\nV:1 name=\"Trombone 1\"\nV:2 name=\"Trombone 2\"\nK:Bb clef=bass\nV:1\nB,,C,D,E,|F,4|G,A,B,C|D4|\nV:2\nF,,4|B,,4|E,,4|F,,4|\n";
+
+    #[test]
+    fn cursor_and_tap_round_trip_across_systems() {
+        let opts = EngravingOptions::default();
+        let panel = ScorePanel::from_abc(DUET, 320.0, &opts, None).unwrap();
+        assert!(panel.layout.systems.len() >= 2);
+        let cursor = panel.cursor_at(5.5).expect("beat 5.5 on page");
+        assert_eq!(cursor.bar_number, 2);
+        assert!((cursor.beat_in_bar - 2.5).abs() < 1e-6);
+        let hit = panel.bar_at_x(cursor.system_index, cursor.x).unwrap();
+        assert_eq!(hit.0, 2);
+        assert!((hit.1 - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_voice_refuses_loudly_instead_of_substituting() {
+        let opts = EngravingOptions::default();
+        let err = match ScorePanel::from_abc(DUET, 640.0, &opts, Some("Tuba")) {
+            Ok(_) => panic!("expected missing voice error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Tuba") && err.contains("Trombone 1"), "{err}");
+        let only_two = ScorePanel::from_abc(DUET, 640.0, &opts, Some("2")).unwrap();
+        assert_eq!(only_two.layout.systems[0].staves.len(), 1);
+    }
+
+    #[test]
+    fn preview_svg_includes_cursor_line_when_beat_is_in_range() {
+        let opts = EngravingOptions::default();
+        let panel = ScorePanel::from_abc(DUET, 420.0, &opts, Some("1")).unwrap();
+        let svg = panel.to_preview_svg(Some(2.0), "#d9480f");
+        assert!(svg.contains("<svg") && svg.contains("#d9480f"));
+    }
+}
