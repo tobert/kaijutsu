@@ -573,6 +573,7 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ## App
 
+- **`closing_editor_returns_to_heroic` fails** (`view/editor/mod.rs`). `handle_editor_events` now writes `EditorOpenRequested`, and the test app does not register that message.
 Layout, rendering, and client-boundary follow-ups.
 
 - **Neo rich workspace and temporal scene.** The visible workspace now
@@ -1054,6 +1055,19 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
   - The turn refuses a served model without `reads`; the gate decides without that check. The contract should settle which is right.
   - A context past the server's decision limit (3,072 tokens on the nagaya) drops its oldest messages and the slot is sent again. The size that fit is not remembered, so each turn pays for the refused sends again: about 1 s of a 4 s turn on the live `omnijam` run, where the musician stance and ABC primer fill most of the limit. A decision player wants a shorter create rc, or a measured size before the first send.
   - Multi-slot decision loops (`StepOutcome::Continue` in `llm/council/mod.rs:304`) complete all slots inside one `stream.next_event()` wait, so long programs risk hitting `llm_stream`'s `idle_timeout` without intermediate liveness events; concurrent orderings (`shuffle > 1`) also overwrite single-slot `SlotWaits` state (`llm/endpoint.rs`).
+
+## ABC engraving: what the rewrite leaves open (2026-12-22)
+
+- **Not run on a device.** The Android path is tested on Linux through `kaijutsu-android-core`; the app was not rebuilt or looked at on a phone.
+- **Parsed but not drawn.** Hairpins (`!<(!`), tempo, composer, voice names, `middle=` and `stafflines=`. `clef=treble-8` draws a plain treble clef without the 8. A key with explicit accidentals (`K:D exp _b`) draws only the key.
+- **A length with no single written value is rounded down.** `A5` with `L:1/8` draws a half note; notation ties a half note to an eighth.
+- **A chord draws one length.** Notes of different lengths in one chord (`[C2E4]`) all take the chord's.
+- **Overlays play in turn.** The page starts `A4 & c4` together; `midi.rs` plays one layer after the other.
+- **A decoration written before a barline** (`!D.C.!|]`) moves to the next note, and is lost at the end of a tune.
+- **A tuplet stops at a parenthesis or takes a barline as a note.** `(3A(Bc)` groups only the A, and `(3A|Bc` counts the bar. A slur that opens on the first note, `(3(ABc)`, is read correctly.
+- **The tui can shrink one system.** `fit_svg_cells` fits each system to a row limit, so a tall one (a title, many staves) gets a smaller staff than the rest.
+- **Android encodes and decodes a PNG for each system.** Raw pixels across JNI would skip both; the Kotlin side would have to change.
+- **Text width is estimated** (`ir::text_width`), because each renderer picks its own font. A wide font can bring words closer than planned.
 
 ## Anticipation and commitment — iteration order
 

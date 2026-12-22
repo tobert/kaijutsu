@@ -203,8 +203,8 @@ Used to correlate kaijutsu sessions with their host agent.
 
 ### kaijutsu-abc
 
-Parser and MIDI generator for ABC music notation. Produces a structured AST
-plus SMF format 0 MIDI bytes. Used by `abc_block` so models can compose music
+Parser, engraver and MIDI generator for ABC music notation. Produces a structured
+AST, staff notation that reflows to a page width, and SMF MIDI bytes. Used by `abc_block` so models can compose music
 that renders as both standard staff notation and audio.
 
 ### kaijutsu-audio

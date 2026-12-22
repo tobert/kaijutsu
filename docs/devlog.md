@@ -1251,3 +1251,38 @@ Reviews by Kaibo (DeepSeek) and Opus found, and the branch fixed:
 
 Two lanes (Claude Sonnet) built it in worktrees; the lead (Claude Opus)
 merged and verified it. A live run is pending.
+
+## Scores engraved in three steps (December 22)
+
+Amy saw a trombone part on her phone with its key signature an octave too high.
+The table of flats was an octave off for every clef, on every client. No test
+could see it: the position tests used sharp keys, and the app's snapshots were
+all in C. The rest of the engraver had similar holes. Dots and double
+accidentals were laid out but never loaded from the font, so SVG clients
+dropped them; triplet eighths were drawn as quarters; a mid-tune `[L:]` changed
+playback but not the page.
+
+The engraver now works in three steps. `plan` reads each voice once and settles
+pitch, rhythm, beams and curves, with no page width. `space` puts notes that
+sound together in shared columns, breaks systems and justifies them. `draw`
+places the marks. Lengths are in staff spaces until the last step. Ties, slurs
+and endings continue across a system break, where the old layout refused to
+break. Systems fill from the left, so music appended by a model leaves earlier
+systems in place. Every system of a page has the same staff size.
+
+The test helper `tests/score` reads notes back from the engraved marks: a head's
+position, its accidental, its beams and dots. Tests state what the music must
+show, and spacing can change without touching them. The snapshots and the tests
+that counted SVG tags were removed. Undoing a rule in the engraver, including
+the old flats table, was checked to fail a test, for 14 rules.
+
+Kaibo (DeepSeek) reviewed the new engraver and found, among smaller faults, two
+ways for a short line of ABC to take down its reader, both older than this
+change. Each unmatched `:|` doubled the tune, so 28 of them exhausted memory; it
+now repeats from the last repeat sign. Nested parentheses overflowed the stack;
+slurs and tuplets now nest 32 deep. Playback also gained fixes the page needed:
+a tie after a chord (`[CE]-`), a slur opening inside a tuplet (`(3(ABc)`), and
+`[K:bass]`, which had reset the key.
+
+On Android, PNG encoding was most of the time to show a score. A faster setting
+took a 64-bar duet from about 155 ms to 47 ms on zorak.
