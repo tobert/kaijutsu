@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kaijutsu_abc::engrave::EngravingOptions;
 use kaijutsu_xr::distance;
-use kaijutsu_xr::score_panel::ScorePanel;
 #[cfg(feature = "openxr")]
 use kaijutsu_xr::voice::VoiceBackend;
 
@@ -54,16 +52,6 @@ enum Command {
     Probe,
 }
 
-fn load_panel(abc: Option<PathBuf>, voice: Option<&str>) -> Result<ScorePanel> {
-    let source = match abc {
-        Some(path) => std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?,
-        None => DEFAULT_SAMPLE_ABC.to_string(),
-    };
-    ScorePanel::from_abc(&source, 680.0, &EngravingOptions::default(), voice)
-        .map_err(|e| anyhow::anyhow!(e))
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -73,21 +61,24 @@ fn main() -> Result<()> {
             bpm,
             dist,
         } => {
-            let panel = load_panel(abc, voice.as_deref())?;
+            let source = match abc {
+                Some(path) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                None => DEFAULT_SAMPLE_ABC.to_string(),
+            };
             #[cfg(feature = "openxr")]
             {
-                kaijutsu_xr::xr_session::run(
-                    &panel,
-                    kaijutsu_xr::xr_session::RunOptions {
-                        bpm,
-                        initial_dist: dist,
-                        voice_backend: VoiceBackend::Lfm3Omni,
-                    },
-                )?;
+                kaijutsu_xr::xr_session::run(kaijutsu_xr::xr_session::RunOptions {
+                    abc_source: source,
+                    initial_voice: voice,
+                    bpm,
+                    initial_dist: dist,
+                    voice_backend: VoiceBackend::Lfm3Omni,
+                })?;
             }
             #[cfg(not(feature = "openxr"))]
             {
-                let _ = (panel, bpm, dist);
+                let _ = (source, voice, bpm, dist);
                 anyhow::bail!(
                     "kaijutsu-xr was built without the `openxr` feature; rebuild with `cargo build -p kaijutsu-xr --features openxr`"
                 );

@@ -16,7 +16,7 @@ use kaijutsu_abc::engrave::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Beat cursor position within an engraved score panel.
+/// Beat cursor position within an engraved score panel (SVG coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScoreCursor {
     pub system_index: usize,
@@ -25,6 +25,15 @@ pub struct ScoreCursor {
     pub bottom_y: f64,
     pub bar_number: usize,
     pub beat_in_bar: f64,
+}
+
+/// Normalized `[0, 1]` UV coordinates for drawing a live GPU beat cursor directly
+/// over a rasterized score texture without re-rasterizing per frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreCursorUv {
+    pub u: f32,
+    pub v_top: f32,
+    pub v_bottom: f32,
 }
 
 /// Summary of one selectable voice in a tune.
@@ -117,17 +126,52 @@ impl ScorePanel {
         self.layout.bar_at(beat)
     }
 
-    /// Render a stacked multi-system SVG preview with an optional beat cursor line.
-    /// Useful for headless inspection before wiring the live Vulkan/OpenXR pass.
-    pub fn to_preview_svg(&self, beat: Option<f64>, cursor_color: &str) -> String {
-        let cursor = beat.and_then(|b| self.cursor_at(b));
+    /// Total written length in quarter-note beats (0 for an empty score).
+    pub fn total_beats(&self) -> f64 {
+        self.layout
+            .bars
+            .last()
+            .map(|b| b.start + b.length)
+            .unwrap_or(0.0)
+    }
+
+    /// Locate the GPU beat cursor in normalized `[0, 1]` texture UVs (matching
+    /// [`Self::to_svg`]'s stacked multi-system layout).
+    pub fn cursor_uv(&self, beat: f64) -> Option<ScoreCursorUv> {
+        let cursor = self.cursor_at(beat)?;
+        let page_w = self.width + self.margin * 2.0;
+        let mut offset_y = 0.0_f64;
+        let mut target = None;
+        for (idx, system) in self.layout.systems.iter().enumerate() {
+            let bounds = system_bounds(&system.marks, self.margin, self.width);
+            if idx == cursor.system_index {
+                target = Some((offset_y, bounds.origin_x, bounds.origin_y));
+            }
+            offset_y += bounds.height;
+        }
+        let (sys_y, origin_x, origin_y) = target?;
+        if page_w <= 0.0 || offset_y <= 0.0 {
+            return None;
+        }
+        let pad = self.staff_spacing * 0.6;
+        let u = ((cursor.x - origin_x) / page_w).clamp(0.0, 1.0) as f32;
+        let v_top = ((sys_y + (cursor.top_y - pad) - origin_y) / offset_y).clamp(0.0, 1.0) as f32;
+        let v_bottom =
+            ((sys_y + (cursor.bottom_y + pad) - origin_y) / offset_y).clamp(0.0, 1.0) as f32;
+        Some(ScoreCursorUv { u, v_top, v_bottom })
+    }
+
+    /// Render a stacked multi-system SVG with the given background color and
+    /// optional beat cursor line.
+    pub fn to_svg(&self, bg_hex: &str, cursor: Option<(f64, &str)>) -> String {
+        let cursor_pos = cursor.and_then(|(b, color)| self.cursor_at(b).map(|c| (c, color)));
         let mut total_height = 0.0_f64;
         let mut blocks = Vec::with_capacity(self.layout.systems.len());
         for (idx, system) in self.layout.systems.iter().enumerate() {
             let bounds = system_bounds(&system.marks, self.margin, self.width);
             let mut inner = String::with_capacity(2048);
             write_elements(&mut inner, &system.marks, &self.color);
-            if let Some(c) = cursor.filter(|c| c.system_index == idx) {
+            if let Some((c, cursor_color)) = cursor_pos.filter(|(c, _)| c.system_index == idx) {
                 let _ = writeln!(
                     inner,
                     r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{cursor_color}" stroke-width="2.5" stroke-linecap="round"/>"#,
@@ -148,7 +192,7 @@ impl ScorePanel {
         );
         let _ = writeln!(
             out,
-            r##"<rect x="0" y="0" width="{page_w:.2}" height="{total_height:.2}" fill="#f6f1e7"/>"##,
+            r#"<rect x="0" y="0" width="{page_w:.2}" height="{total_height:.2}" fill="{bg_hex}"/>"#,
         );
         for (offset_y, bounds, inner) in blocks {
             let _ = writeln!(
@@ -160,6 +204,12 @@ impl ScorePanel {
         }
         out.push_str("</svg>\n");
         out
+    }
+
+    /// Render a stacked multi-system SVG preview on warm paper with an optional
+    /// beat cursor line.
+    pub fn to_preview_svg(&self, beat: Option<f64>, cursor_color: &str) -> String {
+        self.to_svg("#f6f1e7", beat.map(|b| (b, cursor_color)))
     }
 }
 
@@ -264,5 +314,16 @@ mod tests {
         let panel = ScorePanel::from_abc(DUET, 420.0, &opts, Some("1")).unwrap();
         let svg = panel.to_preview_svg(Some(2.0), "#d9480f");
         assert!(svg.contains("<svg") && svg.contains("#d9480f"));
+    }
+
+    #[test]
+    fn cursor_uv_stays_inside_texture_and_advances() {
+        let opts = EngravingOptions::default();
+        let panel = ScorePanel::from_abc(DUET, 320.0, &opts, None).unwrap();
+        let a = panel.cursor_uv(1.0).unwrap();
+        let b = panel.cursor_uv(2.0).unwrap();
+        assert!((0.0..=1.0).contains(&a.u) && (0.0..=1.0).contains(&a.v_top));
+        assert!(a.v_top < a.v_bottom && a.v_bottom <= 1.0);
+        assert!(b.u > a.u, "beat 2 should sit right of beat 1 on the same system");
     }
 }

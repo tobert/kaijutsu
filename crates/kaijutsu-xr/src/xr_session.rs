@@ -1,14 +1,12 @@
 //! Real OpenXR `PRIMARY_STEREO` + Vulkan 1.3 dynamic-rendering session for BSB2.
 //!
-//! Modeled after `beyondsky/crates/sky-xr`:
-//! - Yaw-only `recenter` (or full `recenter gaze` for lying back).
-//! - Live `gilrs` gamepad polling (covers gamepads and 1st-gen Steam Controller
-//!   in gamepad mode) alongside non-blocking stdin/FIFO keyboard commands.
-//! - Calm linear-light room with beat ring, forward score frame + sweeping beat
-//!   cursor, subtle gaze reticle, and an unmistakable mic-open halo.
+//! Renders the real engraved `kaijutsu-abc` `ScorePanel` onto a distance-scaled
+//! stand quad using `resvg` + `tiny-skia` (warm parchment ink on deep obsidian
+//! for micro-OLED comfort), with a real-time GPU beat cursor positioned from
+//! `lay_out`, live `gilrs` gamepad polling, and stdin/FIFO keyboard controls.
 
 use std::io::{BufRead, Cursor};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +15,7 @@ use ash::{
     vk::{self, Handle},
 };
 use gilrs::{Button, EventType, Gilrs};
+use kaijutsu_abc::engrave::EngravingOptions;
 use openxr as xr;
 
 use crate::distance;
@@ -28,6 +27,10 @@ use crate::voice::{VoiceBackend, XrVoice};
 
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 const EYES: usize = 2;
+const SCORE_TEX_WIDTH_PX: u32 = 1600;
+const SCORE_ENGRAVE_WIDTH: f64 = 680.0;
+const SCORE_INK_HEX: &str = "#e6dec8";
+const SCORE_BG_HEX: &str = "#0e1015";
 
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv"));
 const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/room.frag.spv"));
@@ -39,7 +42,8 @@ struct Push {
     origin: [f32; 4], // xyz: eye offset (m), w: beat phase (0..1)
     state: [f32; 4],  // x: time (s), y: dist_m, z: calm (0..1), w: mic_open (0..1)
     head: [f32; 4],   // head orientation in recentered frame
-    view: [f32; 4],   // x: bar_norm (0..1), y: eye_index, z: selected_part, w: react_flash
+    cursor: [f32; 4], // x: u, y: v_top, z: v_bottom, w: active (0 or 1)
+    stand: [f32; 4],  // x: aspect (w/h), y: react_flash (0..1), z: width_scale, w: y_offset (m)
 }
 
 fn push_bytes(p: &Push) -> &[u8] {
@@ -68,15 +72,312 @@ fn xr_quat(q: xr::Quaternionf) -> Quat {
     Quat::from_xyzw(q.x, q.y, q.z, q.w)
 }
 
+fn score_options() -> EngravingOptions {
+    EngravingOptions {
+        color: SCORE_INK_HEX.to_string(),
+        ..EngravingOptions::default()
+    }
+}
+
+struct RasterizedScore {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+fn rasterize_score(
+    panel: &ScorePanel,
+    fontdb: &Arc<resvg::usvg::fontdb::Database>,
+    target_width_px: u32,
+) -> Result<RasterizedScore> {
+    let svg = panel.to_svg(SCORE_BG_HEX, None);
+    let opts = resvg::usvg::Options {
+        fontdb: Arc::clone(fontdb),
+        ..resvg::usvg::Options::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&svg, &opts)
+        .context("parsing engraved ABC SVG for Vulkan upload")?;
+    let size = tree.size();
+    let scale = (target_width_px as f32 / size.width().max(1.0)).max(0.25);
+    let width = ((size.width() * scale).round() as u32).clamp(1, 4096);
+    let height = ((size.height() * scale).round() as u32).clamp(1, 4096);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .context("allocating tiny-skia pixmap for score texture")?;
+    pixmap.fill(tiny_skia::Color::from_rgba8(0x0e, 0x10, 0x15, 0xff));
+    let transform = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Ok(RasterizedScore {
+        width,
+        height,
+        rgba: pixmap.take(),
+    })
+}
+
+struct GpuScoreTexture {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    aspect: f32,
+}
+
+impl GpuScoreTexture {
+    unsafe fn upload(
+        vk_instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        queue: vk::Queue,
+        pool: vk::CommandPool,
+        raster: &RasterizedScore,
+    ) -> Result<Self> {
+        let mem_props = unsafe { vk_instance.get_physical_device_memory_properties(phys) };
+        let find_mem = |bits: u32, flags: vk::MemoryPropertyFlags| -> Result<u32> {
+            (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    (bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+                .context("no suitable Vulkan memory type")
+        };
+
+        let size_bytes = raster.rgba.len() as vk::DeviceSize;
+        let staging_buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size_bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let staging_req = unsafe { device.get_buffer_memory_requirements(staging_buf) };
+        let staging_mem_ty = find_mem(
+            staging_req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let staging_mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(staging_req.size)
+                    .memory_type_index(staging_mem_ty),
+                None,
+            )?
+        };
+        unsafe {
+            device.bind_buffer_memory(staging_buf, staging_mem, 0)?;
+            let ptr = device.map_memory(staging_mem, 0, size_bytes, vk::MemoryMapFlags::empty())?
+                as *mut u8;
+            std::ptr::copy_nonoverlapping(raster.rgba.as_ptr(), ptr, raster.rgba.len());
+            device.unmap_memory(staging_mem);
+        }
+
+        let image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_SRGB)
+                    .extent(vk::Extent3D {
+                        width: raster.width,
+                        height: raster.height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let img_req = unsafe { device.get_image_memory_requirements(image) };
+        let img_mem_ty = find_mem(img_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(img_req.size)
+                    .memory_type_index(img_mem_ty),
+                None,
+            )?
+        };
+        unsafe {
+            device.bind_image_memory(image, memory, 0)?;
+        }
+
+        let upload_cmd = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        let subresource = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        unsafe {
+            device.begin_command_buffer(
+                upload_cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let to_dst = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .image(image)
+                .subresource_range(subresource)];
+            device.cmd_pipeline_barrier(
+                upload_cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_dst,
+            );
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: raster.width,
+                    height: raster.height,
+                    depth: 1,
+                })];
+            device.cmd_copy_buffer_to_image(
+                upload_cmd,
+                staging_buf,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            let to_read = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .image(image)
+                .subresource_range(subresource)];
+            device.cmd_pipeline_barrier(
+                upload_cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_read,
+            );
+            device.end_command_buffer(upload_cmd)?;
+            let upload_fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            device.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[upload_cmd])],
+                upload_fence,
+            )?;
+            device.wait_for_fences(&[upload_fence], true, u64::MAX)?;
+            device.destroy_fence(upload_fence, None);
+            device.free_command_buffers(pool, &[upload_cmd]);
+            device.destroy_buffer(staging_buf, None);
+            device.free_memory(staging_mem, None);
+        }
+
+        let view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_SRGB)
+                    .subresource_range(subresource),
+                None,
+            )?
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            aspect: raster.width as f32 / raster.height.max(1) as f32,
+        })
+    }
+
+    unsafe fn destroy(self, device: &ash::Device) {
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+unsafe fn write_descriptor(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+) {
+    let info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(view)
+        .sampler(sampler)];
+    let write = [vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&info)];
+    unsafe {
+        device.update_descriptor_sets(&write, &[]);
+    }
+}
+
 /// Options passed into the live OpenXR session.
 pub struct RunOptions {
+    pub abc_source: String,
+    pub initial_voice: Option<String>,
     pub bpm: f64,
     pub initial_dist: u8,
     pub voice_backend: VoiceBackend,
 }
 
 /// Run the OpenXR + Vulkan headset session until `quit` / `Start` / runtime exit.
-pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
+pub fn run(opts: RunOptions) -> Result<()> {
+    let mut fontdb_inner = resvg::usvg::fontdb::Database::new();
+    fontdb_inner.load_system_fonts();
+    let fontdb = Arc::new(fontdb_inner);
+    let engrave_opts = score_options();
+
+    let full_panel = ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, None)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    // Part index 0 = Full score; 1..=voices.len() = isolated voice id.
+    let mut part_choices: Vec<Option<String>> = vec![None];
+    for v in &full_panel.voices {
+        part_choices.push(Some(v.id.clone()));
+    }
+    let mut current_part: usize = opts
+        .initial_voice
+        .as_deref()
+        .and_then(|wanted| {
+            part_choices.iter().position(|c| {
+                c.as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+            })
+        })
+        .unwrap_or(0);
+    let mut active_panel = match &part_choices[current_part] {
+        Some(id) => ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, Some(id))
+            .map_err(|e| anyhow::anyhow!(e))?,
+        None => full_panel,
+    };
+    let mut pending_raster = Some(rasterize_score(&active_panel, &fontdb, SCORE_TEX_WIDTH_PX)?);
+
     let (line_tx, line_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -135,8 +436,7 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
     let mut dist_step: u8 = opts.initial_dist.clamp(1, 9);
     let mut bpm = opts.bpm.clamp(30.0, 300.0);
     let mut calm_active = false;
-    let mut current_bar: usize = 0;
-    let mut current_part: usize = 0;
+    let mut play_beat_offset: f64 = 0.0;
     let mut react_flash: f32 = 0.0;
     let mut recenter = Quat::IDENTITY;
     let mut did_startup_recenter = false;
@@ -254,6 +554,63 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
             eye_extents.push(extent);
         }
 
+        let pool = device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(qfi)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )?;
+        let cmd = device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1),
+        )?[0];
+        let fence = device.create_fence(
+            &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+            None,
+        )?;
+
+        let sampler = device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            None,
+        )?;
+        let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let dsl = device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
+            None,
+        )?;
+        let desc_pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let desc_pool = device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&desc_pool_sizes),
+            None,
+        )?;
+        let set_layouts = [dsl];
+        let desc_set = device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(desc_pool)
+                .set_layouts(&set_layouts),
+        )?[0];
+
+        let initial_raster = pending_raster.take().expect("initial score raster");
+        let mut score_tex =
+            GpuScoreTexture::upload(&vk_instance, phys, &device, queue, pool, &initial_raster)?;
+        write_descriptor(&device, desc_set, score_tex.view, sampler);
+
         let spv = |bytes: &[u8]| read_spv(&mut Cursor::new(bytes));
         let vert = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv(VERT_SPV)?), None)?;
         let frag = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv(FRAG_SPV)?), None)?;
@@ -261,7 +618,9 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .size(std::mem::size_of::<Push>() as u32)];
         let layout = device.create_pipeline_layout(
-            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_range),
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts)
+                .push_constant_ranges(&push_range),
             None,
         )?;
         let stages = [
@@ -310,32 +669,18 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
             .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
             .map_err(|(_, e)| e)?[0];
 
-        let pool = device.create_command_pool(
-            &vk::CommandPoolCreateInfo::default()
-                .queue_family_index(qfi)
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-            None,
-        )?;
-        let cmd = device.allocate_command_buffers(
-            &vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1),
-        )?[0];
-        let fence = device.create_fence(
-            &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-            None,
-        )?;
-
         let mut event_storage = xr::EventDataBuffer::new();
         let mut session_running = false;
         let mut quit = false;
-        let bar_count = panel.bars().len().max(1);
-        let voice_count = panel.voices.len().max(1);
+        let bar_count = active_panel.bars().len().max(1);
 
         eprintln!(
-            "kaijutsu-xr: ready ({} bars, {} voice(s), bpm={bpm:.0}, dist={dist_step}, voice={:?})",
-            bar_count, voice_count, voice.backend
+            "kaijutsu-xr: ready ('{}', {}x{} px, {} bars, {} part(s), bpm={bpm:.0}, dist={dist_step})",
+            active_panel.title,
+            initial_raster.width,
+            initial_raster.height,
+            bar_count,
+            part_choices.len()
         );
 
         while !quit {
@@ -362,6 +707,8 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                     }
                 }
             }
+
+            let mut part_changed = false;
             for action in actions {
                 match action {
                     XrAction::RecenterYaw => {
@@ -408,20 +755,26 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                         eprintln!("draft discarded");
                     }
                     XrAction::PrevBar => {
-                        current_bar = current_bar.saturating_sub(1);
-                        eprintln!("bar: {}", current_bar + 1);
+                        play_beat_offset -= 4.0;
+                        eprintln!("seek: -1 bar");
                     }
                     XrAction::NextBar => {
-                        current_bar = (current_bar + 1).min(bar_count - 1);
-                        eprintln!("bar: {}", current_bar + 1);
+                        play_beat_offset += 4.0;
+                        eprintln!("seek: +1 bar");
                     }
                     XrAction::PrevPart => {
-                        current_part = current_part.saturating_sub(1);
-                        eprintln!("part: {}/{}", current_part + 1, voice_count);
+                        let next = current_part.saturating_sub(1);
+                        if next != current_part {
+                            current_part = next;
+                            part_changed = true;
+                        }
                     }
                     XrAction::NextPart => {
-                        current_part = (current_part + 1).min(voice_count - 1);
-                        eprintln!("part: {}/{}", current_part + 1, voice_count);
+                        let next = (current_part + 1).min(part_choices.len() - 1);
+                        if next != current_part {
+                            current_part = next;
+                            part_changed = true;
+                        }
                     }
                     XrAction::PushCloser => {
                         dist_step = dist_step.saturating_sub(1).max(1);
@@ -441,17 +794,49 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                     }
                     XrAction::ReactGood => {
                         react_flash = 1.0;
-                        eprintln!("react :) at bar {}", current_bar + 1);
+                        let total = active_panel.total_beats().max(1.0);
+                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        eprintln!("react :) at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactNeutral => {
                         react_flash = 0.6;
-                        eprintln!("react :| at bar {}", current_bar + 1);
+                        let total = active_panel.total_beats().max(1.0);
+                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        eprintln!("react :| at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::ReactBad => {
                         react_flash = 0.4;
-                        eprintln!("react :( at bar {}", current_bar + 1);
+                        let total = active_panel.total_beats().max(1.0);
+                        let b = (now * (bpm / 60.0) + play_beat_offset).rem_euclid(total);
+                        eprintln!("react :( at {:?}", active_panel.layout.bar_at(b));
                     }
                     XrAction::Quit => quit = true,
+                }
+            }
+
+            if part_changed {
+                let wanted = part_choices[current_part].as_deref();
+                match ScorePanel::from_abc(&opts.abc_source, SCORE_ENGRAVE_WIDTH, &engrave_opts, wanted) {
+                    Ok(panel) => {
+                        match rasterize_score(&panel, &fontdb, SCORE_TEX_WIDTH_PX) {
+                            Ok(raster) => {
+                                device.device_wait_idle()?;
+                                let new_tex = GpuScoreTexture::upload(
+                                    &vk_instance, phys, &device, queue, pool, &raster,
+                                )?;
+                                write_descriptor(&device, desc_set, new_tex.view, sampler);
+                                score_tex.destroy(&device);
+                                score_tex = new_tex;
+                                active_panel = panel;
+                                eprintln!(
+                                    "part: {}",
+                                    wanted.unwrap_or("full score")
+                                );
+                            }
+                            Err(e) => eprintln!("score raster failed: {e:#}"),
+                        }
+                    }
+                    Err(e) => eprintln!("voice filter failed: {e}"),
                 }
             }
 
@@ -495,9 +880,18 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                 did_startup_recenter = true;
             }
 
-            let beat_total = now * (bpm / 60.0);
-            let beat_phase = beat_total.fract() as f32;
-            let bar_norm = (beat_total % 4.0) as f32 / 4.0;
+            let raw_beat = now * (bpm / 60.0) + play_beat_offset;
+            let beat_phase = raw_beat.rem_euclid(1.0) as f32;
+            let total_beats = active_panel.total_beats();
+            let cursor_uv = if total_beats > 0.0 {
+                active_panel.cursor_uv(raw_beat.rem_euclid(total_beats))
+            } else {
+                None
+            };
+            let cursor_vec = match cursor_uv {
+                Some(c) => [c.u, c.v_top, c.v_bottom, 1.0],
+                None => [0.0, 0.0, 0.0, 0.0],
+            };
             let dist_m = distance::metres(dist_step as f32);
             let calm_f = if calm_active || gate.held_for(now) > 0.0 {
                 1.0
@@ -515,11 +909,9 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            let mut acquired = [0u32; EYES];
             for eye in 0..EYES {
                 let idx = swapchains[eye].acquire_image()?;
                 swapchains[eye].wait_image(xr::Duration::INFINITE)?;
-                acquired[eye] = idx;
                 let extent = eye_extents[eye];
                 let att = [vk::RenderingAttachmentInfo::default()
                     .image_view(eye_views[eye][idx as usize])
@@ -560,6 +952,14 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                     }],
                 );
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[desc_set],
+                    &[],
+                );
                 let view_orient = recenter.mul(xr_quat(views[eye].pose.orientation));
                 let pos = recenter.rotate([
                     views[eye].pose.position.x,
@@ -577,7 +977,8 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
                     origin: [pos[0], pos[1], pos[2], beat_phase],
                     state: [now as f32, dist_m, calm_f, mic_f],
                     head: view_orient.to_array(),
-                    view: [bar_norm, eye as f32, current_part as f32, react_flash],
+                    cursor: cursor_vec,
+                    stand: [score_tex.aspect, react_flash, 0.56, 0.0],
                 };
                 device.cmd_push_constants(
                     cmd,
@@ -626,6 +1027,10 @@ pub fn run(panel: &ScorePanel, opts: RunOptions) -> Result<()> {
         }
 
         device.device_wait_idle()?;
+        score_tex.destroy(&device);
+        device.destroy_descriptor_pool(desc_pool, None);
+        device.destroy_descriptor_set_layout(dsl, None);
+        device.destroy_sampler(sampler, None);
         device.destroy_fence(fence, None);
         device.destroy_command_pool(pool, None);
         device.destroy_pipeline(pipeline, None);

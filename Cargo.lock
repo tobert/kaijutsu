@@ -4695,7 +4695,9 @@ dependencies = [
  "kaijutsu-abc",
  "kaijutsu-client",
  "openxr",
+ "resvg",
  "serde",
+ "tiny-skia",
  "vt100",
 ]
 
