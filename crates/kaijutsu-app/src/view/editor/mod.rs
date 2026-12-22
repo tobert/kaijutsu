@@ -786,7 +786,9 @@ mod tests {
     #[test]
     fn closing_editor_returns_to_heroic() {
         let mut app = test_app();
-        app.add_message::<ServerEventMessage>().add_systems(Update, handle_editor_events);
+        app.add_message::<ServerEventMessage>()
+            .add_message::<EditorOpenRequested>()
+            .add_systems(Update, handle_editor_events);
         open_session(&mut app, 7, 1);
         app.world_mut().resource_mut::<ActiveEditor>().return_screen = Some(Screen::Heroic);
         app.world_mut().write_message(ServerEventMessage(ServerEvent::EditorClosed { session_id: 7 }));

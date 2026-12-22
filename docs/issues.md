@@ -573,7 +573,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ## App
 
-- **`closing_editor_returns_to_heroic` fails** (`view/editor/mod.rs`). `handle_editor_events` now writes `EditorOpenRequested`, and the test app does not register that message.
 Layout, rendering, and client-boundary follow-ups.
 
 - **Neo rich workspace and temporal scene.** The visible workspace now

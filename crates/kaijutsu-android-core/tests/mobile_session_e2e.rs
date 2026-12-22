@@ -72,7 +72,10 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
-            auth.add_key(amy_id, &phone_pub, Some("pixel11-test"))
+            let fingerprint = auth
+                .add_key(amy_id, &phone_pub, Some("pixel11-test"))
+                .unwrap();
+            auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User)
                 .unwrap();
             drop(auth);
             config.auth_db_path = Some(auth_path_srv);
@@ -187,7 +190,10 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
-            auth.add_key(amy_id, &phone_pub, Some("pixel11-audio-test"))
+            let fingerprint = auth
+                .add_key(amy_id, &phone_pub, Some("pixel11-audio-test"))
+                .unwrap();
+            auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User)
                 .unwrap();
             drop(auth);
             config.auth_db_path = Some(auth_path_srv);
