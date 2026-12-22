@@ -6320,6 +6320,35 @@ mod tests {
         assert_eq!(resettled.shell_envelope, None, "nor keep a stale record");
     }
 
+    /// A client-chosen `pos`/`delete` whose sum overflows `usize` is an
+    /// out-of-bounds error, never a panic, and leaves the draft usable.
+    #[tokio::test]
+    async fn test_edit_draft_overflowing_range_is_out_of_bounds_error() {
+        let (store, _bus, _db, _dir) = store_with_db_and_flows();
+        let ctx = ContextId::new();
+        let me = PrincipalId::new();
+        store
+            .create_document(ctx, DocumentKind::Conversation, None)
+            .unwrap();
+        let draft = store.edit_draft(ctx, me, 0, "héllo wörld ✨", 0).unwrap();
+        let text = |s: &BlockStore| s.get_block_snapshot(ctx, &draft).unwrap().unwrap().content;
+        let before = text(&store);
+
+        for (pos, delete) in [(1, usize::MAX), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
+            let err = store
+                .edit_draft(ctx, me, pos, "x", delete)
+                .expect_err("overflowing range must be refused");
+            assert!(
+                err.to_string().to_lowercase().contains("out of bounds"),
+                "pos={pos} delete={delete}: unexpected error {err}"
+            );
+            assert_eq!(text(&store), before, "a refused edit must not change the text");
+        }
+
+        store.edit_draft(ctx, me, 1, "E", 1).expect("document must not be poisoned");
+        assert_eq!(text(&store), "hEllo wörld ✨");
+    }
+
     #[tokio::test]
     async fn test_submit_draft_edge_survives_oplog_replay_without_compaction() {
         let (store, _bus, db, _dir) = store_with_db_and_flows();

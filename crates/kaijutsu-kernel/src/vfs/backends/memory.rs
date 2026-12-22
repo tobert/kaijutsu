@@ -247,7 +247,11 @@ impl VfsOps for MemoryBackend {
                 data: file_data,
                 attr,
             }) => {
-                let offset = offset as usize;
+                // The offset is client-supplied; an overflowing end is invalid, not a panic.
+                let offset = usize::try_from(offset)
+                    .ok()
+                    .filter(|o| o.checked_add(data.len()).is_some())
+                    .ok_or_else(|| VfsError::other("write offset out of range"))?;
                 // Extend if necessary
                 if offset + data.len() > file_data.len() {
                     file_data.resize(offset + data.len(), 0);
@@ -563,6 +567,15 @@ impl VfsOps for MemoryBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_at_overflowing_offset_is_an_error_not_a_panic() {
+        let fs = MemoryBackend::new();
+        fs.create(Path::new("t.txt"), 0o644).await.unwrap();
+        fs.write(Path::new("t.txt"), 0, b"abc").await.unwrap();
+        assert!(fs.write(Path::new("t.txt"), u64::MAX, b"xy").await.is_err());
+        assert_eq!(fs.read(Path::new("t.txt"), 0, 100).await.unwrap(), b"abc");
+    }
 
     #[tokio::test]
     async fn test_create_and_read() {

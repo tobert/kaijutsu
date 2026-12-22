@@ -118,6 +118,35 @@ fn typing_creates_an_ephemeral_draft_block_at_the_end() {
     });
 }
 
+/// A `pos`/`delete` pair whose sum overflows is an RPC error, not a kernel
+/// panic: the draft is unchanged and the next edit on the same connection works.
+#[test]
+fn overflowing_edit_range_is_an_error_and_leaves_the_draft_usable() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let kernel = bind(&client).await;
+        let context_id = open_context(&kernel, "draft-overflow").await;
+
+        kernel.edit_input(context_id, 0, "héllo ✨", 0).await.unwrap();
+
+        for (pos, delete) in [(1, u64::MAX), (u64::MAX, 1), (u64::MAX, u64::MAX)] {
+            let err = kernel
+                .edit_input(context_id, pos, "x", delete)
+                .await
+                .expect_err("an overflowing range must be refused");
+            assert!(
+                err.to_string().to_lowercase().contains("out of bounds"),
+                "pos={pos} delete={delete}: unexpected error {err}"
+            );
+            assert_eq!(draft(&kernel, context_id).await.unwrap().content, "héllo ✨");
+        }
+
+        kernel.edit_input(context_id, 1, "E", 1).await.unwrap();
+        assert_eq!(draft(&kernel, context_id).await.unwrap().content, "hEllo ✨");
+    });
+}
+
 /// **The zero-copy claim.** Submit returns the id the draft already had.
 #[test]
 fn chat_submit_promotes_the_draft_rather_than_copying_it() {

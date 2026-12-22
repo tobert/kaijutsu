@@ -372,10 +372,14 @@ impl BlockContent {
         if delete == 0 && insert.is_empty() {
             return;
         }
+        // Callers validate `pos + delete <= content_len()`. Saturating math keeps
+        // this total if one ever does not: the range clamps to the text end
+        // instead of panicking on a wrapped or reversed range.
         let byte_start = Self::char_to_byte(&self.text, pos);
-        let byte_end = Self::char_to_byte(&self.text, pos + delete);
+        let byte_end = Self::char_to_byte(&self.text, pos.saturating_add(delete)).max(byte_start);
+        let removed = self.text[byte_start..byte_end].chars().count();
         self.text.replace_range(byte_start..byte_end, insert);
-        self.char_len = self.char_len - delete + insert.chars().count();
+        self.char_len = self.char_len.saturating_sub(removed) + insert.chars().count();
         self.refresh_draft_revision();
         // Drop stale byte-indexed spans; keep `provenance` so `kj block reproject` can regenerate them.
         if !self.style_spans.is_empty() {

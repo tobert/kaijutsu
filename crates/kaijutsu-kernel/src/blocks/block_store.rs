@@ -895,9 +895,10 @@ impl BlockDocument {
         if pos > len {
             return Err(BlockDocumentError::PositionOutOfBounds { pos, len });
         }
-        if pos + delete > len {
+        // `pos` and `delete` come from clients; an overflowing sum is out of bounds.
+        if pos.checked_add(delete).is_none_or(|end| end > len) {
             return Err(BlockDocumentError::PositionOutOfBounds {
-                pos: pos + delete,
+                pos: pos.saturating_add(delete),
                 len,
             });
         }
@@ -1262,9 +1263,11 @@ impl BlockDocument {
             };
             let len = block.content_len();
             let pos = edit.pos.unwrap_or(len);
-            if pos > len || pos + edit.delete > len {
+            // Journaled and peer payloads are untrusted input: an overflowing
+            // sum is out of bounds, like any other range past the end.
+            if pos.checked_add(edit.delete).is_none_or(|end| end > len) {
                 return Err(BlockDocumentError::PositionOutOfBounds {
-                    pos: pos + edit.delete,
+                    pos: pos.saturating_add(edit.delete),
                     len,
                 });
             }
@@ -1655,6 +1658,38 @@ mod tests {
 
     fn test_store() -> BlockDocument {
         BlockDocument::new(ContextId::new(), PrincipalId::new())
+    }
+
+    #[test]
+    fn edit_text_overflowing_range_is_out_of_bounds_error() {
+        let mut doc = test_store();
+        let id = doc
+            .insert_block(None, None, Role::User, BlockKind::Text, "héllo ✨", Status::Done, ContentType::Plain)
+            .unwrap();
+        for (pos, delete) in [(1, usize::MAX), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
+            let err = doc.edit_text(&id, pos, "x", delete).expect_err("must refuse");
+            assert!(matches!(err, BlockDocumentError::PositionOutOfBounds { .. }), "{err:?}");
+        }
+        assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "héllo ✨");
+        doc.edit_text(&id, 0, "H", 1).unwrap();
+        assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "Héllo ✨");
+    }
+
+    #[test]
+    fn apply_ops_overflowing_edit_is_out_of_bounds_error() {
+        let mut doc = test_store();
+        let id = doc
+            .insert_block(None, None, Role::User, BlockKind::Text, "héllo ✨", Status::Done, ContentType::Plain)
+            .unwrap();
+        for (pos, delete) in [(Some(1), usize::MAX), (Some(usize::MAX), 1), (Some(usize::MAX), usize::MAX)] {
+            let payload = SyncPayload::from_text_edit(
+                id,
+                TextEdit { pos, insert: "x".into(), delete },
+            );
+            let err = doc.apply_ops(payload).expect_err("must refuse");
+            assert!(matches!(err, BlockDocumentError::PositionOutOfBounds { .. }), "{err:?}");
+        }
+        assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "héllo ✨");
     }
 
     /// Compatibility test for legacy CBOR rows containing `block_history`.

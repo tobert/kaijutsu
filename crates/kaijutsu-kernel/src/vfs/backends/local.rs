@@ -588,7 +588,14 @@ impl VfsOps for LocalBackend {
             .await
             .map_err(VfsError::from)?;
 
-        let mut buffer = vec![0u8; size as usize];
+        // `size` is client-supplied; never allocate more than the file can yield.
+        let remaining = file
+            .metadata()
+            .await
+            .map_err(VfsError::from)?
+            .len()
+            .saturating_sub(offset);
+        let mut buffer = vec![0u8; u64::from(size).min(remaining) as usize];
         let bytes_read = file.read(&mut buffer).await.map_err(VfsError::from)?;
         buffer.truncate(bytes_read);
 
@@ -961,6 +968,18 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let backend = LocalBackend::new(dir.path());
         (backend, dir)
+    }
+
+    /// A huge client-chosen `size` must not size the buffer.
+    #[tokio::test]
+    async fn read_with_huge_size_returns_only_the_file() {
+        let (backend, _dir) = setup().await;
+        backend.create(Path::new("small.txt"), 0o644).await.unwrap();
+        backend.write(Path::new("small.txt"), 0, b"hello").await.unwrap();
+        let data = backend.read(Path::new("small.txt"), 1, u32::MAX).await.unwrap();
+        assert_eq!(data, b"ello");
+        let past = backend.read(Path::new("small.txt"), 99, u32::MAX).await.unwrap();
+        assert!(past.is_empty());
     }
 
     #[tokio::test]
