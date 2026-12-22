@@ -23,6 +23,12 @@ pub use clip::{Clip, ClipError, CLIP_MIME, CLIP_VERSION};
 pub mod clockin;
 pub use clockin::{ClockEstimate, ClockEstimator, ClockEvent, PULSES_PER_BEAT};
 
+pub mod cue_sched;
+pub use cue_sched::{
+    CUE_GRACE, MAX_CLIP_UPLOAD_BYTES, WavClipInfo, backdated_lead, compute_compensated_delay_ms,
+    effective_deadline, is_audio_magic, should_fire_at, sniff_audio_mime, validate_wav_clip,
+};
+
 pub mod midi_control;
 pub use midi_control::{
     MidiControl, MidiControlError, MidiControlEvent, MIDI_CONTROL_MIME, MIDI_CONTROL_VERSION,

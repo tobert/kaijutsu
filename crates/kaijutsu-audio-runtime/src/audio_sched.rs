@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, decoder::DecoderError};
 use tracing::warn;
 
-use kaijutsu_audio::{REF_STALE_MAX, StampAge, stamp_age};
+pub(crate) use kaijutsu_audio::{CUE_GRACE as GRACE, backdated_lead, effective_deadline};
 use crate::devices::OutputTarget;
 use crate::log_gate::{ErrorTally, TallyReporter};
 
@@ -317,51 +317,12 @@ pub(crate) fn open_output(target: &OutputTarget, errors: StreamErrors) -> Result
 
 // ── Backdating (mirrors midi.rs::backdate_events, collapsed to one sound) ──
 
-/// Re-anchor `lead` against how old the cue actually is on receipt — the
-/// same ladder as `midi.rs::backdate_events`, collapsed to a single
-/// go/no-go/when decision (a scheduled sound has no event list to partially
-/// drop, unlike a phrase of MIDI events):
-///
-/// - `epoch_ns == 0` (unstamped), or a stamp from the future (clock skew):
-///   `lead` at face value — `Some(lead)`.
-/// - otherwise: `deficit = age.saturating_sub(lead)`; `deficit >
-///   REF_STALE_MAX` rejects the WHOLE cue (`None`) rather than firing
-///   arbitrarily late; otherwise `lead' = lead.saturating_sub(age)` — the
-///   lead absorbs whatever age it can and clamps at zero (play now) once
-///   fully spent.
-pub(crate) fn backdated_lead(lead: Duration, epoch_ns: u64, now_epoch_ns: u64) -> Option<Duration> {
-    let StampAge::Age(age) = stamp_age(epoch_ns, now_epoch_ns) else {
-        return Some(lead); // unstamped or future-stamped: old behavior verbatim
-    };
-    let deficit = age.saturating_sub(lead);
-    if deficit > REF_STALE_MAX {
-        return None; // way too stale to trust even partially
-    }
-    Some(lead.saturating_sub(age))
-}
-
-/// [`backdated_lead`] anchored into the caller's `Instant` domain — what a
-/// Bevy system sends as `SchedulerCmd::PlayAt::deadline`. `now` is passed in
-/// (never read internally), so this stays pure and unit-testable.
-pub(crate) fn effective_deadline(
-    now: Instant,
-    lead: Duration,
-    epoch_ns: u64,
-    now_epoch_ns: u64,
-) -> Option<Instant> {
-    backdated_lead(lead, epoch_ns, now_epoch_ns).map(|lead| now + lead)
-}
-
 /// dB → linear amplitude multiplier (`10^(dB/20)`; `0.0` dB == unity gain).
 pub(crate) fn db_to_linear(gain_db: f64) -> f64 {
     10f64.powf(gain_db / 20.0)
 }
 
 // ── Skip-loud gate on late CAS-resolved cues ──────────────────────────────
-
-/// Max lateness past a backdated deadline before a stamped CAS cue is dropped loud
-/// (absorbs scheduler wakeup slop, not fetch latency).
-pub(crate) const GRACE: Duration = Duration::from_millis(100);
 
 /// Pure verdict for whether a CAS-resolved sound should still fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -773,6 +734,7 @@ pub(crate) fn test_wav_bytes() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaijutsu_audio::REF_STALE_MAX;
 
     // ── backdated_lead: mirrors midi.rs::backdate_events's own suite ──────
 

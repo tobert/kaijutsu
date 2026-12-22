@@ -13,9 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub use kaijutsu_audio::{
+    CUE_GRACE as GRACE, MAX_CLIP_UPLOAD_BYTES, WavClipInfo, backdated_lead,
+    compute_compensated_delay_ms, effective_deadline, is_audio_magic, should_fire_at,
+    sniff_audio_mime, validate_wav_clip,
+};
 use kaijutsu_audio::{
     BeatRef, CLIP_MIME, Clip, CuePayload, LocalBeat, PREPARE_MIME, REF_STALE_MAX,
-    RENDER_FLUSH_MIME, RefDisposition, RenderCue, StampAge, stamp_age,
+    RENDER_FLUSH_MIME, RefDisposition, RenderCue,
 };
 use kaijutsu_cas::{CasConfig, ContentHash, ContentStore, FileStore};
 use kaijutsu_client::{
@@ -41,9 +46,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-/// Hard upper bound on a single mobile recorded audio clip upload (4 MiB ≈ 125 s
-/// at 16 kHz mono 16-bit PCM).
-pub const MAX_CLIP_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 const SFTP_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const SFTP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -58,10 +60,6 @@ pub const FRAME_ERROR: u8 = 0;
 pub const FRAME_PLAY_PCM: u8 = 1;
 /// Binary frame tag for [`AudioOutputEvent::Flush`].
 pub const FRAME_FLUSH: u8 = 2;
-
-/// Max lateness past a backdated deadline before a stamped CAS cue drops loud.
-/// Matches `kaijutsu_audio_runtime::audio_sched::GRACE`.
-pub const GRACE: Duration = Duration::from_millis(100);
 
 /// Per-object SFTP fetch timeout (recovers dead idle sockets after network changes).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,19 +142,6 @@ pub struct MobileStandTelemetry {
     pub bpm: f64,
 }
 
-/// Compute `delay_ms` for a scheduled cue, back-dating by Android's measured
-/// hardware `AudioTrack` output latency so acoustic playback lands on the
-/// kernel beat grid alongside `moltar`.
-pub fn compute_compensated_delay_ms(
-    deadline: Instant,
-    now: Instant,
-    output_latency_ms: u64,
-) -> u64 {
-    let raw = deadline.saturating_duration_since(now);
-    let comp = raw.saturating_sub(Duration::from_millis(output_latency_ms.min(600)));
-    comp.as_millis() as u64
-}
-
 // ── Binary framing across JNI (`jbyteArray`) ─────────────────────────────
 
 /// Encode an error string for JNI `jbyteArray` entrypoints (`tag = 0`).
@@ -236,40 +221,6 @@ pub fn decode_audio_frame(frame: &[u8]) -> Result<AudioOutputEvent, String> {
         }
         other => Err(format!("unknown audio frame tag {other}")),
     }
-}
-
-// ── Deadline / staleness math (matches `kaijutsu-audio-runtime::audio_sched`) ──
-
-/// Re-anchor `lead` against how old a stamped cue is on receipt.
-/// Returns `None` if the cue is already stale beyond [`REF_STALE_MAX`].
-pub fn backdated_lead(lead: Duration, epoch_ns: u64, now_epoch_ns: u64) -> Option<Duration> {
-    let StampAge::Age(age) = stamp_age(epoch_ns, now_epoch_ns) else {
-        return Some(lead);
-    };
-    let deficit = age.saturating_sub(lead);
-    if deficit > REF_STALE_MAX {
-        return None;
-    }
-    Some(lead.saturating_sub(age))
-}
-
-/// Anchor [`backdated_lead`] into the local monotonic `Instant` domain.
-pub fn effective_deadline(
-    now: Instant,
-    lead: Duration,
-    epoch_ns: u64,
-    now_epoch_ns: u64,
-) -> Option<Instant> {
-    backdated_lead(lead, epoch_ns, now_epoch_ns).map(|d| now + d)
-}
-
-/// Stamped (`epoch_ns != 0`) CAS cues drop past `deadline + GRACE`; unstamped
-/// cues (`kj play`) always fire.
-pub fn should_fire_at(deadline: Instant, stamped: bool, now: Instant) -> bool {
-    if !stamped {
-        return true;
-    }
-    now.saturating_duration_since(deadline) <= GRACE
 }
 
 fn db_to_linear(gain_db: f64) -> f32 {
@@ -1007,110 +958,6 @@ impl MobileAudioController {
     }
 }
 
-/// Validated metadata extracted from a RIFF/WAVE clip before upload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WavClipInfo {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub bits_per_sample: u16,
-    pub duration_ms: u64,
-    pub byte_len: usize,
-}
-
-/// Validate a RIFF/WAVE PCM clip and compute its duration before staging it
-/// to the kernel. Refuses empty, non-WAV, or oversized payloads loudly.
-pub fn validate_wav_clip(bytes: &[u8]) -> Result<WavClipInfo, String> {
-    if bytes.len() < 44 {
-        return Err(format!("WAV clip too small ({} bytes)", bytes.len()));
-    }
-    if bytes.len() > MAX_CLIP_UPLOAD_BYTES {
-        return Err(format!(
-            "WAV clip exceeds maximum size ({} > {MAX_CLIP_UPLOAD_BYTES} bytes)",
-            bytes.len()
-        ));
-    }
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("payload is not a RIFF/WAVE audio file".into());
-    }
-
-    let mut pos = 12usize;
-    let mut sample_rate = 0u32;
-    let mut channels = 0u16;
-    let mut bits_per_sample = 0u16;
-    let mut data_bytes = None;
-
-    while pos + 8 <= bytes.len() {
-        let chunk_id = &bytes[pos..pos + 4];
-        let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let body_start = pos + 8;
-        let body_end = body_start.saturating_add(chunk_len).min(bytes.len());
-
-        if chunk_id == b"fmt " && body_end - body_start >= 16 {
-            let audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().unwrap());
-            if audio_fmt != 1 && audio_fmt != 3 {
-                return Err(format!("unsupported WAV format tag {audio_fmt} (expected PCM)"));
-            }
-            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().unwrap());
-            sample_rate = u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
-            bits_per_sample =
-                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().unwrap());
-        } else if chunk_id == b"data" {
-            data_bytes = Some(body_end - body_start);
-            break;
-        }
-
-        // RIFF chunks are padded to an even byte boundary.
-        let padded = chunk_len + (chunk_len & 1);
-        pos = match body_start.checked_add(padded) {
-            Some(next) if next > pos => next,
-            _ => break,
-        };
-    }
-
-    if sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
-        return Err("WAV clip is missing a valid fmt chunk".into());
-    }
-    let data_len = data_bytes.ok_or_else(|| "WAV clip is missing a data chunk".to_string())?;
-    if data_len == 0 {
-        return Err("WAV clip has zero audio samples".into());
-    }
-    let bytes_per_sec =
-        (sample_rate as u64) * (channels as u64) * ((bits_per_sample as u64) / 8).max(1);
-    let duration_ms = ((data_len as u64) * 1000) / bytes_per_sec.max(1);
-
-    Ok(WavClipInfo {
-        sample_rate,
-        channels,
-        bits_per_sample,
-        duration_ms,
-        byte_len: bytes.len(),
-    })
-}
-
-/// Detect audio MIME type from magic bytes so untyped `ContentType::Media`
-/// blocks containing audio clips render as playable chips instead of failing
-/// raster image decoding.
-pub fn is_audio_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        Some("audio/wav")
-    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
-        Some("audio/ogg")
-    } else if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
-        Some("audio/flac")
-    } else if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
-        Some("audio/mpeg")
-    } else if bytes.len() >= 4 && &bytes[0..4] == b"MThd" {
-        Some("audio/midi")
-    } else {
-        None
-    }
-}
-
-/// Detect WAV/OGG MIME from magic bytes for untyped CAS hash fetches.
-pub fn sniff_audio_mime(bytes: &[u8]) -> &'static str {
-    is_audio_magic(bytes).unwrap_or("audio/wav")
-}
-
 /// Spawn the background render-cue listener task on the session's Tokio runtime.
 pub fn spawn_monitor_loop(
     rt: &tokio::runtime::Handle,
@@ -1427,7 +1274,7 @@ mod tests {
             Some(Duration::from_millis(150))
         );
         // Cue aged way past REF_STALE_MAX drops loudly.
-        let way_old = now_ns.saturating_sub((REF_STALE_MAX + Duration::from_secs(1)).as_nanos() as u64);
+        let way_old = now_ns.saturating_sub((kaijutsu_audio::REF_STALE_MAX + Duration::from_secs(1)).as_nanos() as u64);
         assert_eq!(backdated_lead(Duration::from_millis(50), way_old, now_ns), None);
 
         let now = Instant::now();
