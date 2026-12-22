@@ -1,4 +1,4 @@
-//! CLI harness for `kaijutsu-xr` (score layout preview + runtime probe).
+//! CLI entry point for `kaijutsu-xr` (BSB2 OpenXR runtime + environment probe).
 
 use std::path::PathBuf;
 
@@ -7,11 +7,13 @@ use clap::{Parser, Subcommand};
 use kaijutsu_abc::engrave::EngravingOptions;
 use kaijutsu_xr::distance;
 use kaijutsu_xr::score_panel::ScorePanel;
+#[cfg(feature = "openxr")]
+use kaijutsu_xr::voice::VoiceBackend;
 
 const DEFAULT_SAMPLE_ABC: &str = "\
 X:1
 T:Bb Trombone Flat-Key Check
-C:Kaijutsu XR preview
+C:Kaijutsu XR
 M:4/4
 L:1/8
 Q:1/4=112
@@ -25,7 +27,7 @@ F,,4 D,,4 | E,,4 C,,4 | F,,4 D,,4 | B,,,6 z2 |]
 ";
 
 #[derive(Parser)]
-#[command(name = "kaijutsu-xr", about = "Lean spatial/XR client scaffold for Kaijutsu")]
+#[command(name = "kaijutsu-xr", about = "VR-first spatial client for Kaijutsu (BSB2 / OpenXR)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -33,68 +35,71 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Lay out an ABC score with `lay_out` and write an SVG preview with an optional beat cursor.
-    Preview {
-        /// Optional path to an ABC file (uses a Bb bass-clef sample when omitted).
+    /// Launch the live OpenXR headset session (requires `--features openxr`).
+    Run {
+        /// Optional path to an ABC score file.
         #[arg(long)]
         abc: Option<PathBuf>,
         /// Optional voice id or name to isolate (refuses loudly if missing).
         #[arg(long)]
         voice: Option<String>,
-        /// Page engraving width in SVG units.
-        #[arg(long, default_value_t = 680.0)]
-        width: f64,
-        /// Optional beat coordinate (quarter notes from start) to mark with a cursor.
-        #[arg(long)]
-        beat: Option<f64>,
-        /// Output SVG path.
-        #[arg(long, default_value = "/tmp/kaijutsu-xr-preview.svg")]
-        out: PathBuf,
+        /// Initial tempo in BPM for the room beat ring and cursor.
+        #[arg(long, default_value_t = 112.0)]
+        bpm: f64,
+        /// Initial distance step on the shared 1..9 scale (5 = 4.0 m).
+        #[arg(long, default_value_t = 5)]
+        dist: u8,
     },
-    /// Report local environment readiness for the future OpenXR + Vulkan backend.
+    /// Report local OpenXR runtime environment details.
     Probe,
+}
+
+fn load_panel(abc: Option<PathBuf>, voice: Option<&str>) -> Result<ScorePanel> {
+    let source = match abc {
+        Some(path) => std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?,
+        None => DEFAULT_SAMPLE_ABC.to_string(),
+    };
+    ScorePanel::from_abc(&source, 680.0, &EngravingOptions::default(), voice)
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Preview {
+        Command::Run {
             abc,
             voice,
-            width,
-            beat,
-            out,
+            bpm,
+            dist,
         } => {
-            let source = match abc {
-                Some(path) => std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading {}", path.display()))?,
-                None => DEFAULT_SAMPLE_ABC.to_string(),
-            };
-            let opts = EngravingOptions::default();
-            let panel = ScorePanel::from_abc(&source, width, &opts, voice.as_deref())
-                .map_err(|e| anyhow::anyhow!(e))?;
-            let svg = panel.to_preview_svg(beat, "#d9480f");
-            std::fs::write(&out, svg)
-                .with_context(|| format!("writing {}", out.display()))?;
-            println!(
-                "wrote {} ({} systems, {} bars{})",
-                out.display(),
-                panel.layout.systems.len(),
-                panel.bars().len(),
-                match beat.and_then(|b| panel.cursor_at(b)) {
-                    Some(c) => format!(", cursor bar {} beat {:.2}", c.bar_number, c.beat_in_bar),
-                    None => String::new(),
-                }
-            );
+            let panel = load_panel(abc, voice.as_deref())?;
+            #[cfg(feature = "openxr")]
+            {
+                kaijutsu_xr::xr_session::run(
+                    &panel,
+                    kaijutsu_xr::xr_session::RunOptions {
+                        bpm,
+                        initial_dist: dist,
+                        voice_backend: VoiceBackend::Lfm3Omni,
+                    },
+                )?;
+            }
+            #[cfg(not(feature = "openxr"))]
+            {
+                let _ = (panel, bpm, dist);
+                anyhow::bail!(
+                    "kaijutsu-xr was built without the `openxr` feature; rebuild with `cargo build -p kaijutsu-xr --features openxr`"
+                );
+            }
         }
         Command::Probe => {
             let xr_json = std::env::var("XR_RUNTIME_JSON").ok();
-            let wayland = std::env::var("WAYLAND_DISPLAY").ok();
             println!(
-                "kaijutsu-xr probe: comfortable_dist={:.1}m, XR_RUNTIME_JSON={}, WAYLAND_DISPLAY={}",
+                "kaijutsu-xr probe: comfortable_dist={:.1}m, openxr_feature={}, XR_RUNTIME_JSON={}",
                 distance::metres(distance::COMFORTABLE),
+                cfg!(feature = "openxr"),
                 xr_json.as_deref().unwrap_or("(unset)"),
-                wayland.as_deref().unwrap_or("(unset)"),
             );
         }
     }

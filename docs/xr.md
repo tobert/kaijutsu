@@ -1,68 +1,78 @@
 # Kaijutsu XR
 
-A lean spatial client for Kaijutsu, replacing the Bevy desktop app
+A VR-first spatial client for Kaijutsu, replacing the Bevy desktop app
 (`kaijutsu-app`, preserved in git history before this branch). It follows
-the seated 3DoF model from `beyondsky` (`ash` + `openxr` + `cosmic-text` +
-`vt100`), paired directly with `kaijutsu-abc`, `kaijutsu-audio`,
-`kaijutsu-client`, and `kaijutsu-present`.
+the seated 3DoF model from `beyondsky` (`ash` + `openxr` + `gilrs` + `vt100`),
+paired with `kaijutsu-abc`, `kaijutsu-audio`, `kaijutsu-client`, and
+`kaijutsu-present`.
+
+There is no desktop preview window: `kaijutsu-tui` already covers 2D preview
+(including kitty images). `kaijutsu-xr` focuses on headset ergonomics, 3DoF
+pointing, and music-room presence.
+
+## Hardware and input modes
+
+- **Headset:** Bigscreen Beyond 2 (BSB2) via Monado/OpenXR or SteamVR.
+- **Right now:** 3DoF head tracking + **keyboard** and **gamepad** (including
+  1st-gen Steam Controller in gamepad mode via `gilrs`).
+- **Voice:** nagaya `lfm3-omni` first (swappable to Gemini/OpenAI once
+  verified), routed through `kaijutsu_client::local_draft::LocalDraft`:
+  mic starts closed, silence never sends, late finals never overwrite manual
+  edits, `calm` closes the mic while keeping partial words, and the room
+  shows an unmistakable mic-open halo in view.
+- **Later:** Steam Frame controllers (6DoF pointing/ray gestures).
 
 ## Client roles
 
-- **TUI (`kaijutsu-tui`):** desk work, editing, diffs, ledger triage, picker.
+- **TUI (`kaijutsu-tui`):** desk work, editing, diffs, ledger triage, kitty previews.
 - **Android (`android/` + `kaijutsu-android-core`):** pocket and piano stand,
   on-device voice, USB MIDI capture, multi-voice ABC stand, reactions.
-- **XR (`kaijutsu-xr`):** spatial music stand and ensemble room. Rather than
-  re-implementing a flat chat/ledger UI in 3D, it floats a mirrored
-  `kaijutsu-tui` pane (`term_slot`) next to live `lay_out` score panels.
+- **XR (`kaijutsu-xr`):** spatial music stand and ensemble room, with a
+  mirrored `kaijutsu-tui` pane (`term_slot`) next to live `lay_out` score panels.
 
 ## What carries over from `beyondsky`
 
-- **Distance scale 1–9 (`distance.rs`):** one log-interpolated scale from
-  0.6 m (step 1) through 4.0 m (step 5, comfortable) to 42 m (step 9).
-  Nothing hangs closer than 0.6 m.
-- **Agent calm/pacing gate (`gate.rs`):** agent-initiated scene changes wait
-  at least 2 s between batches; `calm` pauses all agent changes and overlays
-  until it expires or the wearer resumes. Queries always answer.
+- **Distance scale 1–9 (`distance.rs`):** log-interpolated from 0.6 m (step 1)
+  through 4.0 m (step 5, comfortable) to 42 m (step 9).
+- **Agent calm/pacing gate (`gate.rs`):** 2 s minimum gap between agent
+  batches; `calm` pauses all agent changes and overlays until expiry or resume.
+- **Recenter modes (`pose.rs`):** `recenter` resets yaw and keeps gravity
+  level; `recenter gaze` aligns to full head orientation for lying back.
 - **Canopy layout (`canopy.rs`):** equal-area golden-angle placement over a
-  spherical cap for lying back or arranging scores and terminal panes without
-  crowding the centre or poles.
-- **Terminal mirror (`term_slot.rs`):** reads ANSI output through `vt100`
-  into a fixed cell grid ready for `cosmic-text` GPU texture upload.
+  spherical cap.
+- **Terminal mirror (`term_slot.rs`):** `vt100` cell grid ready for GPU text upload.
 
-## Score panels without PNG round-trips
+## Controls (first pass)
 
-`score_panel.rs` calls `kaijutsu_abc::engrave::layout::lay_out` directly and
-keeps the vector marks, staff positions, bar timings, and beat-to-x map in
-memory:
+| Action | Stdin / keyboard | Gamepad (`gilrs`) |
+|---|---|---|
+| Recenter (yaw) | `recenter` / `r` | `North` (Y) |
+| Recenter (gaze) | `recenter gaze` / `R` | — |
+| Toggle `calm` | `calm` / `resume` / `Esc` | `East` (B) |
+| Toggle mic (voice) | `mic` / `v` | `West` (X) |
+| Gaze tap / react `:)` | `react good` / `1` | `South` (A) |
+| React `:|` / `:(` | `react neutral` / `2`, `react bad` / `3` | — |
+| Previous / next bar | `prev` / `h`, `next` / `l` | D-pad Left / Right |
+| Closer / farther (1–9) | `dist -` / `j`, `dist +` / `k` | D-pad Up / Down |
+| Previous / next part | `part prev`, `part next` | `LeftTrigger` / `RightTrigger` (LB/RB) |
+| Quit | `quit` / `q` | `Start` |
 
-- A requested part filters to that exact voice and fails loudly if missing;
-  it never substitutes another part or the full score.
-- `cursor_at(beat)` locates the system, horizontal position, printed bar
-  number, and beat-in-bar for a live beat cursor driven by `BeatSync`.
-- `bar_at_x(system, x)` maps a gaze or tap back to `(bar, beat)` for looping
-  and `frames.md` reactions.
+## Build and run
 
-## Build order
-
-1. **Pure spatial core + SVG preview CLI (this scaffold).** Zero new
-   dependencies beyond what the workspace already locks (`vt100`, `clap`,
-   `serde`). Run `cargo run -p kaijutsu-xr -- preview --beat 2.5 --out /tmp/xr-score.svg`
-   to inspect a multi-system score with the beat cursor placed by `lay_out`.
-2. **Vulkan + OpenXR backend (`openxr` feature).** Pull `ash`, `openxr`, and
-   `cosmic-text` behind an optional feature so Linux/CI builds stay light.
-   Draw `EngravingElement` marks directly in linear-light HDR with optional
-   bloom, low/monocular scrim notifications, and gaze recenter.
-3. **Live session + `frames.md`.** Connect via `kaijutsu-client::ActorHandle`,
-   subscribe to `BeatSync` and `RenderCue` (using `kaijutsu_audio::cue_sched`),
-   mirror a live `tmux` pane running `kaijutsu-tui`, and send `kj stand set` /
-   `kj stand react` on part changes and bar taps.
-4. **Volumetric rooms.** Re-imagine Time Well rays and Heroic phrase lanes as
-   analytic shaders rather than `bevy_pbr` scenes.
-
-## Running the preview
+Core tests (no GPU, headset, or `glslc` needed):
 
 ```sh
 cargo test -p kaijutsu-xr
-cargo run -p kaijutsu-xr -- preview --beat 5.5 --out /tmp/xr-score.svg
-cargo run -p kaijutsu-xr -- probe
 ```
+
+Build and run on the BSB2 (needs `glslc` plus locally cached `ash`, `openxr`,
+and `gilrs`):
+
+```sh
+cargo build -p kaijutsu-xr --features openxr --release
+XR_RUNTIME_JSON=/path/to/openxr_monado-dev.json \
+  ./target/release/kaijutsu-xr run --bpm 112
+```
+
+(Pass `--abc path/to/tune.abc` and `--voice "1"` to inspect a specific part,
+and pipe control lines via stdin or a FIFO exactly like `beyondsky`.)
