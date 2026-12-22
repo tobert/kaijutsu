@@ -150,6 +150,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `kj/diff.rs` cite it. Fold what they need into `docs/storage.md` when the
   text-by-read change lands, and fix the citations.
 
+- **The memory file store takes an unbounded size.** `vfs/backends/memory.rs`
+  `resize` and the write-extend path allocate whatever size or offset the
+  caller gives, so a huge value aborts the process on allocation. It needs a
+  size policy. The move, cherry-pick and block-query handlers in the server's
+  `rpc.rs` have not been audited for wire integers used in arithmetic.
+
 - **Block rows, before they become what loads.** A rebuild that fails at
   load is logged and the rows stay stale, so the next mutation of that
   document fails on a missing row and poisons it; `apply_block_rows` could
