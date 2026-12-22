@@ -1351,3 +1351,16 @@ read of the context.
 A character can also hold its contexts below the model's window with
 `--context-cap`. The window is a fact about the model; how full a working
 context should get is a choice about the character.
+
+## A refused audio node ends its daemon (December 22)
+
+`audiod` could sit `Connected` with no node in the kernel. The startup attach
+was loud, but the client logged a refused re-attach and went on, because it
+treated the daemon's registration like any window's presence. A registration
+that carries a request channel is now part of the connection: a refusal is
+permanent, a lost or unanswered attach dials again, and `Connected` waits for
+the attach, including one declared while connecting. Ordinary peers keep the old
+rule, since losing a roster entry should not cost a window its session.
+
+The client tells a refusal from a dying connection by who raised the error, not
+its kind: both can be `Failed`, and capnp-rpc marks the ones the kernel sent.

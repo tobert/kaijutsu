@@ -622,8 +622,8 @@ fn duplicate_instance_subscribes_do_not_wedge() {
 /// cutting the proxy only drops the *transport* — the server (and all its
 /// in-memory state) keeps running. This is the "Wi-Fi blip / laptop closes"
 /// failure mode: the kernel never went away, only the pipe to it did.
-struct CuttableProxy {
-    addr: SocketAddr,
+pub(crate) struct CuttableProxy {
+    pub(crate) addr: SocketAddr,
     /// While true, new connections are accepted then immediately dropped so the
     /// client's reconnect attempts fail fast (rather than hanging the SSH dial).
     cut: Arc<AtomicBool>,
@@ -635,7 +635,7 @@ struct CuttableProxy {
 impl CuttableProxy {
     /// Bind an ephemeral proxy port forwarding to `upstream`. Spawns the accept
     /// loop on the current LocalSet.
-    async fn start(upstream: SocketAddr) -> Self {
+    pub(crate) async fn start(upstream: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cut = Arc::new(AtomicBool::new(false));
@@ -678,13 +678,13 @@ impl CuttableProxy {
     }
 
     /// Sever the transport: tear down the live connection and refuse new ones.
-    fn cut(&self) {
+    pub(crate) fn cut(&self) {
         self.cut.store(true, Ordering::SeqCst);
         self.sever.notify_waiters();
     }
 
     /// Heal: forward new connections again. The kernel never moved.
-    fn restore(&self) {
+    pub(crate) fn restore(&self) {
         self.cut.store(false, Ordering::SeqCst);
     }
 }

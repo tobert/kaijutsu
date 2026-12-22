@@ -104,6 +104,19 @@ impl World {
         client
     }
 
+    /// A reconnecting actor for `who`, dialing `addr` (the server's own, or a
+    /// proxy in front of it).
+    pub(crate) fn actor(&self, addr: SocketAddr, who: &str, instance: &str) -> kaijutsu_client::ActorHandle {
+        let config = kaijutsu_client::SshConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: who.to_string(),
+            key_source: kaijutsu_client::KeySource::InMemory(self.keys[who].clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        kaijutsu_client::spawn_actor(config, None, instance.to_string(), false)
+    }
+
     pub(crate) async fn handle(&self, who: &str) -> (RpcClient, KernelHandle) {
         let client = self.client(who).await;
         let (handle, _) = client.bind_kernel().await.unwrap();

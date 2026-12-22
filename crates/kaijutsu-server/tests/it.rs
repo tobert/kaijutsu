@@ -17,6 +17,7 @@ mod approval_identity_wire;
 mod approval_publication_wire;
 mod astra_responses_wire;
 mod audio_inventory_wire;
+mod audio_node_reconnect_wire;
 mod auth_db_premelt_guard;
 mod bootstrap;
 mod broker_discovery_wire;

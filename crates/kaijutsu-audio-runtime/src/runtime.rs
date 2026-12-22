@@ -626,6 +626,28 @@ mod tests {
         assert_eq!(off.pcm.inputs.include, Some(Vec::new()));
     }
 
+    /// The client ends in `Terminal` when the kernel refuses this node on a
+    /// reconnect. The daemon must stop and say why, not idle.
+    #[test]
+    fn a_terminal_connection_stops_the_daemon_with_its_reason() {
+        let options = Options { audio: false, midi: false, pcm_inputs: false, ..Options::default() };
+        let mut dj = DjHandle::start(&options, crate::audio_sched::OutputControl::new()).unwrap();
+        let (actor, _commands, status) = ActorHandle::with_status_for_test();
+        let (_stop, stop_rx) = watch::channel(false);
+        let policy = crate::device_supervisor::PolicySlot::new();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = rt.block_on(async {
+            let refuse = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                status.send(ConnectionStatus::Terminal { reason: "the character is retired".into() }).unwrap();
+                std::future::pending::<()>().await;
+            };
+            let served = tokio::time::timeout(Duration::from_secs(5), serve(&actor, None, None, &mut dj, stop_rx, &options, &policy));
+            tokio::select! { result = served => result, _ = refuse => unreachable!() }
+        });
+        assert_eq!(result.expect("the daemon stops"), Err("the character is retired".to_string()));
+    }
+
     #[test]
     fn ownership_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
