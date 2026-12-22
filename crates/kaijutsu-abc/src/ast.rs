@@ -343,6 +343,9 @@ pub struct Tempo {
     pub beat_unit: (u8, u8), // e.g., (1, 4) for quarter note
     pub bpm: u16,
     pub text: Option<String>,
+    /// The field gave words and no number, so `bpm` is an assumption.
+    #[serde(default)]
+    pub assumed: bool,
 }
 
 impl Default for Tempo {
@@ -351,6 +354,7 @@ impl Default for Tempo {
             beat_unit: (1, 4),
             bpm: 120,
             text: None,
+            assumed: false,
         }
     }
 }

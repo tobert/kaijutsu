@@ -8,7 +8,9 @@ use super::font::font_cache;
 use super::ir::text_width;
 use super::kit::KitPitches;
 use super::smufl;
-use crate::ast::{Accidental, Bar, Clef, Decoration, Duration, Element, Header, InfoField, Meter, Note, NoteName, Rest, UnitLength, Voice};
+use crate::ast::{
+    Accidental, Bar, Clef, Decoration, Duration, Element, Header, InfoField, Meter, Note, NoteName, Rest, Tempo, UnitLength, Voice,
+};
 
 pub(super) const LYRIC_SIZE: f64 = 1.1;
 pub(super) const SYMBOL_SIZE: f64 = 1.2;
@@ -49,7 +51,7 @@ pub(super) struct Value {
 
 impl Value {
     /// Lengths with no single written value round down to a plain one.
-    fn of(length: f64) -> Self {
+    pub fn of(length: f64) -> Self {
         if length <= 0.0 || !length.is_finite() {
             return Value { log2: -2, dots: 0 };
         }
@@ -198,6 +200,17 @@ pub(super) enum Mark {
     Bar(Bar),
 }
 
+/// A mark above the staff that speaks for the whole score, or for a barline.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Direction {
+    Tempo(Tempo),
+    /// A boxed section letter.
+    Rehearsal(String),
+    /// A glyph centered on its item, such as a segno on a barline.
+    Sign(u32),
+    Words(String),
+}
+
 /// Horizontal room an item needs on each side of its x, by layer. Marks in
 /// different layers pass over each other.
 #[derive(Clone, Copy, Default, Debug)]
@@ -221,6 +234,7 @@ pub(super) struct Item<'a> {
     /// Slashed or not, and the grace notes themselves.
     pub grace: Option<(bool, Vec<Head>)>,
     pub symbols: Vec<&'a str>,
+    pub directions: Vec<Direction>,
     /// No note of this measure comes earlier. When the measure starts a
     /// system, the changes here belong to the system's own clef and key.
     pub opens_measure: bool,
@@ -233,6 +247,13 @@ pub(super) struct Curve {
     pub to: usize,
     /// Staff positions of the tied heads. `None` for a slur.
     pub tie: Option<(f64, f64)>,
+}
+
+/// A crescendo or diminuendo wedge under a run of notes.
+pub(super) struct Hairpin {
+    pub from: usize,
+    pub to: usize,
+    pub grows: bool,
 }
 
 pub(super) struct Tuplet {
@@ -262,6 +283,9 @@ pub(super) struct VoicePlan<'a> {
     pub beams: Vec<Vec<usize>>,
     pub curves: Vec<Curve>,
     pub tuplets: Vec<Tuplet>,
+    pub hairpins: Vec<Hairpin>,
+    /// First and last note of each glissando.
+    pub slides: Vec<(usize, usize)>,
     pub endings: Vec<Ending>,
     /// One per measure.
     pub openings: Vec<Opening>,
@@ -269,6 +293,16 @@ pub(super) struct VoicePlan<'a> {
     pub inside_rest: Vec<u32>,
     /// Length of the voice.
     pub length: f64,
+}
+
+impl VoicePlan<'_> {
+    /// Length of the first measure, in whole notes.
+    pub fn first_measure(&self) -> f64 {
+        self.items.iter().take_while(|item| item.key.measure == 0).filter_map(|item| match item.key.place {
+            Place::At(onset) => Some(onset as f64 / 1e6 + item.length),
+            _ => None,
+        }).fold(0.0, f64::max)
+    }
 }
 
 // --- Clefs, keys and meters -------------------------------------------------
@@ -498,7 +532,11 @@ struct Reader<'a> {
     changes: Vec<Change>,
     grace: Option<(bool, Vec<Head>)>,
     symbols: Vec<&'a str>,
+    directions: Vec<Direction>,
     decorations: Vec<Decoration>,
+    /// Open hairpin: its first note, once read, and whether it grows.
+    hairpin: Option<(Option<usize>, bool)>,
+    slide: Option<usize>,
     beam: Vec<usize>,
     ties: Vec<(NoteName, i8, usize, f64)>,
     /// Item range and measure of each overlay layer after the first.
@@ -516,6 +554,7 @@ pub(super) fn read_voice<'a>(
     let mut reader = Reader {
         plan: VoicePlan {
             items: Vec::new(), beams: Vec::new(), curves: Vec::new(), tuplets: Vec::new(),
+            hairpins: Vec::new(), slides: Vec::new(),
             endings: Vec::new(), openings: Vec::new(), inside_rest: Vec::new(), length: 0.0,
         },
         header,
@@ -532,7 +571,10 @@ pub(super) fn read_voice<'a>(
         changes: Vec::new(),
         grace: None,
         symbols: Vec::new(),
+        directions: header.tempo.iter().filter(|_| reading != Reading::Playback).cloned().map(Direction::Tempo).collect(),
         decorations: Vec::new(),
+        hairpin: None,
+        slide: None,
         beam: Vec::new(),
         ties: Vec::new(),
         overlays: Vec::new(),
@@ -586,7 +628,7 @@ impl<'a> Reader<'a> {
                     }
                 }
                 Element::ChordSymbol(text) => self.symbols.push(text),
-                Element::Decoration(decoration) => self.decorations.push(decoration.clone()),
+                Element::Decoration(decoration) => self.decoration(decoration),
                 Element::InlineField(field) => self.field(field),
                 Element::Lyrics { aligned: true, text } => self.lyrics(text),
                 Element::Overlay { .. } if self.reading != Reading::Playback => {
@@ -606,6 +648,33 @@ impl<'a> Reader<'a> {
                 Element::Lyrics { aligned: false, .. } | Element::SymbolLine(_) => {}
             }
         }
+    }
+
+    fn decoration(&mut self, decoration: &Decoration) {
+        match decoration {
+            Decoration::Crescendo { start: true } => self.hairpin = Some((None, true)),
+            Decoration::Diminuendo { start: true } => self.hairpin = Some((None, false)),
+            // The end is written after the last note (§4.14).
+            Decoration::Crescendo { start: false } | Decoration::Diminuendo { start: false } => {
+                let last = self.plan.items.iter().rposition(|item| matches!(item.mark, Mark::Sound(_)));
+                if let (Some((Some(from), grows)), Some(to)) = (self.hairpin.take(), last) {
+                    self.plan.hairpins.push(Hairpin { from, to, grows });
+                }
+            }
+            other => self.decorations.push(other.clone()),
+        }
+    }
+
+    /// Marks among the pending decorations that a rest or barline can carry.
+    fn take_signs(&mut self) -> Vec<Direction> {
+        let mut signs = Vec::new();
+        self.decorations.retain(|decoration| {
+            let sign = direction_of(decoration);
+            let keep = sign.is_none();
+            signs.extend(sign);
+            keep
+        });
+        signs
     }
 
     fn open_measure(&mut self) {
@@ -643,6 +712,7 @@ impl<'a> Reader<'a> {
             changes: if bar { Vec::new() } else { std::mem::take(&mut self.changes) },
             grace: if bar { None } else { self.grace.take() },
             symbols: std::mem::take(&mut self.symbols),
+            directions: if bar { Vec::new() } else { std::mem::take(&mut self.directions) },
             opens_measure,
             room: Room::default(),
         });
@@ -692,10 +762,16 @@ impl<'a> Reader<'a> {
         heads.sort_by(|a, b| a.pos.total_cmp(&b.pos));
         let mut decorations = std::mem::take(&mut self.decorations);
         decorations.extend(notes.iter().flat_map(|n| n.decorations.iter().cloned()));
+        let named = |names: [&str; 3]| decorations.iter()
+            .any(|d| matches!(d, Decoration::Other(name) if names.contains(&name.as_str())));
+        let (slide_starts, slide_ends) = (named(["~(", "-(", "glissando("]), named(["~)", "-)", "glissando)"]));
         let length = written * self.ratio;
         let index = self.push(at(self.onset), length, Mark::Sound(Sound {
             heads, value, stem_up: false, beamed: false, decorations, syllables: Vec::new(),
         }));
+        if slide_ends && let Some(from) = self.slide.take() { self.plan.slides.push((from, index)); }
+        if slide_starts { self.slide = Some(index); }
+        if let Some((from @ None, _)) = &mut self.hairpin { *from = Some(index); }
 
         let open = std::mem::take(&mut self.ties);
         for (note, &pos) in notes.iter().zip(&positions) {
@@ -710,6 +786,8 @@ impl<'a> Reader<'a> {
     }
 
     fn rest(&mut self, rest: &Rest) {
+        let signs = self.take_signs();
+        self.directions.extend(signs);
         self.end_beam();
         self.ties.clear();
         if let Some(count) = rest.multi_measure {
@@ -768,6 +846,8 @@ impl<'a> Reader<'a> {
                 self.push(place, 0.0, Mark::Bar(shape))
             }
         };
+        let signs = self.take_signs();
+        self.plan.items[index].directions.extend(signs);
         if self.sounding {
             self.sounding = false;
             self.onset = 0.0;
@@ -792,6 +872,12 @@ impl<'a> Reader<'a> {
                 self.meter = crate::midi::inline_meter(value);
                 self.changes.push(Change::Meter(self.meter.clone()));
             }
+            'Q' if self.reading != Reading::Playback => {
+                let tempo = crate::parser::header::parse_tempo(value, &mut crate::feedback::FeedbackCollector::new());
+                self.directions.push(Direction::Tempo(tempo));
+            }
+            'P' if self.reading != Reading::Playback && !value.is_empty() =>
+                self.directions.push(Direction::Rehearsal(value.to_string())),
             'K' => {
                 let mut feedback = crate::feedback::FeedbackCollector::new();
                 let key = crate::parser::key::parse_key_field(value, &mut feedback);
@@ -894,7 +980,32 @@ impl<'a> Reader<'a> {
         {
             *bar = Bar::End;
         }
+        let signs = self.take_signs();
+        if let Some(Item { mark: Mark::Bar(_), directions, .. }) = self.plan.items.last_mut() { directions.extend(signs); }
     }
+}
+
+/// The mark above the staff for a decoration that directs the reader.
+pub(super) fn direction_of(decoration: &Decoration) -> Option<Direction> {
+    let name = match decoration {
+        Decoration::Fermata => return Some(Direction::Sign(smufl::FERMATA)),
+        Decoration::Other(name) => name.as_str(),
+        _ => return None,
+    };
+    Some(match name {
+        "segno" => Direction::Sign(smufl::SEGNO),
+        "coda" => Direction::Sign(smufl::CODA),
+        "breath" => Direction::Sign(smufl::BREATH),
+        "D.C." | "D.S." => Direction::Words(name.to_string()),
+        "fine" => Direction::Words("Fine".into()),
+        "dacapo" => Direction::Words("Da Capo".into()),
+        "dacoda" => Direction::Words("To Coda".into()),
+        "D.C.alfine" => Direction::Words("D.C. al Fine".into()),
+        "D.C.alcoda" => Direction::Words("D.C. al Coda".into()),
+        "D.S.alfine" => Direction::Words("D.S. al Fine".into()),
+        "D.S.alcoda" => Direction::Words("D.S. al Coda".into()),
+        _ => return None,
+    })
 }
 
 /// Room for one grace note.

@@ -257,21 +257,17 @@ fn parse_unit_length(value: &str, collector: &mut FeedbackCollector) -> UnitLeng
 }
 
 /// Parse tempo field value (e.g., "1/4=120", "120", "\"Allegro\" 1/4=120")
-fn parse_tempo(value: &str, collector: &mut FeedbackCollector) -> Tempo {
+pub(crate) fn parse_tempo(value: &str, collector: &mut FeedbackCollector) -> Tempo {
     let trimmed = value.trim();
 
-    // Check for text in quotes
-    let (text, rest) = if let Some(stripped) = trimmed.strip_prefix('"') {
-        if let Some(end) = stripped.find('"') {
-            let text = stripped[..end].to_string();
-            let rest = stripped[end + 1..].trim();
-            (Some(text), rest)
-        } else {
-            (None, trimmed)
-        }
-    } else {
-        (None, trimmed)
+    // Words in quotes may come before or after the number (§3.1.8).
+    let quoted = trimmed.split_once('"')
+        .and_then(|(before, rest)| rest.split_once('"').map(|(text, after)| (before, text, after)));
+    let (text, rest) = match quoted {
+        Some((before, text, after)) => (Some(text.to_string()), format!("{before}{after}")),
+        None => (None, trimmed.to_string()),
     };
+    let rest = rest.trim();
 
     // Parse beat unit and BPM
     if let Some(eq_pos) = rest.find('=') {
@@ -294,6 +290,7 @@ fn parse_tempo(value: &str, collector: &mut FeedbackCollector) -> Tempo {
             beat_unit,
             bpm,
             text,
+            assumed: false,
         }
     } else if let Ok(bpm) = rest.parse::<u16>() {
         // Just a number - assume quarter note
@@ -301,13 +298,18 @@ fn parse_tempo(value: &str, collector: &mut FeedbackCollector) -> Tempo {
             beat_unit: (1, 4),
             bpm,
             text,
+            assumed: false,
         }
     } else {
-        collector.warning(format!("Invalid tempo '{}', assuming 120 BPM", trimmed));
+        // Words alone (`Q:"Freely"`) are allowed (§3.1.8).
+        if text.is_none() || !rest.is_empty() {
+            collector.warning(format!("Invalid tempo '{}', assuming 120 BPM", trimmed));
+        }
         Tempo {
             beat_unit: (1, 4),
             bpm: 120,
             text,
+            assumed: true,
         }
     }
 }

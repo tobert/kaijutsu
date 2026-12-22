@@ -573,3 +573,162 @@ fn grace_notes_keep_their_accidentals_apart() {
         }
     }
 }
+
+// --- What a player needs besides the notes ----------------------------------
+
+#[test]
+fn tempo_is_shown_where_it_applies() {
+    let score = Score::of(&tune("X:1\nQ:\"Slow swing\" 1/4=72\nM:4/4\nL:1/4\nK:C\nABcd|\nQ:3/8=100\nABcd|\n"));
+    assert_eq!(score.words(), ["Slow swing", "= 72", "= 100"]);
+    let (quarter, dot) = (0xECA5, 0xECB7);
+    let mark = |glyph: u32| score.0.iter().filter(|e| matches!(e, E::Glyph { codepoint, .. } if *codepoint == glyph)).count();
+    assert_eq!((mark(quarter), mark(dot)), (2, 1), "the second beat is a dotted quarter");
+    let x = |word: &str| score.text().iter().find(|t| t.0 == word).unwrap().1;
+    let heads = score.heads();
+    assert!(x("= 72") < heads[3].x && x("= 100") > heads[3].x);
+    assert_eq!(Score::of(&tune("X:1\nQ:\"Freely\"\nK:C\nA|\n")).words(), ["Freely"], "no number was written");
+}
+
+#[test]
+fn systems_after_the_first_are_numbered_by_bar() {
+    let numbers = |abc: &str| systems(&tune(abc), 200.0).iter().map(|s| s.bar_number()).collect::<Vec<_>>();
+    let full = "X:1\nM:4/4\nL:1/4\nK:C\n";
+    assert_eq!(numbers(&format!("{full}ABcd|ABcd|ABcd|\n")), [None, Some(2), Some(3)]);
+    // A pickup is not bar 1.
+    assert_eq!(numbers(&format!("{full}A|ABcd|ABcd|\n")), [None, Some(1), Some(2)]);
+}
+
+#[test]
+fn rehearsal_marks_stand_over_their_bar_once() {
+    let score = Score::of(&tune("X:1\nM:4/4\nL:1/4\nV:1\nV:2\nK:C\nV:1\nP:A\nABcd|\nP:B\nABcd|\nV:2\nP:A\nABcd|\nP:B\nABcd|\n"));
+    let marks: Vec<_> = score.text().into_iter().filter(|t| ["A", "B"].contains(&t.0)).collect();
+    assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), ["A", "B"]);
+    assert!(marks[0].1 < marks[1].1 && marks.iter().all(|m| m.2 < 0.0));
+}
+
+#[test]
+fn hairpins_open_and_close_below_the_staff() {
+    // Each hairpin is two lines that meet at one end.
+    let wedges = |score: &Score| -> Vec<bool> {
+        let slants: Vec<_> = score.0.iter().filter_map(|e| match e {
+            E::Line { x1, y1, x2, y2, .. } if x1 != x2 && y1 != y2 => Some((*x1, *y1, *x2, *y2)),
+            _ => None,
+        }).collect();
+        assert!(slants.iter().all(|s| s.1 > 4.0 * SP), "below the staff");
+        slants.chunks(2).map(|pair| (pair[0].1 - pair[1].1).abs() < (pair[0].3 - pair[1].3).abs()).collect()
+    };
+    assert_eq!(wedges(&body("C", "!p!!<(!ABcd!<)!|!f!!>(!dcBA!>)!|")), [true, false]);
+    assert_eq!(wedges(&body("C", "!crescendo(!ABcd!crescendo)!|")), [true]);
+    // One that is never closed is not drawn, and one over a break is drawn on both sides.
+    assert_eq!(wedges(&body("C", "!<(!ABcd|")), []);
+    let long = tune("X:1\nM:4/4\nL:1/4\nK:C\n!<(!ABcd|ABcd!<)!|\n");
+    assert_eq!(systems(&long, 200.0).iter().map(|s| wedges(s).len()).collect::<Vec<_>>(), [1, 1]);
+}
+
+#[test]
+fn dynamics_and_hairpins_share_a_line() {
+    let score = body("C", "!p!C,,2 !f!c2|");
+    let y: Vec<_> = score.glyphs().iter().filter(|g| [0xE520, 0xE522].contains(&g.0)).map(|g| g.3).collect();
+    assert_eq!(y.len(), 2);
+    assert_eq!(y[0], y[1]);
+    for (mark, glyph) in [("sfz", 0xE539), ("pppp", 0xE529), ("ffff", 0xE531)] {
+        assert_eq!(body("C", &format!("!{mark}!A4|")).count(glyph), 1, "{mark}");
+    }
+}
+
+#[test]
+fn directions_on_a_barline_stay_on_it() {
+    let score = body("C", "ABcd!segno!|:ABcd!D.C.alfine!|]");
+    let bars = score.barlines();
+    let segno = score.glyphs().iter().find(|g| g.0 == 0xE047).unwrap().1;
+    assert!((segno - bars[0].0).abs() < 2.0 * SP);
+    let words = score.text();
+    assert_eq!(words.iter().map(|t| t.0).collect::<Vec<_>>(), ["D.C. al Fine"]);
+    let end = score.0.iter().filter(|e| matches!(e, E::Text { .. })).map(|e| e.bounds().x1).fold(0.0, f64::max);
+    assert!(words[0].1 > score.heads()[4].x && end <= bars.last().unwrap().0 + 3.0, "right-aligned to the bar");
+}
+
+/// Trombone positions and brass or string fingerings.
+#[test]
+fn fingerings_stand_over_their_notes() {
+    let score = body("Bb clef=bass", "!1!B, !4!D !6!F, !+!B,|");
+    let heads = score.heads();
+    for (i, text) in ["1", "4", "6", "+"].iter().enumerate() {
+        let (_, x, y) = *score.text().iter().find(|t| t.0 == *text).unwrap();
+        assert!((x - heads[i].x).abs() < SP && y < 0.0, "{text}");
+    }
+}
+
+#[test]
+fn a_glissando_joins_two_heads() {
+    let score = body("C", "!~(!C2 !~)!c2|");
+    let heads = score.heads();
+    let line = score.0.iter().find_map(|e| match e {
+        E::Line { x1, y1, x2, y2, .. } if x1 != x2 && y1 != y2 => Some((*x1, *y1, *x2, *y2)),
+        _ => None,
+    }).unwrap();
+    assert!(line.0 > heads[0].x && line.2 < heads[1].x);
+    assert!(line.1 > line.3, "it rises");
+}
+
+#[test]
+fn parts_and_composer_are_named_once() {
+    let source = "X:1\nT:Duo\nC:A. Composer\nM:4/4\nL:1/4\nV:1 name=\"Trombone 1\"\nV:2 name=\"Trombone 2\"\nK:C\nV:1\nABcd|ABcd|\nV:2\nABcd|ABcd|\n";
+    let systems = systems(&tune(source), 260.0);
+    assert_eq!(systems.len(), 2);
+    let mut first = systems[0].words();
+    first.sort();
+    assert_eq!(first, ["A. Composer", "Duo", "Trombone 1", "Trombone 2"]);
+    assert_eq!(systems[1].words(), Vec::<&str>::new());
+}
+
+#[test]
+fn a_glissando_over_a_break_shows_on_both_systems() {
+    let long = tune("X:1\nM:4/4\nL:1/4\nK:C\nCDE!~(!F|!~)!cdef|\n");
+    let slanted = |s: &Score| s.0.iter().filter(|e| matches!(e, E::Line { x1, y1, x2, y2, .. } if x1 != x2 && y1 != y2)).count();
+    assert_eq!(systems(&long, 200.0).iter().map(slanted).collect::<Vec<_>>(), [1, 1]);
+}
+
+#[test]
+fn a_dynamic_inside_a_hairpin_interrupts_it() {
+    let score = body("C", "!<(!A!mf!BcB!<)!|");
+    let heads = score.heads();
+    let slants: Vec<_> = score.0.iter().filter_map(|e| match e {
+        E::Line { x1, y1, x2, y2, .. } if x1 != x2 && y1 != y2 => Some((*x1, *x2)),
+        _ => None,
+    }).collect();
+    assert!(slants.iter().any(|s| s.0 < heads[1].x && s.1 < heads[1].x + SP), "before the mf");
+    assert!(slants.iter().any(|s| s.0 > heads[1].x && s.1 >= heads[3].x), "and on to the last note");
+}
+
+#[test]
+fn tempo_words_may_follow_the_number() {
+    for (field, words) in [("3/8=50 \"Slowly\"", ["Slowly", "= 50"]), ("120 \"Fast\"", ["Fast", "= 120"])] {
+        assert_eq!(Score::of(&tune(&format!("X:1\nQ:{field}\nK:C\nA|\n"))).words(), words);
+    }
+}
+
+#[test]
+fn a_pickup_is_judged_by_the_meter_in_force() {
+    let second = |abc: &str| systems(&tune(abc), 200.0)[1].bar_number();
+    let head = "X:1\nM:4/4\nL:1/4\nK:C\n";
+    assert_eq!(second(&format!("{head}M:3/4\nABc|def|ABc|def|\n")), Some(2), "a full bar of 3/4");
+    assert_eq!(second("X:1\nM:none\nL:1/4\nK:C\nABc|defg|ABcd|\n"), Some(2), "free time has no pickup");
+    assert_eq!(second(&format!("{head}A2&c2|ABcd|ABcd|\n")), Some(1), "layers sound together");
+}
+
+#[test]
+fn a_sign_moves_with_its_repeat_to_the_next_system() {
+    let long = tune("X:1\nM:4/4\nL:1/4\nK:C\nABcd|!segno!|:EFGA|\n");
+    assert_eq!(systems(&long, 200.0).iter().map(|s| s.count(0xE047)).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(Score::of(&long).count(0xE047), 1);
+}
+
+#[test]
+fn directions_stay_on_the_page_and_survive_a_missing_barline() {
+    let score = body("C", "ABc!D.C.alfine!d|]");
+    let right = |wanted: bool| score.0.iter().filter(|e| matches!(e, E::Text { .. }) == wanted).map(|e| e.bounds().x1).fold(0.0, f64::max);
+    assert!(right(true) <= right(false) + 0.1);
+    assert_eq!(body("C", "ABcd!fermata!").count(0xE4C0), 1);
+    assert_eq!(body("C", "ABcd!D.C.!").words(), ["D.C."]);
+}

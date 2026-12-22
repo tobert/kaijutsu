@@ -164,6 +164,8 @@ fn any_tune_engraves_to_drawable_marks() {
         "(9A", "(0ABC", "Z", "Z0|", "Z65535|", "z0", "A0", "A/0", "A999999", "A/999999", "x", "&", "A&B&C", "&&&|", "\"\"A", "\"^\"A",
         "[K:]", "[K:C clef=nope]A", "[M:0/0]A|", "[M:4/0]A|", "[L:0]A|", "[L:1/0]A", "[V:2]A", "C,,,,,,,,,,", "c''''''''''''",
         "!nope!A", "!crescendo(!A B!crescendo)!", "A>", "A<<<<B", ">A", "A\nw:", "A\nw:a b c d e", "\nw:a", "A\nw:\u{65e5}\u{672c}|-_*~",
+        "!<(!", "!<)!A", "!<(!A!<)!", "!<(!A|!>(!B|c!>)!|", "!~(!A", "!~)!A", "!~(!A|B|!~)!c", "!~(!d!~)!d", "!fermata!|", "!D.C.!", "|!fine!|",
+        "[Q:0/0=0]A", "[Q:]A", "[Q:\"x\"]A", "[P:]A", "A[P:B]", "!f!z!p!|", "!f!!p!!mf!A", "!<(!z!<)!|A",
         "[M:255/255]A|[K:C#]B|[K:Cb clef=tenor]c", "|:A|1B:|2", "[1A[2B[3C", "A-|:A", "(A|[K:G]B)", "Z3|]A-|", "{ABC}|{A}z",
     ] {
         sources.push(format!("X:1\nT:t\nM:4/4\nL:1/8\nK:C\n{body}\n"));

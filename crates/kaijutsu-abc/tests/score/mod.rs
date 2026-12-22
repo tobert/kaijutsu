@@ -49,6 +49,10 @@ pub enum Stem { Up, Down }
 
 const HEADS: [u32; 7] = [0xE0A0, 0xE0A2, 0xE0A3, 0xE0A4, 0xE0A7, 0xE0A8, 0xE0A9];
 
+fn is_bar_number((text, x, _): &(&str, f64, f64)) -> bool {
+    *x == 0.0 && text.parse::<u32>().is_ok()
+}
+
 impl Score {
     pub fn of(tune: &Tune) -> Self {
         Score(layout::engrave(tune, &options()))
@@ -90,8 +94,14 @@ impl Score {
         }).collect()
     }
 
+    /// All text but the bar number.
     pub fn words(&self) -> Vec<&str> {
-        self.text().into_iter().map(|t| t.0).collect()
+        self.text().into_iter().filter(|t| !is_bar_number(t)).map(|t| t.0).collect()
+    }
+
+    /// The number over the clef.
+    pub fn bar_number(&self) -> Option<u32> {
+        self.text().iter().find(|t| is_bar_number(t)).map(|t| t.0.parse().unwrap())
     }
 
     /// Ties and slurs, as boxes.

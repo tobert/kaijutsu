@@ -8,13 +8,13 @@ use kurbo::{Affine, BezPath, Circle, Rect, Shape};
 use super::font::font_cache;
 use super::ir::{EngravingElement, text_width};
 use super::plan::{
-    self, BAR_GAP, BarPart, Change, Curve, GRACE_SCALE, Head, Item, LYRIC_SIZE, Mark, Opening,
+    self, BAR_GAP, BarPart, Change, Curve, Direction, Value, GRACE_SCALE, Head, Item, LYRIC_SIZE, Mark, Opening,
     Place, REPEAT_DOT, SYMBOL_SIZE, Sound, VoicePlan, bar_before_break, bar_parts, bar_width, changes_width,
-    clef_glyph, digits, grace_offsets, digits_width, symbol_text,
+    clef_glyph, digits, direction_of, dots_width, grace_offsets, digits_width, symbol_text,
 };
 use super::space::{Prefix, System, repeats_into};
 use super::smufl;
-use crate::ast::{Bar, Decoration, Dynamic, Meter};
+use crate::ast::{Bar, Decoration, Dynamic, Meter, Tempo};
 
 const STAFF_LINE: f64 = 0.05;
 const STEM: f64 = 0.08;
@@ -26,6 +26,8 @@ const BEAM_STUB: f64 = 1.1;
 /// Steepest beam, as rise over run.
 const BEAM_SLOPE: f64 = 0.25;
 const TITLE_SIZE: f64 = 1.8;
+/// Bar numbers, voice names and the composer.
+const LABEL_SIZE: f64 = 1.1;
 /// Distance between the top lines of two staves with nothing between them.
 const STAFF_STEP: f64 = 8.0;
 
@@ -74,12 +76,12 @@ impl Pen {
             .fold(empty, |(top, bottom), b| (top.min(b.y0), bottom.max(b.y1)))
     }
 
-    /// Put a glyph above everything between its sides, or below it.
-    fn stack_glyph(&mut self, codepoint: u32, center: f64, above: bool) {
+    /// Put a glyph above everything between its sides.
+    fn stack_glyph(&mut self, codepoint: u32, center: f64) {
         let ink = ink(codepoint);
         let x = center - ink.center().x;
-        let (top, bottom) = self.extent(x + ink.x0, x + ink.x1, (0.0, 4.0));
-        self.glyph(codepoint, x, if above { top - 0.4 - ink.y1 } else { bottom + 0.4 - ink.y0 });
+        let (top, _) = self.extent(x + ink.x0, x + ink.x1, (0.0, 4.0));
+        self.glyph(codepoint, x, top - 0.4 - ink.y1);
     }
 
     fn append(&mut self, other: Pen, down: f64) {
@@ -114,10 +116,22 @@ fn ink(codepoint: u32) -> Rect {
 
 // --- Pages and staves -------------------------------------------------------
 
-/// Draw every staff of a system. The first system carries the title, wrapped
-/// at `width` scene units when there is one.
+/// Text around the staves.
+pub(super) struct Page<'a> {
+    pub title: &'a str,
+    pub composer: &'a str,
+    /// One per voice.
+    pub names: Vec<&'a str>,
+    /// Bars before bar 1: one when the tune starts with a pickup.
+    pub pickup: usize,
+    /// Page width in scene units, where the title wraps.
+    pub width: Option<f64>,
+}
+
+/// Draw every staff of a system. The first system carries the title, the
+/// composer and the voice names, and later ones their bar number.
 pub(super) fn draw_page(
-    title: &str, plans: &[VoicePlan<'_>], system: &System, spacing: f64, width: Option<f64>,
+    text: &Page<'_>, plans: &[VoicePlan<'_>], system: &System, spacing: f64,
 ) -> Vec<EngravingElement> {
     let mut page = Pen::new(spacing);
     let mut top = 0.0;
@@ -132,6 +146,15 @@ pub(super) fn draw_page(
         let last = plan.items.partition_point(|i| (i.key.measure as usize) < system.measures.end);
         let xs: Vec<f64> = plan.items[first..last].iter().map(|item| system.x(item.key)).collect();
         draw_voice(&mut staff, plan, first..last, &xs, system.prefix.end, system.end, last < plan.items.len());
+        let label = match system.measures.start {
+            0 => text.names[index].to_string(),
+            start if index == 0 => (start + 1 - text.pickup).to_string(),
+            _ => String::new(),
+        };
+        // A lower staff's name stands clear of the line that joins the staves.
+        let x = if index == 0 { 0.0 } else { 0.5 };
+        let (label_top, _) = staff.extent(x, x + text_width(&label, LABEL_SIZE), (0.0, 0.0));
+        staff.text(&label, x, label_top - 0.5, LABEL_SIZE);
         let (staff_top, staff_bottom) = staff.extent(f64::NEG_INFINITY, f64::INFINITY, (0.0, 4.0));
         if index > 0 { top = f64::max(top + STAFF_STEP, below + 1.2 - staff_top); }
         below = top + staff_bottom;
@@ -141,7 +164,10 @@ pub(super) fn draw_page(
         page.line((plan::BAR_THIN / 2.0, 0.0), (plan::BAR_THIN / 2.0, top + 4.0), plan::BAR_THIN);
     }
     if system.measures.start == 0 {
-        let lines = wrap(title, width.map_or(f64::INFINITY, |w| w / spacing));
+        let lines = wrap(text.title, text.width.map_or(f64::INFINITY, |w| w / spacing));
+        let (composer_top, _) = page.extent(f64::NEG_INFINITY, f64::INFINITY, (0.0, 0.0));
+        let composer_x = system.end - text_width(text.composer, LABEL_SIZE);
+        page.text(text.composer, composer_x.max(0.0), composer_top - 0.8, LABEL_SIZE);
         let (ink_top, _) = page.extent(f64::NEG_INFINITY, f64::INFINITY, (0.0, 0.0));
         for (i, line) in lines.iter().rev().enumerate() {
             page.text(line, 0.0, ink_top - 1.0 - i as f64 * TITLE_SIZE * 1.2, TITLE_SIZE);
@@ -294,11 +320,16 @@ pub(super) fn draw_voice(
     for curve in &plan.curves {
         if curve.from < range.end && curve.to >= range.start { voice.draw_curve(pen, curve); }
     }
-    for i in range {
-        if let Mark::Sound(sound) = &plan.items[i].mark { draw_ornaments(pen, sound, voice.x(i)); }
+    for &(from, to) in &plan.slides {
+        if from < range.end && to >= range.start { voice.draw_slide(pen, from, to); }
     }
+    for i in range {
+        if let Mark::Sound(sound) = &plan.items[i].mark { draw_ornaments(pen, sound, voice.x(i), right); }
+    }
+    voice.draw_dynamics(pen);
     voice.draw_symbols(pen);
     voice.draw_endings(pen);
+    voice.draw_directions(pen);
     voice.draw_lyrics(pen);
 }
 
@@ -642,6 +673,164 @@ impl Voice<'_, '_> {
         }
     }
 
+    /// A line from one head to another, clear of both.
+    fn draw_slide(&self, pen: &mut Pen, from: usize, to: usize) {
+        let (a, b) = (self.sound(from), self.sound(to));
+        let tilt = 0.3 * (b.top() - a.top()).signum();
+        let (mut start, mut end) = ((self.left, a.top() + tilt), (self.right - 0.3, b.top() - tilt));
+        // A break cuts the line half way.
+        let middle = (start.1 + end.1) / 2.0;
+        if self.range.contains(&from) {
+            start.0 = self.x(from) + dots_x(a, 0.0) + dots_width(a.value.dots) + 0.25;
+        } else {
+            start.1 = middle;
+        }
+        if self.range.contains(&to) {
+            end.0 = self.x(to) - self.plan.items[to].room.ink.0 - 0.25;
+        } else {
+            end.1 = middle;
+        }
+        // The first note of a system leaves little room before it.
+        if !self.range.contains(&from) { start.0 = start.0.min(end.0 - 1.0); }
+        if end.0 > start.0 { pen.line(start, end, 0.12); }
+    }
+
+    /// Dynamics and hairpins on one line below the notes they cover.
+    fn draw_dynamics(&self, pen: &mut Pen) {
+        let mut glyphs: Vec<(f64, u32)> = Vec::new();
+        for i in self.range.clone() {
+            let Mark::Sound(sound) = &self.plan.items[i].mark else { continue };
+            for codepoint in sound.decorations.iter().filter_map(dynamic_glyph) {
+                glyphs.push((self.x(i) + sound.head_width() / 2.0 - ink(codepoint).center().x, codepoint));
+            }
+        }
+        // Left, right, and the opening at each end from 0 to 1.
+        let mut wedges: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for hairpin in &self.plan.hairpins {
+            if hairpin.from >= self.range.end || hairpin.to < self.range.start { continue; }
+            let (starts, ends) = (self.range.contains(&hairpin.from), self.range.contains(&hairpin.to));
+            let x0 = if starts { self.x(hairpin.from) } else { self.left };
+            let x1 = if ends { self.x(hairpin.to) + self.sound(hairpin.to).head_width() } else { self.right - 0.3 };
+            // A dynamic on the way interrupts the wedge.
+            let mut pieces: Vec<(f64, f64)> = Vec::new();
+            let mut from = x0;
+            for &(x, codepoint) in &glyphs {
+                let (left, right) = (x + ink(codepoint).x0 - 0.3, x + ink(codepoint).x1 + 0.3);
+                if right <= from || left >= x1 { continue; }
+                if left > from { pieces.push((from, left)); }
+                from = right;
+            }
+            if from < x1 { pieces.push((from, x1)); }
+            match pieces.as_mut_slice() {
+                [] => pieces.push((from, from + 1.5)),
+                [only] => only.1 = only.1.max(only.0 + 1.5),
+                _ => {}
+            }
+            let (x0, x1) = (pieces[0].0, pieces[pieces.len() - 1].1);
+            let (a, b) = (if starts { 0.0 } else { 0.3 }, if ends { 1.0 } else { 0.7 });
+            let (a, b) = if hairpin.grows { (a, b) } else { (1.0 - a, 1.0 - b) };
+            let open = |x: f64| a + (b - a) * (x - x0) / (x1 - x0);
+            wedges.extend(pieces.iter().map(|&(l, r)| (l, r, open(l), open(r))));
+        }
+        let spans = glyphs.iter().map(|(x, cp)| (x + ink(*cp).x0, x + ink(*cp).x1))
+            .chain(wedges.iter().map(|w| (w.0, w.1)));
+        let bottom = spans.map(|(x0, x1)| pen.extent(x0, x1, (0.0, 4.0)).1).fold(4.0, f64::max);
+        let rise = glyphs.iter().map(|(_, cp)| -ink(*cp).y0).fold(1.2, f64::max);
+        let baseline = bottom + 0.4 + rise;
+        for (x, codepoint) in glyphs { pen.glyph(codepoint, x, baseline); }
+        for (x0, x1, a, b) in wedges {
+            for side in [-0.6, 0.6] {
+                pen.line((x0, baseline - 0.6 + side * a), (x1, baseline - 0.6 + side * b), STEM);
+            }
+        }
+    }
+
+    /// Tempo, section letters and signs, above everything else on the staff.
+    fn draw_directions(&self, pen: &mut Pen) {
+        // A sign on a repeat that opens this system was written on the
+        // barline before the break.
+        if let Some(Item { mark: Mark::Bar(bar @ Bar::RepeatStart), directions, .. }) =
+            self.range.start.checked_sub(1).map(|i| &self.plan.items[i])
+        {
+            for direction in directions {
+                if let Direction::Sign(codepoint) = direction {
+                    pen.stack_glyph(*codepoint, self.left - 0.4 - bar_width(bar) / 2.0);
+                }
+            }
+        }
+        for i in self.range.clone() {
+            let item = &self.plan.items[i];
+            let at_break = i + 1 == self.range.end && self.range.end < self.plan.items.len();
+            let (x, bar) = (self.x(i), match &item.mark {
+                Mark::Bar(bar) if at_break => Some(bar_width(&bar_before_break(bar))),
+                Mark::Bar(bar) => Some(bar_width(bar)),
+                _ => None,
+            });
+            let moves = at_break && matches!(item.mark, Mark::Bar(Bar::RepeatStart));
+            for direction in &item.directions {
+                match direction {
+                    Direction::Sign(_) if moves => {}
+                    Direction::Sign(codepoint) => {
+                        let half = bar.unwrap_or(if matches!(item.mark, Mark::Rest { .. }) { item.room.ink.1 } else { 0.0 }) / 2.0;
+                        pen.stack_glyph(*codepoint, x + half);
+                    }
+                    Direction::Words(text) => {
+                        let width = text_width(text, SYMBOL_SIZE);
+                        // Words on a barline end at it.
+                        let x = bar.map_or(x, |bar| x + bar - width).min(self.right - width);
+                        let (top, _) = pen.extent(x, x + width, (0.0, 0.0));
+                        pen.text(text, x, top - 0.6, SYMBOL_SIZE);
+                    }
+                    Direction::Rehearsal(text) => {
+                        let width = text_width(text, SYMBOL_SIZE) + 0.8;
+                        let x = x.min(self.right - width).max(0.0);
+                        let (top, _) = pen.extent(x, x + width, (0.0, 0.0));
+                        let (y0, y1) = (top - 0.6 - 1.8, top - 0.6);
+                        for (a, b) in [((x, y0), (x + width, y0)), ((x, y1), (x + width, y1)), ((x, y0), (x, y1)), ((x + width, y0), (x + width, y1))] {
+                            pen.line(a, b, 0.1);
+                        }
+                        pen.text(text, x + 0.4, y1 - 0.5, SYMBOL_SIZE);
+                    }
+                    Direction::Tempo(tempo) => self.draw_tempo(pen, tempo, x),
+                }
+            }
+        }
+    }
+
+    fn draw_tempo(&self, pen: &mut Pen, tempo: &Tempo, x: f64) {
+        let words = tempo.text.as_deref().unwrap_or_default().trim();
+        let words_width = if words.is_empty() { 0.0 } else { text_width(words, SYMBOL_SIZE) + 0.6 };
+        let (numerator, denominator) = tempo.beat_unit;
+        let beat = Value::of(f64::from(numerator) / f64::from(denominator.max(1)));
+        let glyph = match beat.log2 {
+            0.. => smufl::BEAT_WHOLE,
+            -1 => smufl::BEAT_HALF,
+            -2 => smufl::BEAT_QUARTER,
+            -3 => smufl::BEAT_8,
+            _ => smufl::BEAT_16,
+        };
+        const SIZE: f64 = 0.55;
+        let note_width = ink(glyph).x1 * SIZE;
+        let count = format!("= {}", tempo.bpm);
+        let mut width = words_width;
+        if !tempo.assumed {
+            width += note_width + 0.4 + beat.dots as f64 * 0.4 + text_width(&count, SYMBOL_SIZE);
+        }
+        let x = x.min(self.right - width).max(0.0);
+        let (top, _) = pen.extent(x, x + width, (0.0, 0.0));
+        let y = top - 0.8;
+        pen.text(words, x, y, SYMBOL_SIZE);
+        if tempo.assumed { return; }
+        let mut x = x + words_width;
+        pen.scaled_glyph(glyph, x, y, SIZE);
+        x += note_width;
+        for _ in 0..beat.dots {
+            pen.scaled_glyph(smufl::BEAT_DOT, x + 0.1, y, SIZE);
+            x += 0.4;
+        }
+        pen.text(&count, x + 0.4, y, SYMBOL_SIZE);
+    }
+
     /// Verses share baselines below everything else on the staff.
     fn draw_lyrics(&self, pen: &mut Pen) {
         let (_, bottom) = pen.extent(f64::NEG_INFINITY, f64::INFINITY, (0.0, 4.0));
@@ -683,12 +872,35 @@ fn draw_articulations(pen: &mut Pen, sound: &Sound, x: f64) {
     }
 }
 
-/// Ornaments and directions above the staff, dynamics below it.
-fn draw_ornaments(pen: &mut Pen, sound: &Sound, x: f64) {
+fn dynamic_glyph(decoration: &Decoration) -> Option<u32> {
+    Some(match decoration {
+        Decoration::Dynamic(dynamic) => match dynamic {
+            Dynamic::PPP => smufl::DYNAMIC_PPP,
+            Dynamic::PP => smufl::DYNAMIC_PP,
+            Dynamic::P => smufl::DYNAMIC_P,
+            Dynamic::MP => smufl::DYNAMIC_MP,
+            Dynamic::MF => smufl::DYNAMIC_MF,
+            Dynamic::F => smufl::DYNAMIC_F,
+            Dynamic::FF => smufl::DYNAMIC_FF,
+            Dynamic::FFF => smufl::DYNAMIC_FFF,
+        },
+        Decoration::Other(name) => match name.as_str() {
+            "pppp" => smufl::DYNAMIC_PPPP,
+            "ffff" => smufl::DYNAMIC_FFFF,
+            "sfz" => smufl::DYNAMIC_SFZ,
+            "sf" => smufl::DYNAMIC_SF,
+            "fp" => smufl::DYNAMIC_FP,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Ornaments, fingerings and directions above the staff.
+fn draw_ornaments(pen: &mut Pen, sound: &Sound, x: f64, right: f64) {
     let center = x + sound.head_width() / 2.0;
     for decoration in &sound.decorations {
         let codepoint = match decoration {
-            Decoration::Fermata => smufl::FERMATA,
             // The Irish roll has no glyph of its own.
             Decoration::Trill | Decoration::Roll => smufl::TRILL,
             Decoration::Mordent { upper: true } => smufl::SHORT_TRILL,
@@ -696,34 +908,27 @@ fn draw_ornaments(pen: &mut Pen, sound: &Sound, x: f64) {
             Decoration::Turn => smufl::TURN,
             Decoration::UpBow => smufl::UP_BOW,
             Decoration::DownBow => smufl::DOWN_BOW,
-            Decoration::Other(name) => match name.as_str() {
-                "marcato" | "^" => smufl::MARCATO,
-                "segno" => smufl::SEGNO,
-                "coda" => smufl::CODA,
-                "breath" => smufl::BREATH,
-                "D.C." | "D.S." | "fine" | "dacapo" | "dacoda" => {
-                    let (top, _) = pen.extent(x, x + text_width(name, SYMBOL_SIZE), (0.0, 0.0));
-                    pen.text(name, x, top - 0.6, SYMBOL_SIZE);
+            Decoration::Other(name) if name == "marcato" || name == "^" => smufl::MARCATO,
+            // A finger, valve or slide position.
+            Decoration::Other(name) if name == "+" || name == "plus" || name.parse::<u8>().is_ok_and(|n| n < 10) => {
+                let text = if name == "plus" { "+" } else { name };
+                let width = text_width(text, LYRIC_SIZE);
+                let (top, _) = pen.extent(center - width / 2.0, center + width / 2.0, (0.0, 0.0));
+                pen.text(text, center - width / 2.0, top - 0.4, LYRIC_SIZE);
+                continue;
+            }
+            other => match direction_of(other) {
+                Some(Direction::Sign(codepoint)) => codepoint,
+                Some(Direction::Words(text)) => {
+                    let width = text_width(&text, SYMBOL_SIZE);
+                    let x = x.min(right - width);
+                    let (top, _) = pen.extent(x, x + width, (0.0, 0.0));
+                    pen.text(&text, x, top - 0.6, SYMBOL_SIZE);
                     continue;
                 }
                 _ => continue,
             },
-            Decoration::Dynamic(dynamic) => {
-                pen.stack_glyph(match dynamic {
-                    Dynamic::PPP => smufl::DYNAMIC_PPP,
-                    Dynamic::PP => smufl::DYNAMIC_PP,
-                    Dynamic::P => smufl::DYNAMIC_P,
-                    Dynamic::MP => smufl::DYNAMIC_MP,
-                    Dynamic::MF => smufl::DYNAMIC_MF,
-                    Dynamic::F => smufl::DYNAMIC_F,
-                    Dynamic::FF => smufl::DYNAMIC_FF,
-                    Dynamic::FFF => smufl::DYNAMIC_FFF,
-                }, center, false);
-                continue;
-            }
-            Decoration::Staccato | Decoration::Accent
-            | Decoration::Crescendo { .. } | Decoration::Diminuendo { .. } => continue,
         };
-        pen.stack_glyph(codepoint, center, true);
+        pen.stack_glyph(codepoint, center);
     }
 }

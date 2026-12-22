@@ -1644,6 +1644,7 @@ mod tests {
                     beat_unit: (1, 4),
                     bpm: 120,
                     text: None,
+                    assumed: false,
                 }),
                 ..Header::default()
             },
@@ -1756,6 +1757,7 @@ mod tests {
                     beat_unit: (1, 4),
                     bpm: 120,
                     text: None,
+                    assumed: false,
                 }),
                 ..Header::default()
             },

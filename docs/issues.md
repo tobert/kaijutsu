@@ -1058,12 +1058,15 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 ## ABC engraving: what the rewrite leaves open (2026-12-22)
 
+The order of larger work is in [`engraving.md`](engraving.md).
+
 - **Not run on a device.** The Android path is tested on Linux through `kaijutsu-android-core`; the app was not rebuilt or looked at on a phone.
-- **Parsed but not drawn.** Hairpins (`!<(!`), tempo, composer, voice names, `middle=` and `stafflines=`. `clef=treble-8` draws a plain treble clef without the 8. A key with explicit accidentals (`K:D exp _b`) draws only the key.
+- **Parsed but not drawn.** `middle=` and `stafflines=`. `clef=treble-8` draws a plain treble clef without the 8.
+- **Marks on a note inside a chord** (`[!1!C!3!E]`, in the standard's own example) are not parsed.
+- **An inline `Q:` is drawn but not played.** `midi.rs` reads only the header's tempo. Dynamics, hairpins and articulations are not played either: every note has one velocity.
 - **A length with no single written value is rounded down.** `A5` with `L:1/8` draws a half note; notation ties a half note to an eighth.
 - **A chord draws one length.** Notes of different lengths in one chord (`[C2E4]`) all take the chord's.
 - **Overlays play in turn.** The page starts `A4 & c4` together; `midi.rs` plays one layer after the other.
-- **A decoration written before a barline** (`!D.C.!|]`) moves to the next note, and is lost at the end of a tune.
 - **A tuplet stops at a parenthesis or takes a barline as a note.** `(3A(Bc)` groups only the A, and `(3A|Bc` counts the bar. A slur that opens on the first note, `(3(ABc)`, is read correctly.
 - **The tui can shrink one system.** `fit_svg_cells` fits each system to a row limit, so a tall one (a title, many staves) gets a smaller staff than the rest.
 - **Android encodes and decodes a PNG for each system.** Raw pixels across JNI would skip both; the Kotlin side would have to change.

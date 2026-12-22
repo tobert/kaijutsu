@@ -1286,3 +1286,8 @@ a tie after a chord (`[CE]-`), a slur opening inside a tuplet (`(3(ABc)`), and
 
 On Android, PNG encoding was most of the time to show a score. A faster setting
 took a 64-bar duet from about 155 ms to 47 ms on zorak.
+
+The next pass asked what a player needs besides the notes. The page now shows
+tempo, bar numbers, section letters, hairpins, fingerings and slide positions,
+glissandi, voice names, the composer, and signs on barlines. `engraving.md`
+records what the engraver promises and the order of what follows.
