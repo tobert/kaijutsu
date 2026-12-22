@@ -19,6 +19,7 @@ use kaijutsu_abc::engrave::EngravingOptions;
 use kaijutsu_audio::{BeatRef, LocalBeat};
 use openxr as xr;
 
+use crate::avatar::{BuddyActivity, EnsembleCandidate, GpuRoster, build_horizon_roster};
 use crate::distance;
 use crate::gate::{AgentGate, CALM_SECS_DEFAULT};
 use crate::input::{PadButton, XrAction, map_gamepad_button, parse_control_line};
@@ -361,19 +362,53 @@ unsafe fn write_descriptor(
     set: vk::DescriptorSet,
     view: vk::ImageView,
     sampler: vk::Sampler,
+    roster_buf: vk::Buffer,
+    roster_size: vk::DeviceSize,
 ) {
     let info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .image_view(view)
         .sampler(sampler)];
-    let write = [vk::WriteDescriptorSet::default()
-        .dst_set(set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .image_info(&info)];
+    let buf_info = [vk::DescriptorBufferInfo::default()
+        .buffer(roster_buf)
+        .offset(0)
+        .range(roster_size)];
+    let write = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buf_info),
+    ];
     unsafe {
         device.update_descriptor_sets(&write, &[]);
     }
+}
+
+fn default_roster() -> GpuRoster {
+    let candidates = [
+        EnsembleCandidate {
+            label: "senpai".into(),
+            activity: BuddyActivity::Idle,
+            last_activity_ms: 0,
+        },
+        EnsembleCandidate {
+            label: "astra".into(),
+            activity: BuddyActivity::Idle,
+            last_activity_ms: 0,
+        },
+        EnsembleCandidate {
+            label: "banto".into(),
+            activity: BuddyActivity::Idle,
+            last_activity_ms: 0,
+        },
+    ];
+    GpuRoster::from_placed(&build_horizon_roster(&candidates, 0))
 }
 
 struct RasterRequest {
@@ -714,19 +749,32 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
             None,
         )?;
-        let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let dsl_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
         let dsl = device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
             None,
         )?;
-        let desc_pool_sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 1,
-        }];
+        let desc_pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 1,
+            },
+        ];
         let desc_pool = device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default()
                 .max_sets(1)
@@ -740,10 +788,45 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 .set_layouts(&set_layouts),
         )?[0];
 
+        let roster_size = std::mem::size_of::<GpuRoster>() as vk::DeviceSize;
+        let roster_buf = device.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(roster_size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )?;
+        let roster_req = device.get_buffer_memory_requirements(roster_buf);
+        let mem_props = vk_instance.get_physical_device_memory_properties(phys);
+        let roster_mem_ty = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                (roster_req.memory_type_bits & (1 << i)) != 0
+                    && mem_props.memory_types[i as usize].property_flags.contains(
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+            })
+            .context("no suitable host-visible Vulkan memory type for roster SSBO")?;
+        let roster_mem = device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(roster_req.size)
+                .memory_type_index(roster_mem_ty),
+            None,
+        )?;
+        device.bind_buffer_memory(roster_buf, roster_mem, 0)?;
+        let roster_ptr =
+            device.map_memory(roster_mem, 0, roster_size, vk::MemoryMapFlags::empty())? as *mut u8;
+        let initial_roster = default_roster();
+        std::ptr::copy_nonoverlapping(
+            initial_roster.as_bytes().as_ptr(),
+            roster_ptr,
+            roster_size as usize,
+        );
+
         let initial_raster = pending_raster.take().expect("initial score raster");
         let mut score_tex =
             GpuScoreTexture::upload(&vk_instance, phys, &device, queue, pool, &initial_raster)?;
-        write_descriptor(&device, desc_set, score_tex.view, sampler);
+        write_descriptor(&device, desc_set, score_tex.view, sampler, roster_buf, roster_size);
 
         let spv = |bytes: &[u8]| read_spv(&mut Cursor::new(bytes));
         let vert = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv(VERT_SPV)?), None)?;
@@ -860,6 +943,20 @@ pub fn run(opts: RunOptions) -> Result<()> {
                                 local_beat.observe(beat_ref, at);
                             }
                             bpm = beat_ref.tempo_bps * 60.0;
+                        }
+                        LiveEvent::Ensemble(placed) => {
+                            device.wait_for_fences(&[fence], true, u64::MAX)?;
+                            let gpu_roster = GpuRoster::from_placed(&placed);
+                            std::ptr::copy_nonoverlapping(
+                                gpu_roster.as_bytes().as_ptr(),
+                                roster_ptr,
+                                roster_size as usize,
+                            );
+                            let names: Vec<String> = placed
+                                .iter()
+                                .map(|b| format!("{}({:?})", b.label, b.activity))
+                                .collect();
+                            eprintln!("live: ensemble [{}]", names.join(", "));
                         }
                         LiveEvent::ScoreAbc { track_id, abc } => {
                             abc_source = abc;
@@ -1069,7 +1166,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 let new_tex = GpuScoreTexture::upload(
                     &vk_instance, phys, &device, queue, pool, &ready.raster,
                 )?;
-                write_descriptor(&device, desc_set, new_tex.view, sampler);
+                write_descriptor(&device, desc_set, new_tex.view, sampler, roster_buf, roster_size);
                 let old_tex = std::mem::replace(&mut score_tex, new_tex);
                 old_tex.destroy(&device);
                 active_panel = ready.panel;
@@ -1307,6 +1404,9 @@ pub fn run(opts: RunOptions) -> Result<()> {
         // Wait for all GPU work before releasing Vulkan resources or OpenXR handles.
         let _ = device.device_wait_idle();
         score_tex.destroy(&device);
+        device.unmap_memory(roster_mem);
+        device.destroy_buffer(roster_buf, None);
+        device.free_memory(roster_mem, None);
         device.destroy_descriptor_pool(desc_pool, None);
         device.destroy_descriptor_set_layout(dsl, None);
         device.destroy_sampler(sampler, None);

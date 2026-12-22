@@ -5,6 +5,7 @@
 //! without a headset or GPU. Enable the `openxr` feature for the live BSB2
 //! Vulkan/OpenXR + gamepad session.
 
+pub mod avatar;
 pub mod canopy;
 pub mod distance;
 pub mod gate;

@@ -44,8 +44,8 @@ enum Command {
         /// Initial tempo in BPM for the room beat ring and cursor.
         #[arg(long, default_value_t = 112.0)]
         bpm: f64,
-        /// Initial distance step on the shared 1..9 scale (5 = 4.0 m).
-        #[arg(long, default_value_t = 5)]
+        /// Initial distance step on the shared 1..9 scale (6 = 6.8 m).
+        #[arg(long, default_value_t = 6)]
         dist: u8,
         /// Optional SSH server host[:port] for read-only live attach (e.g. zorak or zorak:2222).
         #[arg(long)]

@@ -20,7 +20,9 @@ use kaijutsu_client::{
     HostKeyPolicy, KeySource, ServerEvent, SshConfig, context_feed::FeedEvent,
     rpc::{ContextInfo, TrackInfo}, spawn_actor_thread,
 };
-use kaijutsu_types::{BlockQuery, ContentType, ContextId};
+use kaijutsu_types::{BlockQuery, ContentType, ContextId, Status};
+
+use crate::avatar::{BuddyActivity, EnsembleCandidate, PlacedBuddy, build_horizon_roster};
 
 /// Connection options for read-only live attach.
 #[derive(Clone, Debug)]
@@ -63,6 +65,7 @@ pub enum LiveEvent {
         playing_count: usize,
         context_count: usize,
     },
+    Ensemble(Vec<PlacedBuddy>),
 }
 
 /// Spawn the background Tokio/RPC bridge thread and return a receiver of
@@ -160,6 +163,8 @@ async fn run_bridge(
 
     let mut active_target: Option<(String, ContextId)> = None;
     let mut last_abc: Option<String> = None;
+    let mut last_snapshot: Option<(usize, usize, usize)> = None;
+    let mut last_roster: Vec<PlacedBuddy> = Vec::new();
     let mut score_rx: Option<tokio::sync::mpsc::Receiver<FeedEvent>> = None;
     let mut logged_labels = false;
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
@@ -235,12 +240,41 @@ async fn run_bridge(
                 let tracks = actor.list_tracks().await.unwrap_or_default();
                 let contexts = actor.list_contexts().await.unwrap_or_default();
                 let playing_count = tracks.iter().filter(|t| t.playing).count();
-                if tx.send(LiveEvent::Snapshot {
-                    track_count: tracks.len(),
-                    playing_count,
-                    context_count: contexts.len(),
-                }).is_err() {
-                    return;
+                let snap = (tracks.len(), playing_count, contexts.len());
+                if last_snapshot != Some(snap) {
+                    last_snapshot = Some(snap);
+                    if tx.send(LiveEvent::Snapshot {
+                        track_count: tracks.len(),
+                        playing_count,
+                        context_count: contexts.len(),
+                    }).is_err() {
+                        return;
+                    }
+                }
+
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let candidates: Vec<EnsembleCandidate> = contexts
+                    .iter()
+                    .filter(|c| !c.archived)
+                    .map(|c| EnsembleCandidate {
+                        label: c.label.clone(),
+                        activity: match c.live_status {
+                            Status::Running => BuddyActivity::Running,
+                            Status::Error | Status::Pending => BuddyActivity::Waiting,
+                            _ => BuddyActivity::Idle,
+                        },
+                        last_activity_ms: c.last_activity_at.unwrap_or(0),
+                    })
+                    .collect();
+                let roster = build_horizon_roster(&candidates, now_ms);
+                if roster != last_roster {
+                    last_roster = roster.clone();
+                    if tx.send(LiveEvent::Ensemble(roster)).is_err() {
+                        return;
+                    }
                 }
 
                 // Prefer explicit --context, else --track / playing track, else newest astra/banto context.
