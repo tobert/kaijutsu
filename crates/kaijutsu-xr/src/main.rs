@@ -56,6 +56,9 @@ enum Command {
         /// Optional track name to watch when using `--connect` (defaults to first playing track).
         #[arg(long)]
         track: Option<String>,
+        /// Optional live context label or ID prefix to watch (e.g. astra or banto).
+        #[arg(long)]
+        context: Option<String>,
         #[cfg(feature = "openxr")]
         #[command(flatten)]
         key: kaijutsu_client::KeyArgs,
@@ -85,6 +88,7 @@ fn main() -> Result<()> {
             connect,
             user,
             track,
+            context,
             #[cfg(feature = "openxr")]
             key,
         } => {
@@ -111,6 +115,7 @@ fn main() -> Result<()> {
                             username: user.unwrap_or_else(whoami::username),
                             key_source,
                             track,
+                            context,
                         })
                     }
                     None => None,
@@ -126,7 +131,7 @@ fn main() -> Result<()> {
             }
             #[cfg(not(feature = "openxr"))]
             {
-                let _ = (source, voice, bpm, dist, connect, user, track);
+                let _ = (source, voice, bpm, dist, connect, user, track, context);
                 anyhow::bail!(
                     "kaijutsu-xr was built without the `openxr` feature; rebuild with `cargo build -p kaijutsu-xr --features openxr`"
                 );

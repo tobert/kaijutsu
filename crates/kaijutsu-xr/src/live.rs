@@ -2,13 +2,15 @@
 //!
 //! Connects via `kaijutsu-client::spawn_actor_thread` with no `user`-key input
 //! authority or `xr-helper` context required:
-//! - Lists tracks and contexts periodically so new music/peers appear live.
-//! - Picks `--track` (or the first playing track, else the first track).
-//! - Calls `actor.watch_contexts([score_ctx], [])` so the 1024-slot broadcast
-//!   channel is never flooded with unrelated streaming tokens.
-//! - Filters `BeatSync` strictly to the active track's `score_context_id` and
+//! - Lists tracks and contexts periodically so new music/activity appears live.
+//! - Picks `--track` (or the first playing track, else the first track), or
+//!   falls back to `--context` (or the newest live `astra`/`banto` context)
+//!   when no tracks exist.
+//! - Calls `actor.watch_contexts([ctx], [])` so the 1024-slot broadcast channel
+//!   is never flooded with unrelated streaming tokens.
+//! - Filters `BeatSync` strictly to the active target's `ContextId` and
 //!   validates timestamps against `actor.clock_handle().now_ns()`.
-//! - Pulls the latest `ContentType::Abc` block whenever the score changes.
+//! - Pulls the latest `ContentType::Abc` block whenever the watched context changes.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -16,7 +18,7 @@ use std::time::Duration;
 use kaijutsu_audio::{BeatRef, RefDisposition};
 use kaijutsu_client::{
     HostKeyPolicy, KeySource, ServerEvent, SshConfig, context_feed::FeedEvent,
-    rpc::TrackInfo, spawn_actor_thread,
+    rpc::{ContextInfo, TrackInfo}, spawn_actor_thread,
 };
 use kaijutsu_types::{BlockQuery, ContentType, ContextId};
 
@@ -28,10 +30,11 @@ pub struct LiveConfig {
     pub username: String,
     pub key_source: KeySource,
     pub track: Option<String>,
+    pub context: Option<String>,
 }
 
 impl LiveConfig {
-    pub fn into_ssh_config(self) -> (SshConfig, Option<String>) {
+    pub fn into_ssh_config(self) -> (SshConfig, Option<String>, Option<String>) {
         let cfg = SshConfig {
             host: self.host,
             port: self.port,
@@ -39,7 +42,7 @@ impl LiveConfig {
             key_source: self.key_source,
             host_key_policy: HostKeyPolicy::DefaultKnownHosts,
         };
-        (cfg, self.track)
+        (cfg, self.track, self.context)
     }
 }
 
@@ -66,7 +69,7 @@ pub enum LiveEvent {
 /// [`LiveEvent`]s. Dropping the returned receiver shuts the bridge down cleanly.
 pub fn spawn(config: LiveConfig) -> std::io::Result<mpsc::Receiver<LiveEvent>> {
     let (tx, rx) = mpsc::channel();
-    let (ssh_cfg, wanted_track) = config.into_ssh_config();
+    let (ssh_cfg, wanted_track, wanted_context) = config.into_ssh_config();
     std::thread::Builder::new()
         .name("kaijutsu-xr-live".into())
         .spawn(move || {
@@ -81,7 +84,7 @@ pub fn spawn(config: LiveConfig) -> std::io::Result<mpsc::Receiver<LiveEvent>> {
                 }
             };
             rt.block_on(async move {
-                run_bridge(ssh_cfg, wanted_track, tx).await;
+                run_bridge(ssh_cfg, wanted_track, wanted_context, tx).await;
             });
         })?;
     Ok(rx)
@@ -97,12 +100,35 @@ fn pick_track<'a>(tracks: &'a [TrackInfo], wanted: Option<&str>) -> Option<&'a T
         .or_else(|| tracks.first())
 }
 
+fn pick_context<'a>(contexts: &'a [ContextInfo], wanted: Option<&str>) -> Option<&'a ContextInfo> {
+    let live = contexts.iter().filter(|c| !c.archived);
+    if let Some(name) = wanted {
+        let lower = name.trim().to_ascii_lowercase();
+        return live.clone()
+            .find(|c| {
+                c.label.eq_ignore_ascii_case(&lower)
+                    || c.id.to_string().to_ascii_lowercase().starts_with(&lower)
+            })
+            .or_else(|| {
+                live.clone()
+                    .filter(|c| c.label.to_ascii_lowercase().contains(&lower))
+                    .max_by_key(|c| c.last_activity_at.unwrap_or(0))
+            });
+    }
+    // Prefer the most recently active `astra` or `banto` context when no tracks exist.
+    live.filter(|c| {
+        let l = c.label.to_ascii_lowercase();
+        l.contains("astra") || l.contains("banto")
+    })
+    .max_by_key(|c| c.last_activity_at.unwrap_or(0))
+}
+
 async fn fetch_latest_abc(
     actor: &kaijutsu_client::ActorHandle,
-    score_ctx: ContextId,
+    ctx_id: ContextId,
 ) -> Option<String> {
     let blocks = actor
-        .get_blocks_query(score_ctx, BlockQuery::All)
+        .get_blocks_query(ctx_id, BlockQuery::All)
         .await
         .ok()?;
     blocks
@@ -115,6 +141,7 @@ async fn fetch_latest_abc(
 async fn run_bridge(
     ssh_cfg: SshConfig,
     wanted_track: Option<String>,
+    wanted_context: Option<String>,
     tx: mpsc::Sender<LiveEvent>,
 ) {
     let host_label = format!("{}:{}", ssh_cfg.host, ssh_cfg.port);
@@ -131,9 +158,10 @@ async fn run_bridge(
     let mut status_rx = actor.subscribe_status();
     let clock = actor.clock_handle();
 
-    let mut active_track: Option<(String, ContextId)> = None;
+    let mut active_target: Option<(String, ContextId)> = None;
     let mut last_abc: Option<String> = None;
     let mut score_rx: Option<tokio::sync::mpsc::Receiver<FeedEvent>> = None;
+    let mut logged_labels = false;
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -153,15 +181,15 @@ async fn run_bridge(
             res = events.recv() => {
                 match res {
                     Ok(ServerEvent::BeatSync { context_id, beat_ref }) => {
-                        if let Some((track_id, score_ctx)) = &active_track
-                            && *score_ctx == context_id
+                        if let Some((label, target_ctx)) = &active_target
+                            && *target_ctx == context_id
                         {
                             let now_ns = clock.now_ns();
                             if let RefDisposition::Fold(at) =
                                 beat_ref.disposition(std::time::Instant::now(), now_ns)
                                 && tx
                                     .send(LiveEvent::Beat {
-                                        track_id: track_id.clone(),
+                                        track_id: label.clone(),
                                         beat_ref,
                                         at,
                                     })
@@ -182,15 +210,15 @@ async fn run_bridge(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some((track_id, score_ctx)) = &active_track {
+                if let Some((label, target_ctx)) = &active_target {
                     match feed {
                         Some(FeedEvent::Changed(_)) | Some(FeedEvent::Resubscribed) => {
-                            if let Some(abc) = fetch_latest_abc(&actor, *score_ctx).await
+                            if let Some(abc) = fetch_latest_abc(&actor, *target_ctx).await
                                 && last_abc.as_deref() != Some(abc.as_str())
                             {
                                 last_abc = Some(abc.clone());
                                 if tx.send(LiveEvent::ScoreAbc {
-                                    track_id: track_id.clone(),
+                                    track_id: label.clone(),
                                     abc,
                                 }).is_err() {
                                     return;
@@ -198,7 +226,7 @@ async fn run_bridge(
                             }
                         }
                         Some(FeedEvent::Terminated { .. }) | None => {
-                            score_rx = actor.subscribe_context(*score_ctx).await.ok();
+                            score_rx = actor.subscribe_context(*target_ctx).await.ok();
                         }
                     }
                 }
@@ -214,33 +242,75 @@ async fn run_bridge(
                 }).is_err() {
                     return;
                 }
-                if let Some(picked) = pick_track(&tracks, wanted_track.as_deref()) {
-                    let changed = active_track
+
+                // Prefer explicit --context, else --track / playing track, else newest astra/banto context.
+                let desired: Option<(String, ContextId, String)> = if wanted_context.is_some() {
+                    pick_context(&contexts, wanted_context.as_deref()).map(|c| {
+                        (
+                            c.label.clone(),
+                            c.id,
+                            format!("context '{}' ({:?})", c.label, c.live_status),
+                        )
+                    })
+                } else if let Some(t) = pick_track(&tracks, wanted_track.as_deref()) {
+                    Some((
+                        t.id.clone(),
+                        t.score_context_id,
+                        format!("track '{}' (playing={}, period_us={})", t.id, t.playing, t.period_us),
+                    ))
+                } else {
+                    pick_context(&contexts, None).map(|c| {
+                        (
+                            c.label.clone(),
+                            c.id,
+                            format!("context '{}' (fallback, {:?})", c.label, c.live_status),
+                        )
+                    })
+                };
+
+                if let Some((label, target_ctx, desc)) = desired {
+                    let changed = active_target
                         .as_ref()
-                        .is_none_or(|(_, ctx)| *ctx != picked.score_context_id);
+                        .is_none_or(|(_, ctx)| *ctx != target_ctx);
                     if changed {
-                        let prev = active_track.as_ref().map(|(_, ctx)| *ctx);
-                        let add = vec![picked.score_context_id];
+                        let prev = active_target.as_ref().map(|(_, ctx)| *ctx);
+                        let add = vec![target_ctx];
                         let remove = prev.into_iter().collect();
                         let _ = actor.watch_contexts(add, remove).await;
                         if let Some(old_ctx) = prev {
                             actor.unsubscribe_context(old_ctx);
                         }
-                        score_rx = actor.subscribe_context(picked.score_context_id).await.ok();
-                        active_track = Some((picked.id.clone(), picked.score_context_id));
+                        score_rx = actor.subscribe_context(target_ctx).await.ok();
+                        active_target = Some((label.clone(), target_ctx));
                         last_abc = None;
-                        let _ = tx.send(LiveEvent::Status(format!(
-                            "watching track '{}' (playing={}, period_us={})",
-                            picked.id, picked.playing, picked.period_us
-                        )));
-                        if let Some(abc) = fetch_latest_abc(&actor, picked.score_context_id).await {
-                            last_abc = Some(abc.clone());
-                            let _ = tx.send(LiveEvent::ScoreAbc {
-                                track_id: picked.id.clone(),
-                                abc,
-                            });
+                        let _ = tx.send(LiveEvent::Status(format!("watching {desc}")));
+                        match fetch_latest_abc(&actor, target_ctx).await {
+                            Some(abc) => {
+                                last_abc = Some(abc.clone());
+                                let _ = tx.send(LiveEvent::ScoreAbc {
+                                    track_id: label,
+                                    abc,
+                                });
+                            }
+                            None => {
+                                let _ = tx.send(LiveEvent::Status(format!(
+                                    "'{label}' has no ABC score block yet; keeping current stand score"
+                                )));
+                            }
                         }
                     }
+                } else if !logged_labels && !contexts.is_empty() {
+                    logged_labels = true;
+                    let sample: Vec<&str> = contexts
+                        .iter()
+                        .filter(|c| !c.archived)
+                        .take(8)
+                        .map(|c| c.label.as_str())
+                        .collect();
+                    let _ = tx.send(LiveEvent::Status(format!(
+                        "no matching track/context yet (live sample: {})",
+                        sample.join(", ")
+                    )));
                 }
             }
         }
