@@ -263,7 +263,7 @@ async fn run_bridge(
                         label: c.label.clone(),
                         activity: match c.live_status {
                             Status::Running => BuddyActivity::Running,
-                            Status::Error | Status::Pending => BuddyActivity::Waiting,
+                            Status::Error => BuddyActivity::Waiting,
                             _ => BuddyActivity::Idle,
                         },
                         last_activity_ms: c.last_activity_at.unwrap_or(0),

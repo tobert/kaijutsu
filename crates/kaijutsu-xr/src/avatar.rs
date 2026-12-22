@@ -165,8 +165,15 @@ pub struct EnsembleCandidate {
 }
 
 fn is_pinned(label: &str) -> bool {
-    let l = label.to_ascii_lowercase();
-    l.contains("astra") || l.contains("banto") || l.contains("senpai")
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "astra" | "banto" | "senpai"
+    )
+}
+
+fn is_helper_context(label: &str) -> bool {
+    let l = label.trim().to_ascii_lowercase();
+    l.starts_with("handoff/") || l.ends_with("-watch")
 }
 
 /// Select up to [`MAX_BUDDIES`] unique live buddies (always keeping `astra`,
@@ -176,7 +183,10 @@ pub fn build_horizon_roster(candidates: &[EnsembleCandidate], now_ms: u64) -> Ve
     let cutoff = now_ms.saturating_sub(ACTIVE_WINDOW_MS);
     let mut picked: Vec<&EnsembleCandidate> = candidates
         .iter()
-        .filter(|c| is_pinned(&c.label) || c.last_activity_ms >= cutoff)
+        .filter(|c| {
+            is_pinned(&c.label)
+                || (!is_helper_context(&c.label) && c.last_activity_ms >= cutoff)
+        })
         .collect();
 
     // Sort pinned + running + newest first.
@@ -302,6 +312,16 @@ mod tests {
                 label: "old-agent".into(),
                 activity: BuddyActivity::Idle,
                 last_activity_ms: now - ACTIVE_WINDOW_MS - 1_000,
+            },
+            EnsembleCandidate {
+                label: "handoff/banto".into(),
+                activity: BuddyActivity::Idle,
+                last_activity_ms: now - 1_000,
+            },
+            EnsembleCandidate {
+                label: "score-astra-watch".into(),
+                activity: BuddyActivity::Idle,
+                last_activity_ms: now - 1_000,
             },
             EnsembleCandidate {
                 label: "fresh-agent".into(),

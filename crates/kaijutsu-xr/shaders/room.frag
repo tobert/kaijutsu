@@ -287,47 +287,71 @@ void main() {
         }
     }
 
-    // Forward music stand panel textured directly from the engraved `lay_out` SVG.
+    // Forward curved music stand arc at `dist_m`, textured from the engraved `lay_out` SVG.
+    // Using a gentle cylindrical arc keeps outer bars equidistant from the eyes and
+    // leaves room around the periphery for the conductor/ensemble horizon.
     float stand_t = 1e9;
+    float arc_half_ang = atan(width_scale);
     float half_w = dist_m * width_scale;
-    if (dir.z < -0.01) {
-        float t = (-dist_m - eye.z) / dir.z;
-        if (t > 0.0) {
-            vec3 p = eye + dir * t;
-            float half_h = half_w / aspect;
-            float py = p.y - y_offset;
-            float dx = abs(p.x) - half_w;
-            float dy = abs(py) - half_h;
-            float box_dist = length(max(vec2(dx, dy), 0.0)) + min(max(dx, dy), 0.0);
-            float border = exp(-abs(box_dist) * (70.0 / dist_m));
-            if (box_dist <= 0.0) {
-                stand_t = t;
-                vec2 suv = vec2(
-                    (p.x + half_w) / (2.0 * half_w),
-                    (half_h - py) / (2.0 * half_h)
-                );
-                vec3 score_rgb = texture(scoreTex, suv).rgb;
-                score_rgb *= mix(1.0, 0.55, calm);
-                col = score_rgb;
+    float horiz_len = length(dir.xz);
+    if (horiz_len > 0.01) {
+        // Intersect ray with cylinder x^2 + z^2 = dist_m^2 in the eye's recentered frame.
+        float a_cyl = dot(dir.xz, dir.xz);
+        float b_cyl = 2.0 * dot(eye.xz, dir.xz);
+        float c_cyl = dot(eye.xz, eye.xz) - dist_m * dist_m;
+        float disc_cyl = b_cyl * b_cyl - 4.0 * a_cyl * c_cyl;
+        if (disc_cyl > 0.0) {
+            float t_cyl = (-b_cyl + sqrt(disc_cyl)) / (2.0 * a_cyl);
+            if (t_cyl > 0.0) {
+                vec3 p = eye + dir * t_cyl;
+                float hit_az = atan(p.x, -p.z);
+                float arc_x = hit_az * dist_m;
+                float arc_half_w = arc_half_ang * dist_m;
+                float half_h = arc_half_w / aspect;
+                float py = p.y - y_offset;
+                float dx = abs(arc_x) - arc_half_w;
+                float dy = abs(py) - half_h;
+                float box_dist = length(max(vec2(dx, dy), 0.0)) + min(max(dx, dy), 0.0);
+                float border = exp(-abs(box_dist) * (70.0 / dist_m));
+                if (box_dist <= 0.0) {
+                    stand_t = t_cyl;
+                    vec2 suv = vec2(
+                        (arc_x + arc_half_w) / (2.0 * arc_half_w),
+                        (half_h - py) / (2.0 * half_h)
+                    );
+                    vec3 score_rgb = texture(scoreTex, suv).rgb;
+                    score_rgb *= mix(1.0, 0.55, calm);
+                    col = score_rgb;
 
-                // Live `lay_out` beat cursor sweeping directly over the notes.
-                if (pc.cursor.w > 0.5 && suv.y >= pc.cursor.y && suv.y <= pc.cursor.z) {
-                    float du = abs(suv.x - pc.cursor.x);
-                    float core = smoothstep(0.0042, 0.0012, du);
-                    float glow = exp(-du * 120.0) * 0.25;
-                    vec3 cur_col = mix(vec3(0.95, 0.30, 0.06), vec3(0.28, 0.65, 0.78), calm);
-                    col = mix(col, cur_col, clamp(core * 0.92 + glow, 0.0, 1.0));
+                    // Live `lay_out` beat cursor sweeping directly over the notes.
+                    if (pc.cursor.w > 0.5 && suv.y >= pc.cursor.y && suv.y <= pc.cursor.z) {
+                        float du = abs(suv.x - pc.cursor.x);
+                        float core = smoothstep(0.0042, 0.0012, du);
+                        float glow = exp(-du * 120.0) * 0.25;
+                        vec3 cur_col = mix(vec3(0.95, 0.30, 0.06), vec3(0.28, 0.65, 0.78), calm);
+                        col = mix(col, cur_col, clamp(core * 0.92 + glow, 0.0, 1.0));
+                    }
                 }
+                // Faint panoramic timeline rails extending past the focused score arc
+                // to hint at past (left) and upcoming (right) music out in space.
+                if (abs(hit_az) > arc_half_ang && abs(hit_az) < 1.35) {
+                    float rail_y = exp(-abs(abs(py) - half_h * 0.72) * 32.0);
+                    float tick_bar = exp(-abs(fract(hit_az * 10.0) - 0.5) * 40.0)
+                        * smoothstep(half_h * 0.72, half_h * 0.64, abs(py));
+                    float fade = smoothstep(1.35, arc_half_ang + 0.06, abs(hit_az));
+                    col += mix(vec3(0.08, 0.11, 0.15), vec3(0.05, 0.10, 0.13), calm)
+                        * (rail_y * 0.65 + tick_bar * 0.35) * fade;
+                }
+                col += mix(vec3(0.18, 0.19, 0.22), vec3(0.10, 0.22, 0.28), calm) * border * 0.45;
             }
-            col += mix(vec3(0.18, 0.19, 0.22), vec3(0.10, 0.22, 0.28), calm) * border * 0.45;
         }
     }
 
     // Raymarch the live ensemble arc of Spore-y SDF buddies (up to 8).
     // Tight bounding-sphere early-out keeps rays that miss virtually free.
     uint buddy_count = min(roster.meta.x, 8u);
-    float buddy_scale = max(dist_m * 0.21, 0.34);
-    float buddy_dist = dist_m * 0.96;
+    float buddy_scale = max(dist_m * 0.16, 0.28);
+    float buddy_dist = dist_m * 0.98;
     float bound_r = buddy_scale * 2.25;
     float best_t = stand_t;
     bool hit_any_buddy = false;
@@ -341,7 +365,7 @@ void main() {
         float b_running = step(0.5, b_act) * (1.0 - b_waiting);
         float b_phase = fract(float(bi) * 0.371 + 0.13);
 
-        vec3 buddy_center = vec3(sin(b_az) * buddy_dist, -0.34, -cos(b_az) * buddy_dist);
+        vec3 buddy_center = vec3(sin(b_az) * buddy_dist, -0.12, -cos(b_az) * buddy_dist);
         vec3 oc = eye - buddy_center;
         float proj = dot(oc, dir);
         float disc = proj * proj - (dot(oc, oc) - bound_r * bound_r);

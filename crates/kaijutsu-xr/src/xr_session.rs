@@ -1344,8 +1344,10 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 );
                 corner[0][3] = score_tex.aspect;
                 corner[1][3] = encode_react(react_kind, react_flash);
-                corner[2][3] = 0.56;
-                corner[3][3] = 0.0;
+                // Comfortable stand angular width (~37 deg) instead of filling the FOV.
+                corner[2][3] = 0.34;
+                // Slightly below eye level so you glance down at the score and up at the buddies.
+                corner[3][3] = -0.35;
                 let push = Push {
                     corner,
                     origin: [pos[0], pos[1], pos[2], beat_phase],
