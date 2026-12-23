@@ -126,6 +126,26 @@ fn pick_context<'a>(contexts: &'a [ContextInfo], wanted: Option<&str>) -> Option
     .max_by_key(|c| c.last_activity_at.unwrap_or(0))
 }
 
+fn extract_fenced_abc(text: &str) -> Option<String> {
+    let mut rest = text;
+    let mut latest = None;
+    while let Some(idx) = rest.find("```") {
+        let after = &rest[idx + 3..];
+        let Some(nl) = after.find('\n') else { break };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body_start = &after[nl + 1..];
+        let Some(end) = body_start.find("```") else { break };
+        if lang == "abc" {
+            let body = body_start[..end].trim();
+            if body.contains("K:") && !body.is_empty() {
+                latest = Some(body.to_string());
+            }
+        }
+        rest = &body_start[end + 3..];
+    }
+    latest
+}
+
 async fn fetch_latest_abc(
     actor: &kaijutsu_client::ActorHandle,
     ctx_id: ContextId,
@@ -134,11 +154,18 @@ async fn fetch_latest_abc(
         .get_blocks_query(ctx_id, BlockQuery::All)
         .await
         .ok()?;
+    // Prefer dedicated ContentType::Abc blocks, then fall back to fenced ```abc in text/markdown.
     blocks
-        .into_iter()
+        .iter()
         .rev()
-        .find(|b| !b.excluded && b.content_type == ContentType::Abc && !b.content.trim().is_empty())
-        .map(|b| b.content)
+        .filter(|b| !b.excluded && !b.content.trim().is_empty())
+        .find_map(|b| {
+            if b.content_type == ContentType::Abc {
+                Some(b.content.clone())
+            } else {
+                extract_fenced_abc(&b.content)
+            }
+        })
 }
 
 async fn run_bridge(
@@ -332,6 +359,14 @@ async fn run_bridge(
                                 )));
                             }
                         }
+                    } else if let Some(abc) = fetch_latest_abc(&actor, target_ctx).await
+                        && last_abc.as_deref() != Some(abc.as_str())
+                    {
+                        last_abc = Some(abc.clone());
+                        let _ = tx.send(LiveEvent::ScoreAbc {
+                            track_id: label,
+                            abc,
+                        });
                     }
                 } else if !logged_labels && !contexts.is_empty() {
                     logged_labels = true;
@@ -348,5 +383,19 @@ async fn run_bridge(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_fenced_abc_picks_latest_valid_block() {
+        let md = "intro\n```rust\nfn main() {}\n```\n```abc\nX:1\nT:First\nK:C\nCDEF|\n```\n```abc\nX:2\nT:Lantern Arc\nK:D\nDEFG|\n```\n";
+        let got = extract_fenced_abc(md).expect("should extract fenced abc");
+        assert!(got.contains("T:Lantern Arc"));
+        assert!(!got.contains("T:First"));
+        assert!(extract_fenced_abc("```abc\nno key here\n```").is_none());
     }
 }
