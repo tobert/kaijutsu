@@ -22,6 +22,7 @@ pub enum XrAction {
     ReactGood,
     ReactNeutral,
     ReactBad,
+    ToggleRecord,
     Quit,
 }
 
@@ -38,6 +39,7 @@ pub enum PadButton {
     DPadRight,
     DPadUp,
     DPadDown,
+    Select,
     Start,
 }
 
@@ -54,6 +56,7 @@ pub fn map_gamepad_button(button: PadButton) -> Option<XrAction> {
         PadButton::DPadRight => Some(XrAction::NextBar),
         PadButton::DPadUp => Some(XrAction::PushCloser),
         PadButton::DPadDown => Some(XrAction::PushFarther),
+        PadButton::Select => Some(XrAction::ToggleRecord),
         PadButton::Start => Some(XrAction::Quit),
     }
 }
@@ -101,9 +104,10 @@ pub fn parse_control_line(raw: &str) -> Result<Option<XrAction>, String> {
         ["react", "good"] | ["1"] => Ok(Some(XrAction::ReactGood)),
         ["react", "neutral"] | ["2"] => Ok(Some(XrAction::ReactNeutral)),
         ["react", "bad"] | ["3"] => Ok(Some(XrAction::ReactBad)),
+        ["rec"] | ["record"] => Ok(Some(XrAction::ToggleRecord)),
         ["quit"] | ["q"] => Ok(Some(XrAction::Quit)),
         _ => Err(format!(
-            "unknown control line '{line}' (try: recenter, recenter gaze, calm, resume, mic, prev, next, part prev|next, dist 1..9, bpm 30..300, react good|neutral|bad, quit)"
+            "unknown control line '{line}' (try: recenter, recenter gaze, calm, resume, mic, prev, next, part prev|next, dist 1..9, bpm 30..300, react good|neutral|bad, rec, quit)"
         )),
     }
 }

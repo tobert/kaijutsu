@@ -59,6 +59,9 @@ enum Command {
         /// Optional live context label or ID prefix to watch (e.g. astra or banto).
         #[arg(long)]
         context: Option<String>,
+        /// Directory where on-demand timestamped `.y4m` clips are saved (toggle with `rec` / gamepad Select).
+        #[arg(long, default_value = "kaijutsu-xr-captures")]
+        record_dir: PathBuf,
         #[cfg(feature = "openxr")]
         #[command(flatten)]
         key: kaijutsu_client::KeyArgs,
@@ -89,6 +92,7 @@ fn main() -> Result<()> {
             user,
             track,
             context,
+            record_dir,
             #[cfg(feature = "openxr")]
             key,
         } => {
@@ -126,12 +130,13 @@ fn main() -> Result<()> {
                     bpm,
                     initial_dist: dist,
                     voice_backend: VoiceBackend::Lfm3Omni,
+                    record_dir,
                     live,
                 })?;
             }
             #[cfg(not(feature = "openxr"))]
             {
-                let _ = (source, voice, bpm, dist, connect, user, track, context);
+                let _ = (source, voice, bpm, dist, connect, user, track, context, record_dir);
                 anyhow::bail!(
                     "kaijutsu-xr was built without the `openxr` feature; rebuild with `cargo build -p kaijutsu-xr --features openxr`"
                 );

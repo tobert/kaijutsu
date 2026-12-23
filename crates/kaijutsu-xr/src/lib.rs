@@ -11,6 +11,7 @@ pub mod distance;
 pub mod gate;
 pub mod input;
 pub mod pose;
+pub mod record;
 pub mod score_panel;
 pub mod term_slot;
 pub mod voice;

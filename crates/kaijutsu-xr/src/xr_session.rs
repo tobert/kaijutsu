@@ -25,6 +25,7 @@ use crate::gate::{AgentGate, CALM_SECS_DEFAULT};
 use crate::input::{PadButton, XrAction, map_gamepad_button, parse_control_line};
 use crate::live::{self, LiveConfig, LiveEvent};
 use crate::pose::{Quat, corner_rays, recenter_gaze, recenter_yaw};
+use crate::record::{DEFAULT_RECORD_FPS, DEFAULT_RECORD_HEIGHT, DEFAULT_RECORD_WIDTH, Y4mRecorder};
 use crate::score_panel::ScorePanel;
 use crate::voice::{VoiceBackend, XrVoice};
 
@@ -98,6 +99,7 @@ fn map_gilrs_button(button: Button) -> Option<PadButton> {
         Button::DPadRight => Some(PadButton::DPadRight),
         Button::DPadUp => Some(PadButton::DPadUp),
         Button::DPadDown => Some(PadButton::DPadDown),
+        Button::Select => Some(PadButton::Select),
         Button::Start => Some(PadButton::Start),
         _ => None,
     }
@@ -467,6 +469,179 @@ fn spawn_raster_worker(
     (req_tx, res_rx)
 }
 
+/// Offscreen 16:9 mono render target + host-visible readback buffer for `.y4m` clips.
+struct CaptureTarget {
+    image: vk::Image,
+    image_mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    staging_buf: vk::Buffer,
+    staging_mem: vk::DeviceMemory,
+    staging_ptr: *mut u8,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    is_bgra: bool,
+    pending: bool,
+}
+
+impl CaptureTarget {
+    unsafe fn new(
+        vk_instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device: &ash::Device,
+        color_format: vk::Format,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let mem_props = unsafe { vk_instance.get_physical_device_memory_properties(phys) };
+        let find_mem = |bits: u32, flags: vk::MemoryPropertyFlags| -> Result<u32> {
+            (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    (bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+                .context("no suitable Vulkan memory type for capture target")
+        };
+        let image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(color_format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let img_req = unsafe { device.get_image_memory_requirements(image) };
+        let img_mem_ty = find_mem(img_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let image_mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(img_req.size)
+                    .memory_type_index(img_mem_ty),
+                None,
+            )?
+        };
+        unsafe { device.bind_image_memory(image, image_mem, 0)? };
+        let view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(color_format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )?
+        };
+
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let staging_buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(byte_len as vk::DeviceSize)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let buf_req = unsafe { device.get_buffer_memory_requirements(staging_buf) };
+        let buf_mem_ty = find_mem(
+            buf_req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let staging_mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(buf_req.size)
+                    .memory_type_index(buf_mem_ty),
+                None,
+            )?
+        };
+        let staging_ptr = unsafe {
+            device.bind_buffer_memory(staging_buf, staging_mem, 0)?;
+            device.map_memory(
+                staging_mem,
+                0,
+                byte_len as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )? as *mut u8
+        };
+
+        Ok(Self {
+            image,
+            image_mem,
+            view,
+            staging_buf,
+            staging_mem,
+            staging_ptr,
+            width,
+            height,
+            byte_len,
+            is_bgra: color_format == vk::Format::B8G8R8A8_SRGB,
+            pending: false,
+        })
+    }
+
+    unsafe fn read_rgba(&mut self) -> Vec<u8> {
+        let mut frame = vec![0u8; self.byte_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.staging_ptr, frame.as_mut_ptr(), self.byte_len);
+        }
+        if self.is_bgra {
+            for px in frame.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        self.pending = false;
+        frame
+    }
+
+    unsafe fn destroy(self, device: &ash::Device) {
+        unsafe {
+            device.unmap_memory(self.staging_mem);
+            device.destroy_buffer(self.staging_buf, None);
+            device.free_memory(self.staging_mem, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.image_mem, None);
+        }
+    }
+}
+
+fn nlerp_quat(a: Quat, b: Quat, t: f32) -> Quat {
+    let a = a.to_array();
+    let mut b = b.to_array();
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        for v in &mut b {
+            *v = -*v;
+        }
+    }
+    let x = a[0] + (b[0] - a[0]) * t;
+    let y = a[1] + (b[1] - a[1]) * t;
+    let z = a[2] + (b[2] - a[2]) * t;
+    let w = a[3] + (b[3] - a[3]) * t;
+    let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-6);
+    Quat::from_xyzw(x / len, y / len, z / len, w / len)
+}
+
 /// Options passed into the live OpenXR session.
 pub struct RunOptions {
     pub abc_source: String,
@@ -474,6 +649,7 @@ pub struct RunOptions {
     pub bpm: f64,
     pub initial_dist: u8,
     pub voice_backend: VoiceBackend,
+    pub record_dir: std::path::PathBuf,
     pub live: Option<LiveConfig>,
 }
 
@@ -590,6 +766,12 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let mut did_startup_recenter = false;
     let mut last_head = Quat::IDENTITY;
     let mut last_head_pos = [0.0f32; 3];
+    let mut recorder: Option<Y4mRecorder> = None;
+    let mut capture_target: Option<CaptureTarget> = None;
+    let mut smooth_cam_orient = Quat::IDENTITY;
+    let mut last_capture_at: Option<Instant> = None;
+    let record_interval = std::time::Duration::from_secs_f64(1.0 / f64::from(DEFAULT_RECORD_FPS));
+    let record_dir = opts.record_dir;
     let epoch = Instant::now();
     let mut last_frame = epoch;
 
@@ -1133,6 +1315,57 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         let b = (local_beat.position(frame_now) + beat_offset).rem_euclid(total);
                         eprintln!("react :( at {:?}", active_panel.layout.bar_at(b));
                     }
+                    XrAction::ToggleRecord => {
+                        if let Some(rec) = recorder.take() {
+                            let summary = rec.stop();
+                            let mp4 = summary.path.with_extension("mp4");
+                            eprintln!(
+                                "record: stopped {} ({} frames, {} dropped)\n  encode: ffmpeg -i {} -c:v libx264 -crf 18 -pix_fmt yuv420p {}",
+                                summary.path.display(),
+                                summary.frames,
+                                summary.dropped,
+                                summary.path.display(),
+                                mp4.display()
+                            );
+                            if let Some(cap) = capture_target.as_mut() {
+                                cap.pending = false;
+                            }
+                            last_capture_at = None;
+                        } else {
+                            if capture_target.is_none() {
+                                match CaptureTarget::new(
+                                    &vk_instance,
+                                    phys,
+                                    &device,
+                                    color_format,
+                                    DEFAULT_RECORD_WIDTH,
+                                    DEFAULT_RECORD_HEIGHT,
+                                ) {
+                                    Ok(ct) => capture_target = Some(ct),
+                                    Err(e) => eprintln!("record: failed to allocate offscreen target: {e:#}"),
+                                }
+                            }
+                            if capture_target.is_some() {
+                                match Y4mRecorder::start(
+                                    &record_dir,
+                                    DEFAULT_RECORD_WIDTH,
+                                    DEFAULT_RECORD_HEIGHT,
+                                    DEFAULT_RECORD_FPS,
+                                ) {
+                                    Ok(rec) => {
+                                        eprintln!(
+                                            "record: started {} ({DEFAULT_RECORD_WIDTH}x{DEFAULT_RECORD_HEIGHT} @ {DEFAULT_RECORD_FPS} fps)",
+                                            rec.path().display()
+                                        );
+                                        smooth_cam_orient = recenter.mul(last_head);
+                                        last_capture_at = None;
+                                        recorder = Some(rec);
+                                    }
+                                    Err(e) => eprintln!("record: failed to start in {}: {e}", record_dir.display()),
+                                }
+                            }
+                        }
+                    }
                     XrAction::Quit => {
                         if session_running {
                             if let Err(e) = session.request_exit() {
@@ -1247,6 +1480,12 @@ pub fn run(opts: RunOptions) -> Result<()> {
             let mic_f = if voice.is_mic_open() { 1.0 } else { 0.0 };
 
             device.wait_for_fences(&[fence], true, u64::MAX)?;
+            if let (Some(rec), Some(cap)) = (recorder.as_mut(), capture_target.as_mut())
+                && cap.pending
+            {
+                let rgba = cap.read_rgba();
+                rec.try_submit(rgba);
+            }
             device.reset_fences(&[fence])?;
             device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
             device.begin_command_buffer(
@@ -1366,6 +1605,150 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 device.cmd_end_rendering(cmd);
             }
 
+            let want_capture = recorder.is_some()
+                && capture_target.is_some()
+                && last_capture_at.is_none_or(|t| frame_now.duration_since(t) >= record_interval);
+            if want_capture
+                && let Some(cap) = capture_target.as_mut()
+            {
+                last_capture_at = Some(frame_now);
+                let cyclops_orient = recenter.mul(last_head);
+                smooth_cam_orient = nlerp_quat(smooth_cam_orient, cyclops_orient, 0.14);
+                let cyclops_pos = recenter.rotate([
+                    last_head_pos[0] - recenter_pos[0],
+                    last_head_pos[1] - recenter_pos[1],
+                    last_head_pos[2] - recenter_pos[2],
+                ]);
+                let half_v = 38.0_f32.to_radians();
+                let aspect_16_9 = cap.width as f32 / cap.height as f32;
+                let half_h = (half_v.tan() * aspect_16_9).atan();
+                let mut corner = corner_rays(smooth_cam_orient, -half_h, half_h, half_v, -half_v);
+                corner[0][3] = score_tex.aspect;
+                corner[1][3] = encode_react(react_kind, react_flash);
+                corner[2][3] = 0.34;
+                corner[3][3] = -0.35;
+                let push = Push {
+                    corner,
+                    origin: [cyclops_pos[0], cyclops_pos[1], cyclops_pos[2], beat_phase],
+                    state: [now as f32, dist_m, calm_f, mic_f],
+                    head: smooth_cam_orient.to_array(),
+                    cursor: cursor_vec,
+                };
+                let to_color = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .image(cap.image)
+                    .subresource_range(subresource)];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_color,
+                );
+                let extent = vk::Extent2D {
+                    width: cap.width,
+                    height: cap.height,
+                };
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(cap.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                    })];
+                device.cmd_begin_rendering(
+                    cmd,
+                    &vk::RenderingInfo::default()
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent,
+                        })
+                        .layer_count(1)
+                        .color_attachments(&att),
+                );
+                device.cmd_set_viewport(
+                    cmd,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: extent.width as f32,
+                        height: extent.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                device.cmd_set_scissor(
+                    cmd,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    }],
+                );
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[desc_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    push_bytes(&push),
+                );
+                device.cmd_draw(cmd, 3, 1, 0, 0);
+                device.cmd_end_rendering(cmd);
+
+                let to_src = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .image(cap.image)
+                    .subresource_range(subresource)];
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_src,
+                );
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: cap.width,
+                        height: cap.height,
+                        depth: 1,
+                    })];
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    cap.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    cap.staging_buf,
+                    &copy,
+                );
+                cap.pending = true;
+            }
+
             device.end_command_buffer(cmd)?;
             device.queue_submit(
                 queue,
@@ -1405,6 +1788,21 @@ pub fn run(opts: RunOptions) -> Result<()> {
 
         // Wait for all GPU work before releasing Vulkan resources or OpenXR handles.
         let _ = device.device_wait_idle();
+        if let Some(rec) = recorder.take() {
+            let summary = rec.stop();
+            let mp4 = summary.path.with_extension("mp4");
+            eprintln!(
+                "record: stopped {} ({} frames, {} dropped)\n  encode: ffmpeg -i {} -c:v libx264 -crf 18 -pix_fmt yuv420p {}",
+                summary.path.display(),
+                summary.frames,
+                summary.dropped,
+                summary.path.display(),
+                mp4.display()
+            );
+        }
+        if let Some(cap) = capture_target.take() {
+            cap.destroy(&device);
+        }
         score_tex.destroy(&device);
         device.unmap_memory(roster_mem);
         device.destroy_buffer(roster_buf, None);
