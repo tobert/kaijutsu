@@ -2,6 +2,9 @@
 //! virtual MCP servers (`block_tools/`, `file_tools/`). They take the same
 //! `mcp::CallContext` the broker passes to every tool call.
 
+mod provider;
+pub use provider::{Binding, Probe, Registry};
+
 /// Result of an engine call. Mirrors the shape the virtual-server adapter
 /// needs to translate into a `KernelToolResult`.
 #[derive(Debug, Clone)]

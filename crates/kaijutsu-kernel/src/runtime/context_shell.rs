@@ -148,6 +148,12 @@ impl EmbeddedKaish {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
         } = identity;
+        let bound_rc = if matches!(&policy, ShellPolicy::Rc(_)) {
+            dispatcher.kernel_db().lock().execution_binding(context_id)?.is_some()
+        } else {
+            dispatcher.kernel_db().lock().require_local_execution(context_id)?;
+            false
+        };
         let approved = match &policy {
             ShellPolicy::Approved(planned) => Some(planned.clone()),
             _ => None,
@@ -172,7 +178,18 @@ impl EmbeddedKaish {
         // Loaded before `configure_tools` so the closure can move the
         // context's egress rows straight into `curl_tool`. The shell reads
         // them once, when it is built.
-        let inputs = ContextShellInputs::load(dispatcher.kernel(), context_id, read_only, cwd.clone()).await?;
+        // Trusted lifecycle scripts still see the kernel VFS. Start them in
+        // the rc tree without importing a workspace directory or exports.
+        let inputs = if bound_rc {
+            ContextShellInputs {
+                cwd: Some(kaijutsu_types::paths::RC_ROOT.into()), exports: Vec::new(),
+                external_exec: super::embedded_kaish::ExternalExec::Deny,
+                egress_hosts: dispatcher.kernel_db().lock().list_context_egress(context_id)?,
+                preview: super::embedded_kaish::PreviewLimit::DEFAULT,
+            }
+        } else {
+            ContextShellInputs::load(dispatcher.kernel(), context_id, read_only, cwd.clone()).await?
+        };
         let output = if model_facing { OutputProfile::Agent(inputs.preview) } else { OutputProfile::Internal };
         let egress_hosts = inputs.egress_hosts.clone();
         let configure_tools =
@@ -248,11 +265,17 @@ impl EmbeddedKaish {
             )?
         };
 
+        if bound_rc {
+            kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
+        }
         kaish.export_env_vars(&inputs.exports).await?;
         // Validate the initial directory without changing its scope after seeding.
         if let Some(path) = &inputs.cwd
             && !kaish.try_set_cwd(path.clone()).await
         {
+                if bound_rc {
+                    anyhow::bail!("bound lifecycle requires the kernel rc directory '{}'; nothing was run", path.display());
+                }
                 kaijutsu_telemetry::record_cwd_restore_failed();
                 if matches!(cwd, ShellCwd::Captured(_)) {
                     anyhow::bail!("approved cwd '{}' no longer resolves to a directory; nothing was run", path.display());
@@ -1659,6 +1682,44 @@ mod tests {
         assert!(wrong.is_empty(), "every spelling must be refused:\n{}", wrong.join("\n"));
         assert!(!kernel_host.join("spelled.txt").exists());
         assert_eq!(std::fs::read_to_string(kernel_host.join("held.txt")).unwrap(), "held");
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kaishd_bound_rc_keeps_kernel_tools_without_workspace_state_or_host_exec() {
+        let (d, _, agent, _) = config_fixture().await;
+        let context = register_context(&d, None, None, agent);
+        grant_broad_binding(&d, context, true).await;
+        assert!(d.kernel().broker().binding_checked(&context).await.unwrap().allows(&crate::mcp::Capability::Exec));
+        {
+            let db = d.kernel_db().lock();
+            db.upsert_context_shell(&crate::kernel_db::ContextShellRow {
+                context_id: context, cwd: Some("/scratch".into()), updated_at: 0,
+            }).unwrap();
+            for key in ["HOME", "PATH", "PWD", "WORKSPACE_SECRET"] {
+                db.set_context_env(context, key, "/scratch").unwrap();
+            }
+            db.insert_execution_binding(context, &crate::execution::Binding {
+                provider: "key".into(), fingerprint: "key".into(), workspace: "project".into(), generation: "one".into(),
+            }).unwrap();
+        }
+        let shell = EmbeddedKaish::for_context(&d, "bound-rc", ShellIdentity {
+            requester: agent, performer: agent, reviewer: None, context, session: SessionId::new(),
+        }, ShellPolicy::Rc(RcAuthority::for_test()), ShellCwd::Context, None, Arc::new(NoopBlockSource)).await.unwrap();
+        assert_eq!(shell.cwd().await, std::path::Path::new(kaijutsu_types::paths::RC_ROOT));
+        for key in ["HOME", "PWD"] {
+            let value = shell.get_var(key).await.unwrap();
+            assert_eq!(kaish_kernel::interpreter::value_to_string(&value), kaijutsu_types::paths::RC_ROOT);
+        }
+        for key in ["PATH", "WORKSPACE_SECRET"] {
+            assert!(shell.get_var(key).await.is_none(), "{key}");
+        }
+        for command in ["kj help", "echo configured > /config/kernel/rc-test.txt"] {
+            let result = shell.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+            assert!(result.ok(), "{command}: {result:?}");
+        }
+        let result = shell.execute_with_options("/usr/bin/id", ExecuteOptions::default()).await.unwrap();
+        assert_eq!(result.code, 127, "{result:?}");
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 

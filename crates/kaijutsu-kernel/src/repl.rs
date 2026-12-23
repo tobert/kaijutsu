@@ -226,6 +226,7 @@ impl ReplSession {
     /// refusal's text, and the statement does not run.
     pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
+        kernel.kernel_db().lock().require_local_execution(self.running_context()).map_err(|e| e.to_string())?;
         let trimmed = code.trim();
         if !trimmed.is_empty() {
             let mut st = self.state.lock();
@@ -655,6 +656,7 @@ impl ReplManager {
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Arc<ReplSession>> {
         let _guard = self.create_lock.lock().await;
+        dispatcher.kernel_db().lock().require_local_execution(context_id)?;
         if let Some(existing) = self.for_context(context_id, principal) {
             existing.set_suspended_client(client_label);
             return Ok(existing);
@@ -698,6 +700,7 @@ impl ReplManager {
             anyhow::bail!("repl {repl_id} belongs to another principal");
         }
         let context_id = old.context_id();
+        dispatcher.kernel_db().lock().require_local_execution(context_id)?;
         self.sessions.lock().remove(&repl_id);
         self.by_context.lock().remove(&(context_id, principal));
         old.interrupt();

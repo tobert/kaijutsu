@@ -38,6 +38,7 @@ pub(super) fn kaish_quote(word: &str) -> String {
 pub async fn execute_kj(
     kernel: &Arc<Kernel>, identity: ShellIdentity, argv: &[String], quiet: bool,
 ) -> Result<Result<ExecutedKj, Refusal>, String> {
+    kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let (notices, mut reviews) = tokio::sync::mpsc::unbounded_channel();
     let (reply, completed) = tokio::sync::oneshot::channel();
     let owner = kernel.clone();

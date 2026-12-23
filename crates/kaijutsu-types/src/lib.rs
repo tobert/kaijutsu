@@ -53,7 +53,11 @@ pub mod editor;
 pub mod enums;
 pub mod error_block;
 pub mod ids;
+pub mod kaishd;
 pub mod kernel;
+
+/// Only provider keys may open this SSH subsystem.
+pub const SSH_KAISHD_SUBSYSTEM: &str = "kaijutsu-kaishd";
 pub mod paths;
 pub mod principal;
 pub mod refusal;

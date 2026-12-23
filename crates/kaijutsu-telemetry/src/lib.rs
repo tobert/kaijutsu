@@ -28,6 +28,7 @@ pub mod metrics;
 mod file_export;
 mod otel;
 
+pub use file_export::file_logger_provider;
 pub use metrics::{
     TokenCounts, record_beat_fired, record_beat_sync_published, record_clock_offset,
     record_cwd_restore_failed, record_dj_clock_transition, record_dj_cue_dropped,

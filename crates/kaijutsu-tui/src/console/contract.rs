@@ -23,11 +23,12 @@ pub enum ConsolePhase {
     Stopped,
 }
 
-/// Per-key role per Lane A and C2 (`User | SpecializedMcp | Unknown`).
+/// Per-key role per Lane A and C2 (`User | SpecializedMcp | Kaishd | Unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyRole {
     User,
     SpecializedMcp,
+    Kaishd,
     #[default]
     Unknown,
 }
@@ -37,6 +38,7 @@ impl KeyRole {
         match self {
             Self::User => "User",
             Self::SpecializedMcp => "SpecializedMcp",
+            Self::Kaishd => "Kaishd",
             Self::Unknown => "Unknown",
         }
     }

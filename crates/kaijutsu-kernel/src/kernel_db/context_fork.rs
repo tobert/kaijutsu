@@ -24,6 +24,7 @@ impl KernelDb {
         source: ContextId,
         cwd: Option<&str>,
     ) -> KernelDbResult<()> {
+        self.require_local_execution(source)?;
         let env = self.get_context_env(source)?;
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the

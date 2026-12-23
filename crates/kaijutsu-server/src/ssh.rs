@@ -27,7 +27,8 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use kaijutsu_kernel::KernelMode;
 use kaijutsu_types::{PrincipalId, SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM};
 
-use crate::auth_db::AuthDb;
+use crate::auth_db::{AuthDb, KeyRole};
+use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
 use crate::kaijutsu_capnp;
 use crate::rpc::{ConnectionState, ServerRegistry, WorldImpl};
 
@@ -728,7 +729,7 @@ impl server::Server for Server {
 struct ConnectionHandler {
     auth_db: Arc<Mutex<AuthDb>>,
     peer_addr: Option<SocketAddr>,
-    identity: Option<PrincipalId>,
+    identity: Option<(PrincipalId, KeyRole)>,
     /// Fingerprint of the key that authenticated this connection, kept so the
     /// RPC layer can re-read the key's role at the time of a call.
     key_fingerprint: Option<String>,
@@ -1064,6 +1065,15 @@ impl<S: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ActivityStr
     }
 }
 
+fn admits_subsystem(role: KeyRole, name: &str) -> bool {
+    match role {
+        KeyRole::Kaishd => name == SSH_KAISHD_SUBSYSTEM,
+        KeyRole::User | KeyRole::SpecializedMcp | KeyRole::Unknown => {
+            matches!(name, SSH_RPC_SUBSYSTEM | SSH_SFTP_SUBSYSTEM | SSH_SHARE_SUBSYSTEM)
+        }
+    }
+}
+
 impl server::Handler for ConnectionHandler {
     type Error = russh::Error;
 
@@ -1074,7 +1084,7 @@ impl server::Handler for ConnectionHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let principal = match &self.identity {
-            Some(id) => *id,
+            Some((id, _)) => *id,
             None => {
                 log::warn!("Channel open without authentication");
                 reply
@@ -1128,6 +1138,18 @@ impl server::Handler for ConnectionHandler {
         Ok(())
     }
 
+    async fn exec_request(&mut self, channel: ChannelId, _data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        self.pending_channels.remove(&channel);
+        session.channel_failure(channel)?;
+        session.close(channel)
+    }
+
+    async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        self.pending_channels.remove(&channel);
+        session.channel_failure(channel)?;
+        session.close(channel)
+    }
+
     async fn subsystem_request(
         &mut self,
         channel: ChannelId,
@@ -1136,19 +1158,17 @@ impl server::Handler for ConnectionHandler {
     ) -> Result<(), Self::Error> {
         // Every exit path must ack with channel_success or channel_failure:
         // the client requests with want_reply, so a silent return hangs it.
-        let principal = match &self.identity {
-            Some(id) => *id,
-            None => {
+        let (principal, role, fingerprint) = match (self.identity, self.key_fingerprint.clone()) {
+            (Some((id, role)), Some(fp)) if admits_subsystem(role, name) => (id, role, fp),
+            _ => {
                 log::warn!(
-                    "Subsystem request {:?} on unauthenticated channel {}",
+                    "Subsystem request {:?} not permitted on channel {}",
                     name,
                     channel,
                 );
-                // Unreachable in practice (auth precedes channel_open_session),
-                // but drop any stashed channel so this path can't leak one.
                 self.pending_channels.remove(&channel);
                 session.channel_failure(channel)?;
-                return Ok(());
+                return session.close(channel);
             }
         };
 
@@ -1166,7 +1186,25 @@ impl server::Handler for ConnectionHandler {
             }
         };
 
+        // A revoked or reclassified key must reconnect before opening new services.
+        let db = self.auth_db.clone();
+        let fp = fingerprint.clone();
+        let binding = tokio::task::spawn_blocking(move || db.lock().role_for(&fp)).await;
+        if !matches!(binding, Ok(Ok(Some(current))) if current == (principal, role)) {
+            log::warn!("Refusing subsystem {name}: could not confirm binding for {fingerprint}");
+            session.channel_failure(channel)?;
+            return session.close(channel);
+        }
+
         match name {
+            SSH_KAISHD_SUBSYSTEM => {
+                tokio::spawn(crate::kaishd::run_session(
+                    chan.into_stream(), fingerprint, self.registry.kernel.kernel.clone(),
+                    self.auth_db.clone(), principal,
+                ));
+                session.channel_success(channel)?;
+                Ok(())
+            }
             SSH_RPC_SUBSYSTEM => {
                 log::debug!(
                     "Binding channel {} to {} for {}",
@@ -1269,7 +1307,7 @@ impl server::Handler for ConnectionHandler {
         // Look up the key in the database (blocking I/O in spawn_blocking)
         let auth_result = tokio::task::spawn_blocking(move || {
             let db = db.lock();
-            db.authenticate(&fp)
+            db.authenticate_with_role(&fp)
         })
         .await
         .map_err(|e| {
@@ -1278,7 +1316,7 @@ impl server::Handler for ConnectionHandler {
         })?;
 
         match auth_result {
-            Ok(Some(principal_id)) => {
+            Ok(Some((principal_id, role))) => {
                 // Update last_used timestamp (fire and forget, non-blocking)
                 let db = self.auth_db.clone();
                 let fp = fingerprint.clone();
@@ -1295,7 +1333,7 @@ impl server::Handler for ConnectionHandler {
                     fingerprint
                 );
 
-                self.identity = Some(principal_id);
+                self.identity = Some((principal_id, role));
                 self.key_fingerprint = Some(fingerprint.clone());
 
                 Ok(Auth::Accept)
@@ -1339,6 +1377,18 @@ impl server::Handler for ConnectionHandler {
 mod tests {
     use super::*;
     use futures::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn kaishd_subsystem_is_exclusive_in_both_directions() {
+        for role in [KeyRole::User, KeyRole::SpecializedMcp, KeyRole::Unknown, KeyRole::Kaishd] {
+            assert_eq!(admits_subsystem(role, SSH_KAISHD_SUBSYSTEM), role == KeyRole::Kaishd);
+            for name in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM] {
+                assert_eq!(admits_subsystem(role, name), role != KeyRole::Kaishd, "{role:?}: {name}");
+            }
+            assert!(!admits_subsystem(role, "exec"));
+            assert!(!admits_subsystem(role, "kaijutsu-kaishd-extra"));
+        }
+    }
 
     #[test]
     fn accepted_sockets_disable_nagle() {

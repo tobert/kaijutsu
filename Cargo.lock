@@ -7002,6 +7002,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-kaishd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kaijutsu-client",
+ "kaijutsu-telemetry",
+ "kaijutsu-types",
+ "opentelemetry 0.33.1",
+ "russh",
+ "rustix 0.38.44",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kaijutsu-kernel"
 version = "0.1.0"
 dependencies = [

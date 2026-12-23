@@ -156,6 +156,7 @@ impl KjBuiltin {
         let current = self.current_context_id();
         let (mut persisted_cwd, env_vars) = {
             let db = self.dispatcher.kernel_db().lock();
+            db.require_local_execution(context_id).map_err(|e| e.to_string())?;
             let cwd = super::shell_state::read_context_cwd(&db, context_id)?;
             let vars = db.get_context_env(context_id)
                 .map_err(|error| format!("read context exports for {context_id}: {error}"))?;

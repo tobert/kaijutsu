@@ -511,6 +511,7 @@ impl KjDispatcher {
     /// a child never starts in a missing directory, where its fork rc would
     /// not run.
     async fn fork_cwd(&self, caller: &KjCaller, source: ContextId, pwd: Option<&str>) -> Result<Option<String>, String> {
+        self.kernel_db().lock().require_local_execution(source).map_err(|e| e.to_string())?;
         let identity = crate::runtime::context_shell::ShellIdentity {
             requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
             context: source, session: caller.inv.session_id,

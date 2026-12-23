@@ -101,6 +101,7 @@ struct PathArgs {
 enum KeyRoleArg {
     User,
     SpecializedMcp,
+    Kaishd,
     Unknown,
 }
 
@@ -109,6 +110,7 @@ impl From<KeyRoleArg> for kaijutsu_server::auth_db::KeyRole {
         match arg {
             KeyRoleArg::User => Self::User,
             KeyRoleArg::SpecializedMcp => Self::SpecializedMcp,
+            KeyRoleArg::Kaishd => Self::Kaishd,
             KeyRoleArg::Unknown => Self::Unknown,
         }
     }
@@ -143,8 +145,8 @@ enum Command {
     /// Bind a public key to an existing character. Never mints one — its
     /// principal id must already exist (`kj character create <name>`).
     ///
-    /// Every key has the full SSH and RPC authority of the character it is
-    /// bound to; the role adds only console assist approval. Binding to a
+    /// A `kaishd` key can open only the execution provider subsystem. Other
+    /// keys have their character's full SSH and RPC authority. Binding to a
     /// root character (a person) therefore needs an explicit `--role`.
     /// `--role user` also needs `--fingerprint` equal to the key's own
     /// fingerprint, which `ssh-keygen -lf <file>` prints. Nothing is changed
@@ -164,7 +166,8 @@ enum Command {
         rebind: bool,
         /// What the key is for: `user` (a person's own key; may approve
         /// console assist proposals), `specialized-mcp` (a key handed to one
-        /// bridge or tool; approves nothing) or `unknown` (unclassified;
+        /// bridge or tool; approves nothing), `kaishd` (execution provider
+        /// only) or `unknown` (unclassified;
         /// approves nothing). Required when `--as` names a root character.
         #[arg(long, value_enum)]
         role: Option<KeyRoleArg>,
@@ -178,7 +181,7 @@ enum Command {
     /// kj verb or RPC changes a role, so a session cannot promote its own key.
     ///
     /// Setting `user` also needs `--as <name>`, the character the key is bound
-    /// to; a different name changes nothing. Setting `specialized-mcp` or
+    /// to; a different name changes nothing. Setting `specialized-mcp`, `kaishd` or
     /// `unknown` needs no `--as`.
     ///
     /// Example: `kaijutsu-server set-key-role 'SHA256:...' user --as '<root-name>'`
@@ -202,7 +205,7 @@ enum Command {
     /// `--as` names the agent's character, which must be the one the key is
     /// bound to and not a root; `--owner` names the person, a live root
     /// character. Both are checked against the key before anything is written.
-    /// A `user` key is refused, and so is a key that is already enrolled:
+    /// A `user` or `kaishd` key is refused, and so is an already enrolled key:
     /// revoke it first. To rotate, enroll the new key and revoke the old one.
     ///
     /// Example: `kaijutsu-server enroll-agent-key 'SHA256:...' --as '<agent-name>' --owner '<root-name>'`
@@ -238,8 +241,7 @@ enum Command {
         fingerprint: String,
     },
     /// List every bound fingerprint with its character, role and effective
-    /// rights. Every key has its character's full SSH and RPC authority; the
-    /// rights column states what the role adds.
+    /// rights, including provider-only access for `kaishd` keys.
     ListKeys,
     /// List characters from kernel.db, read-only. Works with the service
     /// stopped — the lockout-recovery path.
@@ -1150,13 +1152,8 @@ fn cmd_add_key(
     }
 }
 
-/// What a key's binding and role grant, worded from the code that enforces
-/// them: any bound key signs in as its principal and has that character's
-/// SSH and RPC authority (`auth_db.rs`); the role only changes console assist
-/// approval, which `console_assist_wire::verified_user` allows for `user`
-/// alone and `gate_console` limits to the principal's own root console
-/// (`KernelDb::root_console`). No other code reads the role. `root` is `None`
-/// when the character is not in `kernel.db`.
+/// SSH gates provider access before RPC. Only a user key for a root
+/// character can approve console assist on that character's console.
 fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
     let binding = match root {
         Some(true) => format!(
@@ -1168,6 +1165,7 @@ fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
         None => format!("Rights: signs in as '{name}' with that principal's SSH and RPC authority; kernel.db has no such character."),
     };
     let role_note = match (role, root) {
+        (KeyRole::Kaishd, _) => return "Rights: role kaishd opens only kaijutsu-kaishd; no RPC, SFTP or shares.".into(),
         (KeyRole::User, Some(true)) => format!("Role user: may also approve console assist proposals on {name}'s root console."),
         (KeyRole::User, _) => format!(
             "Role user: console assist approval applies only to a root character's own console, so it adds nothing here."
@@ -1187,6 +1185,7 @@ fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
 /// `enrolled_to` names the person an enrolled agent key works for.
 fn rights_summary(root: Option<bool>, role: KeyRole, enrolled_to: Option<&str>) -> String {
     let base = match (root, role) {
+        (_, KeyRole::Kaishd) => return "execution provider only".into(),
         (Some(true), KeyRole::User) => "root; console assist",
         (Some(true), _) => "root; no assist",
         (Some(false), _) => "non-root; no assist",
@@ -1295,10 +1294,11 @@ fn check_enrollment(
 ) -> Result<(), String> {
     if character.root && role.is_none() {
         return Err(format!(
-            "'{}' is a root character: a key bound to it has that person's full SSH and RPC authority. \
+            "'{}' is a root character: a key other than kaishd has that person's full SSH and RPC authority. \
              Nothing was changed. Choose the key's role explicitly with --role:\n  \
              user             a person's own key; may approve console assist proposals on the root console\n  \
              specialized-mcp  a key handed to one bridge or tool; approves nothing\n  \
+             kaishd           execution provider only; no login or RPC\n  \
              unknown          unclassified; approves nothing, yet still a full key for this root character\n\
              The user role also needs --fingerprint, the key's own SHA256 fingerprint.",
             character.name
@@ -1507,7 +1507,7 @@ fn cmd_list_keys() -> ExitCode {
         );
     }
     println!(
-        "\nEvery key signs in as its character with that character's full SSH and RPC authority. \
+        "\nExcept for provider-only kaishd keys, each key has its character's full SSH and RPC authority. \
          RIGHTS names what the role adds: console assist approval, for role user on a root character, \
          and whether an agent key is enrolled to a person for its own seat."
     );
