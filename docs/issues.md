@@ -856,6 +856,8 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
 
 - **An effort change shifts cache breakpoints for another provider.** `ContentBlock::Effort` is a message of its own in hydration. A Claude context forked from a Responses context drops it in `lower_foreign_hosted`, so a breakpoint stored by message index lands one message early per change. The cost is a slightly shorter cached prefix.
+- **`llm.reasoning_removed` repeats on every request** while old reasoning stays in the history. The count is steady (13 and 28 on two live contexts after the first deploy). Log a change in the count, not each request.
+- **A note sent during a tool round sometimes starts an extra inference** (2026-12-23). `a_note_sent_during_a_tool_round_joins_the_next_request` (`runtime/llm_stream/lifetime_tests.rs`) fails about 4 to 8 times in 100 when 60 copies run at once, with the mock's script exhausted by a third call. It did so before the effort change too. Find out whether the turn asks again after it has already carried the note; on a live kernel that would be a wasted model call.
 - **Nothing raises one turn's effort from a typed prompt.** `kj drive --effort` does it; a keyword in a submitted prompt (Claude Code's `ultracode`) would mark the submitted block with the same request.
 
 ## Guardian evidence: what the first capture leaves open (2026-11-30)
