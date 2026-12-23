@@ -130,6 +130,7 @@ fn rasterize_score(
     let svg = panel.to_svg(SCORE_BG_HEX, None);
     let opts = resvg::usvg::Options {
         fontdb: Arc::clone(fontdb),
+        font_family: "Liberation Serif".to_string(),
         ..resvg::usvg::Options::default()
     };
     let tree = resvg::usvg::Tree::from_str(&svg, &opts)
@@ -657,6 +658,10 @@ pub struct RunOptions {
 pub fn run(opts: RunOptions) -> Result<()> {
     let mut fontdb_inner = resvg::usvg::fontdb::Database::new();
     fontdb_inner.load_system_fonts();
+    // Explicitly pin Latin generic families so resvg never falls back to a symbol/Greek face.
+    fontdb_inner.set_serif_family("Liberation Serif");
+    fontdb_inner.set_sans_serif_family("Liberation Sans");
+    fontdb_inner.set_monospace_family("Liberation Mono");
     let fontdb = Arc::new(fontdb_inner);
     let engrave_opts = score_options();
     let mut abc_source = opts.abc_source;

@@ -15,6 +15,7 @@ pub mod record;
 pub mod score_panel;
 pub mod term_slot;
 pub mod voice;
+pub mod xr_cmd;
 
 #[cfg(feature = "openxr")]
 pub mod live;

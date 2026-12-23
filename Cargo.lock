@@ -4699,6 +4699,7 @@ dependencies = [
  "openxr",
  "resvg",
  "serde",
+ "serde_json",
  "tiny-skia",
  "tokio",
  "vt100",

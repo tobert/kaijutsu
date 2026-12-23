@@ -30,6 +30,7 @@ clap.workspace = true
 kaijutsu-abc.workspace = true
 kaijutsu-client.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 vt100.workspace = true
 
 ash = { version = "0.38", optional = true }
