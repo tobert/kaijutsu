@@ -268,9 +268,9 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
 }
 
 /// Assistant turn → reasoning, message and `function_call` items in block
-/// order. Adjacent text blocks of one recorded `phase` share one message item,
-/// which carries it when `keep_phase`. Reasoning goes only when
-/// `keep_reasoning`.
+/// order. With `keep_phase`, a text block with a recorded `phase` is its own
+/// message item and carries it; other adjacent text blocks share one item.
+/// Reasoning goes only when `keep_reasoning`.
 fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool, keep_phase: bool) {
     let blocks = match &msg.content {
         MessageContent::Text(text) => {
@@ -298,7 +298,9 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                     ContentBlock::CitedText { citations, .. } if keep_phase => citations.block.get("phase").and_then(Value::as_str),
                     _ => None,
                 };
-                if recorded != phase {
+                // A message with a recorded phase is one the server sent
+                // whole; joining two would change the history it checks.
+                if recorded.is_some() || recorded != phase {
                     flush(&mut text, phase, out);
                     phase = recorded;
                 }
@@ -513,8 +515,8 @@ mod tests {
     }
 
     /// The `phase` the server put on a message goes back on that message,
-    /// with no setting needed; messages with different phases stay apart, and
-    /// `replay_phase = off` sends none.
+    /// with no setting needed. Each such message stays its own item, as the
+    /// server sent it, and `replay_phase = off` sends no phase.
     ///
     /// Falsified by a missing, moved or merged phase.
     #[test]
@@ -525,12 +527,12 @@ mod tests {
         };
         let reply = Message {
             role: Role::Assistant,
-            content: MessageContent::Blocks(vec![said("looking", "commentary"), said("found it", "final_answer")]),
+            content: MessageContent::Blocks(vec![said("looking", "commentary"), said("still looking", "commentary"), said("found it", "final_answer")]),
             turn_scoped: false,
         };
         let history = [Message::user("go"), reply];
         let v = body(BuildOpts::new("m", 1), &history);
-        assert_eq!(phases(&v), [Some("commentary".into()), Some("final_answer".into())], "{v}");
+        assert_eq!(phases(&v), [Some("commentary".into()), Some("commentary".into()), Some("final_answer".into())], "{v}");
         let off = body(BuildOpts::new("m", 1).with_replay_phase("off"), &history);
         assert!(!off.to_string().contains("\"phase\""), "{off}");
 

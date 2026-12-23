@@ -59,14 +59,19 @@ impl StateMachine {
         self
     }
 
+    /// Whether this is the first `value` of `what` this process has seen from
+    /// the backend and model, so a log line about it appears once.
+    fn first_sight(&self, what: &'static str, value: &str) -> bool {
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, &'static str, String)>>> =
+            std::sync::OnceLock::new();
+        let key = (self.origin.0.clone(), self.origin.1.clone(), what, value.to_string());
+        SEEN.get_or_init(Default::default).lock().expect("log dedupe mutex poisoned").insert(key)
+    }
+
     /// Log a `phase` the server put on a message, once per backend, model
     /// and value.
     fn note_server_phase(&self, phase: &str) {
-        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, String)>>> =
-            std::sync::OnceLock::new();
-        let key = (self.origin.0.clone(), self.origin.1.clone(), phase.to_string());
-        let fresh = SEEN.get_or_init(Default::default).lock().expect("phase dedupe mutex poisoned").insert(key);
-        if fresh {
+        if self.first_sight("phase", phase) {
             tracing::info!(
                 target: "llm.server_phase",
                 backend = %self.origin.0,
@@ -175,6 +180,17 @@ impl StateMachine {
                     model = %self.origin.1,
                     ?removed,
                     "the API removed reasoning from the request; the model may redo that work"
+                );
+            }
+            if let Some(context) = event.pointer("/response/reasoning/context").and_then(Value::as_str)
+                && self.first_sight("reasoning context", context)
+            {
+                tracing::info!(
+                    target: "llm.reasoning_context",
+                    backend = %self.origin.0,
+                    model = %self.origin.1,
+                    context,
+                    "the turns whose reasoning the model reads"
                 );
             }
         }
