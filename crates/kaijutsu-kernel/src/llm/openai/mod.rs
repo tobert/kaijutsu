@@ -778,7 +778,7 @@ mod tests {
             assert!(body.get("max_tokens").is_none());
             if kind == "openai-responses" {
                 assert_eq!(body["store"], false);
-                assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium"}));
+                assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium", "context": "all_turns"}));
                 assert_eq!(body["text"]["verbosity"], "medium");
                 assert_eq!(body["max_output_tokens"], 1024);
             } else {

@@ -3,8 +3,9 @@
 //!
 //! Sends `store: false`, `stream: true`, maps `system` messages to `developer`
 //! items (keeping them in the cached prefix rather than `instructions`), routes
-//! cache affinity via `session-id`/`prompt_cache_key`, and replays current-turn
-//! `encrypted_content` reasoning items behind [`REASONING_SIGNATURE_PREFIX`].
+//! cache affinity via `session-id`/`prompt_cache_key`, and replays
+//! `encrypted_content` reasoning items behind [`REASONING_SIGNATURE_PREFIX`]:
+//! every turn's for a model that [`reads_every_turn`], else the current turn's.
 
 use serde_json::{Value, json};
 
@@ -37,15 +38,30 @@ pub(in crate::llm::openai) fn api_request(opts: &BuildOpts, messages: &[Message]
     Ok(body)
 }
 
+/// Whether `model` takes `reasoning.context: "all_turns"`: GPT-5.6 and later,
+/// read from the `gpt-<major>[.<minor>]` name. A name that does not say, such
+/// as a gateway's own, is `false` and keeps the model's default.
+fn reads_every_turn(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-").and_then(|rest| rest.split('-').next()) else { return false };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), None) => major >= 6,
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 6),
+        _ => false,
+    }
+}
+
 fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
+    let every_turn = reads_every_turn(&opts.model);
     // A drift arrives as a user message even during a tool round.
-    let reasoning_start = opts.history_len.unwrap_or_else(|| {
-        messages.iter().rposition(opens_a_turn).unwrap_or(0) + 1
-    });
+    let reasoning_start = if every_turn { 0 } else {
+        opts.history_len.unwrap_or_else(|| messages.iter().rposition(opens_a_turn).unwrap_or(0) + 1)
+    };
+    let recorded_phases = opts.replay_phase.as_deref() != Some("off");
     let mut input = Vec::with_capacity(messages.len() + 1);
     if let Some(system) = &opts.system {
         input.push(text_message("developer", "input_text", system));
@@ -58,7 +74,7 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
                 if matches!(msg.content, MessageContent::Text(_)) {
                     plain.push(input.len());
                 }
-                translate_assistant(msg, &mut input, i >= reasoning_start)
+                translate_assistant(msg, &mut input, i >= reasoning_start, recorded_phases)
             }
             Role::System => input.push(text_message("developer", "input_text", &plain_text(&msg.content))),
         }
@@ -80,6 +96,9 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     match opts.reasoning_summary.as_deref().unwrap_or("auto") {
         "none" => {}
         summary => body["reasoning"]["summary"] = Value::String(summary.into()),
+    }
+    if every_turn {
+        body["reasoning"]["context"] = json!("all_turns");
     }
     if let Some(verbosity) = &opts.verbosity {
         body["text"] = json!({ "verbosity": verbosity });
@@ -121,7 +140,8 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     body
 }
 
-/// Set `phase` on assistant message items, derived from position. A turn is
+/// Set `phase` on assistant message items whose own the server did not record,
+/// derived from position. A turn is
 /// the items from one user message to the next. A message with a
 /// `function_call` after it in its turn is `commentary`. The last message of
 /// a turn that a later user message closed, with no `function_call` after
@@ -141,7 +161,7 @@ fn tag_phases(input: &mut [Value], plain: &[usize]) {
         let last_call = turn.iter().rposition(|item| item["type"] == "function_call");
         let last_message = turn.iter().enumerate().rposition(|(i, item)| tagged(i, item));
         for (i, item) in turn.iter_mut().enumerate() {
-            if !tagged(i, item) {
+            if !tagged(i, item) || item.get("phase").is_some() {
                 continue;
             }
             if last_call.is_some_and(|call| i < call) {
@@ -248,9 +268,10 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
 }
 
 /// Assistant turn → reasoning, message and `function_call` items in block
-/// order. Adjacent text blocks share one message item. Reasoning goes only
-/// when `keep_reasoning`.
-fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool) {
+/// order. Adjacent text blocks of one recorded `phase` share one message item,
+/// which carries it when `keep_phase`. Reasoning goes only when
+/// `keep_reasoning`.
+fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool, keep_phase: bool) {
     let blocks = match &msg.content {
         MessageContent::Text(text) => {
             out.push(text_message("assistant", "output_text", text));
@@ -259,14 +280,28 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
         MessageContent::Blocks(blocks) => blocks,
     };
     let mut text: Vec<Value> = Vec::new();
-    let flush = |text: &mut Vec<Value>, out: &mut Vec<Value>| {
+    let mut phase: Option<&str> = None;
+    let flush = |text: &mut Vec<Value>, phase: Option<&str>, out: &mut Vec<Value>| {
         if !text.is_empty() {
-            out.push(json!({ "type": "message", "role": "assistant", "content": std::mem::take(text) }));
+            let mut item = json!({ "type": "message", "role": "assistant", "content": std::mem::take(text) });
+            if let Some(phase) = phase {
+                item["phase"] = Value::String(phase.into());
+            }
+            out.push(item);
         }
     };
     for block in blocks {
         match block {
             ContentBlock::Text { text: t } | ContentBlock::CitedText { text: t, .. } => {
+                let recorded = match block {
+                    // Lowering left only this dialect's own record.
+                    ContentBlock::CitedText { citations, .. } if keep_phase => citations.block.get("phase").and_then(Value::as_str),
+                    _ => None,
+                };
+                if recorded != phase {
+                    flush(&mut text, phase, out);
+                    phase = recorded;
+                }
                 text.push(json!({ "type": "output_text", "text": t }))
             }
             ContentBlock::Reasoning { text: summary, signature } => {
@@ -277,7 +312,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 if !keep_reasoning {
                     continue;
                 }
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 let summary: Vec<Value> = if summary.is_empty() {
                     Vec::new()
                 } else {
@@ -286,7 +321,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 out.push(json!({ "type": "reasoning", "summary": summary, "encrypted_content": encrypted }));
             }
             ContentBlock::ToolUse { id, name, input, .. } => {
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 out.push(json!({
                     "type": "function_call",
                     "call_id": id,
@@ -298,13 +333,13 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
             // Lowering left only this dialect's own: the item is the call
             // and its answer, so it goes back once, as written.
             ContentBlock::HostedCall { raw, .. } => {
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 out.push(raw.block.clone());
             }
             ContentBlock::HostedResult { .. } => {}
         }
     }
-    flush(&mut text, out);
+    flush(&mut text, phase, out);
 }
 
 #[cfg(test)]
@@ -381,7 +416,7 @@ mod tests {
         assert_eq!(v["stream"], true);
         assert!(v.get("instructions").is_none(), "{v}");
         assert_eq!(v["input"][0], json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "be brief" }] }));
-        assert_eq!(v["reasoning"], json!({ "summary": "auto", "effort": "high" }));
+        assert_eq!(v["reasoning"], json!({ "summary": "auto", "effort": "high", "context": "all_turns" }));
         assert_eq!(v["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(v["input"][1], json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }));
         for refused in [
@@ -448,6 +483,65 @@ mod tests {
         let v = body(BuildOpts::new("m", 1), &history);
         let kept: Vec<&str> = v["input"].as_array().unwrap().iter().filter_map(|i| i["encrypted_content"].as_str()).collect();
         assert_eq!(kept, ["NEW"], "{v}");
+    }
+
+    /// A model that reads every turn's reasoning gets all of ours back and is
+    /// asked to use it. A model that does not, or whose name says nothing,
+    /// gets the current turn's and its own default.
+    ///
+    /// Falsified by an earlier turn's reasoning missing, or `all_turns` sent
+    /// to a model that refuses it.
+    #[test]
+    fn a_model_that_reads_every_turn_gets_all_its_reasoning() {
+        let thought = |enc: &str| Message {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Reasoning { text: String::new(), signature: Some(format!("{REASONING_SIGNATURE_PREFIX}{enc}")) },
+                ContentBlock::Text { text: "ok".into() },
+            ]),
+            turn_scoped: false,
+        };
+        let history = [Message::user("one"), thought("OLD"), Message::user("two"), thought("NEW")];
+        for (model, all) in [("gpt-6.3-astra", true), ("gpt-6-luna", true), ("gpt-5.6-sol", true), ("gpt-5.5", false), ("local-model", false)] {
+            let mut opts = BuildOpts::new(model, 1);
+            opts.history_len = Some(3);
+            let v = body(opts, &history);
+            let kept: Vec<&str> = v["input"].as_array().unwrap().iter().filter_map(|i| i["encrypted_content"].as_str()).collect();
+            assert_eq!(kept, if all { vec!["OLD", "NEW"] } else { vec!["NEW"] }, "{model}");
+            assert_eq!(v["reasoning"].get("context").and_then(Value::as_str), all.then_some("all_turns"), "{model}");
+        }
+    }
+
+    /// The `phase` the server put on a message goes back on that message,
+    /// with no setting needed; messages with different phases stay apart, and
+    /// `replay_phase = off` sends none.
+    ///
+    /// Falsified by a missing, moved or merged phase.
+    #[test]
+    fn a_recorded_phase_is_replayed_as_the_server_wrote_it() {
+        let said = |text: &str, phase: &str| ContentBlock::CitedText {
+            text: text.into(),
+            citations: crate::llm::ProviderRaw { dialect: crate::llm::RESPONSES_DIALECT.into(), block: json!({ "phase": phase, "annotations": [] }) },
+        };
+        let reply = Message {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![said("looking", "commentary"), said("found it", "final_answer")]),
+            turn_scoped: false,
+        };
+        let history = [Message::user("go"), reply];
+        let v = body(BuildOpts::new("m", 1), &history);
+        assert_eq!(phases(&v), [Some("commentary".into()), Some("final_answer".into())], "{v}");
+        let off = body(BuildOpts::new("m", 1).with_replay_phase("off"), &history);
+        assert!(!off.to_string().contains("\"phase\""), "{off}");
+
+        // Citations stored before the phase was kept are a bare array.
+        let old = ContentBlock::CitedText {
+            text: "cited".into(),
+            citations: crate::llm::ProviderRaw { dialect: crate::llm::RESPONSES_DIALECT.into(), block: json!([{ "type": "url_citation" }]) },
+        };
+        let old = Message { role: Role::Assistant, content: MessageContent::Blocks(vec![old]), turn_scoped: false };
+        let v = body(BuildOpts::new("m", 1), &[Message::user("go"), old]);
+        assert_eq!(v["input"][1], json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "cited" }] }));
     }
 
     /// Tools are function tools; a request without tools names none.

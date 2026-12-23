@@ -272,8 +272,10 @@ pub enum ContentBlock {
         is_error: bool,
         raw: ProviderRaw,
     },
-    /// Reply text carrying the provider's citations (`citations.block` is
-    /// the citation list). Other dialects read it as plain text.
+    /// Reply text carrying the provider's record of it. `citations.block` is
+    /// the citation list, or for the Responses API an object with
+    /// `annotations` and the message's `phase`. Other dialects read it as
+    /// plain text.
     CitedText {
         text: String,
         citations: ProviderRaw,

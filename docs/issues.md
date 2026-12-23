@@ -834,9 +834,8 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
     - A `previous_response_not_found` after the first event fails the response instead of resending.
     - `refused` (set by a 404, 405 or 426 upgrade answer) lasts until the registry is rebuilt.
     - A failed platform-verifier load is cached for the process.
-    - A continued request leaves earlier turns' reasoning in the server's context, while a full resend drops it (`build.rs`, `opens_a_turn`); the model can see different context depending on the transport.
+    - For a model without `reasoning.context: "all_turns"` (before GPT-5.6, or a name that gives no version), a continued request leaves earlier turns' reasoning in the server's context while a full resend drops it (`build.rs`, `reads_every_turn`).
     - Cancel closes the connection rather than sending `response.interrupt`, so the next request opens a new connection and sends in full.
-    - Idle connections close at the next request of the same backend, not on a timer.
     - Two requests in flight for one context each take a connection; the one that finishes last is kept.
   - **`x-codex-turn-state` and client metadata.** Codex echoes this response header on later requests in a turn, likely for routing, and sends installation, window, and turn metadata. We ignore the header and send no such metadata; ours would carry kaijutsu's own names.
 - **Characters for GPT models.** One character per GPT model we use (sol, astra, terra), each with its own rc directory built from what OpenAI ships for that model: the plan's model list carries each model's Codex `base_instructions` and defaults (saved in `~/src/research/gpt-base-instructions/`; Codex itself is at `~/src/research/codex`). Translate them into kaijutsu's prompt style rather than copy them, and keep only what the Responses API on the plan route accepts. Sol is drafting its own on branch `sol-characters`. The model metadata's request defaults are listed under "Request knobs" and "Tool delivery" below.

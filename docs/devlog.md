@@ -1296,3 +1296,16 @@ The layout now knows when each spot on the page sounds (`lay_out`). It is the
 common ground for a cursor, for tapping a bar, and for tying a reaction to the
 music. `frames.md` designs how a person's settings and reactions reach a model
 with the score, as reference and delta frames.
+
+## Responses continuity (December 23)
+
+Three days of logs showed that a Responses WebSocket left idle for more than
+about 90 seconds was usually gone at the next request. The request was then
+sent in full, and the full body left out reasoning from earlier turns, so a
+model lost its earlier thinking after a pause. A task now holds each idle
+connection, answers its pings and closes it on time.
+
+The full body also stopped losing context. GPT-5.6 and later get every turn's
+reasoning back with `reasoning.context: "all_turns"`. Each message keeps the
+`phase` the server gave it, without `replay_phase`. When the API removes
+reasoning from a request, `llm.reasoning_removed` logs the reason.

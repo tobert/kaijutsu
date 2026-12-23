@@ -98,9 +98,9 @@ pub struct CharacterModelRow {
     /// Reasoning summary the ChatGPT plan route asks for: `none`, `auto`,
     /// `concise` or `detailed`. `None` asks for `auto`.
     pub reasoning_summary: Option<String>,
-    /// Whether the ChatGPT plan route replays a `phase` on assistant
-    /// messages, derived from their position in the turn: `on` or `off`.
-    /// `None` is `off`.
+    /// How the Responses API replays a `phase` on assistant messages. `None`
+    /// sends the ones the server recorded, `on` also derives one from position
+    /// where it recorded none, `off` sends none.
     pub replay_phase: Option<String>,
 }
 

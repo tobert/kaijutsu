@@ -153,10 +153,11 @@ pub(super) enum CharacterModelCommand {
         /// it. A context copies this when it is made or rotated
         #[arg(long = "reasoning-summary", value_parser = crate::kernel_db::REASONING_SUMMARIES)]
         reasoning_summary: Option<String>,
-        /// Whether the Responses API replays a `phase` on assistant
-        /// messages: `commentary` before a tool call, `final_answer` on a
-        /// finished turn's last message. Without it, or `off`, no `phase` is
-        /// sent. Other backends ignore it. Setting the model without
+        /// How the Responses API replays the `phase` on assistant messages.
+        /// Without it, each message carries the phase the server gave it.
+        /// `on` also marks a message the server left bare: `commentary`
+        /// before a tool call, `final_answer` on a finished turn's last
+        /// message. `off` sends none. Other backends ignore it. Setting the model without
         /// `--replay-phase` clears it. A context copies this when it is made
         /// or rotated
         #[arg(long = "replay-phase", value_parser = crate::kernel_db::REPLAY_PHASES)]
