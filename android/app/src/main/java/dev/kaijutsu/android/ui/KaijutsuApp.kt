@@ -6,8 +6,12 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -44,10 +48,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import dev.kaijutsu.android.core.AbcLayoutManifest
 import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.ImageAttachmentState
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBeatSnapshot
@@ -108,6 +116,7 @@ fun KaijutsuApp(
     clipPreviewProgress: PlaybackProgress? = null,
     clipMediaVolumeWarning: String? = null,
     midiState: MidiMonitorState = MidiMonitorState(),
+    imageState: ImageAttachmentState = ImageAttachmentState(),
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
@@ -146,6 +155,10 @@ fun KaijutsuApp(
     onDiscardMidiClip: () -> Unit = {},
     onSaveMidiClipOnly: () -> Unit = {},
     onSendMidiClip: () -> Unit = {},
+    onPickImage: () -> Unit = {},
+    onDiscardImage: () -> Unit = {},
+    onSaveImageOnly: () -> Unit = {},
+    onSendImage: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -185,18 +198,45 @@ fun KaijutsuApp(
     onExitApp: () -> Unit,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     var immersiveReading by remember { mutableStateOf(false) }
+    var manualComposeExpanded by remember { mutableStateOf(false) }
+    var peekingTranscript by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val answerableCount = remember(asks) { asks.count { it.isOpen && it.offer.review } }
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val composeFullscreen = selectedTab == RootTab.Chat &&
+        !immersiveReading &&
+        !showPairingSheet &&
+        (manualComposeExpanded || (imeVisible && !peekingTranscript))
+
+    LaunchedEffect(imeVisible) {
+        if (!imeVisible) {
+            peekingTranscript = false
+        }
+    }
 
     LaunchedEffect(selectedTab, showPairingSheet) {
         if (selectedTab != RootTab.Chat || showPairingSheet) {
             immersiveReading = false
+            manualComposeExpanded = false
+            peekingTranscript = false
         }
     }
 
     BackHandler(enabled = !showPairingSheet) {
-        if (selectedTab == RootTab.Stand) {
+        if (composeFullscreen) {
+            if (draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing) {
+                onFinishListening()
+            }
+            keyboardController?.hide()
+            focusManager.clearFocus()
+            manualComposeExpanded = false
+            peekingTranscript = true
+            lastBackPressMs = 0L
+        } else if (selectedTab == RootTab.Stand) {
             onSelectTab(RootTab.Chat)
             lastBackPressMs = 0L
         } else if (selectedTab == RootTab.Chat && !immersiveReading) {
@@ -224,7 +264,7 @@ fun KaijutsuApp(
         val isExpandedTablet = maxWidth >= 840.dp
         val useRail = maxWidth >= 600.dp
         val inStandMode = selectedTab == RootTab.Stand
-        val hideChrome = inStandMode || (immersiveReading && selectedTab == RootTab.Chat)
+        val hideChrome = inStandMode || composeFullscreen || (immersiveReading && selectedTab == RootTab.Chat)
 
         Scaffold(
             topBar = {
@@ -300,7 +340,9 @@ fun KaijutsuApp(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .imePadding(),
             ) {
                 if (useRail && !hideChrome) {
                     NavigationRail {
@@ -435,6 +477,15 @@ fun KaijutsuApp(
                             loadingAudioHash = loadingAudioHash,
                             showContextSwitcher = false,
                             immersiveReading = false,
+                            composeFullscreen = composeFullscreen,
+                            onRequestExpandCompose = {
+                                peekingTranscript = false
+                                manualComposeExpanded = true
+                            },
+                            onExitComposeToRead = {
+                                manualComposeExpanded = false
+                                peekingTranscript = true
+                            },
                             onExitImmersive = { immersiveReading = false },
                             onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
                             onToggleBlockFold = onToggleBlockFold,
@@ -452,6 +503,10 @@ fun KaijutsuApp(
                             onDiscardMidiClip = onDiscardMidiClip,
                             onSaveMidiClipOnly = onSaveMidiClipOnly,
                             onSendMidiClip = onSendMidiClip,
+                            onPickImage = onPickImage,
+                            onDiscardImage = onDiscardImage,
+                            onSaveImageOnly = onSaveImageOnly,
+                            onSendImage = onSendImage,
                             onDiscardDraft = onDiscardDraft,
                             onSendDraft = onSendDraft,
                             onReconcilePending = onReconcilePending,
@@ -486,12 +541,22 @@ fun KaijutsuApp(
                         clipPreviewProgress = clipPreviewProgress,
                         clipMediaVolumeWarning = clipMediaVolumeWarning,
                         midiState = midiState,
+                        imageState = imageState,
                         detectedRotation = detectedRotation,
                         speakerEnabled = speakerEnabled,
                         isSpeaking = isSpeaking || isAudioPlaying,
                         loadingAudioHash = loadingAudioHash,
                         showContextSwitcher = !isExpandedTablet,
-                        immersiveReading = hideChrome,
+                        immersiveReading = immersiveReading && selectedTab == RootTab.Chat,
+                        composeFullscreen = composeFullscreen,
+                        onRequestExpandCompose = {
+                            peekingTranscript = false
+                            manualComposeExpanded = true
+                        },
+                        onExitComposeToRead = {
+                            manualComposeExpanded = false
+                            peekingTranscript = true
+                        },
                         onExitImmersive = { immersiveReading = false },
                         onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
                         onToggleBlockFold = onToggleBlockFold,
@@ -509,6 +574,10 @@ fun KaijutsuApp(
                         onDiscardMidiClip = onDiscardMidiClip,
                         onSaveMidiClipOnly = onSaveMidiClipOnly,
                         onSendMidiClip = onSendMidiClip,
+                        onPickImage = onPickImage,
+                        onDiscardImage = onDiscardImage,
+                        onSaveImageOnly = onSaveImageOnly,
+                        onSendImage = onSendImage,
                         onDiscardDraft = onDiscardDraft,
                         onSendDraft = onSendDraft,
                         onReconcilePending = onReconcilePending,

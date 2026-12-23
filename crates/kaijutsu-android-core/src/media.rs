@@ -21,6 +21,35 @@ use kaijutsu_abc::engrave::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+/// Safety clamp on uploaded image payloads (downscaled JPEGs are typically < 1 MiB).
+pub const MAX_IMAGE_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Validate raster image magic bytes and size cap, returning `(mime, file_ext)`.
+pub fn detect_image_format(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
+    if bytes.is_empty() {
+        return Err("image payload is empty".into());
+    }
+    if bytes.len() > MAX_IMAGE_UPLOAD_BYTES {
+        return Err(format!(
+            "image too large ({} bytes; max {MAX_IMAGE_UPLOAD_BYTES})",
+            bytes.len()
+        ));
+    }
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Ok(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Ok(("image/png", "png"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(("image/webp", "webp"));
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Ok(("image/gif", "gif"));
+    }
+    Err("unsupported image format (expected JPEG, PNG, WebP, or GIF)".into())
+}
+
 /// Binary frame tag for an error reply over `jbyteArray`.
 pub const MEDIA_FRAME_ERROR: u8 = 0;
 /// Binary frame tag for raw encoded image bytes (PNG/JPEG/WebP/GIF).
@@ -676,6 +705,25 @@ K:F#m
         let (width, height, pixels) = decode(&png);
         assert_eq!((width, height), (480, 240));
         assert_eq!(pixels[120 * width + 240], [0x4f, 0x46, 0xe5]);
+    }
+
+    #[test]
+    fn detect_image_format_recognizes_supported_magic_bytes() {
+        assert_eq!(detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]), Ok(("image/jpeg", "jpg")));
+        assert_eq!(
+            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+            Ok(("image/png", "png"))
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Ok(("image/webp", "webp"))
+        );
+        assert_eq!(detect_image_format(b"GIF89a\x01\x00"), Ok(("image/gif", "gif")));
+        assert!(detect_image_format(b"").is_err());
+        assert!(detect_image_format(b"not an image").is_err());
+        let mut oversized = vec![0xFF, 0xD8, 0xFF];
+        oversized.resize(MAX_IMAGE_UPLOAD_BYTES + 1, 0);
+        assert!(detect_image_format(&oversized).is_err());
     }
 
     #[test]

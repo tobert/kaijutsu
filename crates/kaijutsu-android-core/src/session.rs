@@ -25,7 +25,9 @@ use crate::audio::{
     AudioOutputEvent, MobileAudioController, MobileAudioStatus, MobileBeatSnapshot,
     MobileStandTelemetry, is_audio_magic, spawn_monitor_loop, validate_wav_clip,
 };
-use crate::media::{encode_media_audio_frame, encode_media_bytes_frame, encode_media_error_frame};
+use crate::media::{
+    detect_image_format, encode_media_audio_frame, encode_media_bytes_frame, encode_media_error_frame,
+};
 use crate::projection::{
     FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
     MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
@@ -178,6 +180,19 @@ pub struct UploadedAudioClip {
     pub bytes: usize,
     /// Present only when `trigger_turn == true` (Send); `None` when saving the
     /// clip to the context (`Attach`) without starting a model turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_outcome: Option<SendOutcome>,
+}
+
+/// Result of explicitly uploading a locally selected image into kernel CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedImageClip {
+    pub hash: String,
+    pub asset_block_id: String,
+    pub mime: String,
+    pub bytes: usize,
+    /// Present only when `trigger_turn == true` (Send); `None` when saving to
+    /// kernel CAS (`Save`) without authoring a block or starting a model turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_outcome: Option<SendOutcome>,
 }
@@ -693,6 +708,123 @@ impl MobileSession {
             asset_block_id,
             duration_ms,
             bytes: midi_bytes.len(),
+            send_outcome,
+        })
+    }
+
+    /// Explicitly upload a locally picked (and downscaled) raster image into
+    /// kernel CAS.
+    ///
+    /// When `trigger_turn` is `true` (**Send**), authors the `(Role::Asset,
+    /// BlockKind::Text, ContentType::Media)` block in the target context and
+    /// submits `caption` (or `"[Image attachment]"`) with
+    /// `input_source = "android-image"`.
+    ///
+    /// When `trigger_turn` is `false` (**Save**), stores the image durably in
+    /// kernel CAS and local cache WITHOUT authoring any block into the target
+    /// conversation context — guaranteeing a saved image can never leak into
+    /// later model hydration.
+    pub fn upload_image_clip(
+        &self,
+        context_id_str: &str,
+        image_bytes: &[u8],
+        caption: Option<&str>,
+        trigger_turn: bool,
+    ) -> Result<UploadedImageClip, String> {
+        let (mime, ext) = detect_image_format(image_bytes)?;
+        let context_id = parse_context_id(context_id_str)?;
+
+        let contexts = self.rt.block_on(self.actor.list_contexts()).ok();
+        if let Some(ref ctxs) = contexts
+            && let Some((succ_id, succ_label)) = detect_rotation(ctxs, context_id)
+        {
+            let target = succ_label
+                .or_else(|| succ_id.map(|id| id.short()))
+                .unwrap_or_else(|| "successor".into());
+            return Err(format!(
+                "context rotated → {target}; switch to the live context before sending image"
+            ));
+        }
+        let cas_exec_context_id = contexts
+            .as_ref()
+            .and_then(|ctxs| ctxs.iter().find(|c| c.is_root_console && !c.archived))
+            .map(|c| c.id)
+            .unwrap_or(context_id);
+        let principal_id = self
+            .ensure_principal()
+            .ok_or_else(|| "authenticated principal unknown".to_string())?;
+
+        // 1. Stage bounded image bytes to `/tmp/kaijutsu-mobile-<uuid>.<ext>` over SFTP.
+        let audio = self.audio.clone();
+        let (staging_path, expected_hash) = self
+            .rt
+            .block_on(async move { audio.stage_bytes_to_tmp(image_bytes, ext).await })?;
+
+        // 2. Ingest into kernel CAS, ALWAYS removing `/tmp` immediately afterwards.
+        let cas_res = self.rt.block_on(self.actor.execute_kj(
+            cas_exec_context_id,
+            vec!["cas".into(), "put".into(), staging_path.clone()],
+        ));
+        let audio_cleanup = self.audio.clone();
+        let cleanup_path = staging_path.clone();
+        self.rt
+            .block_on(async move { audio_cleanup.remove_tmp_file(&cleanup_path).await });
+
+        let cas_out = cas_res.map_err(|e| format!("kj cas put transport failed: {e}"))?;
+        if cas_out.exit_code != 0 {
+            let msg = if !cas_out.stderr.trim().is_empty() {
+                cas_out.stderr.trim().to_string()
+            } else {
+                cas_out.stdout.trim().to_string()
+            };
+            return Err(format!("kj cas put failed: {msg}"));
+        }
+        let server_hash_str = cas_out.stdout.trim().to_ascii_lowercase();
+        let expected_str = expected_hash.to_string();
+        if server_hash_str != expected_str {
+            return Err(format!(
+                "CAS hash mismatch after image upload (expected {expected_str}, server returned {server_hash_str})"
+            ));
+        }
+
+        // 3. Populate local app-private CAS cache so the transcript renders immediately.
+        let _ = self.audio.cache_local_blob(image_bytes, mime);
+
+        // 4. Only author into the target context and trigger a turn on explicit Send.
+        let (asset_block_id, send_outcome) = if trigger_turn {
+            let mut req = kaijutsu_client::AuthorBlock::text(
+                context_id,
+                principal_id,
+                Role::Asset,
+                expected_str.clone(),
+            );
+            req.content_type = Some(mime.to_string());
+            let block_id = self
+                .rt
+                .block_on(self.actor.author_block(req))
+                .map_err(|e| format!("authorBlock image asset failed: {e}"))?
+                .to_key();
+
+            let prompt_text = caption
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "[Image attachment]".to_string());
+            let outcome = self.send_message_with_source(
+                context_id_str,
+                &prompt_text,
+                Some("android-image"),
+            );
+            (block_id, Some(outcome))
+        } else {
+            (String::new(), None)
+        };
+
+        Ok(UploadedImageClip {
+            hash: expected_str,
+            asset_block_id,
+            mime: mime.to_string(),
+            bytes: image_bytes.len(),
             send_outcome,
         })
     }

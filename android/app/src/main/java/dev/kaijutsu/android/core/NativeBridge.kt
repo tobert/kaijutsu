@@ -59,6 +59,13 @@ object NativeBridge {
         summaryPrompt: String,
         triggerTurn: Boolean,
     ): String
+    external fun uploadImageClip(
+        handle: Long,
+        contextId: String,
+        imageBytes: ByteArray,
+        caption: String,
+        triggerTurn: Boolean,
+    ): String
     external fun renderSvgPng(svg: String, maxWidthPx: Int, lightPaperBg: Boolean): ByteArray
     external fun renderAbcPng(abcSource: String, targetWidthPx: Int): ByteArray
     external fun measureAbcSystems(
