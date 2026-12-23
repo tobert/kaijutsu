@@ -100,20 +100,24 @@ pub(crate) enum XrSubcmd {
     },
     /// Set the score stand distance step (1..=9).
     Dist {
+        /// Distance step, from 1 to 9.
         #[arg(value_parser = clap::value_parser!(u8).range(1..=9))]
         step: u8,
     },
     /// Set room tempo in BPM (30..=300).
     Bpm {
+        /// Beats per minute, from 30 to 300.
         #[arg(value_parser = clap::value_parser!(u16).range(30..=300))]
-        value: u16,
+        bpm: u16,
     },
     /// Step to the previous or next engraved bar.
     Bar {
+        /// Which way to step.
         dir: StepDirArg,
     },
     /// Switch to the previous or next score voice/part.
     Part {
+        /// Which way to step.
         dir: StepDirArg,
     },
     /// Recenter the headset heading (or yaw+pitch with --gaze).
@@ -123,6 +127,7 @@ pub(crate) enum XrSubcmd {
     },
     /// Flash a reaction ring at stand depth.
     React {
+        /// Tone of the reaction ring.
         kind: ReactToneArg,
     },
     /// Toggle push-to-talk microphone state.
@@ -175,7 +180,7 @@ impl XrSubcmd {
                 }
             }
             XrSubcmd::Dist { step } => Ok(json!({ "cmd": "dist", "step": step })),
-            XrSubcmd::Bpm { value } => Ok(json!({ "cmd": "bpm", "value": value })),
+            XrSubcmd::Bpm { bpm } => Ok(json!({ "cmd": "bpm", "value": bpm })),
             XrSubcmd::Bar { dir } => Ok(json!({ "cmd": "bar", "dir": dir.as_str() })),
             XrSubcmd::Part { dir } => Ok(json!({ "cmd": "part", "dir": dir.as_str() })),
             XrSubcmd::Recenter { gaze } => {

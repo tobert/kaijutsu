@@ -169,7 +169,8 @@ pub fn placeholder_for(arg: &clap::Arg) -> String {
         TypeId::of::<f64>(),
     ];
     if numeric.iter().any(|t| ty == *t) {
-        return "1".to_string();
+        // A tempo's range starts above 1.
+        return if arg.get_id() == "bpm" { "120" } else { "1" }.to_string();
     }
     if ty == TypeId::of::<uuid::Uuid>() {
         return "019a2f3c-0000-7000-8000-000000000000".to_string();
