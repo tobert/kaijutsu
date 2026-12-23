@@ -71,14 +71,12 @@ approval-ledger = { path = "crates/approval-ledger" }
 claude-code-peer = { path = "crates/claude-code-peer" }
 kaijutsu-council = { path = "crates/kaijutsu-council" }
 
-# The council API contract (github.com/tobert/gogi): wire types, validation,
-# spec ids, and the pooling math, plus a fake server for tests. Pinned by rev.
-# To build against a local checkout, add to this file:
-#   [patch."https://github.com/tobert/gogi"]
-#   gogi-proto = { path = "../gogi/crates/gogi-proto" }
-#   gogi-fake = { path = "../gogi/crates/gogi-fake" }
-gogi-proto = { git = "https://github.com/tobert/gogi", rev = "8830357260086202c76feda1ccce672d70921140" }
-gogi-fake = { git = "https://github.com/tobert/gogi", rev = "8830357260086202c76feda1ccce672d70921140" }
+# Nagaya API contract, typed client, and fake test server (github.com/tobert/nagaya).
+# Linked via sibling path while the nagaya standard-api merge is local; switch to
+# `git = "https://github.com/tobert/nagaya", rev = "b464cd2a6764a7f1195ed34a4d4046f70162b19f"` once pushed.
+nagaya-api = { path = "../nagaya/crates/nagaya-api" }
+nagaya-client = { path = "../nagaya/crates/nagaya-client" }
+nagaya-api-fake = { path = "../nagaya/crates/nagaya-api-fake" }
 
 # Kaish (execution engine + client), from crates.io.
 # `subprocess` compiles in host external-command execution; whether a given

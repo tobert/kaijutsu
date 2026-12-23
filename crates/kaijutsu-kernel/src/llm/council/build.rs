@@ -1,4 +1,4 @@
-//! Translate kaijutsu [`Message`]s, tools, and effort into council v2 messages and tools.
+//! Translate kaijutsu [`Message`]s, tools, and effort into nagaya messages and tools.
 //!
 //! System prompts and later kernel instructions become `system` messages; tool results answer
 //! calls in order by id; `Reasoning` becomes `reasoning`; media readable by the model goes as
@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 
-use gogi_proto::message::{Content, Part};
-use gogi_proto::{Message as CouncilMessage, Role as CouncilRole, Tool as CouncilTool, ToolCall as CouncilToolCall};
+use nagaya_api::message::{Content, Part};
+use nagaya_api::{Message as CouncilMessage, Role as CouncilRole, Tool as CouncilTool, ToolCall as CouncilToolCall};
 use kaijutsu_council::Json;
 
 use crate::llm::{ContentBlock, LlmError, LlmResult, Message, MessageContent, Role, ToolDefinition};
@@ -28,7 +28,7 @@ pub(super) fn effort(effort: Option<&str>) -> LlmResult<Option<bool>> {
     })
 }
 
-/// The tool definitions as council v2 tools. An input schema that is not a
+/// The tool definitions as nagaya tools. An input schema that is not a
 /// JSON object is refused.
 pub(super) fn tools(tools: &[ToolDefinition]) -> LlmResult<Vec<CouncilTool>> {
     tools
@@ -44,7 +44,7 @@ pub(super) fn tools(tools: &[ToolDefinition]) -> LlmResult<Vec<CouncilTool>> {
         .collect()
 }
 
-/// Convert the system prompt and history into council v2 messages with snapshot boundaries (`snap`
+/// Convert the system prompt and history into nagaya messages with snapshot boundaries (`snap`
 /// marks the system message, the last tool result of each run, and the end of each user turn).
 pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Objects) -> LlmResult<Vec<CouncilMessage>> {
     // Hosted content another dialect wrote arrives as ordinary tool calls
@@ -94,7 +94,7 @@ pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Obje
 /// out. An image with no entry is left out because its bytes were not found.
 pub(super) type Objects = HashMap<String, Result<String, String>>;
 
-/// One message of the walk the council v2 messages are built from.
+/// One message of the walk the nagaya messages are built from.
 enum Walked {
     System(String),
     /// Text and object parts in order; adjacent text is one part.
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(w[2], json!({"role": "tool", "tool_call_id": "c", "content": "This call did not run", "is_error": true, "snap": true}));
     }
 
-    /// Council v2 messages keep the kernel's call ids, and `snap` falls on
+    /// Nagaya messages keep the kernel's call ids, and `snap` falls on
     /// the system message, the end of each run of tool results, and the end
     /// of each user turn, and stays where it was when a turn is appended.
     ///

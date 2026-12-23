@@ -1,11 +1,11 @@
-//! Embedder for a council server's `POST /council/v2/embeddings` route.
+//! Embedder for a council server's `POST /v1/nagaya/embeddings` route.
 //! The server renders each task's prompt, so this client sends plain text and the task name.
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gogi_proto::embeddings::EmbeddingsRequest;
-use gogi_proto::identity::{Capability, ModelStatus};
-use gogi_proto::message::Content;
+use nagaya_api::embeddings::EmbeddingsRequest;
+use nagaya_api::identity::{Capability, ModelStatus};
+use nagaya_api::message::Content;
 use kaijutsu_council::CouncilClient;
 use sha2::{Digest, Sha256};
 
@@ -17,7 +17,7 @@ const QUERY: &str = "query";
 const DOCUMENT: &str = "document";
 
 pub struct CouncilEmbedderConfig {
-    /// The council server's address, such as `http://spaceghost:8091`.
+    /// The council server's address, such as `http://nagaya.example:8091`.
     pub base_url: String,
     /// The served model: its `model` or an alias.
     pub model: String,
@@ -50,7 +50,7 @@ fn failure(error: impl std::fmt::Display) -> IndexError {
 /// The identity fields a vector depends on, in a fixed order that does not
 /// follow the wire type's layout: a field the server adds later does not
 /// change the key, and so does not re-index.
-fn identity_key(identity: &gogi_proto::decision::DecisionIdentity) -> Result<String, IndexError> {
+fn identity_key(identity: &nagaya_api::decision::DecisionIdentity) -> Result<String, IndexError> {
     serde_json::to_string(&[
         &identity.model, &identity.weight_hash, &identity.tokenizer_hash, &identity.template, &identity.engine,
     ]).map_err(failure)
@@ -124,7 +124,7 @@ impl CouncilEmbedder {
         Ok(embedder)
     }
 
-    async fn send(&self, texts: &[&str], purpose: EmbeddingPurpose) -> Result<gogi_proto::embeddings::EmbeddingsResponse, IndexError> {
+    async fn send(&self, texts: &[&str], purpose: EmbeddingPurpose) -> Result<nagaya_api::embeddings::EmbeddingsResponse, IndexError> {
         let request = EmbeddingsRequest {
             model: self.model.clone(),
             task: task(purpose).to_owned(),
@@ -151,7 +151,7 @@ impl CouncilEmbedder {
     /// asked for it, and return its vectors normalized, in input order.
     fn verified(
         &self,
-        response: gogi_proto::embeddings::EmbeddingsResponse,
+        response: nagaya_api::embeddings::EmbeddingsResponse,
         expected: usize,
         purpose: EmbeddingPurpose,
     ) -> Result<Vec<Vec<f32>>, IndexError> {

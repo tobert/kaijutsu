@@ -10,11 +10,11 @@
 //! (`llm::endpoint::council_call`), waiting no later than the caller's deadline,
 //! and a 429 is sent again after its cooldown.
 //!
-//! The server speaks council v2 (gogi's `docs/council-api.md`). The kernel
+//! The server speaks the nagaya API (nagaya's `docs/spec.md`). The kernel
 //! uses no context records and names no `parent`: a
 //! seat is its context value, the projected context as a queue seat for the
 //! decision's spec (`super::seat`). A seat is built with
-//! `POST /council/v2/contexts` when its value changes, and each decision
+//! `POST /v1/nagaya/contexts` when its value changes, and each decision
 //! sends every seat whole. When the server lists `pins`, the heads of every
 //! current seat this kernel built on it are pinned under one owner named
 //! by the kernel's id ([`pin_owner`]), for [`PIN_TTL`]; the whole set is
@@ -29,10 +29,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use gogi_proto::identity::{Capability, ModelStatus, ServedModel, ServerIdentity};
-use gogi_proto::pins::PinsPut;
-use gogi_proto::spec::{QuestionKind, Spec};
-use gogi_proto::{Context, SnapshotId, SpecId};
+use nagaya_api::identity::{Capability, ModelStatus, ServedModel, ServerIdentity};
+use nagaya_api::pins::PinsPut;
+use nagaya_api::spec::{QuestionKind, Spec};
+use nagaya_api::{Context, SnapshotId, SpecId};
 use kaijutsu_council::{CouncilClient, CouncilError};
 use kaijutsu_types::ContextId;
 use sha2::{Digest, Sha256};
@@ -491,7 +491,7 @@ impl CouncilSync {
 
     /// Makes the server hold the queue seat for `spec`
     /// ([`super::seat::queue_seat`]) built from `body`, the projection of
-    /// `context_id`, with `POST /council/v2/contexts`, and returns the seat
+    /// `context_id`, with `POST /v1/nagaya/contexts`, and returns the seat
     /// and its head. Sends nothing when the server already holds this seat.
     /// The seat replaces whatever `slot` held before on this server and spec.
     async fn hold(
@@ -504,7 +504,7 @@ impl CouncilSync {
         body: Context,
     ) -> Result<(Box<Context>, SnapshotId), PrepareMiss> {
         let seat = super::seat::queue_seat(body, spec).map_err(|e| {
-            PrepareMiss(format!("council context \"{label}\" has no council v2 seat for spec {}: {e}", spec.name))
+            PrepareMiss(format!("council context \"{label}\" has no nagaya seat for spec {}: {e}", spec.name))
         })?;
         let hash = body_hash(&seat)?;
         let key = (link.key.clone(), link.model.clone(), slot, spec.name.clone());
@@ -606,7 +606,7 @@ impl CouncilSync {
         self.state.lock().specs.retain(|(_, id)| id != spec_id);
     }
 
-    /// The server's council v2 identity, asked once per server.
+    /// The server's nagaya identity, asked once per server.
     async fn identity(&self, link: &Link<'_>) -> Result<ServerIdentity, PrepareMiss> {
         if let Some(i) = self.state.lock().identities.get(&link.key) {
             return Ok(i.clone());
@@ -614,7 +614,7 @@ impl CouncilSync {
         let identity = link
             .send(|| async { link.client.identity().await })
             .await?
-            .map_err(|e| self.failed(&link.key, link.server, "council v2 identity", e))?;
+            .map_err(|e| self.failed(&link.key, link.server, "nagaya identity", e))?;
         self.state.lock().identities.insert(link.key.clone(), identity.clone());
         Ok(identity)
     }
@@ -1065,9 +1065,9 @@ pub(super) mod mock {
                 .collect()
         }
 
-        /// The body of every seat build, `POST /council/v2/contexts`.
+        /// The body of every seat build, `POST /v1/nagaya/contexts`.
         pub(crate) fn builds(&self) -> Vec<serde_json::Value> {
-            self.bodies("/council/v2/contexts")
+            self.bodies("/v1/nagaya/contexts")
         }
 
         pub(crate) fn count(&self) -> usize {
@@ -1079,7 +1079,7 @@ pub(super) mod mock {
             self.seen.lock().unwrap().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join("\n")
         }
 
-        /// Answer each `POST /council/v2/decisions` with `f` of its body.
+        /// Answer each `POST /v1/nagaya/decisions` with `f` of its body.
         pub(crate) fn on_decide(&self, f: impl Fn(&str) -> Reply + Send + 'static) {
             *self.decide.lock().unwrap() = Some(Box::new(f));
         }
@@ -1140,8 +1140,8 @@ pub(super) mod mock {
     /// `n` is built with head [`snap`]`(n)`, and every pin is held.
     fn default_reply(c: &Captured, builds: &mut u64, capabilities: &serde_json::Value) -> Reply {
         match (c.method.as_str(), c.path.as_str()) {
-            ("GET", "/council/v2/identity") => reply(200, identity_listing(capabilities.clone())),
-            ("POST", "/council/v2/contexts") => {
+            ("GET", "/v1/nagaya/identity") => reply(200, identity_listing(capabilities.clone())),
+            ("POST", "/v1/nagaya/contexts") => {
                 *builds += 1;
                 reply(
                     200,
@@ -1151,33 +1151,33 @@ pub(super) mod mock {
                     .to_string(),
                 )
             }
-            ("PUT", p) if p.starts_with("/council/v2/pins/") => {
+            ("PUT", p) if p.starts_with("/v1/nagaya/pins/") => {
                 let body: serde_json::Value = serde_json::from_str(&c.body).unwrap();
                 let held: Vec<serde_json::Value> =
                     body["snapshots"].as_array().unwrap().iter().map(|id| json!({"id": id, "held": true})).collect();
                 reply(200, json!({"owner": p.rsplit('/').next().unwrap(), "snapshots": held, "expires_in_s": body["ttl_s"]}).to_string())
             }
-            ("POST", "/council/v2/specs") => {
+            ("POST", "/v1/nagaya/specs") => {
                 let spec: serde_json::Value = serde_json::from_str(&c.body).unwrap();
-                let id = gogi_proto::spec_id_of(&spec).unwrap();
+                let id = nagaya_api::spec_id_of(&spec).unwrap();
                 reply(200, json!({"spec_id": id, "spec": spec, "template": "t"}).to_string())
             }
             _ => reply(404, json!({"error": {"type": "not_found", "message": "no such route"}}).to_string()),
         }
     }
 
-    /// A council v2 server that does not list `pins`.
+    /// A nagaya server that does not list `pins`.
     pub(crate) async fn serve() -> Mock {
         serve_with(json!(["leave_one_out"])).await
     }
 
-    /// A council v2 server that lists `pins` and holds every pin it is
+    /// A nagaya server that lists `pins` and holds every pin it is
     /// sent.
     pub(crate) async fn serve_pinning() -> Mock {
         serve_with(json!(["leave_one_out", "pins"])).await
     }
 
-    /// A council v2 server whose identity and model list `capabilities`.
+    /// A nagaya server whose identity and model list `capabilities`.
     pub(crate) async fn serve_with(capabilities: serde_json::Value) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1229,7 +1229,7 @@ pub(super) mod mock {
                     let mut q = queue.lock().unwrap();
                     q.iter().position(|(m, _)| *m == captured.method).and_then(|i| q.remove(i))
                 };
-                let decided = (captured.path == "/council/v2/decisions")
+                let decided = (captured.path == "/v1/nagaya/decisions")
                     .then(|| decider.lock().unwrap().as_ref().map(|f| f(&captured.body)))
                     .flatten();
                 let r = match (forced_reply, decided) {
@@ -1274,7 +1274,7 @@ mod tests {
     /// The shipped shell spec: no `text` question, so it needs no
     /// `describe` capability.
     const SPEC: &str = crate::config_seed::DEFAULT_COUNCIL_SHELL_GATE;
-    /// gogi's example spec, which holds the `text` question `effect`.
+    /// The example spec, which holds the `text` question `effect`.
     const SPEC_WITH_TEXT: &str = include_str!("../../../kaijutsu-council/tests/fixtures/spec.json");
 
     struct Rig {
@@ -1362,7 +1362,7 @@ mod tests {
     /// each read named by its index.
     fn decide_allow(r: &Rig) {
         r.mock.on_decide(|body| {
-            let request: gogi_proto::decision::DecisionRequest = serde_json::from_str(body).unwrap();
+            let request: nagaya_api::decision::DecisionRequest = serde_json::from_str(body).unwrap();
             reply(200, super::super::gate::test_support::answer(&request, &[[-0.01, -5.0, -6.0]]).to_string())
         });
     }
@@ -1419,7 +1419,7 @@ mod tests {
             .await.expect("answered");
 
         let sent = r.mock.everything();
-        assert!(!r.mock.builds().is_empty() && !r.mock.bodies("/council/v2/decisions").is_empty(), "the server was asked: {sent}");
+        assert!(!r.mock.builds().is_empty() && !r.mock.bodies("/v1/nagaya/decisions").is_empty(), "the server was asked: {sent}");
         assert!(sent.contains(ORDINARY) && sent.contains(RELEASED), "the person's ordinary turn and a released drift are sent: {sent}");
         assert!(!sent.contains(PENDING) && !sent.contains(REJECTED), "a held body was sent to the council server: {sent}");
     }
@@ -1444,19 +1444,19 @@ mod tests {
         })
         .await;
         answer.expect("answered");
-        let path = "/council/v2/decisions";
+        let path = "/v1/nagaya/decisions";
         assert_eq!(r.mock.headers(path, "x-session-id"), [Some(context.to_string())]);
         assert_eq!(r.mock.headers(path, "x-kaijutsu-context"), [Some(context.to_string())]);
         let sent = r.mock.headers(path, "traceparent");
         assert_eq!(sent.iter().map(|t| t.as_deref().map(trace_id)).collect::<Vec<_>>(), [Some(trace.as_str())]);
     }
 
-    /// A decision is council v2: the spec under `/council/v2/specs`, each
+    /// A decision uses the nagaya API: the spec under `/v1/nagaya/specs`, each
     /// context built as a queue
-    /// seat for the spec with `POST /council/v2/contexts` (the projection's
+    /// seat for the spec with `POST /v1/nagaya/contexts` (the projection's
     /// messages, the system message first and each turn's `reasoning` on
     /// its message, then the task and the queue calls), and the decision
-    /// under `/council/v2/decisions`, each seat sent whole, with no
+    /// under `/v1/nagaya/decisions`, each seat sent whole, with no
     /// `think`. The answer names the seat by its index, which reads back to
     /// the reviewer.
     ///
@@ -1471,7 +1471,7 @@ mod tests {
         let council = &r.council;
         let request = super::super::gate::decision_request(&p, council, serde_json::Value::from("git push origin main"));
         let answer = super::super::gate::ask_within(&r.kernel, &p, &request, council, far(), &SlotWaits::default(), Vec::new()).await;
-        let sent = r.mock.bodies("/council/v2/decisions");
+        let sent = r.mock.bodies("/v1/nagaya/decisions");
         assert_eq!(sent.len(), 1);
         let messages = sent[0]["contexts"][0]["messages"].as_array().expect("the seat's messages in the decision");
         let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
@@ -1485,8 +1485,8 @@ mod tests {
         assert_eq!(sent[0]["contexts"][0]["queue"], super::super::seat::QUEUE_TOOL);
         assert!(sent[0].get("think").is_none(), "{}", sent[0]);
 
-        assert_eq!(r.mock.calls("GET"), ["/council/v2/identity"]);
-        assert_eq!(r.mock.calls("POST"), ["/council/v2/specs", "/council/v2/contexts", "/council/v2/decisions"]);
+        assert_eq!(r.mock.calls("GET"), ["/v1/nagaya/identity"]);
+        assert_eq!(r.mock.calls("POST"), ["/v1/nagaya/specs", "/v1/nagaya/contexts", "/v1/nagaya/decisions"]);
         let built = r.mock.builds();
         assert_eq!(built, [json!({"model": "m", "context": sent[0]["contexts"][0]})], "the decision sends the seat it built, and nothing else");
         assert_eq!(sent[0]["model"], "m", "the decision names the served model");
@@ -1495,7 +1495,7 @@ mod tests {
         assert_eq!(p.contexts[0].head.as_str(), snap(1), "the head the build reported");
 
         let response = answer.expect("answered");
-        gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
+        nagaya_api::math::verify(&response, &request.expect()).expect("the numbers recompute");
         assert_eq!(response.reads[0].context, Some(0));
         assert_eq!(p.read_context(0).map(|c| c.context_id), Some(r.reviewer));
     }
@@ -1519,7 +1519,7 @@ mod tests {
         let again = prepare("shell-gate").await.expect("prepared");
         assert_ne!(shell.contexts[0].head, program.contexts[0].head);
         assert_eq!(again.contexts[0].head, shell.contexts[0].head);
-        let built = r.mock.bodies("/council/v2/contexts");
+        let built = r.mock.bodies("/v1/nagaya/contexts");
         assert_eq!(built.len(), 2, "each seat once");
         let answers = |built: &serde_json::Value| -> Vec<String> {
             let props = &built["context"]["tools"][0]["input_schema"]["properties"]["answers"]["properties"];
@@ -1538,8 +1538,8 @@ mod tests {
                 .mock
                 .calls("PUT")
                 .into_iter()
-                .filter(|p| p.starts_with("/council/v2/pins/"))
-                .zip(r.mock.bodies_of("PUT", "/council/v2/pins/"))
+                .filter(|p| p.starts_with("/v1/nagaya/pins/"))
+                .zip(r.mock.bodies_of("PUT", "/v1/nagaya/pins/"))
                 .collect();
             if puts.len() >= n || tokio::time::Instant::now() > deadline {
                 return puts;
@@ -1562,7 +1562,7 @@ mod tests {
         let first = r.prepare().await.expect("prepared");
         let puts = pin_puts(&r, 1).await;
         assert_eq!(puts.len(), 1, "{puts:?}");
-        assert_eq!(puts[0].0, format!("/council/v2/pins/{owner}"));
+        assert_eq!(puts[0].0, format!("/v1/nagaya/pins/{owner}"));
         assert_eq!(puts[0].1, json!({"snapshots": [first.contexts[0].head.as_str()], "ttl_s": 3600}));
 
         r.grow("one more rule");
@@ -1592,7 +1592,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         r.prepare().await.expect("prepared");
-        assert_eq!(r.mock.bodies("/council/v2/contexts").len(), 2, "built again");
+        assert_eq!(r.mock.bodies("/v1/nagaya/contexts").len(), 2, "built again");
     }
 
     /// A server without the `pins` capability pins nothing.
@@ -1623,7 +1623,7 @@ mod tests {
         let loaded = crate::kj::gate_policy::load_config(r.kernel.vfs(), r.kernel.kernel_db()).await.expect("the gate config loads");
         assert_eq!(loaded.councils().len(), 1);
         build_seats(&r.kernel).await;
-        assert_eq!(r.mock.bodies("/council/v2/contexts").len(), 1, "{:?}", r.mock.calls("POST"));
+        assert_eq!(r.mock.bodies("/v1/nagaya/contexts").len(), 1, "{:?}", r.mock.calls("POST"));
         assert_eq!(pin_puts(&r, 1).await.len(), 1);
     }
 
@@ -1747,8 +1747,8 @@ mod tests {
             let r = rig().await;
             r.mock.force("GET", reply(status, "boom"));
             let miss = r.prepare().await.err().expect("a miss");
-            assert!(miss.0.contains("council v2 identity failed") && miss.0.contains(&status.to_string()), "{}", miss.0);
-            assert_eq!(r.mock.calls("GET"), ["/council/v2/identity"]);
+            assert!(miss.0.contains("nagaya identity failed") && miss.0.contains(&status.to_string()), "{}", miss.0);
+            assert_eq!(r.mock.calls("GET"), ["/v1/nagaya/identity"]);
         }
     }
 
@@ -1757,10 +1757,10 @@ mod tests {
         let r = rig().await;
         let p = r.prepare().await.unwrap();
         r.prepare().await.unwrap();
-        assert_eq!(r.mock.calls("POST"), ["/council/v2/specs", "/council/v2/contexts"]);
+        assert_eq!(r.mock.calls("POST"), ["/v1/nagaya/specs", "/v1/nagaya/contexts"]);
         r.kernel.council_sync().invalidate_spec(&p.spec_id);
         r.prepare().await.unwrap();
-        assert_eq!(r.mock.calls("POST").last().unwrap(), "/council/v2/specs", "posted again");
+        assert_eq!(r.mock.calls("POST").last().unwrap(), "/v1/nagaya/specs", "posted again");
         assert_eq!(r.mock.builds().len(), 1, "the seat is still held");
     }
 
@@ -1768,8 +1768,8 @@ mod tests {
     async fn the_first_prepare_gets_the_identity_posts_the_spec_and_builds_each_seat() {
         let r = rig().await;
         let p = r.prepare().await.expect("prepared");
-        assert_eq!(r.mock.calls("GET"), ["/council/v2/identity"]);
-        assert_eq!(r.mock.calls("POST"), ["/council/v2/specs", "/council/v2/contexts"]);
+        assert_eq!(r.mock.calls("GET"), ["/v1/nagaya/identity"]);
+        assert_eq!(r.mock.calls("POST"), ["/v1/nagaya/specs", "/v1/nagaya/contexts"]);
         let builds = r.mock.builds();
         assert_eq!(builds.len(), 1);
         let messages = builds[0]["context"]["messages"].as_array().unwrap();
@@ -1857,7 +1857,7 @@ mod tests {
         assert!(miss.0.contains(&r.mock.base), "{}", miss.0);
         r.prepare().await.expect("recovered");
         assert_eq!(r.mock.calls("GET").len(), 2, "refetched after the failure");
-        let specs = r.mock.calls("POST").iter().filter(|p| *p == "/council/v2/specs").count();
+        let specs = r.mock.calls("POST").iter().filter(|p| *p == "/v1/nagaya/specs").count();
         assert_eq!(specs, 2, "specs are posted again with it");
     }
 
@@ -1895,7 +1895,7 @@ mod tests {
         r.mock.force("GET", reply(200, identity_with(json!(["leave_one_out", "describe"]))));
         let miss = r.prepare().await.err().expect("a miss");
         assert!(miss.0.contains("text question `effect`"), "{}", miss.0);
-        assert_eq!(r.mock.calls("POST"), ["/council/v2/specs"]);
+        assert_eq!(r.mock.calls("POST"), ["/v1/nagaya/specs"]);
     }
 
     #[tokio::test]
@@ -2236,21 +2236,21 @@ mod tests {
         assert!(r.mock.builds().is_empty());
     }
 
-    /// gogi's fake council server, with room for whole seats: its tokens
+    /// The fake nagaya server, with room for whole seats: its tokens
     /// are bytes, and a seat with worked examples runs past the default
     /// limits on a decision's context and on pinned bytes.
-    fn fake_council() -> gogi_fake::Server {
-        let config = gogi_fake::Config {
+    fn fake_council() -> nagaya_api_fake::Server {
+        let config = nagaya_api_fake::Config {
             context_tokens: 1 << 20,
             decision_context_tokens: 1 << 20,
             pin_bytes: 1 << 34,
-            ..gogi_fake::Config::default()
+            ..nagaya_api_fake::Config::default()
         };
-        gogi_fake::Server::start(config).expect("the fake council starts")
+        nagaya_api_fake::Server::start(config).expect("the fake council starts")
     }
 
     /// Waits until `owner`'s pins on `client`'s server are exactly `want`.
-    async fn pinned_exactly(client: &CouncilClient, owner: &str, want: &[&SnapshotId]) -> gogi_proto::pins::PinSet {
+    async fn pinned_exactly(client: &CouncilClient, owner: &str, want: &[&SnapshotId]) -> nagaya_api::pins::PinSet {
         let want: BTreeSet<&str> = want.iter().map(|id| id.as_str()).collect();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -2317,7 +2317,7 @@ mod tests {
         let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), Vec::new())
             .await
             .expect("answered");
-        gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
+        nagaya_api::math::verify(&response, &request.expect()).expect("the numbers recompute");
         assert_eq!(response.reads[0].context, Some(0));
         assert_eq!(response.identity.spec_id.as_ref(), Some(&p.spec_id));
         println!(
@@ -2329,9 +2329,9 @@ mod tests {
         client.delete_pins(&owner).await.expect("pins dropped");
     }
 
-    /// The kernel and gogi's fake council server agree on the contract: a
+    /// The kernel and the fake nagaya server agree on the contract: a
     /// seat the kernel builds is held and pinned, and a decision over it
-    /// returns numbers gogi's math recomputes.
+    /// returns numbers `nagaya_api`'s math recomputes.
     ///
     /// Falsified by a seat, pin set, or decision request the fake refuses,
     /// or a read the kernel cannot map back to its seat.
@@ -2341,7 +2341,7 @@ mod tests {
         seat_is_pinned_and_read_whole(fake.url()).await;
     }
 
-    /// Against gogi's fake council server, an edited `AGENTS.md` replaces
+    /// Against the fake nagaya server, an edited `AGENTS.md` replaces
     /// its seat in the pin set.
     #[tokio::test]
     async fn against_the_fake_a_house_rules_edit_replaces_the_pinned_seat() {
@@ -2359,15 +2359,15 @@ mod tests {
     /// identity cached while its model was loading.
     #[tokio::test]
     async fn against_the_fake_the_council_names_its_served_model() {
-        let b = gogi_fake::FakeModel { aliases: vec!["bee".into()], ..gogi_fake::FakeModel::ready("b", 1) };
-        let config = gogi_fake::Config {
-            models: vec![gogi_fake::FakeModel::ready("a", 0), b],
+        let b = nagaya_api_fake::FakeModel { aliases: vec!["bee".into()], ..nagaya_api_fake::FakeModel::ready("b", 1) };
+        let config = nagaya_api_fake::Config {
+            models: vec![nagaya_api_fake::FakeModel::ready("a", 0), b],
             context_tokens: 1 << 20,
             decision_context_tokens: 1 << 20,
             pin_bytes: 1 << 34,
-            ..gogi_fake::Config::default()
+            ..nagaya_api_fake::Config::default()
         };
-        let fake = gogi_fake::Server::start(config).expect("the fake council starts");
+        let fake = nagaya_api_fake::Server::start(config).expect("the fake council starts");
         let mut r = rig_on(serve_pinning().await).await;
         r.council.server = fake.url();
         r.council.deadline_ms = 120_000;
@@ -2376,10 +2376,10 @@ mod tests {
         assert!(miss.0.contains("model is required") && miss.0.contains("it serves a, b"), "{}", miss.0);
 
         r.council.model = Some("bee".into());
-        fake.set_status("b", gogi_fake::ModelStatus::Loading).unwrap();
+        fake.set_status("b", nagaya_api_fake::ModelStatus::Loading).unwrap();
         let miss = r.prepare().await.err().expect("b is loading");
         assert!(miss.0.contains("model b is loading, not ready"), "{}", miss.0);
-        fake.set_status("b", gogi_fake::ModelStatus::Ready).unwrap();
+        fake.set_status("b", nagaya_api_fake::ModelStatus::Ready).unwrap();
         let p = r.prepare().await.expect("prepared once b is ready");
         assert_eq!(p.identity.model, "b");
         let client = CouncilClient::new(&fake.url(), Duration::from_secs(30)).unwrap();
@@ -2390,7 +2390,7 @@ mod tests {
         let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), Vec::new())
             .await
             .expect("answered");
-        gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
+        nagaya_api::math::verify(&response, &request.expect()).expect("the numbers recompute");
         assert_eq!(response.identity.model, "b");
     }
 
@@ -2403,14 +2403,14 @@ mod tests {
     /// which the fake refuses with a 400 naming `thinking`.
     #[tokio::test]
     async fn against_the_fake_a_council_context_thinks_only_on_a_thinking_model() {
-        let config = gogi_fake::Config {
-            models: vec![gogi_fake::FakeModel::ready("a", 0), gogi_fake::FakeModel::without_thinking("b", 1)],
+        let config = nagaya_api_fake::Config {
+            models: vec![nagaya_api_fake::FakeModel::ready("a", 0), nagaya_api_fake::FakeModel::without_thinking("b", 1)],
             context_tokens: 1 << 20,
             decision_context_tokens: 1 << 20,
             pin_bytes: 1 << 34,
-            ..gogi_fake::Config::default()
+            ..nagaya_api_fake::Config::default()
         };
-        let fake = gogi_fake::Server::start(config).expect("the fake council starts");
+        let fake = nagaya_api_fake::Server::start(config).expect("the fake council starts");
         let mut r = rig_on(serve_pinning().await).await;
         r.council.server = fake.url();
         r.council.deadline_ms = 120_000;
@@ -2426,7 +2426,7 @@ mod tests {
         let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), Vec::new())
             .await
             .expect("answered on b");
-        gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
+        nagaya_api::math::verify(&response, &request.expect()).expect("the numbers recompute");
 
         r.council.model = Some("a".into());
         let p = prepare_seat(&r, seat).await.expect("prepared on a");
@@ -2463,32 +2463,34 @@ mod tests {
         decide_allow(&r);
         let p = r.prepare().await.expect("prepared after the 400");
         assert!(!p.contexts[0].seat.thinking, "the seat follows the identity read after the 400");
-        assert_eq!(r.mock.calls("GET").iter().filter(|c| *c == "/council/v2/identity").count(), 2, "the identity is read again");
+        assert_eq!(r.mock.calls("GET").iter().filter(|c| *c == "/v1/nagaya/identity").count(), 2, "the identity is read again");
         let builds = r.mock.builds();
         assert_eq!(builds.len(), 2, "the seat is built again");
         assert_eq!(builds[1]["context"]["thinking"], false);
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
         super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), Vec::new()).await.expect("answered");
-        assert_eq!(r.mock.bodies("/council/v2/decisions")[1]["contexts"][0]["thinking"], false);
+        assert_eq!(r.mock.bodies("/v1/nagaya/decisions")[1]["contexts"][0]["thinking"], false);
     }
 
     /// Live, by hand: [`house_rules_edit_replaces_the_pinned_seat`] against
     /// a real server.
-    /// `COUNCIL_URL=http://100.65.47.5:8091 cargo test -p kaijutsu-kernel --lib live_council_v2 -- --ignored --nocapture`
+    /// `NAGAYA_URL=http://nagaya.example.ts.net:8091 cargo test -p kaijutsu-kernel --lib live_council_v2 -- --ignored --nocapture`
     /// Set `COUNCIL_MODEL` on a server that serves several models.
     #[tokio::test]
-    #[ignore = "needs a council v2 server at COUNCIL_URL"]
+    #[ignore = "needs a nagaya server at NAGAYA_URL (or COUNCIL_URL)"]
     async fn live_council_v2_house_rules_edit_replaces_the_pinned_seat() {
-        house_rules_edit_replaces_the_pinned_seat(std::env::var("COUNCIL_URL").expect("COUNCIL_URL names the server")).await;
+        let url = std::env::var("NAGAYA_URL").or_else(|_| std::env::var("COUNCIL_URL")).expect("NAGAYA_URL or COUNCIL_URL names the server");
+        house_rules_edit_replaces_the_pinned_seat(url).await;
     }
 
     /// Live, by hand: [`seat_is_pinned_and_read_whole`] against a real
     /// server.
-    /// `COUNCIL_URL=http://100.65.47.5:8091 cargo test -p kaijutsu-kernel --lib live_council_v2 -- --ignored --nocapture`
+    /// `NAGAYA_URL=http://nagaya.example.ts.net:8091 cargo test -p kaijutsu-kernel --lib live_council_v2 -- --ignored --nocapture`
     /// Set `COUNCIL_MODEL` on a server that serves several models.
     #[tokio::test]
-    #[ignore = "needs a council v2 server at COUNCIL_URL"]
+    #[ignore = "needs a nagaya server at NAGAYA_URL (or COUNCIL_URL)"]
     async fn live_council_v2_seat_is_pinned_and_read_whole() {
-        seat_is_pinned_and_read_whole(std::env::var("COUNCIL_URL").expect("COUNCIL_URL names the server")).await;
+        let url = std::env::var("NAGAYA_URL").or_else(|_| std::env::var("COUNCIL_URL")).expect("NAGAYA_URL or COUNCIL_URL names the server");
+        seat_is_pinned_and_read_whole(url).await;
     }
 }

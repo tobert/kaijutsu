@@ -63,10 +63,10 @@ rusqlite.workspace = true
 # the ledger crate its own `&Connection`, same pattern as `hook_scripts`.
 approval-ledger.workspace = true
 
-# The council v2 client: chat turns and the council gate's decision calls
+# The nagaya client: chat turns and the council gate's decision calls
 # (docs/council-backend.md).
 kaijutsu-council.workspace = true
-gogi-proto.workspace = true
+nagaya-api.workspace = true
 
 # Claude Code's per-session peer messaging socket: registry scan, liveness
 # guard, attribution envelope, frames, delivery (docs/cc-peer.md). Protocol
@@ -237,7 +237,7 @@ kaijutsu-hyoushigi = { workspace = true, features = ["test-util"] }
 kaijutsu-council = { workspace = true, features = ["test-util"] }
 # A tracer whose spans carry W3C contexts, for the trace-propagation tests.
 kaijutsu-telemetry = { workspace = true, features = ["test-util"] }
-gogi-fake = { workspace = true }
+nagaya-api-fake = { workspace = true }
 # Self-dependency so this crate's OWN `test-util` feature (KernelDb::temporary())
 # is enabled when building its integration tests under `tests/` — that build
 # links the lib as an ordinary dependency (no `cfg(test)`), so without this the

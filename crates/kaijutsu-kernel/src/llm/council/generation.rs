@@ -1,14 +1,14 @@
-//! Stateless turns on a council v2 `generate` server.
+//! Stateless turns on a nagaya `generate` server.
 //!
 //! Each turn sends the full conversation with `snap` markers at prefix boundaries so the server
 //! reuses the longest matching KV snapshot without holding client session state.
 
 use std::sync::Arc;
 
-use gogi_proto::control::Control;
-use gogi_proto::generation::{GenerationRequest, Sample};
-use gogi_proto::identity::{Capability, ServedModel, ServerIdentity};
-use gogi_proto::{Context, Role as CouncilRole};
+use nagaya_api::control::Control;
+use nagaya_api::generation::{GenerationRequest, Sample};
+use nagaya_api::identity::{Capability, ServedModel, ServerIdentity};
+use nagaya_api::{Context, Role as CouncilRole};
 use kaijutsu_council::CouncilError;
 
 use super::reply::Reply;
@@ -16,7 +16,7 @@ use super::{build, Client, Stream, Turn};
 use crate::llm::stream::BuildOpts;
 use crate::llm::{LlmError, LlmResult, Message};
 
-/// The server identity a council v2 reply reports its usage under.
+/// The server identity a nagaya reply reports its usage under.
 pub(super) struct ReplyIdentity {
     pub(super) model: String,
     pub(super) weight_hash: String,
@@ -26,7 +26,7 @@ impl Client {
     /// The served model `model` names, which must list `generate`. The
     /// identity is read when none is cached, when the cached one is older
     /// than `identity_max_age`, or after a generation refused for its `thinking`
-    /// ([`Client::forget_identity`]). A server without council v2 answers the
+    /// ([`Client::forget_identity`]). A server without a nagaya identity answers the
     /// identity with 404, 405, or 501, and is refused as one. A model the
     /// server does not serve by that name or alias, or serves without
     /// `generate`, is refused naming what it serves. The server answers a
@@ -47,9 +47,9 @@ impl Client {
         Ok((served.clone(), identity.has(Capability::Objects)))
     }
 
-    /// The server's council v2 identity: the cached one, or one read when
+    /// The server's nagaya identity: the cached one, or one read when
     /// none is cached or the cached one is older than `identity_max_age`. A
-    /// server without council v2 answers the identity with 404, 405, or 501,
+    /// server without a nagaya identity answers the identity with 404, 405, or 501,
     /// and is refused as one.
     pub(super) async fn read_identity(&self, turn: &Turn) -> LlmResult<ServerIdentity> {
         let cell = {
@@ -65,8 +65,8 @@ impl Client {
                     .call(turn, false, |_| async {
                         self.client.identity().await.map_err(|e| match e.status() {
                             Some(404 | 405 | 501) => CouncilError::Request(format!(
-                                "{e}; the server has no council v2 identity, so it cannot take turns. \
-                                 Point the backend at a council v2 server"
+                                "{e}; the server has no nagaya identity, so it cannot take turns. \
+                                 Point the backend at a nagaya server"
                             )),
                             _ => e,
                         })
@@ -78,14 +78,14 @@ impl Client {
         Ok(identity.clone())
     }
 
-    /// Drops the cached council v2 identity, so the next turn reads it
+    /// Drops the cached nagaya identity, so the next turn reads it
     /// again. A generation refused for its `thinking` calls this: the
     /// served model no longer declares what the identity said.
     pub(super) fn forget_identity(&self) {
         *self.identity.lock() = Arc::default();
     }
 
-    /// A streamed turn as a council v2 generation after the whole
+    /// A streamed turn as a nagaya generation after the whole
     /// conversation.
     pub(super) async fn stream_generation(
         &self,
@@ -119,15 +119,15 @@ impl Client {
                 match serde_json::from_str::<serde_json::Value>(&text)
                     .map_err(|e| format!("invalid JSON: {e}"))
                     .and_then(|val| {
-                        gogi_proto::spec::parse_spec(&val, &gogi_proto::spec::SpecRules::default())
+                        nagaya_api::spec::parse_spec(&val, &nagaya_api::spec::SpecRules::default())
                             .map_err(|e| format!("invalid council spec: {e:?}"))
                     }) {
                     Ok(spec) => match self.ensure_spec(&turn, &spec).await {
                         Ok(_) => {
-                            decisions.push(gogi_proto::generation::RidingDecision {
+                            decisions.push(nagaya_api::generation::RidingDecision {
                                 spec_id: spec.id(),
                                 ask: None,
-                                when: gogi_proto::generation::RideWhen::After,
+                                when: nagaya_api::generation::RideWhen::After,
                             });
                             ride_spec = Some(spec);
                         }
@@ -144,7 +144,7 @@ impl Client {
 
         let request = GenerationRequest {
             model: identity.model.clone(),
-            context: Context { thinking, tools, queue: None, control: opts.controls.clone(), messages },
+            context: Context { thinking, tools, queue: None, control: opts.controls.clone(), layer_loop: None, cycles: None, messages },
             max_tokens,
             sample,
             stream: Some(true),
@@ -232,7 +232,7 @@ impl Client {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| {
                 LlmError::InvalidRequest(format!("council backend '{}': media {hash} holds bytes that are not base64: {e}", self.name))
             })?;
-            let id = gogi_proto::content_id(&bytes);
+            let id = nagaya_api::content_id(&bytes);
             let (_slot, held) = self.call(turn, false, |_| self.client.has_object(&id)).await?;
             if !held {
                 self.call(turn, false, |left| self.client.put_object(mime, bytes.clone(), left)).await?;

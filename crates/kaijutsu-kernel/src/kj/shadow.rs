@@ -708,7 +708,7 @@ mod tests {
     }
 
     fn object_put(bytes: &[u8], mime: &str) -> Reply {
-        http(201, json!({"id": gogi_proto::content_id(bytes), "mime": mime, "bytes": bytes.len()}).to_string())
+        http(201, json!({"id": nagaya_api::content_id(bytes), "mime": mime, "bytes": bytes.len()}).to_string())
     }
 
     fn generation(content: &str, model: &str) -> Reply {
@@ -858,10 +858,10 @@ mod tests {
         assert!(r.is_ok(), "{}", r.message());
         assert!(r.message().contains("a red square on white") && r.message().contains("rendition: "), "{}", r.message());
 
-        let id = gogi_proto::content_id(PICTURE);
+        let id = nagaya_api::content_id(PICTURE);
         assert_eq!(
             requests(&seen),
-            ["GET /council/v2/identity", &format!("HEAD /council/v2/objects/{id}"), &format!("PUT /council/v2/objects/{id}"), "POST /council/v2/generations"]
+            ["GET /v1/nagaya/identity", &format!("HEAD /v1/nagaya/objects/{id}"), &format!("PUT /v1/nagaya/objects/{id}"), "POST /v1/nagaya/generations"]
         );
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[3].body).unwrap();
         let messages = body["context"]["messages"].as_array().unwrap();
@@ -955,7 +955,7 @@ mod tests {
             matches!(&r, KjResult::Err(m) if m.contains("nagaya/qwen") && m.contains("image/jpeg") && m.contains("No model was called")),
             "{r:?}"
         );
-        assert_eq!(requests(&seen), ["GET /council/v2/identity"]);
+        assert_eq!(requests(&seen), ["GET /v1/nagaya/identity"]);
         assert!(
             w.d.kernel_db().lock().live_shadow(w.source, DESCRIBE_SHADOW).unwrap().is_none(),
             "a refused marker must not create an empty shadow"
@@ -1067,7 +1067,7 @@ mod tests {
         std::fs::write(&obj_path, b"").unwrap();
         let r = describe(&w.d, w.source, missing_bytes_img).await;
         assert!(matches!(&r, KjResult::Err(m) if m.contains("were not found in CAS")), "{r:?}");
-        assert_eq!(requests(&seen), ["GET /council/v2/identity"]);
+        assert_eq!(requests(&seen), ["GET /v1/nagaya/identity"]);
         assert!(w.d.kernel_db().lock().live_shadow(w.source, DESCRIBE_SHADOW).unwrap().is_none());
     }
 

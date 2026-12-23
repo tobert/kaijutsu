@@ -198,7 +198,7 @@ async fn judge_one(
 ) -> Judged {
     use approval_ledger::council::CouncilServer;
     use approval_ledger::council_observation::{CouncilObservationOutcome, NewCouncilObservation};
-    use gogi_proto::decision::PooledAnswer;
+    use nagaya_api::decision::PooledAnswer;
 
     let started = std::time::Instant::now();
     let label = read.shadow_label.clone();
@@ -283,7 +283,7 @@ async fn judge_one(
         Ok(response) => response,
         Err(cause) => return miss(judged, cause),
     };
-    if let Err(mismatch) = gogi_proto::math::verify(&response, &request.expect()) {
+    if let Err(mismatch) = nagaya_api::math::verify(&response, &request.expect()) {
         return miss(judged, format!("the answer's numbers do not recompute ({mismatch})"));
     }
     judged.observation.server = CouncilServer {

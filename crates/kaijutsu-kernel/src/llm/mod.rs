@@ -710,7 +710,7 @@ pub enum Provider {
     /// OpenAI's Responses API on a signed-in ChatGPT plan (see
     /// `llm/chatgpt/`).
     ChatGpt(chatgpt::Client),
-    /// A council v2 server (see `llm/council/`).
+    /// A nagaya server (see `llm/council/`).
     Council(council::Client),
     /// Google Gemini API (see `llm/gemini/`).
     Gemini(gemini::Client),
@@ -1765,11 +1765,11 @@ mod tests {
     /// refuses it before any request leaves.
     mod controls {
         use super::*;
-        use gogi_proto::control::{Control, ControlOp};
+        use nagaya_api::control::{Control, ControlOp};
 
         fn ablate() -> Control {
             Control {
-                vector: gogi_proto::ContentId::parse(format!("blake3:{}", "a".repeat(64))).unwrap(),
+                vector: nagaya_api::ContentId::parse(format!("blake3:{}", "a".repeat(64))).unwrap(),
                 op: ControlOp::Ablate,
                 strength: 1.0,
                 layers: None,

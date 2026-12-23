@@ -1,7 +1,7 @@
-//! Client for a council v2 server.
+//! Client for a nagaya server (`/v1/nagaya`).
 //!
 //! - [`client`]: [`CouncilClient`] HTTP transport and typed [`CouncilError`].
-//! - [`calls`]: council v2 calls as [`CouncilClient`] methods.
+//! - [`calls`]: `/v1/nagaya` calls as [`CouncilClient`] methods.
 //! - [`sse`]: SSE decoder for streamed replies.
 //! - [`json`]: order-preserving JSON value.
 
@@ -15,3 +15,5 @@ pub mod test_server;
 pub use calls::{GenerationEvent, GenerationStream};
 pub use client::{CouncilClient, CouncilError};
 pub use json::Json;
+pub use nagaya_api;
+pub use nagaya_client;

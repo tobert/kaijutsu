@@ -1614,9 +1614,9 @@ fn rotation_copies_the_control_list_to_the_successor() {
 }
 
 async fn rotation_copies_the_control_list_to_the_successor_body() {
-    use gogi_proto::control::{Control, ControlOp};
+    use nagaya_api::control::{Control, ControlOp};
     let f = rotation_fixture().await;
-    let vector = |c: char| gogi_proto::ContentId::parse(format!("blake3:{}", c.to_string().repeat(64))).unwrap();
+    let vector = |c: char| nagaya_api::ContentId::parse(format!("blake3:{}", c.to_string().repeat(64))).unwrap();
     let items = vec![
         Control { vector: vector('a'), op: ControlOp::Ablate, strength: 1.0, layers: Some([(12, 1.0), (3, 0.5)].into()) },
         Control { vector: vector('b'), op: ControlOp::Add, strength: -2.0, layers: None },

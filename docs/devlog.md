@@ -1296,3 +1296,15 @@ The layout now knows when each spot on the page sounds (`lay_out`). It is the
 common ground for a cursor, for tapping a bar, and for tying a reaction to the
 music. `frames.md` designs how a person's settings and reactions reach a model
 with the score, as reference and delta frames.
+
+## Moving off `gogi` onto `nagaya-api` (December 23)
+
+Kaijutsu previously depended on the external `gogi` protocol crate (`gogi-proto`)
+and spoke the `/council/v2/*` wire prefix. On 2026-12-23 the workspace switched
+to `nagaya-api` and `nagaya-client` directly, moving the nagaya-native wire
+routes to `/v1/nagaya/*` alongside standard OpenAI `/v1/*` compatibility.
+
+Keeping the kernel and `kaijutsu-council` aligned with `nagaya-api` removes the
+intermediate `gogi` dependency and separates nagaya-specific extensions
+(identity, specs, decisions, generations, objects, keeps, pins) cleanly under
+`/v1/nagaya/*` while leaving `/v1/*` for OpenAI-compatible clients.

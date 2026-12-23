@@ -9,7 +9,7 @@ use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 
-use gogi_proto::{ErrorBody, ErrorDetail, ErrorType, Invalid};
+use nagaya_api::{ErrorBody, ErrorDetail, ErrorType, Invalid};
 
 /// Longest slice of a response body kept in an error.
 const BODY_EXCERPT: usize = 512;
@@ -17,7 +17,7 @@ const BODY_EXCERPT: usize = 512;
 /// Why a call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CouncilError {
-    /// A council v2 route answered with an error status. `error` is the decoded
+    /// A nagaya (/v1/nagaya) route answered with an error status. `error` is the decoded
     /// body when it matched the contract's error object; `body` is the start
     /// of the raw text either way.
     #[error("council server answered {status}{}{}", .error.as_ref().map(|e| format!(": {:?}: {}", e.r#type, e.message)).unwrap_or_default(), request_note(.request_id))]
@@ -31,7 +31,7 @@ pub enum CouncilError {
         /// the body's `request_id`.
         request_id: Option<String>,
     },
-    /// A council v2 `413` of type `context_full`: the prompt leaves no room
+    /// A nagaya (/v1/nagaya) `413` of type `context_full`: the prompt leaves no room
     /// for a reply, and nothing ran. The caller forks the context.
     #[error("council server answered 413 context_full: {message}{}", request_note(.request_id))]
     ContextFull {
@@ -40,7 +40,7 @@ pub enum CouncilError {
         body: String,
         request_id: Option<String>,
     },
-    /// A council v2 stream's `error` event: the server failed after the
+    /// A nagaya (/v1/nagaya) stream's `error` event: the server failed after the
     /// stream began, and nothing more follows.
     #[error("council server failed mid-stream: {:?}: {}{}", .error.r#type, .error.message, request_note(.request_id))]
     Stream { error: ErrorDetail, request_id: Option<String> },
@@ -131,7 +131,7 @@ pub(crate) fn excerpt(body: &[u8]) -> String {
     text.chars().take(BODY_EXCERPT).collect()
 }
 
-/// A client for one council v2 server.
+/// A client for one nagaya (/v1/nagaya) server.
 #[derive(Clone, Debug)]
 pub struct CouncilClient {
     http: reqwest::Client,
@@ -267,9 +267,9 @@ impl CouncilClient {
             .map(Duration::from_secs);
         let request_id = resp
             .headers()
-            .get(gogi_proto::ids::REQUEST_ID_HEADER)
+            .get(nagaya_api::ids::REQUEST_ID_HEADER)
             .and_then(|v| v.to_str().ok())
-            .filter(|v| gogi_proto::ids::is_request_id(v))
+            .filter(|v| nagaya_api::ids::is_request_id(v))
             .map(str::to_string);
         let bytes = resp.bytes().await.map_err(map_reqwest)?.to_vec();
         Err(status_error(status, retry_after, request_id, &bytes))

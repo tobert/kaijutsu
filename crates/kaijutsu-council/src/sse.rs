@@ -1,4 +1,4 @@
-//! Server-sent event decoder for streamed council v2 replies.
+//! Server-sent event decoder for streamed nagaya (/v1/nagaya) replies.
 //!
 //! A stream must terminate with its final event; any other termination is an error.
 
