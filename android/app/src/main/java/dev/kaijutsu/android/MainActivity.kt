@@ -10,6 +10,7 @@ import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -185,9 +186,10 @@ class MainActivity : ComponentActivity() {
                 res.onSuccess { staged ->
                     imageState = ImageAttachmentState(staged = staged)
                 }.onFailure { err ->
+                    Log.e("KaijutsuImage", "Image load failed for uri=$uri", err)
                     Toast.makeText(
                         this@MainActivity,
-                        "Image load failed: ${err.message ?: "unknown"}",
+                        "Image load failed: ${err.message ?: err.javaClass.simpleName}",
                         Toast.LENGTH_LONG,
                     ).show()
                 }
