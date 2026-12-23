@@ -19,7 +19,8 @@ use kaijutsu_abc::engrave::EngravingOptions;
 use kaijutsu_audio::{BeatRef, LocalBeat};
 use openxr as xr;
 
-use crate::avatar::{BuddyActivity, EnsembleCandidate, GpuRoster, build_horizon_roster};
+use crate::avatar::{BuddyActivity, EnsembleCandidate, GpuRoster, PlacedBuddy, build_horizon_roster};
+use crate::bubbles::{BubbleCard, render_bubble_svg};
 use crate::distance;
 use crate::gate::{AgentGate, CALM_SECS_DEFAULT};
 use crate::input::{PadButton, XrAction, map_gamepad_button, parse_control_line};
@@ -360,17 +361,71 @@ impl GpuScoreTexture {
     }
 }
 
+fn rasterize_bubble(
+    card: &BubbleCard,
+    fontdb: &Arc<resvg::usvg::fontdb::Database>,
+) -> Result<RasterizedScore> {
+    let svg = render_bubble_svg(card);
+    let opts = resvg::usvg::Options {
+        fontdb: Arc::clone(fontdb),
+        font_family: "Liberation Sans".to_string(),
+        ..resvg::usvg::Options::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&svg, &opts)
+        .context("parsing thought-bubble SVG for Vulkan upload")?;
+    let size = tree.size();
+    let scale = 2.0_f32; // crisp 1120 px wide card
+    let width = ((size.width() * scale).round() as u32).clamp(1, 2048);
+    let height = ((size.height() * scale).round() as u32).clamp(1, 2048);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .context("allocating tiny-skia pixmap for bubble texture")?;
+    pixmap.fill(tiny_skia::Color::TRANSPARENT);
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Ok(RasterizedScore {
+        width,
+        height,
+        rgba: pixmap.take(),
+    })
+}
+
+fn write_roster_header(
+    roster_ptr: *mut u8,
+    placed: &[PlacedBuddy],
+    bubble_active: bool,
+    bubble_aspect: f32,
+) {
+    let mut gpu = GpuRoster::from_placed(placed);
+    gpu.meta[1] = if bubble_active { 1 } else { 0 };
+    gpu.meta[2] = bubble_aspect.to_bits();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            gpu.as_bytes().as_ptr(),
+            roster_ptr,
+            std::mem::size_of::<GpuRoster>(),
+        );
+    }
+}
+
 unsafe fn write_descriptor(
     device: &ash::Device,
     set: vk::DescriptorSet,
-    view: vk::ImageView,
+    score_view: vk::ImageView,
+    bubble_view: vk::ImageView,
     sampler: vk::Sampler,
     roster_buf: vk::Buffer,
     roster_size: vk::DeviceSize,
 ) {
-    let info = [vk::DescriptorImageInfo::default()
+    let score_info = [vk::DescriptorImageInfo::default()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(view)
+        .image_view(score_view)
+        .sampler(sampler)];
+    let bubble_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(bubble_view)
         .sampler(sampler)];
     let buf_info = [vk::DescriptorBufferInfo::default()
         .buffer(roster_buf)
@@ -381,12 +436,17 @@ unsafe fn write_descriptor(
             .dst_set(set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&info),
+            .image_info(&score_info),
         vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(1)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&buf_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&bubble_info),
     ];
     unsafe {
         device.update_descriptor_sets(&write, &[]);
@@ -947,6 +1007,11 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let dsl = device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
@@ -955,7 +1020,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
         let desc_pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -1013,7 +1078,42 @@ pub fn run(opts: RunOptions) -> Result<()> {
         let initial_raster = pending_raster.take().expect("initial score raster");
         let mut score_tex =
             GpuScoreTexture::upload(&vk_instance, phys, &device, queue, pool, &initial_raster)?;
-        write_descriptor(&device, desc_set, score_tex.view, sampler, roster_buf, roster_size);
+        let initial_bubble = BubbleCard::whisper("kaijutsu-xr", active_panel.title.clone());
+        let initial_bubble_raster = rasterize_bubble(&initial_bubble, &fontdb)?;
+        let mut bubble_tex =
+            GpuScoreTexture::upload(&vk_instance, phys, &device, queue, pool, &initial_bubble_raster)?;
+        let mut current_roster: Vec<PlacedBuddy> = build_horizon_roster(
+            &[
+                EnsembleCandidate {
+                    label: "senpai".into(),
+                    activity: BuddyActivity::Idle,
+                    last_activity_ms: 0,
+                },
+                EnsembleCandidate {
+                    label: "astra".into(),
+                    activity: BuddyActivity::Idle,
+                    last_activity_ms: 0,
+                },
+                EnsembleCandidate {
+                    label: "banto".into(),
+                    activity: BuddyActivity::Idle,
+                    last_activity_ms: 0,
+                },
+            ],
+            0,
+        );
+        let mut bubble_active = true;
+        write_roster_header(roster_ptr, &current_roster, bubble_active, bubble_tex.aspect);
+        let _ = initial_roster;
+        write_descriptor(
+            &device,
+            desc_set,
+            score_tex.view,
+            bubble_tex.view,
+            sampler,
+            roster_buf,
+            roster_size,
+        );
 
         let spv = |bytes: &[u8]| read_spv(&mut Cursor::new(bytes));
         let vert = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv(VERT_SPV)?), None)?;
@@ -1133,17 +1233,48 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         }
                         LiveEvent::Ensemble(placed) => {
                             device.wait_for_fences(&[fence], true, u64::MAX)?;
-                            let gpu_roster = GpuRoster::from_placed(&placed);
-                            std::ptr::copy_nonoverlapping(
-                                gpu_roster.as_bytes().as_ptr(),
+                            current_roster = placed;
+                            write_roster_header(
                                 roster_ptr,
-                                roster_size as usize,
+                                &current_roster,
+                                bubble_active,
+                                bubble_tex.aspect,
                             );
-                            let names: Vec<String> = placed
+                            let names: Vec<String> = current_roster
                                 .iter()
                                 .map(|b| format!("{}({:?})", b.label, b.activity))
                                 .collect();
                             eprintln!("live: ensemble [{}]", names.join(", "));
+                        }
+                        LiveEvent::Bubble(card) => {
+                            match rasterize_bubble(&card, &fontdb) {
+                                Ok(raster) => {
+                                    device.wait_for_fences(&[fence], true, u64::MAX)?;
+                                    let new_btex = GpuScoreTexture::upload(
+                                        &vk_instance, phys, &device, queue, pool, &raster,
+                                    )?;
+                                    write_descriptor(
+                                        &device,
+                                        desc_set,
+                                        score_tex.view,
+                                        new_btex.view,
+                                        sampler,
+                                        roster_buf,
+                                        roster_size,
+                                    );
+                                    let old_btex = std::mem::replace(&mut bubble_tex, new_btex);
+                                    old_btex.destroy(&device);
+                                    bubble_active = true;
+                                    write_roster_header(
+                                        roster_ptr,
+                                        &current_roster,
+                                        bubble_active,
+                                        bubble_tex.aspect,
+                                    );
+                                    eprintln!("bubble: {}: {}", card.target, card.text);
+                                }
+                                Err(e) => eprintln!("bubble raster failed: {e:#}"),
+                            }
                         }
                         LiveEvent::ScoreAbc { track_id, abc } => {
                             abc_source = abc;
@@ -1404,7 +1535,15 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 let new_tex = GpuScoreTexture::upload(
                     &vk_instance, phys, &device, queue, pool, &ready.raster,
                 )?;
-                write_descriptor(&device, desc_set, new_tex.view, sampler, roster_buf, roster_size);
+                write_descriptor(
+                    &device,
+                    desc_set,
+                    new_tex.view,
+                    bubble_tex.view,
+                    sampler,
+                    roster_buf,
+                    roster_size,
+                );
                 let old_tex = std::mem::replace(&mut score_tex, new_tex);
                 old_tex.destroy(&device);
                 active_panel = ready.panel;
@@ -1809,6 +1948,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             cap.destroy(&device);
         }
         score_tex.destroy(&device);
+        bubble_tex.destroy(&device);
         device.unmap_memory(roster_mem);
         device.destroy_buffer(roster_buf, None);
         device.free_memory(roster_mem, None);

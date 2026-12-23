@@ -20,9 +20,11 @@ struct GpuBuddy {
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer Roster {
-    uvec4 meta; // x: active buddy count (<= 8)
+    uvec4 meta; // x: active buddy count (<= 8), y: bubble active (0/1), z: float bits bubble aspect
     GpuBuddy buddies[8];
 } roster;
+
+layout(set = 0, binding = 2) uniform sampler2D bubbleTex;
 
 layout(push_constant) uniform Push {
     vec4 corner[4];
@@ -343,6 +345,27 @@ void main() {
                         * (rail_y * 0.65 + tick_bar * 0.35) * fade;
                 }
                 col += mix(vec3(0.18, 0.19, 0.22), vec3(0.10, 0.22, 0.28), calm) * border * 0.45;
+
+                // Crisp thought-bubble whisper / choices card floating gently above the score arc.
+                if (roster.meta.y != 0u) {
+                    float bub_aspect = max(uintBitsToFloat(roster.meta.z), 1.0);
+                    float bub_half_ang = 0.24;
+                    float bub_half_w = bub_half_ang * dist_m;
+                    float bub_half_h = bub_half_w / bub_aspect;
+                    float bub_y = y_offset + half_h + bub_half_h + 0.18 * (dist_m / 6.8);
+                    float bdx = abs(arc_x) - bub_half_w;
+                    float bdy = abs(p.y - bub_y) - bub_half_h;
+                    float bdist = length(max(vec2(bdx, bdy), 0.0)) + min(max(bdx, bdy), 0.0);
+                    if (bdist <= 0.0) {
+                        vec2 buv = vec2(
+                            (arc_x + bub_half_w) / (2.0 * bub_half_w),
+                            (bub_half_h - (p.y - bub_y)) / (2.0 * bub_half_h)
+                        );
+                        vec4 btex = texture(bubbleTex, buv);
+                        col = mix(col, btex.rgb * mix(1.0, 0.6, calm), btex.a);
+                        stand_t = min(stand_t, t_cyl);
+                    }
+                }
             }
         }
     }

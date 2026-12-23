@@ -6,6 +6,7 @@
 //! Vulkan/OpenXR + gamepad session.
 
 pub mod avatar;
+pub mod bubbles;
 pub mod canopy;
 pub mod distance;
 pub mod gate;

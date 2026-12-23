@@ -23,6 +23,7 @@ use kaijutsu_client::{
 use kaijutsu_types::{BlockQuery, ContentType, ContextId, Status};
 
 use crate::avatar::{BuddyActivity, EnsembleCandidate, PlacedBuddy, build_horizon_roster};
+use crate::bubbles::{BubbleCard, abc_title_whisper};
 
 /// Connection options for read-only live attach.
 #[derive(Clone, Debug)]
@@ -66,6 +67,7 @@ pub enum LiveEvent {
         context_count: usize,
     },
     Ensemble(Vec<PlacedBuddy>),
+    Bubble(BubbleCard),
 }
 
 /// Spawn the background Tokio/RPC bridge thread and return a receiver of
@@ -249,6 +251,12 @@ async fn run_bridge(
                                 && last_abc.as_deref() != Some(abc.as_str())
                             {
                                 last_abc = Some(abc.clone());
+                                if let Some(title) = abc_title_whisper(&abc) {
+                                    let _ = tx.send(LiveEvent::Bubble(BubbleCard::whisper(
+                                        label.clone(),
+                                        title,
+                                    )));
+                                }
                                 if tx.send(LiveEvent::ScoreAbc {
                                     track_id: label.clone(),
                                     abc,
@@ -348,6 +356,12 @@ async fn run_bridge(
                         match fetch_latest_abc(&actor, target_ctx).await {
                             Some(abc) => {
                                 last_abc = Some(abc.clone());
+                                if let Some(title) = abc_title_whisper(&abc) {
+                                    let _ = tx.send(LiveEvent::Bubble(BubbleCard::whisper(
+                                        label.clone(),
+                                        title,
+                                    )));
+                                }
                                 let _ = tx.send(LiveEvent::ScoreAbc {
                                     track_id: label,
                                     abc,
@@ -363,6 +377,12 @@ async fn run_bridge(
                         && last_abc.as_deref() != Some(abc.as_str())
                     {
                         last_abc = Some(abc.clone());
+                        if let Some(title) = abc_title_whisper(&abc) {
+                            let _ = tx.send(LiveEvent::Bubble(BubbleCard::whisper(
+                                label.clone(),
+                                title,
+                            )));
+                        }
                         let _ = tx.send(LiveEvent::ScoreAbc {
                             track_id: label,
                             abc,
