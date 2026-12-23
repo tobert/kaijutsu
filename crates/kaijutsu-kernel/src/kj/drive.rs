@@ -26,7 +26,8 @@ pub(crate) struct DriveArgs {
     /// Reasoning effort for this turn, or for `--for`. Afterwards the context
     /// goes back to its own. `persistent` lets gpt-6.3-astra pace itself over
     /// a long task, which can use more than `max`. Needs a GPT-6.1 or later
-    /// model on the Responses API, or gpt-6-astra.
+    /// model on the Responses API, or gpt-6-astra. On a ChatGPT plan backend
+    /// each change reads the context once without the prompt cache.
     #[arg(long, requires = "prompt", value_parser = crate::llm::effort::TURN_EFFORTS)]
     effort: Option<String>,
     /// Hold `--effort` for every turn in this span, however it starts: up to

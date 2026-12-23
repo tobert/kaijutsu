@@ -1326,6 +1326,12 @@ turn had already sent, and a turn that opened on a reply had nowhere to write
 it. Now the prompt only carries the request. The turn appends its own block,
 after its input, when the effort in force is not the one it needs.
 
+The first live turn showed that the ChatGPT plan route refuses the item from
+this client, with `subscription_sharing_unsupported_capability`, and that the
+context then failed every later turn. On that route the effort in force is now
+sent as the request's own, which it accepts. A change there costs one uncached
+read of the context.
+
 A character can also hold its contexts below the model's window with
 `--context-cap`. The window is a fact about the model; how full a working
 context should get is a choice about the character.

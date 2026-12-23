@@ -21,7 +21,18 @@ pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 /// backend in the warnings for knobs this route drops.
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
     warn_dropped(opts, backend_label);
-    common_request(opts, messages)
+    let mut body = common_request(opts, messages);
+    // The plan route refuses `configuration_update` from this client, so the
+    // effort in force is the request's own. A change then costs one read of
+    // the context without the prompt cache.
+    let input = body["input"].as_array_mut().expect("input is a list");
+    let in_force = input.iter().rev().find(|item| item["type"] == crate::llm::effort::UPDATE_ITEM)
+        .map(|item| item["reasoning"]["effort"].clone());
+    if let Some(effort) = in_force {
+        input.retain(|item| item["type"] != crate::llm::effort::UPDATE_ITEM);
+        body["reasoning"]["effort"] = effort;
+    }
+    body
 }
 
 /// A configurable Responses endpoint honors explicit output and sampling limits.
@@ -570,20 +581,40 @@ mod tests {
     /// model without support.
     #[test]
     fn an_effort_change_keeps_its_place() {
+        let api = |opts: BuildOpts, messages: &[Message]| api_request(&opts, messages, "test").unwrap();
         let to = |effort: &str| Message { role: Role::User, content: MessageContent::Blocks(vec![ContentBlock::Effort { effort: effort.into() }]), turn_scoped: false };
         let history = [Message::user("one"), Message::assistant("ok"), to("low"), to("max"), Message::user("two")];
-        let v = body(BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium"), &history);
+        let v = api(BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium"), &history);
         assert_eq!(v["input"][2], json!({ "type": "configuration_update", "reasoning": { "effort": "max" } }));
         assert_eq!(v["input"][3]["content"][0]["text"], "two");
         assert_eq!(v["reasoning"]["effort"], "medium");
-        let paced = body(BuildOpts::new("gpt-6.3-astra", 1).with_effort("persistent"), &history);
+        let paced = api(BuildOpts::new("gpt-6.3-astra", 1).with_effort("persistent"), &history);
         assert_eq!(paced["reasoning"]["effort"], "disabled");
         let moved = [Message::user("one"), to("persistent"), Message::user("two")];
-        let v = body(BuildOpts::new("gpt-6.1-sol", 1).with_effort("medium"), &moved);
+        let v = api(BuildOpts::new("gpt-6.1-sol", 1).with_effort("medium"), &moved);
         assert_eq!(v["input"][1]["reasoning"]["effort"], "medium");
-        assert_eq!(body(BuildOpts::new("gpt-6.3-astra", 1), &moved)["input"].as_array().unwrap().len(), 2, "no effort of its own to go back to");
-        let old = body(BuildOpts::new("gpt-5.5", 1).with_effort("medium"), &history);
+        assert_eq!(api(BuildOpts::new("gpt-6.3-astra", 1), &moved)["input"].as_array().unwrap().len(), 2, "no effort of its own to go back to");
+        let old = api(BuildOpts::new("gpt-5.5", 1).with_effort("medium"), &history);
         assert_eq!(old["input"].as_array().unwrap().len(), 3, "{old}");
+    }
+
+    /// The plan route refuses the item a change is made with, so there the
+    /// effort in force is the request's own.
+    ///
+    /// Falsified by an item on this route, or an effort other than the last.
+    #[test]
+    fn the_plan_route_takes_a_change_as_the_request_effort() {
+        let to = |effort: &str| Message {
+            role: Role::User, content: MessageContent::Blocks(vec![ContentBlock::Effort { effort: effort.into() }]), turn_scoped: false,
+        };
+        let opts = || BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium");
+        let mut history = vec![Message::user("one"), to("max"), Message::assistant("ok"), Message::user("two"), to("persistent")];
+        let v = body(opts(), &history);
+        assert_eq!(v["reasoning"]["effort"], "disabled");
+        assert_eq!(v["input"].as_array().unwrap().len(), 3, "{v}");
+        history.push(to("medium"));
+        assert_eq!(body(opts(), &history)["reasoning"]["effort"], "medium");
+        assert_eq!(body(opts(), &history[..1])["reasoning"]["effort"], "medium");
     }
 
     /// Tools are function tools; a request without tools names none.
