@@ -43,6 +43,7 @@ pub mod drive;
 pub mod ping;
 pub mod session;
 pub mod whoami;
+pub mod xr;
 mod skill;
 pub mod env_snapshot;
 pub mod fork;
@@ -450,6 +451,7 @@ impl KjDispatcher {
         warm_command::<board::BoardArgs>();
         warm_command::<roster::RosterArgs>();
         warm_command::<interrupt::InterruptArgs>();
+        warm_command::<xr::XrArgs>();
         warm_command::<watch::WatchArgs>();
         warm_command::<midi::MidiArgs>();
         warm_command::<mcp::McpArgs>();
@@ -789,6 +791,7 @@ impl KjDispatcher {
             "system" => boxed(|| self.dispatch_system(&argv[1..], caller)).await,
             "wait" => boxed(|| self.dispatch_wait(&argv[1..], caller)).await,
             "interrupt" => boxed(|| self.dispatch_interrupt(&argv[1..], caller)).await,
+            "xr" => boxed(|| self.dispatch_xr(&argv[1..], caller)).await,
             "stage" => boxed(|| self.dispatch_stage(&argv[1..], caller)).await,
             "drift" => boxed(|| self.dispatch_drift(&argv[1..], caller)).await,
             "cache" => self.dispatch_cache(&argv[1..], caller),
