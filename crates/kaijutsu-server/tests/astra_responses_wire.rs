@@ -23,7 +23,7 @@ async fn command(kj: &KernelHandle, root: ContextId, args: &[&str]) -> Option<Va
 }
 
 #[test]
-fn astra_keeps_encrypted_reasoning_across_a_drift_until_the_next_turn() {
+fn astra_keeps_encrypted_reasoning_across_a_drift_and_into_the_next_turn() {
     run_local(|| async {
         let (base, requests) = serve(vec![
             response(&[
@@ -86,7 +86,7 @@ fn astra_keeps_encrypted_reasoning_across_a_drift_until_the_next_turn() {
             assert!(request.header("authorization").is_none());
             serde_json::from_str::<Value>(&request.body).unwrap()
         }).collect::<Vec<_>>();
-        assert_eq!(bodies[0]["reasoning"], json!({"effort":"medium"}));
+        assert_eq!(bodies[0]["reasoning"], json!({"effort":"medium","context":"all_turns"}));
         assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "shell"));
         let continued = bodies[1]["input"].as_array().unwrap();
         let reasoning = continued.iter().position(|i| i["type"] == "reasoning").unwrap();
@@ -101,7 +101,7 @@ fn astra_keeps_encrypted_reasoning_across_a_drift_until_the_next_turn() {
         assert!(continued[reasoning + 3..].iter().any(|i| i["role"] == "user"
             && i["content"].to_string().contains("late observation")));
         assert!(bodies[2]["input"].to_string().contains("answer delivered"));
-        assert!(!bodies[2]["input"].to_string().contains("opaque"));
+        assert!(bodies[2]["input"].to_string().contains("opaque"), "a later turn keeps the reasoning");
     });
 }
 

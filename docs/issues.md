@@ -835,6 +835,7 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
     - `refused` (set by a 404, 405 or 426 upgrade answer) lasts until the registry is rebuilt.
     - A failed platform-verifier load is cached for the process.
     - For a model without `reasoning.context: "all_turns"` (before GPT-5.6, or a name that gives no version), a continued request leaves earlier turns' reasoning in the server's context while a full resend drops it (`build.rs`, `reads_every_turn`).
+    - Excluding or editing a Thinking block does not stop a continuation, because matching skips reasoning (`ws.rs`, `units`); the server still holds it until a full resend.
     - Cancel closes the connection rather than sending `response.interrupt`, so the next request opens a new connection and sends in full.
     - Two requests in flight for one context each take a connection; the one that finishes last is kept.
   - **`x-codex-turn-state` and client metadata.** Codex echoes this response header on later requests in a turn, likely for routing, and sends installation, window, and turn metadata. We ignore the header and send no such metadata; ours would carry kaijutsu's own names.

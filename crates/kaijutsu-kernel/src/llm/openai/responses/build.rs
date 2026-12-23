@@ -625,13 +625,12 @@ mod tests {
         assert!(first["content"][0].get("phase").is_none(), "phase sits on the item, not the part: {first}");
     }
 
-    /// Unless a character turns `replay_phase` on, no assistant message
-    /// carries a `phase`, whatever its position: the request is as it was
-    /// before the setting existed.
+    /// Unless a character turns `replay_phase` on, no `phase` is derived for a
+    /// message the server recorded none on.
     ///
     /// Falsified by a `phase` on any message when the setting is unset or off.
     #[test]
-    fn no_phase_is_sent_unless_replay_phase_is_on() {
+    fn no_phase_is_derived_unless_replay_phase_is_on() {
         let [call, result] = calls("c1", "looking");
         let history = [Message::user("one"), call, result, blocks_message("done"), Message::user("two")];
         for opts in [BuildOpts::new("m", 1), BuildOpts::new("m", 1).with_replay_phase("off")] {

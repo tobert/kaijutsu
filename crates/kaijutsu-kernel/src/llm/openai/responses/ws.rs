@@ -54,6 +54,10 @@ const PING_EVERY: Duration = Duration::from_secs(25);
 /// as lost.
 const PING_LIMIT: Duration = Duration::from_secs(10);
 
+/// The longest a request waits for its idle connection before it opens a new
+/// one.
+const HAND_BACK_LIMIT: Duration = Duration::from_secs(1);
+
 /// Keep `socket` alive until `stop` fires, then hand it back. The server
 /// drops a connection that leaves its pings unanswered, and a socket answers
 /// only while something reads it. `None` when the server closed it, sent
@@ -172,7 +176,13 @@ impl Pool {
         };
         // A hold that ended meanwhile has no receiver and answers `None`.
         let _ = parked.stop.send(());
-        let socket = parked.holding.await.ok().flatten()?;
+        let mut holding = parked.holding;
+        let Ok(held) = tokio::time::timeout(HAND_BACK_LIMIT, &mut holding).await else {
+            // Stuck sending a ping, so the connection is no use.
+            holding.abort();
+            return None;
+        };
+        let socket = held.ok().flatten()?;
         Some(Connection { socket, lease: parked.lease, last: parked.last })
     }
 
@@ -929,6 +939,21 @@ mod tests {
         assert!(seen.lock().unwrap()[0].pings > 1, "no ping while parked");
         stop.send(()).unwrap();
         assert!(holding.await.unwrap().is_some(), "the socket is handed back open");
+    }
+
+    /// A connection stuck sending a ping is given up, and the request goes on
+    /// without it.
+    #[tokio::test]
+    async fn a_stuck_parked_connection_does_not_hold_up_a_request() {
+        let pool = Pool::default();
+        let now = Instant::now();
+        let (stop, _stopped) = oneshot::channel();
+        pool.idle.lock().insert("s".into(), Parked {
+            stop, holding: tokio::spawn(std::future::pending()),
+            lease: Lease { opened: now, idle_since: now, bearer: "b".into() }, last: None,
+        });
+        let taken = tokio::time::timeout(Duration::from_secs(5), pool.take("s", "b")).await;
+        assert!(taken.expect("the wait is bounded").is_none());
     }
 
     /// A parked connection closes itself when its time is up, with no request
