@@ -199,7 +199,7 @@ impl Rig {
             principal_id: PrincipalId::new(), backend_id: backend.backend_id, model: "mock-model".into(),
             max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
             thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
-            replay_phase: None,
+            context_cap: None, replay_phase: None,
         };
         // Test setup stands in for the RPC layer's role check.
         let origin = HumanOrigin::from_verified_user_key(self.amy);
@@ -1065,7 +1065,7 @@ impl Rig {
             principal_id: principal, backend_id: backend.backend_id, model: "mock-model".into(),
             max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
             thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
-            replay_phase: None,
+            context_cap: None, replay_phase: None,
         }).unwrap();
     }
 
@@ -1143,7 +1143,7 @@ mod input_authority {
                 principal_id: performer.principal_id, backend_id: backend.backend_id, model: "mock-model".into(),
                 max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
                 thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
-                replay_phase: None,
+                context_cap: None, replay_phase: None,
             }).unwrap();
         }
 

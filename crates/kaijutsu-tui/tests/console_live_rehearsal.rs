@@ -174,7 +174,7 @@ impl Rig {
             principal_id, backend_id: backend.backend_id, model: "mock-model".into(),
             max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
             thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
-            replay_phase: None,
+            context_cap: None, replay_phase: None,
         };
         let sheet = PrincipalId::new();
         db.insert_character(&CharacterRow {

@@ -1114,6 +1114,9 @@ CREATE TABLE IF NOT EXISTS character_models (
     decide          TEXT CHECK (decide IS NULL OR decide != ''),
     -- The shell output a model reads whole, in KiB; NULL is the kernel default.
     preview_kib     INTEGER CHECK (preview_kib IS NULL OR preview_kib > 0),
+    -- The most tokens a context of this character should hold. A context slot
+    -- copies the smaller of this and the model's window as `context_window`.
+    context_cap     INTEGER CHECK (context_cap IS NULL OR context_cap > 0),
     -- The ChatGPT plan route's `text.verbosity` and reasoning summary; NULL
     -- sends no `text` field and asks for `auto`.
     verbosity       TEXT CHECK (verbosity IS NULL OR verbosity IN ('low', 'medium', 'high')),

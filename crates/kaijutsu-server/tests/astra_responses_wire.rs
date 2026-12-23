@@ -105,6 +105,144 @@ fn astra_keeps_encrypted_reasoning_across_a_drift_and_into_the_next_turn() {
     });
 }
 
+/// A driven prompt without the tag that names its sender.
+fn undriven(text: &str) -> String {
+    match text.strip_prefix("<drive from=").and_then(|rest| rest.split_once(">\n")) {
+        Some((_, prompt)) => prompt.trim_end_matches("\n</drive>").into(),
+        None => text.into(),
+    }
+}
+
+/// `kj drive --effort` changes one turn. Its item goes before the prompt, the
+/// next turn puts the context's effort back, and every request keeps the
+/// items before it and its own `reasoning.effort`.
+///
+/// Falsified by a missing or repeated item, a changed request effort, or a
+/// later turn left at the higher effort.
+#[test]
+fn a_driven_effort_lasts_one_turn() {
+    run_local(|| async {
+        let (base, requests) = kaijutsu_council::test_server::serve_with(|_| response(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"m"}}),
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+            json!({"type":"response.output_item.done","item":{"type":"message","id":"m"}}),
+        ])).await;
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        command(&kj, root, &["backend", "set", "gateway", "--kind", "openai-responses",
+            "--base-url", &format!("{base}/v1"), "--key-optional"]).await;
+        command(&kj, root, &["backend", "model", "set", "gateway", "gpt-6.3-astra", "--context-window", "272000"]).await;
+        let actor = rc_performer(&kj, "astra").await.unwrap();
+        command(&kj, root, &["character", "model", "set", &actor, "gateway/gpt-6.3-astra",
+            "--max-tokens", "2048", "--effort", "medium", "--reasoning-summary", "none"]).await;
+        let ctx = create_context_as(&kj, "probe", &actor).await.unwrap();
+        command(&kj, root, &["binding", "allow", "drive", "."]).await;
+        for drive in [
+            &["drive", "probe", "--prompt", "plain"][..],
+            &["drive", "probe", "--prompt", "think hard", "--effort", "max"],
+            &["drive", "probe"],
+            &["drive", "probe", "--prompt", "still normal"],
+        ] {
+            command(&kj, root, drive).await;
+            command(&kj, root, &["wait", "probe", "--timeout", "10"]).await;
+        }
+        let _ = ctx;
+
+        let seen = requests.lock().unwrap();
+        let bodies: Vec<Value> = seen.iter().map(|r| serde_json::from_str(&r.body).unwrap()).collect();
+        assert_eq!(bodies.len(), 4);
+        // Each effort change with the text of the item right before it.
+        let changes = |body: &Value| -> Vec<(String, String)> {
+            let input = body["input"].as_array().unwrap();
+            input.iter().enumerate().filter(|(_, i)| i["type"] == "configuration_update")
+                .map(|(n, i)| (i["reasoning"]["effort"].as_str().unwrap().into(),
+                    undriven(input[n - 1]["content"][0]["text"].as_str().unwrap())))
+                .collect()
+        };
+        let max = ("max".to_string(), "think hard".to_string());
+        // The bare drive opens on the reply.
+        let medium = ("medium".to_string(), "ok".to_string());
+        assert_eq!(changes(&bodies[0]), []);
+        assert_eq!(changes(&bodies[1]), [max.clone()]);
+        assert_eq!(changes(&bodies[2]), [max.clone(), medium.clone()]);
+        assert_eq!(changes(&bodies[3]), [max, medium]);
+        for pair in bodies.windows(2) {
+            let (before, after) = (pair[0]["input"].as_array().unwrap(), pair[1]["input"].as_array().unwrap());
+            assert_eq!(&after[..before.len()], &before[..], "a later request keeps the earlier one's items");
+            assert_eq!(pair[1]["reasoning"]["effort"], "medium");
+        }
+    });
+}
+
+/// `kj drive --effort persistent --for` holds over later turns and goes out as
+/// `disabled`; `--reset-effort` puts the context's effort back. A longer span
+/// than a day is refused.
+///
+/// Falsified by an item on a turn inside the span, a span that outlives the
+/// reset, or its end on the wire.
+#[test]
+fn an_effort_span_holds_until_it_is_reset() {
+    run_local(|| async {
+        let (base, requests) = kaijutsu_council::test_server::serve_with(|_| response(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"m"}}),
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+            json!({"type":"response.output_item.done","item":{"type":"message","id":"m"}}),
+        ])).await;
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        command(&kj, root, &["backend", "set", "gateway", "--kind", "openai-responses",
+            "--base-url", &format!("{base}/v1"), "--key-optional"]).await;
+        command(&kj, root, &["backend", "model", "set", "gateway", "gpt-6.3-astra", "--context-window", "272000"]).await;
+        let actor = rc_performer(&kj, "astra").await.unwrap();
+        command(&kj, root, &["character", "model", "set", &actor, "gateway/gpt-6.3-astra",
+            "--max-tokens", "2048", "--effort", "medium", "--reasoning-summary", "none"]).await;
+        let ctx = create_context_as(&kj, "probe", &actor).await.unwrap();
+        command(&kj, root, &["binding", "allow", "drive", "."]).await;
+        for drive in [
+            &["drive", "probe", "--prompt", "ship it", "--effort", "persistent", "--for", "8h"][..],
+            &["drive", "probe", "--prompt", "a kohai finished"],
+            &["drive", "probe", "--prompt", "stop there", "--reset-effort"],
+            &["drive", "probe", "--prompt", "ordinary"],
+        ] {
+            command(&kj, root, drive).await;
+            command(&kj, root, &["wait", "probe", "--timeout", "10"]).await;
+        }
+        let long: Vec<String> = ["drive", "probe", "--prompt", "x", "--effort", "max", "--for", "25h"].map(String::from).into();
+        let refused = kj.execute_kj_quiet(root, &long).await.unwrap();
+        assert!(refused.exit_code != 0 && refused.stderr.contains("up to 24h"), "{}", refused.stderr);
+        let _ = ctx;
+
+        let seen = requests.lock().unwrap();
+        let bodies: Vec<Value> = seen.iter().map(|r| serde_json::from_str(&r.body).unwrap()).collect();
+        assert_eq!(bodies.len(), 4);
+        // Each effort change with the text of the item right before it.
+        let changes = |body: &Value| -> Vec<(String, String)> {
+            let input = body["input"].as_array().unwrap();
+            input.iter().enumerate().filter(|(_, i)| i["type"] == "configuration_update")
+                .map(|(n, i)| (i["reasoning"]["effort"].as_str().unwrap().into(),
+                    undriven(input[n - 1]["content"][0]["text"].as_str().unwrap())))
+                .collect()
+        };
+        let run = ("disabled".to_string(), "ship it".to_string());
+        let over = ("medium".to_string(), "stop there".to_string());
+        assert_eq!(changes(&bodies[0]), [run.clone()]);
+        assert_eq!(changes(&bodies[1]), [run.clone()]);
+        assert_eq!(changes(&bodies[2]), [run.clone(), over.clone()]);
+        assert_eq!(changes(&bodies[3]), [run, over]);
+        let last = bodies[3]["input"].to_string();
+        assert!(!last.contains("kaijutsu_effort"), "{last}");
+        for pair in bodies.windows(2) {
+            let (before, after) = (pair[0]["input"].as_array().unwrap(), pair[1]["input"].as_array().unwrap());
+            assert_eq!(&after[..before.len()], &before[..], "a later request keeps the earlier one's items");
+            assert_eq!(pair[1]["reasoning"]["effort"], "medium");
+        }
+    });
+}
+
 /// Delegation runs through the shipped Astra gate. The child's reviewer
 /// follows a rotated senpai even when the reviewer reconnects from scratch.
 #[test]

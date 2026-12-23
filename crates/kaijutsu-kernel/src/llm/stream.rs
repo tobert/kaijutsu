@@ -140,6 +140,7 @@ pub fn request_shape(opts: &BuildOpts, messages: &[super::Message]) -> String {
                         ContentBlock::HostedCall { raw, .. } => ("hosted_call", raw.block.to_string().len()),
                         ContentBlock::HostedResult { raw, .. } => ("hosted_result", raw.block.to_string().len()),
                         ContentBlock::CitedText { text, .. } => ("cited_text", text.len()),
+                        ContentBlock::Effort { .. } => ("effort", 0),
                         ContentBlock::Reasoning { text, .. } => {
                             reasoning += 1;
                             ("reasoning", text.len())

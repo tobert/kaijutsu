@@ -59,7 +59,8 @@ pub(super) enum CharacterSlotCommand {
         /// Nucleus sampling, (0.0, 1.0]
         #[arg(long = "top-p")]
         top_p: Option<f64>,
-        /// Provider effort ladder token (e.g. low, high, max)
+        /// Provider effort ladder token (e.g. low, high, max). `persistent`
+        /// lets gpt-6.3-astra on the Responses API pace itself
         #[arg(long)]
         effort: Option<String>,
         /// Extended-thinking token budget
@@ -118,7 +119,8 @@ pub(super) enum CharacterModelCommand {
         /// Nucleus sampling, (0.0, 1.0]
         #[arg(long = "top-p")]
         top_p: Option<f64>,
-        /// Provider effort ladder token (e.g. low, high, max)
+        /// Provider effort ladder token (e.g. low, high, max). `persistent`
+        /// lets gpt-6.3-astra on the Responses API pace itself
         #[arg(long)]
         effort: Option<String>,
         /// Extended-thinking token budget
@@ -141,6 +143,13 @@ pub(super) enum CharacterModelCommand {
         /// copies this when it is made or rotated
         #[arg(long = "preview-kib", value_parser = clap::value_parser!(u32).range(PREVIEW_KIB_RANGE))]
         preview_kib: Option<u32>,
+        /// The most tokens this character's contexts should hold, when that is
+        /// less than the model's window. Fill percentages and the warning at
+        /// 90% count against it; nothing is cut or refused. Setting the model
+        /// without `--context-cap` clears it. A context copies this when it is
+        /// made or rotated
+        #[arg(long = "context-cap", value_parser = clap::value_parser!(u32).range(1..))]
+        context_cap: Option<u32>,
         /// Answer length the Responses API asks for (`text.verbosity`).
         /// Without it the request carries no length setting. Other backends
         /// ignore it. Setting the model without `--verbosity` clears it. A
@@ -262,6 +271,7 @@ pub(super) fn model_data(
         "thinking_style": m.thinking_style,
         "decide": m.decide,
         "preview_kib": m.preview_kib,
+        "context_cap": m.context_cap,
         "verbosity": m.verbosity,
         "reasoning_summary": m.reasoning_summary,
         "replay_phase": m.replay_phase,
@@ -280,6 +290,9 @@ pub(super) fn model_summary(
     }
     if let Some(kib) = m.preview_kib {
         knobs.push(format!("preview_kib={kib}"));
+    }
+    if let Some(cap) = m.context_cap {
+        knobs.push(format!("context_cap={cap}"));
     }
     if let Some(v) = &m.verbosity {
         knobs.push(format!("verbosity={v}"));
@@ -342,6 +355,7 @@ impl KjDispatcher {
                 thinking_style,
                 decide,
                 preview_kib,
+                context_cap,
                 verbosity,
                 reasoning_summary,
                 replay_phase,
@@ -388,6 +402,7 @@ impl KjDispatcher {
                     thinking_style,
                     decide,
                     preview_kib: preview_kib.map(i64::from),
+                    context_cap: context_cap.map(i64::from),
                     verbosity,
                     reasoning_summary,
                     replay_phase,
@@ -395,6 +410,7 @@ impl KjDispatcher {
                     return KjResult::Err(format!("kj character model set: {e}"));
                 }
                 let mut msg = format!("set the model of {character} → {backend}/{model}");
+                msg.push_str(&context_cap_warning(&db, &b, &model, context_cap));
                 msg.push_str(&max_tokens_warnings(&db, &character, &b, &model, max_tokens, thinking_budget));
                 KjResult::ok(msg)
             }
@@ -502,6 +518,25 @@ pub(super) fn hosted_summary(tool: &crate::llm::stream::HostedToolSpec) -> Strin
         out.push_str(&format!(" block={}", tool.blocked_domains.join(",")));
     }
     out
+}
+
+/// A note when the model's window is already below `cap`.
+fn context_cap_warning(
+    db: &crate::kernel_db::KernelDb, backend: &crate::kernel_db::BackendRow, model: &str, cap: Option<u32>,
+) -> String {
+    let window = db
+        .list_backend_models(backend.backend_id)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|r| r.model_id == model))
+        .and_then(|r| r.context_window);
+    match (cap, window) {
+        (Some(cap), Some(window)) if i64::from(cap) > window => format!(
+            " — WARN: the model's window here is {window}, below the {cap} cap, so contexts take {window}. \
+             `kj backend model set '{}' '{model}' --context-window N` raises it",
+            backend.name
+        ),
+        _ => String::new(),
+    }
 }
 
 /// Write-time warnings against the values a context would copy: the
@@ -805,6 +840,38 @@ mod tests {
         assert!(d.dispatch(&again, &test_caller()).await.is_ok());
         match d.dispatch(&argv(&["character", "model", "show", "house"]), &test_caller()).await {
             KjResult::Ok { data: Some(v), .. } => assert!(v["verbosity"].is_null() && v["reasoning_summary"].is_null() && v["replay_phase"].is_null(), "{v}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `--context-cap` is stored, shown and cleared by a set without it, and
+    /// a cap above the model's window says which one counts.
+    ///
+    /// Falsified by a cap lost on the way, or a high one taken silently.
+    #[tokio::test]
+    async fn a_context_cap_round_trips() {
+        let d = seeded().await;
+        let c = test_caller();
+        let window = argv(&["backend", "model", "set", "deepseek", "deepseek-flash", "--context-window", "500000"]);
+        assert!(d.dispatch(&window, &c).await.is_ok());
+        let set = |cap: &'static str| argv(&["character", "model", "set", "house", "deepseek/deepseek-flash", "--context-cap", cap]);
+        let show = argv(&["character", "model", "show", "house"]);
+
+        let r = d.dispatch(&set("272000"), &c).await;
+        assert!(r.is_ok() && !r.message().contains("below the"), "{}", r.message());
+        match d.dispatch(&show, &c).await {
+            KjResult::Ok { message, data: Some(v), .. } => {
+                assert!(message.contains("context_cap=272000"), "{message}");
+                assert_eq!(v["context_cap"], 272_000);
+            }
+            other => panic!("{other:?}"),
+        }
+        let r = d.dispatch(&set("900000"), &c).await;
+        assert!(r.is_ok() && r.message().contains("contexts take 500000"), "{}", r.message());
+        assert!(!d.dispatch(&set("0"), &c).await.is_ok());
+        assert!(d.dispatch(&argv(&["character", "model", "set", "house", "deepseek/deepseek-flash"]), &c).await.is_ok());
+        match d.dispatch(&show, &c).await {
+            KjResult::Ok { data: Some(v), .. } => assert!(v["context_cap"].is_null(), "{v}"),
             other => panic!("{other:?}"),
         }
     }
@@ -1518,7 +1585,7 @@ mod tests {
                 thinking_budget: None,
                 thinking_style: None,
                 decide: Some("/config/rc/musician/programs/bass-bars.json".into()),
-                preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+                preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
             })
             .unwrap();
             let ctx = kaijutsu_types::ContextId::new();

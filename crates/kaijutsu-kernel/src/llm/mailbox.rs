@@ -54,7 +54,7 @@ pub struct ConversationMailbox {
 }
 
 /// Keep-set `[0, marker]` plus the last `window` blocks (`None`/stale marker returns full log).
-fn hydration_keep_set(
+pub(crate) fn hydration_keep_set(
     blocks: &[BlockSnapshot],
     marker: Option<BlockId>,
     window: usize,

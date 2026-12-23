@@ -1043,7 +1043,7 @@ mod tests {
                 principal_id: who, backend_id: backend.backend_id, model: "mock-model".into(),
                 max_tokens: Some(4096), temperature: None, top_p: None, effort: Some("high".into()),
                 thinking_budget: None, thinking_style: None, decide: None, preview_kib: Some(16),
-                verbosity: Some("low".into()), reasoning_summary: Some("auto".into()), replay_phase: Some("on".into()),
+                verbosity: Some("low".into()), reasoning_summary: Some("auto".into()), context_cap: None, replay_phase: Some("on".into()),
             }).unwrap();
         }
         let ctx = register_context(&d, Some("slotted"), None, who);

@@ -1309,3 +1309,23 @@ The full body also stopped losing context. GPT-5.6 and later get every turn's
 reasoning back with `reasoning.context: "all_turns"`. Each message keeps the
 `phase` the server gave it, without `replay_phase`. When the API removes
 reasoning from a request, `llm.reasoning_removed` logs the reason.
+
+## Changing effort inside a conversation (December 23)
+
+`kj drive --effort` raises one turn, and `--for` holds an effort for up to a
+day. GPT-6.3 Astra also gets `persistent`, where the model paces itself; it is
+an ordinary effort name, so a character can run at it all the time. Codex
+sends the same mode as `disabled`.
+
+A first version had a separate persistent run with its own deadline and
+instructions. An effort that stands for a span covers it with less.
+
+The API takes a change as an input item that must stay where it was first
+sent. Writing it on the prompt that asked for it could edit a block a running
+turn had already sent, and a turn that opened on a reply had nowhere to write
+it. Now the prompt only carries the request. The turn appends its own block,
+after its input, when the effort in force is not the one it needs.
+
+A character can also hold its contexts below the model's window with
+`--context-cap`. The window is a fact about the model; how full a working
+context should get is a choice about the character.

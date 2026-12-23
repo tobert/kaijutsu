@@ -38,17 +38,10 @@ pub(in crate::llm::openai) fn api_request(opts: &BuildOpts, messages: &[Message]
     Ok(body)
 }
 
-/// Whether `model` takes `reasoning.context: "all_turns"`: GPT-5.6 and later,
-/// read from the `gpt-<major>[.<minor>]` name. A name that does not say, such
-/// as a gateway's own, is `false` and keeps the model's default.
+/// Whether `model` takes `reasoning.context: "all_turns"`: GPT-5.6 and later.
+/// A name that gives no version keeps the model's default.
 fn reads_every_turn(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-").and_then(|rest| rest.split('-').next()) else { return false };
-    let mut parts = version.split('.').map(str::parse::<u32>);
-    match (parts.next(), parts.next()) {
-        (Some(Ok(major)), None) => major >= 6,
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (5, 6),
-        _ => false,
-    }
+    crate::llm::effort::gpt_version(model).is_some_and(|version| version >= (5, 6))
 }
 
 fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
@@ -80,6 +73,29 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
         }
     }
 
+    // Changes from before a move to another model: one that takes none gets
+    // none, and one without the persistent mode gets its own effort instead.
+    let is_update = |item: &Value| item["type"] == crate::llm::effort::UPDATE_ITEM;
+    match &opts.effort {
+        Some(effort) if crate::llm::effort::model_takes_updates(&opts.model) => {
+            if !crate::llm::effort::model_persists(&opts.model) {
+                let unknown = crate::llm::effort::update_item(crate::llm::effort::PERSISTENT);
+                for item in input.iter_mut().filter(|item| **item == unknown) {
+                    *item = crate::llm::effort::update_item(effort);
+                }
+            }
+            // Of adjacent changes only the last counts, as Codex sends them.
+            input.dedup_by(|next, previous| {
+                let adjacent = is_update(next) && is_update(previous);
+                if adjacent {
+                    std::mem::swap(next, previous);
+                }
+                adjacent
+            });
+        }
+        _ => input.retain(|item| !is_update(item)),
+    }
+
     if opts.replay_phase.as_deref() == Some("on") {
         tag_phases(&mut input, &plain);
     }
@@ -107,7 +123,7 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
         body["prompt_cache_key"] = Value::String(session);
     }
     if let Some(effort) = &opts.effort {
-        body["reasoning"]["effort"] = Value::String(effort.clone());
+        body["reasoning"]["effort"] = Value::String(crate::llm::effort::wire(effort).into());
     }
     if opts.hosted.iter().any(|tool| tool.name == "web_search") {
         body["include"].as_array_mut().expect("include is a list").push(json!("web_search_call.action.sources"));
@@ -258,6 +274,7 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
                     Err(marker) => parts.push(json!({ "type": "input_text", "text": marker })),
                 }
             }
+            ContentBlock::Effort { effort } => out.push(crate::llm::effort::update_item(effort)),
             ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
             ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
         }
@@ -331,7 +348,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                     "arguments": input.to_string(),
                 }));
             }
-            ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
+            ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } | ContentBlock::Effort { .. } => {}
             // Lowering left only this dialect's own: the item is the call
             // and its answer, so it goes back once, as written.
             ContentBlock::HostedCall { raw, .. } => {
@@ -544,6 +561,29 @@ mod tests {
         let old = Message { role: Role::Assistant, content: MessageContent::Blocks(vec![old]), turn_scoped: false };
         let v = body(BuildOpts::new("m", 1), &[Message::user("go"), old]);
         assert_eq!(v["input"][1], json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "cited" }] }));
+    }
+
+    /// An effort change goes just before the message it applies from, and the
+    /// request's own effort stays; a model that refuses the item gets none.
+    ///
+    /// Falsified by a moved item, a changed request effort, or the item on a
+    /// model without support.
+    #[test]
+    fn an_effort_change_keeps_its_place() {
+        let to = |effort: &str| Message { role: Role::User, content: MessageContent::Blocks(vec![ContentBlock::Effort { effort: effort.into() }]), turn_scoped: false };
+        let history = [Message::user("one"), Message::assistant("ok"), to("low"), to("max"), Message::user("two")];
+        let v = body(BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium"), &history);
+        assert_eq!(v["input"][2], json!({ "type": "configuration_update", "reasoning": { "effort": "max" } }));
+        assert_eq!(v["input"][3]["content"][0]["text"], "two");
+        assert_eq!(v["reasoning"]["effort"], "medium");
+        let paced = body(BuildOpts::new("gpt-6.3-astra", 1).with_effort("persistent"), &history);
+        assert_eq!(paced["reasoning"]["effort"], "disabled");
+        let moved = [Message::user("one"), to("persistent"), Message::user("two")];
+        let v = body(BuildOpts::new("gpt-6.1-sol", 1).with_effort("medium"), &moved);
+        assert_eq!(v["input"][1]["reasoning"]["effort"], "medium");
+        assert_eq!(body(BuildOpts::new("gpt-6.3-astra", 1), &moved)["input"].as_array().unwrap().len(), 2, "no effort of its own to go back to");
+        let old = body(BuildOpts::new("gpt-5.5", 1).with_effort("medium"), &history);
+        assert_eq!(old["input"].as_array().unwrap().len(), 3, "{old}");
     }
 
     /// Tools are function tools; a request without tools names none.

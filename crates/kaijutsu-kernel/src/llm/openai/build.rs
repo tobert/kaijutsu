@@ -297,7 +297,7 @@ fn translate_user(msg: &Message, out: &mut Vec<RequestMessage>) {
                     // A user turn carrying ToolUse / Reasoning is nonsensical
                     // (those are assistant-side); ignore defensively.
                     ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
-                    ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
+                    ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } | ContentBlock::Effort { .. } => {}
                 }
             }
             if !parts.is_empty() {
@@ -385,7 +385,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<RequestMessage>, dialect: Di
                     }
                     // Tool results never appear in an assistant turn.
                     ContentBlock::ToolResult { .. } => {}
-                    ContentBlock::Media { .. } => {}
+                    ContentBlock::Media { .. } | ContentBlock::Effort { .. } => {}
                     ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {} // refused up front by `build_request`
                 }
             }

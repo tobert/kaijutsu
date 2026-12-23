@@ -151,12 +151,12 @@ fn warn_if_near_context_window(
         (estimate as f64 / window as f64) * 100.0
     };
     let detail = format!(
-        "conversation is an estimated ~{estimate} tokens against {model_name}'s {window}-token \
-         window (~{pct:.0}%). The turn was sent anyway; the provider is the hard limit. \
-         Remedies: exclude large blocks then fork; `kj fork --compact`; if this model's window \
-         is wrong, re-pin it with \
-         `kj backend model set '{provider_name}' '{model_name}' --context-window '<N>'` and rotate \
-         the context to bind it."
+        "conversation is an estimated ~{estimate} tokens against this context's {window}-token \
+         limit on {model_name} (~{pct:.0}%). The turn was sent anyway; the provider is the hard limit. \
+         Remedies: exclude large blocks then fork; `kj fork --compact`; if the limit is \
+         wrong, raise the character's `--context-cap` (`kj character model set`) or the model's window \
+         (`kj backend model set '{provider_name}' '{model_name}' --context-window '<N>'`), then \
+         rotate the context to bind it."
     );
     tracing::warn!("{detail}");
 
@@ -403,6 +403,36 @@ async fn wake_undelivered_input(
         }
     }
     panicked
+}
+
+/// Append the change of effort this turn needs, if any, after its input. A
+/// block of its own leaves everything the provider has read as it was.
+fn change_effort(
+    documents: &SharedBlockStore,
+    context_id: ContextId,
+    opening: &kaijutsu_types::BlockId,
+    base: &str,
+    model: &str,
+    policy: Option<(kaijutsu_types::BlockId, u32)>,
+) -> crate::BlockStoreResult<()> {
+    let blocks = documents.block_snapshots(context_id)?;
+    // The new block takes one place in the window.
+    let kept = policy.map(|(marker, window)| {
+        crate::llm::mailbox::hydration_keep_set(&blocks, Some(marker), (window as usize).saturating_sub(1))
+    });
+    let sent = |at: usize| kept.as_ref().is_none_or(|runs| runs.iter().any(|run| run.contains(&at)));
+    let now = kaijutsu_types::now_millis() as i64;
+    let Some(effort) = crate::llm::effort::change_for_turn(&blocks, sent, opening, base, model, now) else {
+        return Ok(());
+    };
+    // Before an unsent draft, where the turn's own output goes.
+    let mut after = *opening;
+    advance_write_point(&blocks, &mut after, |b| b.status == Status::Draft || b.is_held_drift());
+    let change = documents.insert_block_as(
+        context_id, None, Some(&after), Role::System, BlockKind::Notification,
+        format!("Reasoning effort is now {effort}."), Status::Done, ContentType::Plain, Some(PrincipalId::system()),
+    )?;
+    documents.set_provider_payload(context_id, &change, Some(crate::llm::effort::change_payload(&effort)))
 }
 
 /// Hydrate the conversation for one turn; fails the turn with an Error block on read failure.
@@ -2189,6 +2219,11 @@ async fn run_llm_stream(
     } else {
         InstructionForm::SystemText
     });
+    if let Some(base) = tunables.effort.as_deref()
+        && crate::llm::effort::supports_updates(provider.kind(), &model_name)
+    {
+        change_effort(&documents, context_id, &after_block_id, base, &model_name, hydration_policy)?;
+    }
     let mut messages = match hydrate_messages(
         &documents,
         context_id,

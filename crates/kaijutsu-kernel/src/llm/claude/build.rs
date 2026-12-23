@@ -688,6 +688,7 @@ fn build_block(block: &ContentBlock, dialect: Dialect) -> Option<RequestContent>
         ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => {
             Some(RequestContent::Raw(raw.block.clone()))
         }
+        ContentBlock::Effort { .. } => None,
     }
 }
 

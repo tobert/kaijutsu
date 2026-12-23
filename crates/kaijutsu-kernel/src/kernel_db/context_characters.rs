@@ -110,6 +110,8 @@ pub(super) struct ModelOnly {
     pub(super) verbosity: Option<String>,
     pub(super) reasoning_summary: Option<String>,
     pub(super) replay_phase: Option<String>,
+    /// Lowers the slot's `context_window`; the slot has no column for it.
+    pub(super) context_cap: Option<i64>,
 }
 
 /// One line of `context_character_migration_report`.
@@ -467,6 +469,7 @@ impl KernelDb {
                 verbosity: model.verbosity.clone(),
                 reasoning_summary: model.reasoning_summary.clone(),
                 replay_phase: model.replay_phase.clone(),
+                context_cap: model.context_cap,
             };
             self.copy_one_slot(context_id, MODEL, &subject, model.backend_id, &model.model, tunables.clone(), model_only)?;
             self.copy_character_hosted_tools(context_id, principal_id, model.backend_id)?;
@@ -540,7 +543,8 @@ impl KernelDb {
                 )));
             }
         }
-        let values = SlotValues::new(backend_id, model, tunables, model_only, max_tokens, model_row.and_then(|m| m.context_window));
+        let window = model_row.and_then(|m| m.context_window).into_iter().chain(model_only.context_cap).min();
+        let values = SlotValues::new(backend_id, model, tunables, model_only, max_tokens, window);
         insert_slot(&self.conn, context_id, role, &values)
     }
 

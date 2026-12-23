@@ -9,6 +9,7 @@ pub mod council;
 pub mod db_config;
 pub mod decisions;
 pub mod deepseek;
+pub mod effort;
 pub mod endpoint;
 pub mod gemini;
 pub mod hosted;
@@ -280,6 +281,9 @@ pub enum ContentBlock {
         text: String,
         citations: ProviderRaw,
     },
+    /// The reasoning effort from this place in the conversation on, in a user
+    /// message of its own ([`effort`]). Only the Responses API reads it.
+    Effort { effort: String },
 }
 
 /// A provider's own record of a block, replayed byte for byte only to the
@@ -1180,7 +1184,7 @@ impl Provider {
         self.kind().sends_output_limit()
     }
 
-    fn kind(&self) -> BackendKind {
+    pub(crate) fn kind(&self) -> BackendKind {
         match self {
             Self::Claude(_) => BackendKind::Anthropic,
             Self::DeepSeek(_) => BackendKind::DeepSeek,

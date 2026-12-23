@@ -164,7 +164,7 @@ fn assistant(index: usize, content: &MessageContent) -> LlmResult<(Walked, Vec<S
                         calls.push((id.clone(), name.clone(), arguments));
                         ids.push(id.clone());
                     }
-                    ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
+                    ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } | ContentBlock::Effort { .. } => {}
                     // `messages` refuses hosted content the lowering left.
                     ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
                 }
@@ -201,7 +201,7 @@ fn user(index: usize, content: &MessageContent, objects: &Objects, calls: &mut V
                 Some(Err(why)) => push_text(&mut parts, &format!("[media {hash} ({media_type}) omitted: {why}]")),
                 None => push_text(&mut parts, &format!("[media {hash} ({media_type}) omitted: its bytes were not found]")),
             },
-            ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
+            ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } | ContentBlock::Effort { .. } => {}
             ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
         }
     }
