@@ -20,7 +20,6 @@ pub mod hook_listener;
 pub mod hook_adapter;
 pub mod hook_types;
 mod models;
-pub mod pane;
 pub mod session_binding;
 mod skills;
 pub mod subscriptions;

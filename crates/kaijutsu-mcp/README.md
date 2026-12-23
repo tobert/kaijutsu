@@ -125,18 +125,6 @@ event into kernel blocks. See `contrib/claude-hooks.json` and
 `contrib/codex-hooks.json` for the configurations that invoke it, and
 `docs/cc-peer.md` for the event shapes and the adapters' contract.
 
-## Tmux pane helper
-
-`kaijutsu-mcp pane list|read|wake|enter` lets a helper agent watch other
-agents' tmux panes. It can type one fixed line or press Enter, and only in the
-panes named in `KJ_WAKE_PANES` (`"%12 %15"`), which you set when you start the
-helper. `wake` and `enter` need the stamp from the latest `read` and send
-nothing if the screen has changed since. The `tmux-wake` skill
-(`kj skill read tmux-wake`) tells the helper when to use each one.
-
-Run it on the machine that hosts the tmux server. In the helper's permissions,
-allow this command and no other shell command: the skill's limits are wording.
-
 ## Deployment on zorak
 
 `~/bin/kaijutsu-mcp` is a symlink into `target/debug`; `cargo build -p
