@@ -410,6 +410,9 @@ impl KjDispatcher {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
             };
+            if let Err(e) = db.require_local_execution(id) {
+                return KjResult::Err(format!("kj context rotate: {e}"));
+            }
             let named = match db.get_context(id) {
                 Ok(Some(row)) => row,
                 Ok(None) => return KjResult::Err(format!("kj context rotate: context {} not found", id.short())),

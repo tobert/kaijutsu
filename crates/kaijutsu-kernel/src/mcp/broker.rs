@@ -1607,8 +1607,18 @@ impl Broker {
         };
 
         let mut all: Vec<KernelTool> = Vec::new();
+        let bound = self.execution_binding(context_id).await?.is_some();
         for server in servers {
-            let tools = server.list_tools(ctx).await?;
+            let instance = server.instance_id().as_str();
+            if bound && instance != "builtin.shell" && !Self::bound_control(instance) {
+                continue;
+            }
+            let mut tools = server.list_tools(ctx).await?;
+            if bound && instance == "builtin.shell" {
+                for tool in &mut tools {
+                    tool.description = Some("Send exactly `pwd`, `cat .kaishd-sentinel`, or `git rev-parse HEAD` to the bound workspace. `kj context info .` runs in the kernel. Pass only command.".into());
+                }
+            }
             all.extend(
                 tools
                     .into_iter()
@@ -1672,6 +1682,22 @@ impl Broker {
         // Sorted by visible name to preserve provider prompt prefix caches across restarts.
         out.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(out)
+    }
+
+    fn bound_control(instance: &str) -> bool {
+        matches!(instance, "builtin.turn" | "builtin.notes" | "builtin.tasks" | "builtin.kernel_info"
+            | "builtin.tool_search" | "builtin.shell_operations")
+    }
+
+    async fn execution_binding(&self, context: ContextId) -> McpResult<Option<crate::execution::Binding>> {
+        let db = match self.kj_dispatcher().await {
+            Some(dispatcher) => dispatcher.kernel_db().clone(),
+            None => match self.db.read().await.clone() {
+                Some(db) => db,
+                None => return Ok(None),
+            },
+        };
+        db.lock().execution_binding(context).map_err(|e| McpError::BindingUnavailable { context, reason: e.to_string() })
     }
 
     /// Run a tool call through capability check, `PreCall`, server execution, and `PostCall`/`OnError`.
@@ -1778,6 +1804,27 @@ impl Broker {
             None => None,
         };
 
+        // Resolve placement before hooks can open an ask or inspect a local path.
+        let remote = match self.execution_binding(context).await? {
+            None => None,
+            Some(binding) => match (params.instance.as_str(), params.tool.as_str()) {
+                (instance, _) if Self::bound_control(instance) => None,
+                ("builtin.shell", "shell") => {
+                    use super::servers::shell::{BoundCommand, rejected};
+                    let Some(command) = BoundCommand::parse(&params)? else {
+                        return Ok(rejected("unsupported bound shell request; send one foreground probe or `kj context info .`"));
+                    };
+                    let effective = self.binding_checked(&context).await?;
+                    if !effective.allows_tool(&params.instance, &params.tool)
+                        || (matches!(&command, BoundCommand::Probe(_)) && !effective.allows(&Capability::Exec)) {
+                        return Err(McpError::CapabilityDenied { instance: params.instance, tool: params.tool });
+                    }
+                    Some((binding, command))
+                }
+                _ => return Err(McpError::Protocol("tool unsupported for a bound execution context".into())),
+            },
+        };
+
         // PreCall — may short-circuit the call entirely, or deny it outright.
         match self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, &cancel)
@@ -1848,8 +1895,13 @@ impl Broker {
         if let Some(reviewer) = ctx.inv.reviewer_id {
             span.record("reviewer.id", tracing::field::display(reviewer));
         }
-        let execution_owns_hooks = server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
-        let call_fut = server.call_tool(params, ctx, cancel_for_call).instrument(span);
+        let execution_owns_hooks = remote.is_none() && server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
+        let call_fut = async move {
+            match remote {
+                Some((binding, command)) => command.run(self, binding, ctx, cancel_for_call).await,
+                None => server.call_tool(params, ctx, cancel_for_call).await,
+            }
+        }.instrument(span);
 
         // Race against both the per-instance timeout and external cancellation.
         let call_result: Result<McpResult<KernelToolResult>, McpError> = tokio::select! {
@@ -2042,6 +2094,12 @@ impl Broker {
                     });
                 }
                 approval_ledger::types::AskVerdict::Escalate => {
+                    if let Some(context) = ctx.inv.context_id && self.execution_binding(context).await?.is_some() {
+                        return Ok(PhaseOutcome::Deny {
+                            hook_id: HookId(GATE_POLICY_SUBJECT.into()), ask: None,
+                            reason: "bound execution requires a deterministic allow; nothing was run".into(),
+                        });
+                    }
                     early_gate_config = Some(config.clone());
                 }
             }
@@ -2069,6 +2127,12 @@ impl Broker {
         };
         if snapshot.is_empty() {
             return Ok(PhaseOutcome::Continue);
+        }
+        if let Some((_, entry)) = snapshot.iter().find(|(_, entry)| matches!(&entry.action,
+            HookAction::Ask(_) | HookAction::Invoke(HookBody::Kaish(_) | HookBody::KaishPath(_))))
+            && let Some(context) = ctx.inv.context_id && self.execution_binding(context).await?.is_some() {
+            return Ok(PhaseOutcome::Deny { hook_id: entry.id.clone(), ask: None,
+                reason: "local shell hooks and approval requests are unavailable for bound execution".into() });
         }
         let mut ordered = snapshot;
         ordered.sort_by_key(|(idx, e)| (e.priority, *idx));

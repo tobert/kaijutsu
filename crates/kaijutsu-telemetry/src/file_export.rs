@@ -184,6 +184,19 @@ impl SpanExporter for FileSpanExporter {
     }
 }
 
+/// Write explicit log records synchronously to `logs.jsonl` only. This does
+/// not install a tracing subscriber or global provider, read OTLP settings,
+/// or merge environment attributes. Failed batches are dropped silently.
+pub fn file_logger_provider(dir: &Path, service: &'static str) -> opentelemetry_sdk::logs::SdkLoggerProvider {
+    let mut exporter = FileLogExporter::new(dir);
+    // A diagnostic about the sink can itself expose a private path or error.
+    *exporter.sink.warned.get_mut() = true;
+    opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_simple_exporter(exporter)
+        .with_resource(Resource::builder_empty().with_service_name(service).build())
+        .build()
+}
+
 /// Log exporter writing `ExportLogsServiceRequest` lines.
 #[derive(Debug)]
 pub(crate) struct FileLogExporter {
@@ -329,6 +342,27 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join(TRACES_FILE)).unwrap();
         let typed: ExportTraceServiceRequest = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(typed.resource_spans[0].scope_spans[0].spans[0].name, "tool.dispatch");
+    }
+
+    #[test]
+    fn isolated_logger_only_exports_explicit_records_and_service_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = file_logger_provider(dir.path(), "local-test");
+        tracing::warn!("not an explicit record");
+        let logger = provider.logger("local-test");
+        let mut record = logger.create_log_record();
+        record.set_body(AnyValue::from("explicit record"));
+        logger.emit(record);
+        provider.shutdown().unwrap();
+        let lines = read_lines(dir.path(), LOGS_FILE);
+        assert_eq!(lines.len(), 1);
+        let resource = &lines[0]["resourceLogs"][0];
+        let attrs = &resource["resource"]["attributes"];
+        assert_eq!(attrs.as_array().unwrap().len(), 1);
+        assert_eq!(string_attr(attrs, "service.name"), Some("local-test"));
+        let records = &resource["scopeLogs"][0]["logRecords"];
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["body"]["stringValue"], "explicit record");
     }
 
     #[test]

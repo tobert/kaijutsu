@@ -497,6 +497,30 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadMidiCli
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_uploadImageClip(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    context_id: JString,
+    image_bytes: jbyteArray,
+    caption: JString,
+    trigger_turn: jboolean,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let ctx = read_str(env, context_id)?;
+        let cap = read_str(env, caption)?;
+        let cap_opt = (!cap.trim().is_empty()).then_some(cap);
+        let jarr = unsafe { jni::objects::JByteArray::from_raw(image_bytes) };
+        let bytes = env
+            .convert_byte_array(&jarr)
+            .map_err(|e| format!("failed to read image byte array: {e}"))?;
+        let _ = jarr.into_raw();
+        let session = session_arc(handle)?;
+        session.upload_image_clip(&ctx, &bytes, cap_opt.as_deref(), trigger_turn != 0)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderSvgPng(
     mut env: JNIEnv,
     _class: JClass,

@@ -33,6 +33,7 @@ pub struct ShellSubmission {
 pub async fn submit(
     kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
 ) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
+    kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let (switches, receiver) = mpsc::unbounded_channel();
     let (reply, submitted) = oneshot::channel();
     let owner = kernel.clone();

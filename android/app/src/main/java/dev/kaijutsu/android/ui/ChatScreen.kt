@@ -35,9 +35,12 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -50,6 +53,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,13 +67,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -77,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.ImageAttachmentState
 import dev.kaijutsu.android.core.MobileAudioRef
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileSpan
@@ -116,12 +127,16 @@ fun ChatScreen(
     clipPreviewProgress: PlaybackProgress? = null,
     clipMediaVolumeWarning: String? = null,
     midiState: MidiMonitorState = MidiMonitorState(),
+    imageState: ImageAttachmentState = ImageAttachmentState(),
     detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
     loadingAudioHash: String? = null,
     showContextSwitcher: Boolean = true,
     immersiveReading: Boolean = false,
+    composeFullscreen: Boolean = false,
+    onRequestExpandCompose: () -> Unit = {},
+    onExitComposeToRead: () -> Unit = {},
     onExitImmersive: () -> Unit = {},
     onOpenContextSwitcher: () -> Unit,
     onToggleBlockFold: (String) -> Unit,
@@ -139,6 +154,10 @@ fun ChatScreen(
     onDiscardMidiClip: () -> Unit = {},
     onSaveMidiClipOnly: () -> Unit = {},
     onSendMidiClip: () -> Unit = {},
+    onPickImage: () -> Unit = {},
+    onDiscardImage: () -> Unit = {},
+    onSaveImageOnly: () -> Unit = {},
+    onSendImage: () -> Unit = {},
     onDiscardDraft: () -> Unit,
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
@@ -156,6 +175,50 @@ fun ChatScreen(
     modifier: Modifier = Modifier,
 ) {
     var fullscreenVisual by remember { mutableStateOf<MobileVisual?>(null) }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val composeFocusRequester = remember { FocusRequester() }
+
+    // Hoist TextFieldValue above the normal/fullscreen compose branches so both
+    // text and cursor/selection survive toggling between reading and editing.
+    var draftFieldValue by remember(contextId) {
+        mutableStateOf(
+            TextFieldValue(
+                text = draftText,
+                selection = TextRange(draftText.length),
+            ),
+        )
+    }
+    LaunchedEffect(draftText) {
+        if (draftText != draftFieldValue.text) {
+            val prevText = draftFieldValue.text
+            val prevSel = draftFieldValue.selection
+            val nextSel = if (draftText.length > prevText.length && prevSel.collapsed && prevSel.end == prevText.length) {
+                // STT final or share appended at the end — advance caret cleanly.
+                TextRange(draftText.length)
+            } else {
+                TextRange(
+                    prevSel.start.coerceIn(0, draftText.length),
+                    prevSel.end.coerceIn(0, draftText.length),
+                )
+            }
+            draftFieldValue = TextFieldValue(text = draftText, selection = nextSel)
+        }
+    }
+
+    val handleDraftValueChange: (TextFieldValue) -> Unit = { next ->
+        val textChanged = next.text != draftFieldValue.text
+        draftFieldValue = next
+        if (textChanged) {
+            onDraftTextChange(next.text)
+        }
+    }
+
+    LaunchedEffect(composeFullscreen) {
+        if (composeFullscreen) {
+            composeFocusRequester.requestFocus()
+        }
+    }
 
     fullscreenVisual?.let { visual ->
         FullscreenMediaDialog(
@@ -165,9 +228,134 @@ fun ChatScreen(
         )
     }
 
+    // Hoist transcript scroll state above the composeFullscreen toggle so reading
+    // position survives jumping between Read and fullscreen Compose.
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val latestBlocks by rememberUpdatedState(blocks)
+    val latestAnchor by rememberUpdatedState(initialScrollAnchor)
+    val latestSaveAnchor by rememberUpdatedState(onSaveScrollAnchor)
+
+    var restoredForContextKey by remember { mutableStateOf<String?>(null) }
+    var lastSeenTailId by remember(contextId) { mutableStateOf<String?>(null) }
+    var hasUnreadBelow by remember(contextId) { mutableStateOf(false) }
+
+    val isNearBottom by remember {
+        derivedStateOf {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            val lastVisible = visible.lastOrNull()?.index
+            ReadingPositionMath.isNearBottom(lastVisible, latestBlocks.size)
+        }
+    }
+
+    // Instant snap when entering a context (or once cached/live blocks first populate).
+    val restoreKey = if (blocks.isEmpty()) null else (contextId ?: "__default__")
+    LaunchedEffect(restoreKey) {
+        if (restoreKey == null || restoredForContextKey == restoreKey) return@LaunchedEffect
+        val target = ReadingPositionMath.resolveChatScrollTarget(latestBlocks, latestAnchor)
+        if (target != null) {
+            listState.scrollToItem(target.first, target.second)
+        }
+        restoredForContextKey = restoreKey
+        lastSeenTailId = latestBlocks.lastOrNull()?.id
+        hasUnreadBelow = false
+    }
+
+    // Follow new blocks ONLY when already at the bottom; never yank a user reading history.
+    val tailId = blocks.lastOrNull()?.id
+    LaunchedEffect(tailId) {
+        val prevTail = lastSeenTailId
+        if (tailId == null || restoredForContextKey != restoreKey) return@LaunchedEffect
+        if (prevTail != null && prevTail != tailId) {
+            if (isNearBottom) {
+                listState.animateScrollToItem(blocks.lastIndex)
+                hasUnreadBelow = false
+            } else {
+                hasUnreadBelow = true
+            }
+        }
+        lastSeenTailId = tailId
+    }
+
+    // Persist settled reading anchor by stable block ID.
+    LaunchedEffect(contextId, listState) {
+        val ctx = contextId ?: return@LaunchedEffect
+        snapshotFlow {
+            Triple(
+                listState.isScrollInProgress,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+            )
+        }
+            .distinctUntilChanged()
+            .collect { (scrolling, firstIdx, offsetPx) ->
+                if (scrolling) return@collect
+                if (restoredForContextKey != ctx) return@collect
+                val curBlocks = latestBlocks
+                if (curBlocks.isEmpty()) return@collect
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+                val atBottom = ReadingPositionMath.isNearBottom(lastVisible, curBlocks.size)
+                if (atBottom) {
+                    hasUnreadBelow = false
+                }
+                val anchorBlockId = curBlocks.getOrNull(firstIdx)?.id
+                latestSaveAnchor(
+                    ctx,
+                    ChatScrollAnchor(
+                        blockId = anchorBlockId,
+                        offsetPx = offsetPx,
+                        atBottom = atBottom,
+                    ),
+                )
+            }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        // Destination & identity header ("Who can hear me?") — hidden during full-screen reading.
-        if (!immersiveReading) {
+        // Header: compact Read bar during fullscreen compose, normal header otherwise.
+        if (composeFullscreen) {
+            Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onExitComposeToRead()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Read", maxLines = 1, softWrap = false)
+                    }
+                    Text(
+                        text = contextLabel.ifBlank { "Draft" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (draftFieldValue.text.isNotEmpty() && activeDraftStatusLabel(draftPhase) == null) {
+                        Text(
+                            text = "${draftFieldValue.text.length}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        } else if (!immersiveReading) {
             Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
@@ -233,89 +421,7 @@ fun ChatScreen(
             }
         }
 
-        // Transcript — snaps instantaneously to saved reading position on open/context
-        // switch (no slow animated crawl through history), tracks reading position by
-        // block ID, and only auto-follows new arrivals when already near the bottom.
-        val listState = rememberLazyListState()
-        val coroutineScope = rememberCoroutineScope()
-        val latestBlocks by rememberUpdatedState(blocks)
-        val latestAnchor by rememberUpdatedState(initialScrollAnchor)
-        val latestSaveAnchor by rememberUpdatedState(onSaveScrollAnchor)
-
-        var restoredForContextKey by remember { mutableStateOf<String?>(null) }
-        var lastSeenTailId by remember(contextId) { mutableStateOf<String?>(null) }
-        var hasUnreadBelow by remember(contextId) { mutableStateOf(false) }
-
-        val isNearBottom by remember {
-            derivedStateOf {
-                val visible = listState.layoutInfo.visibleItemsInfo
-                val lastVisible = visible.lastOrNull()?.index
-                ReadingPositionMath.isNearBottom(lastVisible, latestBlocks.size)
-            }
-        }
-
-        // Instant snap when entering a context (or once cached/live blocks first populate).
-        val restoreKey = if (blocks.isEmpty()) null else (contextId ?: "__default__")
-        LaunchedEffect(restoreKey) {
-            if (restoreKey == null || restoredForContextKey == restoreKey) return@LaunchedEffect
-            val target = ReadingPositionMath.resolveChatScrollTarget(latestBlocks, latestAnchor)
-            if (target != null) {
-                listState.scrollToItem(target.first, target.second)
-            }
-            restoredForContextKey = restoreKey
-            lastSeenTailId = latestBlocks.lastOrNull()?.id
-            hasUnreadBelow = false
-        }
-
-        // Follow new blocks ONLY when already at the bottom; never yank a user reading history.
-        val tailId = blocks.lastOrNull()?.id
-        LaunchedEffect(tailId) {
-            val prevTail = lastSeenTailId
-            if (tailId == null || restoredForContextKey != restoreKey) return@LaunchedEffect
-            if (prevTail != null && prevTail != tailId) {
-                if (isNearBottom) {
-                    listState.animateScrollToItem(blocks.lastIndex)
-                    hasUnreadBelow = false
-                } else {
-                    hasUnreadBelow = true
-                }
-            }
-            lastSeenTailId = tailId
-        }
-
-        // Persist settled reading anchor by stable block ID.
-        LaunchedEffect(contextId, listState) {
-            val ctx = contextId ?: return@LaunchedEffect
-            snapshotFlow {
-                Triple(
-                    listState.isScrollInProgress,
-                    listState.firstVisibleItemIndex,
-                    listState.firstVisibleItemScrollOffset,
-                )
-            }
-                .distinctUntilChanged()
-                .collect { (scrolling, firstIdx, offsetPx) ->
-                    if (scrolling) return@collect
-                    if (restoredForContextKey != ctx) return@collect
-                    val curBlocks = latestBlocks
-                    if (curBlocks.isEmpty()) return@collect
-                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-                    val atBottom = ReadingPositionMath.isNearBottom(lastVisible, curBlocks.size)
-                    if (atBottom) {
-                        hasUnreadBelow = false
-                    }
-                    val anchorBlockId = curBlocks.getOrNull(firstIdx)?.id
-                    latestSaveAnchor(
-                        ctx,
-                        ChatScrollAnchor(
-                            blockId = anchorBlockId,
-                            offsetPx = offsetPx,
-                            atBottom = atBottom,
-                        ),
-                    )
-                }
-        }
-
+        if (!composeFullscreen) {
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -455,318 +561,174 @@ fun ChatScreen(
                 }
             }
         }
+        } // end if (!composeFullscreen)
 
         if (!immersiveReading) {
-            HorizontalDivider()
+            if (!composeFullscreen) {
+                HorizontalDivider()
+            }
 
-            // Local-only draft + speech control deck (anchored at bottom for piano/one-hand reach)
+            // Local-only draft + speech control deck (anchored at bottom for piano/one-hand reach;
+            // expands in-place to fill the screen above the keyboard without dropping focus or caret).
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .then(if (composeFullscreen) Modifier.weight(1f) else Modifier)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-            // Explicit delivery / rotation / reconciliation banner ("Did it land?")
-            when (draftPhase) {
-                is DraftPhaseUi.OutcomeUnknown -> {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Outcome unknown: ${draftPhase.reason}",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Button(onClick = { onReconcilePending(draftPhase.pendingId) }) {
-                                Text("Check")
-                            }
-                        }
-                    }
-                }
-                is DraftPhaseUi.DestinationRotated -> {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Context rotated → ${draftPhase.successorLabel ?: "successor"}. Confirm destination before sending.",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Button(onClick = onConfirmRotatedSuccessor) {
-                                Text("Use new")
-                            }
-                        }
-                    }
-                }
-                else -> {
-                    if (detectedRotation != null) {
-                        RotationFollowBanner(
-                            rotation = detectedRotation,
-                            hasDraft = draftText.isNotBlank() || partialText.isNotBlank(),
-                            onFollow = onFollowRotatedSuccessor,
-                            onDismiss = onDismissRotatedNotice,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
+                DraftStatusBanners(
+                    draftPhase = draftPhase,
+                    detectedRotation = detectedRotation,
+                    hasDraft = draftText.isNotBlank() || partialText.isNotBlank(),
+                    onReconcilePending = onReconcilePending,
+                    onConfirmRotatedSuccessor = onConfirmRotatedSuccessor,
+                    onFollowRotatedSuccessor = onFollowRotatedSuccessor,
+                    onDismissRotatedNotice = onDismissRotatedNotice,
+                )
 
-            // Live status strip (words + state, never color alone)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = draftPhaseLabel(draftPhase),
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
-                    color = if (draftPhase is DraftPhaseUi.Listening) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-                AssistChip(
-                    onClick = onToggleSpeaker,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (speakerEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
-                    label = {
-                        Text(
-                            text = if (speakerEnabled) "Speaker: on" else "Speaker: off",
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    },
-                )
-            }
-
-            // Explicit USB MIDI rolling-buffer strip (shown when a MIDI clip is captured).
-            if (midiState.stagedClip != null) {
-                MidiClipStrip(
-                    midiState = midiState,
-                    destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
-                    hasCaption = draftText.isNotBlank(),
-                    onResliceWindow = onCaptureMidiWindow,
-                    onDiscard = onDiscardMidiClip,
-                    onSaveOnly = onSaveMidiClipOnly,
-                    onSend = onSendMidiClip,
-                )
-            } else if (midiState.connectedDeviceName != null) {
-                // Subtle USB MIDI pill only when a keyboard (e.g. RD-2000) is plugged in.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    AssistChip(
-                        onClick = { onCaptureMidiWindow(30) },
-                        enabled = midiState.bufferedNoteCount > 0,
-                        leadingIcon = {
-                            Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        label = {
-                            val notePart = midiState.lastNoteName?.let { " · $it" } ?: ""
-                            val susPart = if (midiState.sustainDown) " · Sus" else ""
-                            val countPart = if (midiState.bufferedNoteCount > 0) " (${midiState.bufferedNoteCount}n · Capture 30s)" else " · ready"
-                            Text(
-                                text = "${midiState.connectedDeviceName}$notePart$susPart$countPart",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                // Show phase text only while actively listening, transcribing, sending, or sent.
+                // Idle ("Mic closed") and Speaker state live as compact icons below the input box.
+                val activeStatus = activeDraftStatusLabel(draftPhase)
+                if (activeStatus != null) {
+                    Text(
+                        text = activeStatus,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = if (draftPhase is DraftPhaseUi.Listening) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
                 }
-            }
 
-            // Explicit Record Clip strip (live meter or spectral timeline + preview/save/send).
-            if (clipState !is ClipCaptureState.Idle) {
-                AudioClipStrip(
-                    clipState = clipState,
-                    destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
-                    hasCaption = draftText.isNotBlank(),
-                    previewProgress = clipPreviewProgress,
-                    mediaVolumeWarning = clipMediaVolumeWarning,
-                    onStopRecording = onStopClipRecording,
-                    onTogglePreview = onToggleClipPreview,
-                    onToggleAutoLevel = onToggleClipAutoLevel,
-                    onDiscardClip = onDiscardClip,
-                    onSaveClipOnly = onSaveClipOnly,
-                    onSendClip = onSendClip,
-                )
-            }
+                // Explicit gallery photo attachment strip (downscaled JPEG, EXIF stripped).
+                if (imageState.staged != null) {
+                    ImageClipStrip(
+                        imageState = imageState,
+                        destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
+                        hasCaption = draftText.isNotBlank(),
+                        onDiscard = onDiscardImage,
+                        onSaveOnly = onSaveImageOnly,
+                        onSend = onSendImage,
+                    )
+                }
 
-            // Provisional partial words render in place without scrolling transcript.
-            if (partialText.isNotBlank()) {
-                Text(
-                    text = partialText,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-
-            OutlinedTextField(
-                value = draftText,
-                onValueChange = onDraftTextChange,
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("Dictate or type a local draft (silence never sends)…") },
-                minLines = 1,
-                maxLines = 5,
-            )
-
-            // Large, flat-on-piano reachable controls: Discard | Listen | Rec | Send.
-            // On compact phones, drop button text so icons stay crisp on one row without wrapping.
-            val canDiscard = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening
-            val isListening = draftPhase is DraftPhaseUi.Listening
-            val isRecordingClip = clipState is ClipCaptureState.Recording
-            val clipSending = clipState is ClipCaptureState.Sending
-            val canSend = draftText.isNotBlank() &&
-                draftPhase !is DraftPhaseUi.Sending &&
-                draftPhase !is DraftPhaseUi.DestinationRotated &&
-                draftPhase !is DraftPhaseUi.OutcomeUnknown
-
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val showButtonLabels = maxWidth >= 460.dp
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (showButtonLabels) {
-                        OutlinedButton(
-                            onClick = onDiscardDraft,
-                            enabled = canDiscard,
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Discard", maxLines = 1, softWrap = false)
-                        }
-                    } else {
-                        OutlinedIconButton(
-                            onClick = onDiscardDraft,
-                            enabled = canDiscard,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Discard draft")
-                        }
-                    }
-
-                    if (isListening) {
-                        Button(
-                            onClick = onFinishListening,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                            ),
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Finish listening")
-                            if (showButtonLabels) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("Finish", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    } else {
-                        FilledTonalButton(
-                            onClick = onStartListening,
-                            enabled = !isRecordingClip && !clipSending,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp),
-                        ) {
-                            Icon(Icons.Default.Mic, contentDescription = if (showButtonLabels) null else "Listen")
-                            if (showButtonLabels) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("Listen", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-
-                    // Explicit Record Clip control (separate from STT Listen).
-                    if (isRecordingClip) {
-                        Button(
-                            onClick = onStopClipRecording,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                            ),
-                            modifier = Modifier.height(48.dp),
-                            contentPadding = PaddingValues(horizontal = if (showButtonLabels) 14.dp else 12.dp),
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Stop recording clip")
-                            if (showButtonLabels) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("Stop clip", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = onStartClipRecording,
-                            enabled = !clipSending,
-                            modifier = Modifier.height(48.dp),
-                            contentPadding = PaddingValues(horizontal = if (showButtonLabels) 14.dp else 12.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FiberManualRecord,
-                                contentDescription = if (showButtonLabels) null else "Record audio clip",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            if (showButtonLabels) {
-                                Spacer(Modifier.width(6.dp))
-                                Text("Rec", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-
-                    if (showButtonLabels) {
-                        Button(
-                            onClick = onSendDraft,
-                            enabled = canSend,
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Send", maxLines = 1, softWrap = false)
-                        }
-                    } else {
-                        FilledIconButton(
-                            onClick = onSendDraft,
-                            enabled = canSend,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
-                        }
+                // Explicit USB MIDI rolling-buffer strip (shown when a MIDI clip is captured).
+                if (midiState.stagedClip != null) {
+                    MidiClipStrip(
+                        midiState = midiState,
+                        destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
+                        hasCaption = draftText.isNotBlank(),
+                        onResliceWindow = onCaptureMidiWindow,
+                        onDiscard = onDiscardMidiClip,
+                        onSaveOnly = onSaveMidiClipOnly,
+                        onSend = onSendMidiClip,
+                    )
+                } else if (midiState.connectedDeviceName != null) {
+                    // Subtle USB MIDI pill only when a keyboard (e.g. RD-2000) is plugged in.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AssistChip(
+                            onClick = { onCaptureMidiWindow(30) },
+                            enabled = midiState.bufferedNoteCount > 0,
+                            leadingIcon = {
+                                Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = {
+                                val notePart = midiState.lastNoteName?.let { " · $it" } ?: ""
+                                val susPart = if (midiState.sustainDown) " · Sus" else ""
+                                val countPart = if (midiState.bufferedNoteCount > 0) " (${midiState.bufferedNoteCount}n · Capture 30s)" else " · ready"
+                                Text(
+                                    text = "${midiState.connectedDeviceName}$notePart$susPart$countPart",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
                     }
                 }
+
+                // Explicit Record Clip strip (live meter or spectral timeline + preview/save/send).
+                if (clipState !is ClipCaptureState.Idle) {
+                    AudioClipStrip(
+                        clipState = clipState,
+                        destinationLabel = clipDestinationLabel.ifBlank { contextLabel },
+                        hasCaption = draftText.isNotBlank(),
+                        previewProgress = clipPreviewProgress,
+                        mediaVolumeWarning = clipMediaVolumeWarning,
+                        onStopRecording = onStopClipRecording,
+                        onTogglePreview = onToggleClipPreview,
+                        onToggleAutoLevel = onToggleClipAutoLevel,
+                        onDiscardClip = onDiscardClip,
+                        onSaveClipOnly = onSaveClipOnly,
+                        onSendClip = onSendClip,
+                    )
+                }
+
+                // Provisional partial words render in place without scrolling transcript.
+                if (partialText.isNotBlank()) {
+                    Text(
+                        text = partialText,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                OutlinedTextField(
+                    value = draftFieldValue,
+                    onValueChange = handleDraftValueChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (composeFullscreen) Modifier.weight(1f) else Modifier)
+                        .focusRequester(composeFocusRequester),
+                    placeholder = { Text("Dictate or type a local draft…") },
+                    trailingIcon = if (!composeFullscreen) {
+                        {
+                            IconButton(onClick = onRequestExpandCompose) {
+                                Icon(
+                                    imageVector = Icons.Default.OpenInFull,
+                                    contentDescription = "Expand compose editor",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    minLines = 1,
+                    maxLines = if (composeFullscreen) Int.MAX_VALUE else 4,
+                )
+
+                ComposeActionRow(
+                    draftText = draftText,
+                    partialText = partialText,
+                    draftPhase = draftPhase,
+                    clipState = clipState,
+                    speakerEnabled = speakerEnabled,
+                    onToggleSpeaker = onToggleSpeaker,
+                    onDiscardDraft = onDiscardDraft,
+                    onStartListening = onStartListening,
+                    onFinishListening = onFinishListening,
+                    onStartClipRecording = onStartClipRecording,
+                    onStopClipRecording = onStopClipRecording,
+                    onPickImage = onPickImage,
+                    imageUploading = !imageState.uploadingLabel.isNullOrBlank(),
+                    onSendDraft = {
+                        if (composeFullscreen) {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onExitComposeToRead()
+                        }
+                        onSendDraft()
+                    },
+                )
             }
-        }
         }
     }
 }
@@ -1053,11 +1015,272 @@ private fun buildMarkdownAnnotatedString(
     }
 }
 
-private fun draftPhaseLabel(phase: DraftPhaseUi): String = when (phase) {
-    DraftPhaseUi.Idle -> "Mic closed"
+@Composable
+private fun DraftStatusBanners(
+    draftPhase: DraftPhaseUi,
+    detectedRotation: RotatedSuccessor?,
+    hasDraft: Boolean,
+    onReconcilePending: (String) -> Unit,
+    onConfirmRotatedSuccessor: () -> Unit,
+    onFollowRotatedSuccessor: () -> Unit,
+    onDismissRotatedNotice: () -> Unit,
+) {
+    when (draftPhase) {
+        is DraftPhaseUi.OutcomeUnknown -> {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Outcome unknown: ${draftPhase.reason}",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { onReconcilePending(draftPhase.pendingId) }) {
+                        Text("Check")
+                    }
+                }
+            }
+        }
+        is DraftPhaseUi.DestinationRotated -> {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Context rotated → ${draftPhase.successorLabel ?: "successor"}. Confirm destination before sending.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = onConfirmRotatedSuccessor) {
+                        Text("Use new")
+                    }
+                }
+            }
+        }
+        else -> {
+            if (detectedRotation != null) {
+                RotationFollowBanner(
+                    rotation = detectedRotation,
+                    hasDraft = hasDraft,
+                    onFollow = onFollowRotatedSuccessor,
+                    onDismiss = onDismissRotatedNotice,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComposeActionRow(
+    draftText: String,
+    partialText: String,
+    draftPhase: DraftPhaseUi,
+    clipState: ClipCaptureState,
+    speakerEnabled: Boolean,
+    onToggleSpeaker: () -> Unit,
+    onDiscardDraft: () -> Unit,
+    onStartListening: () -> Unit,
+    onFinishListening: () -> Unit,
+    onStartClipRecording: () -> Unit,
+    onStopClipRecording: () -> Unit,
+    onPickImage: () -> Unit,
+    imageUploading: Boolean,
+    onSendDraft: () -> Unit,
+) {
+    // Large, flat-on-piano reachable controls: Speaker | Discard | Listen | Rec | Send.
+    // On compact phones, drop button text so icons stay crisp on one row without wrapping.
+    val canDiscard = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening
+    val isListening = draftPhase is DraftPhaseUi.Listening
+    val isRecordingClip = clipState is ClipCaptureState.Recording
+    val clipSending = clipState is ClipCaptureState.Sending
+    val canSend = draftText.isNotBlank() &&
+        draftPhase !is DraftPhaseUi.Sending &&
+        draftPhase !is DraftPhaseUi.DestinationRotated &&
+        draftPhase !is DraftPhaseUi.OutcomeUnknown
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val showButtonLabels = maxWidth >= 500.dp
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (speakerEnabled) {
+                FilledTonalIconButton(
+                    onClick = onToggleSpeaker,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = "Speaker on — tap to mute spoken replies",
+                    )
+                }
+            } else {
+                OutlinedIconButton(
+                    onClick = onToggleSpeaker,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                        contentDescription = "Speaker off — tap to speak new replies aloud",
+                    )
+                }
+            }
+
+            if (showButtonLabels) {
+                OutlinedButton(
+                    onClick = onDiscardDraft,
+                    enabled = canDiscard,
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Discard", maxLines = 1, softWrap = false)
+                }
+            } else {
+                OutlinedIconButton(
+                    onClick = onDiscardDraft,
+                    enabled = canDiscard,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Discard draft")
+                }
+            }
+
+            if (isListening) {
+                Button(
+                    onClick = onFinishListening,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Finish listening (mic open)")
+                    if (showButtonLabels) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("Finish", maxLines = 1, softWrap = false)
+                    }
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = onStartListening,
+                    enabled = !isRecordingClip && !clipSending,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = if (showButtonLabels) null else "Mic closed — tap to listen")
+                    if (showButtonLabels) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("Listen", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+
+            // Explicit Record Clip control (separate from STT Listen).
+            if (isRecordingClip) {
+                Button(
+                    onClick = onStopClipRecording,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.height(48.dp),
+                    contentPadding = PaddingValues(horizontal = if (showButtonLabels) 14.dp else 12.dp),
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Stop recording clip")
+                    if (showButtonLabels) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("Stop clip", maxLines = 1, softWrap = false)
+                    }
+                }
+            } else if (showButtonLabels) {
+                OutlinedButton(
+                    onClick = onStartClipRecording,
+                    enabled = !clipSending,
+                    modifier = Modifier.height(48.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FiberManualRecord,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Rec", maxLines = 1, softWrap = false)
+                }
+            } else {
+                OutlinedIconButton(
+                    onClick = onStartClipRecording,
+                    enabled = !clipSending,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FiberManualRecord,
+                        contentDescription = "Record audio clip",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            OutlinedIconButton(
+                onClick = onPickImage,
+                enabled = !imageUploading && !clipSending,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PhotoLibrary,
+                    contentDescription = "Attach image from gallery",
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            if (showButtonLabels) {
+                Button(
+                    onClick = onSendDraft,
+                    enabled = canSend,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Send", maxLines = 1, softWrap = false)
+                }
+            } else {
+                FilledIconButton(
+                    onClick = onSendDraft,
+                    enabled = canSend,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
+                }
+            }
+        }
+    }
+}
+
+private fun activeDraftStatusLabel(phase: DraftPhaseUi): String? = when (phase) {
+    DraftPhaseUi.Idle, DraftPhaseUi.Draft -> null
     is DraftPhaseUi.Listening -> "Listening · ${phase.elapsedSec}s (mic open)"
     is DraftPhaseUi.Transcribing -> "Transcribing… (mic closed)"
-    DraftPhaseUi.Draft -> "Draft ready · tap Send when ready"
     is DraftPhaseUi.Sending -> "Sending to kernel…"
     is DraftPhaseUi.Sent -> "Sent ✓"
     is DraftPhaseUi.OutcomeUnknown -> "Outcome unknown · check before retrying"

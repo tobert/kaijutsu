@@ -537,6 +537,14 @@ CREATE INDEX IF NOT EXISTS idx_block_row_divergences_block
 -- data.
 
 -- ── Context Shell / Env ─────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS context_execution (
+    context_id  BLOB NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
+    provider    TEXT NOT NULL,
+    workspace   TEXT NOT NULL,
+    generation  TEXT NOT NULL,
+    fingerprint TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS context_shell (
     context_id  BLOB NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
     cwd         TEXT,

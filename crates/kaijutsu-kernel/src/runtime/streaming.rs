@@ -28,6 +28,7 @@ pub struct StreamingExecution {
 pub async fn execute(
     kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, code: String, cancel: CancellationToken,
 ) -> Result<Result<StreamingExecution, Refusal>, String> {
+    kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let read_only = matches!(policy, ShellPolicy::ReadOnly);
     let (ready, admitted) = oneshot::channel();
     let (reply, completed) = oneshot::channel();

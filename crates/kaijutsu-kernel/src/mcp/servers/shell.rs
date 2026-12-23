@@ -54,6 +54,55 @@ pub struct ShellParams {
     pub timeout_ms: Option<u64>,
 }
 
+pub(crate) enum BoundCommand {
+    Info,
+    Probe(String),
+}
+
+pub(crate) fn rejected(reason: &str) -> KernelToolResult {
+    let mut env = ShellEnvelope::new(ShellStatus::Rejected);
+    env.error = Some(reason.into());
+    envelope_result(env)
+}
+
+impl BoundCommand {
+    pub(crate) fn parse(params: &KernelCallParams) -> McpResult<Option<Self>> {
+        let input: ShellParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
+        if input.run_in_background || input.stdin.is_some() || input.timeout_ms.is_some() {
+            return Ok(None);
+        }
+        // Match the complete source, never words recovered from a larger program.
+        Ok(match input.command.as_str() {
+            "kj context info ." => Some(Self::Info),
+            "pwd" | "cat .kaishd-sentinel" | "git rev-parse HEAD" => Some(Self::Probe(input.command)),
+            _ => None,
+        })
+    }
+
+    pub(crate) async fn run(self, broker: &Broker, binding: crate::execution::Binding,
+        ctx: &CallContext, cancel: CancellationToken) -> McpResult<KernelToolResult> {
+        let dispatcher = broker.kj_dispatcher().await.ok_or_else(|| McpError::Protocol("execution dispatcher unavailable".into()))?;
+        let kernel = dispatcher.kernel();
+        kernel.admit_context(ctx.require_context()?).map_err(McpError::Protocol)?;
+        let mut env = ShellEnvelope::new(ShellEnvelope::status_for_exit(0));
+        env.exit_code = Some(0);
+        env.stdout = match self {
+            Self::Probe(command) => match kernel.execution().run(&binding, &command).await {
+                Ok(stdout) => stdout,
+                Err(reason) => return Ok(rejected(&reason)),
+            },
+            Self::Info => {
+                let caller = crate::kj::KjCaller { cancel, ..crate::kj::KjCaller::new(ctx.inv.clone()) };
+                match dispatcher.dispatch(&["context".into(), "info".into(), ".".into()], &caller).await {
+                    crate::kj::KjResult::Ok { message, data, .. } => { env.data = data; message }
+                    other => return Ok(rejected(other.message())),
+                }
+            }
+        };
+        Ok(envelope_result(env))
+    }
+}
+
 /// The limit a waiting command runs under: the call's `timeout_ms`, or the
 /// kernel's default. Zero, or more than the kernel's maximum, is refused
 /// with the maximum rather than adjusted.
@@ -258,6 +307,8 @@ impl McpServerLike for ShellServer {
                 instance: self.instance_id.clone(),
                 reason: "kj dispatcher not wired (Broker::set_kj_dispatcher)".to_string(),
             })?;
+
+        dispatcher.kernel_db().lock().require_local_execution(context).map_err(|e| McpError::Protocol(e.to_string()))?;
 
         // Reserve before the admission mint, the gate's ask, and the pending
         // path's receipt (`docs/resource-admission.md`, rule 1). A pending
@@ -1941,6 +1992,61 @@ mod tests {
             assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty(),
                 "run_in_background={run_in_background}: a refused call left a receipt");
         }
+    }
+
+    #[tokio::test]
+    async fn kaishd_bound_shell_never_falls_back_or_opens_an_ask() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("probe"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(crate::kj::gate_policy::GATE_CONFIG_FILE),
+            "[global]\nallow = [\"pwd\"]\nask = [\"git rev-parse\"]\ndeny = [\"cat\"]\n").unwrap();
+        assert!(d.kernel().mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::LocalBackend::new(dir.path())).await);
+        // S45's path is deliberately unmounted. Only a deterministic allow
+        // takes the ordinary fast path, without opening the local hook file.
+        use crate::mcp::{HookAction, HookBody, HookEntry, HookId, GlobPattern};
+        broker.hooks().write().await.pre_call.entries.push(HookEntry {
+            id: HookId("shell-escape-guard".into()), match_instance: None,
+            match_tool: Some(GlobPattern("shell".into())), match_context: None, match_principal: None,
+            priority: 0, kaish_script_id: None,
+            action: HookAction::Invoke(HookBody::KaishPath("/config/rc/lib/hooks/shell-guard.kai".into())),
+        });
+        let (placement, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
+        }).unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        broker.set_binding(context, binding.clone()).await.unwrap();
+        let run = |params| broker.call_tool(params, &cc, CancellationToken::new());
+        assert!(matches!(run(call_write("pwd")).await, Err(McpError::CapabilityDenied { .. })));
+        binding.grant(Capability::Exec);
+        broker.set_binding(context, binding).await.unwrap();
+        let mut input = call_write("pwd");
+        input.arguments["stdin"] = serde_json::json!("data");
+        for params in [call_write("pwd; pwd"), call_write("pwd > out"), call_write("pwd $(pwd)"),
+            call_write("kj context info . | cat"), call_write_async("pwd"), input] {
+            assert!(run(params).await.unwrap().is_error);
+        }
+        for command in ["git rev-parse HEAD", "cat .kaishd-sentinel"] {
+            assert!(run(call_write(command)).await.is_err());
+        }
+        assert!(jobs.try_recv().is_err());
+        let answer = async {
+            let probe = jobs.recv().await.unwrap();
+            assert_eq!(probe.command, "pwd");
+            probe.reply.send(Ok("/work/provider".into())).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run(call_write("pwd")), answer)
+        }).await.unwrap();
+        assert_eq!(result.unwrap().structured.unwrap()["stdout"], "/work/provider");
+        drop(jobs);
+        assert!(run(call_write("pwd")).await.unwrap().is_error);
+        assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty());
+        assert!(approval_ledger::ask::list_pending(d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
     }
 
     #[tokio::test]

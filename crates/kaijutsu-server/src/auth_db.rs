@@ -28,6 +28,8 @@ pub enum KeyRole {
     User,
     /// A key handed to a bridge or tool (an MCP seat) for one purpose.
     SpecializedMcp,
+    /// Execution provider. May open only the kaijutsu-kaishd subsystem.
+    Kaishd,
     /// Not classified. Every key bound without a role, and every key after a
     /// rebind, is this.
     Unknown,
@@ -37,6 +39,7 @@ impl KeyRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Kaishd => "kaishd",
             Self::SpecializedMcp => "specialized_mcp",
             Self::Unknown => "unknown",
         }
@@ -46,6 +49,7 @@ impl KeyRole {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "user" => Some(Self::User),
+            "kaishd" => Some(Self::Kaishd),
             "specialized_mcp" | "specialized-mcp" => Some(Self::SpecializedMcp),
             "unknown" => Some(Self::Unknown),
             _ => None,
@@ -73,6 +77,7 @@ pub enum EnrollRefusal {
     NoSuchKey,
     /// A `user` key is a person's own; it has no use for an agent enrollment.
     UserKey,
+    KaishdKey,
     /// The key is already enrolled, for this owner or another. Revoke first.
     AlreadyEnrolled(PrincipalId),
 }
@@ -81,6 +86,7 @@ impl std::fmt::Display for EnrollRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoSuchKey => f.write_str("no key has that fingerprint"),
+            Self::KaishdKey => f.write_str("a kaishd key can register an execution provider only"),
             Self::UserKey => f.write_str("the key has role user, a person's own key; an agent enrollment is for an agent's key"),
             Self::AlreadyEnrolled(owner) => write!(f, "the key is already enrolled to {}; revoke it first", owner.short()),
         }
@@ -115,7 +121,7 @@ CREATE TABLE IF NOT EXISTS credentials (
     comment TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     last_used_at INTEGER,
-    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'unknown'))
+    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))
 );
 
 -- An agent key an operator has deliberately tied to the person it works for.
@@ -139,7 +145,7 @@ CREATE TABLE IF NOT EXISTS agent_enrollments (
 /// keys read back as `unknown`, and an older binary still reads the file
 /// because every query names its columns.
 const ADD_ROLE_COLUMN: &str = "ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown' \
-     CHECK (role IN ('user', 'specialized_mcp', 'unknown'))";
+     CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))";
 
 impl AuthDb {
     /// Use WAL mode so `add-key` against a running server does not fail with
@@ -161,6 +167,21 @@ impl AuthDb {
         while let Some(row) = rows.next()? {
             let name: String = row.get("name")?;
             if name == "role" {
+                drop(rows);
+                drop(stmt);
+                let ddl: String = conn.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'credentials'", [], |r| r.get(0),
+                )?;
+                if !ddl.contains("'kaishd'") {
+                    // Replace just the checked column. Dropping credentials would
+                    // cascade through every live agent enrollment.
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute("ALTER TABLE credentials RENAME COLUMN role TO previous_role", [])?;
+                    tx.execute(ADD_ROLE_COLUMN, [])?;
+                    tx.execute("UPDATE credentials SET role = previous_role", [])?;
+                    tx.execute("ALTER TABLE credentials DROP COLUMN previous_role", [])?;
+                    tx.commit()?;
+                }
                 return Ok(());
             }
         }
@@ -557,6 +578,9 @@ impl AuthDb {
         if role == KeyRole::User {
             return Err(EnrollRefusal::UserKey.into());
         }
+        if role == KeyRole::Kaishd {
+            return Err(EnrollRefusal::KaishdKey.into());
+        }
         if let Some(existing) = self.agent_enrollment(fingerprint)? {
             return Err(EnrollRefusal::AlreadyEnrolled(existing.owner_principal).into());
         }
@@ -595,7 +619,7 @@ impl AuthDb {
     /// `None` for every other case.
     pub fn enrolled_owner(&self, fingerprint: &str, principal: PrincipalId) -> SqliteResult<Option<PrincipalId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.owner_principal, e.agent_principal, c.principal_id, e.enrolled_role = c.role AND c.role != 'user'
+            "SELECT e.owner_principal, e.agent_principal, c.principal_id, e.enrolled_role = c.role AND c.role IN ('unknown', 'specialized_mcp')
              FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
              WHERE e.fingerprint = ?1",
         )?;
@@ -617,7 +641,7 @@ impl AuthDb {
             "SELECT EXISTS (
                  SELECT 1 FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
                  WHERE e.agent_principal = ?1 AND e.owner_principal = ?2 AND c.principal_id = ?1
-                   AND e.enrolled_role = c.role AND c.role != 'user')",
+                   AND e.enrolled_role = c.role AND c.role IN ('unknown', 'specialized_mcp'))",
             params![agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
             |row| row.get(0),
         )
@@ -1221,8 +1245,28 @@ mod tests {
     }
 
     #[test]
+    fn kaishd_migration_preserves_enrollments_but_provider_keys_cannot_enroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let (key, agent, owner) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&SCHEMA.replace("'kaishd', ", "")).unwrap();
+        let old = AuthDb { conn, _temp_dir: None };
+        old.add_key_with_role(agent, &key, None, KeyRole::SpecializedMcp).unwrap();
+        old.enroll_agent_key(&fp(&key), owner).unwrap();
+        drop(old);
+        let db = AuthDb::open(&path).unwrap();
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), Some(owner));
+        assert!(db.set_key_role(&fp(&key), KeyRole::Kaishd).unwrap());
+        assert_eq!(db.authenticate_with_role(&fp(&key)).unwrap(), Some((agent, KeyRole::Kaishd)));
+        assert!(matches!(db.enroll_agent_key(&fp(&key), owner), Err(EnrollRefusalOrDb::Refused(EnrollRefusal::KaishdKey))));
+        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
+        assert!(!db.agent_enrolled_to(agent, owner).unwrap());
+    }
+
+    #[test]
     fn key_role_spellings_round_trip() {
-        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Unknown] {
+        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Kaishd, KeyRole::Unknown] {
             assert_eq!(KeyRole::parse(role.as_str()), Some(role));
         }
         assert_eq!(KeyRole::parse("specialized-mcp"), Some(KeyRole::SpecializedMcp));

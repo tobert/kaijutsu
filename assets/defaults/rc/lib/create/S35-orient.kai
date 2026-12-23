@@ -27,6 +27,14 @@ cap=6000
 
 info="$(kj context info --json)"
 ctx="$(echo "$info" | jq -r '.label // .context_id[0:8] // "<context>"')"
+# A provider owns this workspace. Never inspect a same-named kernel path.
+provider="$(echo "$info" | jq -r '.execution.provider // empty')"
+if test -n "$provider"; then
+  workspace="$(echo "$info" | jq -r '.execution.workspace')"
+  kj block create --role system --kind notification --content "Execution: $provider, workspace: $workspace. The shell supports only pwd, cat .kaishd-sentinel and git rev-parse HEAD as read-only probes. Check availability with kj context info . even when disconnected. There is no local fallback."
+  kj rc skip "provider workspace"
+  exit 0
+fi
 cwd="$(echo "$info" | jq -r '.cwd // empty')"
 if test -z "$cwd"; then
   kj block create --role system --kind notification --content "This context has no working directory, so the shell starts in the kernel's own working directory, which may not be your project. Give it one with `cd '<dir>'` in shell; the change persists. From an operator context, `kj context set '$ctx' --cwd '<dir>'` sets it."

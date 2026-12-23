@@ -270,6 +270,9 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj workspace bind: {e}")),
         };
 
+        if let Err(e) = db.require_local_execution(target_id) {
+            return KjResult::Err(format!("kj workspace bind: {e}"));
+        }
         if let Err(e) = db.update_workspace(target_id, Some(ws.workspace_id)) {
             return KjResult::Err(format!("kj workspace bind: {e}"));
         }

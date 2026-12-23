@@ -28,6 +28,8 @@ pub(crate) struct ContextArgs {
 /// both clap variants. Mirrors [`ContextConfig`] (the internal apply struct).
 #[derive(Args, Debug, Default)]
 pub(crate) struct ContextConfigArgs {
+    #[arg(skip)]
+    execution: Option<crate::execution::Binding>,
     /// Stored legacy prompt value; not included in model instructions. Use rc instruction blocks
     #[arg(long = "system-prompt")]
     system_prompt: Option<String>,
@@ -94,6 +96,12 @@ enum ContextCommand {
         /// its lineage root
         #[arg(long)]
         senpai: Option<String>,
+        /// Bind execution to a connected provider's SSH fingerprint. Requires operator
+        #[arg(long, requires = "workspace", conflicts_with = "cwd", value_name = "FINGERPRINT")]
+        execution: Option<String>,
+        /// Provider workspace label. The new shell starts at its root
+        #[arg(long, requires = "execution", value_name = "LABEL")]
+        workspace: Option<String>,
         /// With --cwd: if the kernel cannot use that directory when the
         /// create runs, create as if --cwd were not given and say why. A
         /// create held for approval checks when it runs
@@ -486,6 +494,7 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             Some(performer)
         }
         CharacterPlacement::Rotate { predecessor } => {
+            db.require_local_execution(predecessor)?;
             if db.context_placement(predecessor)? == crate::kernel_db::ContextPlacement::Client {
                 return Err(KernelDbError::Validation(client_rotation_refusal(&db.context_name(predecessor))));
             }
@@ -608,6 +617,7 @@ impl KjDispatcher {
     /// Check that `cwd` is a directory the shell's `cd` enters, through a
     /// shell built in `context` for `caller`. The error names the path.
     async fn check_cwd(&self, caller: &KjCaller, context: ContextId, cwd: &str) -> Result<(), String> {
+        self.kernel_db().lock().require_local_execution(context).map_err(|e| e.to_string())?;
         let identity = crate::runtime::context_shell::ShellIdentity {
             requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
             context, session: caller.inv.session_id,
@@ -806,7 +816,16 @@ impl KjDispatcher {
             ContextCommand::Archive { context, children: true, performer } => {
                 boxed(|| self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
             }
-            ContextCommand::Create { character, name, parent, senpai, cwd_optional, config } => {
+            ContextCommand::Create { character, name, parent, senpai, execution, workspace, cwd_optional, mut config } => {
+                if let (Some(provider), Some(workspace)) = (execution, workspace) {
+                    if let Err(e) = self.require_cap(caller, crate::mcp::Capability::Operator, "context create --execution") {
+                        return e;
+                    }
+                    config.execution = match self.kernel().execution().resolve(&provider, &workspace) {
+                        Ok(binding) => Some(binding),
+                        Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+                    };
+                }
                 boxed(|| self.context_create(
                     name.as_deref(),
                     parent.as_deref(),
@@ -1237,7 +1256,8 @@ impl KjDispatcher {
         caller: &KjCaller,
         expect: Option<&crate::rc::ExpectedCreate>,
     ) -> KjResult {
-        let cwd_only = config.sets_only_cwd();
+        let execution = config.execution.clone();
+        let cwd_only = execution.is_none() && config.sets_only_cwd();
         let mut cfg: ContextConfig = config.into();
         let label_named = label.is_some();
 
@@ -1442,9 +1462,12 @@ impl KjDispatcher {
 
         // Without `--cwd`, the new context starts in the caller's cwd, as
         // `kj fork` does. A cwd that no longer resolves refuses the create.
-        if cfg.cwd_spec.is_none()
+        if execution.is_none() && cfg.cwd_spec.is_none()
             && let Some(current) = caller.inv.context_id
         {
+            if let Err(e) = self.kernel_db().lock().require_local_execution(current) {
+                return KjResult::Err(format!("kj context create: cwd inheritance {e}; specify --execution and --workspace"));
+            }
             let inherited = match crate::runtime::shell_state::read_context_cwd(&self.kernel_db().lock(), current) {
                 Ok(cwd) => cwd,
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
@@ -1533,7 +1556,16 @@ impl KjDispatcher {
                 }
             }
             let inserted = match client_session {
-                None => insert_new_context_checked(&db, &row, CharacterPlacement::Start { performer, senpai: Some(senpai_ctx) }),
+                None => {
+                    let placement = CharacterPlacement::Start { performer, senpai: Some(senpai_ctx) };
+                    match &execution {
+                        Some(binding) => db.in_transaction(|db| {
+                            insert_new_context_rows(db, &row, placement)?;
+                            db.insert_execution_binding(new_id, binding)
+                        }),
+                        None => insert_new_context_checked(&db, &row, placement),
+                    }
+                }
                 Some(session) => db.in_transaction(|db| {
                     let now = db.get_character(performer)?.and_then(|sheet| sheet.rc_dir);
                     if performer != session.performer || now.as_deref() != Some(session.rc_dir.as_str()) {
@@ -1600,6 +1632,15 @@ impl KjDispatcher {
         }
 
         let mut msg = format!("created context '{}' ({})", label, new_id.short());
+        if let Some(binding) = &execution {
+            msg.push_str(&format!(" [execution={} workspace={}]", binding.provider, binding.workspace));
+            match self.kernel_db().lock().get_context_binding(new_id) {
+                Ok(Some(b)) if b.allows_tool(&crate::mcp::InstanceId::new("builtin.shell"), "shell")
+                    && b.allows(&crate::mcp::Capability::Exec) => {}
+                Ok(_) => msg.push_str(" — remote execution unavailable: the child needs both shell and exec"),
+                Err(e) => msg.push_str(&format!(" — could not verify the child's execution authority: {e}")),
+            }
+        }
         if !config_changes.is_empty() {
             msg.push_str(&format!(" [{}]", config_changes.join(", ")));
         }
@@ -1685,6 +1726,9 @@ impl KjDispatcher {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rebind: {e}")),
             };
+            if let Err(e) = db.require_local_execution(target_id) {
+                return KjResult::Err(format!("kj context rebind: {e}"));
+            }
             let row = match db.get_context(target_id) {
                 Ok(Some(row)) => row,
                 Ok(None) => {
@@ -5557,6 +5601,9 @@ pub(crate) mod tests {
         assert!(refused.message().contains("kohai"), "{}", refused.message());
         assert!(f.d.kernel_db().lock().find_context_by_label("boss").unwrap().is_none());
 
+        let remote = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--execution"), s("key"), s("--workspace"), s("repo")], &senpai).await;
+        assert!(!remote.is_ok() && remote.message().contains("operator"), "{}", remote.message());
+
         let made = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--name"), s("lane2")], &senpai).await;
         assert!(made.is_ok(), "a senpai creates a kohai: {}", made.message());
     }
@@ -6161,6 +6208,42 @@ pub(crate) mod tests {
             assert!(result.message().contains(path), "the refusal names {path}: {}", result.message());
         }
         assert!(d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(), "a refused cwd writes nothing");
+    }
+
+    #[test]
+    fn kaishd_create_pins_execution_without_inheriting_a_local_cwd() {
+        crate::on_rc_thread(kaishd_create_body);
+    }
+
+    async fn kaishd_create_body() {
+        let d = wired_dispatcher().await;
+        let parent = register_context(&d, Some("parent"), None, PrincipalId::new());
+        let c = caller_with_context(parent);
+        crate::kj::test_helpers::give_character(&d, &c);
+        set_cwd(&d, parent, "/work/missing");
+        let (binding, jobs) = d.kernel().execution().register(s("key"), kaijutsu_types::kaishd::Hello {
+            version: 1, provider: s("key"), workspace: s("repo"), generation: s("one"),
+        }).unwrap();
+        let args = [s("context"), s("create"), s("kohai-tester"), s("--name"), s("remote"),
+            s("--execution"), s("key"), s("--workspace"), s("repo")];
+        assert!(!d.dispatch(&args[..7], &c).await.is_ok());
+        let result = d.dispatch(&args, &c).await;
+        assert!(result.is_ok(), "{}", result.message());
+        let id = d.kernel_db().lock().resolve_context("remote").unwrap();
+        {
+            let db = d.kernel_db().lock();
+            assert!(db.insert_execution_binding(id, &binding).is_err());
+            assert_eq!(db.execution_binding(id).unwrap().as_ref(), Some(&binding));
+            assert!(db.get_context_shell(id).unwrap().and_then(|s| s.cwd).is_none());
+        }
+        drop(jobs);
+        let info = d.dispatch(&[s("context"), s("info"), s("remote")], &c).await;
+        assert!(info.message().contains("Execution: key workspace: repo (unavailable)"), "{}", info.message());
+        let KjResult::Ok { data: Some(data), .. } = info else { panic!("missing context info") };
+        assert_eq!(data["execution"], serde_json::json!(binding));
+        assert_eq!(data["execution_available"], false);
+        let result = d.dispatch(&[s("context"), s("set"), s("remote"), s("--cwd"), s("/work/missing")], &c).await;
+        assert!(result.message().contains("remote execution provider"), "{}", result.message());
     }
 
     #[tokio::test]

@@ -19,6 +19,31 @@ pub struct ContextEnvRow {
 }
 
 impl KernelDb {
+    pub fn execution_binding(&self, context: ContextId) -> KernelDbResult<Option<crate::execution::Binding>> {
+        Ok(self.conn.query_row(
+            "SELECT provider, workspace, generation, fingerprint FROM context_execution WHERE context_id = ?1",
+            params![blob_param(context.as_bytes())],
+            |row| Ok(crate::execution::Binding {
+                provider: row.get(0)?, workspace: row.get(1)?, generation: row.get(2)?, fingerprint: row.get(3)?,
+            }),
+        ).optional()?)
+    }
+
+    pub(crate) fn insert_execution_binding(&self, context: ContextId, binding: &crate::execution::Binding) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT INTO context_execution (context_id, provider, workspace, generation, fingerprint) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![blob_param(context.as_bytes()), binding.provider, binding.workspace, binding.generation, binding.fingerprint],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn require_local_execution(&self, context: ContextId) -> KernelDbResult<()> {
+        if self.execution_binding(context)?.is_some() {
+            return Err(KernelDbError::Validation("unsupported for a context bound to a remote execution provider".into()));
+        }
+        Ok(())
+    }
+
     /// Write per-context shell config against `conn` — a bare `Connection`
     /// or an open `Transaction` (which derefs to one). Shared by
     /// `upsert_context_shell` and the transactional `insert_forked_context` so

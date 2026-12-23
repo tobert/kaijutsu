@@ -52,6 +52,7 @@ mod genesis_bootstrap;
 mod handoff_advert_wire;
 mod host_exec_policy_wire;
 mod house_rules_wire;
+mod kaishd;
 mod ledger_rpc_wire;
 mod live_eval;
 mod mcp_boot;

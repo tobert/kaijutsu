@@ -16,7 +16,7 @@ pub const SYNTHETIC_IDENTITY: &str = "SHA256:synthetic-console-key";
 #[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct Profile { pub host_pin: Option<String>, pub identity: Option<DedicatedIdentity> }
 /// Only User is sufficient for the root console; SpecializedMcp stays separate,
 /// and pre-existing Unknown keys never promote, overwrite, or assist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum KeyRole { User, SpecializedMcp, Unknown }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum KeyRole { User, SpecializedMcp, Kaishd, Unknown }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct KeyBinding { pub fingerprint: String, pub principal: String, pub role: KeyRole }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Character { pub name: String, pub principal: String, pub root: bool, pub retired: bool, pub seat: bool }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Backend { pub name: String, pub kind: String, pub model: String, pub credential: Option<String> }

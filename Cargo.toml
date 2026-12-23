@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kaijutsu-types",
+    "crates/kaijutsu-kaishd",
     "crates/kaijutsu-editor",
     "crates/kaijutsu-diff",
     "crates/kaijutsu-kernel",

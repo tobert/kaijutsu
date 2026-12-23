@@ -10,11 +10,13 @@ import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,6 +38,7 @@ import dev.kaijutsu.android.core.ChatScrollAnchor
 import dev.kaijutsu.android.core.ContextRotation
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.ImageAttachmentState
 import dev.kaijutsu.android.core.KeypairMaterial
 import dev.kaijutsu.android.core.KeystoreVault
 import dev.kaijutsu.android.core.LocalStateStore
@@ -59,6 +62,7 @@ import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
+import dev.kaijutsu.android.core.loadAndDownscaleImage
 import dev.kaijutsu.android.midi.UsbMidiInputManager
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
 import dev.kaijutsu.android.notify.LedgerAlertNotifier
@@ -156,6 +160,7 @@ class MainActivity : ComponentActivity() {
     private var audioMonitorEnabled by mutableStateOf(false)
     private var loadingAudioHash by mutableStateOf<String?>(null)
     private var clipMediaVolumeWarning by mutableStateOf<String?>(null)
+    private var imageState by mutableStateOf(ImageAttachmentState())
     private var beatSnapshot by mutableStateOf(MobileBeatSnapshot())
     private var beatAnchoredMonoMs by mutableLongStateOf(0L)
     private var standTelemetry by mutableStateOf<MobileStandTelemetry?>(null)
@@ -170,6 +175,26 @@ class MainActivity : ComponentActivity() {
     private var publicKeyOpenssh by mutableStateOf<String?>(null)
     private var fingerprint by mutableStateOf<String?>(null)
     private var nextCaptureId by mutableLongStateOf(1L)
+
+    private val pickImageLauncher =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    loadAndDownscaleImage(applicationContext, uri)
+                }
+                res.onSuccess { staged ->
+                    imageState = ImageAttachmentState(staged = staged)
+                }.onFailure { err ->
+                    Log.e("KaijutsuImage", "Image load failed for uri=$uri", err)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Image load failed: ${err.message ?: err.javaClass.simpleName}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
 
     private val requestMicPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -314,6 +339,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Restore unsent typed drafts across configuration changes (e.g. rotation).
+        // Partial STT and audio clips are never placed in savedInstanceState.
+        if (savedInstanceState != null) {
+            savedInstanceState.getBundle(STATE_DRAFTS_BUNDLE)?.let { bundle ->
+                for (key in bundle.keySet()) {
+                    bundle.getString(key)?.takeIf { it.isNotBlank() }?.let { text ->
+                        draftsByContext[key] = text
+                    }
+                }
+            }
+            val savedDraftCtx = savedInstanceState.getString(STATE_DRAFT_CTX_ID)
+            val savedDraft = savedInstanceState.getString(STATE_DRAFT_TEXT).orEmpty()
+            if (savedDraft.isNotBlank() && (savedDraftCtx == null || savedDraftCtx == activeContextId)) {
+                draftText = savedDraft
+                draftPhase = DraftPhaseUi.Draft
+                activeContextId?.let { draftsByContext[it] = savedDraft }
+            }
+        }
+
         handleIncomingIntent(intent)
 
         // Auto-connect if device key and server host are already saved;
@@ -416,6 +460,7 @@ class MainActivity : ComponentActivity() {
                     clipPreviewProgress = playbackProgress,
                     clipMediaVolumeWarning = clipMediaVolumeWarning,
                     midiState = midiState,
+                    imageState = imageState,
                     detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
@@ -482,6 +527,14 @@ class MainActivity : ComponentActivity() {
                     onDiscardMidiClip = { usbMidiManager.discardStagedClip() },
                     onSaveMidiClipOnly = { uploadStagedMidiClip(triggerTurn = false) },
                     onSendMidiClip = { uploadStagedMidiClip(triggerTurn = true) },
+                    onPickImage = {
+                        pickImageLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onDiscardImage = { imageState = ImageAttachmentState() },
+                    onSaveImageOnly = { uploadStagedImage(triggerTurn = false) },
+                    onSendImage = { uploadStagedImage(triggerTurn = true) },
                     onDiscardDraft = {
                         listenJob?.cancel()
                         listenJob = null
@@ -635,6 +688,20 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        activeContextId?.let { saveContextDraft(it, draftText) }
+        val draftsBundle = Bundle()
+        draftsByContext.forEach { (ctxId, text) ->
+            if (text.isNotBlank()) draftsBundle.putString(ctxId, text)
+        }
+        outState.putBundle(STATE_DRAFTS_BUNDLE, draftsBundle)
+        if (draftText.isNotBlank()) {
+            outState.putString(STATE_DRAFT_CTX_ID, activeContextId)
+            outState.putString(STATE_DRAFT_TEXT, draftText)
+        }
     }
 
     override fun onDestroy() {
@@ -991,6 +1058,67 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(
                     this@MainActivity,
                     "MIDI upload error: ${t.message ?: "unknown"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private fun uploadStagedImage(triggerTurn: Boolean) {
+        val staged = imageState.staged ?: return
+        val ctx = activeContextId
+        val handle = sessionHandle.get()
+        if (ctx.isNullOrBlank() || handle == 0L || !NativeBridge.isLoaded) {
+            Toast.makeText(this, "Connect to a server before uploading images", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val caption = if (triggerTurn) draftText.trim() else ""
+        imageState = imageState.copy(
+            uploadingLabel = if (triggerTurn) "Sending photo" else "Saving photo",
+        )
+        lifecycleScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.uploadImageClip(
+                        handle = handle,
+                        contextId = ctx,
+                        imageBytes = staged.jpegBytes,
+                        caption = caption,
+                        triggerTurn = triggerTurn,
+                    )
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    imageState = ImageAttachmentState()
+                    if (triggerTurn && caption.isNotEmpty() && activeContextId == ctx && draftText.trim() == caption) {
+                        draftText = ""
+                        partialText = ""
+                        draftWasDictated = false
+                        draftsByContext.remove(ctx)
+                        dictatedByContext.remove(ctx)
+                        draftPhase = DraftPhaseUi.Idle
+                    }
+                    refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
+                    val hashShort = root["hash"]?.jsonPrimitive?.content?.take(8).orEmpty()
+                    val toastMsg = if (triggerTurn) {
+                        "Sent photo (${staged.width}×${staged.height})"
+                    } else {
+                        "Saved photo to kernel CAS${if (hashShort.isNotEmpty()) " · $hashShort" else ""} (not shared)"
+                    }
+                    Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
+                } else {
+                    imageState = imageState.copy(uploadingLabel = null)
+                    val err = root?.get("error")?.jsonPrimitive?.content ?: "upload failed"
+                    Toast.makeText(this@MainActivity, "Image upload failed: $err", Toast.LENGTH_LONG).show()
+                }
+            } catch (ce: CancellationException) {
+                imageState = imageState.copy(uploadingLabel = null)
+                throw ce
+            } catch (t: Throwable) {
+                imageState = imageState.copy(uploadingLabel = null)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Image upload error: ${t.message ?: "unknown"}",
                     Toast.LENGTH_LONG,
                 ).show()
             }
@@ -1687,5 +1815,11 @@ class MainActivity : ComponentActivity() {
             cm.setPrimaryClip(ClipData.newPlainText("Kaijutsu Stand Telemetry", payload))
             Toast.makeText(this@MainActivity, "Telemetry JSON copied", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    companion object {
+        private const val STATE_DRAFTS_BUNDLE = "drafts_by_context"
+        private const val STATE_DRAFT_CTX_ID = "active_draft_ctx_id"
+        private const val STATE_DRAFT_TEXT = "active_draft_text"
     }
 }
