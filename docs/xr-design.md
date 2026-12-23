@@ -178,6 +178,25 @@ stand-depth convergence for reticles/halos (no infinity diplopia), and
         meter/beat-unit, `score_block_id`, and `repeat_expanded`.
      4. Explicit separation from *Hyoushigi*'s beat-path `Resolver` contract.
 
+6. **Agent control surface (`kj xr` -> `xr-cmd/1`) and summarizer subcontexts.**
+   - Agents never hand-craft raw JSON or add VR-specific RPCs to
+     `kaijutsu.capnp`. They call typed `kj xr` subverbs (`whisper`, `choices`,
+     `calm`, `resume`, `toggle-calm`, `rec [--seconds N]`, `dist 1..=9`,
+     `bpm 30..=300`, `bar prev|next`, `part prev|next`, `recenter [--gaze]`,
+     `react good|neutral|bad`, `mic`, `quit`), which fit directly into
+     `gate.toml` / `authority.toml` / the approval ledger and emit canonical
+     `xr-cmd/1` envelopes (`{"v":1,"id":"xr-...","cmd":...}`) into the watched
+     context stream (`crates/kaijutsu-kernel/src/kj/xr.rs`, parsed in
+     `crates/kaijutsu-xr/src/xr_cmd.rs`).
+   - Policy and nuance (including calling `calm` and `resume` for smooth voice
+     mode) live in the character's system message and `authority.toml`; local
+     gamepad `B` / `Esc` always remains an immediate physical override.
+   - To avoid copying large transcripts across contexts, each character can
+     enable a dedicated **summarizer subcontext** that condenses its own turns
+     and streams concise `whisper` / `choices` cues straight to its buddy's
+     thought bubble (with zero-latency local `T:` score-title whispers as the
+     fallback when no summary cue is present).
+
 ## 3. Build order
 
 1. **Standalone XR hardening (done).** OpenXR `-z` canopy, loud missing-voice
