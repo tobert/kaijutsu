@@ -1395,7 +1395,7 @@ mod tests {
     }
 
     /// A database built when a read's rendered-text hash was
-    /// `rendered_sha256` keeps it under `rendered_hash`, gogi's name since
+    /// `rendered_sha256` keeps it under `rendered_hash`, nagaya-api's name since
     /// that hash became a BLAKE3 content id. A second `migrate` is a no-op.
     #[test]
     fn migrate_renames_rendered_sha256_and_keeps_its_values() {

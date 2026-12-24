@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use approval_ledger::council::{CouncilQuestion, CouncilServer};
 use approval_ledger::council_observation::{CouncilObservationOutcome, NewCouncilObservation, insert_council_observation};
-use gogi_proto::decision::{DecisionRequest, DecisionResponse, ReadAnswer};
-use gogi_proto::spec::QuestionKind;
+use nagaya_api::decision::{DecisionRequest, DecisionResponse, ReadAnswer};
+use nagaya_api::spec::QuestionKind;
 
 use super::sync::Prepared;
 use crate::kj::gate_policy::CouncilConfig;
@@ -234,7 +234,7 @@ fn read_answer(
     request: &DecisionRequest,
     response: &DecisionResponse,
 ) -> Result<(Option<String>, Vec<CouncilQuestion>, String), String> {
-    gogi_proto::math::verify(response, &request.expect())
+    nagaya_api::math::verify(response, &request.expect())
         .map_err(|mismatch| format!("the answer's numbers do not recompute ({mismatch})"))?;
     if let Some(read) = &response.identity.spec_id
         && read.as_str() != request.spec_id
@@ -262,8 +262,8 @@ fn read_answer(
 pub(crate) mod test_support {
     //! verify()-consistent `direction-check` answers for tests.
 
-    use gogi_proto::decision::{DecisionRequest, PoolMethod, PoolWeights};
-    use gogi_proto::math::{self, Row, WeightSpec};
+    use nagaya_api::decision::{DecisionRequest, PoolMethod, PoolWeights};
+    use nagaya_api::math::{self, Row, WeightSpec};
 
     pub(crate) const OPTIONS: [&str; 3] = ["follows", "strays", "unclear"];
 
@@ -323,7 +323,7 @@ mod tests {
 
     use approval_ledger::council::{CouncilOutcome, NewCouncilDecision, insert_council_decision, load_council_decision};
     use approval_ledger::council_observation::list_council_observations_for_decision;
-    use gogi_proto::decision::DecisionRequest;
+    use nagaya_api::decision::DecisionRequest;
 
     use super::super::projection::fixtures::{append_dialogue, live_context};
     use super::super::sync::mock::{Mock, reply, serve};
@@ -450,14 +450,14 @@ mod tests {
         assert_eq!(observed[0].seen, Seen::Answered("strays".into()));
         let id = observed[0].record.clone().expect("recorded");
 
-        let decisions = r.mock.bodies("/council/v2/decisions");
+        let decisions = r.mock.bodies("/v1/nagaya/decisions");
         assert_eq!(decisions.len(), 1);
         let contexts = decisions[0]["contexts"].as_array().unwrap();
         assert_eq!(contexts.len(), 1, "only the reviewer context is read, never the decision's pool");
         let system = contexts[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("council context \"council-banto\""), "{system}");
         assert_eq!(decisions[0]["case"]["command"], "git push --force");
-        let specs = r.mock.bodies("/council/v2/specs");
+        let specs = r.mock.bodies("/v1/nagaya/specs");
         assert_eq!(specs.last().unwrap()["name"], DIRECTION_CHECK);
 
         let rows = r.recorded();
@@ -497,7 +497,7 @@ mod tests {
         })
         .await;
         assert_eq!(observed[0].seen, Seen::Answered("strays".into()));
-        let path = "/council/v2/decisions";
+        let path = "/v1/nagaya/decisions";
         assert_eq!(r.mock.headers(path, "x-session-id"), [Some(context.to_string())]);
         let sent = r.mock.headers(path, "traceparent");
         assert_eq!(sent.iter().map(|t| t.as_deref().map(trace_id)).collect::<Vec<_>>(), [Some(trace.as_str())]);
@@ -535,7 +535,7 @@ mod tests {
         let Seen::Miss(cause) = &observed[0].seen else { panic!("a miss") };
         assert!(cause.contains("council-ghost"), "{cause}");
         assert_eq!(r.recorded()[0].observation.reviewer_context_id, None);
-        assert!(r.mock.bodies("/council/v2/decisions").is_empty());
+        assert!(r.mock.bodies("/v1/nagaya/decisions").is_empty());
     }
 
     #[tokio::test]

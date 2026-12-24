@@ -1,4 +1,4 @@
-//! Decision-program turns via `POST /council/v2/decisions` (`BuildOpts::decide`).
+//! Decision-program turns via `POST /v1/nagaya/decisions` (`BuildOpts::decide`).
 //!
 //! Each slot chooses among options across shuffled orderings to debias option position, pooling
 //! probabilities and sampling at the turn's temperature over the system prompt plus the last
@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use gogi_proto::Context;
-use gogi_proto::decision::{DecisionRequest, DecisionResponse, PooledAnswer};
-use gogi_proto::identity::{Capability, ServedModel};
-use gogi_proto::message::{Message as CouncilMessage, Role as CouncilRole};
-use gogi_proto::spec::{Spec, SpecRules, parse_spec};
+use nagaya_api::Context;
+use nagaya_api::decision::{DecisionRequest, DecisionResponse, PooledAnswer};
+use nagaya_api::identity::{Capability, ServedModel};
+use nagaya_api::message::{Message as CouncilMessage, Role as CouncilRole};
+use nagaya_api::spec::{Spec, SpecRules, parse_spec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -469,7 +469,7 @@ impl Client {
                 self.name, program.path
             )));
         }
-        let context = Context { thinking: false, tools: Vec::new(), queue: None, control: opts.controls.clone(), messages };
+        let context = Context { thinking: false, tools: Vec::new(), queue: None, control: opts.controls.clone(), layer_loop: None, cycles: None, messages };
         let runner = DecisionRunner {
             client: self.clone(),
             turn,
@@ -563,7 +563,7 @@ impl Client {
         }
     }
 
-    /// One `POST /council/v2/decisions` through the endpoint. `missing` is set
+    /// One `POST /v1/nagaya/decisions` through the endpoint. `missing` is set
     /// when the server answers 404, which says it does not hold the spec, and
     /// `too_large` when it answers 413, which says a context is past the
     /// decision limit.
@@ -961,15 +961,15 @@ mod tests {
         kaijutsu_council::test_server::serve_with(move |c: &Captured| {
             let body = || -> Value { serde_json::from_str(&c.body).unwrap() };
             match (c.method.as_str(), c.path.as_str()) {
-                ("GET", "/council/v2/identity") => identity(&b),
-                ("POST", "/council/v2/specs") => {
+                ("GET", "/v1/nagaya/identity") => identity(&b),
+                ("POST", "/v1/nagaya/specs") => {
                     let spec = body();
-                    let id = gogi_proto::spec_id_of(&spec).unwrap();
+                    let id = nagaya_api::spec_id_of(&spec).unwrap();
                     let options = spec["questions"][0]["criteria"].as_array().unwrap().iter().map(|c| c["option"].as_str().unwrap().to_string());
                     held.insert(id.clone(), options.collect());
                     reply(200, json!({"spec_id": id, "spec": spec}).to_string())
                 }
-                ("POST", "/council/v2/decisions") => {
+                ("POST", "/v1/nagaya/decisions") => {
                     decided += 1;
                     let id = body()["spec_id"].as_str().unwrap().to_string();
                     if let Some(status) = b.decision_failure {
@@ -1068,7 +1068,7 @@ mod tests {
         let (text, _) = drain(client(&base).stream(opts(vfs, Some(0.0)), history()).await.unwrap()).await;
         assert_eq!(text, "P:B1|D1]");
         let sizes: Vec<usize> =
-            bodies(&seen, "/council/v2/decisions").iter().map(|d| d["contexts"][0]["messages"].as_array().unwrap().len()).collect();
+            bodies(&seen, "/v1/nagaya/decisions").iter().map(|d| d["contexts"][0]["messages"].as_array().unwrap().len()).collect();
         assert_eq!(sizes, [5, 4, 3, 3], "slot 1 is sent with 4, 3, then 2 kept messages; slot 2 keeps what fit");
     }
 
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(text.is_empty());
         assert_eq!(error.kind, StreamErrorKind::InvalidRequest);
         assert!(error.message.contains("3072"), "{error}");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 2, "sent with 2 kept messages, then 1, and no more");
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 2, "sent with 2 kept messages, then 1, and no more");
     }
 
     #[tokio::test]
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(extra.kept <= input_tokens.unwrap() && extra.fed <= input_tokens.unwrap());
         assert!(extra.seed.is_some() && extra.model == "gemma-4", "{extra:?}");
 
-        let specs = bodies(&seen, "/council/v2/specs");
+        let specs = bodies(&seen, "/v1/nagaya/specs");
         assert_eq!(specs.len(), 6, "one spec per ordering per slot: {specs:#?}");
         for spec in &specs {
             assert_eq!(spec["instructions"], "Be the bass.");
@@ -1111,9 +1111,9 @@ mod tests {
             assert_eq!(spec["questions"][0]["type"], "choice");
             assert_eq!(spec["questions"][0]["instructions"], "Next bar?");
         }
-        let decisions = bodies(&seen, "/council/v2/decisions");
+        let decisions = bodies(&seen, "/v1/nagaya/decisions");
         assert_eq!(decisions.len(), 6, "one decision per ordering per slot");
-        let spec_of = |d: &Value| specs.iter().find(|s| gogi_proto::spec_id_of(s).unwrap() == d["spec_id"].as_str().unwrap()).unwrap().clone();
+        let spec_of = |d: &Value| specs.iter().find(|s| nagaya_api::spec_id_of(s).unwrap() == d["spec_id"].as_str().unwrap()).unwrap().clone();
         for (i, d) in decisions.iter().enumerate() {
             assert_eq!(d["model"], "gemma-4");
             let case = if i < 3 { "Bar 1. So far: (nothing yet)" } else { "Bar 2. So far: B1" };
@@ -1171,7 +1171,7 @@ mod tests {
             .unwrap();
         let (reply_text, _) = drain(stream).await;
         assert_eq!(reply_text, format!("P:{pooled_winner}]"), "the pooled argmax, not ordering 0's first option (A1)");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 4);
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 4);
     }
 
     /// `no_repeat` leaves the previous pick out of the next slot, unless that
@@ -1187,10 +1187,10 @@ mod tests {
         let (base, seen) = council(Behavior::weighted(weights)).await;
         let (text, _) = drain(client(&base).stream(opts(vfs, Some(0.0)), history()).await.unwrap()).await;
         assert_eq!(text, "P:B1|C1]", "b is left out of slot 2, so c wins it");
-        let specs = bodies(&seen, "/council/v2/specs");
-        let second: Vec<Vec<String>> = bodies(&seen, "/council/v2/decisions")[2..]
+        let specs = bodies(&seen, "/v1/nagaya/specs");
+        let second: Vec<Vec<String>> = bodies(&seen, "/v1/nagaya/decisions")[2..]
             .iter()
-            .map(|d| options_of(specs.iter().find(|s| gogi_proto::spec_id_of(s).unwrap() == d["spec_id"].as_str().unwrap()).unwrap()))
+            .map(|d| options_of(specs.iter().find(|s| nagaya_api::spec_id_of(s).unwrap() == d["spec_id"].as_str().unwrap()).unwrap()))
             .collect();
         assert!(second.iter().all(|o| !o.contains(&"b".to_string()) && o.len() == 2), "{second:?}");
 
@@ -1199,7 +1199,7 @@ mod tests {
         let (base, seen) = council(Behavior::weighted(weights)).await;
         let (text, _) = drain(client(&base).stream(opts(vfs, Some(0.0)), history()).await.unwrap()).await;
         assert_eq!(text, "P:B1|B1]", "two options remain only with b, so b stays");
-        let last = bodies(&seen, "/council/v2/specs").pop().unwrap();
+        let last = bodies(&seen, "/v1/nagaya/specs").pop().unwrap();
         assert_eq!(options_of(&last).len(), 2);
     }
 
@@ -1219,12 +1219,12 @@ mod tests {
         let c = client(&base);
         let (text, _) = drain(c.stream(opts(vfs.clone(), Some(0.0)), history()).await.unwrap()).await;
         assert_eq!(text, "P:B1]");
-        assert_eq!(bodies(&seen, "/council/v2/specs").len(), 2, "posted, forgotten, posted again");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 2, "the decision is sent once more");
+        assert_eq!(bodies(&seen, "/v1/nagaya/specs").len(), 2, "posted, forgotten, posted again");
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 2, "the decision is sent once more");
 
         drain(c.stream(opts(vfs.clone(), Some(0.0)), history()).await.unwrap()).await;
-        assert_eq!(bodies(&seen, "/council/v2/specs").len(), 2, "a spec already posted is not posted again");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 3);
+        assert_eq!(bodies(&seen, "/v1/nagaya/specs").len(), 2, "a spec already posted is not posted again");
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 3);
 
         let mut b = Behavior::weighted(&[]);
         b.decisions_404 = true;
@@ -1233,8 +1233,8 @@ mod tests {
         let (_, err) = drain_outcome(stream).await.expect_err("a second 404 fails the turn");
         assert_eq!(err.kind, StreamErrorKind::InvalidRequest);
         assert!(err.message.contains("council backend 'nagaya'"), "{err:?}");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 2, "one retry, no more");
-        assert_eq!(bodies(&seen, "/council/v2/specs").len(), 2);
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 2, "one retry, no more");
+        assert_eq!(bodies(&seen, "/v1/nagaya/specs").len(), 2);
     }
 
     /// A decision the server fails fails the turn with the server's error; no
@@ -1316,7 +1316,7 @@ mod tests {
             "{err:?}"
         );
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, ["/council/v2/identity"]);
+        assert_eq!(paths, ["/v1/nagaya/identity"]);
 
         let mut b = Behavior::weighted(&[]);
         b.choice_options = 2;
@@ -1327,7 +1327,7 @@ mod tests {
             "{err:?}"
         );
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, ["/council/v2/identity"]);
+        assert_eq!(paths, ["/v1/nagaya/identity"]);
     }
 
     /// `T == 0` is the argmax with ties to the earlier option; a positive `T`
@@ -1411,7 +1411,7 @@ mod tests {
             .collect();
         assert_eq!(dumped_cases.iter().filter(|c| c.as_str().unwrap().starts_with("Bar 1.")).count(), 3);
         assert_eq!(dumped_cases.iter().filter(|c| c.as_str().unwrap().starts_with("Bar 2.")).count(), 3);
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 6);
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 6);
     }
 
     #[tokio::test]
@@ -1424,15 +1424,15 @@ mod tests {
         let (base, _) = kaijutsu_council::test_server::serve_with(move |c: &Captured| {
             let body = || -> Value { serde_json::from_str(&c.body).unwrap() };
             match (c.method.as_str(), c.path.as_str()) {
-                ("GET", "/council/v2/identity") => identity(&b),
-                ("POST", "/council/v2/specs") => {
+                ("GET", "/v1/nagaya/identity") => identity(&b),
+                ("POST", "/v1/nagaya/specs") => {
                     let spec = body();
-                    let id = gogi_proto::spec_id_of(&spec).unwrap();
+                    let id = nagaya_api::spec_id_of(&spec).unwrap();
                     let options = spec["questions"][0]["criteria"].as_array().unwrap().iter().map(|c| c["option"].as_str().unwrap().to_string());
                     held.insert(id.clone(), options.collect());
                     reply(200, json!({"spec_id": id, "spec": spec}).to_string())
                 }
-                ("POST", "/council/v2/decisions") => {
+                ("POST", "/v1/nagaya/decisions") => {
                     decided += 1;
                     if decided > 2 {
                         return reply(500, json!({"error": {"type": "internal", "message": "slot 2 failed"}}).to_string());
@@ -1464,7 +1464,7 @@ mod tests {
         let (base, seen) = council(Behavior::weighted(&[("a", 1.0), ("b", 3.0)])).await;
         let (text, done) = drain(client(&base).stream(opts(vfs, Some(0.0)), history()).await.unwrap()).await;
         assert_eq!(text, "P:B1]");
-        assert_eq!(bodies(&seen, "/council/v2/decisions").len(), 2, "2! = 2 orderings, not 4");
+        assert_eq!(bodies(&seen, "/v1/nagaya/decisions").len(), 2, "2! = 2 orderings, not 4");
         assert!(matches!(done, StreamEvent::Done { input_tokens: Some(20), .. }));
     }
 
@@ -1481,15 +1481,15 @@ mod tests {
         let (base, _) = kaijutsu_council::test_server::serve_with(move |c: &Captured| {
             let body = || -> Value { serde_json::from_str(&c.body).unwrap() };
             match (c.method.as_str(), c.path.as_str()) {
-                ("GET", "/council/v2/identity") => identity(&b),
-                ("POST", "/council/v2/specs") => {
+                ("GET", "/v1/nagaya/identity") => identity(&b),
+                ("POST", "/v1/nagaya/specs") => {
                     let spec = body();
-                    let id = gogi_proto::spec_id_of(&spec).unwrap();
+                    let id = nagaya_api::spec_id_of(&spec).unwrap();
                     let options = spec["questions"][0]["criteria"].as_array().unwrap().iter().map(|c| c["option"].as_str().unwrap().to_string());
                     held.insert(id.clone(), options.collect());
                     reply(200, json!({"spec_id": id, "spec": spec}).to_string())
                 }
-                ("POST", "/council/v2/decisions") => {
+                ("POST", "/v1/nagaya/decisions") => {
                     let n = decided_srv.fetch_add(1, Ordering::SeqCst) + 1;
                     if n > 2 {
                         if n == 3 {
@@ -1531,13 +1531,13 @@ mod tests {
         let (base, _) = kaijutsu_council::test_server::serve_with(move |c: &Captured| {
             let body = || -> Value { serde_json::from_str(&c.body).unwrap() };
             match (c.method.as_str(), c.path.as_str()) {
-                ("GET", "/council/v2/identity") => identity(&b),
-                ("POST", "/council/v2/specs") => {
+                ("GET", "/v1/nagaya/identity") => identity(&b),
+                ("POST", "/v1/nagaya/specs") => {
                     let spec = body();
-                    let id = gogi_proto::spec_id_of(&spec).unwrap();
+                    let id = nagaya_api::spec_id_of(&spec).unwrap();
                     reply(200, json!({"spec_id": id, "spec": spec}).to_string())
                 }
-                ("POST", "/council/v2/decisions") => {
+                ("POST", "/v1/nagaya/decisions") => {
                     let mut r = reply(200, decision_response(&["a".into(), "b".into()], &[0.5, 0.5]).to_string());
                     r.delay = Duration::from_secs(5);
                     r

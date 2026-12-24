@@ -97,7 +97,7 @@ capnpc.workspace = true
 
 [dev-dependencies]
 kaijutsu-council = { workspace = true, features = ["test-util"] }
-gogi-fake = { workspace = true }
+nagaya-api-fake = { workspace = true }
 approval-ledger.workspace = true
 kaijutsu-client.workspace = true
 kaijutsu-cas.workspace = true

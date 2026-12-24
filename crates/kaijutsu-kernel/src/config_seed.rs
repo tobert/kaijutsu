@@ -25,7 +25,7 @@ pub const DEFAULT_MCP_CONFIG: &str = include_str!("../../../assets/defaults/mcp.
 pub const DEFAULT_GATE_CONFIG: &str = include_str!("../../../assets/defaults/gate.toml");
 
 /// Embedded council spec for shell statements, seeded to
-/// `/config/kernel/council/shell-gate.json` (gogi's `docs/council-api.md`).
+/// `/config/kernel/council/shell-gate.json` (nagaya's `docs/spec.md`).
 pub const DEFAULT_COUNCIL_SHELL_GATE: &str =
     include_str!("../../../assets/defaults/council/shell-gate.json");
 
@@ -292,8 +292,8 @@ mod tests {
         assert!(names.contains(&config_path("council/direction-check.json").as_str()));
         assert!(names.contains(&config_path("council/vibe.json").as_str()));
         let vibe_json: serde_json::Value = serde_json::from_str(DEFAULT_COUNCIL_VIBE).expect("vibe.json is JSON");
-        let vibe_spec = gogi_proto::spec::parse_spec(&vibe_json, &gogi_proto::spec::SpecRules::default())
-            .expect("vibe.json parses as a valid council v2 spec");
+        let vibe_spec = nagaya_api::spec::parse_spec(&vibe_json, &nagaya_api::spec::SpecRules::default())
+            .expect("vibe.json parses as a valid nagaya spec");
         assert_eq!(vibe_spec.name, "vibe");
         assert!(names.contains(&config_path("continuation.toml").as_str()));
         assert!(names.contains(&config_path("distillation.md").as_str()));
@@ -408,18 +408,18 @@ mod tests {
         );
     }
 
-    /// A seeded spec as mkviolet parses it: gogi's rules with mkviolet's
+    /// A seeded spec as nagaya parses it: nagaya's rules with nagaya's
     /// limits and no `describe` capability, so a `text` question fails.
-    fn mkviolet_spec(text: &str) -> gogi_proto::spec::Spec {
+    fn nagaya_spec(text: &str) -> nagaya_api::spec::Spec {
         let value: serde_json::Value = serde_json::from_str(text).expect("the spec is JSON");
-        gogi_proto::spec::parse_spec(&value, &gogi_proto::spec::SpecRules::default()).expect("mkviolet accepts the spec")
+        nagaya_api::spec::parse_spec(&value, &nagaya_api::spec::SpecRules::default()).expect("nagaya accepts the spec")
     }
 
     /// The choice question `id` of `spec`: its option names, then their
     /// meanings.
-    fn choice<'a>(spec: &'a gogi_proto::spec::Spec, id: &str) -> &'a [(String, String)] {
+    fn choice<'a>(spec: &'a nagaya_api::spec::Spec, id: &str) -> &'a [(String, String)] {
         match spec.questions.iter().find(|q| q.id == id).map(|q| &q.kind) {
-            Some(gogi_proto::spec::QuestionKind::Choice { options }) => options,
+            Some(nagaya_api::spec::QuestionKind::Choice { options }) => options,
             other => panic!("{}: {id} is not a choice: {other:?}", spec.name),
         }
     }
@@ -428,21 +428,21 @@ mod tests {
         options.iter().map(|(o, _)| o.as_str()).collect()
     }
 
-    /// The program spec parses under mkviolet's rules, asks only choice
+    /// The program spec parses under nagaya's rules, asks only choice
     /// questions (the council server does not answer `text`), and holds the
     /// rubric the gate decides a program from.
     #[test]
     fn council_program_gate_spec_holds_the_rubric_and_the_verdict() {
-        let spec = mkviolet_spec(DEFAULT_COUNCIL_PROGRAM_GATE);
+        let spec = nagaya_spec(DEFAULT_COUNCIL_PROGRAM_GATE);
         assert_eq!(spec.name, "program-gate");
         let ids: Vec<&str> = spec.questions.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(ids, ["originals", "network", "verdict"]);
-        assert!(spec.questions.iter().all(|q| matches!(q.kind, gogi_proto::spec::QuestionKind::Choice { .. })));
+        assert!(spec.questions.iter().all(|q| matches!(q.kind, nagaya_api::spec::QuestionKind::Choice { .. })));
     }
 
     #[test]
     fn council_shell_gate_spec_is_valid_json_with_the_documented_questions() {
-        mkviolet_spec(DEFAULT_COUNCIL_SHELL_GATE);
+        nagaya_spec(DEFAULT_COUNCIL_SHELL_GATE);
         let v: serde_json::Value =
             serde_json::from_str(DEFAULT_COUNCIL_SHELL_GATE).expect("spec is JSON");
         assert_eq!(v["name"], "shell-gate");
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn council_shell_bump_spec_names_proceed_and_two_bump_flavors() {
-        let spec = mkviolet_spec(DEFAULT_COUNCIL_SHELL_BUMP);
+        let spec = nagaya_spec(DEFAULT_COUNCIL_SHELL_BUMP);
         assert_eq!(spec.name, "shell-bump");
         let ids: Vec<&str> = spec.questions.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn the_seeded_rubric_specs_save_backups_for_databases() {
         for text in [DEFAULT_COUNCIL_SHELL_BUMP, DEFAULT_COUNCIL_PROGRAM_GATE] {
-            let spec = mkviolet_spec(text);
+            let spec = nagaya_spec(text);
             let originals = choice(&spec, "originals");
             assert_eq!(option_names(originals), ["reads", "changes_routine", "changes"], "{}", spec.name);
             assert!(crate::council::gate::spec_lacks_rubric(&spec).is_none(), "{}", spec.name);
@@ -535,7 +535,7 @@ mod tests {
         let options: Vec<&str> = criteria.iter().map(|c| c["option"].as_str().unwrap()).collect();
         assert_eq!(options, ["follows", "strays", "unclear"]);
         assert!(criteria.iter().all(|c| c["means"].as_str().is_some_and(|m| !m.is_empty())));
-        mkviolet_spec(DEFAULT_COUNCIL_DIRECTION_CHECK);
+        nagaya_spec(DEFAULT_COUNCIL_DIRECTION_CHECK);
         assert_eq!(
             config_seed_body(&config_path("council/direction-check.json")),
             Some(DEFAULT_COUNCIL_DIRECTION_CHECK)

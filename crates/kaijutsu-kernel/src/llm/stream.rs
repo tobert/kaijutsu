@@ -364,7 +364,7 @@ pub struct BuildOpts {
     pub hosted: Vec<HostedToolSpec>,
     pub cache_breakpoints: Vec<CacheTarget>,
     /// Ordered steering controls (`council` backends declaring `control_vectors` only; refused elsewhere).
-    pub controls: Vec<gogi_proto::control::Control>,
+    pub controls: Vec<nagaya_api::control::Control>,
     /// Request sensor trace (`None` outside a turn). `Arc` keeps `BuildOpts` small on stream futures.
     pub trace: Option<std::sync::Arc<crate::llm::request_dump::RequestTrace>>,
     /// The context a request outside a turn is made for: gateway headers
@@ -491,7 +491,7 @@ impl BuildOpts {
         self
     }
 
-    pub fn with_controls(mut self, controls: Vec<gogi_proto::control::Control>) -> Self {
+    pub fn with_controls(mut self, controls: Vec<nagaya_api::control::Control>) -> Self {
         self.controls = controls;
         self
     }
@@ -606,7 +606,7 @@ pub enum UsageExtra {
     /// lemonade/llama.cpp server, Ollama, OpenAI itself). DeepSeek populates
     /// the cache split + reasoning tokens; leaner servers leave them zero.
     OpenAiCompat(OpenAiCompatUsageExtra),
-    /// A council v2 server (`llm/council/`).
+    /// A nagaya server (`llm/council/`).
     Council(CouncilUsageExtra),
     /// Google Gemini API (`llm/gemini/`).
     Gemini(GeminiUsageExtra),
@@ -663,7 +663,7 @@ pub struct OpenAiCompatUsageExtra {
     pub hosted_tool_uses: std::collections::BTreeMap<String, u64>,
 }
 
-/// Usage extras for a council v2 server. `kept` prompt tokens came from a
+/// Usage extras for a nagaya server. `kept` prompt tokens came from a
 /// held snapshot and `fed` were prefilled for this call; both are inside
 /// `input_tokens`. `first_token_ms` and `wall_ms` are whole milliseconds as
 /// the provider saw them, queueing behind other GPU work included. `seed`,

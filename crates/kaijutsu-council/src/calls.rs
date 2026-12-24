@@ -1,25 +1,24 @@
-//! Council v2 API calls.
+//! Nagaya (`/v1/nagaya`) API calls backed by `nagaya_client::Client`.
 //!
-//! Uses `gogi_proto` request/response types and validates requests locally
+//! Uses `nagaya_api` request/response types and validates requests locally
 //! before sending, returning [`CouncilError::Request`] on contract violations.
 
 use std::time::Duration;
 
-use gogi_proto::context::{Context, ContextBuild, ContextBuilt};
-use gogi_proto::decision::{DecisionRequest, DecisionResponse};
-use gogi_proto::embeddings::{EmbeddingsRequest, EmbeddingsResponse};
-use gogi_proto::generation::{GenerationDone, GenerationRequest, StreamEvent, TokenEvent};
-use gogi_proto::identity::ServerIdentity;
-use gogi_proto::objects::{check_put, KeepSet, KeepsPut, KeepsPutResult, ObjectPut};
-use gogi_proto::pins::{validate_owner, PinSet, PinsPut, PinsPutResult, SnapshotDetail};
-use gogi_proto::reads::{ReadsRequest, ReadsResponse};
-use gogi_proto::spec::{HeldSpec, Spec};
-use gogi_proto::{content_id_problem, ErrorDetail, ErrorType, SnapshotId, SpecId};
-use reqwest::header::CONTENT_TYPE;
-use reqwest::Method;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use nagaya_api::context::{Context, ContextBuild, ContextBuilt};
+use nagaya_api::decision::{DecisionRequest, DecisionResponse};
+use nagaya_api::embeddings::{EmbeddingsRequest, EmbeddingsResponse};
+use nagaya_api::generation::{GenerationDone, GenerationRequest, StreamEvent, TokenEvent};
+use nagaya_api::identity::ServerIdentity;
+use nagaya_api::objects::{check_put, KeepSet, KeepsPut, KeepsPutResult, ObjectPut};
+use nagaya_api::pins::{validate_owner, PinSet, PinsPut, PinsPutResult, SnapshotDetail};
+use nagaya_api::reads::{ReadsRequest, ReadsResponse};
+use nagaya_api::spec::{HeldSpec, Spec};
+use nagaya_api::{content_id_problem, ErrorType, SnapshotId, SpecId};
 
-use crate::client::{decode, excerpt, map_reqwest, to_body, CouncilClient, CouncilError};
-use crate::sse::{EventStream, Frame, StreamItem};
+use crate::client::{map_client_error, CouncilClient, CouncilError};
 
 /// One event of a streamed generation. `ping`, `output`, `progress`,
 /// `preview`, and unknown events are skipped; an `error` event yields [`CouncilError::Stream`].
@@ -30,135 +29,163 @@ pub enum GenerationEvent {
     Done(Box<GenerationDone>),
 }
 
-/// A streamed `POST /council/v2/generations`.
-pub type GenerationStream = EventStream<GenerationEvent>;
+/// A streamed `POST /v1/nagaya/generations`.
+///
+/// [`next`](Self::next) yields tokens, then `done`, then `None`. An error is
+/// yielded once, and then the stream is over.
+pub struct GenerationStream {
+    inner: nagaya_client::EventStream<StreamEvent>,
+    ended: bool,
+}
 
-impl StreamItem for GenerationEvent {
-    fn decode(frame: &Frame) -> Result<Option<Self>, CouncilError> {
-        let event = StreamEvent::parse(&frame.event, &frame.data).map_err(|message| CouncilError::Decode {
-            what: "event stream",
-            message,
-            body: excerpt(frame.data.as_bytes()),
-        })?;
-        match event {
-            Some(StreamEvent::Token(t)) => Ok(Some(GenerationEvent::Token(t))),
-            Some(StreamEvent::Done(d)) => Ok(Some(GenerationEvent::Done(d))),
-            Some(StreamEvent::Error(b)) => Err(CouncilError::Stream { error: b.error, request_id: b.request_id }),
-            Some(StreamEvent::Ping | StreamEvent::Output(_) | StreamEvent::Progress(_) | StreamEvent::Preview(_))
-            | None => Ok(None),
+impl GenerationStream {
+    pub async fn next(&mut self) -> Option<Result<GenerationEvent, CouncilError>> {
+        loop {
+            if self.ended {
+                return None;
+            }
+            match self.inner.next().await {
+                Some(Ok(StreamEvent::Token(t))) => return Some(Ok(GenerationEvent::Token(t))),
+                Some(Ok(StreamEvent::Done(d))) => {
+                    self.ended = true;
+                    return Some(Ok(GenerationEvent::Done(d)));
+                }
+                Some(Ok(StreamEvent::Error(b))) => {
+                    self.ended = true;
+                    return Some(Err(CouncilError::Stream { error: b.error, request_id: b.request_id }));
+                }
+                Some(Ok(
+                    StreamEvent::Ping
+                    | StreamEvent::Output(_)
+                    | StreamEvent::Progress(_)
+                    | StreamEvent::Preview(_),
+                )) => continue,
+                Some(Err(e)) => {
+                    self.ended = true;
+                    return Some(Err(map_client_error(e)));
+                }
+                None => {
+                    self.ended = true;
+                    return None;
+                }
+            }
         }
-    }
-
-    fn is_last(&self) -> bool {
-        matches!(self, GenerationEvent::Done(_))
     }
 }
 
+/// Type-erase and box a `nagaya_client` future so hyper's nested state-machine types do not
+/// overflow deep caller stacks (such as `kaijutsu-kernel`'s broker -> gate -> council chain).
+fn run<'a, T: 'a, F>(
+    fut: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, CouncilError>> + Send + 'a>>
+where
+    F: std::future::Future<Output = Result<T, nagaya_client::ClientError>> + Send + 'a,
+{
+    Box::pin(async move { fut.await.map_err(map_client_error) })
+}
+
 impl CouncilClient {
-    /// `GET /council/v2/identity`.
+    /// `GET /v1/nagaya/identity`.
     pub async fn identity(&self) -> Result<ServerIdentity, CouncilError> {
-        self
-            .json(Method::GET, "/council/v2/identity", None, &[], self.timeout, 200, "identity")
-            .await
+        run(self.inner.identity()).await
     }
 
-    /// `POST /council/v2/contexts`: builds `context` on the served model
+    /// `POST /v1/nagaya/contexts`: builds `context` on the served model
     /// `model` and holds its snapshots, or, with `dry_run`, reports what a
     /// build would reuse without feeding. A context with no room is
     /// [`CouncilError::ContextFull`].
     pub async fn build_context(&self, model: &str, context: &Context, dry_run: bool) -> Result<ContextBuilt, CouncilError> {
-        let body = ContextBuild { model: model.to_string(), context: context.clone(), dry_run: dry_run.then_some(true), class: None, priority: None };
+        let body = ContextBuild {
+            model: model.to_string(),
+            context: context.clone(),
+            dry_run: dry_run.then_some(true),
+            class: None,
+            priority: None,
+        };
         body.validate()?;
-        self
-            .json(Method::POST, "/council/v2/contexts", Some(to_body(&body)?), &[], self.timeout, 200, "context build")
-            .await
+        run(self.inner.build_context(&body)).await
     }
 
-    /// `GET /council/v2/snapshots/{id}`. A snapshot the server does not hold
+    /// `GET /v1/nagaya/snapshots/{id}`. A snapshot the server does not hold
     /// is a 404.
     pub async fn snapshot(&self, id: &SnapshotId) -> Result<SnapshotDetail, CouncilError> {
-        let path = format!("/council/v2/snapshots/{id}");
-        self.json(Method::GET, &path, None, &[], self.timeout, 200, "snapshot").await
+        run(self.inner.get_snapshot(id.as_str())).await
     }
 
-    /// `PUT /council/v2/pins/{owner}`: replaces `owner`'s whole set with
+    /// `PUT /v1/nagaya/pins/{owner}`: replaces `owner`'s whole set with
     /// `body` and renews it. Past `pin_bytes` it is a 413 that pins nothing.
     pub async fn put_pins(&self, owner: &str, body: &PinsPut) -> Result<PinsPutResult, CouncilError> {
-        let path = pins_path(owner)?;
+        validate_owner(owner)?;
         body.validate()?;
-        self.json(Method::PUT, &path, Some(to_body(body)?), &[], self.timeout, 200, "pins").await
+        run(self.inner.put_pins(owner, body)).await
     }
 
-    /// `GET /council/v2/pins/{owner}`. An owner with no pins is a 404.
+    /// `GET /v1/nagaya/pins/{owner}`. An owner with no pins is a 404.
     pub async fn get_pins(&self, owner: &str) -> Result<PinSet, CouncilError> {
-        let path = pins_path(owner)?;
-        self.json(Method::GET, &path, None, &[], self.timeout, 200, "pin set").await
+        validate_owner(owner)?;
+        run(self.inner.get_pins(owner)).await
     }
 
-    /// `DELETE /council/v2/pins/{owner}`. An owner with no pins is a 404.
+    /// `DELETE /v1/nagaya/pins/{owner}`. An owner with no pins is a 404.
     pub async fn delete_pins(&self, owner: &str) -> Result<(), CouncilError> {
-        let path = pins_path(owner)?;
-        self.call(Method::DELETE, &path, None, &[], self.timeout, 204).await.map(|_| ())
+        validate_owner(owner)?;
+        run(self.inner.delete_pins(owner)).await
     }
 
-    /// `PUT /council/v2/objects/{id}` at the content id of `bytes`, with
+    /// `PUT /v1/nagaya/objects/{id}` at the content id of `bytes`, with
     /// `mime` as its `content-type`. A new object is a 201 and a held one a
     /// 200; either answer names the media type of the object's first put.
     /// Past `object_bytes` it is a 413 that holds nothing. `timeout` bounds
     /// the whole upload.
     pub async fn put_object(&self, mime: &str, bytes: Vec<u8>, timeout: Duration) -> Result<ObjectPut, CouncilError> {
-        let id = gogi_proto::content_id(&bytes);
+        let id = nagaya_api::content_id(&bytes);
         check_put(&id, Some(mime), &bytes)?;
-        let path = format!("/council/v2/objects/{id}");
-        let headers = [("content-type", mime.to_string())];
         let len = bytes.len() as u64;
-        let (_, body) = self.call_any(Method::PUT, &path, Some(bytes), &headers, timeout, &[200, 201]).await?;
-        let put: ObjectPut = decode(&body, "object put")?;
+        let client = self.client_with_timeout(timeout);
+        let put = run(client.put_object(&id, mime, Bytes::from(bytes))).await?;
         if put.id != id || put.bytes != len {
             return Err(CouncilError::Decode {
                 what: "object put",
                 message: format!("the server holds {} of {} bytes for {len} bytes whose id is {id}", put.id, put.bytes),
-                body: excerpt(&body),
+                body: format!("{put:?}"),
             });
         }
         Ok(put)
     }
 
-    /// `HEAD /council/v2/objects/{id}`: whether the server holds the object.
+    /// `HEAD /v1/nagaya/objects/{id}`: whether the server holds the object.
     /// A 404 is `false`; the server may have evicted an object no keep holds.
     /// A HEAD answer has no body, so a 404 from a server without objects also
     /// reads as `false`: a caller checks the identity's `objects` capability
     /// first.
     pub async fn has_object(&self, id: &str) -> Result<bool, CouncilError> {
-        let path = object_path(id)?;
-        match self.call(Method::HEAD, &path, None, &[], self.timeout, 200).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.status() == Some(404) => Ok(false),
-            Err(e) => Err(e),
-        }
+        check_object_id(id)?;
+        run(self.inner.has_object(id)).await
     }
 
-    /// `GET /council/v2/objects/{id}`: the object's media type and its whole
+    /// `GET /v1/nagaya/objects/{id}`: the object's media type and its whole
     /// bytes, or `None` when the server answers 404 `not_found`. A 404 of any
     /// other kind, such as a server without the route, is an error.
     /// `timeout` bounds the whole download.
     pub async fn get_object(&self, id: &str, timeout: Duration) -> Result<Option<(String, Vec<u8>)>, CouncilError> {
-        let path = object_path(id)?;
-        let resp = match self.send(Method::GET, &path, None, &[], Some(timeout)).await {
-            Ok(resp) => resp,
-            Err(CouncilError::Status { status: 404, error: Some(ErrorDetail { r#type: ErrorType::NotFound, .. }), .. }) => return Ok(None),
+        check_object_id(id)?;
+        let client = self.client_with_timeout(timeout);
+        let obj = match run(client.get_object(id)).await {
+            Ok(obj) => obj,
+            Err(CouncilError::Status { status: 404, error: Some(ref e), .. }) if e.r#type == ErrorType::NotFound => {
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
-        let status = resp.status();
-        let mime = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = resp.bytes().await.map_err(map_reqwest)?.to_vec();
-        if status.as_u16() != 200 {
-            return Err(CouncilError::Decode { what: "status", message: format!("expected 200, got {status}"), body: excerpt(&bytes) });
+        if obj.status != 200 {
+            return Err(CouncilError::Decode {
+                what: "status",
+                message: format!("expected 200, got {}", obj.status),
+                body: String::new(),
+            });
         }
-        let Some(mime) = mime else {
-            return Err(CouncilError::Decode { what: "content type", message: "an object came back with no content-type".into(), body: excerpt(&bytes) });
-        };
-        let actual = gogi_proto::content_id(&bytes);
+        let bytes = obj.bytes.to_vec();
+        let actual = nagaya_api::content_id(&bytes);
         if actual != id {
             return Err(CouncilError::Decode {
                 what: "object",
@@ -166,38 +193,36 @@ impl CouncilClient {
                 body: String::new(),
             });
         }
-        Ok(Some((mime, bytes)))
+        Ok(Some((obj.mime, bytes)))
     }
 
-    /// `PUT /council/v2/keeps/{owner}`: replaces `owner`'s whole set with
+    /// `PUT /v1/nagaya/keeps/{owner}`: replaces `owner`'s whole set with
     /// `body` and renews it. An object the server does not hold is reported
     /// `held: false`. Past `keep_bytes` it is a 413 that keeps nothing.
     pub async fn put_keeps(&self, owner: &str, body: &KeepsPut) -> Result<KeepsPutResult, CouncilError> {
-        let path = owner_path("keeps", owner)?;
+        validate_owner(owner)?;
         body.validate()?;
-        self.json(Method::PUT, &path, Some(to_body(body)?), &[], self.timeout, 200, "keeps").await
+        run(self.inner.put_keeps(owner, body)).await
     }
 
-    /// `GET /council/v2/keeps/{owner}`: the held objects only. An owner with
+    /// `GET /v1/nagaya/keeps/{owner}`: the held objects only. An owner with
     /// no keeps is a 404.
     pub async fn get_keeps(&self, owner: &str) -> Result<KeepSet, CouncilError> {
-        let path = owner_path("keeps", owner)?;
-        self.json(Method::GET, &path, None, &[], self.timeout, 200, "keep set").await
+        validate_owner(owner)?;
+        run(self.inner.get_keeps(owner)).await
     }
 
-    /// `DELETE /council/v2/keeps/{owner}`. An owner with no keeps is a 404.
+    /// `DELETE /v1/nagaya/keeps/{owner}`. An owner with no keeps is a 404.
     pub async fn delete_keeps(&self, owner: &str) -> Result<(), CouncilError> {
-        let path = owner_path("keeps", owner)?;
-        self.call(Method::DELETE, &path, None, &[], self.timeout, 204).await.map(|_| ())
+        validate_owner(owner)?;
+        run(self.inner.delete_keeps(owner)).await
     }
 
-    /// `POST /council/v2/specs` with the spec's JSON. Fails with
+    /// `POST /v1/nagaya/specs` with the spec's JSON. Fails with
     /// [`CouncilError::SpecIdMismatch`] when the server's id is not the spec's
     /// canonical id.
     pub async fn post_spec(&self, spec: &Spec) -> Result<HeldSpec, CouncilError> {
-        let held: HeldSpec = self
-            .json(Method::POST, "/council/v2/specs", Some(to_body(&spec.value)?), &[], self.timeout, 200, "held spec")
-            .await?;
+        let held = run(self.inner.create_spec(&spec.value)).await?;
         let computed = spec.id();
         if held.spec_id.as_str() != computed {
             return Err(CouncilError::SpecIdMismatch { computed, server: held.spec_id.to_string() });
@@ -205,49 +230,46 @@ impl CouncilClient {
         Ok(held)
     }
 
-    /// `GET /council/v2/specs/{spec_id}`.
+    /// `GET /v1/nagaya/specs/{spec_id}`.
     pub async fn get_spec(&self, id: &SpecId) -> Result<HeldSpec, CouncilError> {
-        let path = format!("/council/v2/specs/{id}");
-        self.json(Method::GET, &path, None, &[], self.timeout, 200, "held spec").await
+        run(self.inner.get_spec(id.as_str())).await
     }
 
-    /// `POST /council/v2/decisions`. `timeout` bounds the HTTP call.
+    /// `POST /v1/nagaya/decisions`. `timeout` bounds the HTTP call.
     pub async fn decide(&self, request: &DecisionRequest, timeout: Duration) -> Result<DecisionResponse, CouncilError> {
         request.validate()?;
-        self.json(Method::POST, "/council/v2/decisions", Some(to_body(request)?), &[], timeout, 200, "decision").await
+        let client = self.client_with_timeout(timeout);
+        run(client.decide(request)).await
     }
 
-    /// `POST /council/v2/reads`.
+    /// `POST /v1/nagaya/reads`.
     pub async fn reads(&self, request: &ReadsRequest, timeout: Duration) -> Result<ReadsResponse, CouncilError> {
         request.validate()?;
-        self
-            .json(Method::POST, "/council/v2/reads", Some(to_body(request)?), &[], timeout, 200, "reads")
-            .await
+        let client = self.client_with_timeout(timeout);
+        run(client.read(request)).await
     }
 
-    /// `POST /council/v2/embeddings`. The server checks the request against
+    /// `POST /v1/nagaya/embeddings`. The server checks the request against
     /// the served model it names (`EmbeddingsRequest::check` holds the same
     /// rules for a caller that has the model's identity); a refusal is
     /// [`CouncilError::Status`] with the parameter it names. `timeout` bounds the
     /// whole call.
     pub async fn embeddings(&self, request: &EmbeddingsRequest, timeout: Duration) -> Result<EmbeddingsResponse, CouncilError> {
-        self
-            .json(Method::POST, "/council/v2/embeddings", Some(to_body(request)?), &[], timeout, 200, "embeddings")
-            .await
+        let client = self.client_with_timeout(timeout);
+        run(client.embed(request)).await
     }
 
-    /// `POST /council/v2/generations` without streaming; the call sets
+    /// `POST /v1/nagaya/generations` without streaming; the call sets
     /// `stream`. `timeout` bounds the whole call. A prompt with no room is
     /// [`CouncilError::ContextFull`].
     pub async fn generate(&self, request: &GenerationRequest, timeout: Duration) -> Result<GenerationDone, CouncilError> {
         let request = GenerationRequest { stream: Some(false), ..request.clone() };
         request.validate()?;
-        self
-            .json(Method::POST, "/council/v2/generations", Some(to_body(&request)?), &[], timeout, 200, "done")
-            .await
+        let client = self.client_with_timeout(timeout);
+        run(client.generate(&request)).await
     }
 
-    /// `POST /council/v2/generations` as a stream: `token` events, then
+    /// `POST /v1/nagaya/generations` as a stream: `token` events, then
     /// `done`; the call sets `stream`. `idle` bounds the wait for the
     /// response and then each read. Dropping the stream closes the
     /// connection, which cancels the reply. A prompt with no room is
@@ -255,46 +277,27 @@ impl CouncilClient {
     pub async fn generate_stream(&self, request: &GenerationRequest, idle: Duration) -> Result<GenerationStream, CouncilError> {
         let request = GenerationRequest { stream: Some(true), ..request.clone() };
         request.validate()?;
-        self.open_stream("/council/v2/generations", to_body(&request)?, idle).await
+        let inner = run(self.inner.generate_stream_with_idle(&request, idle)).await?;
+        Ok(GenerationStream { inner, ended: false })
     }
 }
 
-#[allow(clippy::result_large_err)] // CouncilError is a public error enum with status/body diagnostics
-fn pins_path(owner: &str) -> Result<String, CouncilError> {
-    owner_path("pins", owner)
-}
-
-/// The path of an object, after checking that `id` is a whole content id.
+/// Reject an object id that is not a whole content id before sending.
 #[allow(clippy::result_large_err)]
-fn object_path(id: &str) -> Result<String, CouncilError> {
+fn check_object_id(id: &str) -> Result<(), CouncilError> {
     if let Some(problem) = content_id_problem(id) {
         return Err(CouncilError::Request(format!("invalid request: id: {problem}")));
     }
-    Ok(format!("/council/v2/objects/{id}"))
-}
-
-/// The path of a pin or keep owner under `route`, escaped. Pins and keeps
-/// share the owner rules.
-#[allow(clippy::result_large_err)]
-fn owner_path(route: &str, owner: &str) -> Result<String, CouncilError> {
-    validate_owner(owner)?;
-    let mut path = format!("/council/v2/{route}/");
-    for b in owner.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => path.push(b as char),
-            _ => path.push_str(&format!("%{b:02X}")),
-        }
-    }
-    Ok(path)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use gogi_fake::{Config, Server};
-    use gogi_proto::generation::{ReplyToolCall, Sample};
-    use gogi_proto::message::Content;
-    use gogi_proto::spec::{parse_spec, SpecRules};
-    use gogi_proto::{ErrorType, Message, Tier};
+    use nagaya_api_fake::{Config, Server};
+    use nagaya_api::generation::{ReplyToolCall, Sample};
+    use nagaya_api::message::Content;
+    use nagaya_api::spec::{parse_spec, SpecRules};
+    use nagaya_api::{ErrorType, Message, Tier};
     use serde_json::json;
 
     use super::*;
@@ -316,7 +319,7 @@ mod tests {
     }
 
     /// The fake's one served model.
-    const TOY: &str = "gogi-toy-1";
+    const TOY: &str = "nagaya-toy-1";
 
     /// The timeout of an object call in these tests.
     const T: Duration = Duration::from_secs(5);
@@ -347,10 +350,10 @@ mod tests {
     async fn the_fake_reports_its_identity() {
         let (_server, c) = fake();
         let id = c.identity().await.unwrap();
-        assert!(id.has(gogi_proto::identity::Capability::Pins));
+        assert!(id.has(nagaya_api::identity::Capability::Pins));
         let toy = id.route("toy").unwrap();
         assert_eq!(toy.model, TOY);
-        assert!(toy.has(gogi_proto::identity::Capability::Generate) && toy.limits.context_tokens > 0);
+        assert!(toy.has(nagaya_api::identity::Capability::Generate) && toy.limits.context_tokens > 0);
     }
 
     /// The second build of the same context reuses the first one's
@@ -374,11 +377,11 @@ mod tests {
     #[tokio::test]
     async fn a_model_that_is_not_ready_is_a_503_naming_it() {
         let (server, c) = fake();
-        server.set_status(TOY, gogi_fake::ModelStatus::Loading).unwrap();
+        server.set_status(TOY, nagaya_api_fake::ModelStatus::Loading).unwrap();
         let err = c.build_context(TOY, &chat(), false).await.unwrap_err();
         let CouncilError::Status { status: 503, error: Some(e), .. } = &err else { panic!("{err:?}") };
-        assert_eq!((e.r#type, e.model.as_deref(), e.status), (ErrorType::ModelUnavailable, Some(TOY), Some(gogi_fake::ModelStatus::Loading)));
-        server.set_status(TOY, gogi_fake::ModelStatus::Ready).unwrap();
+        assert_eq!((e.r#type, e.model.as_deref(), e.status), (ErrorType::ModelUnavailable, Some(TOY), Some(nagaya_api_fake::ModelStatus::Loading)));
+        server.set_status(TOY, nagaya_api_fake::ModelStatus::Ready).unwrap();
         c.build_context(TOY, &chat(), false).await.unwrap();
     }
 
@@ -393,7 +396,7 @@ mod tests {
     }
 
     /// A decision that sends its contexts whole comes back with reads named
-    /// by index and numbers that recompute under gogi's math.
+    /// by index and numbers that recompute under nagaya-api's math.
     #[tokio::test]
     async fn a_decision_reads_each_context_and_its_numbers_verify() {
         let (_server, c) = fake();
@@ -408,7 +411,7 @@ mod tests {
             ..DecisionRequest::default()
         };
         let response = c.decide(&request, Duration::from_secs(5)).await.unwrap();
-        gogi_proto::math::verify(&response, &request.expect()).unwrap();
+        nagaya_api::math::verify(&response, &request.expect()).unwrap();
         assert_eq!(response.reads.iter().map(|r| r.context.clone()).collect::<Vec<_>>(), [Some(0), Some(1)]);
         assert_eq!(response.identity.spec_id.as_ref(), Some(&held.spec_id));
     }
@@ -451,7 +454,7 @@ mod tests {
 
     fn fake_embedder(context_tokens: Option<usize>) -> (Server, CouncilClient) {
         let mut config = Config::default();
-        config.models.push(gogi_fake::FakeModel::embedding(EMBED, 7));
+        config.models.push(nagaya_api_fake::FakeModel::embedding(EMBED, 7));
         if let Some(tokens) = context_tokens {
             config.context_tokens = tokens;
         }
@@ -489,7 +492,7 @@ mod tests {
         for e in &r.embeddings {
             let vector = e.vector.as_ref().expect("a real request returns vectors");
             assert_eq!(vector.len(), r.dimensions as usize);
-            assert!((gogi_proto::embeddings::norm(vector) - 1.0).abs() < 1e-5);
+            assert!((nagaya_api::embeddings::norm(vector) - 1.0).abs() < 1e-5);
         }
         assert_eq!(r.identity.model, EMBED);
     }
@@ -555,7 +558,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_call_carries_its_id_into_the_next_context() {
         let (_server, c) = fake();
-        let tool = gogi_proto::Tool::new("ls", json!({"type": "object", "properties": {}}));
+        let tool = nagaya_api::Tool::new("ls", json!({"type": "object", "properties": {}}));
         let context = Context { tools: vec![tool], ..Context::new(true, vec![Message::user("CALL ls")]) };
         let done = c.generate(&greedy(context.clone()), Duration::from_secs(5)).await.unwrap();
         let [ReplyToolCall::Parsed { id, name, .. }] = done.tool_calls.as_slice() else { panic!("{:?}", done.tool_calls) };
@@ -641,7 +644,7 @@ mod tests {
         for want_stream_error in [false, true] {
             let mut s = c.generate_stream(&greedy(chat()), Duration::from_secs(5)).await.unwrap();
             let Some(Ok(GenerationEvent::Token(t))) = s.next().await else { panic!("a token first") };
-            assert_eq!(t.phase, gogi_proto::generation::Phase::Content);
+            assert_eq!(t.phase, nagaya_api::generation::Phase::Content);
             let last = s.next().await.unwrap();
             match want_stream_error {
                 false => assert!(matches!(last, Err(CouncilError::Truncated(_))), "{last:?}"),
@@ -737,7 +740,7 @@ mod tests {
     async fn objects_put_at_their_id_and_read_back_with_their_type() {
         let (_server, c) = fake();
         let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
-        let id = gogi_proto::content_id(&wav);
+        let id = nagaya_api::content_id(&wav);
         assert!(!c.has_object(&id).await.unwrap());
         let put = c.put_object("audio/wav", wav.clone(), T).await.unwrap();
         assert_eq!((put.id.as_str(), put.mime.as_str(), put.bytes), (id.as_str(), "audio/wav", wav.len() as u64));
@@ -746,7 +749,7 @@ mod tests {
         assert_eq!(again.mime, "audio/wav", "an object keeps the media type of its first put");
         let (mime, bytes) = c.get_object(&id, T).await.unwrap().unwrap();
         assert_eq!((mime.as_str(), bytes), ("audio/wav", wav));
-        let missing = gogi_proto::content_id(b"never put");
+        let missing = nagaya_api::content_id(b"never put");
         assert!(c.get_object(&missing, T).await.unwrap().is_none());
     }
 
@@ -785,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn a_404_without_not_found_is_not_an_absent_object() {
         let (base, _) = serve(vec![reply(404, "no such route")]).await;
-        let err = client(&base).get_object(&gogi_proto::content_id(b"x"), T).await.unwrap_err();
+        let err = client(&base).get_object(&nagaya_api::content_id(b"x"), T).await.unwrap_err();
         assert_eq!(err.status(), Some(404), "{err:?}");
     }
 
@@ -795,7 +798,7 @@ mod tests {
     async fn keeps_hold_list_and_drop() {
         let (_server, c) = fake();
         let held = c.put_object("application/x-safetensors", b"vector".to_vec(), T).await.unwrap().id;
-        let absent = gogi_proto::content_id(b"never put");
+        let absent = nagaya_api::content_id(b"never put");
         let body = KeepsPut { objects: vec![held.clone(), absent.clone()], ttl_s: 3600 };
         let put = c.put_keeps("kaijutsu 1", &body).await.unwrap();
         let report: Vec<_> = put.objects.iter().map(|k| (k.id.as_str(), k.held)).collect();

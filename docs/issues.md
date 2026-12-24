@@ -107,11 +107,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   not open, every playback-capable input stays closed, and stays closed if it
   never opens. Pin a device output for a duplex card that should capture
   without it.
-- **Only Gemini hears a kept PCM window.** A published `audio/wav` reaches a
-  model as an Asset-role media block through the context's `audio` slot, and
-  only a provider that reads waveform audio sends the bytes; others get a
-  marker. A listening player needs a Gemini model (or audio-capable local
-  model) in that slot.
 - **Keep-job limits are shared by every caller.** Eight active and 32 total
   `kj audio keep` jobs are counted across all callers: one caller's keeps can
   refuse another's, and its refusal says how many are active. A new keep
@@ -642,7 +637,7 @@ Layout, rendering, and client-boundary follow-ups.
 - **Fork filters do not name the list.** `kj fork` copies it in every preset; a `spawn` preset child that should start plain has to `kj context control clear`.
 - **A model that stops declaring `control_vectors` is found late.** The identity is read again only after a `thinking` refusal or when it is 600 s old, so for that long each turn reaches the server and fails there.
 - **The prefix sensor ignores the list.** `SentPrefix::of` fingerprints the system, tools, and messages, so a turn whose only change is its control list reports no divergence, although the server feeds the context again.
-- **No way to list the vectors a server holds.** Council v2 has no object listing. The nagaya web UI keeps its vectors' names in browser storage and leases the ids as keep owner `nagaya-web`, so `GET /council/v2/keeps/nagaya-web` lists ids without names. A vector's safetensors header names its `model` and `weight_hash`, which a ranged read could show. Direction (Amy, 2026-11-15): the nagaya will store named references, "probably simple kv style. needs some considerations so it'll be later." Until then, `kj context control add` takes raw ids.
+- **No way to list the vectors a server holds.** nagaya has no object listing. The nagaya web UI keeps its vectors' names in browser storage and leases the ids as keep owner `nagaya-web`, so `GET /v1/nagaya/keeps/nagaya-web` lists ids without names. A vector's safetensors header names its `model` and `weight_hash`, which a ranged read could show. Direction (Amy, 2026-11-15): the nagaya will store named references, "probably simple kv style. needs some considerations so it'll be later." Until then, `kj context control add` takes raw ids.
 - **Objects are per node.** A vector made on spaceghost is a 404 on zorak's nagaya, and the control-vectors route is not in zorak's cluster forward list. A generation forwarded through zorak does read an object put on zorak: on 2026-11-15 a PNG put on zorak reached `lfm3-omni` on spaceghost (`usage.media.read` 1 object, 6,479 bytes). Whether a forwarded generation carries `control` is untested.
 
 ## Council
@@ -656,6 +651,9 @@ From kaibo (deepseek) on `kaijutsu-council`:
 - **Media blocks: producers still make images only.** `ContentType::Media` holds a CAS hash of an image, audio, or video object, and the turn path takes its real type from the CAS record (`resolve_media_blocks_from_cas`). The attach paths validate image bytes by magic number; no producer sniffs audio or video bytes. `kj block create --content-type audio/*|video/*` takes a hash whose CAS record has that type, and is the only way an audio block reaches a model today. A derived sibling of an `audio/*` timeline cell (including `audio/midi`) is a `Media` block, but it is stamped ephemeral, so hydration never shows it to a model.
 - **No byte limit on audio or video blocks.** The 5 MiB cap lives only in the image attach path (`MAX_ATTACHED_IMAGE_BYTES`, `mcp/servers/block.rs`); `kj block create --content-type video/mp4` checks the CAS record and no size, and the resolver encodes the whole object.
 - **Audio and video bytes sit base64 in memory per turn.** The resolver fills `data_base64` for every media block, and `MediaBase64Cache` is bounded by entry count, not bytes, so a few long clips can hold far more than a few screenshots.
+- **One Responses request holds about 23 minutes of audio.** `openai/responses/audio.rs` keeps the newest clips and leaves a marker for the rest. Only WAV length is measured; other formats are estimated from their size at 32 kbit/s, so several long MP3s can be left out early. Each clip left out changes the history, so that request is sent whole.
+- **Media past a request's limit is dropped one part at a time.** `llm/media_fit.rs` keeps the newest 20 images for Claude and 16 MB for Gemini. Past the limit, each new part turns one more old part into a marker, which moves the history early and misses the cache. Dropping several at once would miss less often. Rotation clears it.
+- **Images still need an `image` slot on chat-completions backends.** `Provider::model_reads_images` answers for the providers whose models all read images. A `backend_models` column that says what a model reads would cover the rest.
 - **Audio costs tokens by the second.** `estimate_tokens` charges every audio or video block the flat `ESTIMATED_TOKENS_PER_AUDIO_VIDEO`, and it sees the type only once the resolver has run; an unresolved block counts as an image. `prefix::edit_cost`, behind the cost notes of `kj stage exclude` and `kj fork`, estimates unresolved hydration, so it charges audio and video as images.
 - **The `images` fork filter drops audio and video too.** `kj fork --drop images` matches every Asset `Media` block; the filter name still says image.
 - **Kaijutsu's CAS ids are 128 bits.** `ContentHash` keeps half of BLAKE3, so every council object id is computed again from the bytes.

@@ -1,4 +1,4 @@
-//! Projects a kaijutsu context into a council v2 context.
+//! Projects a kaijutsu context into a nagaya context.
 //!
 //! The context is the context's guidance as the server reads it: a fixed framing
 //! as the system message, then the context's conversational text in document
@@ -16,7 +16,7 @@
 //! whose first line names the sender and the context it came from. Drift
 //! stays out of every other council context.
 
-use gogi_proto::{Context, Message, Role as WireRole};
+use nagaya_api::{Context, Message, Role as WireRole};
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, PrincipalId, Role, Status};
 
 /// A message after the system message carries `snap` when its index is a

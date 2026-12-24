@@ -19,6 +19,10 @@ use crate::llm::{ContentBlock, LlmResult, Message, MessageContent, Role};
 /// signature containing `:`).
 pub const GEMINI_SIG_PREFIX: &str = "gemini:";
 
+/// Base64 media in one request. Gemini refuses a request over 20 MB in all;
+/// the rest is room for text and tools.
+const MAX_INLINE_MEDIA: usize = 16_000_000;
+
 fn own_signature(signature: Option<&str>) -> Option<String> {
     signature
         .and_then(|s| s.strip_prefix(GEMINI_SIG_PREFIX))
@@ -58,10 +62,11 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<Genera
         .filter(|s| !s.is_empty())
         .map(Content::system_instruction);
 
+    let messages = crate::llm::media_fit::fit_newest(messages, usize::MAX, MAX_INLINE_MEDIA, crate::llm::gemini_supports_inline_media);
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut contents: Vec<Content> = Vec::with_capacity(messages.len());
 
-    for msg in messages {
+    for msg in messages.iter() {
         let (role, parts) = match msg.role {
             Role::User | Role::System => ("user", translate_user_or_system(&msg.content, &tool_names)),
             Role::Assistant => ("model", translate_assistant(&msg.content, &mut tool_names)),
@@ -186,7 +191,7 @@ fn build_user_block(
             ) {
                 Ok(data) => Some(Part {
                     inline_data: Some(InlineData {
-                        mime_type: media_type.clone(),
+                        mime_type: crate::llm::gemini_wire_type(media_type).unwrap_or(media_type).to_string(),
                         data: data.to_string(),
                     }),
                     ..Default::default()
@@ -449,6 +454,10 @@ mod tests {
         assert_eq!(parts[0].inline_data.as_ref().unwrap().mime_type, "image/png");
         assert_eq!(parts[1].inline_data.as_ref().unwrap().mime_type, "audio/wav");
         assert_eq!(parts[2].inline_data.as_ref().unwrap().mime_type, "video/mp4");
+        assert_eq!(crate::llm::gemini_wire_type("audio/mp4"), Some("audio/m4a"), "M4A under the name Gemini takes");
+        for refused in ["image/avif", "image/gif", "audio/x-midi"] {
+            assert_eq!(crate::llm::gemini_wire_type(refused), None);
+        }
         assert!(parts[3].inline_data.is_none(), "audio/midi must emit marker, not inlineData");
         assert!(parts[3].text.as_deref().unwrap().contains("audio/midi"));
         assert!(parts[4].inline_data.is_none());

@@ -54,7 +54,7 @@ enum BackendCommand {
     /// half-applied config can't happen behind your back. Re-state the flags
     /// you want to keep.
     Set {
-        /// Backend name — free-form, unique (e.g. anthropic, gpt, zorak)
+        /// Backend name — free-form, unique (e.g. anthropic, gpt, nagaya)
         name: String,
         /// Wire dialect. Use openai for compatible Chat Completions servers,
         /// openai-chat for OpenAI Chat Completions rules at a gateway, or
@@ -64,7 +64,7 @@ enum BackendCommand {
         /// chatgpt is OpenAI's Responses API on a ChatGPT Plus or Pro plan; it
         /// takes no key and no --base-url, and `kj backend login` signs it in.
         /// alibaba is Alibaba Model Studio; its key defaults to
-        /// ALIBABA_API_KEY. council is a council v2 server, such as a nagaya,
+        /// ALIBABA_API_KEY. council is a nagaya (/v1/nagaya) server,
         /// which serves chat turns, gate decisions and embeddings. gemini is
         /// Google's native Gemini API; its key defaults to GEMINI_API_KEY.
         /// decisions is a Decisions API (OpenRouter, Gemini, or OpenAI), which
@@ -78,7 +78,7 @@ enum BackendCommand {
         /// https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1,
         /// or a workspace endpoint); optional gateway override for anthropic;
         /// unnecessary for deepseek; required for council (the server
-        /// address, such as http://100.65.47.5:8091) and for decisions, as
+        /// address, such as http://nagaya.example.ts.net:8091) and for decisions, as
         /// the full endpoint, https://openrouter.ai/api/alpha/decisions (key
         /// defaults to OPENROUTER_API_KEY),
         /// https://generativelanguage.googleapis.com/v1beta/decisions (key

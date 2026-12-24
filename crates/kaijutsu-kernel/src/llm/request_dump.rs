@@ -1,6 +1,6 @@
 //! Provider request sensors: summary log (`record`) and opt-in `KJ_LLM_REQUEST_DUMP` body dump.
 //!
-//! Dumps run in a detached blocking task (`0700` dir, `0600` temp+rename files, image payloads
+//! Dumps run in a detached blocking task (`0700` dir, `0600` temp+rename files, media payloads
 //! redacted) and log at most one warning per turn on write failure without failing requests.
 
 use std::io::Write;
@@ -248,10 +248,10 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> 
     Ok(path)
 }
 
-/// Replace base64 image payloads in a dump copy with markers naming media
+/// Replace base64 media payloads in a dump copy with markers naming media
 /// type, size and hash. Covers Anthropic `source.data`, Gemini `inlineData`,
-/// and `data:` URLs.
-fn elide_images(v: &mut serde_json::Value) {
+/// and image/audio `data:` URLs.
+fn elide_media(v: &mut serde_json::Value) {
     use serde_json::Value;
     match v {
         Value::Object(map) => {
@@ -273,10 +273,10 @@ fn elide_images(v: &mut serde_json::Value) {
                 }
             }
             for child in map.values_mut() {
-                elide_images(child);
+                elide_media(child);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(elide_images),
+        Value::Array(items) => items.iter_mut().for_each(elide_media),
         Value::String(s) => {
             if let Some(rest) = s.strip_prefix("data:")
                 && let Some((media, payload)) = rest.split_once(";base64,")
@@ -289,8 +289,9 @@ fn elide_images(v: &mut serde_json::Value) {
 }
 
 fn marker(media_type: &str, base64: &str) -> String {
+    let kind = if media_type.starts_with("audio/") { "audio" } else { "image" };
     format!(
-        "<image elided: media_type={media_type} base64_chars={} sha256_8={}>",
+        "<{kind} elided: media_type={media_type} base64_chars={} sha256_8={}>",
         base64.chars().count(),
         hash8(base64)
     )
@@ -298,7 +299,7 @@ fn marker(media_type: &str, base64: &str) -> String {
 
 /// Log the request summary and, when the trace names a dump directory, write
 /// the body in the background. `body` is the value serialized onto the wire;
-/// the file holds a pretty-printed copy of it with images elided. Never fails.
+/// the file holds a pretty-printed copy of it with media payloads elided. Never fails.
 ///
 /// Returns the writer task when one was spawned (tests await it); the request
 /// path ignores it.
@@ -394,7 +395,7 @@ fn record_inner<B: Serialize>(
         .unwrap_or_default();
     let (provider, model, t) = (provider.to_owned(), model.to_owned(), t.clone());
     let work = move || {
-        elide_images(&mut body);
+        elide_media(&mut body);
         let header = Header {
             context: t.context.to_hex(),
             turn: t.turn.to_hex(),
@@ -668,6 +669,19 @@ mod tests {
             format!("<image elided: media_type=image/jpeg base64_chars=200000 sha256_8={}>", hash8(&big))
         );
         assert_eq!(parts[2]["text"], "keep me");
+    }
+
+    #[test]
+    fn audio_is_elided_in_the_dump_copy_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = "UklGRg==";
+        let body = json!({"clip": format!("data:audio/wav;base64,{payload}"),
+            "inlineData": {"mimeType": "audio/wav", "data": payload}});
+        record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &[], &body);
+        assert_eq!(body["inlineData"]["data"], payload);
+        let text = std::fs::read_to_string(&files(tmp.path())[0]).unwrap();
+        assert!(!text.contains(payload));
+        assert_eq!(text.matches("<audio elided: media_type=audio/wav").count(), 2);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use gogi_proto::control::ControlOp;
+use nagaya_api::control::ControlOp;
 use std::collections::BTreeMap;
 
 fn vector(byte: char) -> ContentId {

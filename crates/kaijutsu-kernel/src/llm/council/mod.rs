@@ -1,4 +1,4 @@
-//! Council v2 provider adapter over `kaijutsu_council` (`BackendKind::Council`).
+//! Nagaya provider adapter over `kaijutsu_council` (`BackendKind::Council`).
 //!
 //! Ignores `cache_breakpoints`, `thinking_budget`, and `thinking_style`; forwards `controls`
 //! (rejecting non-empty controls on models without `control_vectors`).
@@ -11,7 +11,7 @@ mod generation;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gogi_proto::identity::ServerIdentity;
+use nagaya_api::identity::ServerIdentity;
 use kaijutsu_council::{CouncilClient, CouncilError, GenerationEvent, GenerationStream};
 use tokio_util::sync::CancellationToken;
 
@@ -47,7 +47,7 @@ pub struct Client {
     /// read through the reply. `None` only for a client built directly
     /// rather than by `Provider::from_backend`.
     endpoint: Option<Arc<Endpoint>>,
-    /// The server's council v2 identity and when it was read. A turn reads
+    /// The server's nagaya identity and when it was read. A turn reads
     /// it when none is cached, when the cached one is older than
     /// `identity_max_age`, and after a generation refused for its `thinking`.
     identity: Arc<parking_lot::Mutex<IdentityCell>>,
@@ -56,10 +56,10 @@ pub struct Client {
     specs: decide::PostedSpecs,
 }
 
-/// One read of the council v2 identity, which concurrent turns share.
+/// One read of the nagaya identity, which concurrent turns share.
 type IdentityCell = Arc<tokio::sync::OnceCell<(ServerIdentity, tokio::time::Instant)>>;
 
-/// How long a council v2 identity serves turns before the next turn reads
+/// How long a nagaya identity serves turns before the next turn reads
 /// it again. A model that gains `thinking` in a redeploy thinks within
 /// this time; a model that loses it is read again after the first 400.
 const IDENTITY_MAX_AGE: Duration = Duration::from_secs(600);
@@ -87,7 +87,7 @@ impl Client {
         self
     }
 
-    /// The same client, reading the council v2 identity again once the
+    /// The same client, reading the nagaya identity again once the
     /// cached one is older than `age`.
     #[cfg(test)]
     fn with_identity_max_age(mut self, age: Duration) -> Self {
@@ -169,7 +169,7 @@ impl Client {
         BuildOpts { decide: None, ride_vibe: false, ..opts.with_effort("none") }
     }
 
-    /// A streamed turn: a council v2 generation after the whole
+    /// A streamed turn: a nagaya generation after the whole
     /// conversation, on the served model the turn's model names. A model
     /// the server does not serve, or serves without `generate`, is refused
     /// before any generation.
@@ -343,10 +343,10 @@ impl Stream {
                         if let Some(live) = &self.live_council {
                             live.ttft_ms.store(ttft.as_millis().clamp(1, u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed);
                             let phase_str = match token.phase {
-                                gogi_proto::generation::Phase::Reasoning => Some("thinking"),
-                                gogi_proto::generation::Phase::Content => Some("writing"),
-                                gogi_proto::generation::Phase::Call => Some("calling"),
-                                gogi_proto::generation::Phase::Unknown => None,
+                                nagaya_api::generation::Phase::Reasoning => Some("thinking"),
+                                nagaya_api::generation::Phase::Content => Some("writing"),
+                                nagaya_api::generation::Phase::Call => Some("calling"),
+                                nagaya_api::generation::Phase::Unknown => None,
                             };
                             *live.phase.lock() = phase_str;
                             if let Some(tenths) = self.last_tps_tenths {
@@ -515,7 +515,7 @@ mod tests {
         let files = wait_for_files(tmp.path(), 1).await;
         assert_eq!(files.len(), 1);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
-        assert_eq!(v["body"], bodies(&seen, "/council/v2/generations")[0]);
+        assert_eq!(v["body"], bodies(&seen, "/v1/nagaya/generations")[0]);
         assert_eq!(v["header"]["provider"], "nagaya");
         assert_eq!(v["header"]["step"], 3);
         assert!(v["header"]["endpoint_host"].as_str().is_some_and(|h| h.contains("127.0.0.1")), "{}", v["header"]);
@@ -538,12 +538,12 @@ mod tests {
         let client = client(&base);
         let (_, trace) = traced(async { drain(&mut client.stream(o, vec![Message::user("u1")]).await.unwrap()).await }).await;
         let seen = seen.lock().unwrap();
-        let sent = seen.iter().find(|r| r.path == "/council/v2/generations").expect("a generation");
+        let sent = seen.iter().find(|r| r.path == "/v1/nagaya/generations").expect("a generation");
         assert_eq!(sent.header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(sent.header("x-kaijutsu-context"), Some(context.to_string().as_str()));
         assert_eq!(sent.header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
         assert_eq!(sent.header("traceparent").map(trace_id), Some(trace.as_str()));
-        assert!(seen.iter().filter(|r| r.path != "/council/v2/generations").all(|r| r.header("x-session-id").is_none()));
+        assert!(seen.iter().filter(|r| r.path != "/v1/nagaya/generations").all(|r| r.header("x-session-id").is_none()));
     }
 
     /// A served model without `generate` cannot take a turn: the turn is
@@ -562,12 +562,12 @@ mod tests {
             "{err:?}"
         );
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, ["/council/v2/identity"], "only the identity");
+        assert_eq!(paths, ["/v1/nagaya/identity"], "only the identity");
     }
 
-    fn ablate_and_add() -> Vec<gogi_proto::control::Control> {
-        use gogi_proto::control::{Control, ControlOp};
-        let vector = |c: char| gogi_proto::ContentId::parse(format!("blake3:{}", c.to_string().repeat(64))).unwrap();
+    fn ablate_and_add() -> Vec<nagaya_api::control::Control> {
+        use nagaya_api::control::{Control, ControlOp};
+        let vector = |c: char| nagaya_api::ContentId::parse(format!("blake3:{}", c.to_string().repeat(64))).unwrap();
         vec![
             Control { vector: vector('a'), op: ControlOp::Ablate, strength: 1.0, layers: None },
             Control { vector: vector('b'), op: ControlOp::Add, strength: -0.5, layers: Some([(12, 1.0), (3, 0.25)].into()) },
@@ -590,7 +590,7 @@ mod tests {
         o.controls = ablate_and_add();
         o.trace = Some(Arc::new(RequestTrace::new(ContextId::new(), TurnId::new(), 1, Some(tmp.path().to_path_buf()))));
         drain(&mut client(&base).stream(o, vec![Message::user("u1")]).await.unwrap()).await;
-        let body = &bodies(&seen, "/council/v2/generations")[0];
+        let body = &bodies(&seen, "/v1/nagaya/generations")[0];
         let expected = json!([
             {"vector": format!("blake3:{}", "a".repeat(64)), "op": "ablate", "strength": 1.0},
             {"vector": format!("blake3:{}", "b".repeat(64)), "op": "add", "strength": -0.5, "layers": {"3": 0.25, "12": 1.0}},
@@ -606,7 +606,7 @@ mod tests {
     async fn a_turn_with_no_control_list_sends_no_control_member() {
         let (base, seen) = serve(vec![serving(json!(["generate", "control_vectors"])), generation("hi", json!([]), 2)]).await;
         drain(&mut client(&base).stream(opts(64), vec![Message::user("u1")]).await.unwrap()).await;
-        assert!(bodies(&seen, "/council/v2/generations")[0]["context"].get("control").is_none());
+        assert!(bodies(&seen, "/v1/nagaya/generations")[0]["context"].get("control").is_none());
     }
 
     /// A served model that does not declare `control_vectors` is refused a
@@ -627,7 +627,7 @@ mod tests {
             "{err:?}"
         );
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, ["/council/v2/identity"], "only the identity");
+        assert_eq!(paths, ["/v1/nagaya/identity"], "only the identity");
     }
 
     /// An identity whose server lists `server_caps` and whose one model
@@ -670,7 +670,7 @@ mod tests {
     }
 
     fn picture_put() -> kaijutsu_council::test_server::Reply {
-        let id = gogi_proto::content_id(PICTURE);
+        let id = nagaya_api::content_id(PICTURE);
         http(201, json!({"id": id, "mime": "image/png", "bytes": PICTURE.len()}).to_string())
     }
 
@@ -689,16 +689,16 @@ mod tests {
         ])
         .await;
         drain(&mut client(&base).stream(opts(64), vec![look_at_picture()]).await.unwrap()).await;
-        let id = gogi_proto::content_id(PICTURE);
-        let object = format!("/council/v2/objects/{id}");
+        let id = nagaya_api::content_id(PICTURE);
+        let object = format!("/v1/nagaya/objects/{id}");
         let requests: Vec<(String, String)> = seen.lock().unwrap().iter().map(|c| (c.method.clone(), c.path.clone())).collect();
         assert_eq!(
             requests,
             [
-                ("GET".to_string(), "/council/v2/identity".to_string()),
+                ("GET".to_string(), "/v1/nagaya/identity".to_string()),
                 ("HEAD".to_string(), object.clone()),
                 ("PUT".to_string(), object.clone()),
-                ("POST".to_string(), "/council/v2/generations".to_string()),
+                ("POST".to_string(), "/v1/nagaya/generations".to_string()),
             ]
         );
         {
@@ -706,7 +706,7 @@ mod tests {
             assert_eq!(seen[2].header("content-type"), Some("image/png"));
             assert_eq!(seen[2].body.as_bytes(), PICTURE);
         }
-        let body = &bodies(&seen, "/council/v2/generations")[0];
+        let body = &bodies(&seen, "/v1/nagaya/generations")[0];
         let user = body["context"]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap().clone();
         assert_eq!(user["content"], json!([{"type": "text", "text": "look"}, {"type": "object", "id": id, "mime": "image/png"}]));
     }
@@ -758,7 +758,7 @@ mod tests {
     /// Falsified by a place step that only sends images.
     #[tokio::test]
     async fn audio_the_model_reads_is_put_and_sent_as_an_object() {
-        let id = gogi_proto::content_id(CLIP);
+        let id = nagaya_api::content_id(CLIP);
         let (base, seen) = serve(vec![
             serving_media(json!(["objects"]), json!(["audio/wav"])),
             http(404, ""),
@@ -772,7 +772,7 @@ mod tests {
             assert_eq!(seen[2].header("content-type"), Some("audio/wav"));
             assert_eq!(seen[2].body.as_bytes(), CLIP);
         }
-        let body = &bodies(&seen, "/council/v2/generations")[0];
+        let body = &bodies(&seen, "/v1/nagaya/generations")[0];
         let user = body["context"]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap().clone();
         assert_eq!(user["content"], json!([{"type": "text", "text": "listen"}, {"type": "object", "id": id, "mime": "audio/wav"}]));
     }
@@ -793,7 +793,7 @@ mod tests {
             drain(&mut client(&base).stream(opts(64), vec![message]).await.unwrap()).await;
             let methods: Vec<String> = seen.lock().unwrap().iter().map(|c| c.method.clone()).collect();
             assert_eq!(methods, ["GET", "POST"], "{unrecorded}");
-            let body = &bodies(&seen, "/council/v2/generations")[0];
+            let body = &bodies(&seen, "/v1/nagaya/generations")[0];
             let user = body["context"]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap().clone();
             let text = user["content"].as_str().unwrap_or_default().to_string();
             assert!(text.contains("its media type is not recorded in CAS"), "{unrecorded}: {text}");
@@ -807,7 +807,7 @@ mod tests {
         drain(&mut client(&base).stream(opts(64), vec![listen_to_clip()]).await.unwrap()).await;
         let methods: Vec<String> = seen.lock().unwrap().iter().map(|c| c.method.clone()).collect();
         assert_eq!(methods, ["GET", "POST"]);
-        let body = &bodies(&seen, "/council/v2/generations")[0];
+        let body = &bodies(&seen, "/v1/nagaya/generations")[0];
         let user = body["context"]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap().clone();
         let text = user["content"].as_str().unwrap_or_default().to_string();
         assert!(text.starts_with("listen\n[media ") && text.contains("(audio/wav)") && text.contains("does not read audio/wav"), "{text}");
@@ -840,7 +840,7 @@ mod tests {
             drain(&mut client(&base).stream(opts(64), vec![look_at_picture()]).await.unwrap()).await;
             let methods: Vec<String> = seen.lock().unwrap().iter().map(|c| c.method.clone()).collect();
             assert_eq!(methods, ["GET", "POST"], "{why}");
-            let body = &bodies(&seen, "/council/v2/generations")[0];
+            let body = &bodies(&seen, "/v1/nagaya/generations")[0];
             let user = body["context"]["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap().clone();
             let text = user["content"].as_str().unwrap_or_default().to_string();
             assert!(text.starts_with("look\n[media ") && text.contains(why), "{text}");
@@ -853,10 +853,10 @@ mod tests {
         let (base, seen) = serve(vec![serving_media(json!(["objects"]), json!(["image/png"])), http(404, ""), http(413, "{}")]).await;
         let err = client(&base).stream(opts(64), vec![look_at_picture()]).await.err().unwrap();
         assert!(format!("{err}").contains("413"), "{err}");
-        assert!(seen.lock().unwrap().iter().all(|c| c.path != "/council/v2/generations"), "no generation was sent");
+        assert!(seen.lock().unwrap().iter().all(|c| c.path != "/v1/nagaya/generations"), "no generation was sent");
     }
 
-    /// A server without council v2 answers the identity with 404, and a
+    /// A server without a nagaya identity answers the identity with 404, and a
     /// turn on it is refused, saying so, and sends nothing else.
     ///
     /// Falsified by a turn that tries another route.
@@ -866,13 +866,13 @@ mod tests {
         let err = client(&base).stream(opts(64), vec![Message::user("hi")]).await.err().unwrap();
         assert!(
             matches!(&err, LlmError::InvalidRequest(m)
-                if m.contains("council backend 'nagaya'") && m.contains("404") && m.contains("no council v2 identity")),
+                if m.contains("council backend 'nagaya'") && m.contains("404") && m.contains("no nagaya identity")),
             "{err:?}"
         );
         assert_eq!(seen.lock().unwrap().len(), 1, "only the identity");
     }
 
-    /// On a council v2 server that lists `generate`, every turn is one
+    /// On a nagaya server that lists `generate`, every turn is one
     /// generation that sends the whole conversation, with `snap` on the
     /// system message, each user turn, and each run of tool results, and
     /// nothing else: no context `PUT`, no context id. The next turn sends
@@ -897,7 +897,7 @@ mod tests {
         let mut history = vec![Message::user("list /tmp")];
         let opened = c.stream(o.clone(), history.clone()).await;
         let paths = || -> Vec<String> { seen.lock().unwrap().iter().map(|c| format!("{} {}", c.method, c.path)).collect() };
-        assert_eq!(paths(), ["GET /council/v2/identity", "POST /council/v2/generations"], "one generation and no PUT");
+        assert_eq!(paths(), ["GET /v1/nagaya/identity", "POST /v1/nagaya/generations"], "one generation and no PUT");
         let first = drain(&mut opened.unwrap()).await;
         let Some(StreamEvent::ToolUse { id, name, input, .. }) = first.first().cloned() else { panic!("{first:?}") };
         assert_eq!((id.as_str(), name.as_str(), input), ("c0", "ls", json!({"path": "/tmp"})));
@@ -911,8 +911,8 @@ mod tests {
         let second = drain(&mut c.stream(o, history).await.unwrap()).await;
         assert!(second.iter().any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "Two files.")), "{second:?}");
 
-        assert_eq!(paths(), ["GET /council/v2/identity", "POST /council/v2/generations", "POST /council/v2/generations"]);
-        let gens = bodies(&seen, "/council/v2/generations");
+        assert_eq!(paths(), ["GET /v1/nagaya/identity", "POST /v1/nagaya/generations", "POST /v1/nagaya/generations"]);
+        let gens = bodies(&seen, "/v1/nagaya/generations");
         let tools = json!([{"name": "ls", "description": "List.", "input_schema": {"type": "object"}}]);
         assert_eq!(
             gens[0],
@@ -942,7 +942,7 @@ mod tests {
         let c = client(&base);
         drain(&mut c.stream(opts(64), vec![Message::user("u1"), said("r1"), Message::user("u2")]).await.unwrap()).await;
         drain(&mut c.stream(opts(64), vec![Message::user("u1"), said("r1"), Message::user("u3")]).await.unwrap()).await;
-        let gens = bodies(&seen, "/council/v2/generations");
+        let gens = bodies(&seen, "/v1/nagaya/generations");
         let contents: Vec<Vec<serde_json::Value>> = gens
             .iter()
             .map(|g| g["context"]["messages"].as_array().unwrap().iter().map(|m| m["content"].clone()).collect())
@@ -974,7 +974,7 @@ mod tests {
         let (base, seen) = serve(vec![serving(json!(["generate"])), generation("hi", json!([]), 2)]).await;
         let c = client(&base);
         drain(&mut c.stream(opts(64), vec![Message::user("u1")]).await.unwrap()).await;
-        assert_eq!(bodies(&seen, "/council/v2/generations")[0]["model"], "gemma-4", "the alias qwen routes to gemma-4");
+        assert_eq!(bodies(&seen, "/v1/nagaya/generations")[0]["model"], "gemma-4", "the alias qwen routes to gemma-4");
         let mut other = opts(64);
         other.model = "llama".into();
         let err = c.stream(other, vec![Message::user("u1")]).await.err().unwrap();
@@ -1006,7 +1006,7 @@ mod tests {
                     }
                     Err(e) => Err(e),
                 };
-                (opened, bodies(&seen, "/council/v2/generations").first().map(|g| g["context"]["thinking"].clone()))
+                (opened, bodies(&seen, "/v1/nagaya/generations").first().map(|g| g["context"]["thinking"].clone()))
             }
         };
         let (ok, thinking) = sent(json!(["generate", "thinking"]), None).await;
@@ -1028,7 +1028,7 @@ mod tests {
 
     /// The `thinking` sent by each generation, in order.
     fn sent_thinking(seen: &std::sync::Mutex<Vec<kaijutsu_council::test_server::Captured>>) -> Vec<serde_json::Value> {
-        bodies(seen, "/council/v2/generations").iter().map(|g| g["context"]["thinking"].clone()).collect()
+        bodies(seen, "/v1/nagaya/generations").iter().map(|g| g["context"]["thinking"].clone()).collect()
     }
 
     /// A generation refused with a 400 naming `thinking` drops the cached
@@ -1063,7 +1063,7 @@ mod tests {
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
         assert_eq!(
             paths,
-            ["/council/v2/identity", "/council/v2/generations", "/council/v2/generations", "/council/v2/identity", "/council/v2/generations"]
+            ["/v1/nagaya/identity", "/v1/nagaya/generations", "/v1/nagaya/generations", "/v1/nagaya/identity", "/v1/nagaya/generations"]
         );
         assert_eq!(sent_thinking(&seen), [json!(true), json!(true), json!(false)]);
     }
@@ -1089,7 +1089,7 @@ mod tests {
         drain(&mut c.stream(o.clone(), vec![Message::user("u1")]).await.unwrap()).await;
         drain(&mut c.stream(o, vec![Message::user("u2")]).await.unwrap()).await;
         assert_eq!(sent_thinking(&seen), [json!(false), json!(true)]);
-        assert_eq!(seen.lock().unwrap().iter().filter(|c| c.path == "/council/v2/identity").count(), 2);
+        assert_eq!(seen.lock().unwrap().iter().filter(|c| c.path == "/v1/nagaya/identity").count(), 2);
     }
 
     /// A conversation that ends with an assistant message has nothing to
@@ -1105,7 +1105,7 @@ mod tests {
     #[test]
     fn an_mk_error_maps_to_its_stream_kind() {
         let status = |status: u16| CouncilError::Status { status, error: None, retry_after: None, body: String::new(), request_id: None };
-        let council = |r#type| CouncilError::Stream { error: gogi_proto::ErrorBody::new(r#type, "m").error, request_id: None };
+        let council = |r#type| CouncilError::Stream { error: nagaya_api::ErrorBody::new(r#type, "m").error, request_id: None };
         let cases = [
             (status(503), StreamErrorKind::Overloaded),
             (status(429), StreamErrorKind::RateLimited),
@@ -1116,10 +1116,10 @@ mod tests {
             (CouncilError::Transport("reset".into()), StreamErrorKind::Transport),
             (CouncilError::Truncated("x".into()), StreamErrorKind::Transport),
             (CouncilError::Decode { what: "w", message: "m".into(), body: String::new() }, StreamErrorKind::Protocol),
-            (council(gogi_proto::ErrorType::ModelUnavailable), StreamErrorKind::Overloaded),
-            (council(gogi_proto::ErrorType::Busy), StreamErrorKind::RateLimited),
-            (council(gogi_proto::ErrorType::Timeout), StreamErrorKind::Timeout),
-            (council(gogi_proto::ErrorType::InvalidRequest), StreamErrorKind::ServerError),
+            (council(nagaya_api::ErrorType::ModelUnavailable), StreamErrorKind::Overloaded),
+            (council(nagaya_api::ErrorType::Busy), StreamErrorKind::RateLimited),
+            (council(nagaya_api::ErrorType::Timeout), StreamErrorKind::Timeout),
+            (council(nagaya_api::ErrorType::InvalidRequest), StreamErrorKind::ServerError),
         ];
         for (error, kind) in cases {
             assert_eq!(error_kind(&error), kind, "{error}");
@@ -1287,7 +1287,7 @@ mod tests {
         let events = drain(&mut stream).await;
         assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
         let paths: Vec<String> = seen.lock().unwrap().iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, ["/council/v2/identity", "/council/v2/generations", "/council/v2/generations"]);
+        assert_eq!(paths, ["/v1/nagaya/identity", "/v1/nagaya/generations", "/v1/nagaya/generations"]);
         assert_eq!(endpoint.status().cooldown, None);
     }
 
@@ -1376,7 +1376,7 @@ mod tests {
     #[tokio::test]
     async fn ride_vibe_decisions_and_live_telemetry() {
         let spec_val: serde_json::Value = serde_json::from_str(crate::config_seed::DEFAULT_COUNCIL_VIBE).unwrap();
-        let spec = gogi_proto::spec::parse_spec(&spec_val, &gogi_proto::spec::SpecRules::default()).unwrap();
+        let spec = nagaya_api::spec::parse_spec(&spec_val, &nagaya_api::spec::SpecRules::default()).unwrap();
         let spec_id = spec.id();
 
         let done_payload = json!({
@@ -1444,8 +1444,8 @@ mod tests {
 
         {
             let requests = seen.lock().unwrap();
-            assert!(requests.iter().any(|r| r.path == "/council/v2/specs"), "posted vibe spec");
-            let gen_req = requests.iter().find(|r| r.path == "/council/v2/generations").expect("generation request");
+            assert!(requests.iter().any(|r| r.path == "/v1/nagaya/specs"), "posted vibe spec");
+            let gen_req = requests.iter().find(|r| r.path == "/v1/nagaya/generations").expect("generation request");
             let body: serde_json::Value = serde_json::from_str(&gen_req.body).unwrap();
             assert_eq!(body["decisions"][0]["spec_id"], spec_id);
             assert_eq!(body["decisions"][0]["when"], "after");
@@ -1456,7 +1456,7 @@ mod tests {
         let mut s2 = c.stream(one_shot, vec![Message::user("hi")]).await.unwrap();
         let _ = drain(&mut s2).await;
         let requests = seen.lock().unwrap();
-        let last_gen = requests.iter().rev().find(|r| r.path == "/council/v2/generations").unwrap();
+        let last_gen = requests.iter().rev().find(|r| r.path == "/v1/nagaya/generations").unwrap();
         let body: serde_json::Value = serde_json::from_str(&last_gen.body).unwrap();
         assert!(body.get("decisions").is_none_or(|d| d.as_array().is_some_and(Vec::is_empty)));
     }
@@ -1476,8 +1476,112 @@ mod tests {
         let events = drain(&mut stream).await;
         assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
         let requests = seen.lock().unwrap();
-        let gen_req = requests.iter().find(|r| r.path == "/council/v2/generations").expect("generation request");
+        let gen_req = requests.iter().find(|r| r.path == "/v1/nagaya/generations").expect("generation request");
         let body: serde_json::Value = serde_json::from_str(&gen_req.body).unwrap();
         assert!(body.get("decisions").is_none_or(|d| d.as_array().is_some_and(Vec::is_empty)));
+    }
+
+    /// Live cross-stack check against a running nagaya server at `NAGAYA_URL` (or `COUNCIL_URL`):
+    /// 1. `kaijutsu_council::nagaya_client::Client` reads `identity()`, `list_models()`,
+    ///    `tokenize()`, and `detokenize()`.
+    /// 2. `kaijutsu_kernel::llm::council::Client` runs a streaming generation
+    ///    (`POST /v1/nagaya/generations`) and `CouncilClient` round-trips an object
+    ///    at `/v1/nagaya/objects/{id}`.
+    /// 3. `kaijutsu_kernel::llm::openai::Client` (keyless, pointed at `{url}/v1`) runs a
+    ///    streaming chat completion (`POST /v1/chat/completions` SSE + `data: [DONE]`).
+    #[tokio::test]
+    #[ignore = "needs a live nagaya server at NAGAYA_URL or COUNCIL_URL"]
+    async fn live_nagaya_native_and_openai_v1_e2e() {
+        let url = std::env::var("NAGAYA_URL")
+            .or_else(|_| std::env::var("COUNCIL_URL"))
+            .expect("NAGAYA_URL or COUNCIL_URL names the server");
+        let base = url.trim_end_matches('/');
+
+        // 1. Typed nagaya-client calls over both /v1/nagaya and /v1.
+        let nc = kaijutsu_council::nagaya_client::Client::new(base).expect("nagaya_client URL");
+        let id = nc.identity().await.expect("GET /v1/nagaya/identity");
+        let model = std::env::var("COUNCIL_MODEL").unwrap_or_else(|_| {
+            id.models
+                .iter()
+                .find(|m| m.capabilities.contains(&nagaya_api::identity::Capability::Generate))
+                .map(|m| m.model.clone())
+                .expect("at least one generate-capable model")
+        });
+        let listed = nc.list_models().await.expect("GET /v1/models");
+        assert!(listed.data.iter().any(|m| m.id == model), "listed models missing {model}: {:?}", listed.data);
+
+        let tok = nc
+            .tokenize(&nagaya_api::ext::TokenizeRequest {
+                model: model.clone(),
+                text: "hello nagaya".into(),
+                special: None,
+                pieces: None,
+            })
+            .await
+            .expect("POST /v1/nagaya/tokenize");
+        assert!(!tok.tokens.is_empty(), "tokenize returned empty token list");
+        let detok = nc
+            .detokenize(&nagaya_api::ext::DetokenizeRequest {
+                model: model.clone(),
+                tokens: serde_json::json!(tok.tokens),
+            })
+            .await
+            .expect("POST /v1/nagaya/detokenize");
+        assert!(!detok.text.is_empty(), "detokenize returned empty text");
+
+        // 2. Native streaming generation + object round-trip via kaijutsu-council / kernel adapter.
+        let cc = CouncilClient::new(base, Duration::from_secs(30)).expect("CouncilClient");
+        if id.capabilities.contains(&nagaya_api::identity::Capability::Objects) {
+            let payload = b"nagaya cross-worktree e2e object".to_vec();
+            let put = cc
+                .put_object("application/octet-stream", payload.clone(), Duration::from_secs(10))
+                .await
+                .expect("PUT /v1/nagaya/objects/{id}");
+            let (mime, got) = cc
+                .get_object(&put.id, Duration::from_secs(10))
+                .await
+                .expect("GET /v1/nagaya/objects/{id}")
+                .expect("object should exist");
+            assert_eq!(mime, "application/octet-stream");
+            assert_eq!(got, payload);
+        }
+
+        let native = Client::new("nagaya", base, Duration::from_secs(30)).expect("native client");
+        let mut native_stream = native
+            .stream(BuildOpts::new(&model, 32).with_effort("none"), vec![Message::user("hi")])
+            .await
+            .expect("POST /v1/nagaya/generations");
+        let native_events = drain(&mut native_stream).await;
+        assert!(
+            matches!(native_events.last(), Some(StreamEvent::Done { stop_reason: Some(_), .. })),
+            "native stream did not finish cleanly: {native_events:?}"
+        );
+        assert!(
+            native_events.iter().any(|e| matches!(e, StreamEvent::TextDelta(_))),
+            "native stream produced no text delta: {native_events:?}"
+        );
+
+        // 3. Keyless OpenAI-compatible streaming chat completion over /v1/chat/completions.
+        // HostedOpenAi dialect forwards `reasoning_effort: "none"` so thinking models emit text deltas directly.
+        let oai = crate::llm::openai::Client::new("nagaya-oai")
+            .with_base_url(format!("{base}/v1"))
+            .with_dialect(crate::llm::openai::build::Dialect::HostedOpenAi)
+            .with_request_timeout(Duration::from_secs(30));
+        let mut oai_stream = oai
+            .stream(BuildOpts::new(&model, 32).with_effort("none"), vec![Message::user("hi")])
+            .await
+            .expect("POST /v1/chat/completions");
+        let mut oai_events = Vec::new();
+        while let Some(ev) = oai_stream.next_event().await {
+            oai_events.push(ev);
+        }
+        assert!(
+            matches!(oai_events.last(), Some(StreamEvent::Done { stop_reason: Some(_), .. })),
+            "openai /v1 stream did not finish cleanly: {oai_events:?}"
+        );
+        assert!(
+            oai_events.iter().any(|e| matches!(e, StreamEvent::TextDelta(_))),
+            "openai /v1 stream produced no text delta: {oai_events:?}"
+        );
     }
 }

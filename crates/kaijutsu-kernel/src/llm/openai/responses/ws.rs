@@ -653,7 +653,7 @@ fn units(items: &[Value]) -> Vec<Unit> {
 /// A message content part with only the fields that carry its content.
 fn part(part: &Value) -> Value {
     let mut kept = serde_json::Map::new();
-    for name in ["type", "text", "image_url", "refusal"] {
+    for name in ["type", "text", "image_url", "audio_url", "refusal"] {
         if let Some(value) = part.get(name) {
             kept.insert(name.to_string(), value.clone());
         }
@@ -908,6 +908,22 @@ mod tests {
         let last = Exchange::after(&body(&opts, &[Message::user("go")]), &output("R1", Some("hi"), None), "resp_1".into());
         let next = [Message::user("go"), assistant("R1", Some("hi there"), None), Message::user("more")];
         assert_eq!(continuation(&last, &body(&opts, &next)), None);
+    }
+
+    /// A clip's bytes are part of what a continuation repeats.
+    ///
+    /// Falsified by leaving `audio_url` out of the compared part fields.
+    #[test]
+    fn a_changed_clip_does_not_continue_and_a_new_one_does() {
+        use crate::llm::openai::responses::audio::tests::{clip, wav};
+        let opts = BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium");
+        let (a, b) = (wav(8_000, 1, None), wav(8_000, 2, None));
+        let last = Exchange::after(&body(&opts, &[clip("h1", "audio/wav", &a)]), &output("R1", Some("ok"), None), "resp_1".into());
+        let then = |data: &str, next: Message| [clip("h1", "audio/wav", data), assistant("R1", Some("ok"), None), next];
+        let next = continuation(&last, &body(&opts, &then(&a, clip("h2", "audio/wav", &b)))).expect("the same clip continues");
+        assert_eq!(next.input.len(), 1);
+        assert_eq!(next.input[0]["content"][0]["audio_url"], format!("data:audio/wav;base64,{b}"));
+        assert_eq!(continuation(&last, &body(&opts, &then(&b, Message::user("two")))), None);
     }
 
     /// A connection expires after the idle limit or the age limit.

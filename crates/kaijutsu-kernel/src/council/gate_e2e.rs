@@ -14,8 +14,8 @@ use approval_ledger::council_observation::{
     CouncilObservation, CouncilObservationOutcome, list_council_observations_for_decision, list_council_reviewer_skips,
 };
 use approval_ledger::types::{ApprovalRow, ApprovalStatus, SignalRow, SignalSourceKind, SignalVerdict};
-use gogi_proto::Context;
-use gogi_proto::decision::DecisionRequest;
+use nagaya_api::Context;
+use nagaya_api::decision::DecisionRequest;
 use kaijutsu_types::{PrincipalId, RefusalKind, SessionId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -31,7 +31,7 @@ use crate::mcp::{
     Broker, CallContext, InstanceId, InstancePolicy, KernelCallParams, McpError, ShellHookVerdict,
 };
 
-/// gogi's example shell spec without its `text` question, as the shipped
+/// The example shell spec without its `text` question, as the shipped
 /// default holds it while the server does not declare `describe`.
 fn spec_text() -> String {
     let mut spec: serde_json::Value = serde_json::from_str(include_str!("../../../kaijutsu-council/tests/fixtures/spec.json")).unwrap();
@@ -112,7 +112,7 @@ struct Mock {
     /// The identity's `contexts_per_decision`.
     context_limit: Arc<std::sync::atomic::AtomicU64>,
     /// Whether the served model declares `thinking`. Without it, the mock
-    /// refuses a build or decision with `thinking: true`, as gogi does.
+    /// refuses a build or decision with `thinking: true`, as nagaya does.
     thinks: Arc<std::sync::atomic::AtomicBool>,
     /// Every seat build's body and the head it was given, and every
     /// decision's body, in arrival order.
@@ -153,7 +153,7 @@ impl Mock {
         self.thinks.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The bodies of the seat builds, `POST /council/v2/contexts`, in order.
+    /// The bodies of the seat builds, `POST /v1/nagaya/contexts`, in order.
     fn built(&self) -> Vec<serde_json::Value> {
         self.built.lock().unwrap().iter().map(|(body, _)| body.clone()).collect()
     }
@@ -233,8 +233,8 @@ fn server_identity(context_limit: u64, capabilities: serde_json::Value) -> Strin
 fn refused_thinking(path: &str, body: &str) -> Option<String> {
     let body: serde_json::Value = serde_json::from_str(body).ok()?;
     match path {
-        "/council/v2/contexts" => (body["context"]["thinking"] == true).then(|| "thinking".to_string()),
-        "/council/v2/decisions" => body["contexts"]
+        "/v1/nagaya/contexts" => (body["context"]["thinking"] == true).then(|| "thinking".to_string()),
+        "/v1/nagaya/decisions" => body["contexts"]
             .as_array()?
             .iter()
             .position(|c| c["thinking"] == true)
@@ -310,7 +310,7 @@ async fn serve() -> Mock {
                         .to_string(),
                         delay: Duration::ZERO,
                     },
-                    ("GET", "/council/v2/identity") => {
+                    ("GET", "/v1/nagaya/identity") => {
                         let limit = limit.load(std::sync::atomic::Ordering::SeqCst);
                         let mut capabilities = serde_json::json!(["leave_one_out", "pins"]);
                         if thinks {
@@ -318,12 +318,12 @@ async fn serve() -> Mock {
                         }
                         Reply { status: 200, body: server_identity(limit, capabilities), delay: Duration::ZERO }
                     }
-                    ("POST", "/council/v2/specs") => {
+                    ("POST", "/v1/nagaya/specs") => {
                         let spec: serde_json::Value = serde_json::from_str(&body).unwrap();
-                        let id = gogi_proto::spec_id_of(&spec).unwrap();
+                        let id = nagaya_api::spec_id_of(&spec).unwrap();
                         Reply::ok(serde_json::json!({"spec_id": id, "spec": spec, "template": "letters-1:0123456789abcdef"}))
                     }
-                    ("POST", "/council/v2/contexts") => {
+                    ("POST", "/v1/nagaya/contexts") => {
                         let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let head = format!("blake3:{n:064x}");
                         builds.lock().unwrap().push((serde_json::from_str(&body).unwrap(), head.clone()));
@@ -334,13 +334,13 @@ async fn serve() -> Mock {
                                                            "snapshots": [{"id": head, "message": 1, "tokens": 1}]}))
                         }
                     }
-                    ("PUT", p) if p.starts_with("/council/v2/pins/") => {
+                    ("PUT", p) if p.starts_with("/v1/nagaya/pins/") => {
                         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
                         let held: Vec<serde_json::Value> =
                             body["snapshots"].as_array().unwrap().iter().map(|id| serde_json::json!({"id": id, "held": true})).collect();
                         Reply::ok(serde_json::json!({"owner": p.rsplit('/').next().unwrap(), "snapshots": held, "expires_in_s": body["ttl_s"]}))
                     }
-                    ("POST", "/council/v2/decisions") => {
+                    ("POST", "/v1/nagaya/decisions") => {
                         let request: DecisionRequest = serde_json::from_str(&body).unwrap();
                         bodies.lock().unwrap().push(serde_json::from_str(&body).unwrap());
                         log.lock().unwrap().push(request.clone());
@@ -1653,7 +1653,7 @@ fn latest_decision(rig: &Rig) -> CouncilDecision {
     rig.decisions().into_iter().max_by_key(|d| d.created_at).expect("a council decision")
 }
 
-/// On a council v2 server, a seat's create lifecycle builds the seats that
+/// On a nagaya server, a seat's create lifecycle builds the seats that
 /// depend on it before its first decision: Amy's council context on its
 /// reviewer chain and its house rules under the shell spec, and banto's
 /// council context under `direction-check`. The decision and the
@@ -1912,12 +1912,12 @@ async fn a_spec_404_posts_the_spec_again_on_the_next_decision() {
         let first = latest_decision(&rig);
         assert_eq!(first.decision.outcome, CouncilOutcome::Miss, "{via:?}");
         assert!(first.decision.miss_cause.as_deref().unwrap().contains("404"), "{first:?}");
-        assert_eq!(rig.mock.count("POST", "/council/v2/specs"), 1);
-        let builds = rig.mock.count("POST", "/council/v2/contexts");
+        assert_eq!(rig.mock.count("POST", "/v1/nagaya/specs"), 1);
+        let builds = rig.mock.count("POST", "/v1/nagaya/contexts");
 
         rig.submit("echo second").await.unwrap_or_else(|e| panic!("{via:?}: the second decision allows: {e:?}"));
-        assert_eq!(rig.mock.count("POST", "/council/v2/specs"), 2, "{via:?}: the spec is posted again");
-        assert_eq!(rig.mock.count("POST", "/council/v2/contexts"), builds, "{via:?}: the seats are still held");
+        assert_eq!(rig.mock.count("POST", "/v1/nagaya/specs"), 2, "{via:?}: the spec is posted again");
+        assert_eq!(rig.mock.count("POST", "/v1/nagaya/contexts"), builds, "{via:?}: the seats are still held");
         rig.finish().await;
     }
 }
@@ -4875,10 +4875,10 @@ fn turn_on(db: &crate::kernel_db::KernelDb, context: kaijutsu_types::ContextId, 
     db.finish_turn(turn_id, at + 1, stop).unwrap();
 }
 
-fn a_control(byte: char) -> gogi_proto::control::Control {
-    gogi_proto::control::Control {
-        vector: gogi_proto::ContentId::parse(format!("blake3:{}", byte.to_string().repeat(64))).unwrap(),
-        op: gogi_proto::control::ControlOp::Add,
+fn a_control(byte: char) -> nagaya_api::control::Control {
+    nagaya_api::control::Control {
+        vector: nagaya_api::ContentId::parse(format!("blake3:{}", byte.to_string().repeat(64))).unwrap(),
+        op: nagaya_api::control::ControlOp::Add,
         strength: 1.0,
         layers: None,
     }
