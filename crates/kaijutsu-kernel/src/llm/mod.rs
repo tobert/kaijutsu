@@ -1810,7 +1810,10 @@ mod tests {
             let why = image_or_marker("h", unrecorded, Some("AAAA")).unwrap_err();
             assert!(why.contains("its media type is not recorded in CAS"), "{why}");
         }
-        assert!(image_or_marker("h", "audio/wav", Some("AAAA")).unwrap_err().contains("reads images only"));
+        for unread in ["audio/wav", "image/avif"] {
+            let why = image_or_marker("h", unread, Some("AAAA")).unwrap_err();
+            assert!(why.contains("reads PNG, JPEG, WebP and GIF images only"), "{why}");
+        }
         assert!(image_or_marker("h", "image/png", None).unwrap_err().contains("bytes were not found"));
     }
 
