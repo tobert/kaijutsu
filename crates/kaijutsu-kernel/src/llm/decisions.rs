@@ -205,7 +205,7 @@ impl Choice {
     /// Refuses what the providers accept but answer wrongly: no instructions,
     /// fewer than 2 or more than [`MAX_CHOICE_OPTIONS`] options, an empty
     /// label, a label given twice.
-    fn validate(&self, id: &str) -> Result<(), DecideError> {
+    pub(crate) fn validate(&self, id: &str) -> Result<(), DecideError> {
         let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
         if let Some(label) = &self.repeated {
             return Err(bad(format!("option label {label:?} is given twice")));
@@ -922,7 +922,7 @@ impl ChoiceAnswer {
     /// they sum to 1 within [`PROBABILITY_SUM_TOLERANCE`]; the label is the
     /// most likely option (a tie may pick either); and a confidence, when
     /// given, is from 0 to 1.
-    fn check(&self, id: &str, question: &Choice) -> Result<(), DecideError> {
+    pub(crate) fn check(&self, id: &str, question: &Choice) -> Result<(), DecideError> {
         let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
         if !question.options.contains_key(&self.choice) {
             return Err(mismatch(format!("the chosen label {:?} is not one of the options", self.choice)));

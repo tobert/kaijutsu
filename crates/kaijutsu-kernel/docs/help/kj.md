@@ -1,17 +1,10 @@
 # kj — kernel command interface
 
-Use kj to work with the kernel from the shell.
+Start with `kj whoami` and `kj context list --senpai .` (who answers to you).
+Use `kj <verb> --help` for subcommands and `kj <verb> <subcommand> --help` for flags.
 
-Get oriented with `kj whoami` (who and where you are) and
-`kj context list --senpai .` (who answers to you). Read help only for the
-verb you are about to use:
-
-- `kj <command> --help` lists a command's subcommands (or `kj <command> help`).
-- `kj <command> <subcommand> --help` lists its arguments and flags.
-
-A `<ctx>` argument takes `.` (this context, the default), `.parent`, `.senpai`
-(the context this one answers to), a chain of those (`.parent.senpai`), a
-label, or a hex prefix of an id. Single-quote ids, labels, and placeholders.
+For `<ctx>` use `.` (default), `.parent`, `.senpai`, a chain like `.parent.senpai`,
+a label, or a hex id prefix. Single-quote ids, labels, and placeholders.
 A root console has no senpai.
 
 ## Commands
@@ -54,7 +47,7 @@ skill           list guides; read one by name or URI
 diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and activity totals
-cas             content-addressed storage: put, get, ls, info, rm, read log
+cas             content-addressed storage (put, get, ls, info, rm, log)
 cache           prompt-cache breakpoints on the current context
 tool            list bound tools; load them into a context's requests
 cp              copy a file between VFS paths
@@ -72,7 +65,8 @@ character       who a name resolves to, its model, and media slots
 backend         LLM endpoints and the models on each
 alias           short names for a backend and model
 embedding       semantic index model
-price           what a model's tokens and a provider-billed call cost
+price           token and provider-billed call costs
+decide          plan and score offline; inline inputs can enter history or the approval ledger
 ```
 
 ### Music and media
@@ -94,7 +88,7 @@ rc              lifecycle scripts under /config/rc
 config          read or reset files under /config/kernel and /config/client
 system          kernel status and processes; quiesce and resume new turns
 council         build this context's council contexts
-gate            inspect guardians, validate gate.toml, replay judge evidence
+gate            guardians, gate.toml checks, replay judge evidence
 mcp             external MCP servers: list, reload, restart
 hook            the broker's hook tables
 policy          per-call limits for a registered tool instance

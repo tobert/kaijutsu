@@ -37,6 +37,7 @@ pub mod council;
 pub mod gate_cmd;
 pub mod watch;
 pub mod db;
+pub mod decide;
 pub mod diff;
 pub mod doc;
 pub mod drift;
@@ -437,6 +438,7 @@ impl KjDispatcher {
         warm_command::<cc::CcArgs>();
         warm_command::<cas::CasArgs>();
         warm_command::<backend::BackendArgs>();
+        warm_command::<decide::DecideArgs>();
         warm_command::<drive::DriveArgs>();
         warm_command::<council::CouncilArgs>();
         warm_command::<db::DbArgs>();
@@ -664,6 +666,9 @@ impl KjDispatcher {
         }
         if cmd == "backend" {
             return boxed(|| self.dispatch_backend(&argv[1..], caller)).await;
+        }
+        if cmd == "decide" {
+            return boxed(|| self.dispatch_decide(&argv[1..], caller)).await;
         }
         if cmd == "price" {
             return boxed(|| self.dispatch_price(&argv[1..], caller)).await;
