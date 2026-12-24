@@ -54,7 +54,7 @@ pub(crate) struct Tracker {
 fn target(db: &crate::kernel_db::KernelDb, ask: &approval_ledger::types::ApprovalRow) -> Option<ContextId> {
     use approval_ledger::types::Origin;
     use kaijutsu_types::ContextState;
-    if !matches!(ask.origin, Origin::ShellGate | Origin::Hook | Origin::KjVerb)
+    if !matches!(ask.origin, Origin::ShellGate | Origin::Hook | Origin::KjVerb | Origin::Refusal)
         || ask.expires_at.is_some_and(|end| end <= kaijutsu_types::now_millis() as i64)
     { return None; }
     let reviewer = PrincipalId::try_from_slice(ask.reviewer_id.as_deref()?)?;
@@ -339,8 +339,8 @@ mod tests {
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
-    /// Pending shell_gate, hook, and kj_verb asks for one reviewer become one
-    /// notice and one turn, with all their ids.
+    /// Pending shell_gate, hook, kj_verb, and refusal asks for one reviewer
+    /// become one notice and one turn, with all their ids.
     #[tokio::test]
     async fn multiple_pending_asks_coalesce_into_one_wake() {
         let h = rig().await;
@@ -349,6 +349,7 @@ mod tests {
         let first = add_ask(&h, h.reviewer, Origin::ShellGate, "first body");
         let second = add_ask(&h, h.reviewer, Origin::Hook, "second body");
         let third = add_ask(&h, h.reviewer, Origin::KjVerb, "third body");
+        let fourth = add_ask(&h, h.reviewer, Origin::Refusal, "fourth body");
         let mut tracker = Tracker::default();
 
         scan(kernel, &mut tracker);
@@ -356,10 +357,65 @@ mod tests {
         let mut notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 1, "asks for one reviewer coalesce into one notice: {notices:?}");
         let content = notices.pop().unwrap().content;
-        for id in [&first, &second, &third] {
+        for id in [&first, &second, &third, &fourth] {
             assert!(content.contains(id), "{content}");
         }
-        assert!(!content.contains("first body") && !content.contains("second body") && !content.contains("third body"), "{content}");
+        assert!(
+            !content.contains("first body")
+                && !content.contains("second body")
+                && !content.contains("third body")
+                && !content.contains("fourth body"),
+            "{content}"
+        );
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A provider refusal ask opened by `open_refusal_ask` wakes the idle model
+    /// reviewer once with IDs only (never the ask body), and never wakes a
+    /// person's root console.
+    #[tokio::test]
+    async fn refusal_ask_wakes_idle_model_reviewer_with_ids_only() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        let mut events = kernel.turn_flows().subscribe("turn.requested");
+        let turn = TurnId::new();
+        {
+            let db = h.d.kernel_db().lock();
+            db.begin_turn(&crate::TurnStart {
+                turn_id: turn, context_id: h.lane, performer: h.actor,
+                role: "model".into(), provider: "mock".into(), model: "mock-model".into(), started_at: 1_000,
+            }).unwrap();
+            db.finish_turn(turn, 2_000, "refused").unwrap();
+        }
+        let request_id = kernel.open_refusal_ask(h.lane, turn).unwrap().expect("a refusal opens an ask");
+        assert_eq!(target_for(&h, &request_id), Some(h.reviewer_ctx));
+
+        let human_lane = register_context(&h.d, Some("human-refused-lane"), Some(h.root), h.actor);
+        h.d.kernel_db().lock().assign_stand_in_character(human_lane, h.actor).unwrap();
+        let human_turn = TurnId::new();
+        {
+            let db = h.d.kernel_db().lock();
+            db.begin_turn(&crate::TurnStart {
+                turn_id: human_turn, context_id: human_lane, performer: h.actor,
+                role: "model".into(), provider: "mock".into(), model: "mock-model".into(), started_at: 3_000,
+            }).unwrap();
+            db.finish_turn(human_turn, 4_000, "refused").unwrap();
+        }
+        let human_ask = kernel.open_refusal_ask(human_lane, human_turn).unwrap().expect("a root-reviewed refusal opens an ask");
+        assert_eq!(target_for(&h, &human_ask), None, "a person's root console is never woken");
+
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        assert_eq!(requested_contexts(&mut events), vec![h.reviewer_ctx], "idle model reviewer must be woken for a refusal ask");
+        let notices = wake_notices(&h.d, h.reviewer_ctx);
+        assert_eq!(notices.len(), 1, "one notice: {notices:?}");
+        assert!(notices[0].content.contains(&request_id), "{}", notices[0].content);
+        assert!(!notices[0].content.contains("declined") && !notices[0].content.contains("kj context rotate"),
+            "IDs only, never the ask body: {}", notices[0].content);
+        assert!(wake_notices(&h.d, h.root).is_empty(), "root console gets no notice");
+
+        scan(kernel, &mut tracker);
+        assert!(requested_contexts(&mut events).is_empty(), "a pending refusal ask must not wake again");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
@@ -422,7 +478,7 @@ mod tests {
         let _human_ask = add_ask_at(&h, human_lane, h.actor, test_reviewer_principal(), Origin::ShellGate, "SECRET-CONSOLE-BODY");
 
         // Out-of-scope origins addressed to an otherwise wakable model reviewer.
-        for origin in [Origin::ConsoleAssist, Origin::Refusal, Origin::Board, Origin::HookResult, Origin::Drift] {
+        for origin in [Origin::ConsoleAssist, Origin::Board, Origin::HookResult, Origin::Drift] {
             let what = format!("{origin:?}");
             let id = add_ask(&h, h.reviewer, origin, "out of scope");
             assert_eq!(target_for(&h, &id), None, "{what} is out of scope");
@@ -750,6 +806,37 @@ mod tests {
         let notices = wake_notices(&h.d, h.reviewer_ctx);
         assert_eq!(notices.len(), 1);
         assert!(notices[0].content.contains(&request_id));
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// `open_refusal_ask` wakes the idle model reviewer through the production
+    /// approval-delivery worker, with IDs only and no separate watch.
+    #[tokio::test]
+    async fn approval_delivery_worker_wakes_on_a_refusal_ask() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        let mut events = kernel.turn_flows().subscribe("turn.requested");
+        kernel.start_approval_delivery().unwrap();
+        let turn = TurnId::new();
+        {
+            let db = h.d.kernel_db().lock();
+            db.begin_turn(&crate::TurnStart {
+                turn_id: turn, context_id: h.lane, performer: h.actor,
+                role: "model".into(), provider: "mock".into(), model: "mock-model".into(), started_at: 1_000,
+            }).unwrap();
+            db.finish_turn(turn, 2_000, "refused").unwrap();
+        }
+        let request_id = kernel.open_refusal_ask(h.lane, turn).unwrap().expect("a refusal opens an ask");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if requested_for(&mut events, h.reviewer_ctx) { break; }
+            assert!(std::time::Instant::now() < deadline, "approval delivery did not wake the reviewer for a refusal ask");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let notices = wake_notices(&h.d, h.reviewer_ctx);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].content.contains(&request_id));
+        assert!(!notices[0].content.contains("declined"), "IDs only: {}", notices[0].content);
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 }

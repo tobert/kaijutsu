@@ -44,8 +44,8 @@ pub enum PromoteOutcome {
     },
 }
 
-/// What an archive changed: whether the context was live, and the judge
-/// shadows archived with it.
+/// What an archive changed: whether the context was live, the judge
+/// shadows archived with it, and how many unresolved asks were swept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Archived {
     /// The context was live before the archive.
@@ -53,6 +53,8 @@ pub struct Archived {
     /// The live shadows of the context that the same transaction
     /// archived, oldest first.
     pub shadows: Vec<ContextId>,
+    /// Unresolved asks abandoned by archiving the context and its shadows.
+    pub swept_asks: usize,
 }
 
 /// What [`KernelDb::commit_rotation`] changed.
@@ -64,6 +66,8 @@ pub struct RotationCommit {
     pub shadows: Vec<ContextId>,
     /// The label the successor took: the predecessor's at the commit.
     pub label: Option<String>,
+    /// Unresolved asks abandoned by archiving the predecessor and its shadows.
+    pub swept_asks: usize,
 }
 
 /// What [`KernelDb::retire_with_contexts`] changed.
@@ -73,6 +77,8 @@ pub struct Retirement {
     pub archived: Vec<ContextId>,
     /// Their shadows, archived with them.
     pub shadows: Vec<ContextId>,
+    /// Unresolved asks abandoned by archiving those contexts and shadows.
+    pub swept_asks: usize,
 }
 
 /// What [`KernelDb::demote_person`] changed.
@@ -83,6 +89,8 @@ pub struct Demotion {
     pub archived: Vec<ContextId>,
     /// Their shadows, archived with them.
     pub shadows: Vec<ContextId>,
+    /// Unresolved asks abandoned by archiving those contexts and shadows.
+    pub swept_asks: usize,
 }
 
 impl KernelDb {
@@ -210,17 +218,21 @@ impl KernelDb {
         {
             return Err(KernelDbError::Validation(why));
         }
-        let context = self.archive_one_context(id)?;
+        let (context, mut swept_asks) = self.archive_one_context(id)?;
         let mut shadows = Vec::new();
         for child in self.fork_children(id)? {
-            if self.shadow_kind(&child)?.is_some() && self.archive_one_context(child.context_id)? {
-                shadows.push(child.context_id);
+            if self.shadow_kind(&child)?.is_some() {
+                let (was_live, swept) = self.archive_one_context(child.context_id)?;
+                swept_asks += swept;
+                if was_live {
+                    shadows.push(child.context_id);
+                }
             }
         }
         if !shadows.is_empty() {
             info!(context = %id.short(), shadows = shadows.len(), "archived the context's shadows with it");
         }
-        Ok(Archived { context, shadows })
+        Ok(Archived { context, shadows, swept_asks })
     }
 
     /// The archive of one context, with no shadows: the state, the ring
@@ -228,7 +240,7 @@ impl KernelDb {
     /// pointers that name it, which are cleared. A context that
     /// [`Self::archive_refusal`] or [`Self::held_drift_refusal`] refuses
     /// stays live.
-    fn archive_one_context(&self, id: ContextId) -> KernelDbResult<bool> {
+    fn archive_one_context(&self, id: ContextId) -> KernelDbResult<(bool, usize)> {
         if let Some(why) = self.archive_refusal(id)? {
             return Err(KernelDbError::Validation(why));
         }
@@ -268,7 +280,7 @@ impl KernelDb {
         {
             self.archive_board(board_id)?;
         }
-        Ok(updated > 0)
+        Ok((updated > 0, swept))
     }
 
     /// Refuse a rotation whose successor cannot take the predecessor's
@@ -391,7 +403,12 @@ impl KernelDb {
                 "DELETE FROM context_rotations WHERE successor_id = ?1",
                 params![blob_param(successor.as_bytes())],
             )?;
-            Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows, label: row.label })
+            Ok(RotationCommit {
+                handoffs_moved: moved,
+                shadows: archived.shadows,
+                label: row.label,
+                swept_asks: archived.swept_asks,
+            })
         })
     }
 
@@ -476,6 +493,7 @@ impl KernelDb {
                 let archived = db.archive_with_shadows(ctx.context_id)?;
                 retirement.archived.push(ctx.context_id);
                 retirement.shadows.extend(archived.shadows);
+                retirement.swept_asks += archived.swept_asks;
             }
             Ok(Some(retirement))
         })
@@ -609,6 +627,7 @@ impl KernelDb {
                 let archived = db.archive_with_shadows_by(ctx, Some(by))?;
                 demotion.archived.push(ctx);
                 demotion.shadows.extend(archived.shadows);
+                demotion.swept_asks += archived.swept_asks;
             }
             db.set_character_console_ctx(principal_id, None)?;
             db.set_character_mcp_hub_ctx(principal_id, None)?;
@@ -806,7 +825,7 @@ impl KernelDb {
         id: ContextId,
         archives: bool,
         by: Option<PrincipalId>,
-    ) -> KernelDbResult<(DemoteOutcome, Vec<ContextId>)> {
+    ) -> KernelDbResult<(DemoteOutcome, Archived)> {
         let (promoted_at, demoted_at, archived_at): (Option<i64>, Option<i64>, Option<i64>) = self
             .conn
             .query_row(
@@ -839,19 +858,19 @@ impl KernelDb {
 
         if demoted_at.is_some() {
             let archived = self.archive_with_shadows_by(id, by)?;
-            Ok((DemoteOutcome::Archived, archived.shadows))
+            Ok((DemoteOutcome::Archived, archived))
         } else if promoted_at.is_some() {
             self.conn.execute(
                 "UPDATE contexts SET promoted_at = NULL WHERE context_id = ?1",
                 params![blob_param(id.as_bytes())],
             )?;
-            Ok((DemoteOutcome::Unpromoted, Vec::new()))
+            Ok((DemoteOutcome::Unpromoted, Archived::default()))
         } else {
             self.conn.execute(
                 "UPDATE contexts SET demoted_at = ?1 WHERE context_id = ?2",
                 params![now_millis(), blob_param(id.as_bytes())],
             )?;
-            Ok((DemoteOutcome::Demoted, Vec::new()))
+            Ok((DemoteOutcome::Demoted, Archived::default()))
         }
     }
 
