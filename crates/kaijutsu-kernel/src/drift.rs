@@ -1512,6 +1512,10 @@ fn format_block(block: &BlockSnapshot) -> String {
     } else {
         block.content.clone()
     };
+    // A bare hash says nothing; name it so a summary can point back to it.
+    if block.content_type == kaijutsu_types::ContentType::Media {
+        content = format!("[media, CAS object {}]", content.trim());
+    }
     if let Some(stderr) = &block.stderr
         && !stderr.is_empty()
     {
@@ -2232,6 +2236,18 @@ mod tests {
         ] {
             assert!(prompt.contains(&provenance), "missing provenance: {provenance}");
         }
+    }
+
+    /// Falsified by a transcript that shows a clip or picture as a bare hash.
+    #[test]
+    fn distillation_names_media_by_its_cas_object() {
+        use kaijutsu_types::BlockSnapshotBuilder;
+        let block = BlockSnapshotBuilder::new(BlockId::new(ContextId::new(), PrincipalId::new(), 0), BlockKind::Text)
+            .role(Role::Asset)
+            .content("0123abcd")
+            .content_type(kaijutsu_types::ContentType::Media)
+            .build();
+        assert!(format_block(&block).contains("[media, CAS object 0123abcd]"), "{}", format_block(&block));
     }
 
     #[test]

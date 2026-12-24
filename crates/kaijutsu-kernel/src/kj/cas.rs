@@ -591,6 +591,12 @@ pub fn mime_from_extension(path: &str) -> &'static str {
         "audio/wav"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        "audio/ogg"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") {
         "audio/midi"
     } else if lower.ends_with(".pdf") {
@@ -1315,6 +1321,9 @@ mod tests {
     #[test]
     fn validate_midi_smf_accepts_valid_smf_and_refuses_raw_or_malformed() {
         assert_eq!(mime_from_extension("take.mid"), "audio/midi");
+        for (path, mime) in [("a.m4a", "audio/mp4"), ("a.OGG", "audio/ogg"), ("a.flac", "audio/flac")] {
+            assert_eq!(mime_from_extension(path), mime);
+        }
         assert_eq!(mime_from_extension("TAKE.MIDI"), "audio/midi");
 
         assert!(validate_midi_smf_bytes("audio/midi", VALID_SMF_FMT0).is_ok());

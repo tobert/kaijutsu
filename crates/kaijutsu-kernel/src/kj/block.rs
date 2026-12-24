@@ -245,7 +245,7 @@ struct BlockCreateArgs {
     #[arg(long, default_value = "text/plain", value_parser = [
         "text/plain", "text/markdown", "image/svg+xml", "text/vnd.abc", "text/x-diff",
         "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif",
-        "audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "video/mp4", "video/webm",
+        "audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "audio/flac", "video/mp4", "video/webm",
     ])]
     content_type: String,
     /// Parent block id for DAG relationship (omit for root)

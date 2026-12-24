@@ -17,6 +17,7 @@ pub mod hosted;
 pub(crate) mod live_support;
 pub(crate) mod hydrate;
 pub mod prefix;
+pub(crate) mod media_fit;
 pub mod media_cache;
 pub mod mailbox;
 pub mod openai;
@@ -980,11 +981,24 @@ impl Provider {
         Err(LlmError::CompletionError("the one-shot stream ended before the provider said it was done".into()).into())
     }
 
+    /// Whether `model` is known to read images, so a context needs no `image`
+    /// slot to send it one. A council client checks each type against the
+    /// served model's identity. A chat-completions server may serve a
+    /// text-only model that refuses a request holding an image.
+    pub fn model_reads_images(&self, model: &str) -> bool {
+        match self {
+            Self::Claude(_) | Self::Gemini(_) | Self::ChatGpt(_) | Self::Council(_) => true,
+            Self::OpenAiResponses(_) => effort::gpt_version(model).is_some(),
+            _ => false,
+        }
+    }
+
     /// Why a media part of `media_type` would reach `model` as a marker
     /// instead of its bytes, or `None` when the provider sends it. A council
     /// backend reads the served model's identity; Gemini reads image, audio,
-    /// and video inline; other providers send images only. A request for a
-    /// marker is refused before the model is called.
+    /// and video inline; the Responses API reads audio for the models that
+    /// hear; other providers send images only. A request for a marker is
+    /// refused before the model is called.
     pub async fn media_refusal(&self, model: &str, media_type: &str) -> LlmResult<Option<String>> {
         match self {
             Self::Council(client) => client.media_refusal(model, media_type).await,
@@ -994,8 +1008,12 @@ impl Provider {
                 "{model} on provider {} reads image, waveform audio, and video only, so it cannot read {media_type}",
                 self.name()
             ))),
-            _ if media_type.starts_with("image/") => Ok(None),
-            _ => Ok(Some(format!("{model} on provider {} reads images only, so it cannot read {media_type}", self.name()))),
+            _ if is_common_image(media_type) => Ok(None),
+            Self::OpenAiResponses(_) | Self::ChatGpt(_) if media_type.starts_with("audio/") => {
+                Ok(openai::responses::audio::refusal(model, media_type)
+                    .map(|why| format!("{model} on provider {}: {why}, so it cannot read {media_type}", self.name())))
+            }
+            _ => Ok(Some(format!("{model} on provider {} reads {COMMON_IMAGES}, so it cannot read {media_type}", self.name()))),
         }
     }
 
@@ -1401,14 +1419,20 @@ pub(crate) fn test_credentials() -> Arc<chatgpt::credentials::Credentials> {
 /// ensures an attached `.mid` asset degrades to a harmless marker rather than a
 /// 400 INVALID_ARGUMENT from the Gemini API.
 pub(crate) fn gemini_supports_inline_media(media_type: &str) -> bool {
-    if media_type.eq_ignore_ascii_case("audio/midi")
-        || media_type.eq_ignore_ascii_case("audio/x-midi")
-    {
-        return false;
-    }
-    media_type.starts_with("image/")
-        || media_type.starts_with("audio/")
-        || media_type.starts_with("video/")
+    gemini_wire_type(media_type).is_some()
+}
+
+/// The name Gemini takes for `media_type`, or `None` for a type it refuses.
+/// One refused part fails the request, and history sends it again every turn.
+pub(crate) fn gemini_wire_type(media_type: &str) -> Option<&str> {
+    Some(match media_type.to_ascii_lowercase().as_str() {
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "audio/m4a",
+        "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "audio/wav",
+        "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif" | "audio/wav" | "audio/mp3"
+        | "audio/mpeg" | "audio/aiff" | "audio/aac" | "audio/ogg" | "audio/flac" | "audio/webm" | "audio/opus" => media_type,
+        other if other.starts_with("video/") => media_type,
+        _ => return None,
+    })
 }
 
 /// The bytes of a media part when `reads(media_type)` holds and the CAS
@@ -1435,6 +1459,14 @@ pub(crate) fn media_or_marker<'a>(
     }
 }
 
+/// The image types Claude, OpenAI, and the servers that copy them all read.
+/// AVIF is not one.
+pub(crate) fn is_common_image(media_type: &str) -> bool {
+    matches!(media_type, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+}
+
+const COMMON_IMAGES: &str = "PNG, JPEG, WebP and GIF images only";
+
 /// The image bytes of a media part a provider that reads only images can
 /// send, or the marker text that stands in for the part and says why it was
 /// left out.
@@ -1447,8 +1479,8 @@ pub(crate) fn image_or_marker<'a>(
         hash,
         media_type,
         data_base64,
-        |t| t.starts_with("image/"),
-        "images only",
+        is_common_image,
+        COMMON_IMAGES,
     )
 }
 
@@ -1541,7 +1573,9 @@ pub async fn resolve_media_blocks_from_cas(
 
 /// Route hydrated `ContentBlock::Media` parts on the turn path according to
 /// the context's `image`, `audio`, and `video` slots (`docs/contexts.md`):
-/// - Slot absent: replace with a text marker naming the missing slot.
+/// - Slot absent: replace with a text marker naming the missing slot. The turn
+///   first fills an absent slot with its own model where that model reads the
+///   type (`TurnMediaSlots::default_to_turn_model`).
 /// - Slot names the same `(backend, model)` as the turn's `model` slot: resolve
 ///   bytes from CAS / `cache` for native multimodal delivery.
 /// - Slot names a different model: look up any cached rendition in
@@ -1776,7 +1810,10 @@ mod tests {
             let why = image_or_marker("h", unrecorded, Some("AAAA")).unwrap_err();
             assert!(why.contains("its media type is not recorded in CAS"), "{why}");
         }
-        assert!(image_or_marker("h", "audio/wav", Some("AAAA")).unwrap_err().contains("reads images only"));
+        for unread in ["audio/wav", "image/avif"] {
+            let why = image_or_marker("h", unread, Some("AAAA")).unwrap_err();
+            assert!(why.contains("reads PNG, JPEG, WebP and GIF images only"), "{why}");
+        }
         assert!(image_or_marker("h", "image/png", None).unwrap_err().contains("bytes were not found"));
     }
 
@@ -1987,11 +2024,34 @@ mod tests {
         async fn a_provider_that_reads_images_only_refuses_other_media_before_sending() {
             for provider in [openai("http://127.0.0.1:1"), claude("http://127.0.0.1:1"), Provider::Mock(MockClient::new("x"))] {
                 assert_eq!(provider.media_refusal("m", "image/webp").await.unwrap(), None, "{}", provider.name());
-                for other in ["video/mp4", "audio/wav"] {
+                for other in ["video/mp4", "audio/wav", "image/avif"] {
                     let why = provider.media_refusal("m", other).await.unwrap().expect("a refusal");
                     assert!(why.contains(other) && why.contains("images only"), "{}: {why}", provider.name());
                 }
             }
+        }
+
+        /// Images need no slot where every model reads them; a server that may
+        /// hold a text-only model still asks for one.
+        ///
+        /// Falsified by sending an image to a model not known to read it.
+        #[test]
+        fn images_go_without_a_slot_only_to_models_known_to_read_them() {
+            use crate::model_resolution::{MediaSlotTarget, TurnMediaSlots};
+            assert!(claude("http://127.0.0.1:1").model_reads_images("claude-opus-5-6"));
+            assert!(!openai("http://127.0.0.1:1").model_reads_images("local"));
+            let slots = |image| TurnMediaSlots { turn_backend: Some("b".into()), turn_model: Some("m".into()), image, audio: None, video: None };
+            for (reads, sent) in [(true, Some("m")), (false, None)] {
+                let mut s = slots(None);
+                s.default_to_turn_model(reads);
+                assert_eq!(s.image.as_ref().map(|t| t.model.as_str()), sent);
+                assert_eq!(s.audio.as_ref().map(|t| t.model.as_str()), Some("m"));
+                assert!(s.video.is_none());
+            }
+            let other = MediaSlotTarget { role: crate::model_resolution::IMAGE, backend: "b".into(), model: "eyes".into() };
+            let mut s = slots(Some(other.clone()));
+            s.default_to_turn_model(true);
+            assert_eq!(s.image, Some(other), "a slot that names another model keeps it");
         }
 
         /// A reply at the output limit is the text it reached. A filtered,

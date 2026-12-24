@@ -104,13 +104,13 @@ when it starts a phrase. A turn already in progress keeps the observation it rea
 Read the target tick in that musician's prompt, then check the ABC in
 `score-band` and the outcome in `kj transport work --track 'band'`.
 
-To give the score observer audio, bind the character's model and `audio` slot
-to the same audio-capable model before creating the listening context.
+The score observer hears when its model reads audio. An `audio` slot is only
+needed to send clips to a different model. Bind the model before creating the
+listening context.
 For example, on a Nagaya backend serving LFM3-Omni:
 
 ```sh
 kj character model set 'chomosuke' 'nagaya/lfm3-omni' --max-tokens 160 --effort none
-kj character slot set 'chomosuke' audio 'nagaya/lfm3-omni' --max-tokens 160 --effort none
 kj context create 'chomosuke' --name 'listening-reader' --env 'KJ_LISTEN=band'
 kj transport attach --context 'listening-reader' --track 'band' --wakeup 256
 ```

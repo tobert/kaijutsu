@@ -9,6 +9,7 @@
 
 use serde_json::{Value, json};
 
+use super::audio::{self, Heard};
 use crate::llm::openai::build::should_warn_effort_dropped;
 use crate::llm::stream::BuildOpts;
 use crate::llm::{ContentBlock, Message, MessageContent, Role};
@@ -70,10 +71,11 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     if let Some(system) = &opts.system {
         input.push(text_message("developer", "input_text", system));
     }
+    let heard = Heard::plan(&opts.model, messages);
     let mut plain = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
         match msg.role {
-            Role::User => translate_user(msg, &mut input),
+            Role::User => translate_user(i, msg, &heard, &mut input),
             Role::Assistant => {
                 if matches!(msg.content, MessageContent::Text(_)) {
                     plain.push(input.len());
@@ -257,8 +259,9 @@ fn plain_text(content: &MessageContent) -> String {
 }
 
 /// User turn → a `function_call_output` item per tool result, then one user
-/// message with the turn's text and images.
-fn translate_user(msg: &Message, out: &mut Vec<Value>) {
+/// message with the turn's text, images and audio. `heard` says which clips
+/// of message `index` stay out.
+fn translate_user(index: usize, msg: &Message, heard: &Heard, out: &mut Vec<Value>) {
     let blocks = match &msg.content {
         MessageContent::Text(text) => {
             out.push(text_message("user", "input_text", text));
@@ -267,7 +270,7 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
         MessageContent::Blocks(blocks) => blocks,
     };
     let mut parts = Vec::new();
-    for block in blocks {
+    for (b, block) in blocks.iter().enumerate() {
         match block {
             ContentBlock::ToolResult { tool_use_id, content, is_error } => {
                 // A function call output has no error flag, so the error is
@@ -276,6 +279,20 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
                 out.push(json!({ "type": "function_call_output", "call_id": tool_use_id, "output": output }));
             }
             ContentBlock::Text { text } => parts.push(json!({ "type": "input_text", "text": text })),
+            ContentBlock::Media { hash, media_type, data_base64: Some(data) }
+                if !data.is_empty() && media_type.starts_with("audio/") =>
+            {
+                parts.push(match (heard.omitted(index, b), audio::wire_type(media_type)) {
+                    (None, Some(wire)) => json!({
+                        "type": "input_audio",
+                        "audio_url": format!("data:{wire};base64,{data}"),
+                    }),
+                    (why, _) => json!({
+                        "type": "input_text",
+                        "text": format!("[media {hash} ({media_type}) omitted: {}]", why.unwrap_or("this model cannot read it")),
+                    }),
+                });
+            }
             ContentBlock::Media { hash, media_type, data_base64 } => {
                 match crate::llm::image_or_marker(hash, media_type, data_base64.as_deref()) {
                     Ok(data) => parts.push(json!({
@@ -643,6 +660,28 @@ mod tests {
         let parts = &v["input"][0]["content"];
         assert_eq!(parts[0], json!({ "type": "input_image", "image_url": "data:image/png;base64,AAAA" }));
         assert!(parts[1]["text"].as_str().unwrap().contains("bytes were not found"), "{v}");
+    }
+
+    /// A clip goes as a data URL under the API's own name for its type, on
+    /// both routes, to a model that hears; another model gets a marker.
+    #[test]
+    fn audio_is_a_data_url_for_a_model_that_hears_and_a_marker_for_others() {
+        use crate::llm::openai::responses::audio::tests::{clip, wav};
+        let data = wav(8_000, 1, None);
+        let history = [clip("h1", "audio/x-wav", &data)];
+        for (model, sent) in [("gpt-6.3-astra", true), ("gpt-6.2-sol", false)] {
+            let opts = BuildOpts::new(model, 64);
+            for v in [build_request(&opts, &history, "plan"), api_request(&opts, &history, "api").unwrap()] {
+                let part = &v["input"][0]["content"][0];
+                if sent {
+                    assert_eq!(*part, json!({ "type": "input_audio", "audio_url": format!("data:audio/wav;base64,{data}") }));
+                } else {
+                    assert!(part["type"] == "input_text" && part["text"].as_str().unwrap().contains("images only"), "{part}");
+                }
+            }
+        }
+        let none = Message { content: MessageContent::Blocks(vec![ContentBlock::Media { hash: "h2".into(), media_type: "audio/wav".into(), data_base64: None }]), ..clip("h2", "audio/wav", "") };
+        assert!(body(BuildOpts::new("gpt-6.3-astra", 1), &[none])["input"][0]["content"][0]["text"].as_str().unwrap().contains("bytes were not found"));
     }
 
     fn phases(v: &Value) -> Vec<Option<String>> {
