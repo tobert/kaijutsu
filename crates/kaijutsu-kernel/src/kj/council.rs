@@ -7,7 +7,7 @@
 //! `build` plans the seats that depend on the active context (its reviewer
 //! chain, its house rules, its judge's server) and builds them in the
 //! background with the prepare a decision runs, so the first decision finds
-//! them held (`docs/council.md`, "Council v2 seats"). The create and fork rc
+//! them held (`docs/council.md`, "Council seats"). The create and fork rc
 //! lifecycles of the gated rc directories call it.
 
 use clap::{Parser, Subcommand};
@@ -31,7 +31,7 @@ pub(crate) struct CouncilArgs {
 #[derive(Subcommand, Debug)]
 enum CouncilCommand {
     /// Build this context's council seats in the background: its reviewer
-    /// chain and house rules, and its judge's, on a council v2 server.
+    /// chain and house rules, and its judge's, on a nagaya (/v1/nagaya) server.
     /// Prints the plan and returns at once; the kernel log reports each
     /// build. Prints that there is nothing to build when the context's
     /// performer has no council.

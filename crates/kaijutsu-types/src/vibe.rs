@@ -87,7 +87,7 @@ pub struct ContextHud {
     /// An accepted turn was queued or running when the kernel took this snapshot.
     #[serde(default)]
     pub turn_in_flight: bool,
-    /// Bound model's backend speaks Council v2 (`BackendKind::Council`).
+    /// Bound model's backend speaks Nagaya (/v1/nagaya) (`BackendKind::Council`).
     pub is_council_backend: bool,
     /// Last recorded turn was a policy refusal (`HELD`).
     pub held_refusal: bool,
@@ -108,16 +108,16 @@ pub struct ContextHud {
     pub judging_tool: Option<String>,
     /// Unix-epoch milliseconds when `judging_tool` started (`None` when not judging).
     pub judging_started_at: Option<u64>,
-    /// Latest operational weather emoji(s) from a Council v2 riding decision or
+    /// Latest operational weather emoji(s) from a Nagaya (/v1/nagaya) riding decision or
     /// hosted Decisions judge (e.g. `"🌊"` or `"🔍🪢"`).
     pub vibe: Option<String>,
-    /// Council v2 streaming phase while a generation is open (`"thinking"`, `"writing"`, `"calling"`).
+    /// Nagaya (/v1/nagaya) streaming phase while a generation is open (`"thinking"`, `"writing"`, `"calling"`).
     pub council_phase: Option<String>,
-    /// Latest Council v2 generation speed in tokens/sec (`None` when unknown).
+    /// Latest Nagaya (/v1/nagaya) generation speed in tokens/sec (`None` when unknown).
     pub council_tps: Option<f32>,
-    /// Latest Council v2 time-to-first-token in milliseconds (`None` when unknown).
+    /// Latest Nagaya (/v1/nagaya) time-to-first-token in milliseconds (`None` when unknown).
     pub council_ttft_ms: Option<u32>,
-    /// Rolling token-entropy sparkline (e.g. `"▂▃▅▂"`) or mean entropy label from Council v2.
+    /// Rolling token-entropy sparkline (e.g. `"▂▃▅▂"`) or mean entropy label from Nagaya (/v1/nagaya).
     pub council_entropy: Option<String>,
 }
 

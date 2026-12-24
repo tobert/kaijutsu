@@ -91,7 +91,7 @@
 # Optional shared policy for any judge. Without this table, model judges
 # use bumper with a limit of 1 and a 2-bump streak within 30 minutes: the
 # first deny bumps ("try that a different way"), and the next one asks;
-# Council v2 defaults to gatekeeper.
+# The council backend defaults to gatekeeper.
 #
 #   [judge]
 #   mode = "bumper"                         # gatekeeper | bumper | bump-only
