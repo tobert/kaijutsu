@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::broker::Broker;
 use super::super::context::CallContext;
 use super::super::error::{McpError, McpResult};
+use crate::kj::yield_intent::{self, standalone_yield, YieldIntent};
 use kaijutsu_types::RefusalKind;
 use kaijutsu_types::shell_envelope::{ShellEnvelope, ShellStatus};
 use super::super::schema::tool_input_schema;
@@ -48,11 +49,74 @@ pub struct ShellParams {
     /// `read_shell_operation`.
     #[serde(default)]
     pub run_in_background: bool,
+    /// With `run_in_background: true`: omitted keeps the legacy completion
+    /// notice with output; explicit false suppresses the direct background
+    /// notice; true requests a metadata-only wake (normal continuation limits
+    /// apply; read output with `kj wait --operation '<id>'`). Gated approvals
+    /// keep their existing eligibility.
+    #[serde(default)]
+    pub wake_on_completion: bool,
     /// Milliseconds a waiting command may run before being killed (default
     /// 600000, max 3600000). Use `run_in_background: true` for longer work.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
+
+impl ShellParams {
+    /// Decode a call's arguments, refusing any the shell would not run.
+    fn decode(arguments: &serde_json::Value) -> McpResult<Self> {
+        let parsed: Self = serde_json::from_value(arguments.clone()).map_err(McpError::InvalidParams)?;
+        parsed.check_wake()?;
+        Ok(parsed)
+    }
+
+    /// A waiting call has no completion to wake for. Refuse the flag before
+    /// anything is dispatched.
+    fn check_wake(&self) -> McpResult<()> {
+        if self.wake_on_completion && !self.run_in_background {
+            return Err(McpError::InvalidParams(serde::de::Error::custom(
+                "wake_on_completion requires run_in_background: true",
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One of the shells this kernel runs itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KernelShell {
+    Writable,
+    ReadOnly,
+}
+
+impl KernelShell {
+    /// The shell an instance and tool name together, if any. A tool name alone
+    /// proves nothing: any server can call its tool `shell`.
+    pub(crate) fn named(instance: &str, tool: &str) -> Option<Self> {
+        match (instance, tool) {
+            (ShellServer::INSTANCE, ShellServer::TOOL) => Some(Self::Writable),
+            (ShellServer::INSTANCE_READONLY, ShellServer::TOOL_READONLY) => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Check a call before a hook opens an ask about it, and say whether it wants
+/// a metadata-only wake. A call to one of the kernel's own shells is an error
+/// when its arguments or its program could not run, since the approval worker
+/// needs both. Any other tool answers `false`: its arguments are its own
+/// server's to check.
+pub(crate) fn check_before_ask(params: &KernelCallParams) -> McpResult<bool> {
+    if KernelShell::named(params.instance.as_str(), &params.tool).is_none() {
+        return Ok(false);
+    }
+    let parsed = ShellParams::decode(&params.arguments)?;
+    crate::kj::shell_gate::build_shell_gate_spec_with_stdin(&parsed.command, None).map_err(|error|
+        McpError::InvalidParams(serde::de::Error::custom(format!("{error}\nNo ask was opened and nothing was run."))))?;
+    Ok(parsed.wake_on_completion)
+}
+
+const YIELD_NOT_SOLE_CALL: &str = "kj yield requires a sole foreground model shell call; nothing was run";
 
 pub(crate) enum BoundCommand {
     Info,
@@ -67,7 +131,7 @@ pub(crate) fn rejected(reason: &str) -> KernelToolResult {
 
 impl BoundCommand {
     pub(crate) fn parse(params: &KernelCallParams) -> McpResult<Option<Self>> {
-        let input: ShellParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
+        let input = ShellParams::decode(&params.arguments)?;
         if input.run_in_background || input.stdin.is_some() || input.timeout_ms.is_some() {
             return Ok(None);
         }
@@ -211,6 +275,26 @@ pub struct ShellServer {
 }
 
 impl ShellServer {
+    /// Why this call cannot end its turn, or `None` when it can. Checked
+    /// before the gate and again before the request is staged.
+    async fn yield_refusal(
+        &self, params: &ShellParams, intent: &YieldIntent, ctx: &CallContext, kernel: &crate::Kernel,
+        context: kaijutsu_types::ContextId, cancel: &CancellationToken,
+    ) -> Option<&'static str> {
+        if ctx.yield_intent.is_none() {
+            return Some(YIELD_NOT_SOLE_CALL);
+        }
+        if self.read_only || params.run_in_background || params.stdin.is_some()
+            || ctx.inv.turn.is_none() || ctx.inv.tool_call.is_none() || cancel.is_cancelled() {
+            return Some("kj yield: expected a current foreground model call without stdin");
+        }
+        if matches!(intent, YieldIntent::Report { .. })
+            && !crate::runtime::llm_stream::can_report_yield(kernel, context, ctx.inv.actor_id).await {
+            return Some("kj yield: reports require builtin.turn:done");
+        }
+        None
+    }
+
     /// Writable execution; the context's Exec capability controls subprocesses.
     pub const INSTANCE: &'static str = "builtin.shell";
     pub const TOOL: &'static str = "shell";
@@ -295,7 +379,7 @@ impl McpServerLike for ShellServer {
                 tool: params.tool,
             });
         }
-        let parsed: ShellParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
+        let parsed = ShellParams::decode(&params.arguments)?;
 
         // The dispatcher supplies the same context policy, index, and block
         // source used by other runtime callers.
@@ -309,6 +393,26 @@ impl McpServerLike for ShellServer {
             })?;
 
         dispatcher.kernel_db().lock().require_local_execution(context).map_err(|e| McpError::Protocol(e.to_string()))?;
+
+        // Refuse a yield that could not end this turn before the gate, so it
+        // leaves no ask and no receipt. PreCall has already applied a deny.
+        let yielding = match standalone_yield(&parsed.command) {
+            None if yield_intent::in_source(&parsed.command) => {
+                return Ok(rejected("kj yield must be the whole command: one literal call with no pipe, redirect, \
+                    background, flag before `yield` or other command; nothing was run"));
+            }
+            None => None,
+            Some(args) => match yield_intent::parse(&args) {
+                Ok(intent) => {
+                    if let Some(reason) = self.yield_refusal(&parsed, &intent, ctx, dispatcher.kernel(), context, &cancel).await {
+                        return Ok(rejected(reason));
+                    }
+                    Some(Ok(intent))
+                }
+                Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => Some(Err(e.to_string())),
+                Err(e) => return Ok(rejected(&format!("kj yield: {e}"))),
+            },
+        };
 
         // Reserve before the admission mint, the gate's ask, and the pending
         // path's receipt (`docs/resource-admission.md`, rule 1). A pending
@@ -378,8 +482,9 @@ impl McpServerLike for ShellServer {
                 };
                 if kind == RefusalKind::Pending && parsed.run_in_background {
                     let ask = outcome.ask.as_ref().expect("a pending gate outcome has an ask");
-                    crate::runtime::tool_command::create_operation(
-                        dispatcher.kernel(), ctx, &parsed.command, Some(&ask.request_id),
+                    let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(&params.arguments);
+                    crate::runtime::tool_command::create_operation_with_wake(
+                        dispatcher.kernel(), ctx, &parsed.command, Some(&ask.request_id), wake,
                     ).map_err(McpError::Protocol)?;
                 }
                 if kind == RefusalKind::Pending && parsed.run_in_background {
@@ -394,6 +499,9 @@ impl McpServerLike for ShellServer {
                     env.ask_id = outcome.ask.as_ref().map(|ask| ask.request_id.clone());
                     env.block_id = Some(receipt.receipt.output_block_id.to_key());
                     env.stderr = outcome.reason.clone();
+                    if parsed.wake_on_completion {
+                        env.stderr.push_str("\nwake_on_completion not armed: approval pending; check the operation receipt.");
+                    }
                     return Ok(envelope_result(env));
                 }
                 return Err(McpError::refused_gate(kind, self.tool, outcome.ask.clone(), &outcome.reason));
@@ -402,6 +510,29 @@ impl McpServerLike for ShellServer {
             // state may have changed while its reviewer was deciding.
             cwd_source = outcome.cwd;
             judged = outcome.judged;
+        }
+
+        if let Some(yielding) = yielding {
+            let mut env = ShellEnvelope::new(ShellStatus::Done);
+            let intent = match yielding {
+                Ok(intent) => intent,
+                Err(help) => {
+                    env.stdout = help;
+                    return Ok(envelope_result(env));
+                }
+            };
+            // Authority or the turn may have changed while the gate decided.
+            if let Some(reason) = self.yield_refusal(&parsed, &intent, ctx, dispatcher.kernel(), context, &cancel).await {
+                return Ok(rejected(reason));
+            }
+            let Some(sink) = ctx.yield_intent.as_ref() else { return Ok(rejected(YIELD_NOT_SOLE_CALL)) };
+            let mut staged = sink.lock();
+            if staged.is_some() || cancel.is_cancelled() {
+                return Ok(rejected("kj yield: duplicate or interrupted call"));
+            }
+            *staged = Some(intent);
+            env.exit_code = Some(0);
+            return Ok(envelope_result(env));
         }
 
         let semantic_index = dispatcher.semantic_index();
@@ -444,6 +575,34 @@ mod tests {
     use crate::mcp::{InstancePolicy, KernelCallParams};
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
+    #[test]
+    fn yield_is_one_literal_statement_not_text_or_nested_syntax() {
+        let args = standalone_yield("kj yield --inert --reason 'awaiting review'").unwrap();
+        assert_eq!(args, ["--inert", "--reason", "awaiting review"]);
+        for source in ["echo 'kj yield --done'", "kj yield --done | cat", "kj yield --done; true",
+            "kj yield --done &", "kj yield --done > file", "echo $(kj yield --done)",
+            "kj yield --inert --reason $reason", "if true; then kj yield --done; fi"] {
+            assert!(standalone_yield(source).is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_bound_probe_takes_a_false_background_flag_but_no_foreground_wake() {
+        for arguments in [
+            serde_json::json!({"command": "pwd"}),
+            serde_json::json!({"command": "pwd", "run_in_background": false}),
+            serde_json::json!({"command": "pwd", "run_in_background": false, "wake_on_completion": false}),
+        ] {
+            let params = KernelCallParams { arguments: arguments.clone(), ..call_write("pwd") };
+            assert!(matches!(BoundCommand::parse(&params), Ok(Some(BoundCommand::Probe(_)))), "{arguments}");
+        }
+        let mut params = call_write("pwd");
+        params.arguments["wake_on_completion"] = true.into();
+        assert!(matches!(BoundCommand::parse(&params), Err(McpError::InvalidParams(_))));
+        params.arguments["run_in_background"] = true.into();
+        assert!(matches!(BoundCommand::parse(&params), Ok(None)), "a bound shell has no background calls");
+    }
+
     /// Omitting `run_in_background` must deserialize to `false` — the model
     /// waits for completion unless it opts into a receipt for long-running
     /// work.
@@ -479,6 +638,9 @@ mod tests {
             let description = tool.description.as_deref().unwrap();
             assert!(!description.contains("/v/input"), "{}: {description}", tool.name);
             assert!(!tool.input_schema.to_string().contains("/v/input"));
+            let wake = &tool.input_schema["properties"]["wake_on_completion"];
+            assert_eq!(wake["type"], "boolean");
+            assert_eq!(wake["default"], false);
             if tool.name == ShellServer::TOOL_READONLY {
                 assert!(!description.contains("script file"), "read-only shell must not suggest writing script files: {description}");
                 assert!(description.contains("git status"), "read-only shell should advertise read-only git: {description}");
@@ -1995,6 +2157,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_shell_schema_offers_only_command_without_changing_local_tools() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-schema"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Exec);
+        broker.set_binding(context, binding).await.unwrap();
+        let list = || async {
+            broker.list_visible_tools(context, &cc).await.unwrap().into_iter()
+                .find(|(_, tool)| tool.name == ShellServer::TOOL).expect("writable shell").1
+        };
+        let local = list().await;
+        assert_eq!(local.input_schema["properties"]["wake_on_completion"]["type"], "boolean");
+        let (placement, _jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
+        }).unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let bound = list().await;
+        assert!(bound.description.as_deref().unwrap().contains("Pass only command"));
+        let schema = &bound.input_schema;
+        assert_eq!(schema["properties"]["command"]["type"], "string");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1, "{schema}");
+        assert_eq!(schema["required"], serde_json::json!(["command"]));
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[tokio::test]
+    async fn bound_foreground_wake_is_rejected_before_provider_dispatch() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-wake"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        let (placement, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
+        }).unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Exec);
+        broker.set_binding(context, binding).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(crate::kj::gate_policy::GATE_CONFIG_FILE),
+            "[global]\nallow = [\"pwd\"]\n").unwrap();
+        assert!(d.kernel().mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::LocalBackend::new(dir.path())).await);
+        let control = broker.call_tool(call_write("pwd"), &cc, CancellationToken::new());
+        let answer = async {
+            let probe = jobs.recv().await.expect("provider disconnected before control");
+            assert_eq!(probe.command, "pwd");
+            probe.reply.send(Ok("/work/provider".into())).unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(control, answer)
+        }).await.expect("ordinary bound pwd did not reach the provider");
+        let reply = reply.expect("ordinary bound pwd must be allowed");
+        assert!(!reply.is_error);
+        assert_eq!(reply.structured.unwrap()["stdout"], "/work/provider");
+        let mut params = call_write("pwd");
+        params.arguments["wake_on_completion"] = true.into();
+        let call = broker.call_tool(params, &cc, CancellationToken::new());
+        let result = tokio::select! {
+            result = call => result,
+            job = jobs.recv() => {
+                assert!(job.is_some(), "provider disconnected");
+                panic!("foreground wake reached the remote provider");
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("bound rejection stalled"),
+        };
+        assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty());
+        let db = d.kernel_db().lock();
+        assert!(db.list_unresolved_asks().unwrap().is_empty());
+        assert!(approval_ledger::ask::list_history(db.conn_for_ledger(), 1).unwrap().is_empty());
+        match result {
+            Ok(reply) => assert_eq!(reply.structured.unwrap()["status"], "rejected"),
+            Err(McpError::InvalidParams(e)) => assert!(e.to_string().contains("wake_on_completion")),
+            Err(e) => panic!("expected a foreground wake rejection, got {e}"),
+        }
+    }
+
+    #[tokio::test]
     async fn kaishd_bound_shell_never_falls_back_or_opens_an_ask() {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
@@ -2462,6 +2706,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_wake_requires_background_before_receipt_admission() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wake-foreground"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let mut params = call_omitted("echo never");
+        params.arguments["wake_on_completion"] = true.into();
+        let error = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap_err();
+        assert!(error.to_string().contains("requires run_in_background"), "{error}");
+        assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fast_background_completion_keeps_receipts_and_only_opt_in_omits_output() {
+        use crate::runtime::completion_notice::{self, Source};
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wake-fast"), None, principal);
+        let kernel = d.kernel();
+        kernel.blocks().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+        d.kernel_db().lock().assign_test_review(context, Some(principal), Some(PrincipalId::new())).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        for (wake, command, status, expect_notice, expect_output) in [
+            (None, "echo receipt-canary", ShellStatus::Done, true, true),
+            (Some(false), "echo receipt-canary", ShellStatus::Done, false, false),
+            (Some(true), "echo receipt-canary", ShellStatus::Done, true, false),
+            (Some(true), "echo receipt-canary; false", ShellStatus::Error, true, false),
+        ] {
+            let mut params = call_async(command);
+            if let Some(value) = wake { params.arguments["wake_on_completion"] = value.into(); }
+            let result = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap();
+            let body = body_of(&result);
+            let id = body["operation_id"].as_str().unwrap();
+            let state = wait_for_operation(&d, context, id).await;
+            let envelope = state.envelope.unwrap();
+            assert_eq!(envelope.operation_id.as_deref(), Some(id));
+            assert_eq!(envelope.status, status);
+            assert!(envelope.stdout.contains("receipt-canary"));
+            let notice = completion_notice::read(&d.kernel_db().lock(), &Source::Shell(id.into())).unwrap();
+            if !expect_notice {
+                assert!(notice.is_none(), "explicit false must suppress the direct background notice");
+                continue;
+            }
+            let message = notice.expect("notice reserved").message.unwrap();
+            assert!(message.contains(id) && message.contains(status.as_str()), "{message}");
+            assert_eq!(message.contains("receipt-canary"), expect_output, "{message}");
+            assert_eq!(message.contains("Output block:"), expect_output, "{message}");
+        }
+        assert_eq!(kernel.shell_operations().list_for_context(context).unwrap().len(), 4);
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn async_default_runs_the_full_kaish_program_and_records_one_operation() {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
@@ -2471,7 +2774,9 @@ mod tests {
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(context, binding).await.unwrap();
-        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let mut cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        cc.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
+        d.kernel_db().lock().begin_continuation(context, 2).unwrap();
 
         let receipt = broker.call_tool(call_async("echo first; echo second"), &cc, CancellationToken::new())
             .await.expect("async safe shell starts a kaish program");
@@ -2615,10 +2920,13 @@ mod tests {
         let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id())
             .with_actor(principal, Some(reviewer));
 
-        let pending = broker.call_tool(call_write_async("echo waits-for-approval"), &cc, CancellationToken::new())
+        let mut params = call_write_async("echo waits-for-approval");
+        params.arguments["wake_on_completion"] = true.into();
+        let pending = broker.call_tool(params, &cc, CancellationToken::new())
             .await.expect("uncovered async write returns a durable waiting receipt");
         assert!(!pending.is_error, "waiting for approval is not execution failure: {pending:?}");
         let pending_body = body_of(&pending);
+        assert!(pending_body["stderr"].as_str().unwrap().contains("wake_on_completion not armed"));
         assert_eq!(pending_body["status"], serde_json::json!("waiting"));
         let ask_id = pending_body["ask_id"].as_str().expect("ask id");
         assert!(d.kernel_db().lock().approval_pair_expected(ask_id).unwrap());
@@ -2628,6 +2936,13 @@ mod tests {
         assert_eq!(operation.receipt.ask_id.as_deref(), Some(ask_id));
         assert!(operation.receipt.job_id.is_none(), "a pending ask must not start kaish");
         assert!(operation.completed_at.is_none());
+        assert!(
+            crate::runtime::completion_notice::read(
+                &d.kernel_db().lock(),
+                &crate::runtime::completion_notice::Source::Shell(operation.receipt.operation_id.clone()),
+            ).unwrap().is_none(),
+            "pending approval must not arm a separate direct shell notice"
+        );
         let output = d.block_store().get_block_snapshot(context, &operation.receipt.output_block_id).unwrap().unwrap();
         assert_eq!(output.status, kaijutsu_types::Status::Waiting);
     }

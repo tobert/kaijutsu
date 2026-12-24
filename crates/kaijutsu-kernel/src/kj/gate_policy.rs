@@ -1453,6 +1453,14 @@ fn normalize_config_key(raw: &str) -> Result<String, String> {
         let Some(verb_name) = tokens.get(1) else {
             return Err("a kj key names a verb: `kj <verb> [<subcommand>]`".to_string());
         };
+        // The shell tool answers `kj yield` itself, so the verb tables do not
+        // hold it.
+        if *verb_name == "yield" {
+            return match tokens.len() {
+                2 => Ok(super::yield_intent::POLICY_KEY.to_string()),
+                _ => Err("`kj yield` has no subcommand; use the key `kj yield`".to_string()),
+            };
+        }
         let Some(verb) = root.find_subcommand(verb_name) else {
             return Err(format!("`{verb_name}` is not a kj verb"));
         };
@@ -2356,6 +2364,13 @@ fn is_inert_redirect(r: &kaish_types::plan::PlannedRedirect) -> bool {
 /// plain text (nothing to key on) or a `kj` call names no verb.
 fn command_keys(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> Option<CommandKeys> {
     use kaish_types::plan::PlannedValue;
+    // A deny covers the call in any shape; an allow covers only a literal one.
+    if super::yield_intent::is_yield(cmd) {
+        return Some(CommandKeys {
+            candidates: vec![super::yield_intent::POLICY_KEY.to_string()],
+            structural_ok: super::yield_intent::allow_may_cover(cmd),
+        });
+    }
     let mut args = Vec::with_capacity(cmd.args.len());
     for arg in &cmd.args {
         match arg {
@@ -2676,6 +2691,30 @@ mod tests {
     fn plan(source: &str) -> Vec<PlannedStatement> {
         kaish_kernel::ast::plan::plan_program(source)
             .unwrap_or_else(|e| panic!("plan_program({source:?}) failed to parse: {e:?}"))
+    }
+
+    #[test]
+    fn a_yield_is_allowed_or_denied_only_by_its_own_key() {
+        let verdict = |text: &str, source: &str| {
+            evaluate_planned(&plan(source), Layers { config: &config(text), performer: None }).verdict()
+        };
+        let inert = "kj yield --inert --reason wait";
+        assert_eq!(unconfigured(inert).verdict(), AskVerdict::Escalate, "nothing allows a yield by default");
+        let allow = "[global]\nallow = [\"kj yield\"]\n";
+        assert_eq!(verdict(allow, inert), AskVerdict::Allow);
+        for other in ["kj fork --name other", "echo kj yield", "kj yield --inert --reason $why",
+            "kj yield --inert --reason wait > out", "kj --json yield --inert --reason wait",
+            "kj yield --inert --reason wait; echo ordinary"] {
+            assert_eq!(verdict(allow, other), AskVerdict::Escalate, "{other}");
+        }
+        let deny = "[global]\nuncovered = \"allow\"\nallow = [\"kj yield\"]\ndeny = [\"kj yield\"]\n";
+        for source in [inert, "kj --json yield", "kj yield --inert --reason $why", "echo $(kj yield --done --feedback x)"] {
+            assert_eq!(verdict(deny, source), AskVerdict::Deny, "{source}");
+        }
+        for key in ["kj yield --done", "kj yield now"] {
+            let text = format!("[global]\nallow = [\"{key}\"]\n");
+            assert!(GateConfig::parse(&text).is_err(), "accepted the key {key}");
+        }
     }
 
     /// No file and no performer: the builtin layer alone.

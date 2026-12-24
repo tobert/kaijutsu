@@ -12,14 +12,54 @@ use super::command::{self, CommandContextSwitch, CommandHooks, CommandJobOutput,
 use super::command_outcome::{CommandExecution, CommandOutcome};
 use super::command_result::shell_envelope_to_tool_result;
 use super::embedded_kaish::EmbeddedKaish;
+use super::completion_notice::{wake_on_completion_from_arguments, WakeOnCompletion};
 
 pub(crate) fn create_operation(
     kernel: &crate::Kernel, call: &CallContext, source: &str, ask: Option<&str>,
 ) -> Result<ShellOperationReceipt, String> {
+    register_operation(kernel, call, source, ask, WakeOnCompletion::Omitted)
+}
+
+pub(crate) fn create_operation_with_wake(
+    kernel: &crate::Kernel, call: &CallContext, source: &str, ask: Option<&str>, wake_on_completion: WakeOnCompletion,
+) -> Result<ShellOperationReceipt, String> {
+    register_operation(kernel, call, source, ask, wake_on_completion)
+}
+
+pub(crate) fn create_background_operation(
+    kernel: &crate::Kernel, call: &CallContext, source: &str, wake_on_completion: bool,
+) -> Result<ShellOperationReceipt, String> {
+    let wake = if wake_on_completion { WakeOnCompletion::True } else { WakeOnCompletion::False };
+    create_background_operation_with(kernel, call, source, wake)
+}
+
+pub(crate) fn create_background_operation_with(
+    kernel: &crate::Kernel, call: &CallContext, source: &str, wake_on_completion: WakeOnCompletion,
+) -> Result<ShellOperationReceipt, String> {
+    register_operation(kernel, call, source, None, wake_on_completion)
+}
+
+// Both the shell and a PreCall ask can be first to publish the receipt.
+// Retain the wake choice without copying stdin or other call arguments.
+pub(super) fn operation_input(source: &str, wake: WakeOnCompletion) -> serde_json::Value {
+    let mut input = serde_json::json!({"command": source});
+    match wake {
+        WakeOnCompletion::Omitted => {}
+        WakeOnCompletion::False => input["wake_on_completion"] = false.into(),
+        WakeOnCompletion::True => input["wake_on_completion"] = true.into(),
+    }
+    input
+}
+
+fn register_operation(
+    kernel: &crate::Kernel, call: &CallContext, source: &str, ask: Option<&str>, wake_on_completion: WakeOnCompletion,
+) -> Result<ShellOperationReceipt, String> {
+    let input = operation_input(source, wake_on_completion);
+    let notify = ask.is_none() && wake_on_completion != WakeOnCompletion::False;
     let receipt = kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: ask.is_none(),
+        notify, issuing_epoch: call.inv.issuing_epoch(),
         context: call.require_context().map_err(|e| e.to_string())?, principal: call.inv.principal_id, actor: call.inv.actor_id,
-        source, tool: "shell", input: serde_json::json!({"command": source}),
+        source, tool: "shell", input,
         kind: kaijutsu_types::ToolKind::Shell, role: Role::Tool, excluded: true,
         status: if ask.is_some() { kaijutsu_types::Status::Waiting } else { kaijutsu_types::Status::Running },
         ask: ask.map(|ask| (ask, crate::PairOwner::Turn)),
@@ -54,8 +94,14 @@ impl ToolCommand {
         let context = self.call.require_context()?;
         debug_assert_eq!(self.admission.context(), context);
         let policy = self.broker.policy_of(&self.params.instance).await.unwrap_or_default();
+        let wake = if self.background {
+            wake_on_completion_from_arguments(&self.params.arguments)
+        } else {
+            WakeOnCompletion::Omitted
+        };
+        let deliver_notice = !self.background || wake != WakeOnCompletion::False;
         let receipt = if self.background {
-            Some(create_operation(&self.kernel, &self.call, &self.code, None).map_err(McpError::Protocol)?)
+            Some(create_background_operation_with(&self.kernel, &self.call, &self.code, wake).map_err(McpError::Protocol)?)
         } else { None };
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (reply, completed) = tokio::sync::oneshot::channel();
@@ -108,10 +154,11 @@ impl ToolCommand {
                 };
                 if let Some(receipt) = &completion_receipt {
                     match &outcome {
-                        Ok(_) => if let Err(error) = super::completion_notice::deliver(&self.kernel,
+                        Ok(_) if deliver_notice => if let Err(error) = super::completion_notice::deliver(&self.kernel,
                             &super::completion_notice::Source::Shell(receipt.operation_id.clone()), &shutdown).await {
                             tracing::error!("shell completion notification failed: {error}");
                         },
+                        Ok(_) => {}
                         Err(error) => tracing::error!("shell operation {} settlement failed: {error}", receipt.operation_id),
                     }
                 }

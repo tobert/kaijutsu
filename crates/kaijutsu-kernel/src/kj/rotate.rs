@@ -780,6 +780,10 @@ impl KjDispatcher {
                 attempt.deferred();
                 return self.rotation_under_way_result(predecessor, successor_id, name, is_handoff_log);
             }
+            SignoffAsk::Finishing(_reservation) => {
+                let fate = attempt.abandon();
+                return KjResult::Err(format!("kj context rotate: turn already yielding; {fate}{name} stays live. Retry after it finishes"));
+            }
             SignoffAsk::Idle(reservation) => reservation,
         };
 

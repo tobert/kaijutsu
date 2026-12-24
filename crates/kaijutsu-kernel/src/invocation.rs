@@ -69,6 +69,9 @@ pub struct Invocation {
     /// shell, an rc lifecycle, a broker-internal call). Work a turn started
     /// in the background keeps its turn after the turn ends.
     pub turn: Option<TurnId>,
+    /// Pinned by the model stream, never reconstructed from shell variables.
+    /// A copied invocation for another context or performer cannot use it.
+    pub(crate) continuation: Option<(ContextId, PrincipalId, TurnId, i64)>,
     pub trace: TraceContext,
     /// Recursion depth from rc lifecycle dispatch (capped at `MAX_RC_DEPTH`
     /// in `rc/mod.rs`).
@@ -86,9 +89,20 @@ impl Invocation {
             session_id,
             tool_call: None,
             turn: None,
+            continuation: None,
             trace: TraceContext::empty(),
             rc_depth: 0,
         }
+    }
+
+    pub(crate) fn bind_turn(&mut self, turn: TurnId, epoch: Option<i64>) {
+        self.turn = Some(turn);
+        self.continuation = self.context_id.zip(epoch).map(|(context, epoch)| (context, self.actor_id, turn, epoch));
+    }
+
+    pub(crate) fn issuing_epoch(&self) -> Option<i64> {
+        let (context, actor, turn, epoch) = self.continuation?;
+        (self.context_id == Some(context) && self.actor_id == actor && self.turn == Some(turn)).then_some(epoch)
     }
 
     pub fn with_actor(mut self, actor_id: PrincipalId, reviewer_id: Option<PrincipalId>) -> Self {
@@ -168,9 +182,13 @@ mod tests {
         let mut sent = Invocation::new(identity.requester, Some(context), identity.session)
             .with_actor(identity.performer, identity.reviewer);
         sent.rc_depth = 3;
-        sent.turn = Some(TurnId::new());
+        sent.bind_turn(TurnId::new(), Some(7));
         let vars = sent.shell_vars();
         let got = Invocation::from_shell(&identity, Some(context), |name| vars.get(name).cloned()).unwrap();
+        assert_eq!(sent.issuing_epoch(), Some(7));
+        assert_eq!(got.issuing_epoch(), None, "KJ_TURN is attribution, not wake authority");
+        assert_eq!(Invocation { context_id: Some(ContextId::new()), ..sent.clone() }.issuing_epoch(), None);
+        assert_eq!(sent.clone().with_actor(PrincipalId::new(), None).issuing_epoch(), None);
         assert_eq!(
             (got.principal_id, got.actor_id, got.reviewer_id, got.context_id, got.session_id, got.rc_depth, got.turn),
             (sent.principal_id, sent.actor_id, sent.reviewer_id, sent.context_id, sent.session_id, sent.rc_depth, sent.turn),

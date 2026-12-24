@@ -665,7 +665,19 @@ impl Kernel {
         tool_ctx: &CallContext,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ExecResult, crate::mcp::McpError> {
-        use crate::mcp::{KernelCallParams, McpError, ToolContent, TraceContext};
+        let (instance, tool) = self.resolve_bound_tool(tool_name, tool_ctx).await?;
+        self.call_resolved_tool(instance, tool, params_json, tool_ctx, cancel).await
+    }
+
+    /// Resolve a visible tool name through the context's binding to the server
+    /// and tool it names. Pass both to [`Self::call_resolved_tool`], so what a
+    /// caller concludes from them holds for the call that runs.
+    pub(crate) async fn resolve_bound_tool(
+        &self,
+        tool_name: &str,
+        tool_ctx: &CallContext,
+    ) -> Result<(crate::mcp::InstanceId, String), crate::mcp::McpError> {
+        use crate::mcp::{McpError, TraceContext};
 
         // Deny-by-default: only use the context's existing binding.
         let broker = self.broker.clone();
@@ -689,11 +701,11 @@ impl Kernel {
             .list_visible_tools(context, &seed_ctx)
             .await?;
         let visible_names: Vec<String> = visible.iter().map(|(name, _)| name.clone()).collect();
-        let (instance, tool) = match visible
+        match visible
             .into_iter()
             .find(|(visible_name, _)| visible_name == tool_name)
         {
-            Some((_, kt)) => (kt.instance, kt.name),
+            Some((_, kt)) => Ok((kt.instance, kt.name)),
             None => {
                 // Distinguish a missing grant (`LoadoutDenied`) from an unknown name.
                 let known = self
@@ -702,7 +714,7 @@ impl Kernel {
                     .into_iter()
                     .any(|(name, _, _, _)| name == tool_name);
                 let (available, total) = crate::mcp::error::tool_name_list(visible_names);
-                return Err(if known {
+                Err(if known {
                     McpError::LoadoutDenied {
                         context,
                         tool: tool_name.to_string(),
@@ -715,9 +727,22 @@ impl Kernel {
                         available,
                         total,
                     }
-                });
+                })
             }
-        };
+        }
+    }
+
+    /// Execute a tool [`Self::resolve_bound_tool`] resolved, and flatten its
+    /// content as [`Self::dispatch_tool_via_broker_with_cancel`] describes.
+    pub(crate) async fn call_resolved_tool(
+        &self,
+        instance: crate::mcp::InstanceId,
+        tool: String,
+        params_json: &str,
+        tool_ctx: &CallContext,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<ExecResult, crate::mcp::McpError> {
+        use crate::mcp::{KernelCallParams, McpError, ToolContent, TraceContext};
 
         let arguments: serde_json::Value = if params_json.trim().is_empty() {
             serde_json::json!({})
@@ -727,7 +752,8 @@ impl Kernel {
 
         let call_ctx = tool_ctx.clone().with_trace(TraceContext::from_current_span());
 
-        let result = broker
+        let result = self
+            .broker
             .call_tool(
                 KernelCallParams {
                     instance,

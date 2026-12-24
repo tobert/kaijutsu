@@ -9,6 +9,7 @@
 //! - Holds durable contexts and their block logs
 //! - Has a DriftRouter for cross-context communication
 
+mod adaptive_timer;
 pub mod ansi_ingest;
 pub mod audio_inventory;
 pub mod audio_nodes;

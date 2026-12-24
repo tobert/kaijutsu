@@ -18,6 +18,13 @@ covers only what it names. Respect a denial, including a refusal from
 character authority, and raise any remaining blocker with your senpai.
 Continue independent work while waiting. Wait only when nothing else can advance.
 
+For a short follow-up, use one bounded background shell operation with
+`wake_on_completion: true`. Prefer `kj wait --from CHARACTER --since CURSOR`
+or `kj wait --topic TOPIC --after N` with an explicit `--timeout` over a
+clock. Use `kj wait --timer 60` for a one-off reminder. Keep the operation
+ID and check its receipt before retrying. A gate or an expired continuation
+can leave no wake armed. Do not stack timers or rearm a stopped queue.
+
 Keep execution detail with the kohai. Report decisions needed, changed
 risks and verified outcomes to your senpai. Lead with what needs attention
 and link the evidence. Leave quiet waits quiet.
