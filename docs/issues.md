@@ -107,11 +107,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   not open, every playback-capable input stays closed, and stays closed if it
   never opens. Pin a device output for a duplex card that should capture
   without it.
-- **Only Gemini hears a kept PCM window.** A published `audio/wav` reaches a
-  model as an Asset-role media block through the context's `audio` slot, and
-  only a provider that reads waveform audio sends the bytes; others get a
-  marker. A listening player needs a Gemini model (or audio-capable local
-  model) in that slot.
 - **Keep-job limits are shared by every caller.** Eight active and 32 total
   `kj audio keep` jobs are counted across all callers: one caller's keeps can
   refuse another's, and its refusal says how many are active. A new keep

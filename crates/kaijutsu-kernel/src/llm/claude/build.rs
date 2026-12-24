@@ -164,8 +164,9 @@ fn plan_cache(breakpoints: &[CacheTarget]) -> CachePlan {
 /// Images in one request. Past 20, every image must be 2000 pixels or less
 /// on a side, and one larger screenshot would fail each turn.
 const MAX_IMAGES: usize = 20;
-/// Base64 image bytes in one request. Anthropic refuses a request over 32 MB.
-const MAX_IMAGE_BASE64: usize = 24_000_000;
+/// Base64 image bytes in one request. Anthropic refuses a request over
+/// 128 MB in all.
+const MAX_IMAGE_BASE64: usize = 100_000_000;
 
 /// Construct an Anthropic [`MessagesRequest`] (`apply_thinking` resolves thinking afterward).
 pub fn build_request(
