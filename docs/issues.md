@@ -17,6 +17,8 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Worker verbs are not gated by caller in the kernel.** `block`, `drift`, `context list` and the like run on a context the caller only names. For an enrolled key the wire gate alone enforces "everything else refused".
 - **A held create's enrollment is checked by agent, not by key.** An approved create resumes after its asker's connection is gone, so the kernel asks `auth.db` whether any key bound to that agent is enrolled to that person (`AuthDb::agent_enrolled_to`), not whether the asking key still is. With two enrolled keys on one agent and person, revoking one does not stop a create the other's ask left held. Record the asking key's fingerprint on the ask to make it exact. `session list` and `session show` narrow to an agent's own bindings only for an enrolled key in the person's console; an agent in its own seat still reads every binding.
 
+- **`interrupted_shell_keeps_observations_through_the_typed_client` fails on `main`.** It passes on `ff6b05c6e` and fails every run from `98d1cc822`: the notice for a command interrupted by a restart no longer contains its observed stdout (`shell_interruption_wire.rs`). `98d1cc822` made some completion notices leave out source and output. Decide whether a recovered command is meant to be one of them, then fix the notice or the test.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and
@@ -974,6 +976,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Granular cost tracking.** Cost is tracked as a context lifetime total without per-model breakdowns or per-turn cost in `kj context turns`.
 - **Tool pricing & peak rates.** Provider-billed tool uses lack automated capture, and fixed pricing models undercount peak-rate or long-prompt billing tiers.
 - **Some calls still reach no record.** `runtime/side_calls.rs` records the guardian, the decisions judge, `kj gate replay` and `kj backend decide` by context and role. The council judge (`council/gate.rs::ask_within`) records nothing, and embedding replies' usage is never read. `kj decide` sends nothing yet; its live path should record each cell through `SideCall`.
+- **A call cut off by its deadline leaves no record.** The provider may still bill it. `SideCall` cannot simply record an unknown when it is dropped: the client takes its endpoint slot inside the call, so a drop may mean the request was never sent. Have the client mark the moment it sends, then record an unknown for a sent call that ends without a reply.
 - **The meter names some turns' provider by kind.** `Provider::name` is `anthropic` or `deepseek` whatever the backend is called, and turns, summaries and distillations pass it to `gen_ai.*`. Calls outside a turn pass the backend's name, as `turns` and prices do.
 - **A call with no usage report leaves no trace.** A timeout or cancel before the counts arrive should read as unknown.
 - **Token counts overlap by provider.** `input` includes cached tokens for some providers and not others (`pricing.rs::InputStyle`), so a script that multiplies counts by the `/run/prices` rates would bill a cache hit twice. Record counts that do not overlap before exposing them.
