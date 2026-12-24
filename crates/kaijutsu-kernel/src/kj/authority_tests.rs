@@ -2694,3 +2694,376 @@ async fn a_revocation_during_an_on_notification_hook_delivers_nothing_body() {
     settle().await;
     assert_eq!(rig.blocks(held.ctx), before, "the update the hook admitted was not written");
 }
+
+// ── music authorities ───────────────────────────────────────────────────
+
+/// A converted character may hold `listen` as a grant and `render` as an
+/// optional entry; the file's ceiling bounds both, and only a live root turns
+/// the optional entry on. Falsified by a music token that the authority file
+/// refuses, by `optional` granting eagerly, or by a ceiling that lets a person
+/// add anything above it.
+const FILE_MUSIC: &str = r#"version = 1
+
+[native]
+grants = ["facade:shell", "builtin.file", "builtin.tasks", "builtin.tool_search", "builtin.turn", "fork", "drift", "drive", "editor", "listen"]
+optional = ["render"]
+
+[client]
+grants = ["cc"]
+"#;
+
+#[test]
+fn music_authorities_follow_the_authority_file_and_ceiling() {
+    crate::on_rc_thread(music_authorities_follow_the_authority_file_and_ceiling_body);
+}
+
+async fn music_authorities_follow_the_authority_file_and_ceiling_body() {
+    let rig = Rig::new(Some(FILE_MUSIC)).await;
+    let ctx = rig.create("music").await;
+    let held = rig.stored(ctx);
+    assert!(held.allows(&Capability::Listen), "the file's grant reaches the context");
+    assert!(!held.allows(&Capability::Render), "optional is not granted until switched on");
+    assert!(!rig.effective(ctx).await.allows(&Capability::Render), "and not allowed either");
+
+    // The rc lifecycle may repeat a grant, but cannot switch on an optional
+    // entry or reach past the ceiling.
+    let rc = privileged(ctx);
+    assert!(rig.run(&["binding", "allow", "listen", &ctx.to_hex()], &rc).await.is_ok());
+    let r = rig.run(&["binding", "allow", "render", &ctx.to_hex()], &rc).await;
+    assert!(matches!(r, KjResult::Err(_)), "rc switched on an optional entry: {r:?}");
+    assert!(r.message().contains("rc/kohai-tester/authority.toml"), "{}", r.message());
+    for above in ["house", "system"] {
+        let r = rig.run(&["binding", "allow", above, &ctx.to_hex()], &rc).await;
+        assert!(matches!(r, KjResult::Err(_)), "{above} is above the ceiling: {r:?}");
+        assert!(r.message().contains("authority.toml"), "{above}: {}", r.message());
+    }
+
+    let root = live_root(&rig.d, ctx);
+    let r = rig.run(&["binding", "allow", "render", &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "a live root turns on optional render: {}", r.message());
+    assert!(rig.effective(ctx).await.allows(&Capability::Render), "render is on for this context");
+    assert_eq!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap(), vec![Capability::Render]);
+    let r = rig.run(&["binding", "allow", "house", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "above the ceiling, even for a person: {r:?}");
+    assert!(!rig.effective(ctx).await.allows(&Capability::House));
+
+    assert!(rig.run(&["binding", "revoke", "render"], &privileged(ctx)).await.is_ok());
+    assert!(!rig.effective(ctx).await.allows(&Capability::Render), "revoking render turns it off");
+    assert!(rig.effective(ctx).await.allows(&Capability::Listen), "and leaves listen alone");
+    assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty(), "the activation is gone");
+}
+
+/// No shipped/default loadout grants the music authorities: an unconverted
+/// context and a converted context whose file omits them hold neither.
+/// Falsified by a default grant slipping into the rc scripts or the client
+/// `*` table.
+#[test]
+fn music_authorities_are_not_granted_by_default() {
+    crate::on_rc_thread(music_authorities_are_not_granted_by_default_body);
+}
+
+async fn music_authorities_are_not_granted_by_default_body() {
+    let plain = Rig::new(None).await;
+    let plain_ctx = plain.create("plain").await;
+    let b = plain.effective(plain_ctx).await;
+    assert!(!b.allows(&Capability::Listen) && !b.allows(&Capability::Render), "no default music grants: {:?}", b.capabilities());
+
+    let converted = Rig::new(Some(FILE)).await;
+    let ctx = converted.create("converted").await;
+    let b = converted.effective(ctx).await;
+    assert!(!b.allows(&Capability::Listen) && !b.allows(&Capability::Render), "the file omits them: {:?}", b.capabilities());
+}
+
+/// The first word of every unindented line inside the fences of the
+/// `## Commands` section.
+fn help_verbs(help: &str) -> Vec<String> {
+    let mut in_commands = false;
+    let mut in_fence = false;
+    let mut out = Vec::new();
+    for line in help.lines() {
+        if line.starts_with("## ") {
+            in_commands = line.trim_end() == "## Commands";
+        } else if in_commands && line.starts_with("```") {
+            in_fence = !in_fence;
+        } else if in_commands && in_fence && !line.starts_with([' ', '\t']) && !line.is_empty() {
+            out.push(line.split_whitespace().next().unwrap().to_string());
+        }
+    }
+    out
+}
+
+/// The music authorities a converted context holds determine what `kj help`
+/// discovers: `listen` exposes `kj audio` and `kj midi`; `render` exposes
+/// `kj audio` only; neither exposes `play`, `transport`, or `binding`.
+/// Falsified by help filtered from the wrong binding or from no binding at
+/// all.
+#[test]
+fn music_authorities_from_the_file_are_discovered_in_kj_help() {
+    crate::on_rc_thread(music_authorities_from_the_file_are_discovered_in_kj_help_body);
+}
+
+async fn music_authorities_from_the_file_are_discovered_in_kj_help_body() {
+    let rig = Rig::new(Some(FILE_MUSIC)).await;
+    let listener = rig.create("listener").await;
+    let renderer = rig.create("renderer").await;
+    let root = live_root(&rig.d, renderer);
+    assert!(rig.run(&["binding", "allow", "render", &renderer.to_hex()], &root).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "listen"], &privileged(renderer)).await.is_ok());
+
+    for (label, ctx, midi) in [("listener", listener, true), ("renderer", renderer, false)] {
+        let caller = performer_caller(&rig.d, ctx);
+        let help = rig.d.dispatch(&[s("help")], &caller).await;
+        let listed = help_verbs(help.message());
+        assert!(!listed.is_empty(), "{label}: no verbs parsed from help:\n{}", help.message());
+        for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", false), ("binding", false)] {
+            assert_eq!(listed.iter().any(|v| v == verb), visible, "{label}: {verb} in {listed:?}");
+        }
+    }
+}
+
+/// Register only `builtin.shell` on the rig's broker, the way the live
+/// kernel wires shell tools but without replacing the rig's authority root.
+async fn register_test_shell(rig: &Rig) {
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.set_kernel(rig.d.kernel()).await;
+    broker.set_kj_dispatcher(&rig.d).await;
+    broker
+        .register_silently(
+            Arc::new(crate::mcp::servers::ShellServer::new(Arc::downgrade(&broker))),
+            crate::mcp::InstancePolicy::for_shell(rig.d.kernel()),
+        )
+        .await
+        .expect("register builtin.shell");
+}
+
+/// Run a `kj` command through the real `builtin.shell` broker path on the
+/// mocked rig. Returns `(is_error, combined stdout+stderr)` from the shell
+/// envelope.
+async fn run_shell_kj(rig: &Rig, ctx: ContextId, actor: PrincipalId, command: &str) -> (bool, String) {
+    let broker = rig.d.kernel().broker().clone();
+    let call = crate::mcp::CallContext::new(
+        actor,
+        ctx,
+        kaijutsu_types::SessionId::new(),
+        rig.d.kernel_id(),
+    )
+    .with_actor(actor, Some(actor));
+    let params = crate::mcp::KernelCallParams {
+        instance: InstanceId::new("builtin.shell"),
+        tool: "shell".into(),
+        arguments: serde_json::json!({ "command": command, "run_in_background": false }),
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        broker.call_tool(params, &call, tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .expect("the shell call finishes")
+    .expect("the broker admits the shell call");
+    let body = result.structured.as_ref().expect("a shell call returns an envelope");
+    let stdout = body["stdout"].as_str().unwrap_or_default();
+    let stderr = body["stderr"].as_str().unwrap_or_default();
+    (result.is_error, format!("{stdout}{stderr}"))
+}
+
+/// The music authorities gate `kj` commands run through the actual
+/// `broker.call_tool` `builtin.shell` path on a mocked isolated rig, with
+/// host execution off: `listen` lists `audio`+`midi`, `render` lists `audio`
+/// only, a context with no music grant lists neither, and a revoked context
+/// lists neither. Sibling house verbs (`play`, `transport`, `binding`) stay
+/// refused in every row. Falsified by shell help filtered from the wrong
+/// binding, a sibling leaking in, a grant that does not open its verb, or a
+/// revocation the shell path does not observe.
+#[test]
+fn music_broker_shell_matrix_allow_deny() {
+    crate::on_rc_thread(music_broker_shell_matrix_allow_deny_body);
+}
+
+async fn music_broker_shell_matrix_allow_deny_body() {
+    let rig = Rig::new(Some(FILE_MUSIC)).await;
+    register_test_shell(&rig).await;
+
+    let listener = rig.create("broker-listener").await;
+    let renderer = rig.create("broker-renderer").await;
+    let root = live_root(&rig.d, renderer);
+    assert!(rig.run(&["binding", "allow", "render", &renderer.to_hex()], &root).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "listen"], &privileged(renderer)).await.is_ok());
+
+    let revoked = rig.create("broker-revoked").await;
+    let revoked_root = live_root(&rig.d, revoked);
+    assert!(rig.run(&["binding", "allow", "render", &revoked.to_hex()], &revoked_root).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "listen"], &privileged(revoked)).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "render"], &privileged(revoked)).await.is_ok());
+    assert_eq!(
+        rig.d.kernel_db().lock().binding_revocations(revoked).unwrap(),
+        vec![Capability::Listen, Capability::Render],
+        "both music caps were revoked"
+    );
+
+    // A context with only the shell facade: no music authority at all.
+    let plain_principal = PrincipalId::new();
+    {
+        let db = rig.d.kernel_db().lock();
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("kohai".into()),
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            principal_id: plain_principal,
+            name: "music-plain".into(),
+            created_at: 0,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            root: false,
+        })
+        .unwrap();
+    }
+    let plain = register_context(&rig.d, Some("broker-none"), None, plain_principal);
+    rig.d.kernel_db().lock().update_performer(plain, Some(plain_principal)).unwrap();
+    rig.d.kernel_db().lock().set_context_senpai(plain, Some(listener)).unwrap();
+    let mut plain_binding = ContextToolBinding::new();
+    plain_binding.grant(Capability::Facade("shell".into()));
+    rig.d.kernel().broker().set_binding(plain, plain_binding).await.unwrap();
+
+    for ctx in [listener, renderer, revoked, plain] {
+        let _ = rig.d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None);
+    }
+
+    let presence_before = rig.d.kernel().midi_presence().snapshot();
+    let blocks_before: Vec<usize> = [listener, renderer, revoked, plain]
+        .into_iter()
+        .map(|ctx| rig.blocks(ctx))
+        .collect();
+    let cas_before = count_cas_objects(&rig);
+    let mut cues = rig.d.kernel().block_flows().subscribe("block.render_cue");
+
+    for (label, ctx, actor, audio, midi) in [
+        ("listen", listener, rig.performer, true, true),
+        ("render", renderer, rig.performer, true, false),
+        ("no grant", plain, plain_principal, false, false),
+        ("revoked", revoked, rig.performer, false, false),
+    ] {
+        let (is_error, out) = run_shell_kj(&rig, ctx, actor, "kj --help").await;
+        assert!(!is_error, "{label}: `kj --help` through shell failed: {out}");
+        let listed = help_verbs(&out);
+        assert!(!listed.is_empty(), "{label}: no verbs parsed from shell help:\n{out}");
+        assert_eq!(listed.iter().any(|v| v == "audio"), audio, "{label}: audio in {listed:?}");
+        assert_eq!(listed.iter().any(|v| v == "midi"), midi, "{label}: midi in {listed:?}");
+        for sibling in ["play", "transport", "binding"] {
+            assert!(
+                !listed.iter().any(|v| v == sibling),
+                "{label}: sibling {sibling} leaked into shell help: {listed:?}"
+            );
+        }
+        for (verb, allowed) in [
+            ("audio", audio),
+            ("midi", midi),
+            ("play", false),
+            ("transport", false),
+            ("binding", false),
+        ] {
+            let (is_error, out) = run_shell_kj(&rig, ctx, actor, &format!("kj {verb} --help")).await;
+            if allowed {
+                assert!(
+                    !is_error && out.contains("Usage:"),
+                    "{label}: `kj {verb} --help` should be admitted: error={is_error} {out}"
+                );
+            } else {
+                assert!(is_error, "{label}: `kj {verb} --help` should be refused: {out}");
+                assert!(
+                    out.contains("not part of this context's work"),
+                    "{label}: `kj {verb} --help` refused for the wrong reason: {out}"
+                );
+            }
+        }
+    }
+
+    // Leaf (non-help) dispatch through the same shell path. The isolated test
+    // kernel's gate allows uncovered statements so the capabilities decide;
+    // host execution remains off and no file/device is touched.
+    {
+        use crate::vfs::VfsOps;
+        rig.d.kernel().vfs().write_all(
+            std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nuncovered = \"allow\"\n",
+        )
+        .await
+        .expect("write isolated test gate");
+    }
+
+    // listen: `kj midi list` is the passive inventory and succeeds.
+    let (is_error, out) = run_shell_kj(&rig, listener, rig.performer, "kj midi list").await;
+    assert!(!is_error, "listen: `kj midi list` should succeed: {out}");
+    assert!(out.contains("(no devices reported)"), "listen: midi list ran the inventory: {out}");
+
+    // render: an invalid hash reaches the render validator, not a capability refusal.
+    let (is_error, out) = run_shell_kj(&rig, renderer, rig.performer, "kj audio render not-a-hash").await;
+    assert!(is_error, "render: invalid hash is refused: {out}");
+    assert!(out.contains("invalid hash"), "render: invalid hash reaches the validator: {out}");
+    assert!(!out.contains("lacks the 'render' capability"), "render: capability admitted: {out}");
+
+    // listener render is a missing-grant refusal before validation.
+    let (is_error, out) = run_shell_kj(&rig, listener, rig.performer, "kj audio render not-a-hash").await;
+    assert!(is_error, "listener render should be refused: {out}");
+    assert!(out.contains("lacks the 'render' capability"), "listener render names the missing grant: {out}");
+    assert!(!out.contains("invalid hash"), "listener render denied before the validator: {out}");
+
+    // Sibling house-only verbs are refused before touching a file or device.
+    let (is_error, out) = run_shell_kj(&rig, listener, rig.performer, "kj audio beats /nonexistent/track.wav").await;
+    assert!(is_error, "listener audio beats should be refused: {out}");
+    assert!(out.contains("lacks the 'house' capability"), "audio beats names the missing house grant: {out}");
+    assert!(!out.contains("no such file"), "audio beats denied before reading its path: {out}");
+    let (is_error, out) = run_shell_kj(&rig, listener, rig.performer, "kj midi panic mock").await;
+    assert!(is_error, "listener midi panic should be refused: {out}");
+    assert!(out.contains("lacks the 'house' capability"), "midi panic names the missing house grant: {out}");
+
+    // renderer: midi is an ungranted sibling; beats is house-only.
+    let (is_error, out) = run_shell_kj(&rig, renderer, rig.performer, "kj midi list").await;
+    assert!(is_error, "renderer midi list should be refused: {out}");
+    assert!(out.contains("not part of this context's work"), "renderer midi list is a sibling refusal: {out}");
+    let (is_error, out) = run_shell_kj(&rig, renderer, rig.performer, "kj audio beats /nonexistent/track.wav").await;
+    assert!(is_error, "renderer audio beats should be refused: {out}");
+    assert!(out.contains("lacks the 'house' capability"), "renderer beats names the missing house grant: {out}");
+    assert!(!out.contains("no such file"), "renderer beats denied before reading its path: {out}");
+
+    // No grant and revoked: every music leaf is refused at the top-level filter.
+    for (label, ctx, actor) in [("no grant", plain, plain_principal), ("revoked", revoked, rig.performer)] {
+        for command in [
+            "kj midi list",
+            "kj audio render not-a-hash",
+            "kj audio beats /nonexistent/track.wav",
+            "kj midi panic mock",
+        ] {
+            let (is_error, out) = run_shell_kj(&rig, ctx, actor, command).await;
+            assert!(is_error, "{label}: `{command}` should be refused: {out}");
+            assert!(
+                out.contains("not part of this context's work"),
+                "{label}: `{command}` refused for the wrong reason: {out}"
+            );
+        }
+    }
+
+    // No side effects: no cue, no presence change, no blocks, no CAS blobs.
+    assert!(cues.try_recv().is_none(), "music shell commands published a RenderCue");
+    assert_eq!(rig.d.kernel().midi_presence().snapshot(), presence_before, "midi presence changed");
+    for (ctx, before) in [listener, renderer, revoked, plain].into_iter().zip(blocks_before) {
+        assert_eq!(rig.blocks(ctx), before, "music shell commands wrote a block to {ctx:?}");
+    }
+    assert_eq!(count_cas_objects(&rig), cas_before, "music shell commands wrote a CAS object");
+}
+
+/// Files under a rig's CAS objects directory, for side-effect checks.
+fn count_cas_objects(rig: &Rig) -> usize {
+    fn count(path: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() { count(&path) } else { 1 }
+            })
+            .sum()
+    }
+    count(&rig.d.kernel().cas().config().objects_dir())
+}

@@ -123,7 +123,7 @@ impl KjDispatcher {
 
     /// Decide and record one read by the caller's performer before anything
     /// is read (`docs/operating.md`, "Stored objects").
-    fn admit_cas_read(&self, caller: &KjCaller, hash: Option<&str>, route: CasReadRoute) -> Result<(), crate::kernel_db::CasReadStop> {
+    pub(super) fn admit_cas_read(&self, caller: &KjCaller, hash: Option<&str>, route: CasReadRoute) -> Result<(), crate::kernel_db::CasReadStop> {
         let read = CasRead {
             requester: caller.inv.principal_id,
             performer: caller.inv.actor_id,

@@ -21,9 +21,10 @@
 //!   • `*`                         — every instance (explicit permissive)
 //!   • `facade:*`                  — every facade surface
 //!   • `admin`                     — binding-admin (write any context's loadout)
-//!   • `drive`/`fork`/`drift`/`transport`/`cc`/`operator`/`editor` — kj verb
-//!     authorities (escalation-relevant kj subcommands; explicit, NOT implied
-//!     by `*`) — `editor` gates a write through `kj vi` (docs/vi.md)
+//!   • `drive`/`fork`/`drift`/`transport`/`cc`/`listen`/`render`/`operator`/`editor`
+//!     — kj verb authorities (escalation-relevant kj subcommands; explicit,
+//!     NOT implied by `*`) — `editor` gates a write through `kj vi`
+//!     (docs/vi.md), `listen`/`render` gate music observation/rendering
 //!
 //! Semantics: **deny-by-default** — a context with no binding grants nothing.
 //! The rc `create`/`fork` lifecycle assigns the initial loadout (broad roles
@@ -72,9 +73,9 @@ enum BindingCommand {
     #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
-        /// facade:* | admin | drive | fork | drift | transport | cc | senpai |
-        /// operator | config-write | exec | editor | system | house |
-        /// context-servers
+        /// facade:* | admin | drive | fork | drift | transport | cc | listen |
+        /// render | senpai | operator | config-write | exec | editor | system |
+        /// house | context-servers
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
@@ -780,6 +781,8 @@ pub(crate) fn cap_label(cap: &Capability) -> String {
         | Capability::Drift
         | Capability::Transport
         | Capability::Cc
+        | Capability::Listen
+        | Capability::Render
         | Capability::Operator
         | Capability::ConfigWrite
         | Capability::System
@@ -1047,6 +1050,10 @@ mod tests {
         assert_eq!(parse_capability("transport").unwrap(), Capability::Transport);
         assert_eq!(parse_capability("cc").unwrap(), Capability::Cc);
         assert_eq!(cap_label(&Capability::Cc), "cc");
+        assert_eq!(parse_capability("listen").unwrap(), Capability::Listen);
+        assert_eq!(parse_capability("render").unwrap(), Capability::Render);
+        assert_eq!(cap_label(&Capability::Listen), "listen");
+        assert_eq!(cap_label(&Capability::Render), "render");
         assert_eq!(parse_capability("operator").unwrap(), Capability::Operator);
         assert_eq!(parse_capability("editor").unwrap(), Capability::Editor);
         assert_eq!(parse_capability("context-servers").unwrap(), Capability::ContextServers);
@@ -1054,5 +1061,47 @@ mod tests {
         assert!(parse_capability("").is_err());
         assert!(parse_capability("builtin.file:").is_err());
         assert!(parse_capability("facade:").is_err());
+    }
+
+    /// The music authorities are discoverable in `kj binding allow --help`.
+    /// Falsified by a new token that the clap help text never names.
+    #[test]
+    fn music_authorities_appear_in_binding_help() {
+        use clap::CommandFactory;
+        let mut cmd = BindingArgs::command();
+        let allow = cmd.find_subcommand_mut("allow").expect("allow subcommand");
+        let help = allow.render_help().to_string();
+        for token in ["listen", "render"] {
+            assert!(help.split_whitespace().any(|word| word == token), "binding allow help lacks {token}:\n{help}");
+        }
+    }
+
+    /// `kj binding allow`, `show`, and `revoke` round-trip the music
+    /// authorities, and neither implies the other.
+    #[tokio::test]
+    async fn music_authorities_round_trip_through_binding_commands() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("music-bind"), None, PrincipalId::system());
+        d.kernel().broker().clear_binding(&ctx).await.unwrap();
+        let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
+
+        for token in ["listen", "render"] {
+            let r = d.dispatch(&argv(&["binding", "allow", token]), &caller).await;
+            assert!(!matches!(r, KjResult::Err(_)), "allow {token} failed: {r:?}");
+        }
+        let b = d.kernel().broker().binding(&ctx).await.expect("bound");
+        assert!(b.allows(&Capability::Listen) && b.allows(&Capability::Render));
+
+        let show = d.dispatch(&argv(&["binding", "show"]), &caller).await;
+        let KjResult::Ok { data: Some(data), message, .. } = &show else { panic!("expected show data: {show:?}") };
+        let authorities: Vec<&str> = data["authorities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(authorities.contains(&"listen") && authorities.contains(&"render"), "{authorities:?}");
+        assert!(message.contains("listen") && message.contains("render"), "{message}");
+
+        let r = d.dispatch(&argv(&["binding", "revoke", "listen"]), &caller).await;
+        assert!(!matches!(r, KjResult::Err(_)), "revoke listen failed: {r:?}");
+        let b = d.kernel().broker().binding(&ctx).await.expect("still bound");
+        assert!(!b.allows(&Capability::Listen), "revoked listen is gone");
+        assert!(b.allows(&Capability::Render), "render is untouched");
     }
 }

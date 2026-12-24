@@ -2933,6 +2933,22 @@ mod house_verb_tests {
     }
 
     #[tokio::test]
+    async fn music_grants_expose_only_their_entry_points() {
+        let d = test_dispatcher().await;
+        for (label, grant, midi) in [("listener", Capability::Listen, true), ("renderer", Capability::Render, false)] {
+            let mut binding = ContextToolBinding::new();
+            binding.grant(grant);
+            let caller = caller_bound(&d, label, &binding);
+            let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
+            for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", false), ("binding", false)] {
+                assert_eq!(listed.iter().any(|v| v == verb), visible, "{label}: {verb}");
+                let result = d.dispatch(&[s(verb), s("--help")], &caller).await;
+                assert_eq!(!result.message().contains(REFUSAL), visible, "{label}: {verb}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn transport_grant_exposes_only_transport_without_house() {
         let d = test_dispatcher().await;
         let mut binding = ContextToolBinding::new();

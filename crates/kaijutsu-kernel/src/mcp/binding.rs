@@ -69,6 +69,8 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "drift",
     "transport",
     "cc",
+    "listen",
+    "render",
     "operator",
     "config-write",
     "exec",
@@ -182,6 +184,14 @@ pub enum Capability {
     Transport,
     /// Expose `kj cc` without `house`. Sends still go through the ledger.
     Cc,
+    /// Music-input authority: observe the instrument's sound through
+    /// `kj audio` and `kj midi` (devices, notes, listening) without rendering
+    /// or playing. Explicit, not implied by `*` or by `render`.
+    Listen,
+    /// Music-render authority: `kj audio render` — render notation, MIDI, or a
+    /// track's phrases into a WAV clip in the CAS. Explicit, not implied by
+    /// `*` or by `listen`.
+    Render,
     /// Context/workspace/preset/doc/cas lifecycle (create/set/archive/remove…)
     /// and `kj attach`. Operator authority over the durable structure, kept
     /// distinct from `Admin` (which is narrowly loadout-write).
@@ -329,6 +339,8 @@ impl Capability {
             Capability::Drift => "drift",
             Capability::Transport => "transport",
             Capability::Cc => "cc",
+            Capability::Listen => "listen",
+            Capability::Render => "render",
             Capability::Operator => "operator",
             Capability::ConfigWrite => "config-write",
             Capability::Exec => "exec",
@@ -350,6 +362,8 @@ impl Capability {
             "drift" => Capability::Drift,
             "transport" => Capability::Transport,
             "cc" => Capability::Cc,
+            "listen" => Capability::Listen,
+            "render" => Capability::Render,
             "operator" => Capability::Operator,
             "config-write" => Capability::ConfigWrite,
             "exec" => Capability::Exec,
@@ -617,6 +631,8 @@ impl ContextToolBinding {
             | Capability::Drift
             | Capability::Transport
             | Capability::Cc
+            | Capability::Listen
+            | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -663,6 +679,8 @@ impl ContextToolBinding {
             | Capability::Drift
             | Capability::Transport
             | Capability::Cc
+            | Capability::Listen
+            | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -740,6 +758,8 @@ impl ContextToolBinding {
             | Capability::Drift
             | Capability::Transport
             | Capability::Cc
+            | Capability::Listen
+            | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -1066,6 +1086,8 @@ mod tests {
             Capability::Drift,
             Capability::Transport,
             Capability::Cc,
+            Capability::Listen,
+            Capability::Render,
             Capability::Operator,
             Capability::ConfigWrite,
             Capability::Exec,
@@ -1091,6 +1113,8 @@ mod tests {
             Capability::Drift,
             Capability::Transport,
             Capability::Cc,
+            Capability::Listen,
+            Capability::Render,
             Capability::Operator,
             Capability::ConfigWrite,
             Capability::Exec,
@@ -1116,6 +1140,33 @@ mod tests {
             assert!(!b.allows(&cap), "{cap:?} survived revoke");
             assert!(b.is_empty(), "binding not empty after revoking sole authority");
         }
+    }
+
+    /// Listen and Render are separate music authorities: each grants only
+    /// itself, and a ceiling that lacks one cuts it even when stored.
+    #[test]
+    fn music_authorities_are_independent_and_bounded_by_the_ceiling() {
+        let mut listen = ContextToolBinding::new();
+        listen.grant(Capability::Listen);
+        assert!(listen.allows(&Capability::Listen));
+        assert!(!listen.allows(&Capability::Render), "listen does not imply render");
+        let mut render = ContextToolBinding::new();
+        render.grant(Capability::Render);
+        assert!(render.allows(&Capability::Render));
+        assert!(!render.allows(&Capability::Listen), "render does not imply listen");
+
+        let mut stored = ContextToolBinding::new();
+        stored.grant(Capability::Listen);
+        stored.grant(Capability::Render);
+        let mut ceiling = ContextToolBinding::new();
+        ceiling.grant(Capability::Listen);
+        let bounded = stored.clone().with_ceiling(ceiling);
+        assert!(bounded.allows(&Capability::Listen), "under the ceiling");
+        assert!(!bounded.allows(&Capability::Render), "above the ceiling");
+        assert_eq!(bounded.cut_by_ceiling(), vec![Capability::Render]);
+        let revoked = stored.clone().with_revocations(vec![Capability::Listen]);
+        assert!(!revoked.allows(&Capability::Listen), "a revocation denies listen");
+        assert!(revoked.allows(&Capability::Render), "and leaves render");
     }
 
     fn scoped(ctx: ContextId, name: &str) -> InstanceId {

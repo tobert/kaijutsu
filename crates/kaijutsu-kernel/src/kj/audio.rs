@@ -25,6 +25,8 @@ use kaijutsu_types::{BlockSnapshot, ContentType};
 
 use super::effect::{Classify, Effect};
 use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use crate::kernel_db::CasReadRoute;
+use crate::mcp::Capability;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -646,15 +648,135 @@ fn load_soundfont_synth(path: &Path) -> Result<Box<dyn MidiSynth>, String> {
     Ok(Box::new(SoundFontSynth { font: std::sync::Arc::new(font) }))
 }
 
+/// What a caller may reach inside `kj audio`. `full` is a house seat (or the
+/// privileged rc shell, or a live root character): every verb, including a
+/// caller-named SoundFont path. `listen` covers devices and notes; `render`
+/// covers render only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioScope {
+    full: bool,
+    listen: bool,
+    render: bool,
+}
+
+impl AudioScope {
+    fn allows(self, cap: &Capability) -> bool {
+        match cap {
+            Capability::House => self.full,
+            Capability::Listen => self.full || self.listen,
+            Capability::Render => self.full || self.render,
+            _ => false,
+        }
+    }
+}
+
+/// Keep only the `Commands:` entries named in `keep` from clap's help text.
+/// Entries are two-space indented; wrapped description lines are indented
+/// further and follow their entry.
+fn filter_audio_help(help: &str, keep: &[&str]) -> String {
+    let mut out = String::with_capacity(help.len());
+    let mut in_commands = false;
+    let mut dropping = false;
+    for line in help.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.trim_end() == "Commands:" {
+            in_commands = true;
+            dropping = false;
+            out.push_str(line);
+            continue;
+        }
+        if in_commands {
+            if !trimmed.is_empty() && indent == 0 {
+                in_commands = false;
+                dropping = false;
+                out.push_str(line);
+                continue;
+            }
+            if trimmed.is_empty() {
+                dropping = false;
+                out.push_str(line);
+                continue;
+            }
+            if indent == 2 {
+                let word = trimmed.split_whitespace().next().unwrap_or("");
+                dropping = !keep.contains(&word);
+            }
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    // A trailing fence of blank lines is harmless; clap keeps a blank line
+    // before the next heading, so the text reads the same with fewer entries.
+    out
+}
+
 impl KjDispatcher {
+    fn audio_scope(&self, caller: &KjCaller) -> AudioScope {
+        let full = AudioScope { full: true, listen: true, render: true };
+        let none = AudioScope { full: false, listen: false, render: false };
+        if caller.privileged {
+            return full;
+        }
+        match self.verb_restrictions(caller) {
+            // `verb_restrictions` answers `None` for privileged callers, bare
+            // shells (no joined context), and live root characters — the same
+            // callers the top-level filter leaves unrestricted. A restricted
+            // context gets only the grants its own binding holds; naming a
+            // context the caller neither performs nor owns reads as the
+            // default empty binding and is denied by `require_cap`.
+            Ok(None) => full,
+            Ok(Some(binding)) => AudioScope {
+                full: binding.allows(&Capability::House),
+                listen: binding.allows(&Capability::Listen),
+                render: binding.allows(&Capability::Render),
+            },
+            Err(_) => none,
+        }
+    }
+
+    /// Gate one parsed audio verb on its capability, preserving `house` as the
+    /// existing broad seat. Deny-by-default: an unreadable loadout refuses
+    /// through `require_cap`.
+    fn require_audio_cap(&self, caller: &KjCaller, cap: Capability, verb: &str) -> Result<(), KjResult> {
+        if self.audio_scope(caller).allows(&cap) {
+            return Ok(());
+        }
+        self.require_cap(caller, cap, verb)
+    }
+
+    fn audio_help_result(&self, caller: &KjCaller, raw: String) -> KjResult {
+        let scope = self.audio_scope(caller);
+        if scope.full {
+            return KjResult::ok_ephemeral(raw, ContentType::Plain);
+        }
+        let keep: &[&str] = match (scope.listen, scope.render) {
+            (true, true) => &["devices", "notes", "render"],
+            (true, false) => &["devices", "notes"],
+            (false, true) => &["render"],
+            (false, false) => &[],
+        };
+        KjResult::ok_ephemeral(filter_audio_help(&raw, keep), ContentType::Plain)
+    }
+
     /// Sources named by CAS hash: each is ABC text or MIDI, recorded as such.
-    fn render_hash_parts(&self, sources: &[String]) -> Result<Vec<RenderPart>, String> {
+    fn render_hash_parts(&self, sources: &[String], caller: &KjCaller) -> Result<Vec<RenderPart>, String> {
         let cas = self.kernel().cas();
         let mut parts = Vec::new();
         for source in sources {
             let hash = source
                 .parse::<kaijutsu_cas::ContentHash>()
                 .map_err(|e| format!("kj audio render: invalid hash {source}: {e}"))?;
+            let hash_text = hash.to_string();
+            // Every CAS read, allowed or refused, is decided and recorded
+            // before anything is inspected or returned — even for a privileged
+            // rc render. A read whose record cannot be written fails closed.
+            if let Err(stop) = self.admit_cas_read(caller, Some(&hash_text), CasReadRoute::KjAudioRender) {
+                return Err(format!("kj audio render: {source}: {stop}"));
+            }
             let reference = cas
                 .inspect(&hash)
                 .map_err(|e| format!("kj audio render: CAS error for {source}: {e}"))?
@@ -684,8 +806,15 @@ impl KjDispatcher {
     }
 
     /// The bytes `hash` names when the CAS records them as MIDI, else `None`.
-    fn cas_midi(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
+    fn cas_midi(&self, hash: &str, caller: &KjCaller) -> Result<Option<Vec<u8>>, String> {
         let Ok(hash) = hash.parse::<kaijutsu_cas::ContentHash>() else { return Ok(None) };
+        let hash_text = hash.to_string();
+        // The artifact lookup is a CAS read: admit it before inspecting the
+        // object's recorded type, so `reads_cas` and the log cover track
+        // renders too.
+        if let Err(stop) = self.admit_cas_read(caller, Some(&hash_text), CasReadRoute::KjAudioRender) {
+            return Err(format!("kj audio render: reading MIDI artifact {hash}: {stop}"));
+        }
         let cas = self.kernel().cas();
         let recorded = cas.inspect(&hash).map_err(|e| format!("kj audio render: CAS error for {hash}: {e}"))?;
         if recorded.is_none_or(|r| r.mime_type != MIDI_MIME) {
@@ -700,6 +829,7 @@ impl KjDispatcher {
         track: &str,
         phrases: u64,
         rate: u32,
+        caller: &KjCaller,
     ) -> Result<(Vec<RenderPart>, Vec<String>), String> {
         let Some(reply) = self.kernel().request_track_snapshot() else {
             return Err(format!(
@@ -730,6 +860,30 @@ impl KjDispatcher {
                 "kj audio render: unknown track '{track}' (live tracks: {live_list})"
             ));
         };
+        {
+            let db = self.kernel_db().lock();
+            // A private context's score reads as no track at all to anyone but
+            // the assist turn; and even the assist turn may not publish audio
+            // derived from it, because the WAV lands in the shared CAS and any
+            // character could read it. Check before reading a block or storing.
+            if super::refs::gate_block_context(&db, caller, snapshot.score_context).is_err() {
+                return Err(format!("kj audio render: unknown track '{track}'"));
+            }
+            match db.console_private_owner(snapshot.score_context) {
+                Ok(Some(_)) => {
+                    return Err(format!(
+                        "kj audio render: track '{track}' belongs to a private context; its rendered clip \
+                         would be readable by other contexts in the shared CAS, so it is refused"
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "kj audio render: checking the privacy of track '{track}': {e}"
+                    ));
+                }
+            }
+        }
         let blocks = self
             .block_store()
             .block_snapshots(snapshot.score_context)
@@ -742,13 +896,23 @@ impl KjDispatcher {
             snapshot.period,
             phrases,
             rate,
-            &|hash| self.cas_midi(hash),
+            &|hash| self.cas_midi(hash, caller),
         )
     }
 
     /// Render sources or a track window to a WAV clip in the CAS. `loader`
     /// builds the synthesizer from the SoundFont path.
-    pub(crate) async fn audio_render(&self, req: RenderRequest, loader: SynthLoader) -> KjResult {
+    pub(crate) async fn audio_render(&self, req: RenderRequest, caller: &KjCaller, loader: SynthLoader) -> KjResult {
+        if let Err(denied) = self.require_audio_cap(caller, Capability::Render, "audio render") {
+            return denied;
+        }
+        if req.soundfont.is_some() && !self.audio_scope(caller).full {
+            return KjResult::Err(
+                "kj audio render: --soundfont names a host path; only a caller with the 'house' \
+                 capability may choose a SoundFont (the default SoundFont is used otherwise)"
+                    .to_string(),
+            );
+        }
         if !RENDER_RATES.contains(&req.rate) {
             return KjResult::Err(format!(
                 "kj audio render: --rate {} is outside {}..={} Hz",
@@ -758,8 +922,8 @@ impl KjDispatcher {
             ));
         }
         let resolved = match &req.track {
-            Some(track) => self.render_track_parts(track, req.phrases, req.rate).await,
-            None => self.render_hash_parts(&req.sources).map(|parts| (parts, req.sources.clone())),
+            Some(track) => self.render_track_parts(track, req.phrases, req.rate, caller).await,
+            None => self.render_hash_parts(&req.sources, caller).map(|parts| (parts, req.sources.clone())),
         };
         let (parts, sources) = match resolved {
             Ok(r) => r,
@@ -822,7 +986,11 @@ impl KjDispatcher {
 impl KjDispatcher {
     pub(crate) async fn dispatch_audio(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
-            return clap_help_for::<AudioArgs>();
+            let help = match clap_help_for::<AudioArgs>() {
+                KjResult::Ok { message, .. } => message,
+                other => return other,
+            };
+            return self.audio_help_result(caller, help);
         }
         let parsed = match super::try_parse_cached::<AudioArgs, _, _>(argv) {
             Ok(p) => p,
@@ -832,11 +1000,41 @@ impl KjDispatcher {
                     clap::error::ErrorKind::DisplayHelp
                         | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                 ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
+                    return self.audio_help_result(caller, e.to_string());
                 }
                 return KjResult::Err(format!("kj audio: {e}"));
             }
         };
+
+        // Every parsed verb is gated before it reads a node, a file or the
+        // CAS. `house` keeps the broad access it had; `listen` opens devices
+        // and notes only; `render` opens render only.
+        let (cap, verb) = match &parsed.command {
+            AudioCommand::Devices { .. } => (Capability::Listen, "audio devices"),
+            AudioCommand::Notes { .. } => (Capability::Listen, "audio notes"),
+            AudioCommand::Render { .. } => (Capability::Render, "audio render"),
+            AudioCommand::Beats { .. } => (Capability::House, "audio beats"),
+            AudioCommand::Keep { .. } => (Capability::House, "audio keep"),
+            AudioCommand::Snapshot { .. } => (Capability::House, "audio snapshot"),
+            AudioCommand::KeepStatus { .. } => (Capability::House, "audio keep-status"),
+            AudioCommand::KeepRetry { .. } => (Capability::House, "audio keep-retry"),
+            AudioCommand::KeepCancel { .. } => (Capability::House, "audio keep-cancel"),
+        };
+        if let Err(denied) = self.require_audio_cap(caller, cap, verb) {
+            return denied;
+        }
+        // A caller-named SoundFont is a host path; only the existing house
+        // seat (or privileged rc) may name one. A narrow `render` seat uses
+        // the kernel's default SoundFont.
+        if let AudioCommand::Render { soundfont: Some(_), .. } = &parsed.command
+            && !self.audio_scope(caller).full
+        {
+            return KjResult::Err(
+                "kj audio render: --soundfont names a host path; only a caller with the 'house' \
+                 capability may choose a SoundFont (the default SoundFont is used otherwise)"
+                    .to_string(),
+            );
+        }
 
         // A caller-named host path is read without the VFS; the kernel's own
         // state and grant files are refused (`vfs::config_writes::refuse_host_read`).
@@ -864,7 +1062,7 @@ impl KjDispatcher {
             AudioCommand::Beats { path } => self.audio_beats(path).await,
             AudioCommand::Render { sources, track, phrases, soundfont, rate, tail_ms, max_seconds } => {
                 let request = RenderRequest { sources, track, phrases, soundfont, rate, tail_ms, max_seconds };
-                self.audio_render(request, Box::new(load_soundfont_synth)).await
+                self.audio_render(request, caller, Box::new(load_soundfont_synth)).await
             }
         }
     }
@@ -957,7 +1155,7 @@ mod tests {
     /// Falsified by dropping the `refuse_host_read` check in `dispatch_audio`.
     #[tokio::test]
     async fn audio_host_paths_refuse_the_kernel_state() {
-        use crate::kj::test_helpers::{test_caller, test_dispatcher};
+        use crate::kj::test_helpers::test_dispatcher;
         let d = test_dispatcher().await;
         let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
         let inside = data_dir.join("stolen.wav");
@@ -968,7 +1166,7 @@ mod tests {
             vec![s("beats"), path.clone()],
             vec![s("render"), s("0123456789abcdef0123456789abcdef"), s("--soundfont"), path.clone()],
         ] {
-            let result = d.dispatch_audio(&argv, &test_caller()).await;
+            let result = d.dispatch_audio(&argv, &crate::kj::test_helpers::test_caller()).await;
             assert!(!result.is_ok() && result.message().contains("kernel's own state"), "{argv:?}: {result:?}");
         }
     }
@@ -1409,7 +1607,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (loader, calls) = fake_loader();
 
-        let result = d.audio_render(request(&[&a, &b], dummy_soundfont(&dir)), loader).await;
+        let result = d.audio_render(request(&[&a, &b], dummy_soundfont(&dir)), &crate::kj::test_helpers::test_caller(), loader).await;
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(calls.lock().unwrap().len(), 2, "one synthesis per source");
@@ -1443,7 +1641,7 @@ mod tests {
         let mut req = request(&[&source], dummy_soundfont(&dir));
         req.max_seconds = Some(1);
         let (loader, _) = fake_loader();
-        let result = d.audio_render(req, loader).await;
+        let result = d.audio_render(req, &crate::kj::test_helpers::test_caller(), loader).await;
         let data = data_of(&result);
         assert_eq!(data["seconds"], 1.0);
         let hash = data["hash"].as_str().unwrap().parse().unwrap();
@@ -1466,18 +1664,18 @@ mod tests {
         let font = dummy_soundfont(&dir);
 
         let (loader, calls) = fake_loader();
-        let result = d.audio_render(request(&[&midi_hash], font.clone()), loader).await;
+        let result = d.audio_render(request(&[&midi_hash], font.clone()), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(*calls.lock().unwrap(), vec![midi], "MIDI reaches the synthesizer unchanged");
 
         let (loader, _) = fake_loader();
-        let refused = d.audio_render(request(&[&text_hash], font.clone()), loader).await;
+        let refused = d.audio_render(request(&[&text_hash], font.clone()), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!refused.is_ok());
         assert!(refused.message().contains(&text_hash), "{}", refused.message());
         assert!(refused.message().contains("text/plain"), "{}", refused.message());
 
         let (loader, _) = fake_loader();
-        let missing = d.audio_render(request(&[&gone.to_string()], font), loader).await;
+        let missing = d.audio_render(request(&[&gone.to_string()], font), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!missing.is_ok());
         assert!(missing.message().contains(&gone.to_string()), "{}", missing.message());
         assert!(missing.message().contains("not found"), "{}", missing.message());
@@ -1618,7 +1816,7 @@ mod tests {
 
         let (loader, _) = fake_loader();
         let missing = dir.path().join("absent.sf2").display().to_string();
-        let result = d.audio_render(request(&[&hash], missing.clone()), loader).await;
+        let result = d.audio_render(request(&[&hash], missing.clone()), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!result.is_ok());
         assert!(result.message().contains(&missing), "names the path: {}", result.message());
         assert!(result.message().contains("--soundfont"), "{}", result.message());
@@ -1627,7 +1825,7 @@ mod tests {
             let (loader, _) = fake_loader();
             let mut req = request(&[&hash], dummy_soundfont(&dir));
             req.rate = rate;
-            let result = d.audio_render(req, loader).await;
+            let result = d.audio_render(req, &crate::kj::test_helpers::test_caller(), loader).await;
             assert!(!result.is_ok(), "rate {rate}");
             assert!(result.message().contains("8000..=48000"), "{}", result.message());
         }
@@ -1635,13 +1833,13 @@ mod tests {
             let (loader, _) = fake_loader();
             let mut req = request(&[&hash], dummy_soundfont(&dir));
             req.rate = rate;
-            assert!(d.audio_render(req, loader).await.is_ok(), "rate {rate}");
+            assert!(d.audio_render(req, &crate::kj::test_helpers::test_caller(), loader).await.is_ok(), "rate {rate}");
         }
 
         let (loader, _) = fake_loader();
         let mut req = request(&[&hash], dummy_soundfont(&dir));
         req.tail_ms = 121_000;
-        let result = d.audio_render(req, loader).await;
+        let result = d.audio_render(req, &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!result.is_ok());
         assert!(result.message().contains("120 s cap"), "{}", result.message());
     }
@@ -1714,7 +1912,7 @@ mod tests {
         };
 
         let (loader, calls) = fake_loader();
-        let result = d.audio_render(track_request("bass", 2), loader).await;
+        let result = d.audio_render(track_request("bass", 2), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(data_of(&result)["sources"], serde_json::json!(["bass@16", "bass@32"]));
         assert_eq!(calls.lock().unwrap().len(), 2);
@@ -1724,18 +1922,18 @@ mod tests {
         let (loader, calls) = fake_loader();
         let mut limited = track_request("bass", 2);
         limited.max_seconds = Some(2);
-        let result = d.audio_render(limited, loader).await;
+        let result = d.audio_render(limited, &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(data_of(&result)["seconds"], 1.0);
         assert_eq!(calls.lock().unwrap().len(), 1, "later cells are not synthesized");
 
         let (loader, _) = fake_loader();
-        let unknown = d.audio_render(track_request("nope", 1), loader).await;
+        let unknown = d.audio_render(track_request("nope", 1), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!unknown.is_ok());
         assert!(unknown.message().contains("unknown track 'nope'"), "{}", unknown.message());
 
         let (loader, calls) = fake_loader();
-        let silent = d.audio_render(track_request("hush", 1), loader).await;
+        let silent = d.audio_render(track_request("hush", 1), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!silent.is_ok());
         assert_eq!(
             silent.message(),
@@ -1756,7 +1954,7 @@ mod tests {
             })
             .unwrap();
         let (loader, calls) = fake_loader();
-        let dormant = d.audio_render(track_request("dormant-keys", 1), loader).await;
+        let dormant = d.audio_render(track_request("dormant-keys", 1), &crate::kj::test_helpers::test_caller(), loader).await;
         assert!(!dormant.is_ok());
         assert!(dormant.message().contains("track 'dormant-keys' is dormant"), "{}", dormant.message());
         assert!(!dormant.message().contains("unknown track"), "{}", dormant.message());
@@ -1804,5 +2002,471 @@ mod tests {
         let (rate, channels, bits, samples) = decode_wav(&wav);
         assert_eq!((rate, channels, bits), (16000, 1, 16));
         assert_eq!(samples.len(), mix.len());
+    }
+
+    // ── music capabilities: parsed direct dispatch, CAS policy, privacy ─────
+
+    use crate::mcp::Capability;
+    use kaijutsu_types::{ContextId, PrincipalId, SessionId};
+
+    fn words(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn bound_audio_caller(
+        d: &crate::kj::KjDispatcher,
+        label: &str,
+        caps: &[Capability],
+    ) -> KjCaller {
+        let ctx = crate::kj::test_helpers::register_context(d, Some(label), None, PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        for cap in caps {
+            binding.grant(cap.clone());
+        }
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        crate::kj::test_helpers::performer_caller(d, ctx)
+    }
+
+    fn turn_off_cas_reads(d: &crate::kj::KjDispatcher, caller: &KjCaller) {
+        crate::kj::test_helpers::give_character(d, caller);
+        d.kernel_db().lock().set_character_reads_cas(caller.inv.actor_id, false).unwrap();
+    }
+
+    fn track_req(track: &str, soundfont: Option<String>) -> RenderRequest {
+        RenderRequest {
+            sources: vec![],
+            track: Some(track.to_string()),
+            phrases: 1,
+            soundfont,
+            rate: 16000,
+            tail_ms: 500,
+            max_seconds: None,
+        }
+    }
+
+    fn track_snapshot(track: &str, score: ContextId) -> crate::hyoushigi::TrackSnapshot {
+        use kaijutsu_types::TrackId;
+        crate::hyoushigi::TrackSnapshot {
+            id: TrackId::new(track).unwrap(),
+            score_context: score,
+            playing: true,
+            playhead: 48,
+            period: Duration::from_millis(500),
+            beats_per_phrase: 16,
+            beat_count: 48,
+            last_epoch_ns: 0,
+            clock_kind: "system".to_string(),
+            attached: vec![],
+        }
+    }
+
+    fn serve_track(d: &crate::kj::KjDispatcher, snapshots: Vec<crate::hyoushigi::TrackSnapshot>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        d.kernel().set_beat_ingress(tx);
+        serve_snapshots(rx, snapshots);
+    }
+
+    fn seed_abc_score(d: &crate::kj::KjDispatcher, score: ContextId, abc: &str) {
+        d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
+        let writer = PrincipalId::new();
+        let mut block = abc_block(1, 32, abc);
+        block.id = kaijutsu_types::BlockId::new(score, writer, 1);
+        d.block_store().insert_from_snapshot(score, block, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parsed_dispatch_listen_reaches_only_devices_and_notes() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let caller = bound_audio_caller(&d, "listener", &[Capability::Listen]);
+
+        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        assert!(!devices.is_ok(), "{devices:?}");
+        assert!(devices.message().contains("connected instances"), "{devices:?}");
+
+        let notes = d
+            .dispatch_audio(
+                &words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
+                &caller,
+            )
+            .await;
+        assert!(!notes.is_ok(), "{notes:?}");
+        assert!(notes.message().contains("kj audio notes"), "{notes:?}");
+
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        let house_only = [
+            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            words(&["snapshot", "--all"]),
+            words(&["keep-status", uuid]),
+            words(&["keep-retry", uuid]),
+            words(&["keep-cancel", uuid]),
+            words(&["beats", "/nonexistent/track.wav"]),
+        ];
+        for argv in &house_only {
+            let refused = d.dispatch_audio(argv, &caller).await;
+            assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
+            assert!(refused.message().contains("lacks the 'house' capability"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("connected instances"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("no such file"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("unknown audio keep"), "{argv:?}: {}", refused.message());
+        }
+
+        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        assert!(!render.is_ok(), "{render:?}");
+        assert!(render.message().contains("lacks the 'render' capability"), "{}", render.message());
+        assert!(!render.message().contains("invalid hash"), "{}", render.message());
+    }
+
+    #[tokio::test]
+    async fn parsed_dispatch_render_reaches_only_render_and_refuses_a_named_soundfont() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let caller = bound_audio_caller(&d, "renderer", &[Capability::Render]);
+
+        for argv in [
+            words(&["devices", "--node", "audio/test"]),
+            words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
+        ] {
+            let refused = d.dispatch_audio(&argv, &caller).await;
+            assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
+            assert!(refused.message().contains("lacks the 'listen' capability"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("connected instances"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("no beat scheduler"), "{argv:?}: {}", refused.message());
+        }
+
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        for argv in [
+            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            words(&["snapshot", "--all"]),
+            words(&["keep-status", uuid]),
+            words(&["keep-retry", uuid]),
+            words(&["keep-cancel", uuid]),
+            words(&["beats", "/nonexistent/track.wav"]),
+        ] {
+            let refused = d.dispatch_audio(&argv, &caller).await;
+            assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
+            assert!(refused.message().contains("lacks the 'house' capability"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("connected instances"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("no such file"), "{argv:?}: {}", refused.message());
+        }
+
+        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        assert!(!render.is_ok(), "{render:?}");
+        assert!(render.message().contains("invalid hash"), "{}", render.message());
+        assert!(!render.message().contains("lacks the 'render' capability"), "{}", render.message());
+
+        let dir = tempfile::tempdir().unwrap();
+        let font = dir.path().join("named.sf2");
+        std::fs::write(&font, b"not read").unwrap();
+        let refused = d
+            .dispatch_audio(
+                &words(&["render", "not-a-hash", "--soundfont", &font.display().to_string()]),
+                &caller,
+            )
+            .await;
+        assert!(!refused.is_ok(), "{refused:?}");
+        assert!(refused.message().contains("--soundfont") && refused.message().contains("'house'"), "{}", refused.message());
+        assert!(!refused.message().contains("opening SoundFont"), "{}", refused.message());
+        assert!(!refused.message().contains("invalid hash"), "{}", refused.message());
+    }
+
+    #[tokio::test]
+    async fn parsed_dispatch_both_music_grants_combine_without_house_verbs() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let caller = bound_audio_caller(&d, "both-music", &[Capability::Listen, Capability::Render]);
+
+        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        assert!(devices.message().contains("connected instances"), "{devices:?}");
+        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        assert!(render.message().contains("invalid hash"), "{render:?}");
+
+        let beats = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &caller).await;
+        assert!(beats.message().contains("lacks the 'house' capability"), "{}", beats.message());
+        let keep = d
+            .dispatch_audio(
+                &words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", "00000000-0000-0000-0000-000000000001", "--seconds", "1"]),
+                &caller,
+            )
+            .await;
+        assert!(keep.message().contains("lacks the 'house' capability"), "{}", keep.message());
+    }
+
+    #[tokio::test]
+    async fn parsed_dispatch_house_keeps_audio_verbs_and_custom_soundfont() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let caller = bound_audio_caller(&d, "house-audio", &[Capability::House]);
+        let abc = d.kernel().cas().store(one_note_abc("C").as_bytes(), ABC_MIME).unwrap().to_string();
+
+        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        assert!(devices.message().contains("connected instances"), "{devices:?}");
+        let notes = d
+            .dispatch_audio(&words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]), &caller)
+            .await;
+        assert!(notes.message().contains("kj audio notes"), "{notes:?}");
+        let beats = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &caller).await;
+        assert!(beats.message().contains("no such file"), "{beats:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sf2");
+        let render = d
+            .dispatch_audio(
+                &words(&["render", &abc, "--soundfont", &missing.display().to_string()]),
+                &caller,
+            )
+            .await;
+        assert!(!render.is_ok(), "{render:?}");
+        assert!(render.message().contains(&missing.display().to_string()), "{}", render.message());
+        assert!(render.message().contains("--soundfont"), "{}", render.message());
+        assert!(!render.message().contains("lacks the 'house' capability"), "{}", render.message());
+    }
+
+    #[tokio::test]
+    async fn direct_dispatch_audio_bare_shell_keeps_existing_access_and_a_worker_is_denied() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let unjoined = KjCaller::new(crate::invocation::Invocation::new(
+            principal,
+            None,
+            SessionId::new(),
+        ));
+        // A bare shell (no joined context) keeps the access the top-level
+        // filter already gives it.
+        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &unjoined).await;
+        assert!(devices.message().contains("connected instances"), "{devices:?}");
+        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &unjoined).await;
+        assert!(render.message().contains("invalid hash"), "{render:?}");
+
+        // A restricted context without a music grant is refused on every
+        // parsed route, before any node, file, or CAS is touched.
+        let worker = bound_audio_caller(&d, "no-audio-worker", &[Capability::Drive]);
+        let refused = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &worker).await;
+        assert!(refused.message().contains("lacks the 'listen' capability"), "{}", refused.message());
+        assert!(!refused.message().contains("connected instances"), "{}", refused.message());
+        let refused = d.dispatch_audio(&words(&["render", "not-a-hash"]), &worker).await;
+        assert!(refused.message().contains("lacks the 'render' capability"), "{}", refused.message());
+        assert!(!refused.message().contains("invalid hash"), "{}", refused.message());
+        let refused = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &worker).await;
+        assert!(refused.message().contains("lacks the 'house' capability"), "{}", refused.message());
+        assert!(!refused.message().contains("no such file"), "{}", refused.message());
+    }
+
+    #[tokio::test]
+    async fn restricted_audio_help_lists_only_the_permitted_subcommands() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let listener = bound_audio_caller(&d, "help-listener", &[Capability::Listen]);
+        let help = d.dispatch_audio(&words(&["--help"]), &listener).await;
+        assert!(help.is_ok(), "{help:?}");
+        let text = help.message();
+        for visible in ["devices", "notes"] {
+            assert!(text.contains(&format!("\n  {visible}")), "{visible} missing:\n{text}");
+        }
+        for hidden in ["keep", "snapshot", "keep-status", "keep-retry", "keep-cancel", "beats", "render"] {
+            assert!(!text.contains(&format!("\n  {hidden}")), "{hidden} leaked:\n{text}");
+        }
+
+        let bare = d.dispatch_audio(&[], &listener).await;
+        assert!(bare.is_ok(), "{bare:?}");
+        assert!(bare.message().contains("\n  devices"), "{bare:?}");
+        assert!(!bare.message().contains("\n  render"), "{bare:?}");
+
+        let renderer = bound_audio_caller(&d, "help-renderer", &[Capability::Render]);
+        let help = d.dispatch_audio(&words(&["--help"]), &renderer).await;
+        assert!(help.is_ok(), "{help:?}");
+        let text = help.message();
+        assert!(text.contains("\n  render"), "{text}");
+        for hidden in ["devices", "notes", "keep", "snapshot", "beats"] {
+            assert!(!text.contains(&format!("\n  {hidden}")), "{hidden} leaked:\n{text}");
+        }
+
+        let house = bound_audio_caller(&d, "help-house", &[Capability::House]);
+        let help = d.dispatch_audio(&words(&["--help"]), &house).await;
+        assert!(help.is_ok(), "{help:?}");
+        for visible in ["devices", "notes", "keep", "snapshot", "beats", "render"] {
+            assert!(help.message().contains(&format!("\n  {visible}")), "{visible} missing:\n{}", help.message());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_dispatch_audio_denies_an_intruder_naming_a_house_context() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let house_ctx = crate::kj::test_helpers::register_context(&d, Some("victim-house"), None, PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(Capability::House);
+        d.kernel_db().lock().upsert_context_binding(house_ctx, &binding).unwrap();
+        let owner = crate::kj::test_helpers::performer_caller(&d, house_ctx);
+        let allowed = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &owner).await;
+        assert!(allowed.message().contains("no such file"), "the context's own performer reaches the verb: {allowed:?}");
+
+        // Naming the House context's id does not lend its loadout to someone
+        // else: a failed identity check is never promoted to House access.
+        let intruder_principal = PrincipalId::new();
+        let intruder = KjCaller::new(crate::invocation::Invocation::new(
+            intruder_principal,
+            Some(house_ctx),
+            SessionId::new(),
+        ));
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        for argv in [
+            words(&["beats", "/nonexistent/track.wav"]),
+            words(&["keep-status", uuid]),
+            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            words(&["devices", "--node", "audio/test"]),
+            words(&["render", "not-a-hash"]),
+        ] {
+            let refused = d.dispatch_audio(&argv, &intruder).await;
+            assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
+            assert!(
+                refused.message().contains("not one this caller performs or owns"),
+                "{argv:?}: {}",
+                refused.message()
+            );
+            assert!(!refused.message().contains("connected instances"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("no such file"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("invalid hash"), "{argv:?}: {}", refused.message());
+            assert!(!refused.message().contains("unknown audio keep"), "{argv:?}: {}", refused.message());
+        }
+    }
+
+    #[tokio::test]
+    async fn render_admits_and_records_every_source_cas_read() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let cas = d.kernel().cas();
+        let a = cas.store(one_note_abc("C").as_bytes(), ABC_MIME).unwrap().to_string();
+        let b = cas.store(one_note_abc("E").as_bytes(), ABC_MIME).unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let caller = crate::kj::test_helpers::test_caller();
+        let (loader, _) = fake_loader();
+
+        let result = d.audio_render(request(&[&a, &b], dummy_soundfont(&dir)), &caller, loader).await;
+        assert!(result.is_ok(), "{result:?}");
+        let rows = d.kernel_db().lock().cas_reads(Some(caller.inv.actor_id), None, 10).unwrap();
+        assert_eq!(rows.len(), 2, "one read row per source: {rows:?}");
+        for hash in [&a, &b] {
+            let row = rows.iter().find(|r| r.hash.as_deref() == Some(hash.as_str())).expect("source row");
+            assert_eq!(row.route, "kj audio render");
+            assert!(row.allowed);
+            assert_eq!(row.context, caller.inv.context_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn render_refuses_cas_sources_when_the_character_reads_cas_is_off() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let cas = d.kernel().cas();
+        let abc = cas.store(one_note_abc("C").as_bytes(), ABC_MIME).unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let caller = crate::kj::test_helpers::test_caller();
+        turn_off_cas_reads(&d, &caller);
+
+        let result = d.dispatch_audio(&words(&["render", &abc]), &caller).await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(result.message().contains("does not read stored objects"), "{}", result.message());
+        assert!(result.message().contains("kj cas log"), "{}", result.message());
+        let rows = d.kernel_db().lock().cas_reads(Some(caller.inv.actor_id), Some(&abc), 10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].route, "kj audio render");
+        assert!(!rows[0].allowed);
+
+        let (loader, calls) = fake_loader();
+        let req = request(&[&abc], dummy_soundfont(&dir));
+        let result = d.audio_render(req, &caller, loader).await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(calls.lock().unwrap().is_empty(), "nothing is synthesized after a refused read");
+    }
+
+    #[tokio::test]
+    async fn render_refuses_a_track_midi_artifact_when_reads_cas_is_off() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let cas = d.kernel().cas();
+        let midi_hash = cas.store(&tiny_midi(), MIDI_MIME).unwrap().to_string();
+        let score = ContextId::new();
+        d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
+        let writer = PrincipalId::new();
+        let mut cell = abc_block(1, 32, "");
+        cell.id = kaijutsu_types::BlockId::new(score, writer, 1);
+        let mut asset = midi_asset(2, &cell, &midi_hash);
+        asset.id = kaijutsu_types::BlockId::new(score, writer, 2);
+        let after = d.block_store().insert_from_snapshot(score, cell, None).unwrap();
+        d.block_store().insert_from_snapshot(score, asset, Some(&after)).unwrap();
+        serve_track(&d, vec![track_snapshot("bass", score)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let caller = crate::kj::test_helpers::test_caller();
+        turn_off_cas_reads(&d, &caller);
+        let (loader, calls) = fake_loader();
+        let result = d
+            .audio_render(track_req("bass", Some(dummy_soundfont(&dir))), &caller, loader)
+            .await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(result.message().contains("does not read stored objects"), "{}", result.message());
+        assert!(calls.lock().unwrap().is_empty(), "nothing is synthesized after a refused artifact read");
+        let rows = d.kernel_db().lock().cas_reads(Some(caller.inv.actor_id), Some(&midi_hash), 10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].route, "kj audio render");
+        assert!(!rows[0].allowed);
+    }
+
+    #[tokio::test]
+    async fn render_fails_closed_when_a_cas_read_cannot_be_recorded() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let cas = d.kernel().cas();
+        let abc = cas.store(one_note_abc("C").as_bytes(), ABC_MIME).unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let caller = crate::kj::test_helpers::test_caller();
+        d.kernel_db().lock().conn_for_ledger().execute_batch("DROP TABLE cas_reads").unwrap();
+        let (loader, calls) = fake_loader();
+        let result = d
+            .audio_render(request(&[&abc], dummy_soundfont(&dir)), &caller, loader)
+            .await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(
+            result.message().contains("not recorded") || result.message().contains("nothing was read"),
+            "{}",
+            result.message()
+        );
+        assert!(calls.lock().unwrap().is_empty(), "nothing is synthesized for an unrecorded read");
+    }
+
+    #[tokio::test]
+    async fn render_refuses_a_private_score_and_never_publishes_its_audio() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let score = crate::kj::test_helpers::register_context(&d, Some("private-score"), None, PrincipalId::new());
+        seed_abc_score(&d, score, &one_note_abc("C"));
+        let owner = PrincipalId::new();
+        let actor = d.kernel_db().lock().ensure_internal_actor(owner).unwrap();
+        d.kernel_db().lock().update_performer(score, Some(actor)).unwrap();
+        serve_track(&d, vec![track_snapshot("bass", score)]);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Anyone outside the assist turn reads the private score as a track
+        // that does not exist, before any block is read or audio synthesized.
+        let (loader, calls) = fake_loader();
+        let result = d
+            .audio_render(
+                track_req("bass", Some(dummy_soundfont(&dir))),
+                &crate::kj::test_helpers::test_caller(),
+                loader,
+            )
+            .await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(result.message().contains("unknown track 'bass'"), "{}", result.message());
+        assert!(!result.message().contains("committed nothing"), "{}", result.message());
+        assert!(calls.lock().unwrap().is_empty(), "nothing is synthesized for a private score");
+
+        // Even the assist turn that may read the private context may not put a
+        // clip derived from it into the shared CAS.
+        let assist = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(actor, Some(score), SessionId::new()))
+        };
+        let (loader, calls) = fake_loader();
+        let result = d
+            .audio_render(track_req("bass", Some(dummy_soundfont(&dir))), &assist, loader)
+            .await;
+        assert!(!result.is_ok(), "{result:?}");
+        assert!(
+            result.message().contains("private context") && result.message().contains("shared CAS"),
+            "{}",
+            result.message()
+        );
+        assert!(calls.lock().unwrap().is_empty(), "nothing is synthesized for a private score");
     }
 }
