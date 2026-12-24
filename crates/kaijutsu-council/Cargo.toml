@@ -3,7 +3,7 @@ name = "kaijutsu-council"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The HTTP client for a nagaya server (/v1/nagaya), over nagaya-api types"
+description = "Thin kaijutsu adapter over nagaya-client (/v1/nagaya) and nagaya-api types"
 
 [lints]
 workspace = true
@@ -15,12 +15,13 @@ test-util = []
 [dependencies]
 nagaya-api = { workspace = true }
 nagaya-client = { workspace = true }
+bytes = "1"
+futures = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
-reqwest = "0.13"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "net", "io-util", "rt", "macros"] }
 
 [dev-dependencies]
 nagaya-api-fake = { workspace = true }

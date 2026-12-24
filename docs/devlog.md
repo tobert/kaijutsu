@@ -1308,6 +1308,11 @@ Keeping the kernel and `kaijutsu-council` aligned with `nagaya-api` removes the
 intermediate `gogi` dependency and separates nagaya-specific extensions
 (identity, specs, decisions, generations, objects, keeps, pins) cleanly under
 `/v1/nagaya/*` while leaving `/v1/*` for OpenAI-compatible clients.
+
+Follow-up the same day: `kaijutsu-council` dropped its duplicate `reqwest`
+client and SSE decoder and now delegates all HTTP/1.1 + SSE transport to
+`nagaya-client`, and the workspace pins `nagaya-{api,client,api-fake}` to
+`https://github.com/tobert/nagaya` rev `223b0db4f4281f58e2e597e89302f0d7e2200b16`.
 ## Responses continuity (December 23)
 
 Three days of logs showed that a Responses WebSocket left idle for more than

@@ -6883,11 +6883,12 @@ dependencies = [
 name = "kaijutsu-council"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures",
  "indexmap 2.15.0",
  "nagaya-api",
  "nagaya-api-fake",
  "nagaya-client",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -8271,6 +8272,7 @@ dependencies = [
 [[package]]
 name = "nagaya-api"
 version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
 dependencies = [
  "blake3",
  "indexmap 2.15.0",
@@ -8282,6 +8284,7 @@ dependencies = [
 [[package]]
 name = "nagaya-api-fake"
 version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
 dependencies = [
  "blake3",
  "indexmap 2.15.0",
@@ -8294,6 +8297,7 @@ dependencies = [
 [[package]]
 name = "nagaya-client"
 version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
 dependencies = [
  "bytes",
  "futures-util",
@@ -8311,6 +8315,7 @@ dependencies = [
 [[package]]
 name = "nagaya-toy"
 version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
 dependencies = [
  "nagaya-api",
  "serde_json",

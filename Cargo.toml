@@ -72,11 +72,9 @@ claude-code-peer = { path = "crates/claude-code-peer" }
 kaijutsu-council = { path = "crates/kaijutsu-council" }
 
 # Nagaya API contract, typed client, and fake test server (github.com/tobert/nagaya).
-# Linked via sibling path while the nagaya standard-api merge is local; switch to
-# `git = "https://github.com/tobert/nagaya", rev = "b464cd2a6764a7f1195ed34a4d4046f70162b19f"` once pushed.
-nagaya-api = { path = "../nagaya/crates/nagaya-api" }
-nagaya-client = { path = "../nagaya/crates/nagaya-client" }
-nagaya-api-fake = { path = "../nagaya/crates/nagaya-api-fake" }
+nagaya-api = { git = "https://github.com/tobert/nagaya", rev = "223b0db4f4281f58e2e597e89302f0d7e2200b16" }
+nagaya-client = { git = "https://github.com/tobert/nagaya", rev = "223b0db4f4281f58e2e597e89302f0d7e2200b16" }
+nagaya-api-fake = { git = "https://github.com/tobert/nagaya", rev = "223b0db4f4281f58e2e597e89302f0d7e2200b16" }
 
 # Kaish (execution engine + client), from crates.io.
 # `subprocess` compiles in host external-command execution; whether a given
