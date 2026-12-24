@@ -193,6 +193,7 @@ async fn a_refused_write_in_a_kernel_tree_names_that_tree() {
         ("/v/cas/probe", "/v/cas"),
         ("/dev/kaijutsu-probe", "/dev"),
         ("/run/roster/probe", "/run/roster"),
+        ("/run/prices/current.csv", "/run/prices"),
         ("/v/probe", "/"),
         ("/config/probe", "/"),
     ] {

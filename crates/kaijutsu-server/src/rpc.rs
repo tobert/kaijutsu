@@ -1606,6 +1606,10 @@ pub async fn create_shared_kernel_in(
     let roster_fs = kaijutsu_kernel::vfs::RosterFs::new(roster_store.clone());
     kernel.mount(paths::ROSTER_RUN_ROOT, roster_fs).await;
 
+    // Price tables as read-only CSV at /run/prices.
+    let prices_fs = kaijutsu_kernel::vfs::PricesFs::new(kernel_db_arc.clone());
+    kernel.mount(paths::PRICES_RUN_ROOT, prices_fs).await;
+
     // Read-only CAS object pool at /v/cas.
     let cas_fs = kaijutsu_kernel::vfs::CasFs::new(kernel.cas().clone());
     kernel.mount(paths::CAS_ROOT, cas_fs).await;
