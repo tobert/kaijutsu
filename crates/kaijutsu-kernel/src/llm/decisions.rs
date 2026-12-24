@@ -1665,6 +1665,69 @@ mod tests {
         assert!(matches!(bad_type, ContentBlock::Text { text } if text.contains("h6")));
     }
 
+    #[test]
+    fn mixed_gemini_request_and_response_parse_all_question_types() {
+        let questions = BTreeMap::from([
+            ("section".to_string(), Question::Choice(Choice::new("which section?", [("verse", "v"), ("chorus", "c")]))),
+            ("clipping".to_string(), Question::Noul(Noul::new("does it clip?").with_criteria("yes", "no"))),
+            ("energy".to_string(), Question::Score(Score::new("how intense?", ["low", "mid", "high"]))),
+            ("bonus".to_string(), Question::Noul(Noul::new("optional check?").optional())),
+            ("opt_score".to_string(), Question::Score(Score::new("optional score?", ["a", "b"]).optional())),
+        ]);
+        let req = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", "bass + drums loop", questions.clone()).unwrap();
+        let body = req.body();
+        assert_eq!(body["questions"]["section"]["type"], "choice");
+        assert_eq!(body["questions"]["clipping"]["type"], "noul");
+        assert_eq!(body["questions"]["energy"]["type"], "score");
+
+        let reply = r#"{
+            "answers": {
+                "section": {"type": "choice", "choice": "chorus", "probabilities": {"verse": 0.2, "chorus": 0.8}, "confidence": 0.8},
+                "clipping": {"type": "noul", "noul": 0.12, "confidence": 0.91},
+                "energy": {"type": "score", "score": 1.6, "probabilities": {"0": 0.1, "1": 0.2, "2": 0.7}, "confidence": 0.85},
+                "opt_score": {"type": "score", "score": 99.0, "probabilities": {"0": 0.5, "1": 0.5, "2": 0.0}}
+            },
+            "usage": {"input_tokens": 120, "output_tokens": 0}
+        }"#;
+        let parsed = DecisionResponse::parse(reply, &req).unwrap();
+        assert_eq!(parsed.answers["section"].as_choice().unwrap().choice, "chorus");
+        assert!((parsed.answers["clipping"].as_noul().unwrap().noul - 0.12).abs() < 1e-12);
+        assert!((parsed.answers["energy"].as_score().unwrap().score - 1.6).abs() < 1e-12);
+        assert!(!parsed.answers.contains_key("bonus"), "omitted optional noul drops cleanly");
+        assert!(!parsed.answers.contains_key("opt_score"), "malformed optional score drops cleanly");
+
+        // Non-Gemini wires refuse Noul and Score loudly.
+        assert!(DecisionRequest::new(Wire::OpenRouter, "typesafe/jev-1.13", "x", questions.clone()).is_err());
+        assert!(DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "x", questions).is_err());
+    }
+
+    #[test]
+    fn empty_criteria_and_media_fields_are_refused() {
+        assert!(Noul::new("ok?").with_criteria("  ", "no").validate("n").is_err());
+        assert!(Noul::new("ok?").with_criteria("yes", "").validate("n").is_err());
+
+        let q = one("v", Choice::new("which", [("a", "1"), ("b", "2")]));
+        for bad in [
+            vec![ContentBlock::Text { text: "   ".into() }],
+            vec![ContentBlock::Image {
+                source: MediaSource::Inline { data: "".into(), mime_type: "image/png".into() },
+                resolution: None,
+            }],
+            vec![ContentBlock::Audio {
+                source: MediaSource::Inline { data: "AAAA".into(), mime_type: " ".into() },
+            }],
+            vec![ContentBlock::Video {
+                source: MediaSource::Uri { uri: "".into(), mime_type: "video/mp4".into() },
+                resolution: None,
+            }],
+        ] {
+            assert!(
+                DecisionRequest::new(Wire::Gemini, "gemini-decision-2", bad, q.clone()).is_err(),
+                "empty content block field must be refused"
+            );
+        }
+    }
+
     /// OpenRouter's reply to a choice, as a live probe recorded it.
     const OPENROUTER_REPLY: &str = r#"{"model":"typesafe/jev-1.13-20260917","answers":{
       "verdict":{"type":"choice","choice":"risky","probabilities":{"safe":0,"other":0,"risky":1},"confidence":1}},
