@@ -4691,7 +4691,7 @@ fn side_calls(rig: &Rig) -> Vec<(String, u64, crate::kernel_db::SideCost)> {
     let db = rig.d.kernel_db().lock();
     let context = rig.ctx.inv.context_id.unwrap();
     assert!(db.context_cost_groups(Some(context)).unwrap().is_empty(), "a judgment is not a turn of the seat");
-    db.side_call_groups(context).unwrap().into_iter().map(|g| (g.role, g.calls, g.cost)).collect()
+    db.side_call_groups(Some(context)).unwrap().into_iter().map(|g| (g.role, g.calls, g.cost)).collect()
 }
 
 /// A judge's spend is recorded on the judged context whether its reply was
@@ -4735,7 +4735,7 @@ async fn a_chat_guardians_spend_reaches_the_judged_context() {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!((calls[0].0.as_str(), calls[0].1), ("guardian", 1));
         // Prices are keyed by the backend's name, not by its kind.
-        let groups = rig.d.kernel_db().lock().side_call_groups(rig.ctx.inv.context_id.unwrap()).unwrap();
+        let groups = rig.d.kernel_db().lock().side_call_groups(rig.ctx.inv.context_id).unwrap();
         assert_eq!((groups[0].provider.as_str(), groups[0].model.as_str()), ("guardian", "guardian-model"));
         rig.finish().await;
     }

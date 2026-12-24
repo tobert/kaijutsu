@@ -418,6 +418,8 @@ pub struct ContextInfo {
     pub input_tokens: Option<u64>,
     /// Cost over recorded calls (`None` when no calls recorded; unpriced calls counted separately).
     pub cost: Option<ContextCost>,
+    /// Cost of the calls made about this context outside its turns, by role; not in `cost`.
+    pub side_costs: Vec<(String, ContextCost)>,
     /// Performer name (empty on wire -> `None`).
     pub performer: Option<String>,
     /// Performer is a person (runs no model turns; draft runs as shell).
@@ -3549,6 +3551,19 @@ fn parse_context_info(
         }
     };
 
+    let side_costs = reader
+        .get_side_costs()?
+        .iter()
+        .map(|c| {
+            let cost = ContextCost {
+                micros: c.get_micros(),
+                priced_calls: c.get_priced_calls(),
+                unpriced_calls: c.get_unpriced_calls(),
+            };
+            Ok((c.get_role()?.to_string()?, cost))
+        })
+        .collect::<Result<Vec<_>, RpcError>>()?;
+
     Ok(ContextInfo {
         id,
         label,
@@ -3584,6 +3599,7 @@ fn parse_context_info(
         cache_ttl_secs,
         input_tokens,
         cost,
+        side_costs,
         performer: match reader.get_performer()?.to_str()? {
             "" => None,
             name => Some(name.to_string()),

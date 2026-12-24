@@ -291,7 +291,9 @@ fn side_costs_prefer_the_reported_cost_and_keep_unknown_apart() {
     for bad in [-0.1, f64::NAN, f64::INFINITY] {
         assert!(record("judge", 1, None, Some(bad)).is_err(), "{bad}");
     }
-    let costs = side_costs(&db, ctx.context_id, |_| Some(InputStyle::ExcludesCache)).unwrap();
+    let every = side_costs(&db, None, |_| Some(InputStyle::ExcludesCache)).unwrap();
+    assert_eq!(every, side_costs(&db, Some(ctx.context_id), |_| Some(InputStyle::ExcludesCache)).unwrap());
+    let costs = &every[&ctx.context_id];
     assert_eq!(costs["guardian"], ContextCost { micros: 300, priced_calls: 2, unpriced_calls: 2 });
     assert_eq!(costs["cut"], ContextCost { micros: 0, priced_calls: 0, unpriced_calls: 1 });
     assert_eq!(costs["judge"], ContextCost { micros: 1_250, priced_calls: 2, unpriced_calls: 0 }, "a reported zero is a known cost");

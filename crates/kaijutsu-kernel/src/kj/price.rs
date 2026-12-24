@@ -268,9 +268,9 @@ impl KjDispatcher {
         let db = self.kernel_db().lock();
         let mut costs = crate::pricing::context_costs(&db, Some(context), |p| styles.get(p).copied())
             .map_err(|e| format!("context cost unreadable: {e}"))?;
-        let side = crate::pricing::side_costs(&db, context, |p| styles.get(p).copied())
+        let mut side = crate::pricing::side_costs(&db, Some(context), |p| styles.get(p).copied())
             .map_err(|e| format!("cost outside turns unreadable: {e}"))?;
-        Ok((costs.remove(&context), side))
+        Ok((costs.remove(&context), side.remove(&context).unwrap_or_default()))
     }
 
     fn price_list(&self) -> KjResult {

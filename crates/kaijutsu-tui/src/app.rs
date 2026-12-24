@@ -867,6 +867,7 @@ impl App {
                 c.context_used_tokens.map(|used| crate::status::TokenFigure { used, window: c.context_window })
             }),
             cost: info.and_then(|c| c.cost),
+            side_cost: info.and_then(|c| crate::status::side_cost_total(&c.side_costs)),
             cache: self.cache_health(now_millis),
             pending_asks: self.open_asks.len(),
             connection: self.connection.clone(),
@@ -1031,6 +1032,7 @@ mod tests {
             cache_ttl_secs: None,
             input_tokens: None,
             cost: None,
+            side_costs: Vec::new(),
             performer: None,
             performed_by_person: false,
             is_root_console: false,

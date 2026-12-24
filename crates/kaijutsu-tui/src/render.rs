@@ -993,6 +993,7 @@ mod tests {
             cache_ttl_secs: Some(300),
             input_tokens: Some(1_000),
             cost: None,
+            side_costs: Vec::new(),
             performer: Some("coder".to_string()),
             performed_by_person: false,
             is_root_console: false,

@@ -6,7 +6,7 @@
 use crate::common;
 use common::*;
 
-use kaijutsu_kernel::kernel_db::{NewModelPrice, TurnStart};
+use kaijutsu_kernel::kernel_db::{NewModelPrice, NewSideCall, TurnStart};
 use kaijutsu_kernel::RawUsage;
 use kaijutsu_types::{PrincipalId, TurnId};
 
@@ -72,5 +72,38 @@ fn cost_reaches_the_client_priced_by_the_price_in_force() {
             Some(kaijutsu_client::ContextCost { micros: 3_000_000, priced_calls: 2, unpriced_calls: 0 }),
             "1M + 0.5M input tokens at $2 per million"
         );
+    });
+}
+
+/// A judge's spend reaches the client under its role, on the context it was
+/// for, and leaves the context's own cost alone.
+#[test]
+fn cost_outside_turns_reaches_the_client_by_role() {
+    run_local(|| async {
+        let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
+        let judged = create_context(&kernel, "judged").await.unwrap();
+        let other = create_context(&kernel, "not-judged").await.unwrap();
+        for reported_usd in [Some(0.25), None] {
+            server.kernel_db.lock().insert_side_call(&NewSideCall {
+                context_id: Some(judged),
+                role: "judge",
+                provider: "mock",
+                model: "mock-model",
+                served_model: None,
+                started_at: 1_000,
+                input_tokens: None,
+                output_tokens: None,
+                counts: RawUsage::default(),
+                reported_usd,
+            }).unwrap();
+        }
+        let contexts = kernel.list_contexts().await.unwrap();
+        let of = |id| contexts.iter().find(|c| c.id == id).expect("the context is listed");
+        let judge = kaijutsu_client::ContextCost { micros: 250_000, priced_calls: 1, unpriced_calls: 1 };
+        assert_eq!(of(judged).side_costs, vec![("judge".to_string(), judge)]);
+        assert_eq!(of(judged).cost, None);
+        assert_eq!(of(other).side_costs, vec![]);
     });
 }

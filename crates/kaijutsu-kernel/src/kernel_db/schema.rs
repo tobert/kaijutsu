@@ -659,8 +659,9 @@ CREATE TABLE IF NOT EXISTS turn_tool_uses (
 -- its turns: `role` is what the call was for. `context_id` is the context it
 -- was about, or the one that asked. Token columns hold the provider's raw
 -- counts, as in `turns`; NULL means the reply did not report that count, which
--- is unknown and not zero, and leaves the call's cost unknown. `reported_cost_micros` is the provider's own figure in
--- micro-dollars, when it gives one.
+-- is unknown and not zero, and leaves the call's cost unknown.
+-- `reported_cost_micros` is the provider's own figure in micro-dollars, when it
+-- gives one.
 CREATE TABLE IF NOT EXISTS side_calls (
     call_id               INTEGER PRIMARY KEY AUTOINCREMENT,
     context_id            BLOB    REFERENCES contexts(context_id),

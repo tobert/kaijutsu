@@ -850,6 +850,7 @@ mod tests {
             cache_ttl_secs: None,
             input_tokens: None,
             cost: None,
+            side_costs: Vec::new(),
             performer: None,
             performed_by_person: false,
             is_root_console: false,

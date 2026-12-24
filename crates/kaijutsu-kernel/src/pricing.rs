@@ -113,15 +113,16 @@ pub struct ContextCost {
 /// Costs outside a context's turns, keyed by the role in `side_calls`.
 pub type SideCosts = BTreeMap<String, ContextCost>;
 
-/// What the calls made about a context outside its turns have cost, by role.
+/// What the calls made outside turns about one context, or about every context,
+/// have cost, by role. A context with no such calls is absent.
 /// The provider's own figure is used where it gave one, and the price in force
 /// where it gave counts. A call with neither is unpriced.
 pub fn side_costs(
     db: &KernelDb,
-    context: ContextId,
+    context: Option<ContextId>,
     style_of: impl Fn(&str) -> Option<InputStyle>,
-) -> KernelDbResult<SideCosts> {
-    let mut costs = SideCosts::new();
+) -> KernelDbResult<HashMap<ContextId, SideCosts>> {
+    let mut costs: HashMap<ContextId, SideCosts> = HashMap::new();
     for group in db.side_call_groups(context)? {
         let micros = match group.cost {
             SideCost::Reported(micros) => Some(micros),
@@ -139,7 +140,7 @@ pub fn side_costs(
                 })
             }
         };
-        let entry = costs.entry(group.role).or_default();
+        let entry = costs.entry(group.context_id).or_default().entry(group.role).or_default();
         match micros {
             Some(m) => {
                 entry.micros = entry.micros.saturating_add(m);

@@ -1290,6 +1290,15 @@ struct Context {
   label @1 :Text;                 # Optional human-friendly name
 }
 
+# What the provider calls made about a context outside its turns have cost, for one role.
+# The three figures read as `costMicros`, `costPricedCalls` and `costUnpricedCalls` do.
+struct RoleCost {
+  role @0 :Text;                  # "guardian", "judge", "replay" or "probe"
+  micros @1 :UInt64;
+  pricedCalls @2 :UInt64;
+  unpricedCalls @3 :UInt64;
+}
+
 # Information about a registered context (used by listContexts, KernelInfo)
 struct ContextHandleInfo {
   id @0 :Data;                    # 16-byte ContextId (UUIDv7) — the real identity
@@ -1423,6 +1432,7 @@ struct ContextHandleInfo {
   councilEntropy @58 :Text;
   modelEffort @59 :Text;  # Effort configured on the context's model slot. Empty when unset.
   turnInFlight @60 :Bool;  # An accepted turn is queued or running.
+  sideCosts @61 :List(RoleCost);  # Cost outside the context's turns, by role; not part of `costMicros`. Empty = no such calls.
 }
 
 struct PresetInfo {

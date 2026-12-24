@@ -1357,6 +1357,12 @@ fn fullscreen_detail_lines(
         .and_then(crate::status::cost_figure)
         .map(|f| f.text)
         .unwrap_or_else(|| "—".to_string());
+    // Each role's cost outside the context's turns follows the context's own.
+    let side: String = info
+        .side_costs
+        .iter()
+        .filter_map(|(role, cost)| crate::status::cost_figure(cost).map(|f| format!(" · {role} {}", f.text)))
+        .collect();
     // Placement state rides after the performer so the row stays one line.
     let placement: String = [
         (info.paused_at.is_some(), "paused"),
@@ -1367,7 +1373,7 @@ fn fullscreen_detail_lines(
     .filter(|(on, _)| *on)
     .map(|(_, word)| format!(" · {word}"))
     .collect();
-    let row1 = format!("  {label} ({}) · {performer}{placement} · {model_name} · {tokens} · {cost}", info.id.short());
+    let row1 = format!("  {label} ({}) · {performer}{placement} · {model_name} · {tokens} · {cost}{side}", info.id.short());
     lines.push(Line::from(Span::styled(ellipsize(&row1, width), palette.compose())));
 
     let sel_row = model.selected_row();
@@ -1473,6 +1479,7 @@ pub(crate) mod tests {
             cache_ttl_secs: None,
             input_tokens: None,
             cost: None,
+            side_costs: Vec::new(),
             performer: None,
             performed_by_person: false,
             is_root_console: false,

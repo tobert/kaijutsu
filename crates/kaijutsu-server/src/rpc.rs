@@ -3294,7 +3294,7 @@ impl kernel::Server for KernelImpl {
                         Err(_) => HashMap::new(),
                     }
                 };
-                let cost_map: HashMap<ContextId, kaijutsu_kernel::pricing::ContextCost> = {
+                let (cost_map, side_cost_map) = {
                     use kaijutsu_kernel::pricing::InputStyle;
                     let styles: HashMap<String, InputStyle> = kernel_arc
                         .llm()
@@ -3305,13 +3305,16 @@ impl kernel::Server for KernelImpl {
                         .map(|b| (b.name.clone(), InputStyle::for_kind(&b.kind)))
                         .collect();
                     let db = kernel_db_arc.lock();
-                    match kaijutsu_kernel::pricing::context_costs(&db, None, |provider| styles.get(provider).copied()) {
-                        Ok(costs) => costs,
-                        Err(e) => {
-                            log::error!("list_contexts: context costs unreadable: {e}");
-                            HashMap::new()
-                        }
-                    }
+                    let style_of = |provider: &str| styles.get(provider).copied();
+                    let costs = kaijutsu_kernel::pricing::context_costs(&db, None, style_of).unwrap_or_else(|e| {
+                        log::error!("list_contexts: context costs unreadable: {e}");
+                        HashMap::new()
+                    });
+                    let side = kaijutsu_kernel::pricing::side_costs(&db, None, style_of).unwrap_or_else(|e| {
+                        log::error!("list_contexts: costs outside turns unreadable: {e}");
+                        HashMap::new()
+                    });
+                    (costs, side)
                 };
                 let bg_by_ctx = kernel_arc.shell_operations().summary_by_context().map_err(capnp::Error::failed)?;
                 let hud_by_ctx = kaijutsu_kernel::hud::build_context_huds(&kernel_arc, &listed, &bound_by_ctx)
@@ -3389,6 +3392,16 @@ impl kernel::Server for KernelImpl {
                     c.set_cost_micros(cost_micros);
                     c.set_cost_priced_calls(cost_priced_calls);
                     c.set_cost_unpriced_calls(cost_unpriced_calls);
+                    if let Some(side) = side_cost_map.get(&ctx.id) {
+                        let mut roles = c.reborrow().init_side_costs(side.len() as u32);
+                        for (at, (role, cost)) in side.iter().enumerate() {
+                            let mut entry = roles.reborrow().get(at as u32);
+                            entry.set_role(role);
+                            entry.set_micros(cost.micros);
+                            entry.set_priced_calls(cost.priced_calls);
+                            entry.set_unpriced_calls(cost.unpriced_calls);
+                        }
+                    }
 
                     let bg_summary = bg_by_ctx.get(&ctx.id).cloned().unwrap_or_default();
                     let (bg_running, bg_oldest, bg_last_at, bg_last_status, bg_last_code) =

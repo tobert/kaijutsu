@@ -236,6 +236,9 @@ pub struct StatusModel {
     /// What the context's turns have cost (`kj price`). `None` before any
     /// call is recorded.
     pub cost: Option<ContextCost>,
+    /// What guardians, judges and other calls about the context have cost,
+    /// outside its turns. Not part of `cost`.
+    pub side_cost: Option<ContextCost>,
     pub cache: CacheHealth,
     /// Pending asks across every context. Rendered `!n`.
     pub pending_asks: usize,
@@ -311,6 +314,27 @@ pub fn cost_figure(cost: &ContextCost) -> Option<Figure> {
     let amount = kaijutsu_types::format_micro_dollars(cost.micros);
     let at_least = if cost.unpriced_calls > 0 { "+" } else { "" };
     Some(Figure::ok(format!("{amount}{at_least}")))
+}
+
+/// What starts the figure for cost outside the context's turns.
+const SIDE_COST: &str = "side ";
+
+/// The costs of every role added up; `None` when there are none.
+pub fn side_cost_total(costs: &[(String, ContextCost)]) -> Option<ContextCost> {
+    costs.iter().map(|(_, cost)| *cost).reduce(|a, b| ContextCost {
+        micros: a.micros.saturating_add(b.micros),
+        priced_calls: a.priced_calls + b.priced_calls,
+        unpriced_calls: a.unpriced_calls + b.unpriced_calls,
+    })
+}
+
+/// `side $0.03`: cost outside the context's turns. Absent when nothing was
+/// spent, so a judge on a free local model adds no figure.
+fn side_cost_figure(cost: &ContextCost) -> Option<Figure> {
+    if cost.micros == 0 {
+        return None;
+    }
+    cost_figure(cost).map(|f| Figure::ok(format!("{SIDE_COST}{}", f.text)))
 }
 
 /// `17.3` / `128` / `1.2M`-free: thousands with one decimal under 100k,
@@ -410,6 +434,9 @@ impl StatusModel {
             if let Some(cost) = self.cost.as_ref().and_then(cost_figure) {
                 figures.push(cost);
             }
+            if let Some(side) = self.side_cost.as_ref().and_then(side_cost_figure) {
+                figures.push(side);
+            }
             if let Some(age) = self.cache.age_figure() {
                 figures.push(age);
             }
@@ -440,7 +467,7 @@ pub fn connection_figure(status: Option<&ConnectionStatus>) -> Figure {
 
 /// The status line, left figures pushed against the right ones.
 ///
-/// When width is tight:
+/// When width is tight, the `side` cost goes first, and then:
 /// 1. The mode word compacts (`NORMAL` → `N`) before gauges or context names drop.
 /// 2. `↔ previous` drops before `here` or the `+running/@` rollup, because
 ///    off-screen activity signals are compact and harder to recover by eye.
@@ -458,6 +485,10 @@ pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'
     let show_asks = model.notice.is_none() && model.pending_asks > 0;
     if show_asks && let Some(asks) = left.pop() {
         right.insert(0, asks);
+    }
+
+    if join_width(&left) + join_width(&right) + 2 > width {
+        right.retain(|f| !f.text.starts_with(SIDE_COST));
     }
 
     // Step 1: if crowded, abbreviate `NORMAL`/`INSERT` to `N`/`I` first.
@@ -651,6 +682,7 @@ mod tests {
             cache_ttl_secs: None,
             input_tokens: None,
             cost: None,
+            side_costs: Vec::new(),
             performer: None,
             performed_by_person: false,
             is_root_console: false,
@@ -759,6 +791,7 @@ mod tests {
             mode: "-- NORMAL --".to_string(),
             tokens: Some(TokenFigure { used: 17_300, window: Some(128_000) }),
             cost: None,
+            side_cost: None,
             cache: CacheHealth {
                 age: Some(Duration::from_secs(252)),
                 ttl: Some(Duration::from_secs(300)),
@@ -897,6 +930,34 @@ mod tests {
 
         let none = StatusModel { cost: None, ..model };
         assert!(none.right_figures().iter().all(|f| !f.text.starts_with('$')));
+    }
+
+    /// A guardian's spend stands beside the context's own, never inside it, and
+    /// is the first figure to go when the row is crowded.
+    #[test]
+    fn cost_outside_turns_is_its_own_figure_and_yields_first() {
+        let roles = [("guardian".to_string(), priced(30_000, 2, 0)), ("judge".to_string(), priced(12_000, 1, 1))];
+        let model = StatusModel {
+            here: Some(HereCell { label: "kaijutsu".into(), ask: false }),
+            mode: "-- NORMAL --".to_string(),
+            cost: Some(priced(1_240_000, 3, 0)),
+            side_cost: side_cost_total(&roles),
+            connection: None,
+            ..Default::default()
+        };
+        let texts: Vec<String> = model.right_figures().into_iter().map(|f| f.text).collect();
+        assert_eq!(texts[2..4], ["$1.24", "side $0.042+"]);
+        let row = |width| -> String {
+            status_line(&model, width, &Palette::builtin()).spans.iter().map(|s| s.content.to_string()).collect()
+        };
+        assert!(row(100).contains("side $0.042+"), "{}", row(100));
+        let full = row(100).split_whitespace().collect::<Vec<_>>().join("  ").chars().count() as u16;
+        let tight = row(full - 6);
+        assert!(!tight.contains("side") && tight.contains("$1.24") && tight.contains("NORMAL") && tight.contains("kaijutsu"), "{tight}");
+
+        assert_eq!(side_cost_total(&[]), None);
+        let free = StatusModel { side_cost: Some(priced(0, 4, 0)), ..model };
+        assert!(free.right_figures().iter().all(|f| !f.text.starts_with("side")));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use rusqlite::params;
 
 use kaijutsu_types::ContextId;
 
-use super::{KernelDb, KernelDbError, KernelDbResult, RawUsage, blob_param};
+use super::{KernelDb, KernelDbError, KernelDbResult, RawUsage, blob_param, read_context_id};
 
 /// One call to record.
 #[derive(Debug, Clone)]
@@ -40,6 +40,7 @@ pub enum SideCost {
 /// known the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideCallGroup {
+    pub context_id: ContextId,
     pub role: String,
     pub provider: String,
     pub model: String,
@@ -81,14 +82,17 @@ impl KernelDb {
         Ok(())
     }
 
-    /// A context's calls summed per role, model, how their cost is known, and
-    /// the price in force when each started.
-    pub fn side_call_groups(&self, context: ContextId) -> KernelDbResult<Vec<SideCallGroup>> {
-        let mut stmt = self.conn.prepare(
+    /// The calls about one context, or about every context, summed per context,
+    /// role, model, how their cost is known, and the price in force when each
+    /// started. Calls about no context are left out.
+    pub fn side_call_groups(&self, context: Option<ContextId>) -> KernelDbResult<Vec<SideCallGroup>> {
+        // Two filters rather than `?1 IS NULL OR`, which would not use the index.
+        let filter = if context.is_some() { "s.context_id = ?1" } else { "s.context_id IS NOT NULL" };
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT role, provider, model, known, price_id, COUNT(*), COALESCE(SUM(reported_cost_micros), 0),
                     COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
                     COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(cache_write_1h_tokens), 0),
-                    COALESCE(SUM(reasoning_tokens), 0)
+                    COALESCE(SUM(reasoning_tokens), 0), context_id
              FROM (
                 SELECT s.*,
                        CASE WHEN s.reported_cost_micros IS NOT NULL THEN 'reported'
@@ -97,12 +101,13 @@ impl KernelDb {
                        (SELECT p.price_id FROM model_prices p
                          WHERE p.provider = s.provider AND p.model = s.model AND p.effective_from <= s.started_at
                          ORDER BY p.effective_from DESC, p.price_id DESC LIMIT 1) AS price_id
-                FROM side_calls s WHERE s.context_id = ?1
+                FROM side_calls s WHERE {filter}
              )
-             GROUP BY role, provider, model, known, price_id
-             ORDER BY role, provider, model, known, price_id",
-        )?;
-        let rows = stmt.query_map(params![blob_param(context.as_bytes())], |row| {
+             GROUP BY context_id, role, provider, model, known, price_id
+             ORDER BY context_id, role, provider, model, known, price_id",
+        ))?;
+        let bound = context.map(|c| blob_param(c.as_bytes()).to_vec());
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
             let sum = |at: usize| row.get::<_, i64>(at).map(|n| n.max(0) as u64);
             let known: String = row.get(3)?;
             let cost = match known.as_str() {
@@ -120,7 +125,7 @@ impl KernelDb {
                     price_id: row.get(4)?,
                 },
             };
-            Ok(SideCallGroup { role: row.get(0)?, provider: row.get(1)?, model: row.get(2)?, calls: sum(5)?, cost })
+            Ok(SideCallGroup { context_id: read_context_id(row, 13)?, role: row.get(0)?, provider: row.get(1)?, model: row.get(2)?, calls: sum(5)?, cost })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
