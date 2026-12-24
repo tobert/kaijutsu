@@ -534,7 +534,7 @@ impl KjDispatcher {
 
         if resolved.backend_kind == crate::llm::BackendKind::Council {
             return KjResult::Err(
-                "kj gate replay: replay supports chat guardians and decisions backends, not council v2 servers"
+                "kj gate replay: replay supports chat guardians and decisions backends, not council (/v1/nagaya) servers"
                     .to_string(),
             );
         }

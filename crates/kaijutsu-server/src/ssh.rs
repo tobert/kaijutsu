@@ -647,7 +647,7 @@ impl SshServer {
         // inside `create_shared_kernel`, so building a kernel does not spawn subprocesses.
         crate::rpc::start_external_mcp_servers(&shared_kernel.kernel).await;
 
-        // Build/pin council v2 seats off the startup path so a slow server cannot delay serving.
+        // Build/pin council seats off the startup path so a slow server cannot delay serving.
         shared_kernel.kernel.start_council_seats();
 
         let registry = Arc::new(ServerRegistry {

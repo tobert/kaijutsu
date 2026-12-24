@@ -31,7 +31,7 @@ pub enum BackendKind {
     /// OpenAI Responses API on a signed-in ChatGPT plan (no key or `base_url`).
     #[serde(rename = "chatgpt")]
     ChatGpt,
-    /// Council v2 server (chat turns, gate decisions, embeddings; requires `base_url`).
+    /// Nagaya (/v1/nagaya) server (chat turns, gate decisions, embeddings; requires `base_url`).
     Council,
     /// Google Gemini API (defaults to Google AI Studio; optional `base_url`).
     Gemini,
