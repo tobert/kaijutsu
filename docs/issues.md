@@ -819,7 +819,7 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 - **Wire from the URL path.** `--base-url` is the full endpoint and its path (`/api/alpha/decisions`, `/v1beta/decisions`, or `/v1/decisions`) picks the wire. A proxy that rewrites the path needs an explicit setting, which the `backends` table has no column for.
 - **`data_collection`.** OpenRouter takes `provider.data_collection = "deny"` on a decisions request; kaijutsu backends have no such setting, so none is sent.
 - **Character model on a decisions backend.** `kj character model set` accepts one; the refusal comes at `kj context create`. A backend whose kind is changed to `decisions` after contexts copied its model fails at the turn instead (`Provider::stream` refuses).
-- **Cost and usage.** `kj backend decide` prints tokens and cost; a gate call records neither yet.
+- **Cost and usage.** See "Token and cost accounting open items".
 
 ## ChatGPT plan backend
 
@@ -974,6 +974,13 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Error usage & split pricing.** Turn errors during cancellation drop usage; provider cache fields (lemonade/llama.cpp) need validation.
 - **Granular cost tracking.** Cost is tracked as a context lifetime total without per-model breakdowns or per-turn cost in `kj context turns`.
 - **Tool pricing & peak rates.** Provider-billed tool uses lack automated capture, and fixed pricing models undercount peak-rate or long-prompt billing tiers.
+- **Calls outside a turn reach no context total.** The chat guardian, the Decisions judge and `kj gate replay` call `record_turn_spend` with no turn, so only OTel sees them. `kj backend decide` and the council judge (`council/gate.rs::ask_within`) record nothing. Embedding replies' usage is never read. These need a record of their own, keyed by context and role, not an invented turn.
+- **Decisions usage is dropped on failure, and its reported cost always.** The judge and replay record only a reply that parsed. `DecisionUsage.cost`, the provider's own dollar figure, is printed by `kj backend decide` and kept nowhere.
+- **A call with no usage report leaves no trace.** A timeout or cancel before the counts arrive should read as unknown.
+- **The meter cannot separate roles.** `gen_ai.client.*` carries provider, model and token type. Add the role to the metric; keep the context id on spans.
+- **Token counts overlap by provider.** `input` includes cached tokens for some providers and not others (`pricing.rs::InputStyle`), so a script that multiplies counts by the `/run/prices` rates would bill a cache hit twice. Record counts that do not overlap before exposing them.
+- **Prices are usd only.** The CSV has `unit` and `per` columns, but the tables hold micro-dollars and the reader refuses anything else. One rates table keyed by meter and unit would replace `model_prices` and `tool_prices`.
+- **Not audited.** Speech and media generation, and MCP servers that spend on their own.
 
 ## Senpai/Kohai branch merge & Root console
 
