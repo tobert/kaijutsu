@@ -515,6 +515,40 @@ pub enum ContentBlock {
 }
 
 impl ContentBlock {
+    /// Builds a Gemini Decisions media block from a CAS object's hash, MIME
+    /// type, and optional base64 bytes, reusing [`crate::llm::gemini_wire_type`]
+    /// and [`crate::llm::media_or_marker`]. Unsupported MIME types, unrecorded
+    /// types, or missing bytes fall back to a [`ContentBlock::Text`] marker.
+    pub fn from_cas_media(
+        hash: &str,
+        media_type: &str,
+        data_base64: Option<&str>,
+        resolution: Option<MediaResolution>,
+    ) -> Self {
+        match crate::llm::media_or_marker(
+            hash,
+            media_type,
+            data_base64,
+            |t| crate::llm::gemini_wire_type(t).is_some() || t.eq_ignore_ascii_case("application/pdf"),
+            "PNG/JPEG/WebP/HEIC/HEIF images, WAV/MP3/M4A/AIFF/AAC/OGG/FLAC/WebM/Opus audio, video, and PDF documents",
+        ) {
+            Ok(data) => {
+                let wire_type = crate::llm::gemini_wire_type(media_type).unwrap_or(media_type);
+                let source = MediaSource::Inline { data: data.to_string(), mime_type: wire_type.to_string() };
+                if wire_type.to_ascii_lowercase().starts_with("image/") {
+                    Self::Image { source, resolution }
+                } else if wire_type.to_ascii_lowercase().starts_with("audio/") {
+                    Self::Audio { source }
+                } else if wire_type.to_ascii_lowercase().starts_with("video/") {
+                    Self::Video { source, resolution }
+                } else {
+                    Self::Document { source }
+                }
+            }
+            Err(marker) => Self::Text { text: marker },
+        }
+    }
+
     /// Serializes this block in Gemini's Decisions API `input` array shape.
     pub fn to_gemini_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
@@ -1416,6 +1450,34 @@ mod tests {
             &score,
         )
         .is_err());
+    }
+
+    #[test]
+    fn from_cas_media_maps_wire_types_and_falls_back_to_markers() {
+        let m4a = ContentBlock::from_cas_media("h1", "audio/x-m4a", Some("AAAA"), None);
+        assert_eq!(
+            m4a.to_gemini_json(),
+            json!({"type": "audio", "data": "AAAA", "mime_type": "audio/m4a"})
+        );
+        let wav = ContentBlock::from_cas_media("h2", "audio/x-wav", Some("BBBB"), None);
+        assert_eq!(
+            wav.to_gemini_json(),
+            json!({"type": "audio", "data": "BBBB", "mime_type": "audio/wav"})
+        );
+        let png = ContentBlock::from_cas_media("h3", "image/png", Some("CCCC"), Some(MediaResolution::High));
+        assert_eq!(
+            png.to_gemini_json(),
+            json!({"type": "image", "data": "CCCC", "mime_type": "image/png", "resolution": "high"})
+        );
+        let pdf = ContentBlock::from_cas_media("h4", "application/pdf", Some("DDDD"), None);
+        assert_eq!(
+            pdf.to_gemini_json(),
+            json!({"type": "document", "data": "DDDD", "mime_type": "application/pdf"})
+        );
+        let missing = ContentBlock::from_cas_media("h5", "audio/wav", None, None);
+        assert!(matches!(missing, ContentBlock::Text { text } if text.contains("h5") && text.contains("not found")));
+        let bad_type = ContentBlock::from_cas_media("h6", "application/octet-stream", Some("EEEE"), None);
+        assert!(matches!(bad_type, ContentBlock::Text { text } if text.contains("h6")));
     }
 
     /// OpenRouter's reply to a choice, as a live probe recorded it.
