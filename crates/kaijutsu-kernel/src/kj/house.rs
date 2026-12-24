@@ -13,7 +13,7 @@ use crate::mcp::{Capability, ContextToolBinding};
 /// House verbs. Dedicated grants can expose `kj transport` or `kj cc`.
 pub(crate) const HOUSE_VERBS: &[&str] = &[
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
-    "db", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
+    "db", "decide", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
     "preset", "price", "rc", "roster", "swap", "system", "transport",
 ];
 
