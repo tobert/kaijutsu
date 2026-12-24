@@ -226,12 +226,337 @@ impl Choice {
     }
 }
 
+/// One `noul` (yes/no) question: probability from 0 to 1 that the answer is yes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Noul {
+    /// The question, as the model reads it.
+    pub instructions: String,
+    /// Optional description of what a `true` (yes) answer means.
+    pub true_criteria: Option<String>,
+    /// Optional description of what a `false` (no) answer means.
+    pub false_criteria: Option<String>,
+    /// Auxiliary question: a missing or malformed answer is omitted instead of
+    /// failing the whole reply.
+    pub optional: bool,
+}
+
+impl Noul {
+    /// A yes/no question with instructions.
+    pub fn new(instructions: impl Into<String>) -> Self {
+        Self {
+            instructions: instructions.into(),
+            true_criteria: None,
+            false_criteria: None,
+            optional: false,
+        }
+    }
+
+    /// Sets optional descriptions for `true` and `false` outcomes.
+    pub fn with_criteria(mut self, true_criteria: impl Into<String>, false_criteria: impl Into<String>) -> Self {
+        self.true_criteria = Some(true_criteria.into());
+        self.false_criteria = Some(false_criteria.into());
+        self
+    }
+
+    /// Marks this question auxiliary.
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    /// Refuses empty instructions or empty criterion descriptions when set.
+    pub fn validate(&self, id: &str) -> Result<(), DecideError> {
+        let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
+        if self.instructions.trim().is_empty() {
+            return Err(bad("its instructions are empty; say what to decide".into()));
+        }
+        if let Some(t) = &self.true_criteria
+            && t.trim().is_empty()
+        {
+            return Err(bad("true criterion description is empty".into()));
+        }
+        if let Some(f) = &self.false_criteria
+            && f.trim().is_empty()
+        {
+            return Err(bad("false criterion description is empty".into()));
+        }
+        Ok(())
+    }
+
+    /// Serializes this question in Gemini's Decisions API shape.
+    pub fn to_gemini_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("type".into(), serde_json::Value::String("noul".into()));
+        map.insert("instructions".into(), serde_json::Value::String(self.instructions.clone()));
+        if self.true_criteria.is_some() || self.false_criteria.is_some() {
+            let mut criteria = serde_json::Map::new();
+            if let Some(t) = &self.true_criteria {
+                criteria.insert("true".into(), serde_json::Value::String(t.clone()));
+            }
+            if let Some(f) = &self.false_criteria {
+                criteria.insert("false".into(), serde_json::Value::String(f.clone()));
+            }
+            map.insert("criteria".into(), serde_json::Value::Object(criteria));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+/// One `score` (ordered rubric) question: 2 to [`MAX_CHOICE_OPTIONS`] ordered levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Score {
+    /// The question, as the model reads it.
+    pub instructions: String,
+    /// Ordered level descriptions from lowest to highest.
+    pub levels: Vec<String>,
+    /// Auxiliary question: a missing or malformed answer is omitted instead of
+    /// failing the whole reply.
+    pub optional: bool,
+}
+
+impl Score {
+    /// A rubric question from its instructions and ordered level descriptions.
+    pub fn new<V: Into<String>>(instructions: impl Into<String>, levels: impl IntoIterator<Item = V>) -> Self {
+        Self {
+            instructions: instructions.into(),
+            levels: levels.into_iter().map(Into::into).collect(),
+            optional: false,
+        }
+    }
+
+    /// Marks this question auxiliary.
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    /// Refuses empty instructions, fewer than 2 or more than
+    /// [`MAX_CHOICE_OPTIONS`] levels, or any empty level description.
+    pub fn validate(&self, id: &str) -> Result<(), DecideError> {
+        let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
+        if self.instructions.trim().is_empty() {
+            return Err(bad("its instructions are empty; say what to decide".into()));
+        }
+        let n = self.levels.len();
+        if !(2..=MAX_CHOICE_OPTIONS).contains(&n) {
+            return Err(bad(format!("a score needs 2 to {MAX_CHOICE_OPTIONS} levels, got {n}")));
+        }
+        if let Some((idx, _)) = self.levels.iter().enumerate().find(|(_, l)| l.trim().is_empty()) {
+            return Err(bad(format!("level {idx} description is empty")));
+        }
+        Ok(())
+    }
+
+    /// Serializes this question in Gemini's Decisions API shape.
+    pub fn to_gemini_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "score",
+            "instructions": self.instructions,
+            "criteria": self.levels,
+        })
+    }
+}
+
+/// One `noul` answer, checked for probability bounds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NoulAnswer {
+    /// Probability from 0 to 1 that the answer is yes/true.
+    pub noul: f64,
+    /// The provider's confidence, when it reports one.
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+impl NoulAnswer {
+    /// Reads and validates a `noul` answer JSON object.
+    pub fn parse_and_check(value: &serde_json::Value, id: &str) -> Result<Self, DecideError> {
+        let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
+        let ans: Self = serde_json::from_value(value.clone())
+            .map_err(|e| mismatch(format!("unreadable noul answer: {e}")))?;
+        if !ans.noul.is_finite() || !(0.0..=1.0).contains(&ans.noul) {
+            return Err(mismatch(format!("noul probability {} is outside 0..=1", ans.noul)));
+        }
+        if let Some(c) = ans.confidence
+            && (!c.is_finite() || !(0.0..=1.0).contains(&c))
+        {
+            return Err(mismatch(format!("confidence {c} is outside 0..=1")));
+        }
+        Ok(ans)
+    }
+}
+
+/// One `score` answer, checked against its rubric's probabilities.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ScoreAnswer {
+    /// Expected weighted score across the rubric levels.
+    pub score: f64,
+    /// Probability for each level label.
+    pub probabilities: BTreeMap<String, f64>,
+    /// Optional provider legend mapping level label to description.
+    #[serde(default)]
+    pub legend: BTreeMap<String, String>,
+    /// The provider's confidence, when it reports one.
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+impl ScoreAnswer {
+    /// Reads and validates a `score` answer JSON object.
+    pub fn parse_and_check(value: &serde_json::Value, id: &str, question: &Score) -> Result<Self, DecideError> {
+        let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
+        let ans: Self = serde_json::from_value(value.clone())
+            .map_err(|e| mismatch(format!("unreadable score answer: {e}")))?;
+        if !ans.score.is_finite() {
+            return Err(mismatch(format!("score {} is not finite", ans.score)));
+        }
+        if ans.probabilities.len() != question.levels.len() {
+            return Err(mismatch(format!(
+                "expected {} level probabilities, got {}",
+                question.levels.len(),
+                ans.probabilities.len()
+            )));
+        }
+        let mut sum = 0.0;
+        for (label, &p) in &ans.probabilities {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(mismatch(format!("probability for level {label:?} is {p}, outside 0..=1")));
+            }
+            sum += p;
+        }
+        if (sum - 1.0).abs() > PROBABILITY_SUM_TOLERANCE {
+            return Err(mismatch(format!("probabilities sum to {sum}, expected 1.0")));
+        }
+        if let Some(c) = ans.confidence
+            && (!c.is_finite() || !(0.0..=1.0).contains(&c))
+        {
+            return Err(mismatch(format!("confidence {c} is outside 0..=1")));
+        }
+        Ok(ans)
+    }
+}
+
+/// Media resolution hint for Gemini Decisions image and video content blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaResolution {
+    Low,
+    Medium,
+    High,
+}
+
+impl MediaResolution {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Source payload for a multimodal content block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaSource {
+    /// Base64-encoded inline bytes and their MIME type (never generic binary).
+    Inline { data: String, mime_type: String },
+    /// Public/signed HTTPS URL, Files API URI, or `gs://` URI and its MIME type.
+    Uri { uri: String, mime_type: String },
+}
+
+impl MediaSource {
+    fn validate(&self, id: &str) -> Result<(), DecideError> {
+        let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
+        match self {
+            Self::Inline { data, mime_type } => {
+                if data.trim().is_empty() {
+                    return Err(bad("inline media data is empty".into()));
+                }
+                if mime_type.trim().is_empty() {
+                    return Err(bad("inline media mime_type is empty".into()));
+                }
+            }
+            Self::Uri { uri, mime_type } => {
+                if uri.trim().is_empty() {
+                    return Err(bad("media uri is empty".into()));
+                }
+                if mime_type.trim().is_empty() {
+                    return Err(bad("media mime_type is empty".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_into(&self, map: &mut serde_json::Map<String, serde_json::Value>) {
+        match self {
+            Self::Inline { data, mime_type } => {
+                map.insert("data".into(), serde_json::Value::String(data.clone()));
+                map.insert("mime_type".into(), serde_json::Value::String(mime_type.clone()));
+            }
+            Self::Uri { uri, mime_type } => {
+                map.insert("uri".into(), serde_json::Value::String(uri.clone()));
+                map.insert("mime_type".into(), serde_json::Value::String(mime_type.clone()));
+            }
+        }
+    }
+}
+
+/// One content block for Gemini Decisions multimodal `input`.
+///
+/// Mirrors the Gemini Interactions API content block schema (`text`, `image`,
+/// `audio`, `video`, `document`). Tool-call, tool-result, and thought blocks
+/// are not supported by the Decisions endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentBlock {
+    Text { text: String },
+    Image { source: MediaSource, resolution: Option<MediaResolution> },
+    Audio { source: MediaSource },
+    Video { source: MediaSource, resolution: Option<MediaResolution> },
+    Document { source: MediaSource },
+}
+
+impl ContentBlock {
+    /// Serializes this block in Gemini's Decisions API `input` array shape.
+    pub fn to_gemini_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        match self {
+            Self::Text { text } => {
+                map.insert("type".into(), serde_json::Value::String("text".into()));
+                map.insert("text".into(), serde_json::Value::String(text.clone()));
+            }
+            Self::Image { source, resolution } => {
+                map.insert("type".into(), serde_json::Value::String("image".into()));
+                source.insert_into(&mut map);
+                if let Some(res) = resolution {
+                    map.insert("resolution".into(), serde_json::Value::String(res.as_str().into()));
+                }
+            }
+            Self::Audio { source } => {
+                map.insert("type".into(), serde_json::Value::String("audio".into()));
+                source.insert_into(&mut map);
+            }
+            Self::Video { source, resolution } => {
+                map.insert("type".into(), serde_json::Value::String("video".into()));
+                source.insert_into(&mut map);
+                if let Some(res) = resolution {
+                    map.insert("resolution".into(), serde_json::Value::String(res.as_str().into()));
+                }
+            }
+            Self::Document { source } => {
+                map.insert("type".into(), serde_json::Value::String("document".into()));
+                source.insert_into(&mut map);
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 /// A checked request: one model, the state, and the questions, on one wire.
 #[derive(Debug, Clone)]
 pub struct DecisionRequest {
     wire: Wire,
     model: String,
     state: serde_json::Value,
+    input_blocks: Option<Vec<ContentBlock>>,
     questions: BTreeMap<String, Choice>,
 }
 
@@ -249,13 +574,50 @@ impl DecisionRequest {
         for (id, q) in &questions {
             q.validate(id)?;
         }
-        Ok(Self { wire, model: model.into(), state, questions })
+        Ok(Self { wire, model: model.into(), state, input_blocks: None, questions })
+    }
+
+    /// Attaches multimodal content blocks for a [`Wire::Gemini`] request.
+    /// When set, `body()` sends `input` as the block array and ignores `state`
+    /// (even when `state` is non-null). Rejects empty `blocks`, non-Gemini
+    /// wires, and blocks with empty text, data, uri, or mime_type.
+    pub fn with_input_blocks(mut self, blocks: Vec<ContentBlock>) -> Result<Self, DecideError> {
+        if self.wire != Wire::Gemini {
+            return Err(DecideError::InvalidQuestion {
+                id: "input".into(),
+                why: format!("multimodal input blocks are only supported on Gemini, not {}", self.wire.label()),
+            });
+        }
+        if blocks.is_empty() {
+            return Err(DecideError::InvalidQuestion {
+                id: "input".into(),
+                why: "input blocks must not be empty".into(),
+            });
+        }
+        for (idx, block) in blocks.iter().enumerate() {
+            let id = format!("input[{idx}]");
+            match block {
+                ContentBlock::Text { text } if text.trim().is_empty() => {
+                    return Err(DecideError::InvalidQuestion {
+                        id,
+                        why: "text content block is empty".into(),
+                    });
+                }
+                ContentBlock::Text { .. } => {}
+                ContentBlock::Image { source, .. }
+                | ContentBlock::Audio { source }
+                | ContentBlock::Video { source, .. }
+                | ContentBlock::Document { source } => source.validate(&id)?,
+            }
+        }
+        self.input_blocks = Some(blocks);
+        Ok(self)
     }
 
     /// The JSON body for this request's wire. Gemini and OpenAI read their
-    /// context as text, so a JSON `state` goes as its pretty-printed text and
-    /// a string `state` as itself. OpenAI's `questions` is an array of
-    /// `{type, name, instructions, choices}`.
+    /// context as text (unless Gemini has multimodal `input_blocks`), so a JSON
+    /// `state` goes as its pretty-printed text and a string `state` as itself.
+    /// OpenAI's `questions` is an array of `{type, name, instructions, choices}`.
     pub fn body(&self) -> serde_json::Value {
         let input_text = || match &self.state {
             serde_json::Value::String(s) => s.clone(),
@@ -303,11 +665,17 @@ impl DecisionRequest {
                 "state": self.state,
                 "questions": questions,
             }),
-            Wire::Gemini => serde_json::json!({
-                "model": self.model,
-                "input": input_text(),
-                "questions": questions,
-            }),
+            Wire::Gemini => {
+                let input = match &self.input_blocks {
+                    Some(blocks) => serde_json::Value::Array(blocks.iter().map(ContentBlock::to_gemini_json).collect()),
+                    None => serde_json::Value::String(input_text()),
+                };
+                serde_json::json!({
+                    "model": self.model,
+                    "input": input,
+                    "questions": questions,
+                })
+            }
             Wire::OpenAi => unreachable!("an OpenAI body returned above"),
         }
     }
@@ -941,6 +1309,113 @@ mod tests {
         );
         let text_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", "plain text".into(), one("v", q)).unwrap();
         assert_eq!(text_state.body()["input"], "plain text");
+    }
+
+    #[test]
+    fn a_gemini_request_accepts_multimodal_input_blocks() {
+        let q = Choice::new("which", [("a", "first"), ("b", "second")]);
+        let blocks = vec![
+            ContentBlock::Text { text: "Inspect this bundle".into() },
+            ContentBlock::Image {
+                source: MediaSource::Inline { data: "iVBORw==".into(), mime_type: "image/png".into() },
+                resolution: Some(MediaResolution::Low),
+            },
+            ContentBlock::Audio {
+                source: MediaSource::Uri { uri: "https://example.com/clip.wav".into(), mime_type: "audio/wav".into() },
+            },
+            ContentBlock::Video {
+                source: MediaSource::Uri { uri: "https://example.com/demo.mp4".into(), mime_type: "video/mp4".into() },
+                resolution: Some(MediaResolution::Medium),
+            },
+            ContentBlock::Document {
+                source: MediaSource::Inline { data: "JVBERi0=".into(), mime_type: "application/pdf".into() },
+            },
+        ];
+        let req = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", json!(null), one("v", q.clone()))
+            .unwrap()
+            .with_input_blocks(blocks.clone())
+            .unwrap();
+        assert_eq!(
+            req.body()["input"],
+            json!([
+                {"type": "text", "text": "Inspect this bundle"},
+                {"type": "image", "data": "iVBORw==", "mime_type": "image/png", "resolution": "low"},
+                {"type": "audio", "uri": "https://example.com/clip.wav", "mime_type": "audio/wav"},
+                {"type": "video", "uri": "https://example.com/demo.mp4", "mime_type": "video/mp4", "resolution": "medium"},
+                {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+            ])
+        );
+
+        let empty = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", json!(null), one("v", q.clone()))
+            .unwrap()
+            .with_input_blocks(vec![]);
+        assert!(matches!(empty, Err(DecideError::InvalidQuestion { .. })));
+
+        let wrong_wire = DecisionRequest::new(Wire::OpenRouter, "typesafe/jev-1.13", json!({}), one("v", q))
+            .unwrap()
+            .with_input_blocks(blocks);
+        assert!(matches!(wrong_wire, Err(DecideError::InvalidQuestion { .. })));
+    }
+
+    #[test]
+    fn noul_and_score_validate_serialize_and_check_answers() {
+        let noul = Noul::new("Is the image blurry?")
+            .with_criteria("Noticeably out of focus", "Sharp enough to read");
+        assert!(noul.validate("blur").is_ok());
+        assert_eq!(
+            noul.to_gemini_json(),
+            json!({
+                "type": "noul",
+                "instructions": "Is the image blurry?",
+                "criteria": {
+                    "true": "Noticeably out of focus",
+                    "false": "Sharp enough to read"
+                }
+            })
+        );
+        assert!(Noul::new("   ").validate("blur").is_err());
+
+        let ok_noul = NoulAnswer::parse_and_check(&json!({"noul": 0.85, "confidence": 0.92}), "blur").unwrap();
+        assert!((ok_noul.noul - 0.85).abs() < 1e-12);
+        assert!(NoulAnswer::parse_and_check(&json!({"noul": 1.2}), "blur").is_err());
+
+        let score = Score::new("Rate severity", ["low", "medium", "high"]);
+        assert!(score.validate("sev").is_ok());
+        assert_eq!(
+            score.to_gemini_json(),
+            json!({
+                "type": "score",
+                "instructions": "Rate severity",
+                "criteria": ["low", "medium", "high"]
+            })
+        );
+        assert!(Score::new("Rate severity", ["only one"]).validate("sev").is_err());
+        assert!(Score::new("Rate severity", ["low", "  "]).validate("sev").is_err());
+
+        let ok_score = ScoreAnswer::parse_and_check(
+            &json!({
+                "score": 1.4,
+                "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5},
+                "legend": {"0": "low", "1": "medium", "2": "high"},
+                "confidence": 0.8
+            }),
+            "sev",
+            &score,
+        )
+        .unwrap();
+        assert!((ok_score.score - 1.4).abs() < 1e-12);
+        assert!(ScoreAnswer::parse_and_check(
+            &json!({"score": 1.0, "probabilities": {"0": 0.5, "1": 0.5}}),
+            "sev",
+            &score,
+        )
+        .is_err());
+        assert!(ScoreAnswer::parse_and_check(
+            &json!({"score": 1.0, "probabilities": {"0": 0.2, "1": 0.2, "2": 0.2}}),
+            "sev",
+            &score,
+        )
+        .is_err());
     }
 
     /// OpenRouter's reply to a choice, as a live probe recorded it.
