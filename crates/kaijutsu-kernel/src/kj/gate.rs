@@ -86,6 +86,15 @@ impl GateOutcome {
         }
     }
 
+    /// A program that calls `kj yield` and that no policy allows. A stored ask
+    /// could run it after its turn has ended.
+    fn yield_not_allowed() -> Self {
+        Self {
+            verdict: GateVerdict::Denied, ask: None, reason: super::yield_intent::NOT_ALLOWED.into(),
+            cwd: ShellCwd::Context, judged: Vec::new(),
+        }
+    }
+
     fn unavailable_without_row(reason: String) -> Self {
         Self { verdict: GateVerdict::Unavailable, ask: None, reason, cwd: ShellCwd::Context, judged: Vec::new() }
     }
@@ -280,7 +289,8 @@ pub(crate) async fn run_gate(
     ledger_flows: &SharedLedgerFlowBus,
     config: &super::gate_policy::GateConfigLoad,
 ) -> GateOutcome {
-    if spec.origin != Origin::ShellGate {
+    // Policy alone decides a yield, so no judge is consulted about one.
+    if spec.origin != Origin::ShellGate || super::yield_intent::in_program(&spec.planned) {
         return run_gate_recorded(kernel, caller, spec, ledger_flows, config, None, &|_, _| Ok(())).await;
     }
     let shadow = crate::council::shadow::record_call(kernel, caller.inv.context_id, &spec, config).await;
@@ -426,7 +436,7 @@ pub(crate) async fn run_gate_recorded(
     judge: Option<crate::council::gate::JudgeVerdict>,
     record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
 ) -> GateOutcome {
-    let mut judge = judge;
+    let mut judge = judge.filter(|_| !super::yield_intent::in_program(&spec.planned));
     // A bump refuses before the gate runs, so the rules and asks the judge
     // was consulted under are read again first: one that arrived while the
     // judge read decides the submission, and the bump is dropped.
@@ -753,6 +763,12 @@ async fn run_gate_once(
     };
     let verdict = policy.verdict();
 
+    // The policy may have changed since PreCall read it. Refuse here, before
+    // an earlier answer is redeemed or an ask is stored.
+    if matches!(verdict, AskVerdict::Escalate) && super::yield_intent::in_program(&spec.planned) {
+        return GateOutcome::yield_not_allowed();
+    }
+
     // 2. Redeem an existing answer for asks without stored source (retry path).
     // Result-review answers belong to their retained execution owner.
     if matches!(verdict, AskVerdict::Escalate) && spec.origin != Origin::HookResult {
@@ -917,12 +933,9 @@ async fn run_gate_once(
             Ok(resolved) => resolved.reviewer(),
             Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
         };
-        ask.continuation_epoch = match db.continuation_epoch(context) {
-            Ok(epoch) => epoch,
-            Err(error) => return GateOutcome::unavailable_without_row(format!(
-                "approval gate could not snapshot continuation epoch: {error}"
-            )),
-        };
+        // Another drive can own the context's current epoch before this call
+        // reaches the gate. An unpinned ask still settles but cannot resume it.
+        ask.continuation_epoch = caller.inv.issuing_epoch();
         approval_span.record("reviewer.id", reviewer.to_string());
         let mut ask = ask;
         ask.reviewer_id = reviewer.as_bytes().to_vec();
@@ -1279,6 +1292,40 @@ mod tests {
         let spans = spans.0.lock().unwrap();
         let fields = spans.values().next().expect("fault gate span");
         assert!(!fields.contains_key("reviewer.id"), "unassigned reviewer stays unset");
+    }
+
+    #[tokio::test]
+    async fn approval_wake_belongs_to_its_issuer_not_the_latest_drive() {
+        for pinned in [false, true] {
+            let d = gate_dispatcher().await;
+            let mut caller = registered_caller(&d);
+            let context = caller.inv.context_id.unwrap();
+            let old = d.kernel_db().lock().begin_continuation(context, 100).unwrap().epoch;
+            caller.inv.bind_turn(kaijutsu_types::TurnId::new(), pinned.then_some(old));
+            let newer = d.kernel_db().lock().begin_continuation(context, 200).unwrap().epoch;
+            assert_ne!(old, newer);
+            let outcome = run_gate(d.kernel(), &caller, cc_spec("pending"), d.kernel.ledger_flows(),
+                &crate::kj::gate_policy::no_config()).await;
+            let ask = outcome.ask.expect("a durable ask");
+            let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
+            assert_eq!(row.continuation_epoch, pinned.then_some(old));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_yield_no_policy_allows_is_refused_without_a_row() {
+        let d = gate_dispatcher().await;
+        let caller = registered_caller(&d);
+        for source in ["kj yield --inert --reason wait", "echo ready; kj yield --done --feedback x"] {
+            let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
+            let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(),
+                &crate::kj::gate_policy::no_config()).await;
+            assert_eq!(outcome.verdict, GateVerdict::Denied, "{source}: {}", outcome.reason);
+            assert!(outcome.ask.is_none() && outcome.reason.contains("kj yield"), "{source}: {}", outcome.reason);
+        }
+        let db = d.kernel_db().lock();
+        assert!(db.list_unresolved_asks().unwrap().is_empty());
+        assert!(approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap().is_empty());
     }
 
     #[tokio::test]

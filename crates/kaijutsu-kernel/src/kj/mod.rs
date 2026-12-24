@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod block;
 pub mod board;
 mod wait_topic;
+mod wait_schedule;
 pub mod cache;
 pub mod cas;
 pub mod cc;
@@ -89,6 +90,7 @@ pub mod tool;
 pub mod transport;
 pub mod vfs;
 pub mod wait;
+pub(crate) mod yield_intent;
 pub mod workspace;
 
 use std::sync::Arc;

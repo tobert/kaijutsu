@@ -79,11 +79,19 @@ impl TailFilter {
 #[derive(Parser, Debug)]
 #[command(
     name = "wait",
-    about = "Wait for a turn, shell operation, ask, kaish job, incoming drift, or board post.",
+    about = "Wait for a turn, shell operation, ask, kaish job, incoming drift, board post, or timer.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
 pub(crate) struct WaitArgs {
+    /// Wait once for 1–3600 seconds. Cancelling the command stops the timer.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600),
+        conflicts_with_all = ["operation", "ask", "job", "from", "topic", "after", "since", "timeout", "max_blocks", "max_bytes", "include", "target"])]
+    timer: Option<u64>,
+    /// With --from or --topic, recheck after 1, 1, 4, 4 and 40 minutes, then stop.
+    /// The default timeout is 120s. Use --timeout 1h for the full 50-minute schedule.
+    #[arg(long, conflicts_with = "timer")]
+    adaptive: bool,
     /// Wait for this shell operation to finish, including any approval wait.
     #[arg(long, conflicts_with_all = ["ask", "job", "since"])]
     operation: Option<String>,
@@ -288,16 +296,30 @@ impl KjDispatcher {
             }
         };
 
+        if let Some(seconds) = parsed.timer {
+            return tokio::select! {
+                biased;
+                _ = caller.cancel.cancelled() => KjResult::Err("kj wait: cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_secs(seconds)) => KjResult::ok_ephemeral_with_data(
+                    format!("Timer elapsed after {seconds}s"), ContentType::Plain,
+                    serde_json::json!({"kind":"timer", "status":"elapsed", "seconds":seconds}),
+                ),
+            };
+        }
+
         if parsed.from.is_some() || parsed.topic.is_some() {
             let Some(deadline) = Instant::now().checked_add(Duration::from_secs(parsed.timeout)) else {
                 return KjResult::Err("kj wait: --timeout is too large".into());
             };
+            let schedule = super::wait_schedule::Schedule::new(Instant::now(), deadline, parsed.adaptive);
             if let Some(sender) = parsed.from.as_deref() {
-                return self.wait_for_drift(sender, parsed.since.as_deref(), deadline, caller).await;
+                return self.wait_for_drift(sender, parsed.since.as_deref(), schedule, caller).await;
             }
             if let Some(topic) = parsed.topic.as_deref() {
-                return self.wait_for_topic(topic, parsed.after, deadline, caller).await;
+                return self.wait_for_topic_scheduled(topic, parsed.after, schedule, caller).await;
             }
+        } else if parsed.adaptive {
+            return KjResult::Err("kj wait: --adaptive requires --from or --topic".into());
         }
 
         let target = {
@@ -422,7 +444,7 @@ impl KjDispatcher {
 
     /// A fresh waiter takes the current version as its floor. A delivery after
     /// that read but before subscribe is still in the first durable scan.
-    async fn wait_for_drift(&self, sender_name: &str, since: Option<&str>, deadline: Instant, caller: &KjCaller) -> KjResult {
+    async fn wait_for_drift(&self, sender_name: &str, since: Option<&str>, mut schedule: super::wait_schedule::Schedule, caller: &KjCaller) -> KjResult {
         let context = match caller.require_context() {
             Ok(id) => id,
             Err(result) => return result,
@@ -504,9 +526,9 @@ impl KjDispatcher {
                         "cursor":cursor, "block_id":id.to_key(), "body":block.content}),
                 );
             }
-            if Instant::now() >= deadline {
+            let Some(deadline) = schedule.next(Instant::now()) else {
                 return timeout(after);
-            }
+            };
             if more {
                 // Catch-up scans bounded pages, and yields between them so the
                 // cancellation owner can run even after a large hidden prefix.
@@ -516,7 +538,8 @@ impl KjDispatcher {
             tokio::select! {
                 biased;
                 _ = caller.cancel.cancelled() => return cancelled(),
-                _ = tokio::time::sleep_until(deadline) => return timeout(after),
+                // A delivery may already be durable when both branches become ready.
+                _ = tokio::time::sleep_until(deadline) => continue,
                 event = sub.recv_event() => match event {
                     Some(FlowRecv::Message(_)) => {},
                     Some(FlowRecv::Terminated(_)) => sub = subscribe(),
@@ -771,6 +794,86 @@ mod tests {
         assert!(WaitArgs::try_parse_from(["--job", "1", "--since", "block"]).is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_wait_is_scoped_and_parks_after_five_checks() {
+        let d = test_dispatcher().await;
+        let caller = registered_caller(&d);
+        let invalid = d.dispatch(&[s("wait"), s("--adaptive")], &caller).await;
+        assert!(invalid.message().contains("--from or --topic"));
+        let posted = d.dispatch(&[s("board"), s("post"), s("."), s("--title"), s("Queue"), s("first")], &caller).await;
+        let data = data_of(&posted);
+        let topic = data["short_id"].as_str().unwrap();
+        let start = Instant::now();
+        let result = d.dispatch(&[s("wait"), s("--topic"), s(topic), s("--after"), s("1"),
+            s("--adaptive"), s("--timeout"), s("1h")], &caller).await;
+        assert_eq!(data_of(&result)["reason"], "timeout");
+        assert_eq!(start.elapsed(), Duration::from_secs(3000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_wait_respects_default_and_earlier_explicit_deadlines() {
+        let d = test_dispatcher().await;
+        let (_, _, _, receiver) = drift_fixture(&d);
+        for (timeout, seconds) in [(None, 120), (Some("17s"), 17), (Some("3m"), 180)] {
+            let mut args = vec![s("wait"), s("--from"), s(TEST_PERFORMER), s("--adaptive")];
+            if let Some(value) = timeout {
+                args.extend([s("--timeout"), s(value)]);
+            }
+            let start = Instant::now();
+            let result = d.dispatch(&args, &receiver).await;
+            assert_eq!(data_of(&result)["status"], "timeout");
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
+    fn timer_is_bounded_and_exclusive() {
+        for value in ["1", "3600"] {
+            assert!(WaitArgs::try_parse_from(["--timer", value]).is_ok());
+        }
+        for value in ["0", "3601", "1s", "-1", "1.5"] {
+            assert!(WaitArgs::try_parse_from(["--timer", value]).is_err());
+        }
+        for flag in ["--operation", "--ask", "--job", "--from", "--topic", "--since", "--timeout", "--max-blocks", "--max-bytes"] {
+            assert!(WaitArgs::try_parse_from(["--timer", "1", flag, "1"]).is_err(), "{flag}");
+        }
+        assert!(WaitArgs::try_parse_from(["--timer", "1", "--include", "text"]).is_err());
+        assert!(WaitArgs::try_parse_from(["--timer", "1", "target"]).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_finishes_once_or_cancels() {
+        let d = test_dispatcher().await;
+        let caller = registered_caller(&d);
+        let args = [s("wait"), s("--timer"), s("60")];
+        let start = Instant::now();
+        let result = d.dispatch(&args, &caller).await;
+        assert_eq!(data_of(&result), serde_json::json!({"kind":"timer", "status":"elapsed", "seconds":60}));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        let mut wait = std::pin::pin!(d.dispatch(&args, &caller));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        caller.cancel.cancel();
+        assert_eq!(wait.await.message(), "kj wait: cancelled");
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn topic_wait_cancels_and_releases_its_subscription() {
+        let d = test_dispatcher().await;
+        let caller = registered_caller(&d);
+        let posted = d.dispatch(&[s("board"), s("post"), s("."), s("--title"), s("Guide"), s("first")], &caller).await;
+        assert!(posted.is_ok(), "{}", posted.message());
+        let args = [s("wait"), s("--topic"), s("./guide"), s("--after"), s("1"), s("--timeout"), s("60")];
+        let flows = d.kernel().block_flows();
+        let before = flows.topic_subscribers("block.inserted");
+        let mut wait = std::pin::pin!(d.dispatch(&args, &caller));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(flows.topic_subscribers("block.inserted"), before + 1);
+        caller.cancel.cancel();
+        assert_eq!(wait.await.message(), "kj wait: cancelled");
+        assert_eq!(flows.topic_subscribers("block.inserted"), before);
+    }
+
     #[test]
     fn correspondence_wait_uses_a_character_and_its_own_cursor() {
         let parsed = WaitArgs::try_parse_from(["--from", "sender", "--since", "cursor", "--timeout", "4m"]).unwrap();
@@ -793,7 +896,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("waiter"), None, PrincipalId::new());
         let help = d.dispatch(&[s("wait"), s("--help")], &caller_with_context(ctx)).await;
-        for flag in ["--from", "--since", "--timeout", "--topic", "--after"] {
+        for flag in ["--from", "--since", "--timeout", "--topic", "--after", "--timer"] {
             assert!(help.message().contains(flag), "{}", help.message());
         }
         let r = d.dispatch(&[s("wait"), s("--from"), s(TEST_PERFORMER), s("--timeout"), s("0")],
@@ -848,6 +951,19 @@ mod tests {
         let outsider = d.dispatch(&drift_wait(Some(cursor), "0"), &caller_with_context(target)).await;
         assert_eq!(outsider.message(), "kj wait: --from requires a context you perform or own");
         assert!(!d.kernel().turn_in_flight(target));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drift_wait_checks_delivery_when_deadline_and_event_are_both_ready() {
+        let d = test_dispatcher().await;
+        let (source, target, sender, receiver) = drift_fixture(&d);
+        let args = drift_wait(None, "1");
+        let mut wait = std::pin::pin!(d.dispatch(&args, &receiver));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        d.block_store().insert_delivered_drift_as(target, None, "before deadline", source, None,
+            kaijutsu_types::DriftKind::Push, sender).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(data_of(&wait.await)["body"], "before deadline");
     }
 
     #[tokio::test(start_paused = true)]

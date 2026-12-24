@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
 use crate::ConversationMailbox;
+use crate::kj::yield_intent::YieldIntent;
 use super::interrupt::ContextInterruptState;
 
 struct ActiveTurn {
@@ -13,6 +14,9 @@ struct ActiveTurn {
     /// Who asked for the turn; `None` until startup is queued
     /// (`TurnLease::set_origin`).
     origin: Option<crate::flows::TurnOrigin>,
+    /// Only the lease that closed the mailbox may collect completions until
+    /// it unregisters. A queued turn has no such claim.
+    closing: Option<Vec<LiveInput>>,
 }
 
 type ActiveTurns = HashMap<ContextId, std::collections::BTreeMap<TurnId, ActiveTurn>>;
@@ -86,7 +90,7 @@ type Rotations = HashMap<ContextId, (Option<TurnId>, RotationState)>;
 enum RotationState {
     Reserved,
     Pending(PendingRotation),
-    Settling,
+    Settling(Vec<LiveInput>),
 }
 
 /// Keeps a settlement's slot in the registry until the settlement ends, so a
@@ -96,11 +100,24 @@ enum RotationState {
 pub(crate) struct RotationSettlement {
     rotations: Arc<parking_lot::Mutex<Rotations>>,
     context: ContextId,
+    held: bool,
+}
+
+impl RotationSettlement {
+    /// A completion either joins this queue or finds the fence gone and
+    /// checks idle admission itself. Never run admission under the registry lock.
+    pub(super) fn release(mut self) -> Vec<LiveInput> {
+        self.held = false;
+        let Some((_, RotationState::Settling(inputs))) = self.rotations.lock().remove(&self.context) else {
+            unreachable!("the settlement owns its rotation slot")
+        };
+        inputs
+    }
 }
 
 impl Drop for RotationSettlement {
     fn drop(&mut self) {
-        self.rotations.lock().remove(&self.context);
+        if self.held { self.rotations.lock().remove(&self.context); }
     }
 }
 
@@ -113,6 +130,17 @@ pub(crate) enum SignoffAsk {
     /// No turn holds the lock, so the caller takes the immediate path under
     /// the reservation it still holds.
     Idle(RotationReservation),
+    /// A yield already won the turn. Do not archive under its pending settlement.
+    Finishing(RotationReservation),
+}
+
+/// Retaining an assignment must not synthesize an autonomous `ended` report.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Disposition {
+    #[default]
+    Ordinary,
+    Retained,
+    Report(crate::rc::DoneReport),
 }
 
 /// Input that arrived while a turn runs, which that turn has not yet
@@ -160,6 +188,7 @@ impl Wake {
 /// conversation lock opens it and closes it before releasing the lock.
 struct Ingress {
     turn: TurnId,
+    yielded: bool,
     opening: Option<BlockId>,
     interrupt: Arc<ContextInterruptState>,
     /// Undelivered input, oldest first. Each keeps its own wake.
@@ -179,8 +208,7 @@ pub struct TurnLease {
     delivery: Option<crate::hyoushigi::model::OutputDelivery>,
     blocks: std::cell::RefCell<Vec<kaijutsu_types::BlockId>>,
     interrupt: Arc<ContextInterruptState>,
-    /// What the model reported when its `done` call ended the turn.
-    done: parking_lot::Mutex<Option<crate::rc::DoneReport>>,
+    disposition: parking_lot::Mutex<Disposition>,
     /// Whether the provider refused this turn's request on policy grounds.
     refused: std::sync::atomic::AtomicBool,
     /// The rotations this turn deferred to its end, shared with the state.
@@ -206,12 +234,35 @@ impl TurnLease {
     /// Whether a timed delivery waits on this turn. Work a beat is waiting for
     /// takes no inference its caller did not budget for.
     pub(crate) fn owes_timed_delivery(&self) -> bool { self.delivery.is_some() }
-    pub(super) async fn finish(mut self, event: &crate::flows::TurnFlow) {
+    pub(super) async fn finish(mut self, event: &crate::flows::TurnFlow) -> Vec<LiveInput> {
         assert_eq!(self.id, event.turn_id(), "terminal outcome belongs to its lease");
         if let Some(delivery) = self.delivery.take() {
             // A dropped receiver means the score has already cancelled or settled.
             delivery.finish(event, self.interrupt.clone()).await;
         }
+        let late = self.unregister().unwrap_or_default();
+        if self.interrupt.cancel.is_cancelled() || self.interrupt.stop_after_turn.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if self.interrupt.signoff_requested() {
+            // Include arrivals between close_ingress and take_rotation. Only
+            // a failed handover may still need them on this predecessor.
+            if let Some((_, RotationState::Settling(deferred))) = self.rotations.lock().get_mut(&self.context) {
+                deferred.extend(late);
+            }
+            return Vec::new();
+        }
+        late
+    }
+
+    // Removing the registration also takes its queue. An offer that loses
+    // this lock race sees no closing turn and uses normal idle admission.
+    fn unregister(&self) -> Option<Vec<LiveInput>> {
+        let mut active = self.active.lock();
+        let turns = active.get_mut(&self.context)?;
+        let turn = turns.remove(&self.id)?;
+        if turns.is_empty() { active.remove(&self.context); }
+        turn.closing
     }
     pub(crate) fn interrupt(&self) -> Arc<ContextInterruptState> { self.interrupt.clone() }
     pub(crate) fn context(&self) -> ContextId { self.context }
@@ -228,12 +279,11 @@ impl TurnLease {
     /// Keep the report of the `done` call that ended this turn, for the
     /// `done` rc verb.
     pub(super) fn record_done(&self, report: crate::rc::DoneReport) {
-        *self.done.lock() = Some(report);
+        *self.disposition.lock() = Disposition::Report(report);
     }
 
-    /// The report [`Self::record_done`] kept, if the turn ended with `done`.
-    pub(super) fn take_done(&self) -> Option<crate::rc::DoneReport> {
-        self.done.lock().take()
+    pub(super) fn take_disposition(&self) -> Disposition {
+        std::mem::take(&mut *self.disposition.lock())
     }
 
     /// The rotation this turn must settle at its end, if one is pending, and
@@ -247,14 +297,14 @@ impl TurnLease {
             return None;
         }
         *owner = None;
-        match std::mem::replace(state, RotationState::Settling) {
+        match std::mem::replace(state, RotationState::Settling(Vec::new())) {
             RotationState::Pending(rotation) => Some((rotation, RotationSettlement {
                 rotations: self.rotations.clone(),
-                context: self.context,
+                context: self.context, held: true,
             })),
             // A reservation has no turn yet and a settlement belongs to a
             // previous turn, so neither is this lease's to take.
-            RotationState::Reserved | RotationState::Settling => None,
+            RotationState::Reserved | RotationState::Settling(_) => None,
         }
     }
 
@@ -280,13 +330,8 @@ impl TurnLease {
 
 impl Drop for TurnLease {
     fn drop(&mut self) {
-        {
-            let mut active = self.active.lock();
-            if let Some(turns) = active.get_mut(&self.context) {
-                turns.remove(&self.id);
-                if turns.is_empty() { active.remove(&self.context); }
-            }
-        }
+        // A dropped or aborted lease discards any follow-up, never runs it.
+        drop(self.unregister());
         // A deferred rotation is settled before its lease ends, and the
         // settlement's guard clears its own slot. One still pending here died
         // with the turn: say so, and let a later rotation start.
@@ -358,7 +403,7 @@ impl TurnState {
     /// Whether a rotation's settlement is running for `context`: its turn is
     /// over and the archive lifecycle and commit have not finished.
     pub(crate) fn rotation_settling(&self, context: ContextId) -> bool {
-        matches!(self.rotations.lock().get(&context), Some((_, RotationState::Settling)))
+        matches!(self.rotations.lock().get(&context), Some((_, RotationState::Settling(_))))
     }
 
     pub fn conversations(&self) -> &Arc<ConversationCache> { &self.conversations }
@@ -382,9 +427,9 @@ impl TurnState {
         if idle_only && active.contains_key(&context) { return None; }
         let id = TurnId::new();
         active.entry(context).or_default().insert(id, ActiveTurn {
-            began: std::time::Instant::now(), interrupt: interrupt.clone(), origin: None,
+            began: std::time::Instant::now(), interrupt: interrupt.clone(), origin: None, closing: None,
         });
-        Some(TurnLease { active: self.active.clone(), context, id, delivery: None, blocks: Default::default(), interrupt, done: Default::default(), refused: Default::default(), rotations: self.rotations.clone(), unsettled: self.unsettled.tx.clone() })
+        Some(TurnLease { active: self.active.clone(), context, id, delivery: None, blocks: Default::default(), interrupt, disposition: Default::default(), refused: Default::default(), rotations: self.rotations.clone(), unsettled: self.unsettled.tx.clone() })
     }
 
     pub fn active_count(&self, context: ContextId) -> usize {
@@ -427,9 +472,30 @@ impl TurnState {
         let Some(open) = ingress.open.get(&context) else {
             return SignoffAsk::Idle(reservation);
         };
+        if open.yielded { return SignoffAsk::Finishing(reservation); }
         reservation.defer_to(open.turn, rotation);
         open.interrupt.request_signoff();
         SignoffAsk::Taken
+    }
+
+    /// Order the batch's final decision against `begin_rotation_signoff` under
+    /// the same lock. Leave ingress open for the normal undelivered-input drain.
+    pub(super) fn commit_yield(&self, lease: &TurnLease, intent: YieldIntent) -> bool {
+        let mut ingress = self.ingress.lock();
+        let Some(open) = ingress.open.get_mut(&lease.context) else { return false };
+        if open.turn != lease.id || open.yielded || open.interrupt.signoff_requested()
+            || open.interrupt.cancel.is_cancelled() || open.interrupt.stop_after_turn.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        *lease.disposition.lock() = match intent {
+            YieldIntent::Inert { .. } => Disposition::Retained,
+            YieldIntent::Report { status, feedback } => Disposition::Report(crate::rc::DoneReport {
+                status: status.as_str().to_string(), feedback,
+            }),
+        };
+        open.yielded = true;
+        true
     }
 
     /// Whether any accepted turn in `context` was driven by the kernel
@@ -473,7 +539,7 @@ impl TurnState {
         assert!(!ingress.open.contains_key(&context), "one turn at a time holds a context's conversation lock");
         // This turn's hydration folds whatever the last turn answered.
         ingress.answered.remove(&context);
-        ingress.open.insert(context, Ingress { turn, opening, interrupt, pending: Vec::new(), delivered: Default::default() });
+        ingress.open.insert(context, Ingress { turn, yielded: false, opening, interrupt, pending: Vec::new(), delivered: Default::default() });
     }
 
     /// The running turn's original anchor, before hydration advances it.
@@ -488,7 +554,31 @@ impl TurnState {
     pub(crate) fn offer_input(&self, context: ContextId, input: LiveInput) -> bool {
         let mut ingress = self.ingress.lock();
         let Some(open) = ingress.open.get_mut(&context) else {
-            return ingress.answered.get(&context).is_some_and(|answered| answered.contains(&input.block));
+            if ingress.answered.get(&context).is_some_and(|answered| answered.contains(&input.block)) {
+                return true;
+            }
+            if !matches!(input.wake, Wake::Completion { resume_allowed: true, .. }) {
+                return false;
+            }
+            // Hold active through the settlement check so unregister cannot
+            // move ownership from the closing queue between the two reads.
+            let mut active = self.active.lock();
+            if let Some((_, RotationState::Settling(deferred))) = self.rotations.lock().get_mut(&context) {
+                if !deferred.iter().any(|prior| prior.block == input.block) { deferred.push(input); }
+                return true;
+            }
+            let Some(turn) = active.get_mut(&context).and_then(|turns| turns.values_mut().find(|turn| turn.closing.is_some())) else {
+                return false;
+            };
+            if turn.interrupt.cancel.is_cancelled() || turn.interrupt.stop_after_turn.load(Ordering::Relaxed) {
+                // Absorb the notice without racing idle admission after stop.
+                return true;
+            }
+            let late = turn.closing.as_mut().expect("selected a closing turn");
+            if !late.iter().any(|pending| pending.block == input.block) {
+                late.push(input);
+            }
+            return true;
         };
         if open.interrupt.cancel.is_cancelled() || open.interrupt.stop_after_turn.load(Ordering::Relaxed) {
             return false;
@@ -523,6 +613,10 @@ impl TurnState {
         let open = ingress.open.remove(&context).expect("the turn that opened an ingress closes it");
         assert_eq!(open.turn, turn, "ingress belongs to the turn that opened it");
         ingress.answered.insert(context, open.delivered);
+        // Publish the closing slot before an offer can observe the closed door.
+        if let Some(owner) = self.active.lock().get_mut(&context).and_then(|turns| turns.get_mut(&turn)) {
+            owner.closing = Some(Vec::new());
+        }
         open.pending
     }
 
@@ -753,6 +847,58 @@ mod ingress_tests {
         assert_eq!(state.close_ingress(context, lease.id()), vec![note, drift]);
     }
 
+    #[tokio::test]
+    async fn closing_completions_belong_only_to_the_finishing_lease() {
+        use crate::flows::{TurnFlow, TurnOrigin, TurnStopReason};
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let principal = PrincipalId::new();
+        let completion = |n, resume_allowed| LiveInput {
+            block: BlockId::new(context, principal, n),
+            wake: Wake::Completion { source: super::super::completion_notice::Source::Shell(format!("op-{n}")), resume_allowed },
+        };
+        for stop in [None, Some(false), Some(true)] {
+            let lease = state.begin(context);
+            let queued = state.begin(context);
+            state.open_ingress(context, lease.id(), lease.interrupt());
+            state.settle_input(context, lease.id(), &[completion(1, true).block]);
+            assert!(state.close_ingress(context, lease.id()).is_empty());
+            assert!(state.offer_input(context, completion(1, true)));
+            assert!(!state.offer_input(context, completion(2, false)));
+            assert!(!state.offer_input(context, input(completion(3, true).block)));
+            for n in [4, 4, 5] {
+                assert!(state.offer_input(context, completion(n, true)));
+            }
+            drop(queued);
+            if let Some(immediate) = stop { assert!(state.interrupt(context, immediate)); }
+            let event = TurnFlow::Completed { turn_id: lease.id(), context_id: context, principal_id: principal,
+                output_block_id: None, reason: TurnStopReason::EndTurn, origin: TurnOrigin::Interactive };
+            let late = lease.finish(&event).await;
+            assert_eq!(state.active_count(context), 0);
+            if stop.is_none() {
+                assert_eq!(late, vec![completion(4, true), completion(5, true)]);
+            } else {
+                assert!(late.is_empty());
+            }
+            assert!(!state.offer_input(context, completion(6, true)));
+        }
+        let abandoned = state.begin(context);
+        state.open_ingress(context, abandoned.id(), abandoned.interrupt());
+        state.close_ingress(context, abandoned.id());
+        assert!(state.offer_input(context, completion(7, true)));
+        drop(abandoned);
+        assert!(!state.offer_input(context, completion(8, true)));
+
+        let signoff = state.begin(context);
+        state.open_ingress(context, signoff.id(), signoff.interrupt());
+        signoff.interrupt().request_signoff();
+        state.close_ingress(context, signoff.id());
+        assert!(state.offer_input(context, completion(9, true)));
+        let event = TurnFlow::Completed { turn_id: signoff.id(), context_id: context, principal_id: principal,
+            output_block_id: None, reason: TurnStopReason::EndTurn, origin: TurnOrigin::Interactive };
+        assert!(signoff.finish(&event).await.is_empty());
+    }
+
     #[test]
     fn only_submits_and_resumable_completions_continue_a_turn() {
         let source = super::super::completion_notice::Source::Shell("op".into());
@@ -875,6 +1021,63 @@ mod rotation_tests {
             reviewer: None,
             session: SessionId::new(),
         }
+    }
+
+    #[test]
+    fn pending_signoff_wins_over_yield_and_keeps_its_own_report() {
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let lease = state.begin(context);
+        state.open_ingress(context, lease.id(), lease.interrupt());
+        let reservation = state.try_reserve_rotation(context).unwrap();
+        assert!(matches!(state.begin_rotation_signoff(context, reservation, pending(context)), SignoffAsk::Taken));
+        assert!(!state.commit_yield(&lease, YieldIntent::Inert { reason: "waiting".into() }));
+        assert_eq!(lease.take_disposition(), Disposition::Ordinary);
+        let report = crate::rc::DoneReport { status: "done".into(), feedback: "signed off".into() };
+        lease.record_done(report.clone());
+        assert_eq!(lease.take_disposition(), Disposition::Report(report));
+        state.close_ingress(context, lease.id());
+        assert!(lease.take_rotation().is_some());
+    }
+
+    #[test]
+    fn a_committed_yield_fences_late_signoff_but_preserves_pending_input() {
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let lease = state.begin(context);
+        state.open_ingress(context, lease.id(), lease.interrupt());
+        let input = LiveInput { block: BlockId::new(context, PrincipalId::new(), 1), wake: Wake::Drift };
+        assert!(state.offer_input(context, input.clone()));
+        assert!(state.commit_yield(&lease, YieldIntent::Inert { reason: "waiting".into() }));
+        assert!(!state.commit_yield(&lease, YieldIntent::Inert { reason: "duplicate".into() }));
+        let reservation = state.try_reserve_rotation(context).unwrap();
+        assert!(matches!(state.begin_rotation_signoff(context, reservation, pending(context)), SignoffAsk::Finishing(_)));
+        assert!(!lease.interrupt().signoff_requested());
+        assert_eq!(state.close_ingress(context, lease.id()), vec![input]);
+        assert_eq!(lease.take_disposition(), Disposition::Retained);
+        assert_eq!(lease.take_disposition(), Disposition::Ordinary);
+    }
+
+    #[test]
+    fn yield_report_belongs_only_to_the_current_uninterrupted_turn() {
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let lease = state.begin(context);
+        let other = state.begin(context);
+        let report = || YieldIntent::Report {
+            status: crate::mcp::servers::turn::DoneStatus::GaveUp, feedback: "no path".into(),
+        };
+        state.open_ingress(context, lease.id(), lease.interrupt());
+        assert!(!state.commit_yield(&other, report()));
+        assert!(state.commit_yield(&lease, report()));
+        assert_eq!(lease.take_disposition(), Disposition::Report(crate::rc::DoneReport {
+            status: "gave_up".into(), feedback: "no path".into(),
+        }));
+        state.close_ingress(context, lease.id());
+        state.open_ingress(context, other.id(), other.interrupt());
+        other.interrupt().hard();
+        assert!(!state.commit_yield(&other, report()));
+        state.close_ingress(context, other.id());
     }
 
     /// A turn that takes the signoff owns the slot until its end; taking the

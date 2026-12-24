@@ -20,12 +20,14 @@ use crate::llm::stream::{
 use crate::llm::SlotTunables;
 use crate::llm::{ContentBlock, LlmError, ToolDefinition};
 use crate::mcp::{McpError, PolicyError};
+use crate::mcp::servers::shell::KernelShell;
 use crate::{Kernel, LlmMessage, Provider, SharedBlockStore};
 use kaijutsu_types::ToolKind as TypesToolKind;
 use kaijutsu_types::{ContextId, PrincipalId};
 
 use crate::runtime::interrupt::ContextInterruptState;
-use super::turn_state::{ConversationCache, TurnLease};
+use super::turn_state::{ConversationCache, Disposition, TurnLease};
+use crate::kj::yield_intent::YieldIntent;
 
 mod instructions;
 mod lifetime;
@@ -292,10 +294,16 @@ enum Delivery {
     ToolRound,
     /// After the final inference. Only input whose wake continues a turn
     /// triggers it.
-    FinalInference,
+    FinalInference(Option<i64>),
     /// With a kernel instruction the turn just recorded, which always
     /// triggers it.
     Instruction,
+}
+
+enum Delivered {
+    Nothing,
+    Independent,
+    Completion(super::completion_notice::LiveCompletion),
 }
 
 /// Deliver input that arrived mid-turn after `write_point`, updating `write_point` and `carried`.
@@ -313,26 +321,52 @@ async fn deliver_live_input(
     write_point: &mut kaijutsu_types::BlockId,
     carried: &mut Vec<kaijutsu_types::BlockId>,
     point: Delivery,
-) -> Result<bool, StreamFailure> {
+) -> Result<Delivered, StreamFailure> {
+    use super::completion_notice::LiveCompletion;
+    use super::turn_state::Wake;
     let pending = kernel.turns().pending_inputs(context_id, turn_id);
     let wanted = match point {
         Delivery::ToolRound => !pending.is_empty(),
-        Delivery::FinalInference => pending.iter().any(|input| input.wake.continues_turn()),
+        Delivery::FinalInference(_) => pending.iter().any(|input| input.wake.continues_turn()),
         Delivery::Instruction => true,
     };
-    if !wanted { return Ok(false) }
+    if !wanted { return Ok(Delivered::Nothing) }
     let blocks = documents.block_snapshots(context_id)
         .map_err(|error| StreamFailure::LiveInput(error.to_string()))?;
     let tail = mailbox.live_tail(&blocks, write_point).map_err(StreamFailure::LiveInput)?;
+    // Only a wake carried in this request can authorize it. A later submit
+    // stays pending for the next delivery or the turn's normal follow-up.
+    let mut reason = Delivered::Independent;
+    if let Delivery::FinalInference(epoch) = point {
+        let mut sources = Vec::new();
+        let mut independent = false;
+        for input in pending.iter().filter(|input| tail.delivered.contains(&input.block)) {
+            match &input.wake {
+                Wake::Submit { .. } | Wake::Ping { .. } => { independent = true; break; }
+                Wake::Completion { source, resume_allowed: true } => sources.push((input.block, source.clone())),
+                _ => {}
+            }
+        }
+        if !independent {
+            let Some(epoch) = epoch else { return Ok(Delivered::Nothing) };
+            if sources.is_empty() { return Ok(Delivered::Nothing); }
+            let wake = LiveCompletion { epoch, sources };
+            let Some(window) = LiveCompletion::window_ms(kernel, context_id).await else { return Ok(Delivered::Nothing) };
+            if !matches!(wake.allowed(&kernel_db.lock(), context_id, kaijutsu_types::now_millis() as i64, window), Ok(true)) {
+                return Ok(Delivered::Nothing);
+            }
+            reason = Delivered::Completion(wake);
+        }
+    }
     // Input the turn cannot reach stays pending, and the turn's end handles
     // it by its wake.
     carried.extend(tail.delivered.iter().copied());
     carried.extend(pending.iter().map(|input| input.block).filter(|block| mailbox.has_seen(block)));
-    let Some(last) = tail.delivered.last().copied() else { return Ok(false) };
+    let Some(last) = tail.delivered.last().copied() else { return Ok(Delivered::Nothing) };
     *write_point = last;
     let mut delivered = tail.messages;
     if delivered.is_empty() {
-        return Ok(false);
+        return Ok(Delivered::Nothing);
     }
     crate::llm::resolve_turn_media(
         &mut delivered,
@@ -346,7 +380,7 @@ async fn deliver_live_input(
     tracing::info!(%context_id, blocks = tail.delivered.len(), messages = delivered.len(),
         "Delivered input to the running turn");
     crate::llm::hydrate::append_delivered(messages, delivered);
-    Ok(true)
+    Ok(reason)
 }
 
 /// Handle input a finished turn accepted but never delivered, by its wake.
@@ -387,8 +421,8 @@ async fn wake_undelivered_input(
         }
     }
     for input in &undelivered {
-        if let Wake::Completion { source, .. } = &input.wake
-            && let Err(error) = super::completion_notice::resume_after_turn(kernel, source).await
+        if let Wake::Completion { source, resume_allowed: true } = &input.wake
+            && let Err(error) = super::completion_notice::resume_after_turn(kernel, source, input.block).await
         {
             failures.push((input.block, format!("A completion that arrived during the turn could not resume it: {error}")));
         }
@@ -577,6 +611,15 @@ async fn build_tool_definitions(
         ));
     }
     Ok(tools)
+}
+
+/// Reporting depends on effective authority, not whether `done` was loaded
+/// into this request, nor on the special surface of a rotation signoff.
+pub(crate) async fn can_report_yield(kernel: &Kernel, context_id: ContextId, principal_id: PrincipalId) -> bool {
+    kernel.list_bound_tools(context_id, principal_id).await.is_ok_and(|bound| {
+        bound.iter().any(|(_, tool)| tool.instance.as_str() == crate::mcp::servers::BuiltinTurnServer::INSTANCE
+            && tool.name == DONE_TOOL)
+    })
 }
 
 /// Rotation signoff surface (`done` from `builtin.turn`), offered even when
@@ -823,6 +866,9 @@ pub(super) async fn spawn_admitted_turn(
             let window = kernel_arc.gate_resume_window().await?;
             let window_ms = i64::try_from(window.as_millis())
                 .map_err(|error| error.to_string())?;
+            if kernel_arc.turns().rotation_settling(context_id) {
+                return Err("automatic continuation refused during rotation settlement".into());
+            }
             if !kernel_db.lock().claim_automatic_resume(
                 context_id, epoch, kaijutsu_types::now_millis() as i64, window_ms,
             ).map_err(|error| error.to_string())? {
@@ -1108,6 +1154,10 @@ struct ToolDispatch {
     payload: Option<kaijutsu_types::ErrorPayload>,
     /// Link this ask atomically before publishing the pair as Waiting.
     ask_id: Option<String>,
+    /// The kernel shell this call was dispatched to, if any. Only such a call
+    /// can leave a local operation; another server's tool cannot, whatever it
+    /// is called or returns.
+    shell: Option<KernelShell>,
 }
 
 fn map_tool_dispatch_result(
@@ -1123,6 +1173,7 @@ fn map_tool_dispatch_result(
                 status: Status::Done,
                 payload: None,
                 ask_id: None,
+                shell: None,
             }
         }
         Ok(r) => {
@@ -1151,6 +1202,7 @@ fn map_tool_dispatch_result(
                 status: Status::Error,
                 payload: Some(payload),
                 ask_id: None,
+                shell: None,
             }
         }
         // A refusal is a verdict the machinery reached, not an execution
@@ -1194,6 +1246,7 @@ fn map_tool_dispatch_result(
                 status,
                 payload,
                 ask_id: refusal.ask_id().map(str::to_owned),
+                shell: None,
             }
         }
         Err(McpError::Policy(PolicyError::Timeout { timeout_ms, .. })) => {
@@ -1217,6 +1270,7 @@ fn map_tool_dispatch_result(
                 status: Status::Error,
                 payload: Some(payload),
                 ask_id: None,
+                shell: None,
             }
         }
         Err(e) => {
@@ -1235,6 +1289,7 @@ fn map_tool_dispatch_result(
                 status: Status::Error,
                 payload: Some(payload),
                 ask_id: None,
+                shell: None,
             }
         }
     }
@@ -1252,10 +1307,13 @@ async fn dispatch_and_map_tool_result(
     tool_ctx: &crate::mcp::CallContext,
     cancel: tokio_util::sync::CancellationToken,
 ) -> ToolDispatch {
-    let result = kernel
-        .dispatch_tool_via_broker_with_cancel(tool_name, params, tool_ctx, cancel)
-        .await;
-    map_tool_dispatch_result(tool_name, result)
+    let (instance, tool) = match kernel.resolve_bound_tool(tool_name, tool_ctx).await {
+        Ok(resolved) => resolved,
+        Err(error) => return map_tool_dispatch_result(tool_name, Err(error)),
+    };
+    let shell = KernelShell::named(instance.as_str(), &tool);
+    let result = kernel.call_resolved_tool(instance, tool, params, tool_ctx, cancel).await;
+    ToolDispatch { shell, ..map_tool_dispatch_result(tool_name, result) }
 }
 
 fn pending_shell_operation_receipt(
@@ -1273,9 +1331,10 @@ fn pending_shell_operation_receipt(
     let command_source = arguments.get("command").and_then(serde_json::Value::as_str)
         .ok_or_else(|| "pending shell call has no command".to_string())?;
     let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: false,
+            notify: false, issuing_epoch: tool_ctx.inv.issuing_epoch(),
         context: context_id, principal: tool_ctx.inv.principal_id, actor: tool_ctx.inv.actor_id,
-        source: command_source, tool: "shell", input: serde_json::json!({"command": command_source}),
+        source: command_source, tool: "shell", input: super::tool_command::operation_input(
+            command_source, super::completion_notice::wake_on_completion_from_arguments(&arguments)),
         kind: kaijutsu_types::ToolKind::Shell, role: Role::Model, excluded: true, status: Status::Waiting,
         ask: Some((ask_id, crate::PairOwner::Turn)),
     }).map_err(|error| error.to_string())?;
@@ -1293,10 +1352,10 @@ fn runs_in_background(params: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn make_pending_shell_receipt(
     kernel: &Arc<Kernel>, documents: &SharedBlockStore, context_id: ContextId,
-    tool_ctx: &crate::mcp::CallContext, tool_name: &str, params: &str,
+    tool_ctx: &crate::mcp::CallContext, shell: Option<KernelShell>, params: &str,
     ask_id: Option<&str>, content: &mut String, is_error: &mut bool, status: &mut Status,
 ) {
-    if !matches!(tool_name, "shell" | "shell_readonly") || *status != Status::Waiting {
+    if shell.is_none() || *status != Status::Waiting {
         return;
     }
     let Some(ask_id) = ask_id else { return; };
@@ -1342,6 +1401,13 @@ struct PendingCall {
 struct ToolAnswer {
     content: String,
     is_error: bool,
+    yield_intent: Option<YieldIntent>,
+}
+
+impl ToolAnswer {
+    fn ordinary(content: String, is_error: bool) -> Self {
+        Self { content, is_error, yield_intent: None }
+    }
 }
 
 /// Settle the placed answer of a call whose arguments did not parse with its
@@ -1352,7 +1418,7 @@ fn answer_unparsed_call(
 ) -> crate::block_store::BlockStoreResult<(ToolAnswer, kaijutsu_types::BlockId)> {
     documents.settle_tool_result_as(context_id, &call, &answer, &detail, Default::default(),
         Status::Error, true, PrincipalId::system(), None, None)?;
-    Ok((ToolAnswer { content: detail, is_error: true }, answer))
+    Ok((ToolAnswer::ordinary(detail, true), answer))
 }
 
 /// Settle a rotation signoff call the surface did not offer. The signoff call
@@ -1369,7 +1435,7 @@ fn answer_unoffered_signoff_call(
     );
     documents.settle_tool_result_as(context_id, &call, &answer, &detail, Default::default(),
         Status::Error, true, PrincipalId::system(), None, None)?;
-    Ok((ToolAnswer { content: detail, is_error: true }, answer))
+    Ok((ToolAnswer::ordinary(detail, true), answer))
 }
 
 /// Answer a rotation signoff's `done` from the `builtin.turn` server itself,
@@ -1413,7 +1479,7 @@ async fn answer_signoff_done(
     let status = if is_error { Status::Error } else { Status::Done };
     documents.settle_tool_result_as(context_id, &call, &result, &text, Default::default(),
         status, is_error, PrincipalId::system(), None, None)?;
-    Ok((ToolAnswer { content: text, is_error }, result))
+    Ok((ToolAnswer::ordinary(text, is_error), result))
 }
 
 /// Place a model call's Running result after `after`. A batch places every
@@ -1444,11 +1510,57 @@ async fn dispatch_recorded_tool_result(
     let mut tool_ctx = tool_ctx.clone();
     tool_ctx.publishes_pair = true;
     tool_ctx.inv.tool_call = Some(call);
-    let tool_ctx = &tool_ctx;
     let params = input.to_string();
+    let mut approved_retry: Option<(String, crate::mcp::InstanceId, String)> = None;
     loop {
-        let ToolDispatch { mut content, mut is_error, status: mut settled_status, payload, ask_id } =
-            dispatch_and_map_tool_result(kernel, tool_name, &params, tool_ctx, cancel.clone()).await;
+        let ToolDispatch { mut content, mut is_error, status: mut settled_status, payload, ask_id, shell } =
+            match approved_retry.take() {
+                None => dispatch_and_map_tool_result(kernel, tool_name, &params, &tool_ctx, cancel.clone()).await,
+                // A held approval covers only its recorded `(instance, tool)`
+                // pair. Re-check resolution and spend the answer on mismatch
+                // or lost authority before any hook or server can run.
+                Some((ask, expected_instance, expected_tool)) => {
+                    match kernel.resolve_bound_tool(tool_name, &tool_ctx).await {
+                        Ok((instance, tool)) if instance == expected_instance && tool == expected_tool => {
+                            let shell = KernelShell::named(instance.as_str(), &tool);
+                            let call_result = kernel.call_resolved_tool(instance, tool, &params, &tool_ctx, cancel.clone()).await;
+                            if matches!(
+                                &call_result,
+                                Err(McpError::CapabilityDenied { .. }
+                                    | McpError::InstanceNotFound(_)
+                                    | McpError::BindingUnavailable { .. })
+                            ) {
+                                super::approval_resume::spend_unrun_answer(kernel, &ask);
+                            }
+                            ToolDispatch { shell, ..map_tool_dispatch_result(tool_name, call_result) }
+                        }
+                        Ok((instance, tool)) => {
+                            super::approval_resume::spend_unrun_answer(kernel, &ask);
+                            let denial = format!(
+                                "Approval {ask} covered {expected_instance}.{expected_tool}, but `{tool_name}` \
+                                 now resolves to {instance}.{tool}; nothing was run. The approval is spent. \
+                                 Call `{tool_name}` again if you intend to use {instance}.{tool}."
+                            );
+                            documents.settle_tool_result_as(context_id, &call, &result, &denial, Default::default(),
+                                Status::Error, true, PrincipalId::system(), None, None)?;
+                            return Ok((ToolAnswer::ordinary(denial, true), result));
+                        }
+                        Err(error) => {
+                            super::approval_resume::spend_unrun_answer(kernel, &ask);
+                            let denial = format!(
+                                "Approval {ask} covered {expected_instance}.{expected_tool}, but `{tool_name}` \
+                                 cannot be reached by this context ({error}); nothing was run. The approval is spent."
+                            );
+                            documents.settle_tool_result_as(context_id, &call, &result, &denial, Default::default(),
+                                Status::Error, true, PrincipalId::system(), None, None)?;
+                            return Ok((ToolAnswer::ordinary(denial, true), result));
+                        }
+                    }
+                }
+            };
+        // A held ask, its worker and a later replay cannot claim this slot.
+        // Keep the typed result local until the answer has actually persisted.
+        let staged = tool_ctx.yield_intent.take().and_then(|sink| sink.lock().take());
         let refusal = kernel.held_asks().refusal();
         // A background call holds only until its answer: the worker releases
         // it when the approved command starts, and the result is a running
@@ -1458,7 +1570,9 @@ async fn dispatch_recorded_tool_result(
         // and has already published the operation, so an answer can race the
         // hold: the worker checks for a holder under the lock it claims with, so
         // a hold registered after that claim finds the ask redeemed instead.
-        let background = matches!(tool_name, "shell" | "shell_readonly") && runs_in_background(&params);
+        // Another server's call never gets this hold or a receipt, even when
+        // its text reads like a waiting receipt.
+        let background = shell.is_some() && runs_in_background(&params);
         let waiting_background = background.then(|| ShellEnvelope::from_tool_result(&content)).flatten()
             .filter(|env| env.status == kaijutsu_types::shell_envelope::ShellStatus::Waiting)
             .and_then(|env| env.ask_id)
@@ -1471,7 +1585,7 @@ async fn dispatch_recorded_tool_result(
             });
             (ask, hold.filter(|_| !claimed))
         });
-        make_pending_shell_receipt(kernel, documents, context_id, tool_ctx, tool_name, &params,
+        make_pending_shell_receipt(kernel, documents, context_id, &tool_ctx, shell, &params,
             ask_id.as_deref(), &mut content, &mut is_error, &mut settled_status);
         if let Some((ask, hold)) = background_hold {
             let reason = match hold {
@@ -1503,6 +1617,9 @@ async fn dispatch_recorded_tool_result(
         // (output blank) as its record; hydration replays what the model read.
         // Project the actual output once so both readers get clean text.
         let envelope = ShellEnvelope::from_tool_result(&content);
+        let yield_intent = staged.filter(|_| !is_error && settled_status == Status::Done && ask_id.is_none()
+            && envelope.as_ref().is_some_and(|env| env.status == kaijutsu_types::shell_envelope::ShellStatus::Done
+                && env.exit_code == Some(0)));
         let source = envelope.as_ref().map_or_else(|| content.clone(), |env| env.readable_output());
         let ansi = crate::ansi_ingest::project(source.as_bytes());
         let block_content = ansi.as_ref().map_or(source.as_str(), |projection| projection.text.as_str());
@@ -1548,11 +1665,14 @@ async fn dispatch_recorded_tool_result(
             // An ask with no stored command: the call itself is the delivery.
             // An allow makes it again, and its redemption spends the answer.
             match super::approval_resume::answer_without_command(kernel, ask) {
-                Some(Ok(())) => continue,
+                Some(Ok((instance, tool))) => {
+                    approved_retry = Some((ask.to_owned(), instance, tool));
+                    continue;
+                }
                 Some(Err(denial)) => {
                     documents.settle_tool_result_as(context_id, &call, &result, &denial, Default::default(),
                         Status::Error, true, PrincipalId::system(), None, None)?;
-                    return Ok((ToolAnswer { content: denial, is_error: true }, result));
+                    return Ok((ToolAnswer::ordinary(denial, true), result));
                 }
                 None => return Ok((held_result(documents, context_id, &result, ask, HoldEnd::Settled), result)),
             }
@@ -1564,7 +1684,7 @@ async fn dispatch_recorded_tool_result(
         let anchor = if let Some(payload) = payload {
             documents.insert_error_block_as(context_id, &result, &payload, payload.summary_line(), Some(PrincipalId::system()))?
         } else { result };
-        return Ok((ToolAnswer { content: model_content, is_error }, anchor));
+        return Ok((ToolAnswer { content: model_content, is_error, yield_intent }, anchor));
     }
 }
 
@@ -1642,9 +1762,10 @@ fn held_result(documents: &SharedBlockStore, context_id: ContextId, result: &kai
             let stdout = (block.content_type == kaijutsu_types::ContentType::Diff && !block.content.is_empty())
                 .then(|| crate::llm::hydrate::project_diff_for_hydration(&block.content));
             let content = crate::llm::hydrate::model_tool_result_text(&block, stdout.as_deref().unwrap_or(&block.content));
-            ToolAnswer { content, is_error: block.is_error }
+            ToolAnswer::ordinary(content, block.is_error)
         }
         _ => ToolAnswer {
+            yield_intent: None,
             content: match end {
                 HoldEnd::Settled => format!("The approval worker released ask {ask} without settling this result; inspect block {}.", result.to_key()),
                 HoldEnd::Interrupted => format!("The turn was interrupted while waiting for ask {ask}."),
@@ -1874,27 +1995,34 @@ struct TurnProvenance {
     review_source: crate::approval_identity::ReviewSource,
 }
 
-// The full turn context (provider, target block, interrupt/cache/kernel
-// handles) has to reach the stream loop somehow; a params struct would just
-// relocate these 17 fields without changing the shape of the problem.
-fn record_continuation_yield(
+// Automatic turns share their explicit drive's epoch. A terminal disposition
+// closes that chain, not a newer drive and not the operations or their receipts.
+fn settle_continuation(
     kernel_db: &parking_lot::Mutex<KernelDb>,
     context_id: ContextId,
     continuation_epoch: Option<i64>,
-) {
-    let Some(epoch) = continuation_epoch else {
-        return;
-    };
-    if let Err(error) = kernel_db
-        .lock()
-        .record_continuation_yield(context_id, epoch, kaijutsu_types::now_millis() as i64)
-    {
-        tracing::error!(
-            "Could not record continuation yield for {context_id} epoch {epoch}: {error}"
-        );
+    disposition: &Disposition,
+) -> crate::kernel_db::KernelDbResult<()> {
+    let Some(epoch) = continuation_epoch else { return Ok(()) };
+    let db = kernel_db.lock();
+    let now = kaijutsu_types::now_millis() as i64;
+    match disposition {
+        Disposition::Ordinary => {
+            db.record_continuation_yield(context_id, epoch, now)?;
+            Ok(())
+        }
+        Disposition::Retained | Disposition::Report(_) => db.in_transaction(|db| {
+            if db.continuation_epoch(context_id)? == Some(epoch) {
+                db.sign_off_continuation(context_id, now)?;
+            }
+            Ok(())
+        }),
     }
 }
 
+// The full turn context (provider, target block, interrupt/cache/kernel
+// handles) has to reach the stream loop somehow; a params struct would just
+// relocate these 17 fields without changing the shape of the problem.
 #[tracing::instrument(
     name = "llm.turn",
     skip_all,
@@ -2019,7 +2147,14 @@ async fn process_llm_stream(
         Err(panic) => (Err("block cleanup panicked; the document may require recovery".into()), Some(panic)),
     };
     let can_record_diagnostic = cleanup.is_ok();
-    record_continuation_yield(&kernel_db, context_id, continuation_epoch);
+    // Signoff arbitration ended with ingress. Settle before unregistering so
+    // pending, closing and idle deliveries all consult the same durable fence.
+    let disposition = turn_lease.take_disposition();
+    if let Err(error) = settle_continuation(&kernel_db, context_id, continuation_epoch, &disposition) {
+        // A fresh or claimed epoch has no yield stamp. Never fall back to
+        // setting one when signoff failed: that would authorize a paid wake.
+        tracing::error!(%context_id, ?continuation_epoch, %error, "could not settle continuation");
+    }
     match outcome {
         Ok(mut event) => {
             let refused = turn_lease.refused();
@@ -2079,21 +2214,42 @@ async fn process_llm_stream(
             // live, and the archive follows. A signoff report runs the verb
             // even in a turn a person prompted (`DoneInfo::from_signoff`).
             let rotation = turn_lease.take_rotation();
-            let ending = match (rotation.is_some(), turn_lease.take_done()) {
-                (true, Some(report)) => crate::rc::DoneInfo::from_signoff(&event, report),
-                (_, report) => crate::rc::DoneInfo::from_ending(&event, origin, report, turn_lease.refused()),
+            let ending = match disposition {
+                Disposition::Report(report) if rotation.is_some() => crate::rc::DoneInfo::from_signoff(&event, report),
+                Disposition::Report(report) => crate::rc::DoneInfo::from_ending(&event, origin, Some(report), turn_lease.refused()),
+                Disposition::Retained if matches!(&event, TurnFlow::Completed { .. }) => None,
+                Disposition::Retained | Disposition::Ordinary =>
+                    crate::rc::DoneInfo::from_ending(&event, origin, None, turn_lease.refused()),
             };
-            turn_lease.finish(&event).await;
+            let interrupt = turn_lease.interrupt();
+            let late = turn_lease.finish(&event).await;
+            let can_follow_up = !assist
+                && !interrupt.cancel.is_cancelled() && !interrupt.stop_after_turn.load(std::sync::atomic::Ordering::Relaxed)
+                && !matches!(event, TurnFlow::Completed { reason: TurnStopReason::Cancelled { .. }, .. });
+            let mut follow_up = can_follow_up && rotation.is_none() && !interrupt.signoff_requested();
+            if follow_up && let Some(mailbox) = mailbox.as_deref() {
+                for input in late {
+                    if !mailbox.has_seen(&input.block) && !undelivered.iter().any(|prior| prior.block == input.block) {
+                        undelivered.push(input);
+                    }
+                }
+            }
             kernel.turn_flows().publish(event);
             if let Some(ending) = ending {
                 super::rc_lifecycle::fire_done(&kernel, context_id, panic_anchor, ending).await;
             }
-            if let Some((rotation, _settled)) = rotation {
+            if let Some((rotation, settlement)) = rotation {
                 settle_rotation(&kernel, rotation).await;
+                // A committed rotation archived the predecessor and retired its
+                // epoch atomically. On abort, recheck deferred wakes against the
+                // original deadline; a terminal report still closes that epoch.
+                undelivered.extend(settlement.release());
+                follow_up = can_follow_up && matches!(kernel_db.lock().get_context(context_id),
+                    Ok(Some(row)) if !row.is_archived() && row.context_state == kaijutsu_types::ContextState::Live);
             }
             // An assist turn restarts nothing: input it never delivered waits
             // for the person's next assisted submit.
-            if !assist
+            if follow_up
                 && let Some(panic) = wake_undelivered_input(&kernel, &documents, context_id, undelivered).await
             {
                 cleanup_panic.get_or_insert(panic);
@@ -2123,7 +2279,7 @@ async fn process_llm_stream(
             // leaving the predecessor live serves nobody. The settled outcome
             // is written into the predecessor's log.
             let rotation = turn_lease.take_rotation();
-            turn_lease.finish(&event).await;
+            drop(turn_lease.finish(&event).await);
             kernel.turn_flows().publish(event);
             if let Some((rotation, _settled)) = rotation {
                 settle_rotation(&kernel, rotation).await;
@@ -2173,7 +2329,7 @@ async fn run_llm_stream(
     turn_lease: &TurnLease,
 ) -> Result<TurnFlow, StreamFailure> {
     let turn_id = turn_lease.id();
-    tool_ctx.inv.turn = Some(turn_id);
+    tool_ctx.inv.bind_turn(turn_id, continuation_epoch);
     // A turn started by `spawn_admitted_turn` has a `turns` row; the
     // calls it makes are added to it.
     let records_turn = provenance.is_some();
@@ -2343,6 +2499,9 @@ async fn run_llm_stream(
     let mut stop_reason_out = TurnStopReason::EndTurn;
     // Input blocks carried into the next request, settled after that inference completes.
     let mut carried_input: Vec<kaijutsu_types::BlockId> = Vec::new();
+    // A retry still needs the same wake. A completed inference ends that
+    // obligation, even when its tools require another ordinary request.
+    let mut completion_wake: Option<super::completion_notice::LiveCompletion> = None;
     let mut signoff: Option<SignoffSurface> = None;
     let mut signoff_call = false;
 
@@ -2497,13 +2656,27 @@ async fn run_llm_stream(
                 attempt += 1;
                 step_attempt += 1;
                 // A refused control list records no inference request.
-                let stamp = continuation_epoch.filter(|_| controls_refusal.is_none()).map(|epoch| kernel_db.lock().admit_inference_request(
-                    context_id, epoch, kaijutsu_types::now_millis() as i64,
-                )).transpose();
+                let stamp = if controls_refusal.is_some() {
+                    Ok(None)
+                } else if let Some(wake) = &completion_wake {
+                    let Some(window) = super::completion_notice::LiveCompletion::window_ms(&kernel, context_id).await else {
+                        break 'agentic;
+                    };
+                    if !takes_live_input(&interrupt, turn_lease) {
+                        stop_reason_out = TurnStopReason::Cancelled { immediate: interrupt.cancel.is_cancelled() };
+                        break 'agentic;
+                    }
+                    wake.admit(&kernel_db.lock(), context_id, window).map(Some)
+                } else {
+                    continuation_epoch.map(|epoch| kernel_db.lock().admit_inference_request(
+                        context_id, epoch, kaijutsu_types::now_millis() as i64,
+                    )).transpose()
+                };
                 let started = match stamp {
                     Ok(_) if controls_refusal.is_some() => Err(LlmError::InvalidRequest(
                         controls_refusal.clone().unwrap_or_default(),
                     )),
+                    Ok(Some(false)) if completion_wake.is_some() => break 'agentic,
                     Ok(Some(false)) => Err(LlmError::InvalidRequest(
                         "The continuation closed after performer reassignment; this inference request was not started.".into()
                     )),
@@ -3058,6 +3231,7 @@ async fn run_llm_stream(
             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
             break;
         }
+        completion_wake = None;
         if !carried_input.is_empty() {
             kernel.turns().settle_input(context_id, turn_id, &std::mem::take(&mut carried_input));
         }
@@ -3221,11 +3395,18 @@ async fn run_llm_stream(
             // Input that arrived during the final inference earns the turn
             // another one when its wake says so. A stopping turn, or one a
             // beat waits on, leaves input pending for the turn's end.
-            if takes_live_input(&interrupt, turn_lease) && deliver_live_input(&kernel, &documents,
-                &kernel_db, &media_slots, context_id, turn_id, mailbox, conversation_cache.media_cache(), &mut messages,
-                &mut last_block_id, &mut carried_input, Delivery::FinalInference).await?
-            {
-                continue 'agentic;
+            if takes_live_input(&interrupt, turn_lease) {
+                match deliver_live_input(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id,
+                    mailbox, conversation_cache.media_cache(), &mut messages, &mut last_block_id, &mut carried_input,
+                    Delivery::FinalInference(continuation_epoch)).await?
+                {
+                    Delivered::Nothing => {}
+                    Delivered::Independent => continue 'agentic,
+                    Delivered::Completion(wake) => {
+                        completion_wake = Some(wake);
+                        continue 'agentic;
+                    }
+                }
             }
             if runs_to_done {
                 tracing::warn!(%context_id, nudges = done_nudges, "The turn ended without `done`");
@@ -3282,6 +3463,23 @@ async fn run_llm_stream(
                 None => (visible.to_owned(), None),
             }
         };
+        // Only the sole offered writable shell gets a private staging slot.
+        // A visible name alone is not proof of which server will run the call.
+        tool_ctx.yield_intent = None;
+        if let [call] = tool_calls.as_slice()
+            && !assist && !signoff_call && !interrupt.signoff_requested()
+            && !assistant_content.iter().any(|part| matches!(part, ContentBlock::HostedCall { .. }))
+            && call.unparsed.is_none() && tool_ctx.inv.context_id == Some(context_id)
+            && tool_ctx.inv.turn == Some(turn_id) && offered.iter().any(|tool| tool.name == call.name)
+            && let (tool, Some(instance)) = resolve_tool(&call.name)
+            && instance.as_str() == crate::mcp::servers::ShellServer::INSTANCE
+            && tool == crate::mcp::servers::ShellServer::TOOL
+            && !runs_in_background(&call.input.to_string())
+            && kernel.client_placement_hold(context_id).is_ok()
+        {
+            tool_ctx.yield_intent = Some(Arc::new(parking_lot::Mutex::new(None)));
+        }
+
         // `propose` calls of a console assist: a successful one ends the turn
         // below, like `done`. The call is matched by the instance and tool it
         // resolves to, so a qualified visible name still counts.
@@ -3345,7 +3543,7 @@ async fn run_llm_stream(
                 match result {
                     Ok((result, anchor)) => Ok((ContentBlock::ToolResult {
                         tool_use_id, content: result.content, is_error: result.is_error,
-                    }, anchor)),
+                    }, anchor, result.yield_intent)),
                     Err(error) => {
                         tracing::error!(%tool_name, %tool_use_id, %error, "tool persistence failed");
                         interrupt.hard();
@@ -3356,8 +3554,10 @@ async fn run_llm_stream(
         });
         let results = futures::future::join_all(futures).await;
         let mut tool_results = Vec::new();
+        let mut staged = None;
         for result in results {
-            let (content, anchor) = result?;
+            let (content, anchor, intent) = result?;
+            if intent.is_some() { staged = intent; }
             tool_results.push(content);
             last_block_id = anchor;
         }
@@ -3382,8 +3582,31 @@ async fn run_llm_stream(
         let proposed = tool_results.iter().any(|result| matches!(result,
             ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if propose_calls.contains(tool_use_id)));
 
-        // Add user message with tool results
+        let sole_success = matches!(tool_results.as_slice(), [ContentBlock::ToolResult { is_error: false, .. }]);
         messages.push(LlmMessage::tool_results(tool_results));
+
+        // Recheck after persistence. A signoff may arrive during that check;
+        // commit_yield arbitrates under the ingress lock before we leave the loop.
+        let mut yield_refused = false;
+        if let Some(intent) = staged.filter(|_| sole_success && !signoff_call && !interrupt.signoff_requested()) {
+            let authorized = !matches!(&intent, YieldIntent::Report { .. })
+                || can_report_yield(&kernel, context_id, actor_principal).await;
+            // Order the claim against archive, without holding a database
+            // guard across the broker's asynchronous authority check.
+            let db = kernel_db.lock();
+            if authorized && let Some(epoch) = continuation_epoch
+                && matches!(db.continuation_epoch(context_id), Ok(Some(current)) if current == epoch)
+                && matches!(db.continuation_interrupt(context_id), Ok(None))
+                && matches!(db.context_placement(context_id), Ok(crate::kernel_db::ContextPlacement::Kernel))
+                && let Ok(Some(row)) = db.get_context(context_id)
+                && !row.is_archived() && row.context_state == kaijutsu_types::ContextState::Live
+                && row.performer == Some(actor_principal)
+                && kernel.turns().commit_yield(turn_lease, intent)
+            {
+                break;
+            }
+            yield_refused = true;
+        }
 
         // A rotation requested during this turn asks for one signoff
         // inference: say so, and take it next with `done` alone offered. A
@@ -3414,6 +3637,11 @@ async fn run_llm_stream(
             }
             tracing::info!(%context_id, "the rotation signoff call ran; the turn ends and the rotation settles");
             break;
+        }
+        if yield_refused && !interrupt.stop_waiting.is_cancelled() {
+            instruct(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id, mailbox,
+                conversation_cache.media_cache(), &mut messages, &mut last_block_id, &mut carried_input,
+                "kj yield was not accepted at settlement. No report was sent. Check the turn's authority before retrying.").await?;
         }
         // The model called `done`, it succeeded, and nothing beside it failed:
         // the task is over, so the turn ends after this batch. Input that arrived meanwhile stays
@@ -3460,6 +3688,236 @@ async fn run_llm_stream(
         reason: stop_reason_out,
         origin,
     })
+}
+
+#[cfg(test)]
+mod closing_completion_tests {
+    use super::*;
+    use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
+    use crate::runtime::{completion_notice, tool_command};
+
+    #[tokio::test]
+    async fn terminal_yield_retires_earlier_work_without_losing_completion_evidence() {
+        use super::super::turn_state::{LiveInput, Wake};
+        use kaijutsu_types::shell_envelope::ShellStatus;
+
+        for mode in ["inert", "report", "done", "signoff"] {
+            let dispatcher = test_dispatcher_persistent().await;
+            let kernel = dispatcher.kernel();
+            let actor = PrincipalId::new();
+            let context = register_context(&dispatcher, Some("terminal-yield"), None, actor);
+            kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
+            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            let now = kaijutsu_types::now_millis() as i64;
+            let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+            let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+            call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
+            let mut sources = Vec::new();
+            // One automatic turn starts the operations, the next ends the assignment.
+            for _ in 0..2 {
+                let db = kernel.kernel_db().lock();
+                assert!(db.record_continuation_request(context, epoch, now).unwrap());
+                assert!(db.record_continuation_yield(context, epoch, now).unwrap());
+                assert!(db.claim_automatic_resume(context, epoch, now, 60_000).unwrap());
+                drop(db);
+                if sources.is_empty() {
+                    for _ in 0..3 {
+                        let receipt = tool_command::create_background_operation(kernel, &call, "never run", true).unwrap();
+                        sources.push(completion_notice::Source::Shell(receipt.operation_id));
+                    }
+                }
+            }
+            assert!(kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap());
+            let mut requested = kernel.turn_flows().subscribe("turn.requested");
+            let lease = kernel.turns().begin(context);
+            kernel.turns().open_ingress(context, lease.id(), lease.interrupt());
+            let complete = |source: &completion_notice::Source| {
+                let mut envelope = ShellEnvelope::new(ShellStatus::Done);
+                envelope.exit_code = Some(0);
+                envelope.stdout = "receipt evidence".into();
+                assert!(kernel.shell_operations().complete(source.id(), envelope).unwrap());
+            };
+            let stop = tokio_util::sync::CancellationToken::new();
+            complete(&sources[0]);
+            completion_notice::deliver(kernel, &sources[0], &stop).await.unwrap();
+            match mode {
+                "inert" => assert!(kernel.turns().commit_yield(&lease, YieldIntent::Inert { reason: "waiting".into() })),
+                "report" => assert!(kernel.turns().commit_yield(&lease, YieldIntent::Report {
+                    status: crate::mcp::servers::turn::DoneStatus::Blocked, feedback: "need review".into(),
+                })),
+                _ => {
+                    if mode == "signoff" {
+                        use super::super::turn_state::{PendingRotation, SignoffAsk};
+                        let reservation = kernel.turns().try_reserve_rotation(context).unwrap();
+                        let rotation = PendingRotation {
+                            predecessor: context, successor: ContextId::new(), name: "player".into(),
+                            principal: actor, actor, reviewer: None, session: kaijutsu_types::SessionId::new(),
+                        };
+                        assert!(matches!(kernel.turns().begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
+                        assert!(!kernel.turns().commit_yield(&lease, YieldIntent::Inert { reason: "discard".into() }));
+                    }
+                    lease.record_done(crate::rc::DoneReport { status: "done".into(), feedback: "checked".into() });
+                }
+            }
+            let mut pending = kernel.turns().close_ingress(context, lease.id());
+            assert_eq!(pending.len(), 1);
+            complete(&sources[1]);
+            completion_notice::deliver(kernel, &sources[1], &stop).await.unwrap();
+            settle_continuation(kernel.kernel_db(), context, Some(epoch), &lease.take_disposition()).unwrap();
+            let event = TurnFlow::Completed { turn_id: lease.id(), context_id: context, principal_id: actor,
+                output_block_id: None, reason: TurnStopReason::EndTurn, origin: TurnOrigin::Autonomous };
+            let rotation = lease.take_rotation();
+            assert_eq!(rotation.is_some(), mode == "signoff");
+            let late = lease.finish(&event).await;
+            assert_eq!(late.len(), usize::from(mode != "signoff"));
+            pending.extend(late);
+            assert!(wake_undelivered_input(kernel, kernel.blocks(), context, pending).await.is_none());
+            complete(&sources[2]);
+            completion_notice::deliver(kernel, &sources[2], &stop).await.unwrap();
+            assert!(requested.try_recv().is_none(), "{mode} restarted the assignment");
+            assert_eq!(kernel.kernel_db().lock().continuation_epoch(context).unwrap(), None);
+            for source in &sources {
+                let notice = completion_notice::read(&kernel.kernel_db().lock(), source).unwrap().unwrap();
+                assert_eq!(notice.epoch, Some(epoch));
+                assert!(notice.block.is_some());
+                let op = kernel.shell_operations().get(source.id(), context).unwrap().unwrap();
+                assert_eq!(op.envelope.unwrap().stdout, "receipt evidence");
+            }
+            if mode != "signoff" {
+                let block = kernel.blocks().insert_block_as(context, None, kernel.blocks().last_block_id(context).as_ref(),
+                    Role::System, BlockKind::Notification, "explicit ping", Status::Done, ContentType::Plain, Some(actor)).unwrap();
+                let ping = LiveInput { block,
+                    wake: Wake::Ping { principal: actor } };
+                assert!(wake_undelivered_input(kernel, kernel.blocks(), context, vec![ping]).await.is_none());
+                assert!(matches!(requested.try_recv().unwrap().payload, TurnFlow::Requested { continuation_epoch: None, .. }));
+            }
+            kernel.shutdown_runtime_worker().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_yield_does_not_sign_off_a_new_explicit_epoch_or_another_context() {
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let actor = PrincipalId::new();
+        let context = register_context(&dispatcher, Some("old"), None, actor);
+        let other = register_context(&dispatcher, Some("other"), None, actor);
+        let now = kaijutsu_types::now_millis() as i64;
+        let old = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+        let other_epoch = kernel.kernel_db().lock().begin_continuation(other, now).unwrap().epoch;
+        let new = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+        settle_continuation(kernel.kernel_db(), context, Some(old), &Disposition::Retained).unwrap();
+        assert_eq!(kernel.kernel_db().lock().continuation_epoch(context).unwrap(), Some(new));
+        assert_eq!(kernel.kernel_db().lock().continuation_epoch(other).unwrap(), Some(other_epoch));
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotation_fences_completion_until_abort_without_extending_the_window() {
+        use super::super::turn_state::{PendingRotation, SignoffAsk};
+        for terminal in [false, true] {
+            let dispatcher = test_dispatcher_persistent().await;
+            let kernel = dispatcher.kernel();
+            let actor = PrincipalId::new();
+            let context = register_context(&dispatcher, Some("leaving"), None, actor);
+            kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
+            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            let now = kaijutsu_types::now_millis() as i64;
+            let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+            assert!(kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap());
+            let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+            call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
+            let receipt = tool_command::create_background_operation(kernel, &call, "never run", true).unwrap();
+            let source = completion_notice::Source::Shell(receipt.operation_id);
+            completion_notice::prepare(&kernel.kernel_db().lock(), &source, "finished").unwrap();
+            let mut requested = kernel.turn_flows().subscribe("turn.requested");
+            let lease = kernel.turns().begin(context);
+            kernel.turns().open_ingress(context, lease.id(), lease.interrupt());
+            let rotation = PendingRotation { predecessor: context, successor: ContextId::new(), name: "leaving".into(),
+                principal: actor, actor, reviewer: None, session: kaijutsu_types::SessionId::new() };
+            let reservation = kernel.turns().try_reserve_rotation(context).unwrap();
+            assert!(matches!(kernel.turns().begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
+            if terminal { lease.record_done(crate::rc::DoneReport { status: "done".into(), feedback: "checked".into() }); }
+            assert!(kernel.turns().close_ingress(context, lease.id()).is_empty());
+            settle_continuation(kernel.kernel_db(), context, Some(epoch), &lease.take_disposition()).unwrap();
+            let (_, settlement) = lease.take_rotation().unwrap();
+            let event = TurnFlow::Completed { turn_id: lease.id(), context_id: context, principal_id: actor,
+                output_block_id: None, reason: TurnStopReason::EndTurn, origin: TurnOrigin::Autonomous };
+            assert!(lease.finish(&event).await.is_empty());
+            assert!(kernel.turns().rotation_settling(context));
+            completion_notice::deliver(kernel, &source, &tokio_util::sync::CancellationToken::new()).await.unwrap();
+            let notice = completion_notice::read(&kernel.kernel_db().lock(), &source).unwrap().unwrap();
+            let admission = kernel.request_turn(super::super::turn_request::TurnRequest {
+                context_id: context, after_block_id: notice.block.unwrap(), principal_id: actor,
+                continuation_epoch: Some(epoch), content: String::new(), score: None,
+            }).unwrap();
+            assert_eq!(admission, super::super::turn_request::TurnAdmission::AlreadyActive);
+            assert!(requested.try_recv().is_none());
+            assert!(!kernel.kernel_db().lock().automatic_resume_allowed(context, epoch, now + 61_000, 60_000).unwrap());
+            // A failed archive leaves the predecessor live. Recheck the original
+            // notice, never manufacture a fresh epoch or restart a signed-off one.
+            let deferred = settlement.release();
+            assert_eq!(deferred.len(), 1);
+            assert!(wake_undelivered_input(kernel, kernel.blocks(), context, deferred).await.is_none());
+            assert_eq!(requested.try_recv().is_some(), !terminal);
+            kernel.shutdown_runtime_worker().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_yield_write_failure_never_marks_the_epoch_resumable() {
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let context = register_context(&dispatcher, Some("write-failure"), None, PrincipalId::new());
+        let now = kaijutsu_types::now_millis() as i64;
+        let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+        assert!(kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap());
+        kernel.kernel_db().lock().conn_for_ledger().execute_batch(
+            "CREATE TEMP TRIGGER refuse_signoff BEFORE UPDATE OF signed_off_at ON context_continuations
+             BEGIN SELECT RAISE(ABORT, 'injected signoff failure'); END;"
+        ).unwrap();
+        let error = settle_continuation(kernel.kernel_db(), context, Some(epoch), &Disposition::Retained).unwrap_err();
+        assert!(error.to_string().contains("injected signoff failure"), "{error}");
+        assert!(!kernel.kernel_db().lock().claim_automatic_resume(context, epoch, now, 60_000).unwrap());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_completion_between_close_and_finish_resumes_the_original_epoch_once() {
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let actor = PrincipalId::new();
+        let context = register_context(&dispatcher, Some("closing-completion"), None, actor);
+        kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
+        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let now = kaijutsu_types::now_millis() as i64;
+        let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+        kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
+        let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
+        let receipt = tool_command::create_background_operation(kernel, &call, "never run", true).unwrap();
+        let source = completion_notice::Source::Shell(receipt.operation_id);
+        completion_notice::prepare(&kernel.kernel_db().lock(), &source, "finished").unwrap();
+        let mut requested = kernel.turn_flows().subscribe("turn.requested");
+        let lease = kernel.turns().begin(context);
+        kernel.turns().open_ingress(context, lease.id(), lease.interrupt());
+        assert!(kernel.turns().close_ingress(context, lease.id()).is_empty());
+        let stop = tokio_util::sync::CancellationToken::new();
+        completion_notice::deliver(kernel, &source, &stop).await.unwrap();
+        assert!(requested.try_recv().is_none());
+        settle_continuation(kernel.kernel_db(), context, Some(epoch), &lease.take_disposition()).unwrap();
+        let event = TurnFlow::Completed { turn_id: lease.id(), context_id: context, principal_id: actor,
+            output_block_id: None, reason: TurnStopReason::EndTurn, origin: TurnOrigin::Interactive };
+        let late = lease.finish(&event).await;
+        assert_eq!(late.len(), 1);
+        assert!(!kernel.turn_in_flight(context));
+        assert!(wake_undelivered_input(kernel, kernel.blocks(), context, late).await.is_none());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), requested.recv()).await.unwrap().unwrap();
+        assert!(matches!(event.payload, TurnFlow::Requested { continuation_epoch: Some(e), .. } if e == epoch));
+        completion_notice::deliver(kernel, &source, &stop).await.unwrap();
+        assert!(requested.try_recv().is_none());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
 }
 
 #[cfg(test)]

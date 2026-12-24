@@ -1617,6 +1617,12 @@ impl Broker {
             if bound && instance == "builtin.shell" {
                 for tool in &mut tools {
                     tool.description = Some("Send exactly `pwd`, `cat .kaishd-sentinel`, or `git rev-parse HEAD` to the bound workspace. `kj context info .` runs in the kernel. Pass only command.".into());
+                    tool.input_schema = serde_json::json!({
+                        "type": "object",
+                        "properties": {"command": {"type": "string", "description": "One of the commands named above, exactly as written."}},
+                        "required": ["command"],
+                        "additionalProperties": false,
+                    });
                 }
             }
             all.extend(
@@ -2379,6 +2385,10 @@ impl Broker {
         if cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
+        // The approval worker runs an allowed shell command from the ask alone,
+        // so the shell never checks this call. Check it here.
+        let metadata_wake = phase == McpHookPhase::PreCall
+            && super::servers::shell::check_before_ask(params)?;
         let description = spec
             .description
             .clone()
@@ -2424,6 +2434,16 @@ impl Broker {
             crate::kj::hook_gate::build_hook_gate_spec(&hook_id.0, description, params)
         };
         gate_spec.publishes_pair = ctx.publishes_pair && phase == McpHookPhase::PreCall;
+        // Only a published receipt keeps the wake mode. Without one the worker
+        // would send the ordinary notice, which carries source and output.
+        if metadata_wake && !gate_spec.publishes_pair {
+            return Ok(PermissionAskOutcome::Unavailable {
+                reason: "This command needs approval, and this caller has no receipt to keep wake_on_completion: true. \
+                         No ask was opened and nothing was run. To ask for approval, send the call without \
+                         wake_on_completion; its notice will include the command's output.".into(),
+                ask: None,
+            });
+        }
         gate_spec.tool_call = ctx.inv.tool_call;
         let gate_config = crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
         if cancel.is_cancelled() {
@@ -2910,6 +2930,12 @@ impl Broker {
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, cancel)
             .await
         {
+            // These callers run source for a session, not for a model's turn,
+            // so there is no turn for a yield to end.
+            Ok(PhaseOutcome::Continue) if crate::kj::yield_intent::in_source(command) => {
+                return ShellHookVerdict::Denied(McpError::submission_denied(&params.tool, None,
+                    "kj yield ends a model's own turn, so only that turn's shell call can use it; nothing was run".into()));
+            }
             Ok(PhaseOutcome::Continue) => match self.ask_tier_ask(command, &params, ctx, cancel).await {
                 Ok(Ok(files)) => {
                     judged = files;
@@ -11707,6 +11733,264 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
             .await
             .expect("the tiers must read allow,ask,score,allow");
         assert!(!result.is_error);
+    }
+
+    /// A session's own shell has no model turn to end, so a yield is refused
+    /// there under any policy, and a hook that asks about one opens no ask.
+    #[tokio::test]
+    async fn a_yield_on_the_rpc_shell_path_is_refused_without_an_ask() {
+        for (name, policy, hook) in [
+            ("rpc-yield-ask", "", false),
+            ("rpc-yield-hook", "", true),
+            ("rpc-yield-allow", "[global]\nuncovered = \"allow\"\n", false),
+        ] {
+            let (broker, _kernel, kj, _dir) = wired_kaish_broker_with_gate_toml(name, policy).await;
+            let ctx = approval_call_context(&kj, name);
+            if hook {
+                push_shell_write_hook(&broker, "yield-review", HookAction::Ask(AskSpec { description: Some("review".into()) })).await;
+            }
+            for command in ["kj yield --inert --reason wait", "kj yield --inert --reason wait; echo hi"] {
+                match broker.shell_pre_call_hooks(command, &ctx, &CancellationToken::new()).await {
+                    ShellHookVerdict::Denied(error) => assert!(error.to_string().contains("kj yield"), "{name}: {error}"),
+                    _ => panic!("{name}: `{command}` was not refused"),
+                }
+            }
+            let db = kj.kernel_db().lock();
+            assert!(db.list_unresolved_asks().unwrap().is_empty(), "{name}");
+            assert!(approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap().is_empty(), "{name}");
+        }
+    }
+
+    /// Send `command` as a background shell call past a PreCall hook that asks,
+    /// quoting it. `wake` is the call's `wake_on_completion`, or `None` to leave
+    /// the key out.
+    async fn background_call_under_a_hook(
+        name: &str, command: &str, wake: Option<bool>, publishes_pair: bool,
+    ) -> (Arc<Broker>, Arc<crate::Kernel>, Arc<crate::kj::KjDispatcher>, CallContext, McpResult<KernelToolResult>) {
+        let (broker, kernel, kj) = wired_kaish_broker(name).await;
+        kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+            .await.unwrap();
+        let mut ctx = approval_call_context(&kj, name);
+        ctx.publishes_pair = publishes_pair;
+        kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocumentKind::Conversation, None).unwrap();
+        push_shell_write_hook(&broker, "background-review", HookAction::Ask(AskSpec { description: Some(format!("Review: {command}")) })).await;
+        let mut call = params("builtin.shell", "shell");
+        call.arguments = json!({"command": command, "run_in_background": true});
+        if let Some(wake) = wake { call.arguments["wake_on_completion"] = wake.into(); }
+        let answer = tokio::time::timeout(Duration::from_secs(5), broker.call_tool(call, &ctx, CancellationToken::new()))
+            .await.expect("a call that no turn holds must not wait for its reviewer");
+        (broker, kernel, kj, ctx, answer)
+    }
+
+    /// Allow the one pending ask, let the approval worker run its command, and
+    /// return the ask with the notice the context received.
+    ///
+    /// The worker starts first: it treats an answer that is already recorded
+    /// when it starts as one from an earlier kernel run, and never delivers it.
+    async fn allow_and_read_notice(kernel: &Arc<crate::Kernel>, context: ContextId) -> (String, String) {
+        use crate::runtime::completion_notice::{self, Source};
+        kernel.start_approval_delivery().unwrap();
+        let request = answer_pending_ask(kernel.kernel_db().clone(), true);
+        crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+        let key = Source::Approval(request.clone());
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notice = completion_notice::read(&kernel.kernel_db().lock(), &key).unwrap();
+                if let Some(notice) = notice {
+                    assert!(notice.suppressed.is_none(), "the notice was suppressed: {:?}", notice.suppressed);
+                    if let Some(block) = notice.block { break block; }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        let operation = kernel.shell_operations().get_by_ask(&request, context).unwrap();
+        let Ok(block) = delivered else {
+            let db = kernel.kernel_db().lock();
+            let notice = match completion_notice::read(&db, &key).unwrap() {
+                None => "never reserved".to_string(),
+                Some(notice) => format!("reserved but not delivered, message {:?}", notice.message),
+            };
+            panic!("no notice block for ask {request}: notice {notice}; redeemed {}; pair expected {}, ready {}; \
+                context state {:?}; operation {:?}",
+                db.ask_redeemed(&request).unwrap(), db.approval_pair_expected(&request).unwrap(),
+                db.approval_pair_ready(&request).unwrap(),
+                db.get_context(context).unwrap().map(|row| row.context_state),
+                operation.map(|operation| (operation.receipt.operation_id, operation.completed_at, operation.envelope)));
+        };
+        // A notice is also sent when the command could not run, so check that it did.
+        let envelope = operation.expect("the allowed ask has no receipt").envelope.expect("the allowed command did not settle");
+        assert_eq!(envelope.exit_code, Some(0), "the allowed command did not run cleanly: {envelope:?}");
+        let notice = kernel.blocks().get_block_snapshot(context, &block).unwrap().unwrap().content;
+        (request, notice)
+    }
+
+    /// A caller that publishes no pair has nowhere to record a metadata-only
+    /// wake when a PreCall hook asks first. Either no executable ask opens, or
+    /// its receipt keeps the wake and the notice omits source and output.
+    #[tokio::test]
+    async fn an_unowned_background_hook_ask_cannot_lose_a_metadata_only_wake() {
+        use crate::runtime::completion_notice::{WakeOnCompletion, wake_on_completion};
+        let (_broker, kernel, _kj, ctx, answer) =
+            background_call_under_a_hook("unowned-wake-true", "echo notice-canary", Some(true), false).await;
+        let context = ctx.inv.context_id.unwrap();
+        let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
+        if asks.is_empty() {
+            assert!(answer.as_ref().map_or(true, |result| result.is_error), "no ask opened, so the call must be refused: {answer:?}");
+            assert!(approval_ledger::ask::list_history(kernel.kernel_db().lock().conn_for_ledger(), 10).unwrap().is_empty());
+            assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty(), "a refused call left a receipt");
+        } else {
+            assert_eq!(asks.len(), 1, "{asks:?}");
+            let (request, notice) = allow_and_read_notice(&kernel, context).await;
+            assert!(!notice.contains("notice-canary"), "a metadata-only wake copied source or output: {notice}");
+            let operation = kernel.shell_operations().get_by_ask(&request, context).unwrap().expect("the ask has no receipt");
+            assert_eq!(wake_on_completion(&kernel.kernel_db().lock(), &operation.receipt.operation_id).unwrap(), WakeOnCompletion::True);
+            assert!(notice.contains(&operation.receipt.operation_id), "{notice}");
+        }
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A command that does not parse cannot run, so its ask stores nothing to
+    /// run and leaves no receipt, whatever wake the call names.
+    #[tokio::test]
+    async fn a_hook_ask_about_an_unparseable_command_stores_nothing_to_run() {
+        for (name, wake) in [("unparsed-omitted", None), ("unparsed-false", Some(false)), ("unparsed-true", Some(true))] {
+            let (_broker, kernel, _kj, ctx, answer) =
+                background_call_under_a_hook(name, UNPARSEABLE, wake, false).await;
+            assert!(answer.as_ref().map_or(true, |result| result.is_error), "{name}: {answer:?}");
+            let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
+            assert!(asks.iter().all(|ask| ask.exec_source.is_none()), "{name}: {asks:?}");
+            assert!(kernel.shell_operations().list_for_context(ctx.inv.context_id.unwrap()).unwrap().is_empty(), "{name}");
+        }
+    }
+
+    const UNPARSEABLE: &str = "echo notice-canary ${";
+
+    /// A metadata-only wake stays metadata-only when the command does not
+    /// parse: either no ask opens, or its answer does not quote the command.
+    #[tokio::test]
+    async fn an_unparseable_background_hook_ask_keeps_a_metadata_only_wake() {
+        assert!(kaish_kernel::plan_program(UNPARSEABLE).is_err());
+        let (_broker, kernel, _kj, ctx, answer) =
+            background_call_under_a_hook("unparsed-wake-true", UNPARSEABLE, Some(true), false).await;
+        let context = ctx.inv.context_id.unwrap();
+        if kernel.kernel_db().lock().list_unresolved_asks().unwrap().is_empty() {
+            assert!(answer.as_ref().map_or(true, |result| result.is_error), "no ask opened, so the call must be refused: {answer:?}");
+        } else {
+            kernel.start_approval_delivery().unwrap();
+            answer_pending_ask(kernel.kernel_db().clone(), true);
+            crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+            let told = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+                    if !blocks.is_empty() { break blocks; }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("the answer reached nobody");
+            assert!(told.iter().all(|block| !block.content.contains("notice-canary")),
+                "a metadata-only wake quoted its command: {:?}", told.iter().map(|block| &block.content).collect::<Vec<_>>());
+        }
+        assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// Another server's `shell` runs on that server. Its approval waits for the
+    /// caller's retry, and the kernel's own shell never runs the command.
+    #[tokio::test]
+    async fn an_approved_external_shell_call_runs_on_its_own_server() {
+        let (broker, kernel, kj) = wired_kaish_broker("external-shell").await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let svc = MockServer::new("svc").with_tool("shell").on_call(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(KernelToolResult::text("external")) }
+        });
+        broker.register_silently(Arc::new(svc), InstancePolicy::default()).await.unwrap();
+        let ctx = approval_call_context(&kj, "external-shell");
+        push_shell_write_hook(&broker, "external-review", HookAction::Ask(AskSpec { description: Some("Review this call".into()) })).await;
+        let call = || shell_write_call("echo external");
+        let pending = broker.call_tool(call(), &ctx, CancellationToken::new()).await.unwrap_err();
+        assert!(pending.is_refusal(RefusalKind::Pending), "{pending:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the server ran before its approval");
+
+        answer_pending_ask(kernel.kernel_db().clone(), true);
+        let retried = broker.call_tool(call(), &ctx, CancellationToken::new()).await;
+        assert!(retried.as_ref().is_ok_and(|result| !result.is_error), "the approval must authorize the retry: {retried:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(kernel.shell_operations().list_for_context(ctx.inv.context_id.unwrap()).unwrap().is_empty());
+    }
+
+    /// A hook asks about a call to the kernel's own shells only if the shell
+    /// would accept its arguments. Another server's `shell` checks its own.
+    #[tokio::test]
+    async fn a_hook_ask_checks_builtin_shell_arguments_first() {
+        let (broker, kernel, kj) = wired_kaish_broker("hook-ask-arguments").await;
+        kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+            .await.unwrap();
+        broker.register_silently(Arc::new(MockServer::new("svc").with_tool("shell")), InstancePolicy::default()).await.unwrap();
+        let ctx = approval_call_context(&kj, "hook-ask-arguments");
+        broker.hooks().write().await.pre_call.entries.push(ask_entry("review-all", None));
+        let send = async |instance: &str, tool: &str, arguments: serde_json::Value| {
+            let mut call = params(instance, tool);
+            call.arguments = arguments;
+            broker.call_tool(call, &ctx, CancellationToken::new()).await.expect_err("the hook allows nothing by itself")
+        };
+        let asks = || kernel.kernel_db().lock().list_unresolved_asks().unwrap();
+        for (instance, tool) in [("builtin.shell", "shell"), ("builtin.shell_readonly", "shell_readonly")] {
+            for arguments in [
+                json!({"command": 1}),
+                json!({"command": "echo x", "run_in_background": "true"}),
+                json!({"command": "echo x", "wake_on_completion": true}),
+                json!({"command": "echo x", "unknown": true}),
+            ] {
+                let error = send(instance, tool, arguments.clone()).await;
+                assert!(matches!(error, McpError::InvalidParams(_)), "{tool} {arguments}: {error:?}");
+            }
+            let error = send(instance, tool, json!({"command": "echo x", "run_in_background": true, "wake_on_completion": true})).await;
+            assert!(error.is_refusal(RefusalKind::GateUnavailable), "{tool}: {error:?}");
+            assert!(error.to_string().contains("wake_on_completion"), "{tool}: {error}");
+            assert!(asks().is_empty(), "{tool}: a refused call opened an ask");
+        }
+        let error = send("svc", "shell", json!({"command": "echo x", "wake_on_completion": "true"})).await;
+        assert!(error.is_refusal(RefusalKind::Pending), "{error:?}");
+        assert_eq!(asks().len(), 1);
+    }
+
+    /// Without a metadata-only wake, the same call still opens an ask, runs
+    /// once allowed, and reports its output.
+    #[tokio::test]
+    async fn an_unowned_background_hook_ask_keeps_the_output_notice_without_a_wake() {
+        for (name, wake) in [("unowned-wake-omitted", None), ("unowned-wake-false", Some(false))] {
+            let (_broker, kernel, _kj, ctx, answer) = background_call_under_a_hook(name, "echo notice-canary", wake, false).await;
+            assert_eq!(kernel.kernel_db().lock().list_unresolved_asks().unwrap().len(), 1, "{name}: {answer:?}");
+            let (_, notice) = allow_and_read_notice(&kernel, ctx.inv.context_id.unwrap()).await;
+            assert!(notice.contains("notice-canary"), "{name}: {notice}");
+            kernel.shutdown_runtime_worker().await.unwrap();
+        }
+    }
+
+    /// A caller that publishes its pair keeps the wake: the ask waits for the
+    /// receipt, and the notice names the operation without source or output.
+    #[tokio::test]
+    async fn an_owned_background_hook_ask_keeps_a_metadata_only_wake() {
+        use crate::runtime::{completion_notice::WakeOnCompletion, tool_command::create_operation_with_wake};
+        let (_broker, kernel, _kj, ctx, answer) =
+            background_call_under_a_hook("owned-wake-true", "echo notice-canary", Some(true), true).await;
+        assert!(answer.as_ref().is_err_and(|error| error.is_refusal(RefusalKind::Pending)), "{answer:?}");
+        let request = {
+            let db = kernel.kernel_db().lock();
+            let asks = db.list_unresolved_asks().unwrap();
+            assert_eq!(asks.len(), 1, "{asks:?}");
+            assert!(!db.approval_pair_ready(&asks[0].request_id).unwrap(), "the ask must wait for its receipt");
+            asks[0].request_id.clone()
+        };
+        // Publish the receipt as the owning caller does.
+        let receipt = create_operation_with_wake(&kernel, &ctx, "echo notice-canary", Some(&request), WakeOnCompletion::True).unwrap();
+        assert!(kernel.kernel_db().lock().approval_pair_ready(&request).unwrap(), "the receipt must release the ask");
+        let (allowed, notice) = allow_and_read_notice(&kernel, ctx.inv.context_id.unwrap()).await;
+        assert_eq!(allowed, request);
+        assert!(notice.contains(&request) && notice.contains(&receipt.operation_id), "{notice}");
+        assert!(!notice.contains("notice-canary"), "{notice}");
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 
     /// On the RPC shell paths an ask-tier statement asks with no hook

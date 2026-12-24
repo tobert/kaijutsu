@@ -375,6 +375,9 @@ impl KernelDb {
                     predecessor.short()
                 )));
             }
+            // Only a committed handover retires the predecessor's remaining
+            // automatic wakes. An abort preserves the original window.
+            db.sign_off_continuation(predecessor, kaijutsu_types::now_millis() as i64)?;
             // Reparent live kohai to the successor so workers follow their
             // rotating senpai (root -> banto, banto -> senpai/kohai,
             // senpai -> kohai). Archived kohai — including the predecessor's

@@ -848,7 +848,7 @@ mod fill_tests {
             documents.create_document(context, DocumentKind::Conversation, None).unwrap();
             let source = "export SHOULD_NOT_RUN=yes";
             let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
-                notify: false, context, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
+                notify: false, issuing_epoch: None, context, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
                 tool: "shell", input: serde_json::json!({"code": source}), kind: kaijutsu_types::ToolKind::Shell,
                 role: kaijutsu_types::Role::User, excluded: false, status: Status::Running, ask: None,
             }).unwrap();
@@ -997,7 +997,7 @@ mod fill_tests {
         documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
         let source = "echo captured";
         let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: true, context: ctx, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
+            notify: true, issuing_epoch: None, context: ctx, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
             tool: "shell", input: serde_json::json!({"code": source}), kind: kaijutsu_types::ToolKind::Shell,
             role: kaijutsu_types::Role::User, excluded: false, status: Status::Running, ask: None,
         }).unwrap();

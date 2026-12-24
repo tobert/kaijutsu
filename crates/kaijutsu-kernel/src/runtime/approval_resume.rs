@@ -45,18 +45,47 @@ fn denial_text(who: &str, decided_option: Option<&str>, reason: Option<&str>) ->
     with_denial_reason(message, reason)
 }
 
+/// Spend an answered ask whose call will not run, announcing the change only
+/// when this call inserted the redemption.
+pub(crate) fn spend_unrun_answer(kernel: &Arc<Kernel>, request_id: &str) {
+    let redeemed = kernel.kernel_db().lock().redeem_ask(request_id);
+    match redeemed {
+        Ok(true) => crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows()),
+        Ok(false) => {}
+        Err(error) => tracing::error!(ask = %request_id, %error, "could not spend an unrun answer a held turn read"),
+    }
+}
+
 /// For a turn released from its hold on `request_id`: `None` when the ask
-/// stored a command (the worker settled its pair), `Ok` when the ask was
-/// allowed and the call should be made again, which spends the answer, and
-/// `Err` with the denial when it was refused, which this spends.
-pub(crate) fn answer_without_command(kernel: &Arc<Kernel>, request_id: &str) -> Option<Result<(), String>> {
+/// stored a command (the worker settled its pair), `Ok` with the ask's original
+/// `(instance, tool)` when it was allowed and the call should be made again
+/// (which spends the answer), and `Err` with the denial when it was refused or
+/// lacks a complete target, which this spends.
+pub(crate) fn answer_without_command(
+    kernel: &Arc<Kernel>,
+    request_id: &str,
+) -> Option<Result<(crate::mcp::InstanceId, String), String>> {
     let db = kernel.kernel_db().lock();
     let row = match db.get_approval(request_id) {
         Ok(Some(row)) => row,
         result => return Some(Err(format!("ask {request_id} could not be read after its answer ({result:?}); nothing was run"))),
     };
     if row.exec_source.is_some() { return None; }
-    if row.status == crate::ApprovalStatus::Allowed { return Some(Ok(())); }
+    if row.status == crate::ApprovalStatus::Allowed {
+        return Some(match (row.instance, row.tool) {
+            (Some(instance), Some(tool)) if !instance.is_empty() && !tool.is_empty() => {
+                Ok((crate::mcp::InstanceId::new(instance), tool))
+            }
+            (instance, tool) => {
+                drop(db);
+                spend_unrun_answer(kernel, request_id);
+                Err(format!(
+                    "Approval {request_id} did not record a complete tool target ({instance:?}, {tool:?}); \
+                     nothing was run. The approval is spent."
+                ))
+            }
+        });
+    }
     let reason = match approval_ledger::ask::denial_reason(db.conn_for_ledger(), request_id) {
         Ok(reason) => reason,
         Err(error) => {
@@ -84,6 +113,9 @@ enum ExecAction {
     /// the filled blocks on its own, so the turn has to be told with this
     /// text.
     Tell(String),
+    /// A detached turn needs the refusal, but its receipt is the only
+    /// place for the command, output and reviewer's reason.
+    MetadataRefusal(String),
     /// Not this branch's business: take the ordinary wake path, where the
     /// caller retries and its retry is what redeems.
     FallThrough,
@@ -100,23 +132,24 @@ struct ExecutableAsk {
     cwd: Option<String>,
     actor: PrincipalId,
     reviewer: PrincipalId,
-    /// Whether the tool the ask was raised on is the read-only `shell`.
-    read_only: bool,
     /// The denial as the model reads it on the output block's stderr. Short
     /// on purpose — `kj ledger show <id>` is where the whole ask lives.
     denial: String,
 }
 
 /// Whether an approved ask runs read-only: an ask runs under the policy of
-/// the tool it was raised on, so an approval never widens what the call
-/// could do. A shell-gate ask comes from `shell_write`; a hook ask names its
-/// tool. Any other tool carrying a source is refused rather than guessed.
-fn runs_read_only(origin: approval_ledger::types::Origin, tool: Option<&str>) -> Result<bool, String> {
+/// the shell it was raised on, so an approval never widens what the call
+/// could do. The recorded instance and tool must together name one of the
+/// kernel's own shells; any other ask carrying a source is refused.
+fn runs_read_only(
+    origin: approval_ledger::types::Origin, instance: Option<&str>, tool: Option<&str>,
+) -> Result<bool, String> {
     use approval_ledger::types::Origin;
-    match (origin, tool) {
-        (Origin::ShellGate, None | Some("shell")) | (Origin::Hook, Some("shell")) => Ok(false),
-        (Origin::Hook, Some("shell_readonly")) => Ok(true),
-        (origin, tool) => Err(format!("no shell policy for a {origin:?} ask on tool {tool:?}")),
+    use crate::mcp::servers::shell::KernelShell;
+    match (origin, instance.zip(tool).and_then(|(instance, tool)| KernelShell::named(instance, tool))) {
+        (Origin::ShellGate | Origin::Hook, Some(KernelShell::Writable)) => Ok(false),
+        (Origin::Hook, Some(KernelShell::ReadOnly)) => Ok(true),
+        _ => Err(format!("a {origin:?} ask on instance {instance:?} and tool {tool:?} does not name one of the kernel's own shells")),
     }
 }
 
@@ -498,7 +531,7 @@ async fn act_on_executable_answer(
     let source = ask.source.as_str();
     // Linkage may have completed since the delivery scan. Read it with context
     // state and claim under one guard; never spend an answer using a stale pair.
-    let (linked, receipt, claim, held) = {
+    let (linked, receipt, claim, held, read_only) = {
         let db = kernel.kernel_db().lock();
         match db.approval_pair_ready(&answer.request_id) {
             Ok(true) => {}
@@ -515,6 +548,7 @@ async fn act_on_executable_answer(
                 return ExecAction::Deferred;
             }
         };
+        let read_only = runs_read_only(row.origin, row.instance.as_deref(), row.tool.as_deref());
         let linked = match approval_pair(row.command_block_id.as_deref(), row.output_block_id.as_deref(), row.pair_owner) {
             Ok(pair) => pair,
             Err(error) => {
@@ -574,8 +608,16 @@ async fn act_on_executable_answer(
                 }
             }
         } else { None };
-        (linked, receipt, claim, held)
+        (linked, receipt, claim, held, read_only)
     };
+
+    // The receipt determines what a detached turn may learn from any
+    // outcome, including cancellation or an error before execution starts.
+    let metadata_operation = receipt.as_ref().filter(|receipt| {
+        use super::completion_notice::{WakeOnCompletion, wake_on_completion};
+        !matches!(wake_on_completion(&kernel.kernel_db().lock(), &receipt.operation_id),
+            Ok(WakeOnCompletion::Omitted | WakeOnCompletion::False))
+    }).map(|receipt| receipt.operation_id.clone());
 
     // A denial runs nothing. A connected session sees its settled pair
     // directly. A model turn does not: its cached mailbox cannot observe an
@@ -596,6 +638,7 @@ async fn act_on_executable_answer(
             return ExecAction::Deferred;
         }
         if turn_seeded {
+            if let Some(id) = metadata_operation { return ExecAction::MetadataRefusal(id); }
             return ExecAction::Tell(unrun_turn_seed(who, answer.status, &answer.description, &output_block_id));
         }
         if held.is_some() { kernel.held_asks().release(&answer.request_id); }
@@ -624,20 +667,36 @@ async fn act_on_executable_answer(
         }
     }
 
-    if performer_changed {
-        let reason = "The context's performer changed after this ask was raised; nothing was run.".to_string();
-        if let Some((_, output, _)) = linked
-            && let Err(error) = settle_operation_error(kernel, receipt.as_ref().expect("linked ask has a receipt"), reason.clone(), None)
-        {
-            return ExecAction::Tell(format!("{reason} Its result could not be persisted: {error}. Inspect block {}.", output.to_key()));
+    let failure = |legacy: String| match &metadata_operation {
+        Some(id) => ExecAction::Tell(format!(
+            "Approval {}: shell operation {id} encountered an error. Check its receipt with kj wait --operation '{id}' before retrying.",
+            answer.request_id,
+        )),
+        None => ExecAction::Tell(legacy),
+    };
+
+    let read_only = if performer_changed {
+        Err("The context's performer changed after this ask was raised; nothing was run.".to_string())
+    } else {
+        read_only.map_err(|error| format!("The stored command did not run: {error}. The approval is spent. \
+            Make the call again if you still need it."))
+    };
+    let read_only = match read_only {
+        Ok(read_only) => read_only,
+        Err(reason) => {
+            if let Some((_, output, _)) = linked
+                && let Err(error) = settle_operation_error(kernel, receipt.as_ref().expect("linked ask has a receipt"), reason.clone(), None)
+            {
+                return failure(format!("{reason} Its result could not be persisted: {error}. Inspect block {}.", output.to_key()));
+            }
+            tracing::error!("gate-resume: ask {}: {reason}", answer.request_id);
+            if held.is_some() {
+                kernel.held_asks().release(&answer.request_id);
+                return ExecAction::Settled;
+            }
+            return failure(reason);
         }
-        tracing::error!("gate-resume: ask {}: {reason}", answer.request_id);
-        if held.is_some() {
-            kernel.held_asks().release(&answer.request_id);
-            return ExecAction::Settled;
-        }
-        return ExecAction::Tell(reason);
-    }
+    };
 
     let mut preparation = ApprovalPreparation {
         kernel, context: context_id, actor: ask.actor,
@@ -660,7 +719,7 @@ async fn act_on_executable_answer(
             requester: principal_id, performer: ask.actor, reviewer: Some(ask.reviewer),
             context: context_id, session: session_id,
         },
-        if ask.read_only {
+        if read_only {
             ShellPolicy::ReadOnly
         } else {
             ShellPolicy::Approved(crate::runtime::kj_builtin::ApprovedKj::planned_in(source))
@@ -685,14 +744,14 @@ async fn act_on_executable_answer(
                     None,
                 )
             {
-                return ExecAction::Tell(format!("The approved action did not run because no shell could be built: {e}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
+                return failure(format!("The approved action did not run because no shell could be built: {e}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
             }
             if held.is_some() {
                 kernel.held_asks().release(&answer.request_id);
                 return ExecAction::Settled;
             }
             if needs_no_shell_turn_seed(linked) {
-                return ExecAction::Tell(no_shell_turn_seed(
+                return failure(no_shell_turn_seed(
                     who,
                     &answer.description,
                     linked.as_ref().map(|(_, output_block_id, _)| output_block_id),
@@ -711,7 +770,7 @@ async fn act_on_executable_answer(
     let (receipt, tell) = match receipt {
         Some(receipt) => (receipt, matches!(linked, Some((_, _, crate::PairOwner::Turn))) && !reads_result(&held)),
         None => match kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: false,
+            notify: false, issuing_epoch: None,
             context: context_id, principal: principal_id, actor: ask.actor, source,
             tool: "shell", input: serde_json::json!({"code": source}), kind: TypesToolKind::Shell,
             role: kaijutsu_types::Role::Model, excluded: false, status: Status::Running,
@@ -724,7 +783,7 @@ async fn act_on_executable_answer(
                      is spent and nothing ran",
                     answer.request_id
                 );
-                return ExecAction::Tell(format!(
+                return failure(format!(
                     "{who} approved the action you were waiting on: {}\n\nThe approval is spent and nothing ran: its command and result could not be recorded ({e}). Ask again after fixing storage.",
                     answer.description,
                 ));
@@ -739,14 +798,14 @@ async fn act_on_executable_answer(
     if let Err(why) = prepare_while_running(stop, seed_ask_env(&kaish, &answer.request_id, kernel)).await {
         let reason = format!("approved, but not run: {why}");
         if let Err(error) = settle_operation_error(kernel, &receipt, reason.clone(), None) {
-            return ExecAction::Tell(format!("{reason}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
+            return failure(format!("{reason}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
         }
         if held.is_some() {
             kernel.held_asks().release(&answer.request_id);
             return ExecAction::Settled;
         }
         return if tell {
-            ExecAction::Tell(format!(
+            failure(format!(
                 "{who} approved the action you were waiting on: {}\n\n\
                  It did not run: {why}. Block {} carries the same message. Ask again.",
                 answer.description,
@@ -800,7 +859,7 @@ async fn act_on_executable_answer(
         // A read-only ask leaves the context's cwd and env unchanged, as the
         // read-only shell it was raised on does.
         CommandRunOptions { stdin: ask.stdin.clone(), cancel: Some(run_cancel.clone()), job_ready,
-            state_writeback: if ask.read_only { crate::runtime::command::ShellStateWriteBack::Discard }
+            state_writeback: if read_only { crate::runtime::command::ShellStateWriteBack::Discard }
                 else { crate::runtime::command::ShellStateWriteBack::Persist },
             ..Default::default() },
     )
@@ -834,7 +893,7 @@ async fn act_on_executable_answer(
                 "gate-resume: approved command settlement failed"
             );
             kernel.turns().conversations().evict(context_id);
-            return ExecAction::Tell(format!("Approved command settlement failed: {error}. Inspect operation output {} before retrying.", output_block_id.to_key()));
+            return failure(format!("Approved command settlement failed: {error}. Inspect operation output {} before retrying.", output_block_id.to_key()));
         }
     };
 
@@ -849,8 +908,15 @@ async fn act_on_executable_answer(
         // context (driver-authored), or the fill is an in-place edit to a
         // model turn's own pair that its cached mailbox will not re-read on
         // its own (`PairOwner::Turn`); either way the seed names that block
-        // and carries only what the outcome needs.
-        ExecAction::Tell(executed_turn_seed(who, source, &outcome.envelope(), &output_block_id))
+        // and carries only what the outcome needs. A wake_on_completion: true
+        // request keeps the approval wake eligible but carries metadata only.
+        if metadata_operation.is_some() {
+            ExecAction::Tell(super::completion_notice::approval_notice_message(
+                &answer.request_id, &receipt.operation_id, &outcome.envelope(), true,
+            ))
+        } else {
+            ExecAction::Tell(executed_turn_seed(who, source, &outcome.envelope(), &output_block_id))
+        }
     } else {
         ExecAction::Settled
     }
@@ -1205,15 +1271,6 @@ async fn run_delivery(
                 woken.insert(answer.request_id.clone());
                 continue;
             };
-            let read_only = match row.exec_source.as_ref().map(|_| runs_read_only(row.origin, row.tool.as_deref())) {
-                Some(Err(error)) => {
-                    tracing::error!("gate-resume: ask {}: {error}; nothing was run", answer.request_id);
-                    woken.insert(answer.request_id.clone());
-                    continue;
-                }
-                Some(Ok(read_only)) => read_only,
-                None => false,
-            };
             let reason = if answer.status == crate::ApprovalStatus::Denied {
                 let db = kernel.kernel_db().lock();
                 match approval_ledger::ask::denial_reason(db.conn_for_ledger(), &answer.request_id) {
@@ -1232,7 +1289,6 @@ async fn run_delivery(
                     cwd: row.cwd.clone(),
                     actor,
                     reviewer,
-                    read_only,
                     denial,
                 }
             });
@@ -1278,7 +1334,12 @@ async fn run_delivery(
                             delivered_this_scan += 1;
                             continue;
                         }
-                        ExecAction::Tell(text) => Some(text),
+                        ExecAction::Tell(text) => Some(with_denial_reason(text, reason.as_deref())),
+                        ExecAction::MetadataRefusal(id) => {
+                            let decision = if answer.status == crate::ApprovalStatus::Abandoned { "cancelled" } else { "denied" };
+                            Some(format!("Approval {}: shell operation {id} was {decision}. Nothing ran. \
+                                Do not retry. Check the receipt with kj wait --operation '{id}'.", answer.request_id))
+                        }
                         ExecAction::FallThrough => None,
                     }
                 }
@@ -1309,10 +1370,10 @@ async fn run_delivery(
                     crate::ApprovalStatus::Abandoned => ("cancelled", "Do not retry the cancelled action. Continue with the rest of your work."),
                     _ => ("denied", "Do not retry the denied action. Continue with the rest of your work."),
                 };
-                format!("{who} {decision} the action you were waiting on: {}\n\nNothing has run yet. {next}", answer.description)
+                let text = format!("{who} {decision} the action you were waiting on: {}\n\nNothing has run yet. {next}", answer.description);
+                with_denial_reason(text, reason.as_deref())
             });
 
-            let seed = with_denial_reason(seed, reason.as_deref());
             let seed_result = if matches!(answer.status, crate::ApprovalStatus::Denied | crate::ApprovalStatus::Abandoned) {
                 kernel.blocks().insert_refusal_seed(context_id, &answer.request_id, &seed)
             } else {
@@ -1436,7 +1497,7 @@ mod lifetime_tests {
 
     fn test_pair(kernel: &Arc<Kernel>, context: ContextId, actor: PrincipalId, source: &str) -> (BlockId, BlockId) {
         let receipt = kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: false,
+            notify: false, issuing_epoch: None,
             context, principal: actor, actor, source, tool: "shell", input: serde_json::json!({"code": source}),
             kind: TypesToolKind::Shell, role: kaijutsu_types::Role::Model, excluded: false, status: Status::Running, ask: None,
         }).unwrap();
@@ -1476,9 +1537,8 @@ mod lifetime_tests {
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let row = db.lock().get_approval(&request).unwrap().unwrap();
-        let read_only = runs_read_only(row.origin, row.tool.as_deref()).expect("a shell ask has a policy");
-        assert!(read_only);
-        let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, read_only, denial: "not denied".into() };
+        assert_eq!(runs_read_only(row.origin, row.instance.as_deref(), row.tool.as_deref()), Ok(true));
+        let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, denial: "not denied".into() };
         let stop = tokio_util::sync::CancellationToken::new();
         act_on_executable_answer(kernel, context, actor, &answer, &ask, "reviewer", &stop).await;
         assert!(!dir.path().join("file").exists(), "an approved read-only ask must not write");
@@ -1486,10 +1546,115 @@ mod lifetime_tests {
         assert_eq!(cwd, None, "an approved read-only ask must not move the context's cwd");
         assert!(!kernel.kernel_db().lock().get_context_env(context).unwrap().iter().any(|row| row.key == "READ_ONLY_PROBE"),
             "an approved read-only ask must not change the context's env");
-        assert_eq!(runs_read_only(Origin::Hook, Some("shell")), Ok(false));
-        assert_eq!(runs_read_only(Origin::ShellGate, None), Ok(false));
-        assert!(runs_read_only(Origin::Hook, Some("write")).is_err(), "an unknown tool with a source is refused");
+        assert_eq!(runs_read_only(Origin::Hook, Some("builtin.shell"), Some("shell")), Ok(false));
+        assert_eq!(runs_read_only(Origin::ShellGate, Some("builtin.shell"), Some("shell")), Ok(false));
+        assert!(runs_read_only(Origin::Hook, Some("builtin.file"), Some("write")).is_err(), "an unknown tool with a source is refused");
         kernel.shutdown_runtime_worker().await.ok();
+    }
+
+    /// Store and allow an ask per `(origin, instance, tool)`, each with a source
+    /// naming its row, then one for each of the kernel's own shells. Return the
+    /// sources the approval worker ran, less the trusted ones.
+    async fn untrusted_sources_run(rows: &[(approval_ledger::types::Origin, Option<&str>, Option<&str>)]) -> Vec<String> {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
+        use approval_ledger::{ask::create_ask, decide::{decide, DecideInput}, types::{NewAsk, Origin}};
+        let trusted = [
+            (Origin::Hook, Some("builtin.shell"), Some("shell")),
+            (Origin::Hook, Some("builtin.shell_readonly"), Some("shell_readonly")),
+            (Origin::ShellGate, Some("builtin.shell"), Some("shell")),
+        ];
+        let dispatcher = Arc::new(test_dispatcher_persistent().await);
+        dispatcher.set_self_arc();
+        let kernel = dispatcher.kernel();
+        kernel.broker().set_kj_dispatcher(&dispatcher).await;
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = register_context(&dispatcher, Some("ask-provenance"), None, actor);
+        kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let named = |(origin, instance, tool): &(Origin, Option<&str>, Option<&str>)| format!("echo '{origin:?} {instance:?} {tool:?}'");
+        let allow = |db: &crate::KernelDb, row: &(Origin, Option<&str>, Option<&str>)| {
+            let (origin, instance, tool) = *row;
+            let request = create_ask(db.conn_for_ledger(), &NewAsk {
+                context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
+                reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
+                origin, instance: instance.map(str::to_owned), tool: tool.map(str::to_owned),
+                hook_id: None, description: "stored ask".into(), statements: vec![], authorized_label: None,
+                rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
+                exec_source: Some(named(row)), exec_stdin: None, continuation_epoch: None, env: vec![],
+            }).unwrap();
+            decide(db.conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
+            request
+        };
+        let created = |request: &str| kernel.kernel_db().lock().get_approval(request).unwrap().unwrap().created_at;
+        kernel.start_approval_delivery().unwrap();
+        let untrusted: Vec<String> = {
+            let db = kernel.kernel_db().lock();
+            rows.iter().map(|row| allow(&db, row)).collect()
+        };
+        // A row the worker skips leaves nothing to wait for. The worker visits
+        // answers oldest first, one at a time, so once it has run a trusted ask
+        // newer than every untrusted row it has visited them all. Each trusted
+        // ask is stored after the one before it has run.
+        let mut last = String::new();
+        for row in &trusted {
+            let request = allow(&kernel.kernel_db().lock(), row);
+            crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !kernel.shell_operations().get_by_ask(&request, context).unwrap()
+                    .is_some_and(|operation| operation.completed_at.is_some()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("the kernel's own shell did not run its approved ask: {row:?}"));
+            last = request;
+        }
+        assert!(untrusted.iter().all(|request| created(request) < created(&last)),
+            "fixture order: the last trusted ask must be newer than every untrusted row");
+        assert!(untrusted.iter().all(|request| kernel.kernel_db().lock().ask_redeemed(request).unwrap()),
+            "a refused answer must be spent, so it cannot hold a later call");
+        kernel.shutdown_runtime_worker().await.unwrap();
+        let mut ran = Vec::new();
+        for operation in kernel.shell_operations().list_for_context(context).unwrap() {
+            if trusted.iter().any(|row| named(row) == operation.source) {
+                assert_eq!(operation.envelope.unwrap().exit_code, Some(0), "{}", operation.source);
+            } else {
+                ran.push(operation.source);
+            }
+        }
+        ran.sort();
+        ran
+    }
+
+    /// A stored source runs only for an ask whose instance and tool together
+    /// name one of the kernel's own shells. A bare tool name proves nothing.
+    #[tokio::test]
+    async fn an_approved_source_runs_only_for_the_kernels_own_shells() {
+        use approval_ledger::types::Origin;
+        let ran = untrusted_sources_run(&[
+            (Origin::Hook, None, None),
+            (Origin::Hook, None, Some("shell")),
+            (Origin::Hook, None, Some("shell_readonly")),
+            (Origin::Hook, Some("svc"), Some("shell")),
+            (Origin::Hook, Some("svc"), Some("shell_readonly")),
+            (Origin::Hook, Some("builtin.shell"), Some("shell_readonly")),
+            (Origin::Hook, Some("builtin.shell_readonly"), Some("shell")),
+            (Origin::ShellGate, Some("svc"), Some("shell")),
+            (Origin::ShellGate, Some("builtin.shell_readonly"), Some("shell")),
+        ]).await;
+        assert!(ran.is_empty(), "ran in the kernel's shell without its identity: {ran:#?}");
+    }
+
+    /// The shell gate records its own instance and tool, so a shell-gate ask
+    /// missing either was not written by it.
+    #[tokio::test]
+    async fn a_shell_gate_source_without_its_identity_does_not_run() {
+        use approval_ledger::types::Origin;
+        let ran = untrusted_sources_run(&[
+            (Origin::ShellGate, None, None),
+            (Origin::ShellGate, None, Some("shell")),
+            (Origin::ShellGate, Some("builtin.shell"), None),
+        ]).await;
+        assert!(ran.is_empty(), "ran in the kernel's shell without its identity: {ran:#?}");
     }
 
     /// Run `source` as an allowed shell-gate ask in amy's root console, as
@@ -1517,7 +1682,7 @@ mod lifetime_tests {
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let ask = ExecutableAsk {
-            source: source.into(), stdin: None, cwd: None, actor: amy, reviewer, read_only: false, denial: "not denied".into(),
+            source: source.into(), stdin: None, cwd: None, actor: amy, reviewer, denial: "not denied".into(),
         };
         let stop = tokio_util::sync::CancellationToken::new();
         act_on_executable_answer(kernel, context, amy, &answer, &ask, "reviewer", &stop).await
@@ -1586,14 +1751,14 @@ mod lifetime_tests {
             let request = create_ask(db.lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
-                origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
+                origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()), hook_id: None,
                 description: "durable completion".into(), statements: vec![], authorized_label: None,
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
             decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
             let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
-            let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, read_only: false, denial: "not denied".into() };
+            let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, denial: "not denied".into() };
             let key = Source::Approval(request.clone());
             let stop = tokio_util::sync::CancellationToken::new();
             db.lock().conn_for_ledger().execute_batch("CREATE TRIGGER reject_notice_owner BEFORE INSERT ON execution_notifications
@@ -1767,7 +1932,7 @@ mod lifetime_tests {
             let request = kernel.kernel_db().lock().create_approval_ask(&NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
-                origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
+                origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()), hook_id: None,
                 description: "wait for the original pair".into(), statements: vec![], authorized_label: None,
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
@@ -1780,7 +1945,7 @@ mod lifetime_tests {
                 }).unwrap();
             }
             let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
-            let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, read_only: false, denial: "not denied".into() };
+            let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, denial: "not denied".into() };
             let stop = tokio_util::sync::CancellationToken::new();
             assert!(matches!(act_on_executable_answer(kernel, context, actor, &answer, &ask, "reviewer", &stop).await, ExecAction::Deferred),
                 "an early answer cannot take execution from a caller still publishing its pair");
@@ -1880,7 +2045,7 @@ mod lifetime_tests {
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
-                origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
+                origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()), hook_id: None,
                 description: "answer before original linkage".into(), statements: vec![], authorized_label: None,
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
@@ -1891,7 +2056,7 @@ mod lifetime_tests {
             }).unwrap();
             let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
             let scanned = ExecutableAsk { source: source.into(), stdin: None, cwd: None,
-                actor, reviewer, read_only: false, denial: "not denied".into() };
+                actor, reviewer, denial: "not denied".into() };
             let (command, output) = test_pair(kernel, context, actor, source);
             let owner = if changed_performer { crate::PairOwner::Turn } else { crate::PairOwner::Session };
             kernel.kernel_db().lock().link_ask_blocks(&request, &command, &output, owner).unwrap();
@@ -1933,7 +2098,7 @@ mod lifetime_tests {
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(), principal_id: requester.as_bytes().to_vec(),
-                origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
+                origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()), hook_id: None,
                 description: "execute once with a durable result".into(), statements: vec![], authorized_label: None,
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
@@ -1944,7 +2109,7 @@ mod lifetime_tests {
             }).unwrap();
             let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
             let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None,
-                actor, reviewer, read_only: false, denial: "not denied".into() };
+                actor, reviewer, denial: "not denied".into() };
             if fault == "setup" {
                 kernel.kernel_db().lock().conn_for_ledger().execute_batch(
                     "CREATE TRIGGER reject_approved_receipt BEFORE INSERT ON shell_operations
@@ -2058,7 +2223,7 @@ mod lifetime_tests {
                 ..Default::default()
             }).unwrap(); }
             let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
-            let ask = ExecutableAsk { source: "echo must-not-run".into(), stdin: None, cwd: None, actor, reviewer, read_only: false,
+            let ask = ExecutableAsk { source: "echo must-not-run".into(), stdin: None, cwd: None, actor, reviewer,
                 denial: "denied; nothing ran".into() };
             kernel.blocks().arm_accept_fault(1);
             let stop = tokio_util::sync::CancellationToken::new();
@@ -2104,7 +2269,7 @@ mod lifetime_tests {
             ..Default::default()
         }).unwrap();
         let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
-        let ask = ExecutableAsk { source: "echo must-not-run".into(), stdin: None, cwd: None, actor, reviewer, read_only: false,
+        let ask = ExecutableAsk { source: "echo must-not-run".into(), stdin: None, cwd: None, actor, reviewer,
             denial: "denied; nothing ran".into() };
         (context, actor, request, output, answer, ask)
     }
@@ -2230,7 +2395,7 @@ mod lifetime_tests {
                 let request_id = create_ask(db.conn_for_ledger(), &NewAsk {
                     context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                     reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
-                    origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
+                    origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()), hook_id: None,
                     description: "run captured source".into(), statements: vec![], authorized_label: None,
                     rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                     exec_source: Some("echo approved-once".into()), exec_stdin: None,
@@ -2246,7 +2411,7 @@ mod lifetime_tests {
                 db.undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request_id).unwrap()
             };
             let ask = ExecutableAsk { source: "echo approved-once".into(), stdin: None, cwd: None,
-                actor, reviewer, read_only: false, denial: "not denied".into() };
+                actor, reviewer, denial: "not denied".into() };
             let before = kernel.blocks().block_snapshots(context).unwrap();
             if fault == "context" {
                 kernel.kernel_db().lock().conn_for_ledger().execute_batch(
@@ -2625,8 +2790,8 @@ mod resumed_outcome_log_tests {
             reviewer_id: reviewer.as_bytes().to_vec(),
             principal_id: actor.as_bytes().to_vec(),
             origin: Origin::ShellGate,
-            instance: None,
-            tool: None,
+            instance: Some("builtin.shell".into()),
+            tool: Some("shell".into()),
             hook_id: None,
             description: "failing resumed command".into(),
             statements: vec![],
@@ -2653,11 +2818,10 @@ mod resumed_outcome_log_tests {
             cwd: None,
             actor,
             reviewer,
-            read_only: false,
             denial: "not denied".into(),
         };
         let receipt = kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
-            notify: false,
+            notify: false, issuing_epoch: None,
             context,
             principal: actor,
             actor,
@@ -2697,5 +2861,231 @@ mod resumed_outcome_log_tests {
                 && log.contains("boom"),
             "{log}"
         );
+    }
+
+    // A turn that no longer holds its ask cannot observe the in-place edit.
+    // Check the user block the worker actually delivers, including any reason
+    // it appends after it has settled the receipt.
+    async fn detached_refusal_notice(wake: super::super::completion_notice::WakeOnCompletion, cancelled: bool) {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
+        use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, cancel, decide_with_denial_reason}, types::{NewAsk, Origin}};
+        use super::super::completion_notice::WakeOnCompletion;
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = register_context(&dispatcher, Some("detached-refusal"), None, actor);
+        kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let source = "echo command-canary";
+        let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
+            context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
+            reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
+            origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()),
+            hook_id: None, description: "description-canary".into(), statements: vec![], authorized_label: None,
+            rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
+            exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
+        }).unwrap();
+        let call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
+        let receipt = crate::runtime::tool_command::create_operation_with_wake(
+            kernel, &call, source, Some(request.as_str()), wake).unwrap();
+        assert!(kernel.held_asks().holder(&request).is_none());
+        {
+            let db = kernel.kernel_db().lock();
+            if cancelled {
+                cancel(db.conn_for_ledger(), &request, actor.as_bytes()).unwrap();
+            } else {
+                decide_with_denial_reason(db.conn_for_ledger(), &request, DecideInput {
+                    allow: false, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
+                    ..Default::default()
+                }, Some("reason-canary")).unwrap();
+            }
+        }
+        let stop = tokio_util::sync::CancellationToken::new();
+        let sub = kernel.ledger_flows().subscribe("ledger.changed");
+        let delivery = run_delivery(Arc::downgrade(kernel), sub, Default::default(), stop.clone());
+        tokio::pin!(delivery);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut delivery => panic!("delivery ended before the refusal"),
+                _ = async {
+                    while !kernel.kernel_db().lock().ask_redeemed(&request).unwrap() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }).await.expect("the refusal was not delivered");
+        stop.cancel();
+        delivery.await;
+        let seeds: Vec<_> = kernel.blocks().block_snapshots(context).unwrap().into_iter()
+            .filter(|block| block.role == kaijutsu_types::Role::User).collect();
+        let [seed] = seeds.as_slice() else { panic!("expected one refusal, got {}", seeds.len()) };
+        let message = &seed.content;
+        let outcome = kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap().envelope.unwrap();
+        assert_eq!(outcome.status, kaijutsu_types::shell_envelope::ShellStatus::Error);
+        if !cancelled { assert!(outcome.error.as_deref().unwrap().contains("reason-canary")); }
+        kernel.shutdown_runtime_worker().await.unwrap();
+        assert!(message.contains(if cancelled { "cancelled" } else { "denied" }), "{message}");
+        if wake == WakeOnCompletion::True {
+            assert!(!message.contains("canary") && !message.contains(&receipt.output_block_id.to_key())
+                && !message.contains(&receipt.command_block_id.to_key()), "{message}");
+            assert!(message.contains(&request) && message.contains(&receipt.operation_id), "{message}");
+        } else {
+            assert!(message.contains("description-canary") && message.contains(&receipt.output_block_id.to_key()), "{message}");
+            assert_eq!(message.contains("reason-canary"), !cancelled, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_wake_detached_denial_keeps_detail_on_the_receipt() {
+        detached_refusal_notice(super::super::completion_notice::WakeOnCompletion::True, false).await;
+    }
+
+    #[tokio::test]
+    async fn approval_wake_detached_cancellation_keeps_detail_on_the_receipt() {
+        detached_refusal_notice(super::super::completion_notice::WakeOnCompletion::True, true).await;
+    }
+
+    #[tokio::test]
+    async fn approval_wake_detached_legacy_refusals_still_include_detail() {
+        use super::super::completion_notice::WakeOnCompletion;
+        for wake in [WakeOnCompletion::Omitted, WakeOnCompletion::False] {
+            for cancelled in [false, true] { detached_refusal_notice(wake, cancelled).await; }
+        }
+    }
+
+    async fn approved_background_notice(
+        wake: super::super::completion_notice::WakeOnCompletion, wire_shell: bool,
+    ) -> (Arc<crate::kj::KjDispatcher>, String, crate::shell_operations::ShellOperationReceipt, String) {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
+        use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, decide}, types::{NewAsk, Origin}};
+
+        let dispatcher = Arc::new(test_dispatcher_persistent().await);
+        dispatcher.set_self_arc();
+        let kernel = dispatcher.kernel();
+        if wire_shell {
+            kernel.broker().set_kj_dispatcher(&dispatcher).await;
+        } else {
+            assert!(kernel.broker().kj_dispatcher().await.is_none());
+        }
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = register_context(&dispatcher, Some("approval-wake"), None, actor);
+        kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let source = "echo approval-canary";
+        let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
+            context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
+            reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
+            origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()),
+            hook_id: None, description: "approval-description-probe".into(), statements: vec![], authorized_label: None,
+            rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
+            exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
+        }).unwrap();
+        let call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
+        let receipt = crate::runtime::tool_command::create_operation_with_wake(
+            kernel, &call, source, Some(request.as_str()), wake).unwrap();
+        decide(kernel.kernel_db().lock().conn_for_ledger(), &request, DecideInput {
+            allow: true, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }), ..Default::default()
+        }).unwrap();
+        let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
+        let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None,
+            actor, reviewer, denial: "not denied".into() };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let action = act_on_executable_answer(kernel, context, actor, &answer, &ask, "reviewer", &stop).await;
+        let ExecAction::Tell(text) = action else { panic!("approved background must retain a model notice") };
+        (dispatcher, request, receipt, text)
+    }
+
+    /// Gated approval keeps its existing eligibility for every mode, but true
+    /// makes both the execution notice and startup recovery metadata-only;
+    /// omitted and explicit false keep the legacy output-bearing approval notice.
+    #[tokio::test]
+    async fn gated_approval_wake_true_is_metadata_only_while_false_and_omitted_stay_legacy() {
+        use super::super::completion_notice::{self, Source, WakeOnCompletion};
+
+        for (wake, metadata_only) in [
+            (WakeOnCompletion::Omitted, false),
+            (WakeOnCompletion::False, false),
+            (WakeOnCompletion::True, true),
+        ] {
+            let (dispatcher, request, receipt, text) = approved_background_notice(wake, true).await;
+            let kernel = dispatcher.kernel();
+            if metadata_only {
+                assert!(text.contains(&request) && text.contains(&receipt.operation_id), "{text}");
+                assert!(!text.contains("approval-canary") && !text.contains(&receipt.output_block_id.to_key()), "{text}");
+            } else {
+                assert!(text.contains("approved and ran: ") && text.contains("approval-canary"), "{text}");
+                assert!(text.contains(&receipt.output_block_id.to_key()), "{text}");
+            }
+
+            let key = Source::Approval(request.clone());
+            assert!(completion_notice::read(&kernel.kernel_db().lock(), &key).unwrap().is_some(),
+                "approval eligibility must not depend on wake_on_completion");
+            kernel.kernel_db().lock().conn_for_ledger().execute(
+                "UPDATE execution_notifications SET message=NULL WHERE kind='approval' AND source_id=?1",
+                [&request]).unwrap();
+            completion_notice::recover(kernel).unwrap();
+            let notice = completion_notice::read(&kernel.kernel_db().lock(), &key).unwrap().unwrap();
+            let message = notice.message.unwrap();
+            assert!(message.contains(&request) && message.contains(&receipt.operation_id), "{message}");
+            assert_eq!(message.contains("approval-canary"), !metadata_only, "{message}");
+            assert_eq!(message.contains("Output block:"), !metadata_only, "{message}");
+            kernel.shutdown_runtime_worker().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_wake_without_a_shell_keeps_failure_detail_on_the_receipt() {
+        use super::super::completion_notice::{self, Source, WakeOnCompletion};
+        use kaijutsu_types::shell_envelope::ShellStatus;
+
+        let (dispatcher, request, receipt, live) = approved_background_notice(WakeOnCompletion::True, false).await;
+        let kernel = dispatcher.kernel();
+        let outcome = kernel.shell_operations().get(&receipt.operation_id, receipt.context_id).unwrap().unwrap().envelope.unwrap();
+        assert_eq!(outcome.status, ShellStatus::Error);
+        assert!(outcome.error.as_deref().unwrap().contains("registered kj dispatcher"));
+        completion_notice::recover(kernel).unwrap();
+        let recovered = completion_notice::read(&kernel.kernel_db().lock(), &Source::Approval(request.clone()))
+            .unwrap().unwrap().message.unwrap();
+        kernel.shutdown_runtime_worker().await.unwrap();
+        for message in [live, recovered] {
+            assert!(!message.contains("approval-description-probe") && !message.contains("approval-canary"), "{message}");
+            assert!(!message.contains("registered kj dispatcher") && !message.contains(&receipt.output_block_id.to_key()), "{message}");
+            assert!(message.contains(&request) && message.contains(&receipt.operation_id) && message.contains("error"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_recovery_with_unreadable_wake_input_never_copies_output() {
+        use super::super::completion_notice::{self, Source, WakeOnCompletion};
+
+        let (dispatcher, request, receipt, live) = approved_background_notice(WakeOnCompletion::True, true).await;
+        let kernel = dispatcher.kernel();
+        let key = Source::Approval(request.clone());
+        let block = receipt.command_block_id;
+        let outcome = kernel.shell_operations().get(&receipt.operation_id, receipt.context_id).unwrap().unwrap().envelope.unwrap();
+        assert!(outcome.readable_output().contains("approval-canary"));
+        assert!(live.contains(&receipt.operation_id) && !live.contains("approval-canary"));
+        let mut leaks = Vec::new();
+        for damaged in [None, Some("{"), Some("{}"), Some(r#"{"command":"echo approval-canary","wake_on_completion":"unknown"}"#)] {
+            // Simulate a lost admission record, not a legacy call that omitted the flag.
+            {
+                let db = kernel.kernel_db().lock();
+                let conn = db.conn_for_ledger();
+                assert_eq!(conn.execute("UPDATE block_payloads SET tool_input=?1 WHERE document_id=?2 AND principal_id=?3 AND seq=?4",
+                    rusqlite::params![damaged, block.context_id.as_bytes(), block.principal_id.as_bytes(), block.seq as i64]).unwrap(), 1);
+                assert_eq!(conn.execute("UPDATE execution_notifications SET message=NULL WHERE kind='approval' AND source_id=?1",
+                    [&request]).unwrap(), 1);
+            }
+            completion_notice::recover(kernel).unwrap();
+            let message = completion_notice::read(&kernel.kernel_db().lock(), &key).unwrap().unwrap().message.unwrap();
+            assert!(message.contains(&request) && message.contains(&receipt.operation_id), "{message}");
+            if message.contains("approval-canary") || message.contains("Output block:") || message.contains(&receipt.output_block_id.to_key()) {
+                leaks.push(damaged);
+            }
+        }
+        kernel.shutdown_runtime_worker().await.unwrap();
+        assert!(leaks.is_empty(), "recovery included output for damaged input: {leaks:?}");
     }
 }
