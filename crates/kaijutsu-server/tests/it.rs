@@ -67,6 +67,7 @@ mod peer_detach_on_disconnect;
 mod prompt_preparation_wire;
 mod rc_lifecycle_wire;
 mod rc_plan_parity_wire;
+mod rc_reader_example_wire;
 mod rc_reseed_diff;
 mod reconnect_fsm;
 mod repair_order;
