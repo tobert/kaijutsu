@@ -1835,10 +1835,13 @@ pub(crate) fn total_prompt_tokens(
 /// for a call no row records) and to the meter, and returns its raw counts.
 /// The row sums every call's raw counts: each call is spend. A call that
 /// reported no counts spent nothing we know of and leaves the row as it is.
-/// A turn's inferences and a one-shot prompt both record through here.
+/// A turn's inferences and a one-shot prompt both record through here. `role`
+/// is what the call was for, as the meter's `kaijutsu.role`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_turn_spend(
     kernel_db: &parking_lot::Mutex<KernelDb>,
     turn_id: Option<kaijutsu_types::TurnId>,
+    role: &'static str,
     provider_name: &str,
     model_name: &str,
     input_tokens: Option<u64>,
@@ -1868,6 +1871,7 @@ pub(crate) fn record_turn_spend(
     kaijutsu_telemetry::record_llm_usage(
         provider_name,
         model_name,
+        role,
         kaijutsu_telemetry::TokenCounts {
             input: total_input,
             output: output_tokens.unwrap_or(0),
@@ -1912,7 +1916,7 @@ fn record_call_usage(
         use crate::llm::UsageExtra;
         // A write that fails fails the turn.
         let raw = record_turn_spend(
-            kernel_db, records_turn.then_some(turn_id), provider_name, model_name,
+            kernel_db, records_turn.then_some(turn_id), "turn", provider_name, model_name,
             input_tokens, output_tokens, extra,
         ).map_err(|error| StreamFailure::TurnRecord(error.to_string()))?;
         let (cache_read, cache_write, reasoning) = (raw.cache_read, raw.cache_write, raw.reasoning);

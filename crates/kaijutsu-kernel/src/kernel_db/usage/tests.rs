@@ -430,8 +430,8 @@ fn a_calls_hosted_tool_uses_land_on_its_turn() {
         server_tool_use: [("web_search".to_string(), 2)].into(),
         ..Default::default()
     }));
-    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
-    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "anthropic", "claude-haiku-5-5", Some(10), Some(5), &None).unwrap();
-    crate::runtime::llm_stream::record_turn_spend(&db, None, "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
+    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "turn", "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
+    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "turn", "anthropic", "claude-haiku-5-5", Some(10), Some(5), &None).unwrap();
+    crate::runtime::llm_stream::record_turn_spend(&db, None, "guardian", "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
     assert_eq!(db.lock().turn_tool_uses(start.turn_id).unwrap(), vec![("web_search".to_string(), 2)]);
 }

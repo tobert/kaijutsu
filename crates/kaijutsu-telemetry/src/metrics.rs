@@ -9,7 +9,10 @@
 //! (`gen_ai.client.*`, attributes `gen_ai.system` / `gen_ai.request.model`)
 //! so the metrics line up with standard dashboards and the collector's
 //! spanmetrics output. Spans and metrics use separate namespaces (`llm.*` vs
-//! `gen_ai.client.*`).
+//! `gen_ai.client.*`). The conventions renamed `gen_ai.system` to
+//! `gen_ai.provider.name`; both are sent, so a query over either finds these.
+//! `kaijutsu.role` says what a call was for (`turn`, `guardian`, ...). It is a
+//! small fixed set: context ids stay on spans, where they add no time series.
 
 use std::sync::LazyLock;
 
@@ -28,6 +31,19 @@ pub struct LlmMetrics {
     cache_hit_ratio: Histogram<f64>,
     /// `gen_ai.client.operation.count` — completed LLM operations.
     operation_count: Counter<u64>,
+    /// `kaijutsu.llm.reported_cost` — dollars, for the replies that state their
+    /// own cost. It is not a total: most providers report none.
+    reported_cost: Counter<f64>,
+}
+
+/// The attributes every LLM measurement carries.
+fn llm_attributes(provider: &str, model: &str, role: &'static str) -> Vec<KeyValue> {
+    vec![
+        KeyValue::new("gen_ai.system", provider.to_owned()),
+        KeyValue::new("gen_ai.provider.name", provider.to_owned()),
+        KeyValue::new("gen_ai.request.model", model.to_owned()),
+        KeyValue::new("kaijutsu.role", role),
+    ]
 }
 
 impl LlmMetrics {
@@ -49,10 +65,16 @@ impl LlmMetrics {
             .with_unit("{operation}")
             .with_description("Completed LLM operations")
             .build();
+        let reported_cost = meter
+            .f64_counter("kaijutsu.llm.reported_cost")
+            .with_unit("{USD}")
+            .with_description("Cost of LLM operations as the provider reported it; replies that report none are absent")
+            .build();
         Self {
             token_usage,
             cache_hit_ratio,
             operation_count,
+            reported_cost,
         }
     }
 
@@ -63,11 +85,8 @@ impl LlmMetrics {
     /// measurements keyed by `gen_ai.token.type`; zero-valued types are skipped
     /// to avoid empty time series, while `gen_ai.client.prompt_cache.hit_ratio`
     /// records every prompt (`tokens.input > 0`) including `0.0` cold misses.
-    pub fn record(&self, provider: &str, model: &str, tokens: TokenCounts) {
-        let op_attrs = [
-            KeyValue::new("gen_ai.system", provider.to_owned()),
-            KeyValue::new("gen_ai.request.model", model.to_owned()),
-        ];
+    pub fn record(&self, provider: &str, model: &str, role: &'static str, tokens: TokenCounts) {
+        let op_attrs = llm_attributes(provider, model, role);
         self.operation_count.add(1, &op_attrs);
         if tokens.input > 0 {
             let ratio = (tokens.cache_read as f64 / tokens.input as f64).clamp(0.0, 1.0);
@@ -84,15 +103,15 @@ impl LlmMetrics {
             if n == 0 {
                 continue;
             }
-            self.token_usage.record(
-                n,
-                &[
-                    KeyValue::new("gen_ai.system", provider.to_owned()),
-                    KeyValue::new("gen_ai.request.model", model.to_owned()),
-                    KeyValue::new("gen_ai.token.type", kind),
-                ],
-            );
+            let mut attrs = op_attrs.clone();
+            attrs.push(KeyValue::new("gen_ai.token.type", kind));
+            self.token_usage.record(n, &attrs);
         }
+    }
+
+    /// Record the cost a provider reported for one operation, in dollars.
+    pub fn record_reported_cost(&self, provider: &str, model: &str, role: &'static str, usd: f64) {
+        self.reported_cost.add(usd, &llm_attributes(provider, model, role));
     }
 }
 
@@ -464,8 +483,15 @@ static LLM_METRICS: LazyLock<LlmMetrics> =
     LazyLock::new(|| LlmMetrics::new(&global::meter("kaijutsu")));
 
 /// Record a completed LLM operation's token usage to the global meter provider.
-pub fn record_llm_usage(provider: &str, model: &str, tokens: TokenCounts) {
-    LLM_METRICS.record(provider, model, tokens);
+/// `role` is what the call was for.
+pub fn record_llm_usage(provider: &str, model: &str, role: &'static str, tokens: TokenCounts) {
+    LLM_METRICS.record(provider, model, role, tokens);
+}
+
+/// Record a provider-reported cost to the global meter provider — see
+/// [`LlmMetrics::record_reported_cost`].
+pub fn record_llm_reported_cost(provider: &str, model: &str, role: &'static str, usd: f64) {
+    LLM_METRICS.record_reported_cost(provider, model, role, usd);
 }
 
 /// The live roster's transition counter (`kaijutsu-kernel/src/roster.rs`).
@@ -582,11 +608,13 @@ mod tests {
         metrics.record(
             "anthropic",
             "claude-opus-4-8",
+            "turn",
             TokenCounts { input: 100, output: 50, cache_read: 20, cache_creation: 10, reasoning: 0 },
         );
         metrics.record(
             "deepseek",
             "deepseek-v4-pro",
+            "guardian",
             TokenCounts { input: 200, output: 60, cache_read: 0, cache_creation: 0, reasoning: 40 },
         );
 
@@ -621,6 +649,43 @@ mod tests {
         }
         assert_eq!(ratio_count, 2, "cold misses with input > 0 still record a 0.0 ratio");
         assert!((ratio_sum - 0.2).abs() < 1e-9, "got ratio_sum={ratio_sum}");
+    }
+
+    /// A guardian's calls can be told from the turns they judged, by either
+    /// provider attribute, and a reported cost carries the same attributes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn llm_metrics_say_what_a_call_was_for() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder().with_periodic_exporter(exporter.clone()).build();
+        let metrics = LlmMetrics::new(&provider.meter("test"));
+        let tokens = TokenCounts { input: 10, output: 1, ..Default::default() };
+        metrics.record("jev", "m", "turn", tokens);
+        metrics.record("jev", "m", "judge", tokens);
+        metrics.record("jev", "m", "judge", tokens);
+        metrics.record_reported_cost("jev", "m", "judge", 0.25);
+        metrics.record_reported_cost("jev", "m", "judge", 0.5);
+        provider.force_flush().expect("flush");
+        let rm = exporter.get_finished_metrics().expect("metrics exported");
+        let count = "gen_ai.client.operation.count";
+        assert_eq!(counter_sum(&rm, count, "kaijutsu.role", "turn"), 1);
+        assert_eq!(counter_sum(&rm, count, "kaijutsu.role", "judge"), 2);
+        for name in ["gen_ai.system", "gen_ai.provider.name"] {
+            assert_eq!(counter_sum(&rm, count, name, "jev"), 3, "{name}");
+        }
+        let costs: Vec<(f64, bool)> = rm
+            .iter()
+            .flat_map(|r| r.scope_metrics())
+            .flat_map(|sm| sm.metrics())
+            .filter(|m| m.name() == "kaijutsu.llm.reported_cost")
+            .filter_map(|m| match m.data() {
+                AggregatedMetrics::F64(MetricData::Sum(s)) => Some(s.data_points().map(|dp| {
+                    (dp.value(), dp.attributes().any(|kv| kv.key.as_str() == "kaijutsu.role" && kv.value.as_str() == "judge"))
+                }).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(costs, vec![(0.75, true)]);
     }
 
     // BeatMetrics tests

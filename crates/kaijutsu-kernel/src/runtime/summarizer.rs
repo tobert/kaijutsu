@@ -396,6 +396,7 @@ pub fn spawn_tool_call_gloss(
                     let _ = crate::runtime::llm_stream::record_turn_spend(
                         kernel.kernel_db(),
                         Some(turn_id),
+                        "summarize",
                         provider.name(),
                         &target.model,
                         usage.input_tokens,
@@ -416,6 +417,7 @@ pub fn spawn_tool_call_gloss(
         let _ = crate::runtime::llm_stream::record_turn_spend(
             kernel.kernel_db(),
             Some(turn_id),
+            "summarize",
             provider.name(),
             &target.model,
             reply.usage.input_tokens,
@@ -586,6 +588,7 @@ pub fn spawn_user_prompt_gloss(
                     let _ = crate::runtime::llm_stream::record_turn_spend(
                         kernel.kernel_db(),
                         Some(turn_id),
+                        "summarize",
                         provider.name(),
                         &target.model,
                         usage.input_tokens,
@@ -606,6 +609,7 @@ pub fn spawn_user_prompt_gloss(
         let _ = crate::runtime::llm_stream::record_turn_spend(
             kernel.kernel_db(),
             Some(turn_id),
+            "summarize",
             provider.name(),
             &target.model,
             reply.usage.input_tokens,

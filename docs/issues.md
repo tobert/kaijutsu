@@ -976,7 +976,6 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Some calls still reach no record.** `runtime/side_calls.rs` records the guardian, the decisions judge, `kj gate replay` and `kj backend decide` by context and role. The council judge (`council/gate.rs::ask_within`) records nothing, and embedding replies' usage is never read. `kj decide` sends nothing yet; its live path should record each cell through `SideCall`.
 - **Cost by role stops at `kj context info`.** The wire and the TUI carry only the context's own subtotal.
 - **A call with no usage report leaves no trace.** A timeout or cancel before the counts arrive should read as unknown.
-- **The meter cannot separate roles.** `gen_ai.client.*` carries provider, model and token type. Add the role to the metric; keep the context id on spans.
 - **Token counts overlap by provider.** `input` includes cached tokens for some providers and not others (`pricing.rs::InputStyle`), so a script that multiplies counts by the `/run/prices` rates would bill a cache hit twice. Record counts that do not overlap before exposing them.
 - **Prices are usd only.** The CSV has `unit` and `per` columns, but the tables hold micro-dollars and the reader refuses anything else. One rates table keyed by meter and unit would replace `model_prices` and `tool_prices`.
 - **Not audited.** Speech and media generation, and MCP servers that spend on their own.

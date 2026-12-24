@@ -624,7 +624,7 @@ impl KjDispatcher {
         };
         let recorded = usage.map_or(Ok(()), |usage| {
             crate::runtime::llm_stream::record_turn_spend(
-                &db, Some(turn_id), provider.name(), &model,
+                &db, Some(turn_id), "describe", provider.name(), &model,
                 usage.input_tokens, usage.output_tokens, &usage.extra,
             ).map(|_| ())
         });

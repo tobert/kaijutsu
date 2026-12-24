@@ -89,7 +89,7 @@ impl<'a> SideCall<'a> {
         reported_usd: Option<f64>,
     ) {
         let role = self.role.as_str();
-        let written = super::llm_stream::record_turn_spend(self.db, None, self.provider, self.model, input, output, extra)
+        let written = super::llm_stream::record_turn_spend(self.db, None, role, self.provider, self.model, input, output, extra)
             .and_then(|raw| {
                 self.db.lock().insert_side_call(&NewSideCall {
                     context_id: self.context,
@@ -104,6 +104,8 @@ impl<'a> SideCall<'a> {
             });
         if let Err(error) = written {
             tracing::error!(%error, role, provider = self.provider, model = self.model, "a call's spend could not be recorded");
+        } else if let Some(usd) = reported_usd {
+            kaijutsu_telemetry::record_llm_reported_cost(self.provider, self.model, role, usd);
         }
     }
 }
