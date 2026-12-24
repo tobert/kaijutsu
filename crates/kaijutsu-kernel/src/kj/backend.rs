@@ -163,6 +163,26 @@ enum BackendCommand {
         /// One option, as LABEL=MEANING; repeat it for 2 to 255 options
         #[arg(long = "option", value_name = "LABEL=MEANING")]
         options: Vec<String>,
+        /// Ask a binary yes/no (noul) question instead of a choice (Gemini only)
+        #[arg(long)]
+        noul: bool,
+        /// Optional description of what true (yes) means for --noul
+        #[arg(long)]
+        true_criteria: Option<String>,
+        /// Optional description of what false (no) means for --noul
+        #[arg(long)]
+        false_criteria: Option<String>,
+        /// One ordered rubric level for a score question; repeat for 2 to 255
+        /// levels (Gemini only)
+        #[arg(long = "level", value_name = "TEXT")]
+        levels: Vec<String>,
+        /// Optional media URI (HTTPS, Files API, or gs://) to attach as a
+        /// multimodal content block alongside --state (Gemini only)
+        #[arg(long)]
+        media_uri: Option<String>,
+        /// MIME type for --media-uri (e.g. audio/wav, image/png)
+        #[arg(long)]
+        media_type: Option<String>,
         /// Seconds to wait for the answer, capped by the backend's
         /// --request-timeout
         #[arg(long, default_value_t = 30)]
@@ -392,9 +412,37 @@ impl KjDispatcher {
             }
             BackendCommand::Login { name, callback } => self.backend_login(&name, callback.as_deref()).await,
             BackendCommand::Logout { name } => self.backend_logout(&name).await,
-            BackendCommand::Decide { name, model, state, question, options, timeout } => {
+            BackendCommand::Decide {
+                name,
+                model,
+                state,
+                question,
+                options,
+                noul,
+                true_criteria,
+                false_criteria,
+                levels,
+                media_uri,
+                media_type,
+                timeout,
+            } => {
                 let origin = caller.inv.context_id.map(crate::llm::session::Origin::context);
-                self.backend_decide(&name, &model, state, question, &options, timeout, origin).await
+                self.backend_decide(
+                    &name,
+                    &model,
+                    state,
+                    question,
+                    &options,
+                    noul,
+                    true_criteria,
+                    false_criteria,
+                    &levels,
+                    media_uri,
+                    media_type,
+                    timeout,
+                    origin,
+                )
+                .await
             }
             BackendCommand::Remove { name } => self.backend_remove(&name).await,
             BackendCommand::Model(cmd) => self.backend_model(cmd),
@@ -547,8 +595,8 @@ impl KjDispatcher {
         }
     }
 
-    /// One choice question to a decisions backend, answered with every
-    /// option's probability, most likely first.
+    /// One typed question (`choice`, `noul`, or `score`) to a decisions
+    /// backend, optionally attaching a multimodal media URI for Gemini.
     #[allow(clippy::too_many_arguments)]
     async fn backend_decide(
         &self,
@@ -557,20 +605,72 @@ impl KjDispatcher {
         state: String,
         question: String,
         options: &[String],
+        noul: bool,
+        true_criteria: Option<String>,
+        false_criteria: Option<String>,
+        levels: &[String],
+        media_uri: Option<String>,
+        media_type: Option<String>,
         timeout: u64,
         origin: Option<crate::llm::session::Origin>,
     ) -> KjResult {
-        let mut parsed = Vec::new();
-        for option in options {
-            match option.split_once('=') {
-                Some((label, meaning)) if !label.trim().is_empty() => parsed.push((label.trim(), meaning.trim())),
+        use crate::llm::decisions::{Answer, ContentBlock, Input, MediaSource, Noul, Question, Score};
+        let mode_count = usize::from(!options.is_empty()) + usize::from(noul) + usize::from(!levels.is_empty());
+        if mode_count != 1 {
+            return KjResult::Err(
+                "kj backend decide: specify exactly one of --option (choice), --noul, or --level (score)".into(),
+            );
+        }
+        let typed_q = if noul {
+            let mut q = Noul::new(question);
+            match (true_criteria, false_criteria) {
+                (Some(t), Some(f)) => q = q.with_criteria(t, f),
+                (None, None) => {}
                 _ => {
-                    return KjResult::Err(format!(
-                        "kj backend decide: option {option:?} is not LABEL=MEANING, such as --option 'allow=routine'"
-                    ));
+                    return KjResult::Err(
+                        "kj backend decide: pass both --true-criteria and --false-criteria together".into(),
+                    );
                 }
             }
-        }
+            Question::Noul(q)
+        } else if !levels.is_empty() {
+            Question::Score(Score::new(question, levels.iter().cloned()))
+        } else {
+            let mut parsed = Vec::new();
+            for option in options {
+                match option.split_once('=') {
+                    Some((label, meaning)) if !label.trim().is_empty() => parsed.push((label.trim(), meaning.trim())),
+                    _ => {
+                        return KjResult::Err(format!(
+                            "kj backend decide: option {option:?} is not LABEL=MEANING, such as --option 'allow=routine'"
+                        ));
+                    }
+                }
+            }
+            Question::Choice(crate::llm::decisions::Choice::new(question, parsed))
+        };
+        let input = match (media_uri, media_type) {
+            (None, None) => Input::Text(state),
+            (Some(uri), Some(mime_type)) => {
+                let source = MediaSource::Uri { uri, mime_type: mime_type.clone() };
+                let lower = mime_type.to_ascii_lowercase();
+                let media_block = if lower.starts_with("image/") {
+                    ContentBlock::Image { source, resolution: None }
+                } else if lower.starts_with("audio/") {
+                    ContentBlock::Audio { source }
+                } else if lower.starts_with("video/") {
+                    ContentBlock::Video { source, resolution: None }
+                } else {
+                    ContentBlock::Document { source }
+                };
+                Input::Blocks(vec![ContentBlock::Text { text: state }, media_block])
+            }
+            _ => {
+                return KjResult::Err(
+                    "kj backend decide: pass both --media-uri and --media-type together".into(),
+                );
+            }
+        };
         let (provider, kind) = {
             let registry = self.kernel().llm().read().await;
             (registry.get(name), registry.backend_config(name).map(|b| b.kind.as_str()))
@@ -586,12 +686,11 @@ impl KjDispatcher {
                 kind.unwrap_or("(unknown)")
             ));
         };
-        let choice = crate::llm::decisions::Choice::new(question, parsed);
         let spend = crate::runtime::side_calls::SideCall::begin(
             self.kernel_db(), origin.map(|o| o.context), crate::runtime::side_calls::SideRole::Probe, name, model,
         );
         let decided = client
-            .decide_kept(model, state, std::collections::BTreeMap::from([("q".to_string(), choice.into())]),
+            .decide_kept(model, input, std::collections::BTreeMap::from([("q".to_string(), typed_q)]),
                 std::time::Duration::from_secs(timeout), origin)
             .await;
         spend.decided(&decided);
@@ -599,28 +698,63 @@ impl KjDispatcher {
             Ok(response) => response,
             Err(e) => return KjResult::Err(format!("kj backend decide: {e}")),
         };
-        let Some(answer) = response.answers.get("q").and_then(crate::llm::decisions::Answer::as_choice) else {
-            return KjResult::Err("kj backend decide: the checked reply has no choice answer for the question asked".into());
+        let Some(answer) = response.answers.get("q") else {
+            return KjResult::Err("kj backend decide: the checked reply has no answer for the question asked".into());
         };
-        let width = answer.probabilities.keys().map(|l| l.chars().count()).max().unwrap_or(0);
-        let mut ranked: Vec<(&String, &f64)> = answer.probabilities.iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
-        let mut lines = vec![format!("choice: {}", answer.choice)];
-        lines.extend(ranked.iter().map(|(label, p)| format!("  {label:<width$} {p:.3}")));
-        if let Some(confidence) = answer.confidence {
+        let usage = &response.usage;
+        let cost = usage.cost.map(|c| format!(", ${c:.6}")).unwrap_or_default();
+        let (mut lines, mut data) = match answer {
+            Answer::Choice(a) => {
+                let width = a.probabilities.keys().map(|l| l.chars().count()).max().unwrap_or(0);
+                let mut ranked: Vec<(&String, &f64)> = a.probabilities.iter().collect();
+                ranked.sort_by(|x, y| y.1.total_cmp(x.1).then(x.0.cmp(y.0)));
+                let mut lines = vec![format!("choice: {}", a.choice)];
+                lines.extend(ranked.iter().map(|(label, p)| format!("  {label:<width$} {p:.3}")));
+                let data = serde_json::json!({
+                    "model": response.model,
+                    "type": "choice",
+                    "choice": a.choice,
+                    "probabilities": a.probabilities,
+                    "confidence": a.confidence,
+                    "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
+                });
+                (lines, data)
+            }
+            Answer::Noul(a) => {
+                let lines = vec![format!("noul: {:.3}", a.noul)];
+                let data = serde_json::json!({
+                    "model": response.model,
+                    "type": "noul",
+                    "noul": a.noul,
+                    "confidence": a.confidence,
+                    "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
+                });
+                (lines, data)
+            }
+            Answer::Score(a) => {
+                let mut lines = vec![format!("score: {:.3}", a.score)];
+                for (label, p) in &a.probabilities {
+                    let desc = a.legend.get(label).map(|d| format!(" ({d})")).unwrap_or_default();
+                    lines.push(format!("  {label}: {p:.3}{desc}"));
+                }
+                let data = serde_json::json!({
+                    "model": response.model,
+                    "type": "score",
+                    "score": a.score,
+                    "probabilities": a.probabilities,
+                    "legend": a.legend,
+                    "confidence": a.confidence,
+                    "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
+                });
+                (lines, data)
+            }
+        };
+        if let Some(confidence) = answer.confidence() {
             lines.push(format!("confidence: {confidence:.3}"));
         }
         lines.push(format!("model: {}", response.model));
-        let usage = &response.usage;
-        let cost = usage.cost.map(|c| format!(", ${c:.6}")).unwrap_or_default();
         lines.push(format!("tokens: {} in, {} out{cost}", usage.input_tokens, usage.output_tokens));
-        let data = serde_json::json!({
-            "model": response.model,
-            "choice": answer.choice,
-            "probabilities": answer.probabilities,
-            "confidence": answer.confidence,
-            "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
-        });
+        let _ = &mut data;
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
