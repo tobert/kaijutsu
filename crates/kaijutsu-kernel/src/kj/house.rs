@@ -63,6 +63,9 @@ pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
     }
     if is_house_verb(verb) {
         return match verb {
+            // Entry points only. The parsed command still needs its own grant.
+            "audio" => binding.allows(&Capability::Listen) || binding.allows(&Capability::Render),
+            "midi" => binding.allows(&Capability::Listen),
             "cc" => binding.allows(&Capability::Cc),
             "transport" => binding.allows(&Capability::Transport),
             _ => false,

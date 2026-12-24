@@ -16,6 +16,8 @@ use super::*;
 pub enum CasReadRoute {
     /// `kj cas get`.
     KjGet,
+    /// A source object used by `kj audio render`.
+    KjAudioRender,
     /// `kj cas info`.
     KjInfo,
     /// `kj cas ls`: a listing, with no object named.
@@ -38,6 +40,7 @@ impl CasReadRoute {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KjGet => "kj cas get",
+            Self::KjAudioRender => "kj audio render",
             Self::KjInfo => "kj cas info",
             Self::KjLs => "kj cas ls",
             Self::KjBlockCat => "kj block cat",

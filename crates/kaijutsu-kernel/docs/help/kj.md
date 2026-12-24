@@ -74,8 +74,8 @@ decide          plan and score offline; inline inputs can enter history or the a
 ```
 transport       a track's beat clock and tempo
 play            play a sample now, or place it on a track
-midi            MIDI device profiles; send raw MIDI to a device
-audio           audio node devices, kept MIDI or PCM, and beat detection
+midi            MIDI inventory (listen); device output requires separate authority
+audio           devices and notes (listen), offline WAV (render); other actions require house
 xr              headset cues
 ```
 

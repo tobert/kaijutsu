@@ -13,6 +13,10 @@ mod adaptive_timer;
 pub mod ansi_ingest;
 pub mod audio_inventory;
 pub mod audio_nodes;
+#[cfg(test)]
+mod performance;
+#[cfg(test)]
+mod rehearsal;
 pub mod shell_operations;
 pub mod block_store;
 pub mod blocks;

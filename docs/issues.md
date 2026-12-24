@@ -37,11 +37,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   retire. The kernel attach also does not re-check the character after the
   RPC's identity check, so a retire racing an attach can still register a
   node that will not answer.
-- **audiod's re-attach on reconnect fails quietly.** The startup attach is
-  loud, but `connect_handshake` logs and goes on when a re-attach is refused
-  (a retired character, a kernel that refuses the node), so the daemon sits
-  `Connected` while the kernel holds no node for it. A refused re-attach
-  should stop the daemon.
 - **An editor subscription can end without the client knowing.** The editor
   bridge stops after a failure streak (three failed callbacks within 15 s)
   without cancelling the connection, unlike the fell-behind branch; the

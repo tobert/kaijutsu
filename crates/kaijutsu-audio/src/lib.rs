@@ -30,6 +30,8 @@ pub use cue_sched::{
 };
 
 pub mod midi_control;
+pub mod performance;
+pub mod rehearsal;
 pub use midi_control::{
     MidiControl, MidiControlError, MidiControlEvent, MIDI_CONTROL_MIME, MIDI_CONTROL_VERSION,
 };

@@ -1255,6 +1255,25 @@ mod tests {
         )
     }
 
+    /// A caller for direct parsed dispatch: a real context performed by `actor`
+    /// with a House binding, while `actor` and `requester` stay exactly as
+    /// given so the keep ownership assertions are unchanged.
+    fn house_caller_as(
+        d: &crate::kj::KjDispatcher,
+        actor: PrincipalId,
+        requester: PrincipalId,
+    ) -> crate::kj::KjCaller {
+        let ctx = crate::kj::test_helpers::register_context(d, None, None, actor);
+        d.kernel_db().lock().update_performer(ctx, Some(actor)).unwrap();
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::House);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        crate::kj::KjCaller::new(
+            crate::invocation::Invocation::new(requester, Some(ctx), kaijutsu_types::SessionId::new())
+                .with_actor(actor, None),
+        )
+    }
+
     fn argv(words: &[&str]) -> Vec<String> { words.iter().map(|w| w.to_string()).collect() }
 
     fn err_text(result: KjResult) -> String {
@@ -1289,9 +1308,9 @@ mod tests {
         attach_node(&d, "audio/test", "one", Some(sender));
 
         let unknown = Uuid::new_v4();
-        let as_unknown = err_text(d.dispatch_audio(&argv(&["keep-status", &unknown.to_string()]), &caller_as(model, person)).await)
+        let as_unknown = err_text(d.dispatch_audio(&argv(&["keep-status", &unknown.to_string()]), &house_caller_as(&d, model, person)).await)
             .replace(&unknown.to_string(), &id.to_string());
-        for stranger in [caller_as(sibling, person), caller_as(sibling, sibling), caller_as(PrincipalId::new(), model)] {
+        for stranger in [house_caller_as(&d, sibling, person), house_caller_as(&d, sibling, sibling), house_caller_as(&d, PrincipalId::new(), model)] {
             for verb in ["keep-status", "keep-retry", "keep-cancel"] {
                 let err = err_text(d.dispatch_audio(&argv(&[verb, &id.to_string()]), &stranger).await);
                 assert_eq!(err, as_unknown, "{verb} by a stranger must read as an unknown id");
@@ -1302,7 +1321,7 @@ mod tests {
         assert!(job.retired_paths.lock().is_empty() && job.path.lock().exists(), "staging untouched");
 
         // The actor reads it from a new session (a reconnect)...
-        let view = d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(model, person)).await;
+        let view = d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &house_caller_as(&d, model, person)).await;
         assert!(view.is_ok(), "{view:?}");
 
         // ...and the requester, acting directly, cancels it.
@@ -1311,7 +1330,7 @@ mod tests {
             assert_eq!(request.action, "keep_cancel");
             request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"cancelled"})).unwrap())).unwrap();
         });
-        let cancelled = d.dispatch_audio(&argv(&["keep-cancel", &id.to_string()]), &caller_as(person, person)).await;
+        let cancelled = d.dispatch_audio(&argv(&["keep-cancel", &id.to_string()]), &house_caller_as(&d, person, person)).await;
         assert!(cancelled.is_ok(), "{cancelled:?}");
         daemon.await.unwrap();
         assert_eq!(job.state.lock().phase, "cancelled");
@@ -1326,7 +1345,7 @@ mod tests {
         d.audio_keeps.insert(job.clone()).unwrap();
         let who = PrincipalId::new();
         for verb in ["keep-status", "keep-retry", "keep-cancel"] {
-            let err = err_text(d.dispatch_audio(&argv(&[verb, &job.id.to_string()]), &caller_as(who, who)).await);
+            let err = err_text(d.dispatch_audio(&argv(&[verb, &job.id.to_string()]), &house_caller_as(&d, who, who)).await);
             assert!(err.contains("unknown audio keep"), "{verb}: {err}");
         }
         assert_eq!(job.state.lock().phase, "failed");
@@ -1351,15 +1370,15 @@ mod tests {
         let generation = Uuid::new_v4().to_string();
         let kept = d.dispatch_audio(
             &argv(&["keep", "--node", "audio/test", "--source", "s", "--generation", &generation, "--seconds", "1"]),
-            &caller_as(model, person),
+            &house_caller_as(&d, model, person),
         ).await;
         let _receiver = daemon.await.unwrap();
         let view = match &kept { KjResult::Ok { data: Some(view), .. } => view.clone(), _ => panic!("keep failed: {kept:?}") };
         let id: Uuid = view["id"].as_str().unwrap().parse().unwrap();
         let job = d.audio_keeps.0.lock().get(&id).cloned().unwrap();
         assert_eq!(job.owners, [model, person]);
-        assert!(!d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(sibling, person)).await.is_ok());
-        assert!(d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(person, person)).await.is_ok());
+        assert!(!d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &house_caller_as(&d, sibling, person)).await.is_ok());
+        assert!(d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &house_caller_as(&d, person, person)).await.is_ok());
         cleanup_job(&job).unwrap();
     }
 

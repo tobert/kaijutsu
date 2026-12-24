@@ -28,6 +28,15 @@ pub const AUDIO_ACTIONS: &[&str] = &[
     "keep_retry",
     "keep_cancel",
     "keep_release",
+    // No daemon implements these; `builtin.perform` and `rehearsal` are compiled for tests only.
+    #[cfg(test)]
+    "perform_note",
+    #[cfg(test)]
+    "perform_end",
+    #[cfg(test)]
+    "perform_bar",
+    #[cfg(test)]
+    "perform_stop",
 ];
 
 /// A request to an audio daemon, dispatched over a bridge channel.

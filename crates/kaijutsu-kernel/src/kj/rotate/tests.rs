@@ -1875,6 +1875,79 @@ async fn a_successor_keeps_the_predecessors_activations_body() {
     assert_eq!(db.binding_activations(successor).unwrap(), vec![Capability::Exec]);
 }
 
+/// A successor realizes the music authorities from its authority file, and a
+/// predecessor's revocation of one survives the create scripts. Falsified by
+/// a rotation that drops `listen`/`render` or launders the revocation.
+#[test]
+fn a_successor_carries_the_music_authorities_and_their_revocations() {
+    crate::on_rc_thread(a_successor_carries_the_music_authorities_and_their_revocations_body);
+}
+
+async fn a_successor_carries_the_music_authorities_and_their_revocations_body() {
+    use crate::mcp::Capability;
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("banto")).unwrap();
+    std::fs::write(
+        root.path().join("banto").join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\", \"listen\", \"render\"]\n",
+    )
+    .unwrap();
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    let root_caller = crate::kj::KjCaller::new(
+        crate::invocation::Invocation::new(f.amy, Some(f.seat), kaijutsu_types::SessionId::new()).with_actor(f.amy, Some(f.amy)),
+    );
+    let refreshed = f.d.dispatch(&[s("binding"), s("refresh")], &root_caller).await;
+    assert!(refreshed.is_ok(), "{}", refreshed.message());
+
+    let revoked = f.d.dispatch(&[s("binding"), s("revoke"), s("render")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(revoked.is_ok(), "{}", revoked.message());
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    let db = f.d.kernel_db().lock();
+    let mut stored = db.get_context_binding(successor).unwrap().unwrap();
+    stored.ceiling = None;
+    assert!(stored.allows(&Capability::Listen), "realized from the file: no script grants listen");
+    assert!(!stored.allows(&Capability::Render), "the predecessor's revocation of render survives the create scripts");
+    assert_eq!(db.binding_revocations(successor).unwrap(), vec![Capability::Render]);
+}
+
+/// A successor keeps the music optional entries a person switched on for its
+/// predecessor. Falsified by a rotation that realizes only `grants` or drops
+/// the music activation.
+#[test]
+fn a_successor_keeps_the_predecessors_music_activations() {
+    crate::on_rc_thread(a_successor_keeps_the_predecessors_music_activations_body);
+}
+
+async fn a_successor_keeps_the_predecessors_music_activations_body() {
+    use crate::mcp::Capability;
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("banto")).unwrap();
+    std::fs::write(
+        root.path().join("banto").join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\", \"listen\"]\noptional = [\"render\"]\n",
+    )
+    .unwrap();
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    f.d.kernel_db().lock().add_binding_activation(f.seat, "render").unwrap();
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    let db = f.d.kernel_db().lock();
+    let held = db.get_context_binding(successor).unwrap().unwrap();
+    assert!(held.allows(&Capability::Listen), "the file's grant follows the rotation");
+    assert!(held.allows(&Capability::Render), "the activation follows the rotation");
+    assert_eq!(db.binding_activations(successor).unwrap(), vec![Capability::Render]);
+}
+
 const BANTO_FILE: &str = "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\"]\noptional = [\"exec\", \"transport\"]\n";
 
 /// Moves `exec` out of `optional` into `grants`.

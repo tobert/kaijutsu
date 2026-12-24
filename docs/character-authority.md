@@ -31,6 +31,21 @@ placement without a table is unsupported: the kernel refuses to create a
 context there. Nothing falls back from one table to the other, and nothing is
 implied: `*` still does not imply authorities such as `drive` or `house`.
 
+For a musician who needs observation and offline rendering, add `"listen"`
+and `"render"` to the existing placement's `optional` array. Keep the other
+entries intact. The operator can activate either independently for one context;
+there is no default grant. Neither entry implies `house` or the other entry.
+
+- `listen`: inspect audio devices, observe notes and read passive MIDI inventory.
+  Device identification sends a message, so it is not passive.
+- `render`: turn authorized score or stored sources into a WAV in the shared
+  store using the kernel's SoundFont. This does not authorize arbitrary host
+  paths, private score export, or reads blocked by the character's CAS policy.
+
+Neither permission enables keeping a recording, playback, transport control,
+physical MIDI output, or beat detection on a host file. The command name in
+`kj help` is an entry point, not permission for all its subcommands.
+
 `context-servers` is the entry for MCP servers a client declares for a context
 (`declareContextMcpServers`). Each runs as `context.<context hex>.<name>`, an id
 no file can list because the context does not exist yet, and `*` never covers

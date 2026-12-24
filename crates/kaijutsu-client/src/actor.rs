@@ -885,10 +885,19 @@ impl ActorHandle {
     /// Test handle whose command channel accepts commands without answering them.
     #[doc(hidden)]
     pub fn never_answers_for_test() -> (Self, UnansweredCommands) {
+        let (handle, commands, _status) = Self::with_status_for_test();
+        (handle, commands)
+    }
+
+    /// The same, with the sender behind `watch_status`, for a test that walks
+    /// a consumer through connection states. Keep the sender alive: the actor
+    /// holds its own for as long as it runs.
+    #[doc(hidden)]
+    pub fn with_status_for_test() -> (Self, UnansweredCommands, watch::Sender<ConnectionStatus>) {
         let (tx, rx) = mpsc::channel::<ChannelCmd>(CHANNEL_CAPACITY);
         let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (status_tx, _) = broadcast::channel(STATUS_BROADCAST_CAPACITY);
-        let (_status_watch_tx, status_watch_rx) = watch::channel(ConnectionStatus::Idle);
+        let (status_watch_tx, status_watch_rx) = watch::channel(ConnectionStatus::Idle);
         let (ledger_tx, _) = watch::channel(crate::ledger::LedgerState::default());
         let handle = Self {
             tx,
@@ -900,7 +909,7 @@ impl ActorHandle {
             ledger_tx,
             clock: crate::KernelClockHandle::new(),
         };
-        (handle, UnansweredCommands(rx))
+        (handle, UnansweredCommands(rx), status_watch_tx)
     }
 
     /// Generic send helper — creates a oneshot, sends the command, awaits reply.
@@ -2024,7 +2033,9 @@ impl ActorHandle {
     /// Register as the audio daemon for node `config.nick` (`audio/<host>`)
     /// and serve the kernel's `kj audio` requests on `audio_tx`. Refused unless
     /// this connection authenticated as the character of that name, and by a
-    /// kernel too old to know the method. Re-attached on every reconnect.
+    /// kernel too old to know the method. Re-attached on every reconnect, and
+    /// a kernel that refuses it then ends the actor in `Terminal`: a daemon
+    /// must not read `Connected` while the kernel holds no node for it.
     #[tracing::instrument(skip(self, config, audio_tx))]
     pub async fn attach_audio_node(
         &self,
@@ -2294,6 +2305,11 @@ impl RpcActor {
         self.peer_registration.clone()
     }
 
+    /// Whether the declaration waiting for this connection is an audio node's.
+    fn audio_attach_is_pending(&self) -> bool {
+        self.peer_attach_pending && matches!(self.peer_registration, Some((_, Some(_))))
+    }
+
     // One argument per independent piece of actor construction state
     // (connection config, session identity, and every channel endpoint the
     // run loop owns) — the actor's whole raison d'être is holding these
@@ -2456,7 +2472,9 @@ impl RpcActor {
         // Re-issue context feeds and emit Resubscribed so consumers refetch snapshots.
         self.resubscribe_context_feeds();
 
-        // Replay any AttachPeer that arrived while this handshake was in flight.
+        // Replay an ordinary peer's AttachPeer that arrived while this
+        // handshake was in flight. An audio node's was attached before this
+        // point (`on_connect_outcome`).
         if let Some((config, audio_tx)) = self.take_pending_peer_registration() {
             let kernel = built.kernel.clone();
             tokio::task::spawn_local(async move {
@@ -2588,6 +2606,18 @@ impl RpcActor {
         };
         self.connecting_task = None;
         match outcome {
+            // An audio node declared since the handshake took its snapshot
+            // attaches before anyone is told the connection is up. The actor
+            // stays `Connecting`, inside the same total budget.
+            ConnectOutcome::Ok(built) if self.audio_attach_is_pending() => {
+                let registration = self.peer_registration_for_handshake();
+                self.connecting_task = Some(tokio::task::spawn_local(async move {
+                    match reattach_registration(&built.kernel, registration.as_ref()).await {
+                        Ok(()) => ConnectOutcome::Ok(built),
+                        Err(outcome) => outcome,
+                    }
+                }));
+            }
             ConnectOutcome::Ok(built) => self.enter_connected(built),
             ConnectOutcome::Transient(msg) => {
                 let next_attempt = attempt.saturating_add(1);
@@ -3277,6 +3307,63 @@ fn block_events_client_and_filter(
     (block_client, filter)
 }
 
+/// True when `e` is the kernel's own answer to an attach, as opposed to a
+/// connection that failed before it answered.
+///
+/// capnp-rpc prefixes an exception sent by the other side with
+/// `remote exception: `. A local transport failure can carry the same `Failed`
+/// kind without the prefix, so the kind alone cannot tell them apart.
+fn is_attach_refusal(e: &crate::RpcError) -> bool {
+    match e {
+        crate::RpcError::Capnp(e) => {
+            matches!(e.kind, capnp::ErrorKind::Failed | capnp::ErrorKind::Unimplemented)
+                && e.extra().starts_with("remote exception: ")
+        }
+        // `attach_audio_node` reports a kernel without the method as `Other`.
+        crate::RpcError::Other(_)
+        | crate::RpcError::ServerError(_)
+        | crate::RpcError::Refused(_)
+        | crate::RpcError::Vfs { .. } => true,
+        crate::RpcError::NotInSchema(_)
+        | crate::RpcError::Utf8(_)
+        | crate::RpcError::NotConnected
+        | crate::RpcError::CapabilityLost => false,
+    }
+}
+
+/// Attach the remembered registration on a connection being built.
+///
+/// An audio node is the daemon's whole purpose, so the connection counts only
+/// with the node on it: a refusal is `Permanent`, and a lost or unanswered
+/// attach is `Transient` and dials again. Ordinary presence is best-effort.
+async fn reattach_registration(
+    kernel: &KernelHandle,
+    registration: Option<&(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
+) -> Result<(), ConnectOutcome> {
+    let Some((cfg, audio_tx)) = registration else {
+        return Ok(());
+    };
+    let result =
+        tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_registration(cfg, audio_tx.clone())).await;
+    let (error, refused) = match result {
+        Ok(Ok(_)) => {
+            log::info!("Attached '{}' on connect", cfg.nick);
+            return Ok(());
+        }
+        Ok(Err(e)) => (e.to_string(), is_attach_refusal(&e)),
+        Err(_) => (format!("no answer within {RPC_CALL_TIMEOUT:?}"), false),
+    };
+    if audio_tx.is_none() {
+        log::warn!("peer re-attach failed (non-fatal): {error}");
+        return Ok(());
+    }
+    Err(if refused {
+        ConnectOutcome::Permanent(format!("the kernel refused audio node '{}': {error}", cfg.nick))
+    } else {
+        ConnectOutcome::Transient(format!("attach audio node '{}': {error}", cfg.nick))
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // mirrors spawn_handshake's parameter list exactly
 async fn connect_handshake(
     config: SshConfig,
@@ -3363,14 +3450,10 @@ async fn connect_handshake(
         None
     };
 
-    // 3.5. Re-attach as a peer if remembered (best-effort; kernel PeerRegistry resets on restart).
-    if let Some((cfg, audio_tx)) = &peer_registration {
-        match tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_registration(cfg, audio_tx.clone())).await
-        {
-            Ok(Ok(_)) => log::info!("Re-attached peer '{}' on connect", cfg.nick),
-            Ok(Err(e)) => log::warn!("peer re-attach failed (non-fatal): {e}"),
-            Err(_) => log::warn!("peer re-attach timed out (non-fatal)"),
-        }
+    // 3.5. Re-attach the remembered registration (the kernel's registries
+    //      reset on restart).
+    if let Err(outcome) = reattach_registration(&kernel, peer_registration.as_ref()).await {
+        return outcome;
     }
 
     // 3.6. Re-subscribe to the VFS activity digest stream if previously requested (best-effort).
@@ -5127,6 +5210,47 @@ mod tests {
             .expect("next handshake should own cooldown declaration");
         assert_eq!(config.nick, "mcp");
         assert!(actor.take_pending_peer_registration().is_none());
+    }
+
+    /// Only the kernel's own answer ends a daemon. A connection that dies
+    /// during the attach can report the same `Failed` kind.
+    #[test]
+    fn only_the_kernels_answer_is_an_attach_refusal() {
+        use crate::RpcError;
+        let remote = |kind| capnp::Error::new(kind, "remote exception: attachAudioNode: no".into());
+        for refusal in [
+            RpcError::Capnp(remote(capnp::ErrorKind::Failed)),
+            RpcError::Capnp(remote(capnp::ErrorKind::Unimplemented)),
+            RpcError::Other("this kernel is too old".into()),
+        ] {
+            assert!(is_attach_refusal(&refusal), "{refusal}");
+        }
+        for loss in [
+            RpcError::Capnp(remote(capnp::ErrorKind::Disconnected)),
+            RpcError::Capnp(remote(capnp::ErrorKind::Overloaded)),
+            RpcError::Capnp(capnp::Error::disconnected("Peer disconnected.".into())),
+            RpcError::Capnp(capnp::Error::failed("connection reset by peer".into())),
+            RpcError::NotConnected,
+            RpcError::CapabilityLost,
+        ] {
+            assert!(!is_attach_refusal(&loss), "{loss}");
+        }
+    }
+
+    /// Only an audio node holds back `Connected`, and only until a handshake
+    /// or the attach that follows it takes the declaration.
+    #[test]
+    fn an_ordinary_peer_declaration_does_not_hold_back_connected() {
+        let mut actor = test_actor();
+        let config = PeerConfig { nick: "audio/example".into(), instance: "one".into() };
+        actor.peer_registration = Some((config.clone(), None));
+        actor.peer_attach_pending = true;
+        assert!(!actor.audio_attach_is_pending());
+
+        actor.peer_registration = Some((config, Some(std::sync::mpsc::channel().0)));
+        assert!(actor.audio_attach_is_pending());
+        assert!(actor.peer_registration_for_handshake().is_some());
+        assert!(!actor.audio_attach_is_pending(), "one declaration attaches once");
     }
 
     #[test]

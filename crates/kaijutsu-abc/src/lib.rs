@@ -30,6 +30,7 @@ pub mod ast;
 pub mod engrave;
 pub mod feedback;
 pub mod midi;
+pub mod performance;
 pub mod parser;
 pub mod transcribe;
 

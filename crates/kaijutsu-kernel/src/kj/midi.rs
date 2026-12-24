@@ -5,18 +5,24 @@
 //! [`crate::midi_presence::MidiPresenceStore`]) warns on `send`/`panic` without gating,
 //! and gates `identify` (which routes an exchange round-trip to the reporting sink).
 //! Channels are 1–16 at the CLI surface (`channel - 1` on the wire).
+//!
+//! Music authority: a `listen` grant opens only `list`/`ls` over runtime
+//! presence, without reading profile files. `show`, `send`, `identify` and
+//! `panic` require `house`; a listener never reaches a VFS read, a host path,
+//! a sink exchange, or a published cue.
 
 use clap::{Parser, Subcommand};
 use kaijutsu_audio::{CuePayload, MIDI_CONTROL_MIME, MidiControl, MidiControlEvent, RenderCue};
 use kaijutsu_types::ContentType;
 use kaijutsu_types::paths::{MIDI_ROOT, midi_device_path};
 
+use crate::flows::BlockFlow;
+use crate::mcp::Capability;
 use crate::midi_exchange::DEFAULT_EXCHANGE_TIMEOUT_MS;
 
 use super::effect::{Classify, Effect};
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
-use crate::flows::BlockFlow;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -114,6 +120,17 @@ enum SendMessage {
         /// concatenated `F0...F7` messages are split and sent in order.
         data: String,
     },
+}
+
+/// What a caller's loadout opens on `kj midi`.
+#[derive(Clone, Copy)]
+enum MidiAccess {
+    /// Privileged callers, live roots and `house`: every midi verb.
+    Full,
+    /// `listen`: passive runtime inventory (`list`/`ls`) only.
+    Inventory,
+    /// No grant reaches `kj midi`.
+    Closed,
 }
 
 // ── message composition (pure) ───────────────────────────────────────────────
@@ -321,24 +338,157 @@ fn doc_title(content: &str) -> String {
         .unwrap_or_else(|| "(untitled)".to_string())
 }
 
+/// The `kj midi` help a `listen` caller sees: only the inventory subcommand,
+/// described as the runtime-presence listing it actually is.
+fn midi_inventory_help() -> String {
+    let mut cmd = super::cached_command::<MidiArgs>()
+        .about("MIDI device inventory from runtime presence (listen)")
+        .mut_subcommand("list", |sub| {
+            sub.about("List devices reported by attached sinks (name and presence)")
+        })
+        .mut_subcommands(|sub| {
+            if sub.get_name() == "list" {
+                sub
+            } else {
+                sub.hide(true)
+            }
+        });
+    cmd.render_help().to_string()
+}
+
 impl KjDispatcher {
+    fn midi_access(&self, caller: &KjCaller) -> Result<MidiAccess, String> {
+        match self.verb_restrictions(caller)? {
+            None => Ok(MidiAccess::Full),
+            Some(binding) if binding.allows(&Capability::House) => Ok(MidiAccess::Full),
+            Some(binding) if binding.allows(&Capability::Listen) => Ok(MidiAccess::Inventory),
+            Some(_) => Ok(MidiAccess::Closed),
+        }
+    }
+
+    fn midi_denial(&self, caller: &KjCaller, verb: &str, cap: Capability) -> KjResult {
+        let label = crate::kj::binding::cap_label(&cap);
+        match self.require_cap(caller, cap, verb) {
+            Err(denied) => denied,
+            Ok(()) => KjResult::Err(format!(
+                "kj {verb}: denied — this verb requires the '{label}' capability"
+            )),
+        }
+    }
+
+    /// Listener inventory comes from runtime presence only: no VFS read, no
+    /// profile titles, no path resolution, so no profile-root symlink or
+    /// traversal can be followed.
+    async fn midi_listen_list(&self) -> KjResult {
+        let mut records = self.kernel().midi_presence().snapshot();
+        records.sort_by(|a, b| a.device.cmp(&b.device));
+        let data = serde_json::Value::Array(
+            records
+                .iter()
+                .map(|r| {
+                    let host = (!r.sink.host.is_empty()).then_some(r.sink.host.as_str());
+                    serde_json::json!({
+                        "name": r.device.as_str(),
+                        "presence": presence_label(Some(r)),
+                        "at": r.at_ns,
+                        "backend": r.backend.as_str(),
+                        "host": host,
+                    })
+                })
+                .collect(),
+        );
+        if records.is_empty() {
+            return KjResult::ok_with_data("(no devices reported)".to_string(), data);
+        }
+        let width = records.iter().map(|r| r.device.len()).max().unwrap_or(0);
+        let pwidth = records.iter().map(|r| presence_label(Some(r)).len()).max().unwrap_or(0);
+        let hwidth = records.iter().map(|r| r.sink.host.len()).max().unwrap_or(0);
+        let lines: Vec<String> = records
+            .iter()
+            .map(|r| {
+                let label = presence_label(Some(r));
+                let host = r.sink.host.as_str();
+                if hwidth == 0 {
+                    format!("  {:<width$}  {label:<pwidth$}", r.device)
+                } else {
+                    format!("  {:<width$}  {label:<pwidth$}  {host:<hwidth$}", r.device)
+                }
+            })
+            .collect();
+        KjResult::ok_with_data(lines.join("\n"), data)
+    }
+
     pub(crate) async fn dispatch_midi(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+        let access = match self.midi_access(caller) {
+            Ok(access) => access,
+            Err(e) => {
+                return KjResult::Err(format!(
+                    "kj midi: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                ));
+            }
+        };
+        if matches!(access, MidiAccess::Closed) {
+            return self.midi_denial(caller, "midi", Capability::Listen);
+        }
         if argv.is_empty() {
-            return clap_help_for::<MidiArgs>();
+            return match access {
+                MidiAccess::Full => clap_help_for::<MidiArgs>(),
+                MidiAccess::Inventory => {
+                    KjResult::ok_ephemeral(midi_inventory_help(), ContentType::Plain)
+                }
+                MidiAccess::Closed => unreachable!("closed callers returned above"),
+            };
         }
         let parsed = match super::try_parse_cached::<MidiArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
+                if matches!(access, MidiAccess::Inventory) {
+                    let leaf = argv.first().map(String::as_str).unwrap_or("");
+                    if matches!(leaf, "show" | "cat" | "send" | "identify" | "panic") {
+                        let verb = format!("midi {leaf}");
+                        return self.midi_denial(caller, &verb, Capability::House);
+                    }
+                }
                 if matches!(
                     e.kind(),
                     clap::error::ErrorKind::DisplayHelp
                         | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                 ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
+                    return match access {
+                        MidiAccess::Full => KjResult::ok_ephemeral(e.to_string(), ContentType::Plain),
+                        MidiAccess::Inventory => {
+                            let leaf = argv.first().map(String::as_str).unwrap_or("");
+                            if matches!(leaf, "list" | "ls") {
+                                KjResult::ok_ephemeral(e.to_string(), ContentType::Plain)
+                            } else {
+                                KjResult::ok_ephemeral(midi_inventory_help(), ContentType::Plain)
+                            }
+                        }
+                        MidiAccess::Closed => self.midi_denial(caller, "midi", Capability::Listen),
+                    };
                 }
                 return KjResult::Err(format!("kj midi: {e}"));
             }
         };
+        // Parsed gate: `listen` reaches only the presence-backed inventory and
+        // never a VFS read, host-path check, sink exchange, or RenderCue.
+        if matches!(access, MidiAccess::Inventory) {
+            match &parsed.command {
+                MidiCommand::List => return self.midi_listen_list().await,
+                MidiCommand::Show { .. } => {
+                    return self.midi_denial(caller, "midi show", Capability::House);
+                }
+                MidiCommand::Send { .. } => {
+                    return self.midi_denial(caller, "midi send", Capability::House);
+                }
+                MidiCommand::Identify { .. } => {
+                    return self.midi_denial(caller, "midi identify", Capability::House);
+                }
+                MidiCommand::Panic { .. } => {
+                    return self.midi_denial(caller, "midi panic", Capability::House);
+                }
+            }
+        }
         // `@<path>` reads a host file without the VFS; the kernel's own state
         // and grant files are refused (`vfs::config_writes::refuse_host_read`).
         if let MidiCommand::Send { message: SendMessage::Sysex { data }, .. } = &parsed.command
@@ -1987,5 +2137,337 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    // Music grants: a Listen-only caller gets passive inventory only.
+
+    fn bound_caller(
+        d: &crate::kj::KjDispatcher,
+        label: &str,
+        grants: &[crate::mcp::Capability],
+    ) -> crate::kj::KjCaller {
+        let ctx = register_context(d, Some(label), None, kaijutsu_types::PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        for grant in grants {
+            binding.grant(grant.clone());
+        }
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        performer_caller(d, ctx)
+    }
+
+    #[tokio::test]
+    async fn a_listen_grant_opens_only_passive_midi_inventory() {
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-listener-inventory", &[crate::mcp::Capability::Listen]);
+        let presence = d.kernel().midi_presence();
+        presence.record(sink_report("minibrute", true, 10)).unwrap();
+        presence.record(sink_report("keystep-pro", false, 20)).unwrap();
+        let mut sub = cue_sub(&d);
+
+        for argv in [vec![s("list")], vec![s("ls")]] {
+            let result = d.dispatch_midi(&argv, &c).await;
+            let msg = result.message();
+            assert!(result.is_ok(), "{argv:?} should be allowed for listen: {msg}");
+            assert!(msg.contains("minibrute"), "{argv:?}: {msg}");
+            assert!(msg.contains("keystep-pro"), "{argv:?}: {msg}");
+            assert!(sub.try_recv().is_none(), "{argv:?} must publish no cue");
+        }
+
+        assert!(presence.get("minibrute").unwrap().identity.is_none());
+        assert!(presence.get("keystep-pro").unwrap().identity.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listen_grant_lists_runtime_presence_without_reading_profiles() {
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-listener-list-safe", &[crate::mcp::Capability::Listen]);
+        let presence = d.kernel().midi_presence();
+        presence.record(sink_report("minibrute", true, 10)).unwrap();
+        presence.record(sink_report("timidity", false, 20)).unwrap();
+
+        // A sibling secret, symlinks (file and profile-root directory), and a
+        // non-UTF-8 profile would all fail or leak if list read the VFS.
+        let vfs = d.kernel().vfs();
+        vfs.write_all(std::path::Path::new("/config/midi/secret"), b"OUTSIDE PROFILE ROOT")
+            .await
+            .expect("write sibling file");
+        vfs.write_all(
+            std::path::Path::new("/config/midi/outside/pwned"),
+            b"OUTSIDE PROFILE ROOT",
+        )
+        .await
+        .expect("write outside profile dir");
+        vfs.write_all(
+            std::path::Path::new("/config/midi/devices/bad-utf8"),
+            &[0xff, 0xfe],
+        )
+        .await
+        .expect("write non-utf8 profile");
+        vfs.symlink(
+            std::path::Path::new("/config/midi/devices/escape"),
+            std::path::Path::new("../secret"),
+        )
+        .await
+        .expect("symlink outside profile root");
+        vfs.rename(
+            std::path::Path::new("/config/midi/devices"),
+            std::path::Path::new("/config/midi/devices-real"),
+        )
+        .await
+        .expect("move profile root");
+        vfs.symlink(
+            std::path::Path::new("/config/midi/devices"),
+            std::path::Path::new("outside"),
+        )
+        .await
+        .expect("symlink profile root");
+
+        let mut sub = cue_sub(&d);
+        let result = d.dispatch_midi(&[s("list")], &c).await;
+        assert!(result.is_ok(), "listener list must not touch the VFS: {result:?}");
+        let msg = result.message();
+        assert!(msg.contains("minibrute") && msg.contains("timidity"), "presence names: {msg}");
+        for forbidden in ["OUTSIDE PROFILE ROOT", "MiniBrute", "pwned", "escape", "bad-utf8"] {
+            assert!(!msg.contains(forbidden), "listener list leaked {forbidden}: {msg}");
+        }
+        match result {
+            KjResult::Ok { data: Some(v), .. } => {
+                let arr = v.as_array().expect("array");
+                let names: Vec<&str> = arr.iter().filter_map(|row| row["name"].as_str()).collect();
+                assert_eq!(names, vec!["minibrute", "timidity"]);
+                assert!(
+                    arr.iter().all(|row| row.get("title").is_none()),
+                    "listener list must not invent titles: {arr:?}"
+                );
+            }
+            other => panic!("expected Ok with data, got {other:?}"),
+        }
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listen_grant_refuses_every_emitting_route_without_side_effects() {
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-listener-emit", &[crate::mcp::Capability::Listen]);
+        let presence = d.kernel().midi_presence();
+        let report = sink_report("keystep-pro", true, 100);
+        let connection = report.sink.connection;
+        presence.record(report).unwrap();
+        presence.record(sink_report("minibrute", true, 100)).unwrap();
+        let mut rx = d.kernel().midi_exchange().register(connection).receiver;
+        let before = presence.snapshot();
+        let mut sub = cue_sub(&d);
+
+        let routes = vec![
+            vec![s("send"), s("minibrute"), s("note"), s("1"), s("60"), s("100")],
+            vec![s("send"), s("minibrute"), s("note"), s("1"), s("60"), s("100"), s("--off-ms"), s("250")],
+            vec![s("send"), s("minibrute"), s("cc"), s("1"), s("74"), s("64")],
+            vec![s("send"), s("minibrute"), s("pc"), s("1"), s("5")],
+            vec![s("send"), s("keystep-pro"), s("sysex"), s("F0 7E 7F 06 01 F7")],
+            vec![s("send"), s("keystep-pro"), s("sysex"), s("@/nope/missing.syx")],
+            vec![s("send"), s("minibrute"), s("note"), s("1"), s("60"), s("100"), s("-c"), s("other")],
+            vec![s("identify"), s("keystep-pro"), s("--timeout-ms"), s("1")],
+            vec![s("panic"), s("minibrute")],
+            vec![s("panic")],
+        ];
+        for argv in &routes {
+            let result = d.dispatch_midi(argv, &c).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "{argv:?} must be refused for listen: {msg}");
+            assert!(msg.contains("denied"), "{argv:?}: {msg}");
+            assert!(msg.contains("'house'"), "{argv:?} should name the gate: {msg}");
+            assert!(!msg.contains("sysex file"), "{argv:?} was gated before host read: {msg}");
+            assert!(sub.try_recv().is_none(), "{argv:?} published a cue");
+        }
+        assert!(rx.try_recv().is_err(), "identify must not ask any sink");
+        let after = presence.snapshot();
+        assert_eq!(after.len(), before.len());
+        for record in &before {
+            let now = after
+                .iter()
+                .find(|r| r.device == record.device)
+                .unwrap_or_else(|| panic!("{} record kept", record.device));
+            assert_eq!(now, record, "{} presence/identity changed", record.device);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listen_grant_refuses_show_through_traversal_aliases_and_symlinks() {
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-listener-show-root", &[crate::mcp::Capability::Listen]);
+        let vfs = d.kernel().vfs();
+        vfs.write_all(std::path::Path::new("/config/midi/secret"), b"OUTSIDE PROFILE ROOT")
+            .await
+            .expect("write sibling file");
+        vfs.symlink(
+            std::path::Path::new("/config/midi/devices/escape"),
+            std::path::Path::new("../secret"),
+        )
+        .await
+        .expect("symlink outside profile root");
+        vfs.symlink(
+            std::path::Path::new("/config/midi/devices/alias"),
+            std::path::Path::new("minibrute"),
+        )
+        .await
+        .expect("symlink alias");
+        vfs.write_all(
+            std::path::Path::new("/config/midi/devices/bucket/S00.md"),
+            b"bucket",
+        )
+        .await
+        .expect("bucket directory");
+
+        for argv in [
+            vec![s("show"), s("minibrute")],
+            vec![s("show"), s("timidity"), s("--raw")],
+            vec![s("cat"), s("minibrute")],
+            vec![s("show"), s("../secret")],
+            vec![s("show"), s("a/b")],
+            vec![s("show"), s("..")],
+            vec![s("show"), s("/config/midi/devices/../secret")],
+            vec![s("show"), s("escape")],
+            vec![s("show"), s("alias")],
+            vec![s("show"), s("bucket")],
+        ] {
+            let result = d.dispatch_midi(&argv, &c).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "{argv:?} should be refused: {msg}");
+            assert!(msg.contains("denied") && msg.contains("'house'"), "{argv:?}: {msg}");
+            assert!(
+                !msg.contains("OUTSIDE PROFILE ROOT") && !msg.contains("MiniBrute"),
+                "{argv:?} leaked profile content: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listen_grant_gets_restricted_help_and_no_output_subcommand_help() {
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-listener-help", &[crate::mcp::Capability::Listen]);
+
+        for argv in [vec![], vec![s("--help")], vec![s("-h")]] {
+            let result = d.dispatch_midi(&argv, &c).await;
+            let msg = result.message();
+            assert!(result.is_ok(), "{argv:?}: {msg}");
+            assert!(msg.contains("list"), "{argv:?} restricted help: {msg}");
+            for hidden in ["show", "send", "identify", "panic"] {
+                assert!(!msg.contains(hidden), "{argv:?} leaked {hidden}: {msg}");
+            }
+        }
+        for leaf in ["show", "cat", "send", "identify", "panic"] {
+            let result = d.dispatch_midi(&[s(leaf), s("--help")], &c).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "{leaf} --help should be refused: {msg}");
+            assert!(msg.contains("denied") && msg.contains("'house'"), "{leaf}: {msg}");
+        }
+        for leaf in ["list", "ls"] {
+            let result = d.dispatch_midi(&[s(leaf), s("--help")], &c).await;
+            let msg = result.message();
+            assert!(result.is_ok() && msg.contains("Usage:"), "{leaf} help: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_house_grant_keeps_full_midi_access() {
+        let d = test_dispatcher_rc().await;
+        let c = bound_caller(&d, "midi-house", &[crate::mcp::Capability::House]);
+        let presence = d.kernel().midi_presence();
+        let report = sink_report("keystep-pro", true, 100);
+        let connection = report.sink.connection;
+        presence.record(report).unwrap();
+        let mut sub = cue_sub(&d);
+
+        let help = d.dispatch_midi(&[s("--help")], &c).await;
+        let msg = help.message();
+        for leaf in ["list", "show", "send", "identify", "panic"] {
+            assert!(msg.contains(leaf), "house help missing {leaf}: {msg}");
+        }
+
+        let result = d
+            .dispatch_midi(&[s("send"), s("minibrute"), s("cc"), s("1"), s("74"), s("64")], &c)
+            .await;
+        assert!(result.is_ok(), "house send failed: {result:?}");
+        let (envelope, _) = expect_control_cue(&mut sub);
+        assert_eq!(envelope.device, "minibrute");
+        assert_eq!(envelope.decoded().unwrap(), vec![(0, vec![0xB0, 74, 64])]);
+
+        let result = d.dispatch_midi(&[s("panic"), s("minibrute")], &c).await;
+        assert!(result.is_ok(), "house panic failed: {result:?}");
+        let (envelope, _) = expect_control_cue(&mut sub);
+        assert_eq!(envelope.decoded().unwrap().len(), 32);
+
+        let sink = spawn_fake_sink(&d, connection, Ok(identity_reply()));
+        let result = d.dispatch_midi(&[s("identify"), s("keystep-pro")], &c).await;
+        assert!(result.is_ok(), "house identify failed: {result:?}");
+        assert_eq!(sink.await.unwrap().expect("sink asked").0, "keystep-pro");
+        assert!(presence.get("keystep-pro").unwrap().identity.is_some());
+    }
+
+    #[tokio::test]
+    async fn other_music_grants_do_not_widen_or_open_midi() {
+        let d = test_dispatcher_rc().await;
+        let render_only = bound_caller(&d, "midi-render-only", &[crate::mcp::Capability::Render]);
+        for argv in [vec![], vec![s("--help")], vec![s("list")], vec![s("show"), s("minibrute")]] {
+            let result = d.dispatch_midi(&argv, &render_only).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "render-only {argv:?} should be refused: {msg}");
+            assert!(msg.contains("'listen'") || msg.contains("'house'"), "{argv:?}: {msg}");
+        }
+
+        let mixed = bound_caller(
+            &d,
+            "midi-mixed",
+            &[
+                crate::mcp::Capability::Listen,
+                crate::mcp::Capability::Render,
+                crate::mcp::Capability::Transport,
+            ],
+        );
+        let mut sub = cue_sub(&d);
+        assert!(d.dispatch_midi(&[s("list")], &mixed).await.is_ok());
+        for argv in [
+            vec![s("send"), s("minibrute"), s("pc"), s("1"), s("5")],
+            vec![s("identify"), s("minibrute")],
+            vec![s("panic")],
+        ] {
+            let result = d.dispatch_midi(&argv, &mixed).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "{argv:?} allowed by mixed grants: {msg}");
+            assert!(msg.contains("'house'"), "{argv:?}: {msg}");
+        }
+        assert!(sub.try_recv().is_none());
+
+        let both = bound_caller(
+            &d,
+            "midi-house-listen",
+            &[crate::mcp::Capability::House, crate::mcp::Capability::Listen],
+        );
+        let result = d
+            .dispatch_midi(&[s("send"), s("minibrute"), s("pc"), s("1"), s("5")], &both)
+            .await;
+        assert!(result.is_ok(), "house+listen send failed: {result:?}");
+        assert_eq!(expect_control_cue(&mut sub).0.decoded().unwrap(), vec![(0, vec![0xC0, 5])]);
+    }
+
+    #[tokio::test]
+    async fn midi_uses_the_caller_context_loadout_not_another_actors() {
+        let d = test_dispatcher_rc().await;
+        let owner = bound_caller(&d, "midi-owner", &[crate::mcp::Capability::House]);
+        let owner_ctx = owner.inv.context_id.expect("owner context");
+        let intruder = caller_with_context(owner_ctx);
+        let mut sub = cue_sub(&d);
+        for argv in [
+            vec![s("list")],
+            vec![s("send"), s("minibrute"), s("cc"), s("1"), s("1"), s("1")],
+        ] {
+            let result = d.dispatch_midi(&argv, &intruder).await;
+            let msg = result.message();
+            assert!(!result.is_ok(), "{argv:?} spent another actor's loadout: {msg}");
+            assert!(msg.contains("denied"), "{argv:?}: {msg}");
+        }
+        assert!(sub.try_recv().is_none());
     }
 }
