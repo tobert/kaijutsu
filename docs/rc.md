@@ -113,6 +113,9 @@ Lifecycle events:
 | `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
 | `done` | After an autonomous turn ends | Tell the senpai how it ended and wake it (kohai `S10-notify.kai`). |
 
+For a worked example of how `create`, `tick` and `rotate` can give two
+players different views of a shared track, see [What can I still change?](musician.md).
+
 ### `rc.toml`: what a directory declares
 
 An rc directory may declare client-driven sessions in `rc.toml` at its root:
