@@ -1043,6 +1043,25 @@ mod tests {
     }
 
     #[test]
+    fn senpai_reseed_adds_the_guide_but_preserves_an_installed_stance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let stance = "senpai/create/S00-stance.md";
+        std::fs::create_dir_all(root.join("senpai/create")).unwrap();
+        std::fs::write(root.join(stance), "local instructions").unwrap();
+        let report = reseed_rc_files(root, false).unwrap();
+        assert!(report.diverged.iter().any(|p| p == stance));
+        assert_eq!(read(root, stance).as_deref(), Some("local instructions"));
+        let entry = root.join("senpai/create/06-coordination.kai");
+        assert_eq!(std::fs::read_link(&entry).unwrap(), std::path::Path::new("../../lib/create/06-markdown.kai"));
+        assert!(entry.is_file());
+        assert!(entry.with_extension("md").is_file());
+        for name in ["06-coordination.kai", "S06-coordination.kai"] {
+            assert!(seed_body(&format!("{RC_VFS_ROOT}/astra/create/{name}")).is_none());
+        }
+    }
+
+    #[test]
     fn rc_compat_reseed_keeps_lib_and_data_paths_literal() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

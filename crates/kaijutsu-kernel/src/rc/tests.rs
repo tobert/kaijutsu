@@ -118,9 +118,14 @@
             d.set_self_arc();
             let prefix = format!("/config/rc/{dir}/create/");
             let mut expected = Vec::new();
-            for (path, _) in crate::seed_scripts::seed_files().into_iter()
-                .filter(|(path, _)| path.starts_with(&prefix) && path.ends_with(".md")
-                    && !path.ends_with("/S18-arrival.md") && !path.ends_with("/S00-engineer.md")) {
+            let mut companions: Vec<_> = crate::seed_scripts::seed_files().into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| path.starts_with(&prefix) && path.ends_with(".md")
+                    && !path.ends_with("/S18-arrival.md") && !path.ends_with("/S00-engineer.md"))
+                .collect();
+            // The seed catalog sorts raw paths. A numeric entry can follow an S-prefixed one.
+            companions.sort_by(|a, b| script_key(&a[prefix.len()..]).cmp(script_key(&b[prefix.len()..])));
+            for path in companions {
                 let data = d.kernel().vfs().read_all(std::path::Path::new(&path)).await.unwrap();
                 expected.push(String::from_utf8(data).unwrap());
             }
@@ -5717,7 +5722,15 @@ esac
         let env = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S05-env.md"))
             .unwrap_or_else(|| panic!("missing {dir} env"))
             .trim();
-        assert_eq!(markdown, vec![stance, env], "{dir}: expected S00-stance.md then S05-env.md");
+        let mut expected = vec![stance, env];
+        if dir == "senpai" {
+            let guide = crate::seed_scripts::seed_body("/config/rc/senpai/create/06-coordination.md")
+                .expect("senpai selects a separate coordination guide").trim();
+            assert!(guide.contains("kj wait"), "the coordination guide owns the wait procedure");
+            assert!(!stance.contains("kj wait"), "keep command syntax out of the stance");
+            expected.push(guide);
+        }
+        assert_eq!(markdown, expected, "{dir}: expected stance, environment and selected guides in order");
     }
 
     #[test]
