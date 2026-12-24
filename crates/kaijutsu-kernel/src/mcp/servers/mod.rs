@@ -23,6 +23,8 @@ pub mod hooks_builtin;
 mod http_origin;
 pub mod kernel_info;
 pub mod notes;
+#[cfg(test)]
+mod perform;
 pub mod policy_admin;
 pub mod resources_builtin;
 pub mod shell;

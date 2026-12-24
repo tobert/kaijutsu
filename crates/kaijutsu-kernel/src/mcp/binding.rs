@@ -134,12 +134,13 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// `builtin.monty` is the Monty lab's guest. It is listed in every build,
 /// including those without the lab, so that a stored `*` grant, revocation
 /// or authority ceiling means the same thing in every binary.
-pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty", "builtin.console"];
+/// `builtin.perform` plays a physical instrument.
+pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty", "builtin.console", "builtin.perform"];
 
 /// Instances a fork's child does not inherit; rc or a person grants them by
 /// name to each context. `builtin.monty` runs in-process Python (see
 /// `docs/monty-lab.md`). Listed in every build, like [`OPT_IN_INSTANCES`].
-pub const NOT_INHERITED_INSTANCES: &[&str] = &["builtin.monty"];
+pub const NOT_INHERITED_INSTANCES: &[&str] = &["builtin.monty", "builtin.perform"];
 
 /// True if `*` covers `instance`.
 fn star_covers(instance: &InstanceId) -> bool {
@@ -1260,6 +1261,20 @@ mod tests {
         let mut named = ContextToolBinding::new();
         named.grant(Capability::Instance(console.clone()));
         assert!(named.allows_tool(&console, "propose"), "naming it grants it");
+    }
+
+    /// Physical output is granted by name to one context: `*` does not cover
+    /// it and a fork does not inherit it.
+    #[test]
+    fn the_perform_instance_is_granted_by_name_and_never_inherited() {
+        let perform = InstanceId::new("builtin.perform");
+        let mut star = ContextToolBinding::new();
+        star.grant(Capability::AllInstances);
+        assert!(!star.allows_tool(&perform, "play_note"), "`*` must not grant physical output");
+        let mut named = ContextToolBinding::new();
+        named.grant(Capability::Instance(perform.clone()));
+        assert!(named.allows_tool(&perform, "play_note"), "naming it grants it");
+        assert!(!named.without_not_inherited().allows_tool(&perform, "play_note"), "a fork's child starts without it");
     }
 
     /// Falsified by a revocation of `context-servers` that leaves the
