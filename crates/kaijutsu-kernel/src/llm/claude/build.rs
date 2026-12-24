@@ -161,6 +161,12 @@ fn plan_cache(breakpoints: &[CacheTarget]) -> CachePlan {
     plan
 }
 
+/// Images in one request. Past 20, every image must be 2000 pixels or less
+/// on a side, and one larger screenshot would fail each turn.
+const MAX_IMAGES: usize = 20;
+/// Base64 image bytes in one request. Anthropic refuses a request over 32 MB.
+const MAX_IMAGE_BASE64: usize = 24_000_000;
+
 /// Construct an Anthropic [`MessagesRequest`] (`apply_thinking` resolves thinking afterward).
 pub fn build_request(
     opts: &BuildOpts,
@@ -177,6 +183,8 @@ pub fn build_request(
     };
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, own);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
+    let messages = crate::llm::media_fit::fit_newest(messages, MAX_IMAGES, MAX_IMAGE_BASE64, crate::llm::is_common_image);
+    let messages = messages.as_ref();
     let plan = plan_cache(&opts.cache_breakpoints);
 
     // Tools: a single cache_control on the last tool covers the whole

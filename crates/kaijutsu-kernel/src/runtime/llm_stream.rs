@@ -2401,8 +2401,9 @@ async fn run_llm_stream(
         }
     };
     // Holding the mailbox lock serializes turns per context; `messages` is a local working copy.
-    // Media slots (`docs/contexts.md`): matching -> native bytes, other -> shadow/marker, absent -> marker.
-    let media_slots = match crate::model_resolution::turn_media_slots(&kernel_db.lock(), context_id) {
+    // Media slots (`docs/contexts.md`): matching -> native bytes, other -> shadow/marker,
+    // absent -> the turn's own model where it reads the type, else marker.
+    let mut media_slots = match crate::model_resolution::turn_media_slots(&kernel_db.lock(), context_id) {
         Ok(mut slots) => {
             if slots.turn_model.is_none() {
                 slots.turn_backend = Some(provider.name().to_string());
@@ -2421,6 +2422,7 @@ async fn run_llm_stream(
             }
         }
     };
+    media_slots.default_to_turn_model(provider.model_reads_images(&model_name));
     {
         let cas: std::sync::Arc<dyn crate::ContentStore> = kernel.cas().clone();
         crate::llm::resolve_turn_media(

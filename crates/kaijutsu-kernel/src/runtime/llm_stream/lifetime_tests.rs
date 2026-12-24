@@ -2884,6 +2884,30 @@ async fn media_without_slot_sends_marker_instead_of_bytes() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
+/// With no `audio` slot, the turn's own model gets the clip: the slot is
+/// only for sending clips to another model.
+///
+/// Falsified by asking for a slot before a clip is sent.
+#[tokio::test]
+async fn a_clip_goes_to_the_turns_model_without_an_audio_slot() {
+    let (mock, sent) = MockClient::new("")
+        .with_scripted_stream(vec![text_reply("a tone")])
+        .recording_sent_messages();
+    let (kernel, context, after, call) = fixture(Some(mock)).await;
+    use kaijutsu_cas::ContentStore;
+    let hash = kernel.cas().store(b"RIFFfakewav", "audio/wav").unwrap();
+    kernel.blocks().insert_block_as(context, None, Some(&after), Role::Asset, BlockKind::Text, hash.to_string(),
+        Status::Done, ContentType::Media, Some(call.inv.principal_id)).unwrap();
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    submit_text(&kernel, context, call.inv.principal_id, "listen").await;
+    tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+
+    let sent = sent.lock().clone();
+    let wire = serde_json::to_string(&sent[0]).unwrap();
+    assert!(wire.contains("\"Media\"") && wire.contains("audio/wav") && wire.contains(&hash.to_string()), "{wire}");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
 /// When a context's `image` slot names a different model than its `model` slot
 /// and `rendition_index` holds a cached description by that maker, the turn
 /// substitutes the description text in place of raw media bytes.

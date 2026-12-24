@@ -469,6 +469,22 @@ impl TurnMediaSlots {
         }
     }
 
+    /// Send media to the turn's own model where no slot names another.
+    ///
+    /// Every provider writes a marker for audio its model cannot read, so
+    /// audio always goes. `reads_images` says whether images do too: a server
+    /// whose models are not known to read them may refuse the whole request.
+    pub fn default_to_turn_model(&mut self, reads_images: bool) {
+        let (Some(backend), Some(model)) = (&self.turn_backend, &self.turn_model) else { return };
+        let own = |role| MediaSlotTarget { role, backend: backend.clone(), model: model.clone() };
+        if self.audio.is_none() {
+            self.audio = Some(own(AUDIO));
+        }
+        if self.image.is_none() && reads_images {
+            self.image = Some(own(IMAGE));
+        }
+    }
+
     /// Whether `target` names the same backend and model as the turn's `model` slot.
     pub fn matches_turn_model(&self, target: &MediaSlotTarget) -> bool {
         self.turn_backend.as_deref() == Some(target.backend.as_str())

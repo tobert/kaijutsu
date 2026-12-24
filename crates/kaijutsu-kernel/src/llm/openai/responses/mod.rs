@@ -3,6 +3,7 @@
 //! Caller provides a fresh bearer per request; [`OpenError`] separates 401s for one-shot
 //! token refresh and strips the bearer token from all error messages.
 
+pub(crate) mod audio;
 pub mod build;
 #[cfg(test)]
 mod live;

@@ -76,3 +76,18 @@ async fn live_responses_web_search_replays() {
     assert_eq!(stop.as_deref(), Some("completed"), "{second:?}");
     assert!(second.iter().any(|b| matches!(b, ContentBlock::Text { text } | ContentBlock::CitedText { text, .. } if !text.trim().is_empty())), "{second:?}");
 }
+
+/// The model counts the tones in a generated clip, so the audio reached it.
+#[tokio::test]
+#[ignore = "live: needs KJ_LIVE_OPENAI_KEY_FILE; bills a few seconds of audio"]
+async fn live_responses_hears_a_clip() {
+    let Some(key) = key_from("KJ_LIVE_OPENAI_KEY_FILE") else { return };
+    let clip = super::audio::tests::tones(3);
+    let mut history = vec![super::audio::tests::clip("clip", "audio/wav", &clip)];
+    history.push(Message::user("How many separate tones are in the clip? Answer with one digit."));
+    let mut opts = BuildOpts::new(model_from("KJ_LIVE_OPENAI_AUDIO_MODEL", "gpt-6.3-astra"), 2048);
+    opts.effort = Some("low".into());
+    let (content, _, _) = collect(&key, &build_request(&opts, &history, "live")).await;
+    let text = format!("{content:?}");
+    assert!(text.contains('3'), "{text}");
+}

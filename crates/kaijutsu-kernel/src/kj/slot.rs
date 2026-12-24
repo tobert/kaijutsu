@@ -40,7 +40,9 @@ pub(super) enum CharacterSlotCommand {
         /// Role: `distill` for the model that summarizes for `kj fork
         /// --compact` and `kj drift pull|merge`, or `image`, `audio`, or
         /// `video` for the models that read media for the character (`kj
-        /// shadow describe` uses `image`). The character's chat model (or a
+        /// shadow describe` uses `image`). A character whose own
+        /// model reads images or audio needs no slot for them, except images
+        /// on a chat-completions backend. The character's chat model (or a
         /// guardian character's judging model) is `kj character model set`
         role: String,
         /// The model as `<backend>/<model>`, split at the first `/`, as `kj
