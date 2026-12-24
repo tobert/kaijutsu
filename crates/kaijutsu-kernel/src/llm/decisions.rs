@@ -157,7 +157,7 @@ impl Wire {
     pub fn models(self) -> Vec<&'static str> {
         match self {
             Self::OpenRouter => vec!["typesafe/jev-1.13", "~typesafe/jev-latest"],
-            Self::Gemini => vec!["gemini-decision-1"],
+            Self::Gemini => vec!["gemini-decision-2"],
             Self::OpenAi => vec!["gpt-6-luna"],
         }
     }
@@ -927,19 +927,19 @@ mod tests {
     #[test]
     fn a_gemini_request_sends_state_as_input_text() {
         let q = Choice::new("which", [("a", "first"), ("b", "second")]);
-        let json_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-1", json!({"cmd": "ls"}), one("v", q.clone()))
+        let json_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", json!({"cmd": "ls"}), one("v", q.clone()))
             .unwrap()
             .body();
         assert_eq!(
             json_state,
             json!({
-                "model": "gemini-decision-1",
+                "model": "gemini-decision-2",
                 "input": "{\n  \"cmd\": \"ls\"\n}",
                 "questions": {"v": {"type": "choice", "instructions": "which",
                                     "criteria": {"a": "first", "b": "second"}}}
             })
         );
-        let text_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-1", "plain text".into(), one("v", q)).unwrap();
+        let text_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", "plain text".into(), one("v", q)).unwrap();
         assert_eq!(text_state.body()["input"], "plain text");
     }
 
@@ -1086,7 +1086,7 @@ mod tests {
         let (base, seen) = serve(vec![reply(200, GEMINI_REPLY)]).await;
         let client = Client::new("gem", &format!("{base}/v1beta/decisions"), "AIza", Duration::from_secs(5)).unwrap();
         let answer = client
-            .choose("gemini-decision-1", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5), None)
+            .choose("gemini-decision-2", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5), None)
             .await
             .unwrap();
         assert_eq!(answer.p("risky"), Some(0.89));
@@ -1130,7 +1130,7 @@ mod tests {
         };
         let (base, _) = serve(vec![moved]).await;
         let client = Client::new("gem", &format!("{base}/v1beta/decisions"), "AIza", Duration::from_secs(5)).unwrap();
-        let err = client.choose("gemini-decision-1", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
+        let err = client.choose("gemini-decision-2", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
         assert!(matches!(err, DecideError::Provider { status: 307, .. }), "{err}");
         assert!(followed.lock().unwrap().is_empty(), "the redirect was followed");
     }
@@ -1505,7 +1505,7 @@ mod tests {
         for (path, reply_body, model) in [
             ("/v1/decisions", OPENAI_REPLY, "gpt-6-luna"),
             ("/api/alpha/decisions", OPENROUTER_REPLY, "typesafe/jev-1.13"),
-            ("/v1beta/decisions", GEMINI_REPLY, "gemini-decision-1"),
+            ("/v1beta/decisions", GEMINI_REPLY, "gemini-decision-2"),
         ] {
             let (base, seen) = serve(vec![reply(200, reply_body)]).await;
             let client = Client::keyless("gw", &format!("{base}{path}"), Duration::from_secs(5)).unwrap();
