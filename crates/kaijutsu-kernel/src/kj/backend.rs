@@ -588,15 +588,15 @@ impl KjDispatcher {
         };
         let choice = crate::llm::decisions::Choice::new(question, parsed);
         let answer = client
-            .decide(model, state.into(), std::collections::BTreeMap::from([("q".to_string(), choice)]),
+            .decide(model, state, std::collections::BTreeMap::from([("q".to_string(), choice.into())]),
                 std::time::Duration::from_secs(timeout), origin)
             .await;
         let response = match answer {
             Ok(response) => response,
             Err(e) => return KjResult::Err(format!("kj backend decide: {e}")),
         };
-        let Some(answer) = response.answers.get("q") else {
-            return KjResult::Err("kj backend decide: the checked reply has no answer for the question asked".into());
+        let Some(answer) = response.answers.get("q").and_then(crate::llm::decisions::Answer::as_choice) else {
+            return KjResult::Err("kj backend decide: the checked reply has no choice answer for the question asked".into());
         };
         let width = answer.probabilities.keys().map(|l| l.chars().count()).max().unwrap_or(0);
         let mut ranked: Vec<(&String, &f64)> = answer.probabilities.iter().collect();

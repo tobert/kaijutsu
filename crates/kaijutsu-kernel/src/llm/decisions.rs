@@ -584,42 +584,124 @@ impl ContentBlock {
     }
 }
 
-/// A checked request: one model, the state, and the questions, on one wire.
-#[derive(Debug, Clone)]
-pub struct DecisionRequest {
-    wire: Wire,
-    model: String,
-    state: serde_json::Value,
-    input_blocks: Option<Vec<ContentBlock>>,
-    questions: BTreeMap<String, Choice>,
+/// A single typed question sent in a [`DecisionRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Question {
+    Choice(Choice),
+    Noul(Noul),
+    Score(Score),
 }
 
-impl DecisionRequest {
-    /// Builds a request, refusing an empty question map or any invalid question.
-    pub fn new(
-        wire: Wire,
-        model: impl Into<String>,
-        state: serde_json::Value,
-        questions: BTreeMap<String, Choice>,
-    ) -> Result<Self, DecideError> {
-        if questions.is_empty() {
-            return Err(DecideError::NoQuestions);
+impl From<Choice> for Question {
+    fn from(q: Choice) -> Self {
+        Self::Choice(q)
+    }
+}
+
+impl From<Noul> for Question {
+    fn from(q: Noul) -> Self {
+        Self::Noul(q)
+    }
+}
+
+impl From<Score> for Question {
+    fn from(q: Score) -> Self {
+        Self::Score(q)
+    }
+}
+
+impl Question {
+    /// Whether this question is auxiliary (absent/invalid answers are omitted).
+    pub fn is_optional(&self) -> bool {
+        match self {
+            Self::Choice(q) => q.optional,
+            Self::Noul(q) => q.optional,
+            Self::Score(q) => q.optional,
         }
-        for (id, q) in &questions {
-            q.validate(id)?;
-        }
-        Ok(Self { wire, model: model.into(), state, input_blocks: None, questions })
     }
 
-    /// Attaches multimodal content blocks for a [`Wire::Gemini`] request.
-    /// When set, `body()` sends `input` as the block array and ignores `state`
-    /// (even when `state` is non-null). Rejects empty `blocks`, non-Gemini
-    /// wires, and blocks with empty text, data, uri, or mime_type.
-    pub fn with_input_blocks(mut self, blocks: Vec<ContentBlock>) -> Result<Self, DecideError> {
-        if self.wire != Wire::Gemini {
+    /// Validates this question for `wire`.
+    pub fn validate(&self, id: &str, wire: Wire) -> Result<(), DecideError> {
+        match self {
+            Self::Choice(q) => q.validate(id),
+            Self::Noul(q) => {
+                if wire != Wire::Gemini {
+                    return Err(DecideError::InvalidQuestion {
+                        id: id.to_string(),
+                        why: format!("noul questions are only supported on Gemini, not {}", wire.label()),
+                    });
+                }
+                q.validate(id)
+            }
+            Self::Score(q) => {
+                if wire != Wire::Gemini {
+                    return Err(DecideError::InvalidQuestion {
+                        id: id.to_string(),
+                        why: format!("score questions are only supported on Gemini, not {}", wire.label()),
+                    });
+                }
+                q.validate(id)
+            }
+        }
+    }
+
+    /// Serializes this question in Gemini/OpenRouter's map-entry JSON shape.
+    fn to_map_json(&self) -> serde_json::Value {
+        match self {
+            Self::Choice(q) => serde_json::json!({
+                "type": "choice",
+                "instructions": q.instructions,
+                "criteria": q.options,
+            }),
+            Self::Noul(q) => q.to_gemini_json(),
+            Self::Score(q) => q.to_gemini_json(),
+        }
+    }
+}
+
+/// Shared input payload for a [`DecisionRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Text(String),
+    Json(serde_json::Value),
+    /// Multimodal content blocks (supported on [`Wire::Gemini`] only).
+    Blocks(Vec<ContentBlock>),
+}
+
+impl From<String> for Input {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for Input {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+impl From<serde_json::Value> for Input {
+    fn from(v: serde_json::Value) -> Self {
+        match v {
+            serde_json::Value::String(s) => Self::Text(s),
+            other => Self::Json(other),
+        }
+    }
+}
+
+impl From<Vec<ContentBlock>> for Input {
+    fn from(blocks: Vec<ContentBlock>) -> Self {
+        Self::Blocks(blocks)
+    }
+}
+
+impl Input {
+    fn validate(&self, wire: Wire) -> Result<(), DecideError> {
+        let Self::Blocks(blocks) = self else { return Ok(()) };
+        if wire != Wire::Gemini {
             return Err(DecideError::InvalidQuestion {
                 id: "input".into(),
-                why: format!("multimodal input blocks are only supported on Gemini, not {}", self.wire.label()),
+                why: format!("multimodal input blocks are only supported on Gemini, not {}", wire.label()),
             });
         }
         if blocks.is_empty() {
@@ -644,65 +726,141 @@ impl DecisionRequest {
                 | ContentBlock::Document { source } => source.validate(&id)?,
             }
         }
-        self.input_blocks = Some(blocks);
-        Ok(self)
+        Ok(())
     }
 
-    /// The JSON body for this request's wire. Gemini and OpenAI read their
-    /// context as text (unless Gemini has multimodal `input_blocks`), so a JSON
-    /// `state` goes as its pretty-printed text and a string `state` as itself.
-    /// OpenAI's `questions` is an array of `{type, name, instructions, choices}`.
+    fn as_text(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Json(v) => serde_json::to_string_pretty(v).expect("a JSON value serializes"),
+            Self::Blocks(_) => unreachable!("Input::Blocks is validated as Gemini-only"),
+        }
+    }
+}
+
+/// One typed answer, checked against its [`Question`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Choice(ChoiceAnswer),
+    Noul(NoulAnswer),
+    Score(ScoreAnswer),
+}
+
+impl Answer {
+    pub fn as_choice(&self) -> Option<&ChoiceAnswer> {
+        match self {
+            Self::Choice(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_noul(&self) -> Option<&NoulAnswer> {
+        match self {
+            Self::Noul(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_score(&self) -> Option<&ScoreAnswer> {
+        match self {
+            Self::Score(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn confidence(&self) -> Option<f64> {
+        match self {
+            Self::Choice(a) => a.confidence,
+            Self::Noul(a) => a.confidence,
+            Self::Score(a) => a.confidence,
+        }
+    }
+}
+
+/// A checked request: one model, the input, and the typed questions, on one wire.
+#[derive(Debug, Clone)]
+pub struct DecisionRequest {
+    wire: Wire,
+    model: String,
+    input: Input,
+    questions: BTreeMap<String, Question>,
+}
+
+impl DecisionRequest {
+    /// Builds a request, refusing an empty question map, invalid input, or any
+    /// question unsupported on `wire`.
+    pub fn new(
+        wire: Wire,
+        model: impl Into<String>,
+        input: impl Into<Input>,
+        questions: BTreeMap<String, Question>,
+    ) -> Result<Self, DecideError> {
+        let input = input.into();
+        input.validate(wire)?;
+        if questions.is_empty() {
+            return Err(DecideError::NoQuestions);
+        }
+        for (id, q) in &questions {
+            q.validate(id, wire)?;
+        }
+        Ok(Self { wire, model: model.into(), input, questions })
+    }
+
+    /// The JSON body for this request's wire.
     pub fn body(&self) -> serde_json::Value {
-        let input_text = || match &self.state {
-            serde_json::Value::String(s) => s.clone(),
-            other => serde_json::to_string_pretty(other).expect("a JSON value serializes"),
-        };
         if self.wire == Wire::OpenAi {
             let questions: Vec<serde_json::Value> = self
                 .questions
                 .iter()
-                .map(|(id, q)| {
-                    let choices: Vec<serde_json::Value> = q
-                        .options
-                        .iter()
-                        .map(|(label, meaning)| serde_json::json!({"value": label, "description": meaning}))
-                        .collect();
-                    serde_json::json!({
-                        "type": "choice",
-                        "name": id,
-                        "instructions": q.instructions,
-                        "choices": choices,
-                    })
+                .map(|(id, q)| match q {
+                    Question::Choice(q) => {
+                        let choices: Vec<serde_json::Value> = q
+                            .options
+                            .iter()
+                            .map(|(label, meaning)| serde_json::json!({"value": label, "description": meaning}))
+                            .collect();
+                        serde_json::json!({
+                            "type": "choice",
+                            "name": id,
+                            "instructions": q.instructions,
+                            "choices": choices,
+                        })
+                    }
+                    Question::Noul(_) | Question::Score(_) => {
+                        unreachable!("non-choice questions are refused on OpenAI in DecisionRequest::new")
+                    }
                 })
                 .collect();
             return serde_json::json!({
                 "model": self.model,
-                "input": input_text(),
+                "input": self.input.as_text(),
                 "questions": questions,
             });
         }
         let questions: serde_json::Map<String, serde_json::Value> = self
             .questions
             .iter()
-            .map(|(id, q)| {
-                let question = serde_json::json!({
-                    "type": "choice",
-                    "instructions": q.instructions,
-                    "criteria": q.options,
-                });
-                (id.clone(), question)
-            })
+            .map(|(id, q)| (id.clone(), q.to_map_json()))
             .collect();
         match self.wire {
-            Wire::OpenRouter => serde_json::json!({
-                "model": self.model,
-                "state": self.state,
-                "questions": questions,
-            }),
+            Wire::OpenRouter => {
+                let state = match &self.input {
+                    Input::Text(s) => serde_json::Value::String(s.clone()),
+                    Input::Json(v) => v.clone(),
+                    Input::Blocks(_) => unreachable!("Input::Blocks is refused on OpenRouter"),
+                };
+                serde_json::json!({
+                    "model": self.model,
+                    "state": state,
+                    "questions": questions,
+                })
+            }
             Wire::Gemini => {
-                let input = match &self.input_blocks {
-                    Some(blocks) => serde_json::Value::Array(blocks.iter().map(ContentBlock::to_gemini_json).collect()),
-                    None => serde_json::Value::String(input_text()),
+                let input = match &self.input {
+                    Input::Blocks(blocks) => {
+                        serde_json::Value::Array(blocks.iter().map(ContentBlock::to_gemini_json).collect())
+                    }
+                    other => serde_json::Value::String(other.as_text()),
                 };
                 serde_json::json!({
                     "model": self.model,
@@ -858,7 +1016,7 @@ pub struct DecisionResponse {
     /// `typesafe/jev-1.13-20260917`. Gemini names none, so it is the model
     /// asked for.
     pub model: String,
-    pub answers: BTreeMap<String, ChoiceAnswer>,
+    pub answers: BTreeMap<String, Answer>,
     pub usage: DecisionUsage,
     /// The provider's request id, when it reports one.
     pub id: Option<String>,
@@ -906,30 +1064,62 @@ impl DecisionResponse {
         }
         let mut answers = BTreeMap::new();
         for (id, question) in &req.questions {
+            let optional = question.is_optional();
             let Some(value) = raw_answers.get(id) else {
-                if question.optional {
+                if optional {
                     continue;
                 }
                 return Err(mismatch(id, "the reply has no answer for it".into()));
             };
             let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("(none)");
-            if kind != "choice" {
-                if question.optional {
-                    continue;
+            let answer = match question {
+                Question::Choice(q) => {
+                    if kind != "choice" {
+                        if optional {
+                            continue;
+                        }
+                        return Err(mismatch(id, format!("asked for a choice answer, got type {kind}")));
+                    }
+                    let answer = match ChoiceAnswer::read(req.wire, value) {
+                        Ok(a) => a,
+                        Err(_) if optional => continue,
+                        Err(e) => return Err(mismatch(id, format!("the choice answer could not be read: {e}"))),
+                    };
+                    if let Err(e) = answer.check(id, q) {
+                        if optional {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Answer::Choice(answer)
                 }
-                return Err(mismatch(id, format!("asked for a choice answer, got type {kind}")));
-            }
-            let answer = match ChoiceAnswer::read(req.wire, value) {
-                Ok(a) => a,
-                Err(_) if question.optional => continue,
-                Err(e) => return Err(mismatch(id, format!("the choice answer could not be read: {e}"))),
+                Question::Noul(_) => {
+                    if kind != "noul" {
+                        if optional {
+                            continue;
+                        }
+                        return Err(mismatch(id, format!("asked for a noul answer, got type {kind}")));
+                    }
+                    match NoulAnswer::parse_and_check(value, id) {
+                        Ok(a) => Answer::Noul(a),
+                        Err(_) if optional => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Question::Score(q) => {
+                    if kind != "score" {
+                        if optional {
+                            continue;
+                        }
+                        return Err(mismatch(id, format!("asked for a score answer, got type {kind}")));
+                    }
+                    match ScoreAnswer::parse_and_check(value, id, q) {
+                        Ok(a) => Answer::Score(a),
+                        Err(_) if optional => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
             };
-            if let Err(e) = answer.check(id, question) {
-                if question.optional {
-                    continue;
-                }
-                return Err(e);
-            }
             answers.insert(id.clone(), answer);
         }
         Ok(Self {
@@ -1079,7 +1269,7 @@ impl Client {
         self.wire
     }
 
-    /// Asks `questions` about `state` of `model`, and returns the checked
+    /// Asks `questions` about `input` of `model`, and returns the checked
     /// answers. The call, its wait for an endpoint slot included, ends after
     /// `timeout` or the backend's request timeout, whichever is shorter. A
     /// call made for a context names it in the session headers
@@ -1087,12 +1277,12 @@ impl Client {
     pub async fn decide(
         &self,
         model: &str,
-        state: serde_json::Value,
-        questions: BTreeMap<String, Choice>,
+        input: impl Into<Input>,
+        questions: BTreeMap<String, Question>,
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Result<DecisionResponse, DecideError> {
-        self.decide_kept(model, state, questions, timeout, origin).await.result
+        self.decide_kept(model, input, questions, timeout, origin).await.result
     }
 
     /// [`Self::decide`], also returning the reply body as the provider sent
@@ -1100,26 +1290,26 @@ impl Client {
     pub async fn decide_kept(
         &self,
         model: &str,
-        state: serde_json::Value,
-        questions: BTreeMap<String, Choice>,
+        input: impl Into<Input>,
+        questions: BTreeMap<String, Question>,
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Decided {
         let mut raw = None;
-        let result = self.decide_into(model, state, questions, timeout, origin, &mut raw).await;
+        let result = self.decide_into(model, input, questions, timeout, origin, &mut raw).await;
         Decided { raw, result }
     }
 
     async fn decide_into(
         &self,
         model: &str,
-        state: serde_json::Value,
-        questions: BTreeMap<String, Choice>,
+        input: impl Into<Input>,
+        questions: BTreeMap<String, Question>,
         timeout: Duration,
         origin: Option<Origin>,
         raw: &mut Option<String>,
     ) -> Result<DecisionResponse, DecideError> {
-        let req = DecisionRequest::new(self.wire, model, state, questions)?;
+        let req = DecisionRequest::new(self.wire, model, input, questions)?;
         let timeout = timeout.min(self.request_timeout);
         let timed_out = || DecideError::Timeout(format!("backend '{}' gave no answer within {timeout:?}", self.name));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1168,18 +1358,20 @@ impl Client {
     pub async fn choose(
         &self,
         model: &str,
-        state: serde_json::Value,
+        input: impl Into<Input>,
         id: &str,
         question: &Choice,
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Result<ChoiceAnswer, DecideError> {
-        let mut response =
-            self.decide(model, state, BTreeMap::from([(id.to_string(), question.clone())]), timeout, origin).await?;
-        response
-            .answers
-            .remove(id)
-            .ok_or_else(|| DecideError::Mismatch { id: id.to_string(), why: "the reply has no answer for it".into() })
+        let mut response = self
+            .decide(model, input, BTreeMap::from([(id.to_string(), Question::Choice(question.clone()))]), timeout, origin)
+            .await?;
+        match response.answers.remove(id) {
+            Some(Answer::Choice(answer)) => Ok(answer),
+            Some(_) => Err(DecideError::Mismatch { id: id.to_string(), why: "expected a choice answer".into() }),
+            None => Err(DecideError::Mismatch { id: id.to_string(), why: "the reply has no answer for it".into() }),
+        }
     }
 }
 
@@ -1193,8 +1385,8 @@ mod tests {
         Choice::new("which", [("safe", "s"), ("risky", "r"), ("other", "o")])
     }
 
-    fn one(id: &str, q: Choice) -> BTreeMap<String, Choice> {
-        BTreeMap::from([(id.to_string(), q)])
+    fn one(id: &str, q: Choice) -> BTreeMap<String, Question> {
+        BTreeMap::from([(id.to_string(), Question::Choice(q))])
     }
 
     #[test]
@@ -1289,24 +1481,24 @@ mod tests {
     #[test]
     fn a_choice_with_a_repeated_label_is_refused() {
         let twice = Choice::new("which", [("a", "x"), ("b", "y"), ("a", "z")]);
-        let err = DecisionRequest::new(Wire::OpenRouter, "m", "s".into(), one("q", twice)).unwrap_err();
+        let err = DecisionRequest::new(Wire::OpenRouter, "m", "s", one("q", twice)).unwrap_err();
         assert!(matches!(&err, DecideError::InvalidQuestion { .. }) && err.to_string().contains("\"a\""), "{err}");
     }
 
     #[test]
     fn a_choice_needs_two_to_255_options_before_any_request() {
         let only = Choice::new("which", [("only", "x")]);
-        let err = DecisionRequest::new(Wire::OpenRouter, "m", "s".into(), one("q", only)).unwrap_err();
+        let err = DecisionRequest::new(Wire::OpenRouter, "m", "s", one("q", only)).unwrap_err();
         assert!(matches!(&err, DecideError::InvalidQuestion { id, .. } if id == "q"), "{err}");
         assert!(err.to_string().contains("2 to 255"), "{err}");
         let many = Choice::new("which", (0..256).map(|i| (i.to_string(), "x")));
-        assert!(DecisionRequest::new(Wire::OpenRouter, "m", "s".into(), one("q", many)).is_err());
+        assert!(DecisionRequest::new(Wire::OpenRouter, "m", "s", one("q", many)).is_err());
         let blank_label = Choice::new("which", [(" ", "x"), ("b", "y")]);
-        assert!(DecisionRequest::new(Wire::OpenRouter, "m", "s".into(), one("q", blank_label)).is_err());
+        assert!(DecisionRequest::new(Wire::OpenRouter, "m", "s", one("q", blank_label)).is_err());
         let no_instructions = Choice::new("  ", [("a", "x"), ("b", "y")]);
-        assert!(DecisionRequest::new(Wire::Gemini, "m", "s".into(), one("q", no_instructions)).is_err());
+        assert!(DecisionRequest::new(Wire::Gemini, "m", "s", one("q", no_instructions)).is_err());
         assert_eq!(
-            DecisionRequest::new(Wire::Gemini, "m", "s".into(), BTreeMap::new()).unwrap_err(),
+            DecisionRequest::new(Wire::Gemini, "m", "s", BTreeMap::new()).unwrap_err(),
             DecideError::NoQuestions
         );
     }
@@ -1341,7 +1533,7 @@ mod tests {
                                     "criteria": {"a": "first", "b": "second"}}}
             })
         );
-        let text_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", "plain text".into(), one("v", q)).unwrap();
+        let text_state = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", "plain text", one("v", q)).unwrap();
         assert_eq!(text_state.body()["input"], "plain text");
     }
 
@@ -1365,10 +1557,7 @@ mod tests {
                 source: MediaSource::Inline { data: "JVBERi0=".into(), mime_type: "application/pdf".into() },
             },
         ];
-        let req = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", json!(null), one("v", q.clone()))
-            .unwrap()
-            .with_input_blocks(blocks.clone())
-            .unwrap();
+        let req = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", blocks.clone(), one("v", q.clone())).unwrap();
         assert_eq!(
             req.body()["input"],
             json!([
@@ -1380,14 +1569,10 @@ mod tests {
             ])
         );
 
-        let empty = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", json!(null), one("v", q.clone()))
-            .unwrap()
-            .with_input_blocks(vec![]);
+        let empty = DecisionRequest::new(Wire::Gemini, "gemini-decision-2", Vec::<ContentBlock>::new(), one("v", q.clone()));
         assert!(matches!(empty, Err(DecideError::InvalidQuestion { .. })));
 
-        let wrong_wire = DecisionRequest::new(Wire::OpenRouter, "typesafe/jev-1.13", json!({}), one("v", q))
-            .unwrap()
-            .with_input_blocks(blocks);
+        let wrong_wire = DecisionRequest::new(Wire::OpenRouter, "typesafe/jev-1.13", blocks, one("v", q));
         assert!(matches!(wrong_wire, Err(DecideError::InvalidQuestion { .. })));
     }
 
@@ -1492,7 +1677,7 @@ mod tests {
       "usage":{"total_tokens":295,"total_input_tokens":295,"input_tokens_by_modality":[{"modality":"text","tokens":295}],"total_output_tokens":0}}"#;
 
     fn request(wire: Wire) -> DecisionRequest {
-        DecisionRequest::new(wire, "asked-model", "x".into(), one("verdict", verdict())).unwrap()
+        DecisionRequest::new(wire, "asked-model", "x", one("verdict", verdict())).unwrap()
     }
 
     #[test]
@@ -1501,13 +1686,13 @@ mod tests {
         assert_eq!(r.model, "typesafe/jev-1.13-20260917");
         assert_eq!(r.usage, DecisionUsage { input_tokens: 399, output_tokens: 72, cost: Some(0.000016758) });
         assert_eq!(r.id.as_deref(), Some("gen-dec-1"));
-        assert_eq!(r.answers["verdict"].p("risky"), Some(1.0));
+        assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
 
         let g = DecisionResponse::parse(GEMINI_REPLY, &request(Wire::Gemini)).unwrap();
         assert_eq!(g.model, "asked-model", "Gemini names no model, so it is the one asked for");
         assert_eq!(g.usage, DecisionUsage { input_tokens: 295, output_tokens: 0, cost: None });
-        assert_eq!(g.answers["verdict"].confidence, Some(0.89));
-        assert_eq!(g.answers["verdict"].p("safe"), Some(0.06));
+        assert_eq!(g.answers["verdict"].confidence(), Some(0.89));
+        assert_eq!(g.answers["verdict"].as_choice().unwrap().p("safe"), Some(0.06));
     }
 
     /// Each way a reply can fail to match its question, and the text that
@@ -1708,11 +1893,11 @@ mod tests {
         let mut questions = BTreeMap::new();
         questions.insert(
             "verdict".to_string(),
-            Choice::new("ok?", [("allow", "yes"), ("ask", "human"), ("report", "stop")]),
+            Question::Choice(Choice::new("ok?", [("allow", "yes"), ("ask", "human"), ("report", "stop")])),
         );
         questions.insert(
             "vibe".to_string(),
-            Choice::new("weather?", [("flow", "cruising"), ("probe", "digging")]).optional(),
+            Question::Choice(Choice::new("weather?", [("flow", "cruising"), ("probe", "digging")]).optional()),
         );
         let req = DecisionRequest::new(Wire::OpenRouter, "jev", json!("state"), questions).unwrap();
 
@@ -1721,14 +1906,14 @@ mod tests {
             "vibe":{"type":"choice","choice":"flow","probabilities":{"flow":0.7,"probe":0.3}}
         }}"#;
         let parsed = DecisionResponse::parse(both, &req).unwrap();
-        assert_eq!(parsed.answers["verdict"].choice, "allow");
-        assert_eq!(parsed.answers["vibe"].choice, "flow");
+        assert_eq!(parsed.answers["verdict"].as_choice().unwrap().choice, "allow");
+        assert_eq!(parsed.answers["vibe"].as_choice().unwrap().choice, "flow");
 
         let missing_vibe = r#"{"model":"jev-1","answers":{
             "verdict":{"type":"choice","choice":"allow","probabilities":{"allow":0.95,"ask":0.04,"report":0.01}}
         }}"#;
         let parsed = DecisionResponse::parse(missing_vibe, &req).unwrap();
-        assert_eq!(parsed.answers["verdict"].choice, "allow");
+        assert_eq!(parsed.answers["verdict"].as_choice().unwrap().choice, "allow");
         assert!(!parsed.answers.contains_key("vibe"));
 
         let bad_vibe = r#"{"model":"jev-1","answers":{
@@ -1736,7 +1921,7 @@ mod tests {
             "vibe":{"type":"choice","choice":"bogus","probabilities":{"bogus":1.0}}
         }}"#;
         let parsed = DecisionResponse::parse(bad_vibe, &req).unwrap();
-        assert_eq!(parsed.answers["verdict"].choice, "allow");
+        assert_eq!(parsed.answers["verdict"].as_choice().unwrap().choice, "allow");
         assert!(!parsed.answers.contains_key("vibe"));
     }
 
@@ -1815,7 +2000,7 @@ mod tests {
                                            {"value": "b", "description": "second"}]}]
             })
         );
-        let text = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "I was charged twice for my order.".into(), one("department", q)).unwrap();
+        let text = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "I was charged twice for my order.", one("department", q)).unwrap();
         assert_eq!(text.body()["input"], "I was charged twice for my order.");
         assert!(text.body().get("state").is_none());
     }
@@ -1826,10 +2011,10 @@ mod tests {
         assert_eq!(r.model, "gpt-6-luna");
         assert_eq!(r.usage, DecisionUsage { input_tokens: 145, output_tokens: 0, cost: None });
         assert_eq!(r.id, None);
-        assert_eq!(r.answers["verdict"].choice, "risky");
-        assert_eq!(r.answers["verdict"].p("risky"), Some(1.0));
-        assert_eq!(r.answers["verdict"].p("safe"), Some(0.0));
-        assert_eq!(r.answers["verdict"].confidence, Some(1.0));
+        assert_eq!(r.answers["verdict"].as_choice().unwrap().choice, "risky");
+        assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
+        assert_eq!(r.answers["verdict"].as_choice().unwrap().p("safe"), Some(0.0));
+        assert_eq!(r.answers["verdict"].confidence(), Some(1.0));
     }
 
     /// Each way an OpenAI reply can fail to match its question.
@@ -1922,8 +2107,8 @@ mod tests {
     #[test]
     fn openai_optional_questions_do_not_fail_required_answers() {
         let mut questions = BTreeMap::new();
-        questions.insert("verdict".to_string(), Choice::new("ok?", [("allow", "yes"), ("ask", "human"), ("report", "stop")]));
-        questions.insert("vibe".to_string(), Choice::new("weather?", [("flow", "cruising"), ("probe", "digging")]).optional());
+        questions.insert("verdict".to_string(), Question::Choice(Choice::new("ok?", [("allow", "yes"), ("ask", "human"), ("report", "stop")])));
+        questions.insert("vibe".to_string(), Question::Choice(Choice::new("weather?", [("flow", "cruising"), ("probe", "digging")]).optional()));
         let req = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", json!("state"), questions).unwrap();
         let verdict = r#"{"type":"choice","name":"verdict","choice":"allow","probabilities":[
             {"value":"allow","probability":0.95},{"value":"ask","probability":0.04},{"value":"report","probability":0.01}]}"#;
@@ -1931,10 +2116,10 @@ mod tests {
 
         let good = reply(r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":[
             {"value":"flow","probability":0.7},{"value":"probe","probability":0.3}]}"#);
-        assert_eq!(DecisionResponse::parse(&good, &req).unwrap().answers["vibe"].choice, "flow");
+        assert_eq!(DecisionResponse::parse(&good, &req).unwrap().answers["vibe"].as_choice().unwrap().choice, "flow");
 
         let missing = DecisionResponse::parse(&reply(""), &req).unwrap();
-        assert_eq!(missing.answers["verdict"].choice, "allow");
+        assert_eq!(missing.answers["verdict"].as_choice().unwrap().choice, "allow");
         assert!(!missing.answers.contains_key("vibe"));
 
         for bad in [
@@ -1947,7 +2132,7 @@ mod tests {
             r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":{"flow":0.7,"probe":0.3}}"#,
         ] {
             let parsed = DecisionResponse::parse(&reply(bad), &req).unwrap();
-            assert_eq!(parsed.answers["verdict"].choice, "allow");
+            assert_eq!(parsed.answers["verdict"].as_choice().unwrap().choice, "allow");
             assert!(!parsed.answers.contains_key("vibe"), "{bad}");
         }
 

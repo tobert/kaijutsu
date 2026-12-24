@@ -181,15 +181,26 @@ pub(crate) async fn judge(
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),
     };
-    let mut questions = std::collections::BTreeMap::from([(QUESTION.to_string(), question(&evidence.policy))]);
+    let mut questions = std::collections::BTreeMap::from([(
+        QUESTION.to_string(),
+        crate::llm::decisions::Question::Choice(question(&evidence.policy)),
+    )]);
     if config.vibe
         && let Some(vibe_q) = load_vibe_question(kernel).await
     {
-        questions.insert(VIBE_QUESTION.to_string(), vibe_q);
+        questions.insert(VIBE_QUESTION.to_string(), crate::llm::decisions::Question::Choice(vibe_q));
     }
     // The kept system text is every question sent, so the digest covers them all.
     let instructions = serde_json::Value::Object(
-        questions.iter().map(|(id, q)| (id.clone(), serde_json::json!([q.instructions, q.options]))).collect(),
+        questions
+            .iter()
+            .map(|(id, q)| {
+                let crate::llm::decisions::Question::Choice(q) = q else {
+                    unreachable!("decisions_judge sends only choice questions");
+                };
+                (id.clone(), serde_json::json!([q.instructions, q.options]))
+            })
+            .collect(),
     )
     .to_string();
     judged.policy_digest = super::gate::text_digest(&instructions);
@@ -242,7 +253,7 @@ pub(crate) async fn judge(
     ) {
         tracing::error!(target: "kaijutsu::council", error = %e, "the decisions judge's spend could not be recorded");
     }
-    let Some(answer) = response.answers.get(QUESTION) else {
+    let Some(answer) = response.answers.get(QUESTION).and_then(crate::llm::decisions::Answer::as_choice) else {
         let cause = format!("{} failed: the reply has no verdict", judged.name());
         return judged.missed(started, cause);
     };
@@ -255,11 +266,15 @@ pub(crate) async fn judge(
     };
     judged.outcome = classify(&answer.choice, p, config.allow_at);
     judged.answer = Some(Answer::Choice { p, allow_at: config.allow_at });
-    judged.vibe = response.answers.get(VIBE_QUESTION).and_then(|vibe_ans| {
-        kaijutsu_types::vibe::format_vibe_glyphs(
-            vibe_ans.probabilities.iter().map(|(k, v)| (k.as_str(), *v)),
-        )
-    });
+    judged.vibe = response
+        .answers
+        .get(VIBE_QUESTION)
+        .and_then(crate::llm::decisions::Answer::as_choice)
+        .and_then(|vibe_ans| {
+            kaijutsu_types::vibe::format_vibe_glyphs(
+                vibe_ans.probabilities.iter().map(|(k, v)| (k.as_str(), *v)),
+            )
+        });
     judged.elapsed = started.elapsed();
     judged
 }

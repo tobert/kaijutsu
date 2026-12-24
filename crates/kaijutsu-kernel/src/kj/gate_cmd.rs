@@ -647,7 +647,7 @@ impl KjDispatcher {
                 let q = crate::council::decisions_judge::question(&policy_text);
                 let questions = std::collections::BTreeMap::from([(
                     crate::council::decisions_judge::QUESTION.to_string(),
-                    q,
+                    q.into(),
                 )]);
                 match client
                     .decide(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline, origin)
@@ -663,7 +663,7 @@ impl KjDispatcher {
                             Some(resp.usage.output_tokens),
                             &None,
                         );
-                        match resp.answers.get(crate::council::decisions_judge::QUESTION) {
+                        match resp.answers.get(crate::council::decisions_judge::QUESTION).and_then(crate::llm::decisions::Answer::as_choice) {
                         Some(ans) => match crate::council::decisions_judge::Probabilities::of(ans) {
                             Ok(p) => {
                                 let allow = ans.choice == "allow"
