@@ -1746,6 +1746,40 @@ fn rotate_runs_the_predecessor_s_archive_lifecycle() {
     crate::on_rc_thread(rotate_runs_the_predecessor_s_archive_lifecycle_body);
 }
 
+/// Rotating a refused context sweeps its pending refusal ask to `abandoned`
+/// and announces the change on `ledger_flows`, so live ledger subscribers
+/// drop the ask immediately instead of leaving it stuck on screen.
+#[test]
+fn rotate_sweeps_pending_refusal_ask_and_announces_ledger_change() {
+    crate::on_rc_thread(rotate_sweeps_pending_refusal_ask_and_announces_ledger_change_body);
+}
+
+async fn rotate_sweeps_pending_refusal_ask_and_announces_ledger_change_body() {
+    let f = rotation_fixture().await;
+    let turn = kaijutsu_types::TurnId::new();
+    {
+        let db = f.d.kernel_db().lock();
+        db.begin_turn(&crate::TurnStart {
+            turn_id: turn, context_id: f.seat, performer: f.banto,
+            role: "model".into(), provider: "mock".into(), model: "mock-model".into(), started_at: 1_000,
+        }).unwrap();
+        db.finish_turn(turn, 2_000, "refused").unwrap();
+    }
+    let ask_id = f.d.kernel().open_refusal_ask(f.seat, turn).unwrap().expect("a refusal opens an ask");
+    let mut changed = f.d.kernel().ledger_flows().subscribe("ledger.changed");
+    while changed.try_recv().is_some() {}
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+
+    let row = f.d.kernel_db().lock().get_approval(&ask_id).unwrap().unwrap();
+    assert_eq!(row.status, crate::ApprovalStatus::Abandoned, "rotation sweeps the predecessor's refusal ask");
+    tokio::time::timeout(std::time::Duration::from_secs(2), changed.recv())
+        .await
+        .expect("ledger watchers must hear that rotation swept the refusal ask")
+        .unwrap();
+}
+
 /// A successor of a converted character is realized from its file with the
 /// predecessor's revocations; the create scripts that run after cannot
 /// restore what was taken, so rotating never launders a restriction.

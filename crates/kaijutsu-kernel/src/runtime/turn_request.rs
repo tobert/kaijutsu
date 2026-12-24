@@ -129,6 +129,10 @@ impl Kernel {
             let _db = self.kernel_db().lock();
             if idle_only {
                 match self.turns().begin_if_idle(request.context_id) {
+                    // Check after taking the idle slot: the predecessor may
+                    // unregister between a prior check and begin_if_idle.
+                    Some(_) if request.continuation_epoch.is_some() && self.turns().rotation_settling(request.context_id) =>
+                        return Ok(TurnAdmission::AlreadyActive),
                     Some(lease) => lease,
                     None => return Ok(TurnAdmission::AlreadyActive),
                 }

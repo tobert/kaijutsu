@@ -1321,6 +1321,9 @@ impl KjDispatcher {
         // The in-memory drift router must agree with the rows, as after a
         // retirement.
         self.archived_in_router(demotion.archived.iter().chain(demotion.shadows.iter()).copied());
+        if demotion.swept_asks > 0 {
+            crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
+        }
         let mut msg = format!("{name} is no longer a root");
         if !archived.is_empty() {
             msg.push_str(&format!("; archived {}", archived.join(", ")));
@@ -1393,6 +1396,9 @@ impl KjDispatcher {
         // session could still write a drift op into a context whose
         // character no longer plays it (mirrors `kj context archive`).
         self.archived_in_router(retirement.archived.iter().chain(retirement.shadows.iter()).copied());
+        if retirement.swept_asks > 0 {
+            crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
+        }
 
         KjResult::ok(format!("retired {name}: {} context(s) archived", retirement.archived.len()))
     }

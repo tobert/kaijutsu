@@ -2,19 +2,20 @@
 //!
 //! PreCall asks authorize execution; PostCall/OnError asks bind the captured result
 //! and phase without executable authority. Arguments are rendered whole so statement
-//! digests do not collide across distinct payloads. Shell-shaped calls (`shell`,
-//! `shell_readonly`) are planned to carry `exec_source` and variable bindings.
+//! digests do not collide across distinct payloads. Calls to the kernel's own shells
+//! are planned to carry `exec_source` and variable bindings.
 
 use approval_ledger::types::{Origin, VarBinding};
 
 use super::gate::{GateSpec, GatedStatement};
+use crate::mcp::servers::shell::KernelShell;
 use crate::mcp::types::KernelCallParams;
 
-/// Planned command text and statements for shell-shaped tools, or `None`.
+/// Planned command text and statements for a call to one of the kernel's own
+/// shells, or `None`. The approval worker runs a stored source in those shells,
+/// so another server's call must not store one: its caller retries it instead.
 fn shell_source(params: &KernelCallParams) -> Option<(String, Vec<kaish_kernel::PlannedStatement>)> {
-    if !matches!(params.tool.as_str(), "shell" | "shell_readonly") {
-        return None;
-    }
+    KernelShell::named(params.instance.as_str(), &params.tool)?;
     let command = params.arguments.get("command")?.as_str()?;
     let planned = kaish_kernel::plan_program(command).ok()?;
     Some((command.trim().to_string(), planned))
@@ -173,6 +174,33 @@ mod tests {
         assert_eq!(spec.exec_source, None);
         assert!(spec.planned.is_empty());
         assert!(spec.statements[0].vars.is_empty());
+    }
+
+    /// The approval worker runs a stored source in the kernel's own shell, so
+    /// only a call to one of those shells stores one: the instance and the tool
+    /// must name the same shell.
+    #[test]
+    fn only_the_kernels_own_shells_store_a_source() {
+        let mut wrong = Vec::new();
+        for (instance, tool, stores) in [
+            ("builtin.shell", "shell", true),
+            ("builtin.shell_readonly", "shell_readonly", true),
+            ("builtin.shell", "shell_readonly", false),
+            ("builtin.shell_readonly", "shell", false),
+            ("svc", "shell", false),
+            ("svc", "shell_readonly", false),
+        ] {
+            let params = KernelCallParams {
+                instance: InstanceId::new(instance),
+                ..call(tool, serde_json::json!({ "command": "cat", "stdin": "input" }))
+            };
+            let spec = build_hook_gate_spec("h", "d".into(), &params);
+            assert!(spec.statements[0].rendered.contains("cat"), "the reviewer still reads the call");
+            if (spec.exec_source.is_some(), spec.exec_stdin.is_some()) != (stores, stores) {
+                wrong.push(format!("{instance}.{tool} stored {:?}", spec.exec_source));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

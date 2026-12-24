@@ -23,6 +23,54 @@ The `…` stands for an operation ID, an ask ID, or both, when available.
 Use `kj wait --operation '<id>'` for the result. `kj wait --ask '<id>'`
 reports the approval decision, not the command outcome.
 
+## End a turn with `kj yield`
+
+`kj yield` ends the model's turn. Send it as the only tool call of a reply,
+as one foreground `shell` command with literal arguments. Add no pipe,
+redirect, stdin, second command, or flag before `yield`. `--done`, `--blocked`,
+`--gave-up`, and `--refused` also need `builtin.turn:done`; `--inert` does not.
+
+The gate policy must allow the call. If uncovered commands require approval,
+the operator can allow just this command in an applicable section of
+`/config/kernel/gate.toml`:
+
+```toml
+[global]
+allow = ["kj yield"]
+```
+
+A section with `uncovered = "allow"` also covers it. A `deny` entry for the key
+wins over both in the same section. The shipped policy does not list the key,
+and the key covers no other command.
+
+A yield never waits for approval. If the policy or a hook would ask about it,
+the call is rejected, no ask is opened, and the turn continues. Correct the
+call, or continue the work and finish the turn as usual.
+
+## When a hook asks about a command
+
+The kernel checks a `shell` or `shell_readonly` call before a hook opens an
+ask. If the arguments are invalid or the command does not parse, the call is
+refused, no ask is opened, and nothing runs. Correct the command and call
+again.
+
+An approved command runs once, in the shell the ask names. Only an ask that
+names the kernel's own shell, by instance and tool, runs there. An approved
+call to another server's tool, even one named `shell`, waits for the caller to
+make the same call again. If a stored ask holds a command but does not name
+one of the kernel's own shells, approving it runs nothing and spends the
+approval.
+
+## Request a wake for background work
+
+`wake_on_completion: true` requires `run_in_background: true`. The notice
+identifies the operation and its status. Read the receipt with
+`kj wait --operation '<id>'` for output or the reason for a refusal. A wake
+request does not extend the continuation window or guarantee another turn.
+If a hook requires approval and the caller cannot publish a receipt to keep
+this setting, the kernel refuses the call without opening an ask. A context
+bound to a remote workspace accepts only `command`.
+
 ## Read the remaining lines
 
 - `[data]` gives structured data as JSON. The tool omits it if stdout already

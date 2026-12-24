@@ -151,7 +151,7 @@ enum BackendCommand {
     Decide {
         /// Backend name (kind decisions)
         name: String,
-        /// The model, such as typesafe/jev-1.13 (OpenRouter), gemini-decision-1
+        /// The model, such as typesafe/jev-1.13 (OpenRouter), gemini-decision-2
         /// (Gemini), or gpt-6-luna (OpenAI)
         model: String,
         /// The state the question is about, sent as text

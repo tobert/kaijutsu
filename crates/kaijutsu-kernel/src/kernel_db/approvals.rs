@@ -266,6 +266,14 @@ impl KernelDb {
         ).optional().map_err(Into::into)
     }
 
+    /// A completion can extend the running turn before it has yielded. It
+    /// still needs that turn's current, unexpired inference window.
+    pub(crate) fn live_completion_allowed(
+        &self, context: ContextId, epoch: i64, now: i64, window_ms: i64,
+    ) -> KernelDbResult<bool> {
+        self.continuation_allowed(context, epoch, now, window_ms, false)
+    }
+
     /// Whether a settled operation may automatically request another turn.
     /// The epoch must have yielded, but the deadline is its last provider
     /// inference request rather than the yield itself. An interrupted epoch
@@ -278,14 +286,21 @@ impl KernelDb {
         now: i64,
         window_ms: i64,
     ) -> KernelDbResult<bool> {
+        self.continuation_allowed(context_id, epoch, now, window_ms, true)
+    }
+
+    fn continuation_allowed(
+        &self, context_id: ContextId, epoch: i64, now: i64, window_ms: i64, require_yield: bool,
+    ) -> KernelDbResult<bool> {
         type ResumeRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
         let row: Option<ResumeRow> = self.conn.query_row(
             "SELECT epoch, last_request_at, yielded_at, signed_off_at, interrupted_at FROM context_continuations WHERE context_id = ?1",
             params![blob_param(context_id.as_bytes())],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional()?;
-        let Some((current, Some(last_request_at), Some(_), None, None)) = row else { return Ok(false) };
-        Ok(current == epoch && now.saturating_sub(last_request_at) <= window_ms)
+        let Some((current, Some(last_request_at), yielded, None, None)) = row else { return Ok(false) };
+        Ok(current == epoch && (!require_yield || yielded.is_some())
+            && now.checked_sub(last_request_at).is_some_and(|age| (0..=window_ms).contains(&age)))
     }
 
     /// Claim one automatic resume from an eligible yielded continuation.
@@ -571,3 +586,39 @@ impl KernelDb {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod continuation_clock_tests {
+    use super::*;
+
+    fn stamped() -> (KernelDb, ContextId, i64) {
+        let db = KernelDb::temporary().unwrap();
+        let workspace = setup_test_db(&db);
+        let row = make_context_row(Some("clock"));
+        insert_context_with_doc(&db, &row, workspace);
+        let context = row.context_id;
+        let epoch = db.begin_continuation(context, 1_000).unwrap().epoch;
+        assert!(db.record_continuation_request(context, epoch, 1_500).unwrap());
+        (db, context, epoch)
+    }
+
+    #[test]
+    fn live_completion_rejects_clock_rollback_and_includes_both_window_edges() {
+        let (db, context, epoch) = stamped();
+        for (now, allowed) in [(1_500, true), (2_100, true), (2_101, false), (1_499, false)] {
+            assert_eq!(db.live_completion_allowed(context, epoch, now, 600).unwrap(), allowed, "now={now}");
+        }
+    }
+
+    #[test]
+    fn automatic_resume_rejects_clock_rollback_without_spending_the_yield() {
+        let (db, context, epoch) = stamped();
+        assert!(db.record_continuation_yield(context, epoch, 1_500).unwrap());
+        assert!(!db.claim_automatic_resume(context, epoch, 2_101, 600).unwrap());
+        assert!(db.claim_automatic_resume(context, epoch, 2_100, 600).unwrap());
+        assert!(!db.claim_automatic_resume(context, epoch, 2_100, 600).unwrap());
+        assert!(db.record_continuation_yield(context, epoch, 1_500).unwrap());
+        assert!(!db.claim_automatic_resume(context, epoch, 1_499, 600).unwrap());
+        assert!(db.claim_automatic_resume(context, epoch, 1_500, 600).unwrap());
+    }
+}

@@ -2300,6 +2300,9 @@ impl KjDispatcher {
         // The in-memory drift router must agree with the row, or an active
         // session can write a drift op that resurrects the context.
         self.archived_in_router(std::iter::once(target_id).chain(archived.shadows.iter().copied()));
+        if archived.swept_asks > 0 {
+            crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
+        }
 
         let mut msg = if archived.context {
             format!("archived {target_label}")
@@ -2669,7 +2672,7 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj context demote: {} stays live: {e}", target_id.short()));
         }
 
-        let (outcome, shadows) = {
+        let (outcome, archived) = {
             let db = self.kernel_db().lock();
             // Another demote may have landed after the read above. An
             // unconfirmed step latches again; a confirmed one that decided
@@ -2686,7 +2689,10 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj context demote: {e}")),
             }
         };
-        self.archived_in_router(shadows);
+        self.archived_in_router(archived.shadows);
+        if archived.swept_asks > 0 {
+            crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
+        }
 
         match outcome {
             DemoteOutcome::Unpromoted => KjResult::ok(format!(

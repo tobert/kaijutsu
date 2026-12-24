@@ -22,6 +22,8 @@ pub struct CallContext {
     pub cwd: Option<PathBuf>,
     /// This invocation publishes a transcript pair before approval delivery.
     pub publishes_pair: bool,
+    /// Only a single offered model shell call gets a slot. Never serialized into MCP metadata.
+    pub(crate) yield_intent: Option<std::sync::Arc<parking_lot::Mutex<Option<crate::kj::yield_intent::YieldIntent>>>>,
 }
 
 impl CallContext {
@@ -36,7 +38,7 @@ impl CallContext {
     }
 
     pub fn of(inv: Invocation, kernel_id: KernelId) -> Self {
-        Self { inv, kernel_id, cwd: None, publishes_pair: false }
+        Self { inv, kernel_id, cwd: None, publishes_pair: false, yield_intent: None }
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {

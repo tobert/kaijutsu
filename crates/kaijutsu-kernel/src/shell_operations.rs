@@ -33,6 +33,9 @@ pub struct ShellOperationReceipt {
 pub(crate) struct ShellOperationStart<'a> {
     /// Reserve a model completion notice with this receipt's admission.
     pub notify: bool,
+    /// The issuing model turn's epoch. Approval-backed receipts instead
+    /// inherit the original ask's epoch, even after a delayed decision.
+    pub issuing_epoch: Option<i64>,
     pub context: ContextId,
     /// The requester is recorded on the receipt; the performer authors the command.
     pub principal: PrincipalId,
@@ -71,7 +74,10 @@ impl ShellOperationStart<'_> {
     }
 
     pub(crate) fn record(&self, db: &KernelDb, receipt: &ShellOperationReceipt) -> crate::kernel_db::KernelDbResult<()> {
-        let epoch = db.continuation_epoch(self.context)?;
+        let epoch = match self.ask {
+            Some((request, _)) => db.get_approval(request)?.ok_or_else(|| KernelDbError::NotFound(request.into()))?.continuation_epoch,
+            None => self.issuing_epoch,
+        };
         insert_operation(db, receipt, self.principal, self.actor, self.source, epoch)?;
         if self.notify {
             crate::runtime::completion_notice::reserve(db,
@@ -630,7 +636,7 @@ impl ShellOperationRegistry {
         let source = crate::runtime::completion_notice::Source::Shell(id.into());
         if crate::runtime::completion_notice::read(db, &source).map_err(|e| e.to_string())?.is_some() {
             crate::runtime::completion_notice::prepare(db, &source,
-                &crate::runtime::completion_notice::shell_message(id, &envelope)).map_err(|e| e.to_string())?;
+                &crate::runtime::completion_notice::shell_notice_message(db, id, &envelope)).map_err(|e| e.to_string())?;
         }
         if let Some(tx) = tx { tx.commit().map_err(|e| e.to_string())?; }
         Ok(changed == 1)

@@ -334,3 +334,28 @@ fn naming_the_reviewer_of_a_held_drift_needs_the_user_key() {
         assert_eq!(moved.summary.reviewer.as_ref().map(|p| p.id), Some(rig.lead));
     });
 }
+
+/// Archiving a context that holds an open ask sweeps the ask to `abandoned`
+/// and pushes that transition over `subscribeLedgerEvents` immediately,
+/// without waiting for an unrelated ledger change.
+#[test]
+fn archiving_a_context_pushes_swept_asks_over_ledger_events() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let request_id = rig.raise("echo archive-sweeps").await;
+        let listing = rig.amy_kj.list_asks(&AskFilter::default()).await.unwrap();
+        assert!(listing.asks.iter().any(|a| a.request_id == request_id && a.status == AskStatus::Pending));
+
+        let (callback, mut pushes) = ledger_events_channel(16);
+        rig.amy_kj.subscribe_ledger_events(callback, listing.generation).await.unwrap();
+
+        let parent = kaijutsu_client::choose_parent(None, &rig.amy_kj.list_contexts().await.unwrap()).unwrap();
+        let argv: Vec<String> = ["context", "archive", &rig.work.to_hex(), "--confirm"].map(String::from).to_vec();
+        let archived = rig.amy_kj.execute_kj_quiet(parent.context_id, &argv).await.unwrap();
+        assert_eq!(archived.exit_code, 0, "{archived:?}");
+
+        let push = await_push(&mut pushes, &request_id, AskStatus::Abandoned).await;
+        assert!(push.generation > listing.generation, "archive sweep advances the ledger generation");
+        assert!(rig.amy_kj.list_asks(&AskFilter::default()).await.unwrap().asks.is_empty());
+    });
+}

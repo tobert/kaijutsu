@@ -138,7 +138,84 @@ pub(crate) fn sources(db: &KernelDb, ready: bool, limit: usize) -> KernelDbResul
     }).collect()
 }
 
-pub(crate) fn shell_message(id: &str, envelope: &kaijutsu_types::shell_envelope::ShellEnvelope) -> String {
+/// How the caller requested a background completion wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeOnCompletion {
+    /// Absent: preserve the existing background and approval notices.
+    Omitted,
+    /// Explicit false: suppress a direct background shell notice.
+    False,
+    /// True: keep the wake, but never copy command output into the notice.
+    True,
+}
+
+pub(crate) fn wake_on_completion_from_arguments(arguments: &serde_json::Value) -> WakeOnCompletion {
+    match arguments.get("wake_on_completion") {
+        Some(serde_json::Value::Bool(true)) => WakeOnCompletion::True,
+        Some(serde_json::Value::Bool(false)) => WakeOnCompletion::False,
+        _ => WakeOnCompletion::Omitted,
+    }
+}
+
+fn operation_input(db: &KernelDb, id: &str) -> KernelDbResult<Option<serde_json::Value>> {
+    let conn = db.conn_for_ledger();
+    let key: String = conn.query_row("SELECT command_block_id FROM shell_operations WHERE operation_id=?1",
+        [id], |row| row.get(0))?;
+    let Some(block) = BlockId::from_key(&key) else { return Ok(None); };
+    let input = conn.query_row(
+        "SELECT tool_input FROM block_payloads WHERE document_id=?1 AND principal_id=?2 AND seq=?3",
+        rusqlite::params![block.context_id.as_bytes(), block.principal_id.as_bytes(), block.seq as i64],
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    Ok(input.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()))
+}
+
+pub(crate) fn wake_on_completion(db: &KernelDb, id: &str) -> KernelDbResult<WakeOnCompletion> {
+    // An intact legacy call may omit the flag. A missing or damaged record
+    // cannot authorize copying output into the approval notice.
+    let input = operation_input(db, id)?.ok_or_else(|| invalid("missing shell operation input"))?;
+    if !input["command"].is_string() && !input["code"].is_string() {
+        return Err(invalid("missing shell operation command"));
+    }
+    if input.get("wake_on_completion").is_some_and(|value| !value.is_boolean()) {
+        return Err(invalid("invalid shell operation wake_on_completion"));
+    }
+    Ok(wake_on_completion_from_arguments(&input))
+}
+
+/// Only an intact legacy admission may copy output into the notification.
+/// The receipt keeps the complete envelope independently of this projection.
+fn may_include_output(db: &KernelDb, id: &str) -> KernelDbResult<bool> {
+    let Some(input) = operation_input(db, id)? else { return Ok(false); };
+    Ok(input["command"].is_string() && input.get("wake_on_completion").is_none())
+}
+
+pub(crate) fn metadata_shell_message(id: &str, envelope: &kaijutsu_types::shell_envelope::ShellEnvelope) -> String {
+    format!("Shell operation {id} completed with status {} and exit code {:?}. Read the receipt with kj wait --operation '{id}'.",
+        envelope.status.as_str(), envelope.exit_code)
+}
+
+pub(crate) fn approval_notice_message(
+    request_id: &str, operation_id: &str, envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, metadata_only: bool,
+) -> String {
+    let body = if metadata_only {
+        metadata_shell_message(operation_id, envelope)
+    } else {
+        shell_message(operation_id, envelope)
+    };
+    format!("Approval {request_id}: {body}")
+}
+
+pub(crate) fn shell_notice_message(db: &KernelDb, id: &str, envelope: &kaijutsu_types::shell_envelope::ShellEnvelope) -> String {
+    match may_include_output(db, id) {
+        Ok(true) => return shell_message(id, envelope),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "shell notice input unavailable; omitting output"),
+    }
+    metadata_shell_message(id, envelope)
+}
+
+fn shell_message(id: &str, envelope: &kaijutsu_types::shell_envelope::ShellEnvelope) -> String {
     format!("Shell operation {id} completed with status {} and exit code {:?}. Output block: {}.\n{}",
         envelope.status.as_str(), envelope.exit_code, envelope.block_id.as_deref().unwrap_or("unavailable"), envelope.readable_output())
 }
@@ -157,8 +234,20 @@ pub(crate) fn recover(kernel: &Kernel) -> Result<(), String> {
             Some(operation) => {
                 if operation.completed_at.is_none() { return Err("completion recovery requires a terminal operation".into()); }
                 let envelope = operation.envelope.as_ref().ok_or("completed operation has no envelope")?;
-                let output = shell_message(&operation.receipt.operation_id, envelope);
-                match &source { Source::Approval(id) => format!("Approval {id}: {output}"), Source::Shell(_) => output }
+                let operation_id = &operation.receipt.operation_id;
+                match &source {
+                    Source::Approval(id) => {
+                        let metadata_only = match wake_on_completion(&kernel.kernel_db().lock(), operation_id) {
+                            Ok(wake) => wake == WakeOnCompletion::True,
+                            Err(error) => {
+                                tracing::warn!(%error, "approval notice input unavailable; omitting output");
+                                true
+                            }
+                        };
+                        approval_notice_message(id, operation_id, envelope, metadata_only)
+                    }
+                    Source::Shell(_) => shell_notice_message(&kernel.kernel_db().lock(), operation_id, envelope),
+                }
             }
             None => match &source {
                 Source::Approval(id) => format!("Approval {id} was claimed, but its command outcome is unavailable after restart. Source was not run again. Inspect the approval before deciding what to do next."),
@@ -202,12 +291,54 @@ pub(crate) async fn deliver(kernel: &Arc<Kernel>, source: &Source, stop: &tokio_
     resume(kernel, &notice, block, message, stop).await
 }
 
+/// A live offer carries evidence, not permission to buy another inference.
+/// Recheck the same sources after media resolution and on every retry.
+pub(super) struct LiveCompletion {
+    pub epoch: i64,
+    pub sources: Vec<(BlockId, Source)>,
+}
+
+impl LiveCompletion {
+    pub(super) async fn window_ms(kernel: &Kernel, context: ContextId) -> Option<i64> {
+        match kernel.gate_resume_window().await.and_then(|window| i64::try_from(window.as_millis()).map_err(|e| e.to_string())) {
+            Ok(ms) => Some(ms),
+            Err(error) => {
+                tracing::warn!(%context, %error, "completion cannot extend the turn without its resume policy");
+                None
+            }
+        }
+    }
+
+    pub(super) fn allowed(&self, db: &KernelDb, context: ContextId, now: i64, window_ms: i64) -> KernelDbResult<bool> {
+        if !db.live_completion_allowed(context, self.epoch, now, window_ms)? { return Ok(false); }
+        for (block, source) in &self.sources {
+            let Some(notice) = read(db, source)? else { continue };
+            if notice.context == context && notice.epoch == Some(self.epoch) && notice.block == Some(*block)
+                && notice.resume_allowed && notice.suppressed.is_none() && notice.message.is_some()
+                && recipient_disposition(db, &notice)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn admit(&self, db: &KernelDb, context: ContextId, window_ms: i64) -> KernelDbResult<bool> {
+        db.in_transaction(|db| {
+            let now = kaijutsu_types::now_millis() as i64;
+            if !self.allowed(db, context, now, window_ms)? { return Ok(false); }
+            db.admit_inference_request(context, self.epoch, now)
+        })
+    }
+}
+
 /// Run the continuation check for a notice a finished turn accepted but
 /// never delivered.
-pub(crate) async fn resume_after_turn(kernel: &Arc<Kernel>, source: &Source) -> Result<(), String> {
+pub(crate) async fn resume_after_turn(kernel: &Arc<Kernel>, source: &Source, block: BlockId) -> Result<(), String> {
     let notice = read(&kernel.kernel_db().lock(), source).map_err(|e| e.to_string())?
         .ok_or("completion notice disappeared")?;
-    let block = notice.block.ok_or("an accepted completion notice has no block")?;
+    if notice.context != block.context_id || notice.block != Some(block) {
+        return Err("the completion no longer matches the offered block".into());
+    }
     let message = notice.message.clone().ok_or("an accepted completion notice has no message")?;
     resume(kernel, &notice, block, message, &tokio_util::sync::CancellationToken::new()).await
 }
@@ -267,6 +398,41 @@ mod tests {
         let pending = kernel.turns().close_ingress(context, lease.id());
         assert_eq!(pending, vec![crate::runtime::turn_state::LiveInput { block,
             wake: crate::runtime::turn_state::Wake::Completion { source, resume_allowed: notice.resume_allowed } }]);
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn racing_completion_wakes_offer_one_metadata_notice_to_a_busy_turn() {
+        let d = test_dispatcher_persistent().await;
+        let kernel = d.kernel();
+        let actor = PrincipalId::new();
+        let context = register_context(&d, Some("wake-busy"), None, actor);
+        kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
+        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        let receipt = super::super::tool_command::create_background_operation(kernel, &call, "echo command-canary", true).unwrap();
+        let source = Source::Shell(receipt.operation_id.clone());
+        let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(kaijutsu_types::shell_envelope::ShellStatus::Error);
+        envelope.exit_code = Some(7);
+        envelope.stderr = "stderr-canary".into();
+        envelope.stdout = "stdout-canary".into();
+        let lease = kernel.turns().begin(context);
+        kernel.turns().open_ingress(context, lease.id(), lease.interrupt());
+        let mut requests = kernel.turn_flows().subscribe("turn.requested");
+        assert!(kernel.shell_operations().complete(source.id(), envelope.clone()).unwrap());
+        assert!(!kernel.shell_operations().complete(source.id(), envelope).unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (first, second) = tokio::join!(deliver(kernel, &source, &stop), deliver(kernel, &source, &stop));
+        first.unwrap();
+        second.unwrap();
+        let notice = read(&kernel.kernel_db().lock(), &source).unwrap().unwrap();
+        let message = notice.message.unwrap();
+        assert!(message.contains(source.id()) && message.contains("error") && message.contains('7'));
+        assert!(!message.contains("canary"), "{message}");
+        let pending = kernel.turns().close_ingress(context, lease.id());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].block, notice.block.unwrap());
+        assert!(requests.try_recv().is_none());
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
@@ -331,7 +497,8 @@ mod tests {
         let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
         kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
         kernel.kernel_db().lock().record_continuation_yield(context, epoch, now).unwrap();
-        let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
         let receipt = super::super::tool_command::create_operation(kernel, &call, "finished late", None).unwrap();
         let source = Source::Shell(receipt.operation_id.clone());
         prepare(&kernel.kernel_db().lock(), &source, "finished while the turn ran").unwrap();
@@ -345,7 +512,7 @@ mod tests {
         assert!(matches!(&pending[..], [input] if input.wake.continues_turn()), "{pending:?}");
         drop(lease);
 
-        resume_after_turn(kernel, &source).await.unwrap();
+        resume_after_turn(kernel, &source, pending[0].block).await.unwrap();
         let event = tokio::time::timeout(std::time::Duration::from_secs(3), requested.recv()).await
             .expect("the owed continuation starts after the turn").unwrap();
         assert!(matches!(event.payload, crate::flows::TurnFlow::Requested { continuation_epoch: Some(e), .. } if e == epoch),
@@ -372,7 +539,8 @@ mod tests {
         assert!(kernel.kernel_db().lock().record_continuation_interrupt(context, actor, now + 1).unwrap(),
             "the open epoch must accept the interrupt");
 
-        let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+        call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
         let receipt = super::super::tool_command::create_operation(kernel, &call, "never run after interrupt", None).unwrap();
         let source = Source::Shell(receipt.operation_id.clone());
         prepare(&kernel.kernel_db().lock(), &source, "completion after interrupt").unwrap();
@@ -396,7 +564,8 @@ mod tests {
             let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
             kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
             kernel.kernel_db().lock().record_continuation_yield(context, epoch, now).unwrap();
-            let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+            let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+            call.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(epoch));
             let receipt = super::super::tool_command::create_operation(kernel, &call, "never execute on recovery", None).unwrap();
             let source = Source::Shell(receipt.operation_id.clone());
             let stdout = if fault == "compaction" { "x".repeat(1_048_576) } else { "captured output".into() };
@@ -457,5 +626,50 @@ mod tests {
         assert!(!notice.resume_allowed);
         let result = recovered.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap().envelope.unwrap();
         assert_eq!(result.exit_code, None);
+    }
+
+    /// Omitted keeps the legacy output-bearing notice; explicit false reserves
+    /// no direct background notice; true keeps the metadata-only notice both at
+    /// completion and when startup recovery rebuilds it from the operation.
+    #[tokio::test]
+    async fn background_wake_recovery_distinguishes_omitted_false_and_metadata_only() {
+        for (wake, expected) in [
+            (WakeOnCompletion::True, Some(false)),
+            (WakeOnCompletion::Omitted, Some(true)),
+            (WakeOnCompletion::False, None),
+        ] {
+            let dispatcher = test_dispatcher_persistent().await;
+            let kernel = dispatcher.kernel();
+            let actor = PrincipalId::new();
+            let context = register_context(&dispatcher, Some("wake-recovery"), None, actor);
+            kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
+            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
+            let receipt = super::super::tool_command::create_background_operation_with(
+                kernel, &call, "echo recovery-canary", wake).unwrap();
+            let source = Source::Shell(receipt.operation_id.clone());
+            let outcome = super::super::command_outcome::CommandOutcome::new(super::super::command_outcome::CommandExecution::Completed(
+                kaish_kernel::interpreter::ExecResult::success("recovery-canary")), 1);
+            super::super::command::settle_outcome(kernel, context, &receipt.command_block_id, &receipt.output_block_id, &outcome, None).unwrap();
+            let before = read(&kernel.kernel_db().lock(), &source).unwrap();
+            let Some(includes_output) = expected else {
+                assert!(before.is_none(), "explicit false must not reserve a direct background notice");
+                kernel.shutdown_runtime_worker().await.unwrap();
+                continue;
+            };
+            let message = before.expect("notice reserved").message.unwrap();
+            assert!(message.contains(&receipt.operation_id), "{message}");
+            assert_eq!(message.contains("recovery-canary"), includes_output, "{message}");
+            assert_eq!(message.contains("Output block:"), includes_output, "{message}");
+            kernel.kernel_db().lock().conn_for_ledger().execute(
+                "UPDATE execution_notifications SET message=NULL WHERE kind='shell' AND source_id=?1",
+                [source.id()]).unwrap();
+            recover(kernel).unwrap();
+            let recovered = read(&kernel.kernel_db().lock(), &source).unwrap().unwrap().message.unwrap();
+            assert!(recovered.contains(&receipt.operation_id), "{recovered}");
+            assert_eq!(recovered.contains("recovery-canary"), includes_output, "{recovered}");
+            assert_eq!(recovered.contains("Output block:"), includes_output, "{recovered}");
+            kernel.shutdown_runtime_worker().await.unwrap();
+        }
     }
 }

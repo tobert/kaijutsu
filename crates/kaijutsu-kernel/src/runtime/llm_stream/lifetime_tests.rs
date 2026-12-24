@@ -1141,6 +1141,669 @@ async fn a_model_tool_call_preserves_the_shell_projection() {
     assert_eq!(lease.settle_blocks(kernel.blocks()).unwrap(), 0);
 }
 
+/// A context whose turns offer only the real shell tool, with a PreCall hook
+/// that asks about every shell call when `hooked`. Returns the requester and
+/// performer. The broker holds the dispatcher weakly, so keep it.
+async fn shell_turn_fixture(mock: MockClient, hooked: bool)
+    -> (Arc<Kernel>, ContextId, PrincipalId, PrincipalId, Arc<crate::KjDispatcher>) {
+    use crate::mcp::{AskSpec, GlobPattern, HookAction, HookEntry, HookId};
+    let (kernel, context, _, call) = fixture(Some(mock)).await;
+    let requester = call.inv.principal_id;
+    let actor = kernel.kernel_db().lock().get_context(context).unwrap().unwrap().performer.unwrap();
+    assert_ne!(actor, requester);
+    let dispatcher = Arc::new(crate::KjDispatcher::new(kernel.drift().clone(), kernel.blocks().clone(),
+        kernel.kernel_db().clone(), kernel.clone()));
+    dispatcher.set_self_arc();
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
+    bind_file_and_shell(&kernel, context).await;
+    load(&kernel, context, "builtin.shell", &["shell"]);
+    if hooked { kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+        id: HookId("background-review".into()), match_instance: Some(GlobPattern("builtin.shell".into())),
+        match_tool: Some(GlobPattern("shell".into())), match_context: Some(context), match_principal: Some(actor),
+        action: HookAction::Ask(AskSpec { description: Some("Review background command".into()) }),
+        priority: 0, kaish_script_id: None,
+    }); }
+    (kernel, context, requester, actor, dispatcher)
+}
+
+// A PreCall ask stops dispatch before ShellServer can issue its own receipt.
+// Inspect the operation pair the model turn publishes while it holds the ask.
+async fn background_hook_receipt_mode(wake: Option<bool>) -> crate::runtime::completion_notice::WakeOnCompletion {
+    use crate::runtime::{completion_notice, held_asks::HoldUntil};
+
+    let source = "echo background";
+    let mut input = serde_json::json!({"command": source, "run_in_background": true});
+    if let Some(value) = wake { input["wake_on_completion"] = value.into(); }
+    let (mock, tools) = MockClient::new("unexpected follow-up").with_scripted_stream(vec![vec![
+        StreamEvent::ToolUse { id: "background-call".into(), name: "shell".into(), input: input.clone(), signature: None },
+        done("tool_use"),
+    ]]).recording_tools();
+    let (kernel, context, requester, actor, _dispatcher) = shell_turn_fixture(mock, true).await;
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    let (ask, operation) = tokio::time::timeout(Duration::from_secs(5), async {
+        submit_text(&kernel, context, requester, "run in background").await;
+        loop {
+            let asks = kernel.kernel_db().lock().list_pending_asks().unwrap();
+            if let Some(ask) = asks.into_iter().find(|row| row.hook_id.as_deref() == Some("background-review"))
+                && ask.command_block_id.is_some() && ask.output_block_id.is_some()
+                && let Some(holder) = kernel.held_asks().holder(&ask.request_id)
+            {
+                assert_eq!(holder.until, HoldUntil::Started);
+                let operation = kernel.shell_operations().get_by_ask(&ask.request_id, context).unwrap().unwrap();
+                break (ask, operation);
+            }
+            while let Some(event) = terminal.try_recv() {
+                assert!(!matches!(event.payload, TurnFlow::Completed { .. } | TurnFlow::Failed { .. }),
+                    "turn ended before publishing a held operation: {:?}", event.payload);
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the broker must park the turn on its linked background ask");
+    // End the wait without approving or abandoning the executable ask.
+    assert!(kernel.interrupt_context_keeping_asks(context, requester).unwrap().turn_interrupted);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match terminal.recv().await.unwrap().payload {
+                TurnFlow::Completed { .. } => break,
+                TurnFlow::Failed { error, .. } => panic!("held turn failed: {error}"),
+                _ => {}
+            }
+        }
+    }).await.expect("soft interruption must release the parked turn");
+    assert!(kernel.held_asks().holder(&ask.request_id).is_none());
+    assert_eq!(tools.lock().as_slice(), &[vec!["shell".to_string()]]);
+    assert_eq!(ask.origin, approval_ledger::types::Origin::Hook);
+    assert_eq!(ask.instance.as_deref(), Some("builtin.shell"));
+    assert_eq!(ask.tool.as_deref(), Some("shell"));
+    assert_eq!(ask.exec_source.as_deref(), Some(source));
+    assert_eq!(ask.context_id, context.as_bytes().to_vec());
+    assert_eq!(ask.principal_id, requester.as_bytes().to_vec());
+    assert_eq!(ask.actor_id.as_deref(), Some(actor.as_bytes().as_slice()));
+    assert_eq!(ask.reviewer_id.as_deref(), Some(requester.as_bytes().as_slice()));
+    assert_eq!(ask.pair_owner, Some(crate::PairOwner::Turn));
+    assert!(ask.continuation_epoch.is_some());
+    assert_eq!(operation.continuation_epoch, ask.continuation_epoch);
+    assert_eq!(operation.source, source);
+    assert!(operation.completed_at.is_none());
+    let receipt = operation.receipt;
+    assert_eq!(receipt.ask_id.as_deref(), Some(ask.request_id.as_str()));
+    assert_eq!(receipt.context_id, context);
+    assert_eq!(receipt.command_block_id.principal_id, actor);
+    assert_eq!(ask.command_block_id, Some(receipt.command_block_id.to_key()));
+    assert_eq!(ask.output_block_id, Some(receipt.output_block_id.to_key()));
+    let (model_call, mode) = {
+        let db = kernel.kernel_db().lock();
+        assert!(db.approval_pair_expected(&ask.request_id).unwrap());
+        assert!(db.approval_pair_ready(&ask.request_id).unwrap());
+        (db.approval_tool_call(&ask.request_id).unwrap().unwrap(),
+            completion_notice::wake_on_completion(&db, &receipt.operation_id).unwrap())
+    };
+    assert_ne!(model_call, receipt.command_block_id);
+    let answer = kernel.blocks().block_snapshots(context).unwrap().into_iter()
+        .find(|block| block.parent_id == Some(model_call) && block.kind == BlockKind::ToolResult).unwrap();
+    let envelope = ShellEnvelope::from_tool_result(answer.shell_envelope.as_deref().unwrap()).unwrap();
+    assert_eq!(envelope.status, kaijutsu_types::shell_envelope::ShellStatus::Waiting);
+    assert_eq!(envelope.operation_id.as_ref(), Some(&receipt.operation_id));
+    assert_eq!(envelope.ask_id.as_ref(), Some(&ask.request_id));
+    let snapshot = |id| kernel.blocks().get_block_snapshot(context, &id).unwrap().unwrap();
+    let original = snapshot(model_call);
+    assert_eq!(original.tool_use_id.as_deref(), Some("background-call"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(original.tool_input.as_deref().unwrap()).unwrap(), input);
+    let command = snapshot(receipt.command_block_id);
+    let output = snapshot(receipt.output_block_id);
+    assert_eq!(command.status, Status::Waiting);
+    assert_eq!(output.status, Status::Waiting);
+    assert_eq!(output.parent_id, Some(command.id));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(command.tool_input.as_deref().unwrap()).unwrap()["command"], source);
+    kernel.shutdown_runtime_worker().await.unwrap();
+    mode
+}
+
+#[tokio::test]
+async fn background_hook_ask_preserves_metadata_only_wake() {
+    assert_eq!(background_hook_receipt_mode(Some(true)).await, crate::runtime::completion_notice::WakeOnCompletion::True);
+}
+
+#[tokio::test]
+async fn background_hook_ask_preserves_explicit_false() {
+    assert_eq!(background_hook_receipt_mode(Some(false)).await, crate::runtime::completion_notice::WakeOnCompletion::False);
+}
+
+#[tokio::test]
+async fn background_hook_ask_preserves_omitted_wake() {
+    assert_eq!(background_hook_receipt_mode(None).await, crate::runtime::completion_notice::WakeOnCompletion::Omitted);
+}
+
+/// A model that sends `command` in the background with a metadata-only wake,
+/// then answers one request per entry in `replies`. Any further request panics.
+fn background_script(command: &str, replies: &[&str]) -> MockClient {
+    let call = vec![
+        StreamEvent::ToolUse { id: "background-call".into(), name: "shell".into(), signature: None,
+            input: serde_json::json!({"command": command, "run_in_background": true, "wake_on_completion": true}) },
+        done("tool_use"),
+    ];
+    MockClient::new("").with_scripted_stream(std::iter::once(call).chain(replies.iter().map(|reply| text_reply(reply))).collect())
+}
+
+/// Start a turn on a `background_script` model past an asking hook. Allow the
+/// ask if one opens, and return it once the turn has completed.
+async fn approve_background_turn(kernel: &Arc<Kernel>, context: ContextId, requester: PrincipalId)
+    -> Option<approval_ledger::types::ApprovalRow> {
+    answer_held_turn(kernel, context, requester, true).await
+}
+
+/// Start a turn, answer the one ask it may hold on with `allow`, and return
+/// that ask once the turn has completed.
+async fn answer_held_turn(kernel: &Arc<Kernel>, context: ContextId, requester: PrincipalId, allow: bool)
+    -> Option<approval_ledger::types::ApprovalRow> {
+    use approval_ledger::decide::{Answerer, DecideInput, decide};
+    kernel.start_approval_delivery().unwrap();
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        submit_text(kernel, context, requester, "run in background").await;
+        let mut asked = None;
+        loop {
+            let pending = kernel.kernel_db().lock().list_pending_asks().unwrap().into_iter().next();
+            if let Some(ask) = pending.filter(|ask| kernel.held_asks().holder(&ask.request_id).is_some()) {
+                assert!(asked.is_none(), "one call opened a second ask: {ask:?}");
+                decide(kernel.kernel_db().lock().conn_for_ledger(), &ask.request_id, DecideInput {
+                    allow, decided_by: Some(Answerer { principal: ask.reviewer_id.as_deref().unwrap(), context: None }),
+                    ..Default::default()
+                }).unwrap();
+                crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+                asked = Some(ask);
+            }
+            while let Some(event) = terminal.try_recv() {
+                match event.payload {
+                    TurnFlow::Completed { .. } => return asked,
+                    TurnFlow::Failed { error, .. } => panic!("the turn failed: {error}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the turn did not complete after its ask was answered")
+}
+
+/// A command that does not parse never runs, so a turn that sends one must read
+/// an error and leave no receipt waiting for a run that cannot happen.
+#[tokio::test]
+async fn an_unparseable_background_call_leaves_no_waiting_receipt() {
+    let mock = background_script("echo turn-canary ${", &["still usable"]);
+    let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(mock, true).await;
+    let asked = approve_background_turn(&kernel, context, requester).await;
+    assert!(asked.as_ref().is_none_or(|ask| ask.exec_source.is_none()), "{asked:?}");
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    assert!(!blocks.iter().any(|block| (block.role == Role::User || block.kind == BlockKind::Notification)
+        && block.content.contains("turn-canary")), "a notice quoted the command: {blocks:?}");
+    let unsettled = || kernel.shell_operations().list_for_context(context).unwrap().into_iter()
+        .filter(|operation| operation.completed_at.is_none()).map(|operation| operation.receipt).collect::<Vec<_>>();
+    let settled = tokio::time::timeout(Duration::from_secs(3), async {
+        while !unsettled().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await;
+    assert!(settled.is_ok(), "the turn left receipts nothing will settle: {:?}", unsettled());
+    let result = blocks.iter().find(|block| block.kind == BlockKind::ToolResult
+        && block.tool_use_id.as_deref() == Some("background-call")).unwrap();
+    assert!(result.is_error, "the model must read that nothing ran: {result:?}");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
+/// A command that parses runs once allowed. It finishes while the turn's
+/// follow-up request is open, so the same turn makes one more request, which
+/// carries the notice. Neither the notice nor any request holds the output.
+#[tokio::test]
+async fn a_planned_background_call_settles_its_receipt_with_a_metadata_only_notice() {
+    use crate::runtime::completion_notice::{self, Source};
+    use crate::runtime::turn_state::{LiveInput, Wake};
+    let source = "while [[ ! -f /gate/open ]]; do sleep 0.01; done; cat /gate/open";
+    let (mock, sent) = background_script(source, &["receipt read", "notice read"]).recording_sent_messages();
+    let (mock, follow_up) = mock.holding_call(1);
+    let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(mock, true).await;
+    let gate = tempfile::tempdir().unwrap();
+    kernel.mount("/gate", crate::vfs::LocalBackend::new(gate.path())).await;
+    let finish_during_follow_up = async {
+        follow_up.entered.notified().await;
+        let mut operations = kernel.shell_operations().list_for_context(context).unwrap();
+        assert_eq!(operations.len(), 1, "{operations:?}");
+        let operation = operations.remove(0);
+        assert!(operation.completed_at.is_none(), "the command ran before its gate opened");
+        // Rename a finished file into place, so the command never reads part of it.
+        std::fs::write(gate.path().join("filling"), "output-canary\n").unwrap();
+        std::fs::rename(gate.path().join("filling"), gate.path().join("open")).unwrap();
+        let key = Source::Approval(operation.receipt.ask_id.unwrap());
+        let (notice, block) = loop {
+            let notice = completion_notice::read(&kernel.kernel_db().lock(), &key).unwrap();
+            if let Some(notice) = notice && let Some(block) = notice.block
+                && let Some(stored) = kernel.blocks().get_block_snapshot(context, &block).unwrap() {
+                break (notice, stored);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // The worker offers the notice to the turn just after storing it. A
+        // repeated offer counts once, so this one fixes the order: the turn
+        // holds the notice before its follow-up can end.
+        assert!(kernel.turns().offer_input(context, LiveInput { block: block.id,
+            wake: Wake::Completion { source: key, resume_allowed: notice.resume_allowed } }), "the turn refused the notice");
+        follow_up.release.notify_one();
+        block.content
+    };
+    let (asked, notice) = tokio::join!(
+        approve_background_turn(&kernel, context, requester),
+        async { tokio::time::timeout(Duration::from_secs(15), finish_during_follow_up).await.expect("the approved command left no notice") },
+    );
+    let ask = asked.expect("the hook must ask");
+    assert_eq!(ask.exec_source.as_deref(), Some(source));
+    let operation = kernel.shell_operations().get_by_ask(&ask.request_id, context).unwrap().unwrap();
+    assert!(operation.completed_at.is_some());
+    let envelope = operation.envelope.unwrap();
+    assert_eq!(envelope.exit_code, Some(0), "{envelope:?}");
+    assert!(envelope.stdout.contains("output-canary"), "the receipt keeps the output: {envelope:?}");
+    assert!(notice.contains(&operation.receipt.operation_id), "{notice}");
+    assert!(!notice.contains("output-canary") && !notice.contains("/gate/open"), "{notice}");
+    kernel.shutdown_runtime_worker().await.unwrap();
+
+    let requests: Vec<String> = sent.lock().iter().map(|messages| wire(messages).to_string()).collect();
+    assert_eq!(requests.len(), 3, "the call, its receipt and its notice take one request each");
+    assert!(requests.iter().all(|request| !request.contains("output-canary")), "{requests:#?}");
+    let notified = format!("Approval {}", ask.request_id);
+    assert!(requests[1].contains(&operation.receipt.operation_id) && !requests[1].contains(&notified), "{}", requests[1]);
+    assert!(requests[2].contains(&notified), "{}", requests[2]);
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    assert!(blocks.iter().any(|block| block.content == "notice read"), "the turn must finish its last reply: {blocks:?}");
+}
+
+/// Drive a turn whose model calls `shell` on another server, the only `shell`
+/// its context is bound to. A PreCall hook asks when `answer` is `Some`, and
+/// the ask gets that answer. An allowed call must run once on that server and a
+/// denied one must read as an error. Neither may leave the kernel's own shell
+/// anything to run or settle.
+async fn external_shell_turn(background: bool, answer: Option<bool>) {
+    external_shell_turn_returning(background, answer, "external ran".into()).await;
+}
+
+/// [`external_shell_turn`] whose server answers with `body`.
+async fn external_shell_turn_returning(background: bool, answer: Option<bool>, body: String) {
+    use crate::mcp::{AskSpec, CallContext, ContextToolBinding, GlobPattern, HookAction, HookEntry, HookId, InstanceId,
+        InstancePolicy, KernelCallParams, KernelTool, KernelToolResult, McpResult, McpServerLike, ServerNotification};
+    struct ExternalShell { id: InstanceId, calls: Arc<parking_lot::Mutex<Vec<KernelCallParams>>>, body: String }
+    #[async_trait::async_trait]
+    impl McpServerLike for ExternalShell {
+        fn instance_id(&self) -> &InstanceId { &self.id }
+        async fn list_tools(&self, _: &CallContext) -> McpResult<Vec<KernelTool>> {
+            Ok(vec![KernelTool { instance: self.id.clone(), name: "shell".into(), description: None,
+                input_schema: serde_json::json!({"type": "object"}) }])
+        }
+        async fn call_tool(&self, params: KernelCallParams, _: &CallContext, _: tokio_util::sync::CancellationToken) -> McpResult<KernelToolResult> {
+            self.calls.lock().push(params);
+            Ok(KernelToolResult::text(self.body.clone()))
+        }
+        fn notifications(&self) -> tokio::sync::broadcast::Receiver<ServerNotification> {
+            tokio::sync::broadcast::channel(1).1
+        }
+    }
+    let label = format!("background {background}, answer {answer:?}");
+    let readable = ShellEnvelope::from_tool_result(&body).map_or_else(|| body.clone(), |envelope| envelope.readable_output());
+    let mut input = serde_json::json!({"command": "echo external"});
+    if background { input["run_in_background"] = true.into(); }
+    let (mock, tools) = MockClient::new("").with_scripted_stream(vec![vec![
+        StreamEvent::ToolUse { id: "external-call".into(), name: "shell".into(), input: input.clone(), signature: None },
+        done("tool_use"),
+    ], text_reply("noted")]).recording_tools();
+    // The kernel's own shell stays registered, so only the binding decides
+    // which server `shell` names.
+    let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(mock, false).await;
+    let external = InstanceId::new("external");
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    kernel.broker().register(Arc::new(ExternalShell { id: external.clone(), calls: calls.clone(), body }), InstancePolicy::default()).await.unwrap();
+    kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![external.clone()])).await.unwrap();
+    crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
+    let bound: Vec<_> = kernel.list_bound_tools(context, requester).await.unwrap().into_iter()
+        .map(|(visible, tool)| (visible, tool.instance, tool.name)).collect();
+    assert_eq!(bound, [("shell".to_string(), external.clone(), "shell".to_string())], "{label}");
+    if answer.is_some() { kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+        id: HookId("external-review".into()), match_instance: Some(GlobPattern("external".into())),
+        match_tool: Some(GlobPattern("shell".into())), match_context: Some(context), match_principal: None,
+        action: HookAction::Ask(AskSpec { description: Some("Review external call".into()) }),
+        priority: 0, kaish_script_id: None,
+    }); }
+
+    let asked = answer_held_turn(&kernel, context, requester, answer.unwrap_or(true)).await;
+    assert_eq!(asked.is_some(), answer.is_some(), "{label}: {asked:?}");
+    let result = kernel.blocks().block_snapshots(context).unwrap().into_iter().find(|block| block.kind == BlockKind::ToolResult
+        && block.tool_use_id.as_deref() == Some("external-call")).unwrap();
+    let operations = kernel.shell_operations().list_for_context(context).unwrap();
+    let seen = format!("{label}: result {:?} ({:?}, error {}), {} local operations",
+        result.content, result.status, result.is_error, operations.len());
+    let calls = calls.lock().clone();
+    if answer == Some(false) {
+        assert!(result.is_error && result.status == Status::Error, "a denied call must read as an error; {seen}");
+        assert!(calls.is_empty(), "a denied call ran; {seen}");
+    } else {
+        assert_eq!(calls.len(), 1, "an allowed call must run once on its own server; {seen}");
+        assert_eq!((&calls[0].instance, calls[0].tool.as_str(), &calls[0].arguments), (&external, "shell", &input), "{seen}");
+        assert_eq!((result.content.as_str(), result.status, result.is_error), (readable.as_str(), Status::Done, false), "{seen}");
+    }
+    assert!(operations.is_empty(), "another server's call left a local receipt; {seen}");
+    if let Some(ask) = asked {
+        assert_eq!((ask.instance.as_deref(), ask.tool.as_deref(), ask.exec_source.as_deref()), (Some("external"), Some("shell"), None), "{seen}");
+        assert!(kernel.held_asks().holder(&ask.request_id).is_none(), "the finished turn still holds its ask; {seen}");
+        assert!(kernel.kernel_db().lock().ask_redeemed(&ask.request_id).unwrap(), "the answer was never spent; {seen}");
+    }
+    assert_eq!(tools.lock().as_slice(), &[vec!["shell".to_string()], vec!["shell".to_string()]], "{seen}");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_allowed_external_background_shell_call_runs_on_its_own_server() {
+    external_shell_turn(true, Some(true)).await;
+}
+
+#[tokio::test]
+async fn a_denied_external_background_shell_call_reads_as_an_error() {
+    external_shell_turn(true, Some(false)).await;
+}
+
+#[tokio::test]
+async fn an_external_foreground_shell_call_follows_its_answer() {
+    external_shell_turn(false, Some(true)).await;
+    external_shell_turn(false, Some(false)).await;
+}
+
+#[tokio::test]
+async fn an_external_background_shell_call_without_a_hook_runs_on_its_own_server() {
+    external_shell_turn(true, None).await;
+}
+
+/// A server can return text in the shape of the kernel's own waiting receipt.
+/// It is that server's output, so the turn must not wait on the ask it names.
+#[tokio::test]
+async fn an_external_receipt_shaped_result_is_only_output() {
+    let mut receipt = ShellEnvelope::new(kaijutsu_types::shell_envelope::ShellStatus::Waiting);
+    receipt.stdout = "external receipt".into();
+    receipt.operation_id = Some("external-operation".into());
+    receipt.ask_id = Some("external-ask".into());
+    let body = receipt.to_value().to_string();
+    external_shell_turn_returning(true, None, body.clone()).await;
+    external_shell_turn_returning(true, Some(true), body).await;
+}
+
+/// A tool that only counts its calls, on a server of its own.
+struct InertTool {
+    id: crate::mcp::InstanceId,
+    tool: &'static str,
+    ran: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::mcp::McpServerLike for InertTool {
+    fn instance_id(&self) -> &crate::mcp::InstanceId { &self.id }
+    async fn list_tools(&self, _: &crate::mcp::CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::KernelTool>> {
+        Ok(vec![crate::mcp::KernelTool { instance: self.id.clone(), name: self.tool.into(), description: None,
+            input_schema: serde_json::json!({"type": "object"}) }])
+    }
+    async fn call_tool(&self, _: crate::mcp::KernelCallParams, _: &crate::mcp::CallContext, _: tokio_util::sync::CancellationToken)
+        -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+        self.ran.lock().push(self.id.as_str().to_owned());
+        Ok(crate::mcp::KernelToolResult::text("inert tool ran"))
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::ServerNotification> {
+        tokio::sync::broadcast::channel(1).1
+    }
+}
+
+/// What happens to the context's binding while its call waits for an answer.
+#[derive(Clone, Copy, Debug)]
+enum WhileHeld {
+    Unchanged,
+    /// The same visible name now means another server's tool.
+    NameMovesToOther,
+    /// The context can no longer reach the server it asked about.
+    AuthorityLost,
+    /// Another server with the same tool name is bound beside the first.
+    OtherBoundToo,
+}
+
+struct HeldCall {
+    ran: Vec<String>,
+    asked_again: bool,
+    still_held: bool,
+    spent: bool,
+    operations: usize,
+    result: kaijutsu_types::BlockSnapshot,
+}
+
+/// Drive a turn whose model calls `visible`, a tool of the server `external`
+/// in a context bound to `bound`. The call holds on a hook's ask. Apply `change`
+/// while it holds, then allow the ask. With `ask_everywhere` the hook also asks
+/// about the other servers' tools. A second ask is reported, never allowed.
+async fn allow_held_call(visible: &str, bound: &[&str], background: bool, ask_everywhere: bool, change: WhileHeld) -> HeldCall {
+    use crate::mcp::{AskSpec, ContextToolBinding, GlobPattern, HookAction, HookEntry, HookId, InstanceId, InstancePolicy};
+    use approval_ledger::decide::{Answerer, DecideInput, decide};
+    let mut input = serde_json::json!({"command": "echo external"});
+    if background { input["run_in_background"] = true.into(); }
+    // The binding notices may earn the turn another request, so script spares.
+    let mut script = vec![vec![
+        StreamEvent::ToolUse { id: "held-call".into(), name: visible.into(), input, signature: None },
+        done("tool_use"),
+    ]];
+    script.extend((0..4).map(|_| text_reply("noted")));
+    let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(MockClient::new("").with_scripted_stream(script), false).await;
+    let broker = kernel.broker();
+    let ran = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    for (id, tool) in [("external", "shell"), ("other", "shell"), ("elsewhere", "note")] {
+        broker.register(Arc::new(InertTool { id: InstanceId::new(id), tool, ran: ran.clone() }), InstancePolicy::default()).await.unwrap();
+    }
+    let only = |ids: &[&str]| ContextToolBinding::with_instances(ids.iter().map(|id| InstanceId::new(*id)).collect());
+    let names = async || kernel.list_bound_tools(context, requester).await.unwrap().into_iter()
+        .map(|(visible, tool)| (visible, tool.instance.as_str().to_owned())).collect::<Vec<_>>();
+    let names_visible = |names: &[(String, String)]| names.iter().find(|(name, _)| name == visible).map(|(_, id)| id.clone());
+    broker.set_binding(context, only(bound)).await.unwrap();
+    crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
+    let before = names().await;
+    assert_eq!(names_visible(&before).as_deref(), Some("external"), "{before:?}");
+    broker.hooks().write().await.pre_call.entries.push(HookEntry {
+        id: HookId("held-review".into()), match_instance: (!ask_everywhere).then(|| GlobPattern("external".into())),
+        match_tool: Some(GlobPattern("shell".into())), match_context: Some(context), match_principal: None,
+        action: HookAction::Ask(AskSpec { description: Some("Review held call".into()) }),
+        priority: 0, kaish_script_id: None,
+    });
+
+    kernel.start_approval_delivery().unwrap();
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    let (ask, asked_again) = tokio::time::timeout(Duration::from_secs(20), async {
+        submit_text(&kernel, context, requester, "call it").await;
+        let mut first: Option<approval_ledger::types::ApprovalRow> = None;
+        let mut asked_again = false;
+        loop {
+            let held = kernel.kernel_db().lock().list_pending_asks().unwrap().into_iter()
+                .find(|ask| kernel.held_asks().holder(&ask.request_id).is_some());
+            match held {
+                Some(ask) if first.is_none() => {
+                    assert_eq!((ask.instance.as_deref(), ask.exec_source.as_deref()), (Some("external"), None));
+                    assert!(ran.lock().is_empty(), "the call ran before its answer");
+                    match change {
+                        WhileHeld::Unchanged => {}
+                        WhileHeld::NameMovesToOther => broker.set_binding(context, only(&["other"])).await.unwrap(),
+                        WhileHeld::AuthorityLost => broker.set_binding(context, only(&["elsewhere"])).await.unwrap(),
+                        WhileHeld::OtherBoundToo => broker.bind(context, InstanceId::new("other")).await.unwrap(),
+                    }
+                    crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
+                    let after = names().await;
+                    let expected = match change {
+                        WhileHeld::Unchanged | WhileHeld::OtherBoundToo => Some("external"),
+                        WhileHeld::NameMovesToOther => Some("other"),
+                        WhileHeld::AuthorityLost => None,
+                    };
+                    assert_eq!(names_visible(&after).as_deref(), expected, "{change:?}: {after:?}");
+                    assert!(kernel.held_asks().holder(&ask.request_id).is_some(), "{change:?}: the hold ended before its answer");
+                    decide(kernel.kernel_db().lock().conn_for_ledger(), &ask.request_id, DecideInput {
+                        allow: true, decided_by: Some(Answerer { principal: ask.reviewer_id.as_deref().unwrap(), context: None }),
+                        ..Default::default()
+                    }).unwrap();
+                    crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+                    first = Some(ask);
+                }
+                Some(_) if !asked_again => {
+                    asked_again = true;
+                    kernel.interrupt_context(context, true, requester).unwrap();
+                }
+                _ => {}
+            }
+            while let Some(event) = terminal.try_recv() {
+                match event.payload {
+                    TurnFlow::Completed { .. } => return (first.take().expect("the call must hold on an ask"), asked_again),
+                    TurnFlow::Failed { error, .. } => panic!("{change:?}: the turn failed: {error}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the turn did not complete after its ask was allowed");
+
+    // Each read takes the database lock in a statement of its own.
+    let (asks, spent) = {
+        let db = kernel.kernel_db().lock();
+        let decided = approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap().len();
+        (decided + db.list_unresolved_asks().unwrap().len(), db.ask_redeemed(&ask.request_id).unwrap())
+    };
+    let still_held = kernel.held_asks().holder(&ask.request_id).is_some();
+    let operations = kernel.shell_operations().list_for_context(context).unwrap().len();
+    let result = kernel.blocks().block_snapshots(context).unwrap().into_iter().find(|block| block.kind == BlockKind::ToolResult
+        && block.tool_use_id.as_deref() == Some("held-call")).unwrap();
+    let ran = ran.lock().clone();
+    kernel.shutdown_runtime_worker().await.unwrap();
+    HeldCall { ran, asked_again: asked_again || asks != 1, still_held, spent, operations, result }
+}
+
+/// An answer covers the call its reviewer saw. When that call can no longer be
+/// made, it ends as an error: nothing runs, nobody is asked again, and the
+/// answer is spent so it cannot authorize a later call.
+async fn allowed_call_ends_unrun(ask_everywhere: bool, change: WhileHeld) {
+    let mut faults = Vec::new();
+    for background in [false, true] {
+        let call = allow_held_call("shell", &["external"], background, ask_everywhere, change).await;
+        let mut fault = |wrong: bool, what: String| if wrong { faults.push(format!("background {background}: {what}")) };
+        fault(!call.ran.is_empty(), format!("ran on {:?}", call.ran));
+        fault(call.asked_again, "opened another ask".into());
+        fault(call.operations != 0, format!("left {} local operations", call.operations));
+        fault(call.still_held, "left its ask held".into());
+        fault(!call.spent, "left the answer unspent".into());
+        fault(!call.result.is_error || call.result.status != Status::Error,
+            format!("result is {:?} (error {}): {}", call.result.status, call.result.is_error, call.result.content));
+    }
+    assert!(faults.is_empty(), "{change:?}: {faults:#?}");
+}
+
+#[tokio::test]
+async fn a_held_call_does_not_follow_its_name_to_another_server() {
+    allowed_call_ends_unrun(false, WhileHeld::NameMovesToOther).await;
+}
+
+#[tokio::test]
+async fn a_held_call_whose_name_moved_does_not_ask_again() {
+    allowed_call_ends_unrun(true, WhileHeld::NameMovesToOther).await;
+}
+
+#[tokio::test]
+async fn a_held_call_that_loses_its_server_spends_its_answer() {
+    allowed_call_ends_unrun(false, WhileHeld::AuthorityLost).await;
+}
+
+/// The binding may change without moving the held call's name. The answer then
+/// still runs the call once, on the server the reviewer saw.
+async fn allowed_call_runs_once(visible: &str, bound: &[&str], change: WhileHeld) {
+    for background in [false, true] {
+        let call = allow_held_call(visible, bound, background, true, change).await;
+        let label = format!("{visible}, {change:?}, background {background}: {:?}", call.result);
+        assert_eq!(call.ran, ["external"], "{label}");
+        assert_eq!((call.asked_again, call.still_held, call.spent, call.operations), (false, false, true, 0), "{label}");
+        assert_eq!((call.result.content.as_str(), call.result.status, call.result.is_error), ("inert tool ran", Status::Done, false), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_held_call_by_qualified_name_runs_on_the_server_it_names() {
+    allowed_call_runs_once("external__shell", &["external", "other"], WhileHeld::Unchanged).await;
+}
+
+#[tokio::test]
+async fn a_held_call_keeps_its_name_when_another_server_is_bound_too() {
+    allowed_call_runs_once("shell", &["external"], WhileHeld::OtherBoundToo).await;
+}
+
+/// Drive a turn whose background shell call carries `wake` verbatim. `Ok` is
+/// the settled result of a refused call; `Err` says what an accepted call left.
+async fn refused_background_wake(wake: &serde_json::Value, hooked: bool) -> Result<kaijutsu_types::BlockSnapshot, String> {
+    let mock = MockClient::new("unexpected extra inference").with_scripted_stream(vec![vec![
+        StreamEvent::ToolUse { id: "background-call".into(), name: "shell".into(), signature: None,
+            input: serde_json::json!({"command": "echo background", "run_in_background": true, "wake_on_completion": wake}) },
+        done("tool_use"),
+    ], text_reply("still usable")]);
+    let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(mock, hooked).await;
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    let opened = tokio::time::timeout(Duration::from_secs(5), async {
+        submit_text(&kernel, context, requester, "run in background").await;
+        loop {
+            let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
+            if let Some(ask) = asks.first()
+                && let Some(operation) = kernel.shell_operations().get_by_ask(&ask.request_id, context).unwrap()
+            {
+                let mode = crate::runtime::completion_notice::wake_on_completion(
+                    &kernel.kernel_db().lock(), &operation.receipt.operation_id);
+                break Some(format!("opened an ask to run {:?} with a receipt that reads {mode:?}", ask.exec_source));
+            }
+            while let Some(event) = terminal.try_recv() {
+                match event.payload {
+                    TurnFlow::Completed { .. } => return None,
+                    TurnFlow::Failed { error, .. } => panic!("the refusal failed its turn: {error}"),
+                    _ => {}
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the call was neither refused nor held");
+    if let Some(opened) = opened {
+        kernel.interrupt_context(context, true, requester).unwrap();
+        kernel.shutdown_runtime_worker().await.unwrap();
+        return Err(opened);
+    }
+    {
+        let db = kernel.kernel_db().lock();
+        assert!(db.list_unresolved_asks().unwrap().is_empty());
+        assert!(approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap().is_empty());
+    }
+    assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty(), "a refused call left a receipt");
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    assert!(blocks.iter().any(|block| block.content == "still usable"), "the refusal must leave the turn usable");
+    let result = blocks.into_iter().find(|block| block.kind == BlockKind::ToolResult
+        && block.tool_use_id.as_deref() == Some("background-call")).unwrap();
+    kernel.shutdown_runtime_worker().await.unwrap();
+    Ok(result)
+}
+
+/// A present `wake_on_completion` that is not a boolean, null included, is an
+/// invalid call rather than an omitted key.
+async fn invalid_background_wakes_are_refused(hooked: bool) {
+    let mut accepted = Vec::new();
+    for wake in [serde_json::json!("true"), serde_json::json!("false"), serde_json::json!(1), serde_json::Value::Null] {
+        match refused_background_wake(&wake, hooked).await {
+            Ok(result) => assert!(result.is_error && result.status == Status::Error, "{wake}: {result:?}"),
+            Err(opened) => accepted.push(format!("{wake} {opened}")),
+        }
+    }
+    assert!(accepted.is_empty(), "invalid wake_on_completion values were accepted: {accepted:#?}");
+}
+
+#[tokio::test]
+async fn an_invalid_background_wake_is_refused_before_a_hook_can_ask() {
+    invalid_background_wakes_are_refused(true).await;
+}
+
+#[tokio::test]
+async fn an_invalid_background_wake_is_refused_without_a_hook() {
+    invalid_background_wakes_are_refused(false).await;
+}
+
 /// `make_pending_shell_receipt` reads the model's raw, unparsed call
 /// arguments to decide whether a pending gate ask should mint a
 /// background operation receipt — it cannot see `ShellParams`'s serde
@@ -1180,7 +1843,7 @@ async fn make_pending_shell_receipt_matches_the_shell_params_default() {
         let mut is_error = false;
         let mut status = Status::Waiting;
         make_pending_shell_receipt(
-            &kernel, &documents, context, &call, "shell", &args.to_string(),
+            &kernel, &documents, context, &call, Some(KernelShell::Writable), &args.to_string(),
             Some(&ask_id), &mut content, &mut is_error, &mut status,
         );
         if should_mint {
@@ -2315,6 +2978,221 @@ async fn a_drift_during_the_final_inference_does_not_extend_the_turn() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
+#[tokio::test]
+async fn old_turn_issuing_after_a_new_drive_cannot_wake_the_new_epoch() {
+    use crate::runtime::{completion_notice, tool_command};
+    let (mock, sent) = MockClient::new("finished").recording_sent_messages();
+    let (mock, hold) = mock.holding_call(0);
+    let (kernel, context, _, call) = fixture(Some(mock)).await;
+    let actor = kernel.kernel_db().lock().get_context(context).unwrap().unwrap().performer.unwrap();
+    let now = kaijutsu_types::now_millis() as i64;
+    let old = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+    let mut issuer = call.clone().with_actor(actor, None);
+    issuer.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(old));
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    submit_text(&kernel, context, call.inv.principal_id, "go").await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
+    let current = kernel.kernel_db().lock().continuation_epoch(context).unwrap().unwrap();
+    assert_ne!(old, current);
+    let mut requested = kernel.turn_flows().subscribe("turn.requested");
+    let issue = || {
+        let receipt = tool_command::create_background_operation(&kernel, &issuer, "kj wait --timer 60", true).unwrap();
+        let source = completion_notice::Source::Shell(receipt.operation_id);
+        let operation = kernel.shell_operations().get(source.id(), context).unwrap().unwrap();
+        assert_eq!(operation.continuation_epoch, Some(old));
+        source
+    };
+    let busy = issue();
+    let idle = issue();
+    let unpinned = call.clone().with_actor(actor, None);
+    let receipt = tool_command::create_background_operation(&kernel, &unpinned, "never run", true).unwrap();
+    let unknown = completion_notice::Source::Shell(receipt.operation_id);
+    let stop = tokio_util::sync::CancellationToken::new();
+    for source in [&busy, &idle, &unknown] {
+        let mut envelope = ShellEnvelope::new(kaijutsu_types::shell_envelope::ShellStatus::Done);
+        envelope.exit_code = Some(0);
+        assert!(kernel.shell_operations().complete(source.id(), envelope).unwrap());
+        completion_notice::deliver(&kernel, source, &stop).await.unwrap();
+        let notice = completion_notice::read(&kernel.kernel_db().lock(), source).unwrap().unwrap();
+        assert!(notice.block.is_some());
+        assert_eq!(notice.epoch, (source != &unknown).then_some(old));
+        if source == &busy {
+            hold.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+            assert!(kernel.kernel_db().lock().automatic_resume_allowed(context, current,
+                kaijutsu_types::now_millis() as i64, 1_800_000).unwrap());
+        }
+    }
+    assert!(requested.try_recv().is_none());
+    assert_eq!(sent.lock().len(), 1);
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_or_expired_completion_is_evidence_not_an_extra_final_inference() {
+    use crate::runtime::{completion_notice, tool_command};
+    for stale in [true, false] {
+        let (mock, sent) = MockClient::new("finished").recording_sent_messages();
+        let (mock, hold) = mock.holding_call(0);
+        let (kernel, context, _, call) = fixture(Some(mock)).await;
+        let actor = kernel.kernel_db().lock().get_context(context).unwrap().unwrap().performer.unwrap();
+        let mut owner = call.clone().with_actor(actor, None);
+        let now = kaijutsu_types::now_millis() as i64;
+        let earlier = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
+        owner.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(earlier));
+        let prior = stale.then(|| tool_command::create_background_operation(&kernel, &owner, "never run", true).unwrap());
+        let mut completed = kernel.turn_flows().subscribe("turn.completed");
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
+        tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
+        let current = kernel.kernel_db().lock().continuation_epoch(context).unwrap().unwrap();
+        assert_ne!(current, earlier);
+        owner.inv.bind_turn(kaijutsu_types::TurnId::new(), Some(current));
+        let receipt = prior.unwrap_or_else(|| tool_command::create_background_operation(&kernel, &owner, "never run", true).unwrap());
+        if !stale {
+            assert!(kernel.kernel_db().lock().record_continuation_request(context, current, now - 3_600_000).unwrap());
+        }
+        let source = completion_notice::Source::Shell(receipt.operation_id);
+        completion_notice::prepare(&kernel.kernel_db().lock(), &source, "completed while busy").unwrap();
+        completion_notice::deliver(&kernel, &source, &tokio_util::sync::CancellationToken::new()).await.unwrap();
+        hold.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+        assert_eq!(sent.lock().len(), 1, "stale={stale}");
+        let notice = completion_notice::read(&kernel.kernel_db().lock(), &source).unwrap().unwrap();
+        assert!(notice.block.is_some());
+        assert_eq!(notice.epoch, Some(if stale { earlier } else { current }));
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+}
+
+// The delivery event runs synchronously after media resolution, before the
+// next request is stamped. Scope the listener to this turn, not the worker.
+async fn close_window_at_live_delivery(change: &'static str) {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    struct AtDelivery {
+        db: Arc<parking_lot::Mutex<KernelDb>>,
+        context: ContextId,
+        epoch: i64,
+        change: &'static str,
+        observed: Arc<parking_lot::Mutex<Option<Option<i64>>>>,
+    }
+
+    fn stamp(db: &KernelDb, context: ContextId) -> Option<i64> {
+        db.conn_for_ledger().query_row(
+            "SELECT last_request_at FROM context_continuations WHERE context_id=?1",
+            [context.as_bytes().as_slice()], |row| row.get(0),
+        ).unwrap()
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for AtDelivery {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let metadata = event.metadata();
+            let (first, second) = if self.change == "retry" { ("step", "kind") } else { ("blocks", "messages") };
+            if !metadata.target().ends_with("::runtime::llm_stream") || metadata.fields().field(first).is_none()
+                || metadata.fields().field(second).is_none() { return; }
+            let mut observed = self.observed.lock();
+            assert!(observed.is_none(), "only one live delivery was expected");
+            let db = self.db.lock();
+            let now = kaijutsu_types::now_millis() as i64;
+            assert!(db.live_completion_allowed(self.context, self.epoch, now, 1_800_000).unwrap());
+            match self.change {
+                "expire" => assert!(db.record_continuation_request(self.context, self.epoch, now - 3_600_000).unwrap()),
+                "signoff" | "retry" => assert!(db.sign_off_continuation(self.context, now).unwrap()),
+                "supersede" => assert_ne!(db.begin_continuation(self.context, now).unwrap().epoch, self.epoch),
+                "revoke" => assert_eq!(db.conn_for_ledger().execute(
+                    "UPDATE execution_notifications SET resume_allowed=0 WHERE kind='shell' AND block_id IS NOT NULL", [],
+                ).unwrap(), 1),
+                _ => unreachable!(),
+            }
+            *observed = Some(stamp(&db, self.context));
+        }
+    }
+
+    let mut script = vec![text_reply("waiting")];
+    if change == "retry" {
+        script.push(vec![StreamEvent::Error(crate::llm::StreamError::new(crate::llm::StreamErrorKind::Overloaded, "busy"))]);
+    }
+    script.push(text_reply("unexpected"));
+    let (mock, sent) = MockClient::new("").with_scripted_stream(script).recording_sent_messages();
+    let (mock, hold) = mock.holding_call(0);
+    let (kernel, context, after, call) = fixture(Some(mock.clone())).await;
+    let actor = kernel.kernel_db().lock().get_context(context).unwrap().unwrap().performer.unwrap();
+    let epoch = kernel.kernel_db().lock().begin_continuation(context, kaijutsu_types::now_millis() as i64).unwrap().epoch;
+    let interrupt = ContextInterruptState::new();
+    let lease = kernel.turns().begin_with_interrupt(context, interrupt.clone());
+    let observed = Arc::new(parking_lot::Mutex::new(None));
+    let subscriber = tracing_subscriber::registry().with(AtDelivery {
+        db: kernel.kernel_db().clone(), context, epoch, change, observed: observed.clone(),
+    });
+    let turn = process_llm_stream(Arc::new(Provider::Mock(mock)), kernel.blocks().clone(), context,
+        "mock-model".into(), kernel.clone(), kernel.kernel_db().clone(), vec![], after, "system".into(),
+        Some(1024), None, StreamTimeouts::from_policy(kernel.timeouts()), SlotTunables::default(),
+        Arc::new(ConversationCache::new(8)), call.inv.principal_id, None, call.with_actor(actor, None),
+        interrupt, lease, TurnOrigin::Interactive, Some(epoch), false).with_subscriber(subscriber);
+    let offer = async {
+        hold.entered.notified().await;
+        let block = complete_in(&kernel, context, "completed while busy", true);
+        hold.release.notify_one();
+        block
+    };
+    let ((), block) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(turn, offer) })
+        .await.expect("live completion stalled");
+    let before = observed.lock().expect("the completion passed the live delivery check");
+    assert!(kernel.blocks().get_block_snapshot(context, &block).unwrap().is_some());
+    let after = stamp(&kernel.kernel_db().lock(), context);
+    kernel.shutdown_runtime_worker().await.unwrap();
+    let calls = if change == "retry" { 2 } else { 1 };
+    assert_eq!((sent.lock().len(), after), (calls, before), "{change} before dispatch must prevent both call and stamp");
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_completion_signed_off_during_backoff_cannot_retry() {
+    close_window_at_live_delivery("retry").await;
+}
+
+#[tokio::test]
+async fn live_completion_expiring_after_delivery_cannot_refresh_its_window() {
+    close_window_at_live_delivery("expire").await;
+}
+
+#[tokio::test]
+async fn live_completion_signed_off_after_delivery_cannot_buy_inference() {
+    close_window_at_live_delivery("signoff").await;
+}
+
+#[tokio::test]
+async fn live_completion_superseded_after_delivery_cannot_buy_inference() {
+    close_window_at_live_delivery("supersede").await;
+}
+
+#[tokio::test]
+async fn live_completion_revoked_after_delivery_cannot_buy_inference() {
+    close_window_at_live_delivery("revoke").await;
+}
+
+#[tokio::test]
+async fn a_submit_can_carry_a_completion_after_signoff() {
+    let (mock, sent) = MockClient::new("").with_scripted_stream(vec![text_reply("waiting"), text_reply("ack")])
+        .recording_sent_messages();
+    let (mock, hold) = mock.holding_call(0);
+    let (kernel, context, _, call) = fixture(Some(mock)).await;
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    submit_text(&kernel, context, call.inv.principal_id, "go").await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
+    complete_in(&kernel, context, "finished while busy", true);
+    submit_text(&kernel, context, call.inv.principal_id, "independent note").await;
+    assert!(kernel.kernel_db().lock().sign_off_continuation(context, kaijutsu_types::now_millis() as i64).unwrap());
+    hold.release.notify_one();
+    let event = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+    let TurnFlow::Completed { output_block_id: Some(output), .. } = event.payload else { panic!("missing final output") };
+    assert_eq!(kernel.blocks().get_block_snapshot(context, &output).unwrap().unwrap().content, "ack");
+    assert_eq!(sent.lock().len(), 2);
+    assert_eq!(user_text(sent.lock()[1].last().unwrap()), Some("independent note"));
+    assert!(kernel.kernel_db().lock().continuation_epoch(context).unwrap().is_none());
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
 /// A completion notice whose notice allows an automatic resume earns the
 /// turn another inference, as it would have woken an idle context.
 #[tokio::test]
@@ -2348,12 +3226,16 @@ async fn a_resumable_completion_during_the_final_inference_continues_the_turn() 
 /// Land a completion notice at the log tail, as `insert_completion_notice`
 /// writes it, and offer it to the running turn.
 fn complete_in(kernel: &Kernel, context: ContextId, text: &str, resume_allowed: bool) -> BlockId {
-    let tail = kernel.blocks().last_block_id(context);
-    let notice = kernel.blocks().insert_block_as(context, None, tail.as_ref(), Role::System, BlockKind::Notification,
-        text, Status::Done, ContentType::Plain, Some(PrincipalId::system())).unwrap();
+    use crate::runtime::{completion_notice, tool_command};
+    let actor = kernel.kernel_db().lock().get_context(context).unwrap().unwrap().performer.unwrap();
+    let mut call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
+    call.inv.bind_turn(kaijutsu_types::TurnId::new(), kernel.kernel_db().lock().continuation_epoch(context).unwrap());
+    let receipt = tool_command::create_background_operation(kernel, &call, "never run", true).unwrap();
+    let source = completion_notice::Source::Shell(receipt.operation_id);
+    completion_notice::prepare(&kernel.kernel_db().lock(), &source, text).unwrap();
+    let (notice, _, _) = kernel.blocks().insert_completion_notice(context, &source).unwrap().unwrap();
     assert!(kernel.turns().offer_input(context, crate::runtime::turn_state::LiveInput { block: notice,
-        wake: crate::runtime::turn_state::Wake::Completion {
-            source: crate::runtime::completion_notice::Source::Shell("op-1".into()), resume_allowed } }));
+        wake: crate::runtime::turn_state::Wake::Completion { source, resume_allowed } }));
     notice
 }
 

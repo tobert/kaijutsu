@@ -648,6 +648,23 @@ fn a_demote_that_archives_a_console_checks_its_person_inside_the_write() {
     assert_eq!(outcome, DemoteOutcome::Archived);
 }
 
+#[test]
+fn only_a_committed_rotation_retires_the_predecessors_continuation() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let old = make_context_row(Some("old"));
+    insert_kohai_with_doc(&db, &old, ws);
+    let epoch = db.begin_continuation(old.context_id, 100).unwrap().epoch;
+    db.record_continuation_request(old.context_id, epoch, 200).unwrap();
+    db.record_continuation_yield(old.context_id, epoch, 300).unwrap();
+    let next = make_context_row(Some("next"));
+    insert_kohai_with_doc(&db, &next, ws);
+    let next_epoch = db.begin_continuation(next.context_id, 400).unwrap().epoch;
+    db.commit_rotation(old.context_id, next.context_id).unwrap();
+    assert_eq!(db.continuation_epoch(old.context_id).unwrap(), None);
+    assert_eq!(db.continuation_epoch(next.context_id).unwrap(), Some(next_epoch));
+}
+
 /// A rotation whose successor was archived after it was created refuses
 /// inside the write, before any pointer moves: the predecessor keeps its
 /// label, ring seat, and handoff pointer, and stays live for another

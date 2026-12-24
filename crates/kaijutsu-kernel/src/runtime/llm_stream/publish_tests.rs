@@ -1048,6 +1048,408 @@ fn done_call(id: &str) -> Vec<crate::llm::StreamEvent> {
     ]
 }
 
+fn yield_shell_batch(commands: &[&str]) -> Vec<StreamEvent> {
+    let mut events: Vec<_> = commands.iter().enumerate().map(|(index, command)| StreamEvent::ToolUse {
+        id: format!("shell-{index}"), name: "shell".into(),
+        input: serde_json::json!({"command": command}), signature: None,
+    }).collect();
+    events.push(StreamEvent::Done { stop_reason: Some("tool_use".into()), input_tokens: None, output_tokens: None, extra: None });
+    events
+}
+
+/// Use the real shell gate, broker binding and done lifecycle. Only the provider
+/// is scripted. The second reply detects both an unwanted goodbye inference
+/// and a rejected call that accidentally ended the turn.
+async fn yield_turn(
+    origin: TurnOrigin, grant_done: bool, first: Vec<StreamEvent>, expected_requests: usize,
+    expected_report: Option<&str>,
+) -> Vec<kaijutsu_types::BlockSnapshot> {
+    yield_turn_in_epoch(origin, grant_done, first, expected_requests, expected_report, false, YieldGate::Allow).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YieldGate {
+    Allow,
+    Ask,
+    Hook,
+    DenyControl,
+    /// `[global]` allows `kj yield` by name and asks about everything uncovered.
+    NarrowAllow,
+    /// The same policy, for a command that must still wait on an ask.
+    NarrowAllowOrdinary,
+    /// Nothing is allowed or denied by name, so every command is uncovered.
+    PlainAsk,
+    /// The same policy, for a command that must wait on an ask.
+    PlainAskOrdinary,
+    /// `[global]` denies `kj yield` by name and allows everything uncovered.
+    DenyYield,
+}
+
+async fn yield_turn_in_epoch(
+    origin: TurnOrigin, grant_done: bool, first: Vec<StreamEvent>, expected_requests: usize,
+    expected_report: Option<&str>, superseded: bool, gate: YieldGate,
+) -> Vec<kaijutsu_types::BlockSnapshot> {
+    use crate::kj::test_helpers::{install_rc_script_file, perform_with_rc_dir, register_rooted_context,
+        test_dispatcher_persistent, test_reviewer_principal};
+    use crate::mcp::{Capability, ContextToolBinding, InstanceId, InstancePolicy};
+    use crate::mcp::servers::{BuiltinTurnServer, ShellServer};
+    use crate::vfs::VfsOps;
+
+    let dispatcher = Arc::new(test_dispatcher_persistent().await);
+    dispatcher.set_self_arc();
+    let kernel = dispatcher.kernel().clone();
+    let broker = kernel.broker();
+    broker.set_kj_dispatcher(&dispatcher).await;
+    broker.register(Arc::new(ShellServer::new(Arc::downgrade(broker))), InstancePolicy::for_shell(&kernel)).await.unwrap();
+    broker.register(Arc::new(BuiltinTurnServer::new()), InstancePolicy::for_kernel(&kernel)).await.unwrap();
+    let policy = match gate {
+        YieldGate::Allow => "[global]\nuncovered = \"allow\"\n",
+        YieldGate::Ask | YieldGate::Hook | YieldGate::DenyControl =>
+            "[global]\nuncovered = \"ask\"\ndeny = [\"echo\"]\n[rc.yield-test.guardian]\nenabled = false\n",
+        YieldGate::NarrowAllow | YieldGate::NarrowAllowOrdinary =>
+            "[global]\nuncovered = \"ask\"\nallow = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
+        YieldGate::PlainAsk | YieldGate::PlainAskOrdinary =>
+            "[global]\nuncovered = \"ask\"\n[rc.yield-test.guardian]\nenabled = false\n",
+        YieldGate::DenyYield =>
+            "[global]\nuncovered = \"allow\"\ndeny = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
+    };
+    kernel.vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), policy.as_bytes()).await.unwrap();
+    let player = PrincipalId::new();
+    let ctx = register_rooted_context(&dispatcher, Some("yield-test"), player);
+    perform_with_rc_dir(&dispatcher, ctx, "yield-test");
+    if gate == YieldGate::Hook {
+        use crate::mcp::{AskSpec, GlobPattern, HookAction, HookEntry, HookId};
+        broker.hooks().write().await.pre_call.entries.push(HookEntry {
+            id: HookId("yield-review".into()), match_instance: Some(GlobPattern("builtin.shell".into())),
+            match_tool: Some(GlobPattern("shell".into())), match_context: Some(ctx), match_principal: None,
+            action: HookAction::Ask(AskSpec { description: Some("Review this shell call".into()) }),
+            priority: 0, kaish_script_id: None,
+        });
+    }
+    // A policy that names `kj yield` is judged by what the shell call answers.
+    if !matches!(gate, YieldGate::Allow | YieldGate::NarrowAllow | YieldGate::NarrowAllowOrdinary | YieldGate::DenyYield) {
+        use crate::kj::gate_policy::{load_config, performer_of};
+        let config = load_config(kernel.vfs(), kernel.kernel_db()).await.unwrap();
+        let performer = performer_of(&kernel.kernel_db().lock(), Some(ctx)).unwrap().unwrap();
+        assert!(!config.allows_uncovered(Some(&performer)));
+        assert!(config.guardian_for(Some(&performer)).is_none());
+    }
+    install_rc_script_file(&dispatcher, "/config/rc/yield-test/done/00-record.kai",
+        r#"kj block create --role system --kind text --content-type text/markdown --content "report:$KJ_DONE_STATUS:$KJ_DONE_FEEDBACK""#).await;
+    let documents = kernel.blocks().clone();
+    documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    if grant_done {
+        binding.grant(Capability::Tool { instance: InstanceId::new(BuiltinTurnServer::INSTANCE), tool: DONE_TOOL.into() });
+    }
+    broker.set_binding(ctx, binding).await.unwrap();
+    let direct_done = matches!(first.first(), Some(StreamEvent::ToolUse { name, .. }) if name == DONE_TOOL);
+    let tools: Vec<_> = kernel.list_tool_defs_via_broker(ctx, player).await.unwrap().into_iter()
+        .filter(|(name, _, _)| name == if direct_done { DONE_TOOL } else { ShellServer::TOOL })
+        .map(|(name, input_schema, description)| ToolDefinition { name, input_schema, description: description.unwrap_or_default() })
+        .collect();
+    assert_eq!(tools.len(), 1, "only the requested entry point is offered");
+    let command = match first.first() {
+        Some(StreamEvent::ToolUse { input, .. }) => input["command"].as_str().map(str::to_owned),
+        _ => None,
+    };
+    let (mock, sent) = MockClient::new("unexpected extra inference")
+        .with_scripted_stream(vec![first, text_reply("still usable")]).recording_sent_messages();
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    let after = documents.insert_block_as(ctx, None, None, Role::User, BlockKind::Text,
+        "review this", Status::Done, ContentType::Plain, Some(player)).unwrap();
+    documents.set_summary(ctx, &after, "review this".into()).unwrap();
+    let interrupt = ContextInterruptState::new();
+    let lease = kernel.turns().begin_with_interrupt(ctx, interrupt.clone());
+    let call = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id())
+        .with_actor(player, Some(test_reviewer_principal()));
+    let now = kaijutsu_types::now_millis() as i64;
+    let epoch = kernel.kernel_db().lock().begin_continuation(ctx, now).unwrap().epoch;
+    // A second explicit drive may open its epoch before this turn gets the mailbox.
+    let newer = superseded.then(|| kernel.kernel_db().lock().begin_continuation(ctx, now).unwrap().epoch);
+    let turn = process_llm_stream(Arc::new(Provider::Mock(mock)), documents.clone(), ctx,
+        "mock-model".into(), kernel.clone(), kernel.kernel_db().clone(), tools, after, "system".into(),
+        Some(1024), None, StreamTimeouts::from_policy(kernel.timeouts()), SlotTunables::default(),
+        Arc::new(ConversationCache::new(8)), player, None, call, interrupt, lease, origin, Some(epoch), false);
+    if matches!(gate, YieldGate::NarrowAllowOrdinary | YieldGate::PlainAskOrdinary) {
+        // The turn waits on its ask, so stop at the ask and drop the turn.
+        let asks = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut turn = Box::pin(turn);
+            loop {
+                tokio::select! {
+                    _ = &mut turn => {
+                        let results: Vec<_> = documents.block_snapshots(ctx).unwrap().into_iter()
+                            .filter(|b| b.kind == BlockKind::ToolResult).map(|b| b.content).collect();
+                        panic!("{command:?} finished without an ask: {results:?}");
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                        let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
+                        if !asks.is_empty() { break asks; }
+                    }
+                }
+            }
+        }).await.expect("no ask for an uncovered command");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert!(command.is_some() && asks[0].exec_source == command, "{asks:?}");
+        assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests");
+        return documents.block_snapshots(ctx).unwrap();
+    }
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await;
+    if gate == YieldGate::NarrowAllow && expected_requests == 1 && finished.is_ok() {
+        let blocks = documents.block_snapshots(ctx).unwrap();
+        let result = blocks.iter().find(|b| b.kind == BlockKind::ToolResult).expect("yield result");
+        assert!(!result.is_error, "the explicit allow did not cover {command:?}: {}", result.content);
+    }
+    if gate == YieldGate::DenyControl {
+        assert!(finished.is_ok(), "ordinary denial parked the turn");
+        let blocks = documents.block_snapshots(ctx).unwrap();
+        let result = blocks.iter().find(|b| b.kind == BlockKind::ToolResult).expect("ordinary shell result");
+        assert!(result.is_error && result.status != Status::Waiting
+            && result.content.contains("denied by the gate policy")
+            && result.content.contains("global config denies echo"), "{result:?}");
+    }
+    if gate != YieldGate::Allow {
+        assert!(kernel.shell_operations().list_for_context(ctx).unwrap().is_empty(), "unexpected shell receipt");
+        let db = kernel.kernel_db().lock();
+        let unresolved = db.list_unresolved_asks().unwrap();
+        assert!(unresolved.is_empty(), "turn parked on an ask: {unresolved:?}");
+        let history = approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap();
+        if gate == YieldGate::NarrowAllow && expected_requests == 1 {
+            // The gate may record its own allow; nobody was asked for it.
+            assert!(history.iter().all(|row| row.status.is_allowed() && row.decided_by.is_none()), "{history:?}");
+        } else if matches!(gate, YieldGate::DenyControl | YieldGate::DenyYield) {
+            // Broker PreCall denies a configured key before the shell gate can create an ask.
+            assert!(history.is_empty(), "PreCall denial reached the executable gate: {history:?}");
+        } else {
+            assert!(history.iter().all(|row| row.exec_source.is_none()), "yield became executable: {history:?}");
+        }
+    }
+    finished.expect("yield turn stalled");
+    assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests");
+    assert_eq!(kernel.kernel_db().lock().continuation_epoch(ctx).unwrap(),
+        newer.or_else(|| (expected_requests > 1).then_some(epoch)));
+    assert!(matches!(completed.try_recv().unwrap().payload,
+        TurnFlow::Completed { reason: TurnStopReason::EndTurn, .. }));
+    assert!(completed.try_recv().is_none());
+
+    let runs = || approval_ledger::rc_runs::list_runs(kernel.kernel_db().lock().conn_for_ledger()).unwrap()
+        .into_iter().filter(|run| run.context_id == ctx.as_bytes() && run.verb == "done").collect::<Vec<_>>();
+    if expected_report.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runs().iter().any(|run| run.outcome.is_some()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("done lifecycle did not settle");
+    }
+    // Join any queued lifecycle before asserting that none ran.
+    kernel.shutdown_runtime_worker().await.unwrap();
+    assert_eq!(runs().len(), usize::from(expected_report.is_some()));
+    let blocks = documents.block_snapshots(ctx).unwrap();
+    let reports: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::Text && b.content.starts_with("report:"))
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(reports, expected_report.into_iter().collect::<Vec<_>>());
+    assert_eq!(blocks.iter().any(|b| b.content == "still usable"), expected_requests == 2);
+    blocks
+}
+
+async fn rejected_yield_under_ask(grant_done: bool, commands: &[&str], gate: YieldGate) {
+    tokio::task::LocalSet::new().run_until(async {
+        let blocks = yield_turn_in_epoch(TurnOrigin::Interactive, grant_done, yield_shell_batch(commands),
+            2, None, false, gate).await;
+        let results: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).collect();
+        assert_eq!(results.len(), commands.len(), "{results:?}");
+        assert!(results.iter().all(|b| b.is_error && b.status != Status::Waiting), "{results:?}");
+        if gate == YieldGate::Hook {
+            assert!(results[0].content.contains("yield-review"), "{results:?}");
+        }
+        if !grant_done {
+            assert!(results[0].content.contains("builtin.turn:done"), "{results:?}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn yield_without_done_authority_never_opens_an_executable_ask() {
+    rejected_yield_under_ask(false, &["kj yield --blocked --feedback denied"], YieldGate::Ask).await;
+}
+
+#[tokio::test]
+async fn invalid_yield_never_opens_an_executable_ask() {
+    rejected_yield_under_ask(true, &["kj yield --inert --reason x --done --feedback invalid"], YieldGate::Ask).await;
+}
+
+#[tokio::test]
+async fn mixed_batch_yield_never_opens_an_executable_ask() {
+    rejected_yield_under_ask(true, &["kj yield --done --feedback mixed", "kj yield --inert --reason wait"],
+        YieldGate::Ask).await;
+}
+
+#[tokio::test]
+async fn uncovered_valid_yield_never_opens_an_executable_ask() {
+    for command in ["kj yield --inert --reason wait", "kj yield --done --feedback reviewed"] {
+        rejected_yield_under_ask(true, &[command], YieldGate::Ask).await;
+    }
+}
+
+#[tokio::test]
+async fn hook_review_of_yield_never_opens_an_executable_ask() {
+    rejected_yield_under_ask(true, &["kj yield --inert --reason wait"], YieldGate::Hook).await;
+}
+
+#[tokio::test]
+async fn yield_gate_preserves_ordinary_shell_denial() {
+    rejected_yield_under_ask(true, &["echo ordinary"], YieldGate::DenyControl).await;
+}
+
+/// Programs that contain `kj yield` but are not one standalone yield. The last
+/// holds only allowed commands, so an ask for another command cannot stop it.
+const COMPOSED_YIELDS: [&str; 3] = [
+    "kj yield --inert --reason wait; echo ordinary",
+    "echo ordinary; kj yield --inert --reason wait",
+    "kj yield --inert --reason wait; kj yield --inert --reason wait",
+];
+
+async fn composed_yield_is_rejected(gate: YieldGate) {
+    tokio::task::LocalSet::new().run_until(async {
+        for command in COMPOSED_YIELDS {
+            let blocks = yield_turn_in_epoch(TurnOrigin::Interactive, true, yield_shell_batch(&[command]),
+                2, None, false, gate).await;
+            let results: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).collect();
+            let [result] = results.as_slice() else { panic!("{command}: {results:?}") };
+            // A policy file that does not load also refuses the call.
+            assert!(!result.content.contains("is not a valid gate policy file"), "{command}: {}", result.content);
+            assert!(result.is_error && result.status != Status::Waiting, "{command}: {result:?}");
+            assert!(result.content.contains("kj yield"), "the refusal must name the command: {}", result.content);
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn explicit_yield_allow_ends_the_turn_in_one_inference() {
+    tokio::task::LocalSet::new().run_until(async {
+        for origin in [TurnOrigin::Autonomous, TurnOrigin::Interactive] {
+            yield_turn_in_epoch(origin, false, yield_shell_batch(&["kj yield --inert --reason wait"]), 1,
+                None, false, YieldGate::NarrowAllow).await;
+        }
+        yield_turn_in_epoch(TurnOrigin::Autonomous, true, yield_shell_batch(&["kj yield --done --feedback checked"]), 1,
+            Some("report:done:checked"), false, YieldGate::NarrowAllow).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn explicit_yield_allow_leaves_other_commands_asking() {
+    tokio::task::LocalSet::new().run_until(async {
+        for command in ["echo ordinary", "kj fork --name other"] {
+            yield_turn_in_epoch(TurnOrigin::Interactive, true, yield_shell_batch(&[command]), 1,
+                None, false, YieldGate::NarrowAllowOrdinary).await;
+        }
+    }).await;
+}
+
+/// The same commands ask when no key names `kj yield`.
+#[tokio::test]
+async fn uncovered_commands_ask_without_a_yield_key() {
+    tokio::task::LocalSet::new().run_until(async {
+        for command in ["echo ordinary", "kj fork --name other"] {
+            yield_turn_in_epoch(TurnOrigin::Interactive, true, yield_shell_batch(&[command]), 1,
+                None, false, YieldGate::PlainAskOrdinary).await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn explicit_yield_allow_does_not_cover_a_composed_program() {
+    composed_yield_is_rejected(YieldGate::NarrowAllow).await;
+}
+
+#[tokio::test]
+async fn composed_yield_under_plain_ask_never_opens_an_executable_ask() {
+    composed_yield_is_rejected(YieldGate::PlainAsk).await;
+}
+
+#[tokio::test]
+async fn explicit_yield_deny_wins_over_an_uncovered_allow() {
+    tokio::task::LocalSet::new().run_until(async {
+        // An autonomous turn that ends on text reports `ended`; a report from
+        // the denied yield would read `done`.
+        for (origin, command, report) in [
+            (TurnOrigin::Interactive, "kj yield --inert --reason wait", None),
+            (TurnOrigin::Autonomous, "kj yield --done --feedback denied", Some("report:ended:")),
+        ] {
+            let blocks = yield_turn_in_epoch(origin, true, yield_shell_batch(&[command]), 2, report, false,
+                YieldGate::DenyYield).await;
+            let result = blocks.iter().find(|b| b.kind == BlockKind::ToolResult).expect("denied yield result");
+            assert!(result.is_error && result.status != Status::Waiting
+                && result.content.contains("denied by the gate policy")
+                && result.content.contains("global config denies kj yield"), "{command}: {result:?}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn yield_from_a_superseded_epoch_cannot_commit_a_report_or_go_inert() {
+    tokio::task::LocalSet::new().run_until(async {
+        for command in ["kj yield --done --feedback stale", "kj yield --inert --reason stale"] {
+            yield_turn_in_epoch(TurnOrigin::Autonomous, true, yield_shell_batch(&[command]), 2,
+                Some("report:ended:"), true, YieldGate::Allow).await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn yield_inert_ends_once_without_an_autonomous_ended_report() {
+    tokio::task::LocalSet::new().run_until(async {
+        // The same shell-only roster normally reports `ended` on a text reply.
+        yield_turn(TurnOrigin::Autonomous, false, yield_shell_batch(&["echo ordinary"]), 2, Some("report:ended:")).await;
+        for origin in [TurnOrigin::Autonomous, TurnOrigin::Interactive] {
+            let blocks = yield_turn(origin, false, yield_shell_batch(&["kj yield --inert --reason 'need input'"]), 1, None).await;
+            assert!(blocks.iter().any(|b| b.kind == BlockKind::ToolResult && !b.is_error));
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn yield_reports_match_done_status_and_conditional_delivery_in_one_inference() {
+    tokio::task::LocalSet::new().run_until(async {
+        for (flag, status) in [("done", "done"), ("blocked", "blocked"), ("gave-up", "gave_up"), ("refused", "refused")] {
+            let command = format!("kj yield --{flag} --feedback '  checked  '");
+            let mut direct = done_call("direct");
+            let StreamEvent::ToolUse { input, .. } = &mut direct[0] else { unreachable!() };
+            *input = serde_json::json!({"status": status, "feedback": "  checked  "});
+            let expected = format!("report:{status}:checked");
+            for batch in [direct, yield_shell_batch(&[&command])] {
+                yield_turn(TurnOrigin::Autonomous, true, batch, 1, Some(&expected)).await;
+            }
+        }
+        yield_turn(TurnOrigin::Interactive, true, yield_shell_batch(&["kj yield --done --feedback checked"]), 1, None).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn yield_mixed_spoofed_denied_and_invalid_calls_leave_the_turn_usable() {
+    tokio::task::LocalSet::new().run_until(async {
+        for (grant_done, commands, rejected) in [
+            (true, vec!["kj yield --done --feedback mixed", "echo sibling"], true),
+            (true, vec!["echo 'kj yield --done --feedback forged'"], false),
+            (false, vec!["kj yield --blocked --feedback denied"], true),
+            (true, vec!["kj yield --inert --reason x --done --feedback invalid"], true),
+            (true, vec!["kj yield --help"], false),
+        ] {
+            let blocks = yield_turn(TurnOrigin::Interactive, grant_done, yield_shell_batch(&commands), 2, None).await;
+            let result = blocks.iter().find(|b| b.kind == BlockKind::ToolResult).unwrap();
+            assert_eq!(result.is_error, rejected, "{commands:?}: {result:?}");
+            if !grant_done {
+                assert!(result.content.contains("builtin.turn:done"), "{result:?}");
+            } else if commands[0].starts_with("echo ") {
+                assert!(result.content.contains("kj yield --done --feedback forged"), "{result:?}");
+            } else if commands[0] == "kj yield --help" {
+                assert!(result.content.contains("--inert") && result.content.contains("--feedback"), "{result:?}");
+            }
+        }
+    }).await;
+}
+
 /// An autonomous turn in a context offered `done`, as `kj drive` starts one.
 async fn turn_offering_done(name: &str, script: Vec<Vec<crate::llm::StreamEvent>>)
     -> (TurnStopReason, Vec<kaijutsu_types::BlockSnapshot>)
