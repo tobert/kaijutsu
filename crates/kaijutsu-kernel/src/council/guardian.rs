@@ -611,7 +611,7 @@ pub(crate) async fn judge(
         &resolved.tunables,
     );
     let call = |_| async {
-        let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Guardian, provider.name(), &resolved.model);
+        let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Guardian, &resolved.backend, &resolved.model);
         let reply = provider.prompt_with_system(opts.clone(), &text).await;
         let usage = match &reply {
             Ok(reply) => Some(&reply.usage),

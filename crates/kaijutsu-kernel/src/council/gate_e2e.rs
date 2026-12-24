@@ -4702,7 +4702,7 @@ async fn a_decisions_judges_spend_reaches_the_judged_context() {
     use crate::kernel_db::{RawUsage, SideCost};
     use kaijutsu_council::test_server::reply;
     let counted = |input, output| SideCost::Counted { usage: RawUsage { input, output, ..Default::default() }, price_id: None };
-    let unusable = r#"{"answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2}}"#;
+    let unusable = r#"{"model": "jev-x", "answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2}}"#;
     let costed = r#"{"answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2, "cost": 0.00125}}"#;
     for (replies, want) in [
         (vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], vec![counted(900, 1)]),
@@ -4715,6 +4715,11 @@ async fn a_decisions_judges_spend_reaches_the_judged_context() {
         let _ = rig.submit("echo spend-recorded").await;
         let want: Vec<_> = want.into_iter().map(|cost| ("judge".to_string(), 1, cost)).collect();
         assert_eq!(side_calls(&rig), want);
+        if want.contains(&("judge".to_string(), 1, counted(700, 2))) {
+            let served: Option<String> = rig.d.kernel_db().lock().conn_for_ledger()
+                .query_row("SELECT served_model FROM side_calls", [], |row| row.get(0)).unwrap();
+            assert_eq!(served.as_deref(), Some("jev-x"), "an unusable reply still named its model");
+        }
         rig.finish().await;
     }
 }
@@ -4729,6 +4734,9 @@ async fn a_chat_guardians_spend_reaches_the_judged_context() {
         let calls = side_calls(&rig);
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!((calls[0].0.as_str(), calls[0].1), ("guardian", 1));
+        // Prices are keyed by the backend's name, not by its kind.
+        let groups = rig.d.kernel_db().lock().side_call_groups(rig.ctx.inv.context_id.unwrap()).unwrap();
+        assert_eq!((groups[0].provider.as_str(), groups[0].model.as_str()), ("guardian", "guardian-model"));
         rig.finish().await;
     }
 }

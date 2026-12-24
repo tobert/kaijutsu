@@ -220,7 +220,7 @@ pub(crate) async fn judge(
         |left| {
             let request = client.decide_kept(&resolved.model, state.clone(), questions.clone(), left, Some(origin));
             async {
-                let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Judge, client.provider_name(), &resolved.model);
+                let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Judge, &resolved.backend, &resolved.model);
                 let decided = request.await;
                 spend.decided(&decided);
                 decided
@@ -237,15 +237,7 @@ pub(crate) async fn judge(
         return judged.missed(started, cause);
     }
     // A reply that names its model keeps it even when the answers do not match.
-    let served = match &decided.result {
-        Ok(response) => Some(response.model.clone()),
-        Err(_) => decided
-            .raw
-            .as_deref()
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string)),
-    };
-    if let Some(model) = &served {
+    if let Some(model) = &decided.served_model {
         judged.keep_served_model(model);
     }
     let response = match decided.result {

@@ -1022,6 +1022,8 @@ pub struct Decided {
     /// The usage the reply reported, read whether or not its answers were
     /// usable. `None` when it reported none.
     pub usage: Option<DecisionUsage>,
+    /// The model that answered, read whether or not its answers were usable.
+    pub served_model: Option<String>,
     pub result: Result<DecisionResponse, DecideError>,
 }
 
@@ -1314,7 +1316,14 @@ impl Client {
         let (mut raw, mut answered) = (None, false);
         let result = self.decide_into(model, input, questions, timeout, origin, &mut raw, &mut answered).await;
         let usage = raw.as_deref().and_then(reported_usage);
-        Decided { raw, answered, usage, result }
+        let served_model = match &result {
+            Ok(response) => Some(response.model.clone()),
+            Err(_) => raw
+                .as_deref()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string)),
+        };
+        Decided { raw, answered, usage, served_model, result }
     }
 
     #[allow(clippy::too_many_arguments)]

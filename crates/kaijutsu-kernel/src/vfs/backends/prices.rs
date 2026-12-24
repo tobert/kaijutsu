@@ -42,13 +42,16 @@ impl PricesFs {
 
     /// The file `path` names, or `None` for the directory itself.
     fn resolve(path: &Path) -> VfsResult<Option<View>> {
-        let names: Vec<_> = path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy()),
-                _ => None,
-            })
-            .collect();
+        let mut names = Vec::new();
+        for c in path.components() {
+            match c {
+                Component::Normal(s) => names.push(s.to_string_lossy()),
+                Component::ParentDir => {
+                    names.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
         match names.as_slice() {
             [] => Ok(None),
             [name] if name == CURRENT => Ok(Some(View::Current)),
@@ -250,5 +253,6 @@ mod tests {
         assert!(matches!(fs.getattr(Path::new("nope.csv")).await, Err(VfsError::NotFound(_))));
         assert!(matches!(fs.read_all(Path::new("")).await, Err(VfsError::IsADirectory(_))));
         assert!(fs.read_only());
+        assert!(fs.getattr(Path::new("x/../current.csv")).await.is_ok(), "`..` leaves the directory before it");
     }
 }

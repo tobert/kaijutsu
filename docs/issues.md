@@ -974,6 +974,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Granular cost tracking.** Cost is tracked as a context lifetime total without per-model breakdowns or per-turn cost in `kj context turns`.
 - **Tool pricing & peak rates.** Provider-billed tool uses lack automated capture, and fixed pricing models undercount peak-rate or long-prompt billing tiers.
 - **Some calls still reach no record.** `runtime/side_calls.rs` records the guardian, the decisions judge, `kj gate replay` and `kj backend decide` by context and role. The council judge (`council/gate.rs::ask_within`) records nothing, and embedding replies' usage is never read. `kj decide` sends nothing yet; its live path should record each cell through `SideCall`.
+- **The meter names some turns' provider by kind.** `Provider::name` is `anthropic` or `deepseek` whatever the backend is called, and turns, summaries and distillations pass it to `gen_ai.*`. Calls outside a turn pass the backend's name, as `turns` and prices do.
 - **Cost by role stops at `kj context info`.** The wire and the TUI carry only the context's own subtotal.
 - **A call with no usage report leaves no trace.** A timeout or cancel before the counts arrive should read as unknown.
 - **Token counts overlap by provider.** `input` includes cached tokens for some providers and not others (`pricing.rs::InputStyle`), so a script that multiplies counts by the `/run/prices` rates would bill a cache hit twice. Record counts that do not overlap before exposing them.

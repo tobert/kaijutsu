@@ -266,9 +266,10 @@ fn side_costs_prefer_the_reported_cost_and_keep_unknown_apart() {
     db.insert_model_price(&new_price("m", 1_000, 1_000_000, 5_000_000)).unwrap();
     db.insert_model_price(&new_price("m", 5_000, 2_000_000, 5_000_000)).unwrap();
     let record = |role: &'static str, started_at, usage: Option<RawUsage>, reported_usd| {
+        let counts = usage.unwrap_or_default();
         db.insert_side_call(&NewSideCall {
             context_id: Some(ctx.context_id), role, provider: "anthropic", model: "m", served_model: None,
-            started_at, usage, reported_usd,
+            started_at, input_tokens: usage.map(|u| u.input), output_tokens: usage.map(|u| u.output), counts, reported_usd,
         })
     };
     let hundred = Some(RawUsage { input: 100, ..Default::default() });
@@ -278,11 +279,21 @@ fn side_costs_prefer_the_reported_cost_and_keep_unknown_apart() {
     record("guardian", 6_000, None, None).unwrap();
     record("judge", 6_000, hundred, Some(0.00125)).unwrap();
     record("judge", 6_000, None, Some(0.0)).unwrap();
+    // A stream cut after its input count: the count is kept, the cost is not known.
+    db.insert_side_call(&NewSideCall {
+        context_id: Some(ctx.context_id), role: "cut", provider: "anthropic", model: "m", served_model: None,
+        started_at: 6_000, input_tokens: Some(1_200), output_tokens: None, counts: RawUsage { input: 1_200, ..Default::default() },
+        reported_usd: None,
+    }).unwrap();
+    let kept: (Option<i64>, Option<i64>) = db.conn
+        .query_row("SELECT input_tokens, output_tokens FROM side_calls WHERE role = 'cut'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(kept, (Some(1_200), None));
     for bad in [-0.1, f64::NAN, f64::INFINITY] {
         assert!(record("judge", 1, None, Some(bad)).is_err(), "{bad}");
     }
     let costs = side_costs(&db, ctx.context_id, |_| Some(InputStyle::ExcludesCache)).unwrap();
     assert_eq!(costs["guardian"], ContextCost { micros: 300, priced_calls: 2, unpriced_calls: 2 });
+    assert_eq!(costs["cut"], ContextCost { micros: 0, priced_calls: 0, unpriced_calls: 1 });
     assert_eq!(costs["judge"], ContextCost { micros: 1_250, priced_calls: 2, unpriced_calls: 0 }, "a reported zero is a known cost");
     assert!(context_costs(&db, Some(ctx.context_id), |_| Some(InputStyle::ExcludesCache)).unwrap().is_empty());
 }

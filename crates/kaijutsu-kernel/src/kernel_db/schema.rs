@@ -658,8 +658,8 @@ CREATE TABLE IF NOT EXISTS turn_tool_uses (
 -- One row per reply to a call made about a context's work and not as one of
 -- its turns: `role` is what the call was for. `context_id` is the context it
 -- was about, or the one that asked. Token columns hold the provider's raw
--- counts, as in `turns`; NULL means the reply reported none, which is unknown
--- and not zero. `reported_cost_micros` is the provider's own figure in
+-- counts, as in `turns`; NULL means the reply did not report that count, which
+-- is unknown and not zero, and leaves the call's cost unknown. `reported_cost_micros` is the provider's own figure in
 -- micro-dollars, when it gives one.
 CREATE TABLE IF NOT EXISTS side_calls (
     call_id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -675,8 +675,7 @@ CREATE TABLE IF NOT EXISTS side_calls (
     cache_write_tokens    INTEGER,
     cache_write_1h_tokens INTEGER,
     reasoning_tokens      INTEGER,
-    reported_cost_micros  INTEGER CHECK (reported_cost_micros >= 0),
-    CHECK ((input_tokens IS NULL) = (output_tokens IS NULL))
+    reported_cost_micros  INTEGER CHECK (reported_cost_micros >= 0)
 );
 CREATE INDEX IF NOT EXISTS idx_side_calls_context ON side_calls(context_id, started_at);
 

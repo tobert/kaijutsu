@@ -588,7 +588,7 @@ impl KjDispatcher {
         };
         let choice = crate::llm::decisions::Choice::new(question, parsed);
         let spend = crate::runtime::side_calls::SideCall::begin(
-            self.kernel_db(), origin.map(|o| o.context), crate::runtime::side_calls::SideRole::Probe, client.provider_name(), model,
+            self.kernel_db(), origin.map(|o| o.context), crate::runtime::side_calls::SideRole::Probe, name, model,
         );
         let decided = client
             .decide_kept(model, state, std::collections::BTreeMap::from([("q".to_string(), choice.into())]),

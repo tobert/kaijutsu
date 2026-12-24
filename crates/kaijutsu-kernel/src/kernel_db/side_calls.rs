@@ -16,8 +16,11 @@ pub struct NewSideCall<'a> {
     /// The model the reply named, when it named one.
     pub served_model: Option<&'a str>,
     pub started_at: i64,
-    /// `None` when the reply reported no counts: unknown, never zero.
-    pub usage: Option<RawUsage>,
+    /// `None` when the reply did not report it: unknown, never zero.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// The raw counts; only its cache and reasoning counts are read here.
+    pub counts: RawUsage,
     /// What the provider said the call cost, in dollars.
     pub reported_usd: Option<f64>,
 }
@@ -29,7 +32,7 @@ pub enum SideCost {
     Reported(u64),
     /// Token counts, and the price in force for them if there is one.
     Counted { usage: RawUsage, price_id: Option<i64> },
-    /// Neither a cost nor counts were reported.
+    /// No cost was reported, and a count is missing.
     Unknown,
 }
 
@@ -52,7 +55,8 @@ impl KernelDb {
             Some(usd) if usd.is_finite() && (0.0..1_000_000.0).contains(&usd) => Some((usd * 1e6).round() as i64),
             Some(usd) => return Err(KernelDbError::Validation(format!("a reported cost of {usd} dollars is not usable"))),
         };
-        let count = |read: fn(&RawUsage) -> u64| call.usage.as_ref().map(|u| read(u) as i64);
+        let reported_any = call.input_tokens.is_some() || call.output_tokens.is_some();
+        let detail = |n: u64| reported_any.then_some(n as i64);
         self.conn.execute(
             "INSERT INTO side_calls (context_id, role, provider, model, served_model, started_at,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
@@ -65,12 +69,12 @@ impl KernelDb {
                 call.model,
                 call.served_model,
                 call.started_at,
-                count(|u| u.input),
-                count(|u| u.output),
-                count(|u| u.cache_read),
-                count(|u| u.cache_write),
-                count(|u| u.cache_write_1h),
-                count(|u| u.reasoning),
+                call.input_tokens.map(|n| n as i64),
+                call.output_tokens.map(|n| n as i64),
+                detail(call.counts.cache_read),
+                detail(call.counts.cache_write),
+                detail(call.counts.cache_write_1h),
+                detail(call.counts.reasoning),
                 reported,
             ],
         )?;
@@ -88,7 +92,7 @@ impl KernelDb {
              FROM (
                 SELECT s.*,
                        CASE WHEN s.reported_cost_micros IS NOT NULL THEN 'reported'
-                            WHEN s.input_tokens IS NULL THEN 'unknown'
+                            WHEN s.input_tokens IS NULL OR s.output_tokens IS NULL THEN 'unknown'
                             ELSE 'counted' END AS known,
                        (SELECT p.price_id FROM model_prices p
                          WHERE p.provider = s.provider AND p.model = s.model AND p.effective_from <= s.started_at

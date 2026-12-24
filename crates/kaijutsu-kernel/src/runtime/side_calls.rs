@@ -46,7 +46,9 @@ pub(crate) struct SideCall<'a> {
     /// The context the call was about; for a replay or a probe, the one that asked.
     context: Option<ContextId>,
     role: SideRole,
-    provider: &'a str,
+    /// The backend's name, which is what prices and turns are keyed by.
+    /// `Provider::name` is the kind for some backends and matches no price.
+    backend: &'a str,
     model: &'a str,
     started_at: i64,
 }
@@ -56,10 +58,10 @@ impl<'a> SideCall<'a> {
         db: &'a parking_lot::Mutex<KernelDb>,
         context: Option<ContextId>,
         role: SideRole,
-        provider: &'a str,
+        backend: &'a str,
         model: &'a str,
     ) -> Self {
-        Self { db, context, role, provider, model, started_at: kaijutsu_types::now_millis() as i64 }
+        Self { db, context, role, backend, model, started_at: kaijutsu_types::now_millis() as i64 }
     }
 
     /// Record a chat reply's usage. `None` counts are kept as unknown. These
@@ -75,9 +77,8 @@ impl<'a> SideCall<'a> {
         if !decided.answered && decided.usage.is_none() {
             return;
         }
-        let served = decided.result.as_ref().ok().map(|r| r.model.as_str());
         let usage = decided.usage.as_ref();
-        self.record(usage.map(|u| u.input_tokens), usage.map(|u| u.output_tokens), &None, served, usage.and_then(|u| u.cost));
+        self.record(usage.map(|u| u.input_tokens), usage.map(|u| u.output_tokens), &None, decided.served_model.as_deref(), usage.and_then(|u| u.cost));
     }
 
     fn record(
@@ -89,23 +90,25 @@ impl<'a> SideCall<'a> {
         reported_usd: Option<f64>,
     ) {
         let role = self.role.as_str();
-        let written = super::llm_stream::record_turn_spend(self.db, None, role, self.provider, self.model, input, output, extra)
+        let written = super::llm_stream::record_turn_spend(self.db, None, role, self.backend, self.model, input, output, extra)
             .and_then(|raw| {
                 self.db.lock().insert_side_call(&NewSideCall {
                     context_id: self.context,
                     role,
-                    provider: self.provider,
+                    provider: self.backend,
                     model: self.model,
                     served_model,
                     started_at: self.started_at,
-                    usage: (input.is_some() && output.is_some()).then_some(raw),
+                    input_tokens: input,
+                    output_tokens: output,
+                    counts: raw,
                     reported_usd,
                 })
             });
         if let Err(error) = written {
-            tracing::error!(%error, role, provider = self.provider, model = self.model, "a call's spend could not be recorded");
+            tracing::error!(%error, role, provider = self.backend, model = self.model, "a call's spend could not be recorded");
         } else if let Some(usd) = reported_usd {
-            kaijutsu_telemetry::record_llm_reported_cost(self.provider, self.model, role, usd);
+            kaijutsu_telemetry::record_llm_reported_cost(self.backend, self.model, role, usd);
         }
     }
 }

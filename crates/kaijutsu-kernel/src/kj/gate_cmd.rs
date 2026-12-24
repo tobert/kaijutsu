@@ -639,7 +639,7 @@ impl KjDispatcher {
             };
 
             let spend = SideCall::begin(
-                self.kernel_db(), origin.map(|o| o.context), SideRole::Replay, provider.name(), &resolved.model,
+                self.kernel_db(), origin.map(|o| o.context), SideRole::Replay, &resolved.backend, &resolved.model,
             );
             let (replay_allowed, replay_label, detail): (Option<bool>, &str, String) = if is_decisions {
                 let Some(client) = provider.decisions() else {

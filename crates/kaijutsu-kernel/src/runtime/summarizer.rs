@@ -170,6 +170,7 @@ struct OpenSummarizerTurn {
 }
 
 impl OpenSummarizerTurn {
+    /// `provider` is the backend's name, which prices are keyed by.
     fn begin(
         db: &Arc<parking_lot::Mutex<KernelDb>>,
         context_id: ContextId,
@@ -372,7 +373,7 @@ pub fn spawn_tool_call_gloss(
             kernel.kernel_db(),
             context_id,
             performer,
-            provider.name(),
+            &target.backend,
             &target.model,
         ) else {
             return;
@@ -519,7 +520,7 @@ pub fn spawn_user_prompt_gloss(
             kernel.kernel_db(),
             context_id,
             performer,
-            provider.name(),
+            &target.backend,
             &target.model,
         ) else {
             return;
@@ -682,7 +683,7 @@ mod tests {
             .llm()
             .write()
             .await
-            .register("mock", Arc::new(Provider::Mock(mock)));
+            .register("glosser", Arc::new(Provider::Mock(mock)));
 
         let ws = kernel
             .kernel_db()
@@ -732,7 +733,7 @@ mod tests {
                 let backend = db
                     .upsert_backend(&BackendRow {
                         backend_id: BackendId::new(),
-                        name: "mock".into(),
+                        name: "glosser".into(),
                         kind: "openai".into(),
                         base_url: Some("http://127.0.0.1:1".into()),
                         api_key_env: None,
@@ -759,7 +760,7 @@ mod tests {
                 })
                 .unwrap();
                 db.insert_model_price(&NewModelPrice {
-                    provider: "mock".into(),
+                    provider: "glosser".into(),
                     model: "luna-mini".into(),
                     effective_from: 0,
                     input: 100_000,
