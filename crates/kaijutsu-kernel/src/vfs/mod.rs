@@ -28,7 +28,7 @@ mod types;
 
 pub use activity::{ActivityCursor, ActivityDigest};
 pub use backends::{
-    AuthorityGuard, CasFs, cas_object_at, LocalBackend, MemoryBackend, RosterFs, SHARE_OP_TIMEOUT, ShareFs, ShareRegisterError,
+    AuthorityGuard, CasFs, cas_object_at, LocalBackend, MemoryBackend, PricesFs, RosterFs, SHARE_OP_TIMEOUT, ShareFs, ShareRegisterError,
     ShareRegistry, ShareRow,
 };
 pub use config_writes::{CONFIG_WRITES_FILE, ConfigWrites, Reach, ScopedVfs};

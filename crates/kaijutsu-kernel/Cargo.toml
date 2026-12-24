@@ -55,6 +55,9 @@ parking_lot = { workspace = true }
 # Read call baggage from kaish 0.19's OpenTelemetry context.
 kaish-opentelemetry = { package = "opentelemetry", version = "0.31" }
 
+# Price files (`src/price_csv.rs`)
+csv = "1.4"
+
 # Persistence
 rusqlite.workspace = true
 

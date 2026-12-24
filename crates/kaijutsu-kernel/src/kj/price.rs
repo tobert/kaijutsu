@@ -4,7 +4,7 @@
 //! adds a row, and the row in force when a turn started prices that turn.
 //! Rates are dollars per million tokens, written as decimals (`3`, `0.30`,
 //! `3.75`) and stored as integer micro-dollars. `list`, `history` and
-//! `tool-history` read; `set` and `set-tool` need the `config-write`
+//! `tool-history` read; `set`, `set-tool` and `import` need the `config-write`
 //! capability, which the root, director, console and mcp loadouts hold,
 //! because a price changes what every cost figure says.
 //!
@@ -15,6 +15,9 @@
 //! priced apart, in dollars per call, in `tool_prices`: `set-tool` takes a
 //! backend and a tool name where `set` takes a model and per-million-token
 //! rates. A tool use with no price counts as a call with no price.
+//!
+//! `/run/prices` serves both tables as CSV (`crate::price_csv`), and `import`
+//! appends the prices in such a file that differ from the ones in force.
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::ContentType;
@@ -114,6 +117,27 @@ enum PriceCommand {
         #[arg(long)]
         source: Option<String>,
     },
+    /// Append the prices in a CSV file that differ from the ones in force.
+    ///
+    /// Prints each change as old and new rates. All of the file is applied or
+    /// none of it. Models and tools the file does not name keep their price.
+    ///
+    /// The columns are those of `/run/prices/current.csv`:
+    /// provider,model,meter,unit,per,rate,from,source. The meters are input,
+    /// output, cache_read, cache_write_5m and cache_write_1h, in usd per
+    /// 1000000 tokens, and tool:<name>, in usd per 1 call with model empty. A
+    /// model needs input and output; a cache meter with no row becomes unknown.
+    /// `from` is unix milliseconds, and an empty one means now.
+    Import {
+        /// Absolute path of the CSV file
+        path: String,
+        /// Print the changes and write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow a changed price whose `from` is in the past, which changes what turns already run are said to have cost
+        #[arg(long)]
+        backdate: bool,
+    },
 }
 
 impl KjDispatcher {
@@ -175,6 +199,21 @@ impl KjDispatcher {
                     (false, None) => return KjResult::Err("kj price set-tool: --per-call is required (or --free)".into()),
                 };
                 self.price_set_tool(provider, tool, per_call, from, source, caller)
+            }
+            PriceCommand::Import { path, dry_run, backdate } => {
+                use crate::vfs::VfsOps;
+                if !dry_run && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "price") {
+                    return denied;
+                }
+                let read = self.kernel().vfs().read_all(std::path::Path::new(&path)).await;
+                let entries = match read.map_err(|e| e.to_string()).and_then(|text| crate::price_csv::parse(&text)) {
+                    Ok(entries) => entries,
+                    Err(e) => return KjResult::Err(format!("kj price import: {path}: {e}; nothing was written")),
+                };
+                match self.price_import(entries, dry_run, backdate, caller) {
+                    Ok(done) => done,
+                    Err(e) => KjResult::Err(format!("kj price import: {path}: {e}; nothing was written")),
+                }
             }
         }
     }
@@ -343,6 +382,72 @@ impl KjDispatcher {
         }
     }
 
+    /// Compare each entry with the price in force at its `from`, and append the
+    /// ones whose rates differ. One lock covers the comparison and the write.
+    fn price_import(
+        &self,
+        entries: Vec<crate::price_csv::Entry>,
+        dry_run: bool,
+        backdate: bool,
+        caller: &KjCaller,
+    ) -> Result<KjResult, String> {
+        use crate::price_csv::{Rates, Target};
+        let now = kaijutsu_types::now_millis() as i64;
+        let set_by = Some(caller.inv.actor_id);
+        let (mut models, mut tools) = (Vec::new(), Vec::new());
+        let (mut lines, mut changed) = (Vec::new(), Vec::new());
+        let mut unchanged = 0;
+        let db = self.kernel_db().lock();
+        for entry in entries {
+            let target = &entry.target;
+            let known = db.get_backend_by_name(target.provider()).map_err(|e| e.to_string())?;
+            if known.is_none() {
+                return Err(format!("no backend named '{}' (`kj backend list`)", target.provider()));
+            }
+            let from = entry.from.unwrap_or(now);
+            let old = match target {
+                Target::Model { provider, model } => {
+                    db.effective_model_price(provider, model, from).map(|p| p.as_ref().map(Rates::from))
+                }
+                Target::Tool { provider, tool } => {
+                    db.effective_tool_price(provider, tool, from).map(|p| p.as_ref().map(Rates::from))
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            if old == Some(entry.rates) {
+                unchanged += 1;
+                continue;
+            }
+            if from < now && !backdate {
+                return Err(format!(
+                    "{target} changes from {from}, which is in the past: leave from empty to change it from now, \
+                     or pass --backdate to reprice turns already run"
+                ));
+            }
+            let when = if from == now { String::new() } else { format!("  (from {from})") };
+            lines.push(format!("{target}  {}{when}", describe_change(old, entry.rates)));
+            changed.push(serde_json::Value::String(target.to_string()));
+            match (entry.target, entry.rates) {
+                (Target::Model { provider, model }, Rates::Model([Some(input), Some(output), cache_read, cache_write_5m, cache_write_1h])) => {
+                    models.push(NewModelPrice {
+                        provider, model, effective_from: from, input, output, cache_read, cache_write_5m, cache_write_1h,
+                        source: entry.source, set_by,
+                    });
+                }
+                (Target::Tool { provider, tool }, Rates::Tool(per_call)) => {
+                    tools.push(NewToolPrice { provider, tool, effective_from: from, per_call, source: entry.source, set_by });
+                }
+                (target, _) => return Err(format!("{target} has rates of the wrong kind")),
+            }
+        }
+        if !dry_run {
+            db.insert_prices(&models, &tools).map_err(|e| e.to_string())?;
+        }
+        let verb = if dry_run { "would change (dry run, nothing written)" } else { "changed" };
+        lines.push(format!("{} {verb}, {unchanged} unchanged", changed.len()));
+        Ok(KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(changed)))
+    }
+
     fn price_set(
         &self,
         provider: String,
@@ -424,7 +529,7 @@ fn parse_dollars_per_million(text: &str) -> Result<i64, String> {
 
 /// `text` dollars as micro-dollars, exactly; `unit` says what the number is
 /// for the error message.
-fn parse_dollars(text: &str, unit: &str) -> Result<i64, String> {
+pub(crate) fn parse_dollars(text: &str, unit: &str) -> Result<i64, String> {
     let bad = || format!("'{text}' is not a rate: write {unit}");
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let digits = |part: &str| part.chars().all(|c| c.is_ascii_digit());
@@ -444,12 +549,40 @@ fn parse_dollars(text: &str, unit: &str) -> Result<i64, String> {
 
 /// Micro-dollars as dollars, at least two decimals:
 /// `3_000_000` is `$3.00`, `75_000` is `$0.075`.
-fn dollars(micros: i64) -> String {
+pub(crate) fn dollars(micros: i64) -> String {
     let mut fraction = format!("{:06}", micros % 1_000_000);
     while fraction.len() > 2 && fraction.ends_with('0') {
         fraction.pop();
     }
     format!("${}.{fraction}", micros / 1_000_000)
+}
+
+/// The meters whose rate differs, as `meter old -> new`.
+fn describe_change(old: Option<crate::price_csv::Rates>, new: crate::price_csv::Rates) -> String {
+    use crate::price_csv::{METERS, Rates};
+    let show = |rate: Option<i64>| rate.map_or("unknown".to_string(), dollars);
+    match new {
+        Rates::Tool(per_call) => {
+            let old = match old {
+                Some(Rates::Tool(old)) => Some(old),
+                _ => None,
+            };
+            format!("{} -> {} per call", show(old), dollars(per_call))
+        }
+        Rates::Model(new) => {
+            let old = match old {
+                Some(Rates::Model(old)) => old,
+                _ => [None; 5],
+            };
+            let moved: Vec<String> = METERS
+                .iter()
+                .zip(old.into_iter().zip(new))
+                .filter(|(_, (old, new))| old != new)
+                .map(|(meter, (old, new))| format!("{meter} {} -> {}", show(old), show(new)))
+                .collect();
+            format!("{} per million tokens", moved.join("  "))
+        }
+    }
 }
 
 fn describe_tool_rate(price: &ToolPriceRow) -> String {
@@ -475,7 +608,8 @@ impl Classify for PriceArgs {
     fn effect(&self) -> Effect {
         match self.command {
             PriceCommand::List | PriceCommand::History { .. } | PriceCommand::ToolHistory { .. } => Effect::Read,
-            PriceCommand::Set { .. } | PriceCommand::SetTool { .. } => Effect::Write,
+            PriceCommand::Import { dry_run: true, .. } => Effect::Read,
+            PriceCommand::Set { .. } | PriceCommand::SetTool { .. } | PriceCommand::Import { .. } => Effect::Write,
         }
     }
 }
@@ -688,5 +822,124 @@ mod tests {
         let director = seat("director", &[Capability::House, Capability::ConfigWrite]);
         let done = d.dispatch(&set, &director).await;
         assert!(done.is_ok(), "{}", done.message());
+    }
+
+    const HEADER: &str = "provider,model,meter,unit,per,rate,from,source\n";
+
+    /// A dispatcher with `/run/prices` over its own database and a writable
+    /// `/scratch` for the file to import.
+    async fn with_files() -> KjDispatcher {
+        let d = seeded().await;
+        d.kernel().mount("/run/prices", crate::vfs::PricesFs::new(d.kernel_db().clone())).await;
+        d.kernel().mount("/scratch", crate::vfs::MemoryBackend::new()).await;
+        d
+    }
+
+    async fn import(d: &KjDispatcher, body: &str, flags: &[&str]) -> KjResult {
+        use crate::vfs::VfsOps;
+        d.kernel().vfs().write_all(std::path::Path::new("/scratch/p.csv"), body.as_bytes()).await.unwrap();
+        run(d, &[&["price", "import", "/scratch/p.csv"], flags].concat()).await
+    }
+
+    fn price_count(d: &KjDispatcher) -> usize {
+        let db = d.kernel_db().lock();
+        db.list_model_prices(None).unwrap().len() + db.list_tool_prices(None).unwrap().len()
+    }
+
+    /// The kernel's own file imports as no change, so an edited copy of it
+    /// changes only what was edited.
+    #[tokio::test]
+    async fn importing_the_current_file_changes_nothing() {
+        let d = with_files().await;
+        assert!(run(&d, &["price", "set", "anthropic/m", "--input", "3", "--output", "15", "--cache-read", "0.3"]).await.is_ok());
+        assert!(run(&d, &["price", "set-tool", "anthropic", "web_search", "--per-call", "0.01"]).await.is_ok());
+        let r = run(&d, &["price", "import", "/run/prices/current.csv"]).await;
+        assert!(r.is_ok() && r.message().contains("0 changed, 2 unchanged"), "{}", r.message());
+        assert_eq!(price_count(&d), 2);
+    }
+
+    #[tokio::test]
+    async fn import_appends_only_what_differs_and_shows_old_and_new() {
+        let d = with_files().await;
+        assert!(run(&d, &["price", "set", "anthropic/m", "--input", "3", "--output", "15", "--cache-read", "0.3"]).await.is_ok());
+        assert!(run(&d, &["price", "set", "anthropic/other", "--free"]).await.is_ok());
+        let body = format!("{HEADER}anthropic,m,input,usd,1000000,2.5,,page\nanthropic,m,output,usd,1000000,15,,page\n\
+            anthropic,,tool:web_search,usd,1,0.01,,page\n");
+
+        let dry = import(&d, &body, &["--dry-run"]).await;
+        assert!(dry.is_ok() && dry.message().contains("nothing written"), "{}", dry.message());
+        assert_eq!(price_count(&d), 2, "a dry run writes nothing");
+
+        let r = import(&d, &body, &[]).await;
+        assert!(r.is_ok(), "{}", r.message());
+        let said = r.message();
+        assert!(said.contains("anthropic/m  input $3.00 -> $2.50  cache_read $0.30 -> unknown per million tokens"), "{said}");
+        assert!(said.contains("anthropic tool web_search  unknown -> $0.01 per call"), "{said}");
+        assert!(said.contains("2 changed, 0 unchanged"), "{said}");
+        let row = d.kernel_db().lock().effective_model_price("anthropic", "m", i64::MAX).unwrap().unwrap();
+        assert_eq!((row.input, row.cache_read, row.source.as_str()), (2_500_000, None, "page"));
+        assert!(row.set_by.is_some(), "an import records who made it");
+        assert!(d.kernel_db().lock().effective_model_price("anthropic", "other", i64::MAX).unwrap().is_some());
+
+        let again = import(&d, &body, &[]).await;
+        assert!(again.message().contains("0 changed, 2 unchanged"), "{}", again.message());
+        assert_eq!(price_count(&d), 4, "the same file twice appends once");
+    }
+
+    /// A copy of current.csv carries old `from` times, so a rate edited in it
+    /// would reprice turns already run.
+    #[tokio::test]
+    async fn a_changed_price_in_the_past_needs_backdate() {
+        let d = with_files().await;
+        let body = format!("{HEADER}anthropic,,tool:web_search,usd,1,0.01,1000,\n");
+        let refused = import(&d, &body, &[]).await;
+        assert!(!refused.is_ok() && refused.message().contains("--backdate"), "{}", refused.message());
+        assert_eq!(price_count(&d), 0);
+        let r = import(&d, &body, &["--backdate"]).await;
+        assert!(r.is_ok() && r.message().contains("(from 1000)"), "{}", r.message());
+        assert_eq!(d.kernel_db().lock().effective_tool_price("anthropic", "web_search", 1000).unwrap().map(|p| p.per_call), Some(10_000));
+    }
+
+    /// One bad entry stops the file: the good one beside it is not written.
+    #[tokio::test]
+    async fn a_file_with_one_bad_entry_writes_nothing() {
+        let d = with_files().await;
+        let body = format!("{HEADER}anthropic,,tool:web_search,usd,1,0.01,,\nnosuchbackend,,tool:web_search,usd,1,0.01,,\n");
+        let r = import(&d, &body, &[]).await;
+        assert!(!r.is_ok() && r.message().contains("nosuchbackend") && r.message().contains("nothing was written"), "{}", r.message());
+        assert_eq!(price_count(&d), 0);
+        let missing = run(&d, &["price", "import", "/scratch/none.csv"]).await;
+        assert!(!missing.is_ok(), "{}", missing.message());
+    }
+
+    /// `insert_prices` rolls back the rows before a refused one.
+    #[tokio::test]
+    async fn a_refused_row_rolls_back_the_batch() {
+        let d = seeded().await;
+        let tool = |per_call| NewToolPrice {
+            provider: "anthropic".into(), tool: "t".into(), effective_from: 1, per_call, source: String::new(), set_by: None,
+        };
+        assert!(d.kernel_db().lock().insert_prices(&[], &[tool(1), tool(-1)]).is_err());
+        assert_eq!(price_count(&d), 0);
+    }
+
+    /// Writing needs `config-write`; a house seat may still see the changes.
+    #[tokio::test]
+    async fn import_needs_config_write_and_a_dry_run_does_not() {
+        use crate::mcp::{Capability, ContextToolBinding};
+        use crate::vfs::VfsOps;
+        let d = with_files().await;
+        let house = register_context(&d, Some("house"), None, PrincipalId::new());
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::House);
+        d.kernel_db().lock().upsert_context_binding(house, &binding).unwrap();
+        let caller = performer_caller(&d, house);
+        let body = format!("{HEADER}anthropic,,tool:web_search,usd,1,0.01,,\n");
+        d.kernel().vfs().write_all(std::path::Path::new("/scratch/p.csv"), body.as_bytes()).await.unwrap();
+        let denied = d.dispatch(&argv(&["price", "import", "/scratch/p.csv"]), &caller).await;
+        assert!(!denied.is_ok() && denied.message().contains("config-write"), "{}", denied.message());
+        let dry = d.dispatch(&argv(&["price", "import", "/scratch/p.csv", "--dry-run"]), &caller).await;
+        assert!(dry.is_ok(), "{}", dry.message());
+        assert_eq!(price_count(&d), 0);
     }
 }

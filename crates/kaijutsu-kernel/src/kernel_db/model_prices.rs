@@ -182,6 +182,19 @@ impl KernelDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Append every price or none of them.
+    pub fn insert_prices(&self, models: &[NewModelPrice], tools: &[NewToolPrice]) -> KernelDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for price in models {
+            self.insert_model_price(price)?;
+        }
+        for price in tools {
+            self.insert_tool_price(price)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The price in force for a model at `at`: the latest `effective_from` at
     /// or before it, the later insert winning a tie. `None` when no price
     /// applies, which is "unknown", never free.

@@ -49,6 +49,7 @@ pub mod midi_seed;
 pub mod model_resolution;
 pub mod path_watch;
 pub mod peers;
+mod price_csv;
 pub mod pricing;
 pub mod order_repair;
 pub mod roster;
