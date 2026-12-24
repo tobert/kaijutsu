@@ -815,10 +815,10 @@ async fn a_retried_cut_shares_the_steps_total_deadline() {
     }).await;
 }
 
-fn ablate_item() -> gogi_proto::control::Control {
-    gogi_proto::control::Control {
-        vector: gogi_proto::ContentId::parse(format!("blake3:{}", "a".repeat(64))).unwrap(),
-        op: gogi_proto::control::ControlOp::Ablate,
+fn ablate_item() -> nagaya_api::control::Control {
+    nagaya_api::control::Control {
+        vector: nagaya_api::ContentId::parse(format!("blake3:{}", "a".repeat(64))).unwrap(),
+        op: nagaya_api::control::ControlOp::Ablate,
         strength: 1.0,
         layers: Some([(12, 1.0)].into()),
     }
@@ -867,7 +867,7 @@ async fn a_turn_on_a_council_backend_sends_the_contexts_control_list() {
         }).await;
         assert!(completed.try_recv().is_some(), "the turn completes");
         let seen = seen.lock().unwrap();
-        let generation = seen.iter().find(|c| c.path.starts_with("/council/v2/generations")).expect("a generation was sent");
+        let generation = seen.iter().find(|c| c.path.starts_with("/v1/nagaya/generations")).expect("a generation was sent");
         let body: serde_json::Value = serde_json::from_str(&generation.body).unwrap();
         assert_eq!(body["context"]["control"], serde_json::json!([
             {"vector": format!("blake3:{}", "a".repeat(64)), "op": "ablate", "strength": 1.0, "layers": {"12": 1.0}}

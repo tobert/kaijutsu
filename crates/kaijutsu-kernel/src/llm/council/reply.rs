@@ -1,4 +1,4 @@
-//! Turn a council v2 generation's tokens and `done` into [`StreamEvent`]s.
+//! Turn a nagaya generation's tokens and `done` into [`StreamEvent`]s.
 //!
 //! Each token names its phase, so [`Reply::phased`] routes each piece by
 //! it and reads no markers. Each phase is trimmed the way the server trims
@@ -6,7 +6,7 @@
 //! checks that at the end: a difference is an error, never a block that
 //! disagrees with what the server holds as the reply.
 
-use gogi_proto::generation::{Finish as CouncilFinish, GenerationDone, Phase as CouncilPhase, ReplyToolCall};
+use nagaya_api::generation::{Finish as CouncilFinish, GenerationDone, Phase as CouncilPhase, ReplyToolCall};
 use kaijutsu_council::Json;
 
 use crate::llm::stream::{CouncilUsageExtra, StreamEvent, UsageExtra};
@@ -61,7 +61,7 @@ impl Reply {
         Self::Decisions(Box::new(runner))
     }
 
-    /// A council v2 piece in `phase`. A change of phase closes the block of
+    /// A nagaya piece in `phase`. A change of phase closes the block of
     /// the phase before it; a call's pieces and a phase this kernel does not
     /// know add no text.
     pub(super) fn phased(&mut self, phase: CouncilPhase, piece: &str) -> Vec<StreamEvent> {
@@ -71,7 +71,7 @@ impl Reply {
         }
     }
 
-    /// The events that end a council v2 generation. Its calls keep the ids
+    /// The events that end a nagaya generation. Its calls keep the ids
     /// the server gave them, which the next turn's tool results name.
     /// `model` and `weight_hash` are the server's identity.
     pub(super) fn done(
@@ -159,8 +159,8 @@ impl PhasedReply {
         let mut vibe = None;
         for decision in &done.decisions {
             if let Some(val) = decision.answers.get("vibe") {
-                if let Ok(gogi_proto::decision::ReadAnswer::Choice(c)) =
-                    serde_json::from_value::<gogi_proto::decision::ReadAnswer>(val.clone())
+                if let Ok(nagaya_api::decision::ReadAnswer::Choice(c)) =
+                    serde_json::from_value::<nagaya_api::decision::ReadAnswer>(val.clone())
                 {
                     vibe = kaijutsu_types::vibe::format_vibe_glyphs(
                         c.probabilities.iter().map(|(k, v)| (k.as_str(), *v)),
@@ -291,9 +291,9 @@ fn mismatch(what: &str, streamed: &str, done: &str) -> String {
 }
 
 /// Whitespace the server trims from each part, which a part's pieces and
-/// `done`'s text may differ by at either end (gogi's `is_edge_space`).
+/// `done`'s text may differ by at either end (`nagaya_api::generation::is_edge_space`).
 fn is_space(c: char) -> bool {
-    gogi_proto::generation::is_edge_space(c)
+    nagaya_api::generation::is_edge_space(c)
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +385,7 @@ mod tests {
         Ok(out)
     }
 
-    /// A council v2 piece goes to the block its phase names, with no
+    /// A nagaya piece goes to the block its phase names, with no
     /// marker read: a reasoning piece that spells `</think>` stays
     /// thinking, and a call's pieces add no text. `finish` maps to the
     /// kernel's stop reasons, and `done`'s seed is kept.

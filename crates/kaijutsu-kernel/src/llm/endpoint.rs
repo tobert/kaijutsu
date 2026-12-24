@@ -790,7 +790,7 @@ mod tests {
         let endpoint = Endpoints::default().get("http://nagaya:8091");
         let slot = endpoint.acquire(Instant::now()).await.unwrap();
         slot.failed_council(&kaijutsu_council::CouncilError::Stream {
-            error: gogi_proto::ErrorBody::new(gogi_proto::ErrorType::Unavailable, "spin").error,
+            error: nagaya_api::ErrorBody::new(nagaya_api::ErrorType::Unavailable, "spin").error,
             request_id: None,
         });
         assert_eq!(endpoint.status().cooldown, Some((FIRST_COOLDOWN, 503)));

@@ -29,14 +29,14 @@ pub(crate) const VIBE_SPEC_PATH: &str = "council/vibe.json";
 /// Build an optional [`Choice`] question from the `vibe` council spec JSON.
 pub(crate) fn vibe_choice_from_spec_json(text: &str) -> Result<Choice, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
-    let spec = gogi_proto::spec::parse_spec(&value, &gogi_proto::spec::SpecRules::default())
+    let spec = nagaya_api::spec::parse_spec(&value, &nagaya_api::spec::SpecRules::default())
         .map_err(|e| format!("invalid council spec: {e:?}"))?;
     let q = spec
         .questions
         .iter()
         .find(|q| q.id == VIBE_QUESTION)
         .ok_or_else(|| format!("spec lacks question {VIBE_QUESTION:?}"))?;
-    let gogi_proto::spec::QuestionKind::Choice { options, .. } = &q.kind else {
+    let nagaya_api::spec::QuestionKind::Choice { options, .. } = &q.kind else {
         return Err(format!("question {VIBE_QUESTION:?} is not a choice"));
     };
     let instructions = if spec.instructions.trim().is_empty() {

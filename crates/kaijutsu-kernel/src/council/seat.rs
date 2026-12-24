@@ -1,5 +1,5 @@
-//! A council context as a council v2 queue seat: an agent loop whose queue
-//! tool brings each case (gogi's `docs/council-api.md`, "Decisions").
+//! A council context as a nagaya queue seat: an agent loop whose queue
+//! tool brings each case (nagaya's `docs/spec.md`, "Decisions").
 //!
 //! The seat is the projected context (its system message, then its turns),
 //! a task message, and a first call to the queue tool. Each worked example
@@ -22,8 +22,8 @@
 
 use std::sync::OnceLock;
 
-use gogi_proto::spec::{Question, QuestionKind, Spec};
-use gogi_proto::{Context, Message, Role, Tool, ToolCall};
+use nagaya_api::spec::{Question, QuestionKind, Spec};
+use nagaya_api::{Context, Message, Role, Tool, ToolCall};
 use serde_json::json;
 
 use super::gate::{Submission, case_state, program_case_state};
@@ -165,7 +165,7 @@ fn options(question: &Question) -> Result<Vec<(String, String)>, String> {
         QuestionKind::Noul { .. } => vec![("yes".into(), "yes".into()), ("no".into(), "no".into())],
         QuestionKind::Text { .. } => {
             return Err(format!(
-                "the spec's text question `{}` has no letters for a council v2 queue seat to answer",
+                "the spec's text question `{}` has no letters for a nagaya queue seat to answer",
                 question.id
             ));
         }
@@ -251,7 +251,7 @@ fn queue_call(id: String, input: serde_json::Map<String, serde_json::Value>) -> 
     }
 }
 
-/// `body`, a projected council context, as a council v2 queue seat for
+/// `body`, a projected council context, as a nagaya queue seat for
 /// `spec`. `Err` when the spec holds a question a queue seat cannot
 /// answer, or the seat breaks the contract.
 pub(crate) fn queue_seat(body: Context, spec: &Spec) -> Result<Context, String> {
@@ -275,9 +275,9 @@ pub(crate) fn queue_seat(body: Context, spec: &Spec) -> Result<Context, String> 
     }
     seat.tools = vec![tool];
     seat.queue = Some(QUEUE_TOOL.to_string());
-    seat.check().map_err(|e| format!("the seat is not a council v2 context: {e}"))?;
+    seat.check().map_err(|e| format!("the seat is not a nagaya context: {e}"))?;
     let asked: Vec<(&str, usize)> = questions.iter().map(|(q, opts)| (q.id.as_str(), opts.len())).collect();
-    gogi_proto::decision::check_queue_schema(&seat, &asked).map_err(|e| format!("the seat's queue tool breaks the contract: {e}"))?;
+    nagaya_api::decision::check_queue_schema(&seat, &asked).map_err(|e| format!("the seat's queue tool breaks the contract: {e}"))?;
     Ok(seat)
 }
 
@@ -437,7 +437,7 @@ mod tests {
     fn an_example_that_names_a_missing_option_is_left_out() {
         let mut value = shell_bump().value;
         value["questions"][3]["criteria"][0]["option"] = json!("go");
-        let spec = gogi_proto::spec::parse_spec(&value, &crate::council::SPEC_RULES).unwrap();
+        let spec = nagaya_api::spec::parse_spec(&value, &crate::council::SPEC_RULES).unwrap();
         assert_eq!(spec.questions[3].id, "verdict");
         let seat = queue_seat(body(), &spec).unwrap();
         assert_eq!(seat.messages.iter().filter(|m| m.role == Role::Tool).count(), 0);

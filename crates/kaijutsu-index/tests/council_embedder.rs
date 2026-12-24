@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gogi_fake::{Config, FakeModel, Server};
+use nagaya_api_fake::{Config, FakeModel, Server};
 use kaijutsu_index::{CouncilEmbedder, CouncilEmbedderConfig, Embedder, EmbeddingPurpose};
 
 const EMBED: &str = "embed-toy-1";
@@ -91,7 +91,7 @@ async fn the_cache_identity_follows_the_servers_identity_and_the_dimensions() {
 #[tokio::test]
 async fn connect_refuses_what_the_server_cannot_embed() {
     let server = server_with(vec![FakeModel::embedding(EMBED, 7)], None);
-    let toy = "gogi-toy-1";
+    let toy = "nagaya-toy-1";
     for (what, model, dimensions, needle) in [
         ("an unknown model", "nope", 32, "nope"),
         ("a model that does not embed", toy, 32, "embed"),
@@ -153,10 +153,10 @@ async fn a_response_with_another_identity_is_refused() {
 
     let server = embedder_server();
     let http = reqwest::Client::new();
-    let identity = http.get(format!("{}/council/v2/identity", server.url())).send().await.unwrap().text().await.unwrap();
+    let identity = http.get(format!("{}/v1/nagaya/identity", server.url())).send().await.unwrap().text().await.unwrap();
     let embed = |input: &str| {
         let http = http.clone();
-        let url = format!("{}/council/v2/embeddings", server.url());
+        let url = format!("{}/v1/nagaya/embeddings", server.url());
         let body = serde_json::json!({"model": EMBED, "task": "document", "inputs": [input], "dimensions": 32});
         async move { http.post(url).json(&body).send().await.unwrap().text().await.unwrap() }
     };
@@ -176,9 +176,9 @@ async fn a_response_with_another_identity_is_refused() {
 /// test can change one field and serve the rest unchanged.
 async fn fake_replies(server: &Server) -> (serde_json::Value, serde_json::Value) {
     let http = reqwest::Client::new();
-    let identity = http.get(format!("{}/council/v2/identity", server.url())).send().await.unwrap().text().await.unwrap();
+    let identity = http.get(format!("{}/v1/nagaya/identity", server.url())).send().await.unwrap().text().await.unwrap();
     let body = serde_json::json!({"model": EMBED, "task": "document", "inputs": ["dimension probe"], "dimensions": 32});
-    let probe = http.post(format!("{}/council/v2/embeddings", server.url())).json(&body).send().await.unwrap().text().await.unwrap();
+    let probe = http.post(format!("{}/v1/nagaya/embeddings", server.url())).json(&body).send().await.unwrap().text().await.unwrap();
     (serde_json::from_str(&identity).unwrap(), serde_json::from_str(&probe).unwrap())
 }
 

@@ -1297,6 +1297,22 @@ common ground for a cursor, for tapping a bar, and for tying a reaction to the
 music. `frames.md` designs how a person's settings and reactions reach a model
 with the score, as reference and delta frames.
 
+## Moving off `gogi` onto `nagaya-api` (December 23)
+
+Kaijutsu previously depended on the external `gogi` protocol crate (`gogi-proto`)
+and spoke the `/council/v2/*` wire prefix. On 2026-12-23 the workspace switched
+to `nagaya-api` and `nagaya-client` directly, moving the nagaya-native wire
+routes to `/v1/nagaya/*` alongside standard OpenAI `/v1/*` compatibility.
+
+Keeping the kernel and `kaijutsu-council` aligned with `nagaya-api` removes the
+intermediate `gogi` dependency and separates nagaya-specific extensions
+(identity, specs, decisions, generations, objects, keeps, pins) cleanly under
+`/v1/nagaya/*` while leaving `/v1/*` for OpenAI-compatible clients.
+
+Follow-up the same day: `kaijutsu-council` dropped its duplicate `reqwest`
+client and SSE decoder and now delegates all HTTP/1.1 + SSE transport to
+`nagaya-client`, and the workspace pins `nagaya-{api,client,api-fake}` to
+`https://github.com/tobert/nagaya` rev `223b0db4f4281f58e2e597e89302f0d7e2200b16`.
 ## Responses continuity (December 23)
 
 Three days of logs showed that a Responses WebSocket left idle for more than

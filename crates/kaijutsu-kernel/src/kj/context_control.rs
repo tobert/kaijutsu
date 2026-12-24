@@ -7,8 +7,8 @@
 //! "Control lists".
 
 use clap::Subcommand;
-use gogi_proto::ContentId;
-use gogi_proto::control::{Control, ControlOp};
+use nagaya_api::ContentId;
+use nagaya_api::control::{Control, ControlOp};
 
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;

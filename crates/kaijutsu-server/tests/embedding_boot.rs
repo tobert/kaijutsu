@@ -82,9 +82,9 @@ async fn boot_probes_the_provider_and_indexes_at_the_configured_dimensions() {
 #[tokio::test]
 async fn boot_embeds_through_a_council_server() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = gogi_fake::Config::default();
-    config.models.push(gogi_fake::FakeModel::embedding("embed-toy-1", 7));
-    let council = gogi_fake::Server::start(config).unwrap();
+    let mut config = nagaya_api_fake::Config::default();
+    config.models.push(nagaya_api_fake::FakeModel::embedding("embed-toy-1", 7));
+    let council = nagaya_api_fake::Server::start(config).unwrap();
     let db = KernelDb::open(dir.path().join("kernel.db")).unwrap();
     let backend = db.upsert_backend(&BackendRow {
         backend_id: BackendId::new(),

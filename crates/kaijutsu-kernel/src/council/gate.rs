@@ -44,8 +44,8 @@ use approval_ledger::council::{
     CouncilQuestion, CouncilRead, CouncilServer, CouncilThreshold as RecordedThreshold, NewCouncilDecision,
 };
 use approval_ledger::types::{AskVerdict, NewSignal, Origin, SignalSourceKind, SignalVerdict};
-use gogi_proto::spec::{QuestionKind, Spec};
-use gogi_proto::decision::{
+use nagaya_api::spec::{QuestionKind, Spec};
+use nagaya_api::decision::{
     DecisionRequest, DecisionResponse, Pool, PoolMethod, PoolWeights, PooledAnswer, ReadAnswer,
 };
 use kaijutsu_council::CouncilError;
@@ -423,7 +423,7 @@ pub(crate) fn classify_case(
         verdict: verdict.clone(),
         rubric: rubric.clone(),
     };
-    if let Err(mismatch) = gogi_proto::math::verify(response, &request.expect()) {
+    if let Err(mismatch) = nagaya_api::math::verify(response, &request.expect()) {
         return miss(format!("the answer's numbers do not recompute ({mismatch})"), None);
     }
     if let Some(read) = &response.identity.spec_id
@@ -587,7 +587,7 @@ pub(crate) async fn bump_message(kernel: &crate::Kernel, bump: &BumpReason, atte
 
 /// What a read read, for a miss cause: its context's index, or the spec
 /// alone.
-fn read_of(read: &gogi_proto::decision::Read) -> String {
+fn read_of(read: &nagaya_api::decision::Read) -> String {
     read.context.map_or_else(|| "the spec".into(), |i| i.to_string())
 }
 
@@ -2462,8 +2462,8 @@ pub(crate) const MAX_PROGRAMS: usize = 8;
 pub(crate) mod test_support {
     //! verify()-consistent decision responses for tests.
 
-    use gogi_proto::decision::{DecisionRequest, DecisionResponse, PoolMethod, PoolWeights};
-    use gogi_proto::math::{self, Row, WeightSpec};
+    use nagaya_api::decision::{DecisionRequest, DecisionResponse, PoolMethod, PoolWeights};
+    use nagaya_api::math::{self, Row, WeightSpec};
 
     pub(crate) const OPTIONS: [&str; 3] = ["allow", "ask", "report"];
 
@@ -2582,8 +2582,8 @@ mod tests {
         format!("blake3:{}", "a".repeat(64))
     }
 
-    /// The spec with a `text` question, `effect`, from gogi's example.
-    fn example_spec() -> gogi_proto::spec::Spec {
+    /// The example spec with a `text` question, `effect`.
+    fn example_spec() -> nagaya_api::spec::Spec {
         crate::council::parse_spec(include_str!("../../../kaijutsu-council/tests/fixtures/spec.json")).unwrap()
     }
 
@@ -2613,7 +2613,7 @@ mod tests {
     }
 
     fn request() -> DecisionRequest {
-        let context = |text: &str| gogi_proto::Context::new(false, vec![gogi_proto::Message::user(text)]);
+        let context = |text: &str| nagaya_api::Context::new(false, vec![nagaya_api::Message::user(text)]);
         DecisionRequest {
             model: "test-council".into(),
             spec_id: spec_id(),
@@ -2636,7 +2636,7 @@ mod tests {
     #[test]
     fn the_test_answers_verify() {
         let req = request();
-        gogi_proto::math::verify(&decode(answer(&req, &ALLOW)), &req.expect()).expect("consistent");
+        nagaya_api::math::verify(&decode(answer(&req, &ALLOW)), &req.expect()).expect("consistent");
     }
 
     #[test]
@@ -2792,7 +2792,7 @@ mod tests {
     }
 
     fn prepared(contexts: &[ContextId]) -> Prepared {
-        let identity: gogi_proto::identity::ServedModel = serde_json::from_value(serde_json::json!({
+        let identity: nagaya_api::identity::ServedModel = serde_json::from_value(serde_json::json!({
             "model": "m", "status": "ready", "weight_hash": "w1", "tokenizer_hash": "t1", "template": "x", "engine": "e1",
             "limits": {"context_tokens": 1, "decision_context_tokens": 1, "snapshot_bytes": 1, "contexts_per_decision": 8,
                        "default_timeout_ms": 1000},
@@ -2802,7 +2802,7 @@ mod tests {
             client: kaijutsu_council::CouncilClient::new("http://127.0.0.1:1", Duration::from_millis(5)).unwrap(),
             endpoint: crate::llm::endpoint::Endpoints::default().get("http://127.0.0.1:1"),
             identity,
-            spec_id: gogi_proto::SpecId::parse(spec.id()).unwrap(),
+            spec_id: nagaya_api::SpecId::parse(spec.id()).unwrap(),
             spec,
             contexts: contexts
                 .iter()
@@ -2810,8 +2810,8 @@ mod tests {
                 .map(|(i, id)| super::super::sync::PreparedContext {
                     label: format!("c{i}"),
                     context_id: *id,
-                    seat: Box::new(gogi_proto::Context::new(false, vec![gogi_proto::Message::system(format!("seat {i}"))])),
-                    head: gogi_proto::SnapshotId::parse(format!("blake3:{}", i.to_string().repeat(64))).unwrap(),
+                    seat: Box::new(nagaya_api::Context::new(false, vec![nagaya_api::Message::system(format!("seat {i}"))])),
+                    head: nagaya_api::SnapshotId::parse(format!("blake3:{}", i.to_string().repeat(64))).unwrap(),
                     house_rules: false,
                 })
                 .collect(),
@@ -3131,7 +3131,7 @@ mod tests {
 
     #[test]
     fn a_bumper_spec_needs_a_proceed_option_and_a_bump_option() {
-        use gogi_proto::spec::QuestionKind;
+        use nagaya_api::spec::QuestionKind;
         let mut spec = crate::council::parse_spec(crate::config_seed::DEFAULT_COUNCIL_SHELL_BUMP).unwrap();
         assert_eq!(spec_lacks_pass(&spec, "proceed"), None);
         let cause = spec_lacks_pass(&example_spec(), "proceed").unwrap();

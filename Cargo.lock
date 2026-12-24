@@ -5446,40 +5446,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gogi-fake"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=8830357260086202c76feda1ccce672d70921140#8830357260086202c76feda1ccce672d70921140"
-dependencies = [
- "blake3",
- "gogi-proto",
- "gogi-toy",
- "indexmap 2.15.0",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gogi-proto"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=8830357260086202c76feda1ccce672d70921140#8830357260086202c76feda1ccce672d70921140"
-dependencies = [
- "blake3",
- "indexmap 2.15.0",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "gogi-toy"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=8830357260086202c76feda1ccce672d70921140#8830357260086202c76feda1ccce672d70921140"
-dependencies = [
- "gogi-proto",
- "serde_json",
-]
-
-[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6917,10 +6883,12 @@ dependencies = [
 name = "kaijutsu-council"
 version = "0.1.0"
 dependencies = [
- "gogi-fake",
- "gogi-proto",
+ "bytes",
+ "futures",
  "indexmap 2.15.0",
- "reqwest",
+ "nagaya-api",
+ "nagaya-api-fake",
+ "nagaya-client",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6967,11 +6935,11 @@ version = "0.1.0"
 dependencies = [
  "anndists",
  "async-trait",
- "gogi-fake",
- "gogi-proto",
  "hnsw_rs",
  "kaijutsu-council",
  "kaijutsu-types",
+ "nagaya-api",
+ "nagaya-api-fake",
  "ndarray",
  "petal-clustering",
  "reqwest",
@@ -7036,8 +7004,6 @@ dependencies = [
  "dunce",
  "eventsource-stream",
  "futures",
- "gogi-fake",
- "gogi-proto",
  "http",
  "hyper",
  "hyper-util",
@@ -7065,6 +7031,8 @@ dependencies = [
  "monty",
  "monty-alloc",
  "monty-types",
+ "nagaya-api",
+ "nagaya-api-fake",
  "notify",
  "oauth2",
  "opentelemetry 0.31.0",
@@ -7189,7 +7157,6 @@ dependencies = [
  "clap",
  "dashmap",
  "futures",
- "gogi-fake",
  "kaijutsu-abc",
  "kaijutsu-ansi",
  "kaijutsu-audio",
@@ -7205,6 +7172,7 @@ dependencies = [
  "kaish-kernel",
  "libc",
  "log",
+ "nagaya-api-fake",
  "parking_lot",
  "qrcodegen",
  "rand 0.10.4",
@@ -8299,6 +8267,58 @@ dependencies = [
  "rustc-hash 1.1.0",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nagaya-api"
+version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
+dependencies = [
+ "blake3",
+ "indexmap 2.15.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nagaya-api-fake"
+version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
+dependencies = [
+ "blake3",
+ "indexmap 2.15.0",
+ "nagaya-api",
+ "nagaya-toy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nagaya-client"
+version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nagaya-api",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "nagaya-toy"
+version = "0.1.0"
+source = "git+https://github.com/tobert/nagaya?rev=223b0db4f4281f58e2e597e89302f0d7e2200b16#223b0db4f4281f58e2e597e89302f0d7e2200b16"
+dependencies = [
+ "nagaya-api",
+ "serde_json",
 ]
 
 [[package]]
