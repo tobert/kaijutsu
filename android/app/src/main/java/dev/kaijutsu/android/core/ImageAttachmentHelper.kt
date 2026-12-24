@@ -2,9 +2,7 @@ package dev.kaijutsu.android.core
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.ByteArrayOutputStream
@@ -78,9 +76,10 @@ fun formatByteSize(bytes: Int): String = when {
 }
 
 /**
- * Load an image from a gallery [Uri], honor EXIF orientation, downscale to at
- * most [maxEdgePx] on the longest edge, and re-encode to JPEG (stripping EXIF
- * and GPS metadata). Everything stays strictly in RAM.
+ * Load an image from a gallery [Uri] via [ImageDecoder] (single open; handles
+ * JPEG, PNG, WebP, GIF, HEIC/HEIF, AVIF, Ultra HDR, and EXIF orientation
+ * automatically), downscale to at most [maxEdgePx] on the longest edge, and
+ * re-encode to JPEG (stripping EXIF and GPS metadata). Everything stays in RAM.
  */
 fun loadAndDownscaleImage(
     context: Context,
@@ -89,55 +88,31 @@ fun loadAndDownscaleImage(
     jpegQuality: Int = DEFAULT_IMAGE_JPEG_QUALITY,
 ): Result<StagedImage> = runCatching {
     val resolver = context.contentResolver
+    val source = ImageDecoder.createSource(resolver, uri)
 
-    // 1. Probe bounds without allocating pixels.
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        ?: error("Unable to open selected image")
-    val rawW = bounds.outWidth
-    val rawH = bounds.outHeight
-    if (rawW <= 0 || rawH <= 0) error("Selected file is not a readable image")
-
-    // 2. Read EXIF orientation before re-encoding strips all metadata.
-    val orientation = runCatching {
-        resolver.openInputStream(uri)?.use {
-            ExifInterface(it).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL,
-            )
-        } ?: ExifInterface.ORIENTATION_NORMAL
-    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-    // 3. Subsampled decode.
-    val decodeOpts = BitmapFactory.Options().apply {
-        inSampleSize = ImageScaleMath.computeInSampleSize(rawW, rawH, maxEdgePx)
-    }
-    val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-        ?: error("Failed to decode selected image")
-
-    // 4. Apply EXIF rotation/flip if needed.
-    val oriented = applyExifOrientation(decoded, orientation)
-    if (oriented !== decoded) decoded.recycle()
-
-    // 5. Final exact scale-down to maxEdgePx.
-    val (targetW, targetH) = ImageScaleMath.computeScaledDimensions(oriented.width, oriented.height, maxEdgePx)
-    val scaled = if (targetW == oriented.width && targetH == oriented.height) {
-        oriented
-    } else {
-        Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
-            if (it !== oriented) oriented.recycle()
+    val scaled = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        decoder.isMutableRequired = false
+        val srcW = info.size.width
+        val srcH = info.size.height
+        if (srcW > 0 && srcH > 0) {
+            val (targetW, targetH) = ImageScaleMath.computeScaledDimensions(srcW, srcH, maxEdgePx)
+            decoder.setTargetSize(targetW, targetH)
         }
     }
 
-    // 6. Compress to JPEG (strips EXIF/GPS tags) and keep a small thumbnail for Compose.
+    val targetW = scaled.width
+    val targetH = scaled.height
+
     val jpegBytes = ByteArrayOutputStream().use { out ->
         if (!scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
             error("JPEG compression failed")
         }
         out.toByteArray()
     }
-    val (thumbW, thumbH) = ImageScaleMath.computeScaledDimensions(scaled.width, scaled.height, PREVIEW_MAX_EDGE_PX)
-    val preview = if (thumbW == scaled.width && thumbH == scaled.height) {
+
+    val (thumbW, thumbH) = ImageScaleMath.computeScaledDimensions(targetW, targetH, PREVIEW_MAX_EDGE_PX)
+    val preview = if (thumbW == targetW && thumbH == targetH) {
         scaled
     } else {
         Bitmap.createScaledBitmap(scaled, thumbW, thumbH, true).also {
@@ -153,27 +128,6 @@ fun loadAndDownscaleImage(
         previewBitmap = preview,
         sourceLabel = label,
     )
-}
-
-private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
-    val matrix = Matrix()
-    when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-        ExifInterface.ORIENTATION_TRANSPOSE -> {
-            matrix.postRotate(90f)
-            matrix.postScale(-1f, 1f)
-        }
-        ExifInterface.ORIENTATION_TRANSVERSE -> {
-            matrix.postRotate(270f)
-            matrix.postScale(-1f, 1f)
-        }
-        else -> return bitmap
-    }
-    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
 private fun resolveDisplayName(context: Context, uri: Uri): String? = runCatching {

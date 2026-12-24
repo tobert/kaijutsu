@@ -23,6 +23,22 @@ pub(crate) struct DriveArgs {
     /// whatever is already in the context's block log.
     #[arg(long)]
     prompt: Option<String>,
+    /// Reasoning effort for this turn, or for `--for`. Afterwards the context
+    /// goes back to its own. `persistent` lets gpt-6.3-astra pace itself over
+    /// a long task, which can use more than `max`. Needs a GPT-6.1 or later
+    /// model on the Responses API, or gpt-6-astra. On a ChatGPT plan backend
+    /// each change reads the context once without the prompt cache.
+    #[arg(long, requires = "prompt", value_parser = crate::llm::effort::TURN_EFFORTS)]
+    effort: Option<String>,
+    /// Hold `--effort` for every turn in this span, however it starts: up to
+    /// 24 hours, such as `90m` or `8h`. A fork carries it; a plain rotation
+    /// ends it.
+    #[arg(long = "for", requires = "effort", value_name = "DURATION")]
+    span: Option<String>,
+    /// End a `--for` span with this turn and go back to the context's own
+    /// effort.
+    #[arg(long, requires = "prompt", conflicts_with = "effort")]
+    reset_effort: bool,
     /// Commit this turn's complete ABC output at this absolute track tick.
     #[arg(long, requires = "track")]
     score_at: Option<i64>,
@@ -187,6 +203,11 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj drive: {why}"));
         }
 
+        let record = match self.effort_record(target, &parsed) {
+            Ok(record) => record,
+            Err(why) => return KjResult::Err(format!("kj drive: {why}")),
+        };
+
         // A wake leaves a busy context alone before it writes anything. The
         // admission below settles the race with a turn that starts meanwhile.
         if parsed.if_idle && self.kernel().turn_in_flight(target) {
@@ -274,7 +295,16 @@ impl KjDispatcher {
                     Some(caller.inv.actor_id),
                     caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
                 ) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        if record.is_some()
+                            && let Err(e) = self.block_store().set_provider_payload(target, &id, record)
+                        {
+                            return KjResult::Err(format!(
+                                "kj drive: the prompt was written, but its effort was not, so no turn started: {e}"
+                            ));
+                        }
+                        id
+                    }
                     Err(e) => {
                         return KjResult::Err(format!(
                             "kj drive: failed to write seed block: {e}"
@@ -316,6 +346,49 @@ impl KjDispatcher {
             })),
         }
     }
+
+    /// What the seed asks for with `--effort`, `--for` and `--reset-effort`.
+    fn effort_record(&self, target: kaijutsu_types::ContextId, args: &DriveArgs) -> Result<Option<String>, String> {
+        use crate::llm::effort;
+        if args.reset_effort {
+            let (_, base) = self.takes_turn_effort(target).map_err(|why| format!("--reset-effort: {why}"))?;
+            return Ok(Some(effort::ask_payload(&base, Some(0))));
+        }
+        let Some(level) = &args.effort else { return Ok(None) };
+        let (model, _) = self.takes_turn_effort(target).map_err(|why| format!("--effort: {why}"))?;
+        if level == effort::PERSISTENT && !effort::model_persists(&model) {
+            return Err(format!("--effort: {model} has no persistent effort; gpt-6.3-astra does"));
+        }
+        let Some(span) = &args.span else { return Ok(Some(effort::ask_payload(level, None))) };
+        let ms = super::ledger::parse_since_duration_ms(span)
+            .ok()
+            .filter(|ms| (1..=effort::LONGEST_SPAN_MS).contains(ms))
+            .ok_or_else(|| format!("--for: '{span}' is not a length up to 24h, such as `90m` or `8h`"))?;
+        Ok(Some(effort::ask_payload(level, Some(kaijutsu_types::now_millis() as i64 + ms))))
+    }
+
+    /// The model and slot effort of `target`; `Err` when it cannot change its
+    /// reasoning effort inside a conversation.
+    fn takes_turn_effort(&self, target: kaijutsu_types::ContextId) -> Result<(String, String), String> {
+        use crate::model_resolution::{MODEL, RoleSlot, role_slot};
+        let slot = match role_slot(&self.kernel_db().lock(), target, MODEL).map_err(|e| e.to_string())? {
+            RoleSlot::Slot(slot) => slot,
+            RoleSlot::None(none) => return Err(none.refusal()),
+        };
+        let model = format!("{}/{}", slot.backend, slot.slot.model);
+        if !crate::llm::effort::supports_updates(slot.kind(), &slot.slot.model) {
+            return Err(format!("{model} cannot change effort inside a conversation"));
+        }
+        let Some(base) = slot.slot.effort.clone() else {
+            return Err(format!(
+                "{} runs {model} with no effort set, so there is none to go back to; set one with \
+                 `kj character model set '{}' '{model}' --effort '<effort>'`, then rotate the context",
+                slot.context, slot.character
+            ));
+        };
+        Ok((slot.slot.model.clone(), base))
+    }
+
     /// The answer for `--if-idle` on a context with a turn running: success,
     /// with nothing started.
     fn drive_busy(target: kaijutsu_types::ContextId) -> KjResult {
@@ -1137,6 +1210,28 @@ mod tests {
             "privileged caller should bypass the drive gate: {}",
             result.message()
         );
+    }
+
+    /// A context that cannot change effort for a turn refuses `--effort`
+    /// before the prompt is written, and `--effort` needs a prompt to go on.
+    #[tokio::test]
+    async fn drive_effort_refuses_before_writing_the_prompt() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("here"), None, principal);
+        seed_with_block(&d, ctx, principal);
+        let c = performer_caller(&d, ctx);
+        let before = d.block_store().block_snapshots(ctx).unwrap().len();
+        for argv in [
+            vec![s("drive"), s("--prompt"), s("go"), s("--effort"), s("max")],
+            vec![s("drive"), s("--effort"), s("max")],
+            vec![s("drive"), s("--prompt"), s("go"), s("--effort"), s("max"), s("--reset-effort")],
+            vec![s("drive"), s("--prompt"), s("go"), s("--effort"), s("ultra")],
+        ] {
+            let result = d.dispatch(&argv, &c).await;
+            assert!(!result.is_ok() && result.message().contains("--effort"), "{argv:?}: {}", result.message());
+        }
+        assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), before, "a refused drive writes nothing");
     }
 
     #[tokio::test]

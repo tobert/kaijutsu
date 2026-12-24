@@ -216,7 +216,7 @@ impl World {
                     effort: slot.effort.clone(),
                     thinking_budget: slot.thinking_budget,
                     thinking_style: slot.thinking_style.clone(),
-                    decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+                    decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
                 })
                 .unwrap();
         }
@@ -457,7 +457,7 @@ impl World {
             effort: None,
             thinking_budget: None,
             thinking_style: None,
-            decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+            decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
         };
         self.db.set_character_model(&row).unwrap();
         row
@@ -465,6 +465,36 @@ impl World {
 
     fn roles(&self, ctx: &ContextRow) -> Vec<String> {
         self.slots(ctx).into_iter().map(|s| s.role).collect()
+    }
+}
+
+/// A context's window is the smaller of its character's cap and the model's
+/// window, and the cap alone when the window is unknown. `distill` is a
+/// one-shot and keeps the model's window.
+///
+/// Falsified by a cap that is ignored, or one that raises the window.
+#[test]
+fn a_character_cap_lowers_its_contexts_window() {
+    for (window, cap, want) in [
+        (Some(500_000), Some(272_000), Some(272_000)),
+        (Some(272_000), Some(500_000), Some(272_000)),
+        (Some(500_000), None, Some(500_000)),
+        (None, Some(272_000), Some(272_000)),
+    ] {
+        let w = world();
+        w.house();
+        let tunables = ModelTunablesRow { max_tokens: Some(4096), ..Default::default() };
+        w.model_row(w.deepseek, "ds-flash", tunables, window);
+        let who = w.character("capped");
+        let mut row = w.give_model(who, w.deepseek, "ds-flash", None);
+        row.context_cap = cap;
+        w.db.set_character_model(&row).unwrap();
+        assert_eq!(w.db.get_character_model(who).unwrap().unwrap().context_cap, cap);
+        let ctx = w.ctx("conv", "coder", None, None);
+        w.db.write_context_character(ctx.context_id, who, None, None).unwrap();
+        let bound = |role| w.db.context_slot(ctx.context_id, role).unwrap().unwrap().context_window;
+        assert_eq!(bound("model"), want, "window {window:?}, cap {cap:?}");
+        assert_eq!(bound("distill"), window);
     }
 }
 
@@ -686,7 +716,7 @@ fn a_root_character_refuses_a_model() {
             effort: None,
             thinking_budget: None,
             thinking_style: None,
-            decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+            decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
         })
         .unwrap_err()
         .to_string();
@@ -1869,7 +1899,7 @@ fn a_decisions_backend_serves_the_gate_and_never_a_chat_turn() {
     let judged = w.character("judged");
     w.db.set_character_model(&CharacterModelRow {
         principal_id: judged, backend_id: w.deepseek, model: "ds-flash".into(), max_tokens: Some(1024),
-        temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+        temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
     }).unwrap();
     let error = w.db.set_character_slot(&slot(judged, "distill")).unwrap_err().to_string();
     assert!(error.contains("jev") && error.contains("decisions") && error.contains("guardian"), "{error}");
@@ -1877,7 +1907,7 @@ fn a_decisions_backend_serves_the_gate_and_never_a_chat_turn() {
     let chat = w.character("chat");
     w.db.set_character_model(&CharacterModelRow {
         principal_id: chat, backend_id: jev, model: "typesafe/jev-1.13".into(), max_tokens: None,
-        temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+        temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
     }).unwrap();
     // Binding the decisions character as a guardian resolves live without max_tokens.
     w.db.set_character_guardian(judged, Some(chat)).unwrap();

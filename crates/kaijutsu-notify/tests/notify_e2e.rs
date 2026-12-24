@@ -409,7 +409,7 @@ fn start_with_private_assist() -> (std::net::SocketAddr, PrivateKey, PrivateKey,
                 principal_id: PrincipalId::new(), backend_id: backend.backend_id, model: "mock-model".into(),
                 max_tokens: Some(4096), temperature: None, top_p: None, effort: None, thinking_budget: None,
                 thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
-                replay_phase: None,
+                context_cap: None, replay_phase: None,
             };
             let origin = HumanOrigin::from_verified_user_key(amy);
             let assist = ensure_child(&kernel.kernel, &origin, console, model).expect("make the assist");

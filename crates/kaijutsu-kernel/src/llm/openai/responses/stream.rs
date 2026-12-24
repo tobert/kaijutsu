@@ -59,14 +59,19 @@ impl StateMachine {
         self
     }
 
+    /// Whether this is the first `value` of `what` this process has seen from
+    /// the backend and model, so a log line about it appears once.
+    fn first_sight(&self, what: &'static str, value: &str) -> bool {
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, &'static str, String)>>> =
+            std::sync::OnceLock::new();
+        let key = (self.origin.0.clone(), self.origin.1.clone(), what, value.to_string());
+        SEEN.get_or_init(Default::default).lock().expect("log dedupe mutex poisoned").insert(key)
+    }
+
     /// Log a `phase` the server put on a message, once per backend, model
     /// and value.
     fn note_server_phase(&self, phase: &str) {
-        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, String)>>> =
-            std::sync::OnceLock::new();
-        let key = (self.origin.0.clone(), self.origin.1.clone(), phase.to_string());
-        let fresh = SEEN.get_or_init(Default::default).lock().expect("phase dedupe mutex poisoned").insert(key);
-        if fresh {
+        if self.first_sight("phase", phase) {
             tracing::info!(
                 target: "llm.server_phase",
                 backend = %self.origin.0,
@@ -166,6 +171,29 @@ impl StateMachine {
     fn dispatch(&mut self, event: &Value) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "response.completed" | "response.incomplete" | "response.failed") {
+            let removed = removed_reasoning(&event["response"]);
+            if !removed.is_empty() {
+                tracing::warn!(
+                    target: "llm.reasoning_removed",
+                    backend = %self.origin.0,
+                    model = %self.origin.1,
+                    ?removed,
+                    "the API removed reasoning from the request; the model may redo that work"
+                );
+            }
+            if let Some(context) = event.pointer("/response/reasoning/context").and_then(Value::as_str)
+                && self.first_sight("reasoning context", context)
+            {
+                tracing::info!(
+                    target: "llm.reasoning_context",
+                    backend = %self.origin.0,
+                    model = %self.origin.1,
+                    context,
+                    "the turns whose reasoning the model reads"
+                );
+            }
+        }
         match kind {
             "response.output_item.added" => match item_type(event) {
                 "reasoning" => self.open(Phase::Thinking, &mut out),
@@ -262,7 +290,8 @@ impl StateMachine {
                 self.summary_index = None;
             }
             "message" => {
-                if let Some(phase) = item.get("phase").and_then(Value::as_str) {
+                let phase = item.get("phase").and_then(Value::as_str);
+                if let Some(phase) = phase {
                     self.note_server_phase(phase);
                 }
                 let annotations: Vec<Value> = item
@@ -274,11 +303,12 @@ impl StateMachine {
                     .flatten()
                     .cloned()
                     .collect();
-                if self.phase == Phase::Text && !annotations.is_empty() {
-                    out.push(StreamEvent::TextCitations(ProviderRaw {
-                        dialect: RESPONSES_DIALECT.into(),
-                        block: Value::Array(annotations),
-                    }));
+                if self.phase == Phase::Text && (phase.is_some() || !annotations.is_empty()) {
+                    let mut record = serde_json::json!({ "annotations": annotations });
+                    if let Some(phase) = phase {
+                        record["phase"] = Value::String(phase.into());
+                    }
+                    out.push(StreamEvent::TextCitations(ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: record }));
                 }
                 self.close_open(out)
             }
@@ -354,6 +384,18 @@ impl StateMachine {
         }
         self.summary_index = None;
     }
+}
+
+/// Reasoning items the API took out of the request, counted by its reason
+/// (`prefix_mismatch`, `model_mismatch`, `turn_boundary`, ...).
+fn removed_reasoning(response: &Value) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for change in response.get("input_transformations").and_then(Value::as_array).into_iter().flatten() {
+        if change["type"] == "reasoning" && change["action"] == "removed" {
+            *counts.entry(change["reason"].as_str().unwrap_or("unstated").to_string()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn item_type(event: &Value) -> &str {
@@ -502,11 +544,45 @@ mod tests {
             if id == "ws_1" && name == "web_search" && input["query"] == "latest rust" && raw.block == item && raw.dialect == RESPONSES_DIALECT));
         let result = events.iter().position(|e| matches!(e, StreamEvent::HostedResult { call_id, is_error: false, content, .. }
             if call_id == "ws_1" && content.contains("latest rust") && content.contains("https://blog.rust-lang.org/b")));
-        let cited = events.iter().position(|e| matches!(e, StreamEvent::TextCitations(raw) if raw.block == json!([annotation])));
+        let cited = events.iter().position(|e| matches!(e, StreamEvent::TextCitations(raw) if raw.block == json!({ "annotations": [annotation] })));
         let text_end = events.iter().position(|e| matches!(e, StreamEvent::TextEnd));
         assert!(call < result && result.is_some() && cited.is_some() && cited < text_end, "{events:?}");
         let Some(StreamEvent::Done { extra: Some(extra), .. }) = events.iter().find(|e| matches!(e, StreamEvent::Done { .. })) else { panic!("{events:?}") };
         assert_eq!(extra.hosted_tool_uses(), vec![("web_search", 1)], "{extra:?}");
+    }
+
+    /// The `phase` on a message rides on its text, so the next request can
+    /// put it back. A message with neither phase nor citations records nothing.
+    #[test]
+    fn a_message_phase_rides_on_its_text() {
+        let message = |phase: Option<&str>| {
+            let mut item = json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "hi", "annotations": [] }] });
+            if let Some(phase) = phase { item["phase"] = json!(phase) }
+            run(vec![
+                json!({ "type": "response.output_item.added", "item": { "type": "message" } }),
+                json!({ "type": "response.output_text.delta", "delta": "hi" }),
+                json!({ "type": "response.output_item.done", "item": item }),
+                completed(),
+            ])
+        };
+        let noted = message(Some("commentary"));
+        assert!(matches!(&noted[2], StreamEvent::TextCitations(raw)
+            if raw.block == json!({ "phase": "commentary", "annotations": [] }) && raw.dialect == RESPONSES_DIALECT), "{noted:?}");
+        assert_eq!(noted[3], StreamEvent::TextEnd);
+        assert!(!message(None).iter().any(|e| matches!(e, StreamEvent::TextCitations(_))));
+    }
+
+    /// Reasoning the API took out of the request is counted by its reason.
+    #[test]
+    fn removed_reasoning_is_counted_by_reason() {
+        let response = json!({ "input_transformations": [
+            { "type": "reasoning", "action": "removed", "reason": "prefix_mismatch", "id": "rs_1" },
+            { "type": "reasoning", "action": "removed", "reason": "prefix_mismatch", "id": "rs_2" },
+            { "type": "reasoning", "action": "removed", "reason": "model_mismatch", "id": "rs_3" },
+            { "type": "image", "action": "compressed" },
+        ] });
+        assert_eq!(removed_reasoning(&response), [("model_mismatch".to_string(), 1), ("prefix_mismatch".to_string(), 2)].into());
+        assert!(removed_reasoning(&json!({})).is_empty());
     }
 
     /// A search the provider could not finish is an error result.

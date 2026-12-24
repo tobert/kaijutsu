@@ -3527,7 +3527,7 @@ pub(crate) mod tests {
         db.set_character_model(&crate::kernel_db::CharacterModelRow {
             principal_id: judge, backend_id: nagaya.backend_id, model: s("judge-model"),
             max_tokens: judge_max_tokens, temperature: None, top_p: None, effort: None,
-            thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+            thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
         }).unwrap();
         drop(db);
         let seat = crate::kj::test_helpers::register_rooted_context(&d, Some("banto-seat"), banto);

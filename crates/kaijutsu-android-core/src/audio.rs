@@ -871,8 +871,8 @@ impl MobileAudioController {
         self.stage_bytes_to_tmp(wav_bytes, "wav").await
     }
 
-    /// Stage bounded clip bytes (`wav` or `mid`) to `/tmp/kaijutsu-mobile-<uuid>.<ext>`
-    /// over SFTP with `0o600` permissions.
+    /// Stage bounded clip bytes (`wav`, `mid`, or image) to
+    /// `/tmp/kaijutsu-mobile-<uuid>.<ext>` over SFTP with `0o600` permissions.
     pub async fn stage_bytes_to_tmp(
         &self,
         bytes: &[u8],
@@ -887,6 +887,10 @@ impl MobileAudioController {
         let safe_ext = match ext {
             "wav" => "wav",
             "mid" => "mid",
+            "jpg" => "jpg",
+            "png" => "png",
+            "webp" => "webp",
+            "gif" => "gif",
             other => return Err(format!("unsupported clip staging extension '{other}'")),
         };
         let hash = ContentHash::from_data(bytes);

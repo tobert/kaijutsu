@@ -95,6 +95,7 @@ fn is_foreign(block: &ContentBlock, dialect: &str) -> bool {
     match block {
         ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => raw.dialect != dialect,
         ContentBlock::CitedText { citations, .. } => citations.dialect != dialect,
+        ContentBlock::Effort { .. } => dialect != super::RESPONSES_DIALECT,
         _ => false,
     }
 }
@@ -179,6 +180,9 @@ fn lower_messages(messages: &[Message], dialect: &str) -> Option<(Vec<Message>, 
     for message in messages {
         match (&message.content, message.role) {
             (MessageContent::Blocks(blocks), Role::Assistant) if foreign(message) => lower_reply(blocks, dialect, &mut out),
+            // An effort change is a message of its own.
+            (MessageContent::Blocks(blocks), Role::User)
+                if foreign(message) && matches!(blocks[..], [ContentBlock::Effort { .. }]) => {}
             _ => out.push(message.clone()),
         }
         last_of.push(out.len().checked_sub(1));

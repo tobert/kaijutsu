@@ -92,15 +92,18 @@ pub struct CharacterModelRow {
     /// The shell output this model reads whole, in KiB, before the kernel
     /// cuts it to a preview. `None` takes the kernel default.
     pub preview_kib: Option<i64>,
+    /// The most tokens a context of this character should hold. Its contexts
+    /// take the smaller of this and the model's window. `None` is the window.
+    pub context_cap: Option<i64>,
     /// Answer length the ChatGPT plan route sends as `text.verbosity`:
     /// `low`, `medium` or `high`. `None` sends no `text` field.
     pub verbosity: Option<String>,
     /// Reasoning summary the ChatGPT plan route asks for: `none`, `auto`,
     /// `concise` or `detailed`. `None` asks for `auto`.
     pub reasoning_summary: Option<String>,
-    /// Whether the ChatGPT plan route replays a `phase` on assistant
-    /// messages, derived from their position in the turn: `on` or `off`.
-    /// `None` is `off`.
+    /// How the Responses API replays a `phase` on assistant messages. `None`
+    /// sends the ones the server recorded, `on` also derives one from position
+    /// where it recorded none, `off` sends none.
     pub replay_phase: Option<String>,
 }
 
@@ -141,7 +144,7 @@ pub(super) fn row_to_character_slot(row: &rusqlite::Row<'_>) -> SqliteResult<Cha
 
 pub(super) const CHARACTER_MODEL_COLS: &str = "principal_id, backend_id, model, max_tokens, temperature, \
                                     top_p, effort, thinking_budget, thinking_style, decide, preview_kib, \
-                                    verbosity, reasoning_summary, replay_phase";
+                                    verbosity, reasoning_summary, replay_phase, context_cap";
 
 pub(super) fn row_to_character_model(row: &rusqlite::Row<'_>) -> SqliteResult<CharacterModelRow> {
     Ok(CharacterModelRow {
@@ -159,6 +162,7 @@ pub(super) fn row_to_character_model(row: &rusqlite::Row<'_>) -> SqliteResult<Ch
         verbosity: row.get(11)?,
         reasoning_summary: row.get(12)?,
         replay_phase: row.get(13)?,
+        context_cap: row.get(14)?,
     })
 }
 
@@ -295,6 +299,9 @@ impl KernelDb {
             )),
             other => other,
         })?;
+        if let Some(cap) = row.context_cap.filter(|cap| *cap <= 0) {
+            return Err(KernelDbError::Validation(format!("context_cap must be a positive number of tokens (got {cap})")));
+        }
         if let Some(kib) = row.preview_kib {
             use crate::runtime::embedded_kaish::PreviewLimit;
             let (min, max) = (PreviewLimit::MIN_KIB as i64, PreviewLimit::MAX_KIB as i64);
@@ -305,7 +312,7 @@ impl KernelDb {
         self.conn.execute(
             &format!(
                 "INSERT INTO character_models ({CHARACTER_MODEL_COLS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(principal_id) DO UPDATE SET
                      backend_id = excluded.backend_id,
                      model = excluded.model,
@@ -319,7 +326,8 @@ impl KernelDb {
                      preview_kib = excluded.preview_kib,
                      verbosity = excluded.verbosity,
                      reasoning_summary = excluded.reasoning_summary,
-                     replay_phase = excluded.replay_phase"
+                     replay_phase = excluded.replay_phase,
+                     context_cap = excluded.context_cap"
             ),
             params![
                 blob_param(row.principal_id.as_bytes()),
@@ -336,6 +344,7 @@ impl KernelDb {
                 row.verbosity,
                 row.reasoning_summary,
                 row.replay_phase,
+                row.context_cap,
             ],
         )?;
         Ok(())

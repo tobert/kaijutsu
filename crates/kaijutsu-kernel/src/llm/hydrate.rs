@@ -358,6 +358,17 @@ impl HydrationState {
             return;
         }
 
+        // A change of effort is only that; its text is for people.
+        if let Some(effort) = crate::llm::effort::changed(block) {
+            self.flush_all();
+            self.messages.push(Message {
+                role: crate::llm::Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::Effort { effort }]),
+                turn_scoped: false,
+            });
+            return;
+        }
+
         match (block.role, block.kind) {
             // A hosted call and its result ride inside the reply that made
             // them, in place; they open no tool batch.
@@ -838,6 +849,7 @@ fn estimate_block(block: &ContentBlock) -> u64 {
         ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => {
             bytes_to_tokens(raw.block.to_string().len())
         }
+        ContentBlock::Effort { .. } => 0,
         ContentBlock::CitedText { text, citations } => bytes_to_tokens(text.len() + citations.block.to_string().len()),
         ContentBlock::Media { media_type, .. } => {
             if media_type.starts_with("audio/") || media_type.starts_with("video/") {
@@ -1705,6 +1717,7 @@ mod withheld_thinking_tests {
                 ContentBlock::Media { .. } => "image",
                 ContentBlock::HostedCall { .. } => "hosted_call",
                 ContentBlock::HostedResult { .. } => "hosted_result",
+                ContentBlock::Effort { .. } => "effort",
                 ContentBlock::CitedText { .. } => "cited_text",
             }).collect(),
         }).collect();

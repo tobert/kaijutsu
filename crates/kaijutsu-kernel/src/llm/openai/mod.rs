@@ -189,7 +189,7 @@ impl Client {
     /// `text/event-stream` response in a [`Stream`].
     pub async fn stream(&self, opts: BuildOpts, messages: Vec<Message>) -> LlmResult<Stream> {
         if self.wire_dialect() == Dialect::HostedOpenAi {
-            Self::check_effort(&opts)?;
+            Self::check_effort(&opts, false)?;
         }
         let body = build::build_request(&opts, &messages, true, self.wire_dialect(), &self.provider_name)?;
         let slot = crate::llm::endpoint::take_for_request(self.endpoint.as_ref(), self.slot_wait()).await?;
@@ -217,13 +217,19 @@ impl Client {
         Ok(Stream::from_response(response, slot))
     }
 
-    fn check_effort(opts: &BuildOpts) -> LlmResult<()> {
-        if let Some(mode @ ("persistent" | "ultra")) = opts.effort.as_deref() {
-            return Err(LlmError::InvalidRequest(format!(
-                "'{mode}' is a Codex execution mode, not an OpenAI reasoning effort"
-            )));
+    /// Refuse an effort name the request cannot carry. `persistent` needs the
+    /// Responses API and a model that has it.
+    fn check_effort(opts: &BuildOpts, responses: bool) -> LlmResult<()> {
+        use crate::llm::effort::{PERSISTENT, model_persists};
+        match opts.effort.as_deref() {
+            Some("ultra") => Err(LlmError::InvalidRequest(
+                "'ultra' is a Codex execution mode, not an OpenAI reasoning effort".into(),
+            )),
+            Some(PERSISTENT) if !responses || !model_persists(&opts.model) => Err(LlmError::InvalidRequest(format!(
+                "{} cannot run at effort 'persistent' here; gpt-6.3-astra on the Responses API can", opts.model
+            ))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub(super) async fn stream_api_responses(&self, opts: BuildOpts, messages: Vec<Message>) -> LlmResult<responses::Stream> {
@@ -254,7 +260,7 @@ impl Client {
         &self, opts: BuildOpts, messages: Vec<Message>, plan_token: Option<&str>, websockets: Option<&Arc<responses::ws::Pool>>,
     ) -> Result<responses::Stream, responses::OpenError> {
         use responses::OpenError;
-        Self::check_effort(&opts).map_err(OpenError::Other)?;
+        Self::check_effort(&opts, true).map_err(OpenError::Other)?;
         let body = if plan_token.is_some() {
             responses::build::build_request(&opts, &messages, &self.provider_name)
         } else {
@@ -778,7 +784,7 @@ mod tests {
             assert!(body.get("max_tokens").is_none());
             if kind == "openai-responses" {
                 assert_eq!(body["store"], false);
-                assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium"}));
+                assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium", "context": "all_turns"}));
                 assert_eq!(body["text"]["verbosity"], "medium");
                 assert_eq!(body["max_output_tokens"], 1024);
             } else {
@@ -838,10 +844,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn astra_modes_are_rejected_before_contacting_the_server() {
+    async fn unsupported_efforts_are_rejected_before_contacting_the_server() {
         let client = Client::new("test").with_base_url("http://127.0.0.1:0/v1");
-        for mode in ["persistent", "ultra"] {
-            let opts = BuildOpts::new("gpt-6.3-astra", 1024).with_effort(mode);
+        for (model, mode) in [("gpt-6.2-astra", "persistent"), ("gpt-6.3-astra", "ultra")] {
+            let opts = BuildOpts::new(model, 1024).with_effort(mode);
             let chat = client.clone().with_dialect(Dialect::HostedOpenAi);
             let err = chat.stream(opts.clone(), vec![]).await.err().unwrap();
             assert!(matches!(err, LlmError::InvalidRequest(ref message) if message.contains(mode)), "{err}");

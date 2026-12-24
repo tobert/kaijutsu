@@ -491,6 +491,29 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             assert!(seen[1].frames[0].get("previous_response_id").is_none());
         }
 
+        /// A connection waiting for its context's next request answers the
+        /// server's pings, so the server keeps it and the request continues.
+        ///
+        /// Falsified by a second connection, or a resend in full.
+        #[tokio::test]
+        async fn an_idle_connection_answers_pings_and_is_reused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(0) => Answer::EventsThenPing(response("resp_1", vec![call("call_1")])),
+                Ask::Frame(_) => Answer::Events(response("resp_2", vec![text("done")])),
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), "tok"));
+            let context = ContextId::new();
+            drain(&client, opts(context), vec![Message::user("go")]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            drain(&client, opts(context), after_call()).await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "the idle connection was lost: {seen:?}");
+            assert_eq!(seen[0].frames[1]["previous_response_id"], "resp_1");
+        }
+
         /// A 401 at the upgrade refreshes the bearer and connects again with
         /// the new one.
         #[tokio::test]

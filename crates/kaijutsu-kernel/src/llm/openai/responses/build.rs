@@ -3,8 +3,9 @@
 //!
 //! Sends `store: false`, `stream: true`, maps `system` messages to `developer`
 //! items (keeping them in the cached prefix rather than `instructions`), routes
-//! cache affinity via `session-id`/`prompt_cache_key`, and replays current-turn
-//! `encrypted_content` reasoning items behind [`REASONING_SIGNATURE_PREFIX`].
+//! cache affinity via `session-id`/`prompt_cache_key`, and replays
+//! `encrypted_content` reasoning items behind [`REASONING_SIGNATURE_PREFIX`]:
+//! every turn's for a model that [`reads_every_turn`], else the current turn's.
 
 use serde_json::{Value, json};
 
@@ -20,7 +21,18 @@ pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 /// backend in the warnings for knobs this route drops.
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
     warn_dropped(opts, backend_label);
-    common_request(opts, messages)
+    let mut body = common_request(opts, messages);
+    // The plan route refuses `configuration_update` from this client, so the
+    // effort in force is the request's own. A change then costs one read of
+    // the context without the prompt cache.
+    let input = body["input"].as_array_mut().expect("input is a list");
+    let in_force = input.iter().rev().find(|item| item["type"] == crate::llm::effort::UPDATE_ITEM)
+        .map(|item| item["reasoning"]["effort"].clone());
+    if let Some(effort) = in_force {
+        input.retain(|item| item["type"] != crate::llm::effort::UPDATE_ITEM);
+        body["reasoning"]["effort"] = effort;
+    }
+    body
 }
 
 /// A configurable Responses endpoint honors explicit output and sampling limits.
@@ -37,15 +49,23 @@ pub(in crate::llm::openai) fn api_request(opts: &BuildOpts, messages: &[Message]
     Ok(body)
 }
 
+/// Whether `model` takes `reasoning.context: "all_turns"`: GPT-5.6 and later.
+/// A name that gives no version keeps the model's default.
+fn reads_every_turn(model: &str) -> bool {
+    crate::llm::effort::gpt_version(model).is_some_and(|version| version >= (5, 6))
+}
+
 fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
+    let every_turn = reads_every_turn(&opts.model);
     // A drift arrives as a user message even during a tool round.
-    let reasoning_start = opts.history_len.unwrap_or_else(|| {
-        messages.iter().rposition(opens_a_turn).unwrap_or(0) + 1
-    });
+    let reasoning_start = if every_turn { 0 } else {
+        opts.history_len.unwrap_or_else(|| messages.iter().rposition(opens_a_turn).unwrap_or(0) + 1)
+    };
+    let recorded_phases = opts.replay_phase.as_deref() != Some("off");
     let mut input = Vec::with_capacity(messages.len() + 1);
     if let Some(system) = &opts.system {
         input.push(text_message("developer", "input_text", system));
@@ -58,10 +78,33 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
                 if matches!(msg.content, MessageContent::Text(_)) {
                     plain.push(input.len());
                 }
-                translate_assistant(msg, &mut input, i >= reasoning_start)
+                translate_assistant(msg, &mut input, i >= reasoning_start, recorded_phases)
             }
             Role::System => input.push(text_message("developer", "input_text", &plain_text(&msg.content))),
         }
+    }
+
+    // Changes from before a move to another model: one that takes none gets
+    // none, and one without the persistent mode gets its own effort instead.
+    let is_update = |item: &Value| item["type"] == crate::llm::effort::UPDATE_ITEM;
+    match &opts.effort {
+        Some(effort) if crate::llm::effort::model_takes_updates(&opts.model) => {
+            if !crate::llm::effort::model_persists(&opts.model) {
+                let unknown = crate::llm::effort::update_item(crate::llm::effort::PERSISTENT);
+                for item in input.iter_mut().filter(|item| **item == unknown) {
+                    *item = crate::llm::effort::update_item(effort);
+                }
+            }
+            // Of adjacent changes only the last counts, as Codex sends them.
+            input.dedup_by(|next, previous| {
+                let adjacent = is_update(next) && is_update(previous);
+                if adjacent {
+                    std::mem::swap(next, previous);
+                }
+                adjacent
+            });
+        }
+        _ => input.retain(|item| !is_update(item)),
     }
 
     if opts.replay_phase.as_deref() == Some("on") {
@@ -81,6 +124,9 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
         "none" => {}
         summary => body["reasoning"]["summary"] = Value::String(summary.into()),
     }
+    if every_turn {
+        body["reasoning"]["context"] = json!("all_turns");
+    }
     if let Some(verbosity) = &opts.verbosity {
         body["text"] = json!({ "verbosity": verbosity });
     }
@@ -88,7 +134,7 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
         body["prompt_cache_key"] = Value::String(session);
     }
     if let Some(effort) = &opts.effort {
-        body["reasoning"]["effort"] = Value::String(effort.clone());
+        body["reasoning"]["effort"] = Value::String(crate::llm::effort::wire(effort).into());
     }
     if opts.hosted.iter().any(|tool| tool.name == "web_search") {
         body["include"].as_array_mut().expect("include is a list").push(json!("web_search_call.action.sources"));
@@ -121,7 +167,8 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     body
 }
 
-/// Set `phase` on assistant message items, derived from position. A turn is
+/// Set `phase` on assistant message items whose own the server did not record,
+/// derived from position. A turn is
 /// the items from one user message to the next. A message with a
 /// `function_call` after it in its turn is `commentary`. The last message of
 /// a turn that a later user message closed, with no `function_call` after
@@ -141,7 +188,7 @@ fn tag_phases(input: &mut [Value], plain: &[usize]) {
         let last_call = turn.iter().rposition(|item| item["type"] == "function_call");
         let last_message = turn.iter().enumerate().rposition(|(i, item)| tagged(i, item));
         for (i, item) in turn.iter_mut().enumerate() {
-            if !tagged(i, item) {
+            if !tagged(i, item) || item.get("phase").is_some() {
                 continue;
             }
             if last_call.is_some_and(|call| i < call) {
@@ -238,6 +285,7 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
                     Err(marker) => parts.push(json!({ "type": "input_text", "text": marker })),
                 }
             }
+            ContentBlock::Effort { effort } => out.push(crate::llm::effort::update_item(effort)),
             ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
             ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
         }
@@ -248,9 +296,10 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
 }
 
 /// Assistant turn → reasoning, message and `function_call` items in block
-/// order. Adjacent text blocks share one message item. Reasoning goes only
-/// when `keep_reasoning`.
-fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool) {
+/// order. With `keep_phase`, a text block with a recorded `phase` is its own
+/// message item and carries it; other adjacent text blocks share one item.
+/// Reasoning goes only when `keep_reasoning`.
+fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool, keep_phase: bool) {
     let blocks = match &msg.content {
         MessageContent::Text(text) => {
             out.push(text_message("assistant", "output_text", text));
@@ -259,14 +308,30 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
         MessageContent::Blocks(blocks) => blocks,
     };
     let mut text: Vec<Value> = Vec::new();
-    let flush = |text: &mut Vec<Value>, out: &mut Vec<Value>| {
+    let mut phase: Option<&str> = None;
+    let flush = |text: &mut Vec<Value>, phase: Option<&str>, out: &mut Vec<Value>| {
         if !text.is_empty() {
-            out.push(json!({ "type": "message", "role": "assistant", "content": std::mem::take(text) }));
+            let mut item = json!({ "type": "message", "role": "assistant", "content": std::mem::take(text) });
+            if let Some(phase) = phase {
+                item["phase"] = Value::String(phase.into());
+            }
+            out.push(item);
         }
     };
     for block in blocks {
         match block {
             ContentBlock::Text { text: t } | ContentBlock::CitedText { text: t, .. } => {
+                let recorded = match block {
+                    // Lowering left only this dialect's own record.
+                    ContentBlock::CitedText { citations, .. } if keep_phase => citations.block.get("phase").and_then(Value::as_str),
+                    _ => None,
+                };
+                // A message with a recorded phase is one the server sent
+                // whole; joining two would change the history it checks.
+                if recorded.is_some() || recorded != phase {
+                    flush(&mut text, phase, out);
+                    phase = recorded;
+                }
                 text.push(json!({ "type": "output_text", "text": t }))
             }
             ContentBlock::Reasoning { text: summary, signature } => {
@@ -277,7 +342,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 if !keep_reasoning {
                     continue;
                 }
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 let summary: Vec<Value> = if summary.is_empty() {
                     Vec::new()
                 } else {
@@ -286,7 +351,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 out.push(json!({ "type": "reasoning", "summary": summary, "encrypted_content": encrypted }));
             }
             ContentBlock::ToolUse { id, name, input, .. } => {
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 out.push(json!({
                     "type": "function_call",
                     "call_id": id,
@@ -294,17 +359,17 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                     "arguments": input.to_string(),
                 }));
             }
-            ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
+            ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } | ContentBlock::Effort { .. } => {}
             // Lowering left only this dialect's own: the item is the call
             // and its answer, so it goes back once, as written.
             ContentBlock::HostedCall { raw, .. } => {
-                flush(&mut text, out);
+                flush(&mut text, phase, out);
                 out.push(raw.block.clone());
             }
             ContentBlock::HostedResult { .. } => {}
         }
     }
-    flush(&mut text, out);
+    flush(&mut text, phase, out);
 }
 
 #[cfg(test)]
@@ -381,7 +446,7 @@ mod tests {
         assert_eq!(v["stream"], true);
         assert!(v.get("instructions").is_none(), "{v}");
         assert_eq!(v["input"][0], json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "be brief" }] }));
-        assert_eq!(v["reasoning"], json!({ "summary": "auto", "effort": "high" }));
+        assert_eq!(v["reasoning"], json!({ "summary": "auto", "effort": "high", "context": "all_turns" }));
         assert_eq!(v["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(v["input"][1], json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }));
         for refused in [
@@ -448,6 +513,108 @@ mod tests {
         let v = body(BuildOpts::new("m", 1), &history);
         let kept: Vec<&str> = v["input"].as_array().unwrap().iter().filter_map(|i| i["encrypted_content"].as_str()).collect();
         assert_eq!(kept, ["NEW"], "{v}");
+    }
+
+    /// A model that reads every turn's reasoning gets all of ours back and is
+    /// asked to use it. A model that does not, or whose name says nothing,
+    /// gets the current turn's and its own default.
+    ///
+    /// Falsified by an earlier turn's reasoning missing, or `all_turns` sent
+    /// to a model that refuses it.
+    #[test]
+    fn a_model_that_reads_every_turn_gets_all_its_reasoning() {
+        let thought = |enc: &str| Message {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Reasoning { text: String::new(), signature: Some(format!("{REASONING_SIGNATURE_PREFIX}{enc}")) },
+                ContentBlock::Text { text: "ok".into() },
+            ]),
+            turn_scoped: false,
+        };
+        let history = [Message::user("one"), thought("OLD"), Message::user("two"), thought("NEW")];
+        for (model, all) in [("gpt-6.3-astra", true), ("gpt-6-luna", true), ("gpt-5.6-sol", true), ("gpt-5.5", false), ("local-model", false)] {
+            let mut opts = BuildOpts::new(model, 1);
+            opts.history_len = Some(3);
+            let v = body(opts, &history);
+            let kept: Vec<&str> = v["input"].as_array().unwrap().iter().filter_map(|i| i["encrypted_content"].as_str()).collect();
+            assert_eq!(kept, if all { vec!["OLD", "NEW"] } else { vec!["NEW"] }, "{model}");
+            assert_eq!(v["reasoning"].get("context").and_then(Value::as_str), all.then_some("all_turns"), "{model}");
+        }
+    }
+
+    /// The `phase` the server put on a message goes back on that message,
+    /// with no setting needed. Each such message stays its own item, as the
+    /// server sent it, and `replay_phase = off` sends no phase.
+    ///
+    /// Falsified by a missing, moved or merged phase.
+    #[test]
+    fn a_recorded_phase_is_replayed_as_the_server_wrote_it() {
+        let said = |text: &str, phase: &str| ContentBlock::CitedText {
+            text: text.into(),
+            citations: crate::llm::ProviderRaw { dialect: crate::llm::RESPONSES_DIALECT.into(), block: json!({ "phase": phase, "annotations": [] }) },
+        };
+        let reply = Message {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![said("looking", "commentary"), said("still looking", "commentary"), said("found it", "final_answer")]),
+            turn_scoped: false,
+        };
+        let history = [Message::user("go"), reply];
+        let v = body(BuildOpts::new("m", 1), &history);
+        assert_eq!(phases(&v), [Some("commentary".into()), Some("commentary".into()), Some("final_answer".into())], "{v}");
+        let off = body(BuildOpts::new("m", 1).with_replay_phase("off"), &history);
+        assert!(!off.to_string().contains("\"phase\""), "{off}");
+
+        // Citations stored before the phase was kept are a bare array.
+        let old = ContentBlock::CitedText {
+            text: "cited".into(),
+            citations: crate::llm::ProviderRaw { dialect: crate::llm::RESPONSES_DIALECT.into(), block: json!([{ "type": "url_citation" }]) },
+        };
+        let old = Message { role: Role::Assistant, content: MessageContent::Blocks(vec![old]), turn_scoped: false };
+        let v = body(BuildOpts::new("m", 1), &[Message::user("go"), old]);
+        assert_eq!(v["input"][1], json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "cited" }] }));
+    }
+
+    /// An effort change goes just before the message it applies from, and the
+    /// request's own effort stays; a model that refuses the item gets none.
+    ///
+    /// Falsified by a moved item, a changed request effort, or the item on a
+    /// model without support.
+    #[test]
+    fn an_effort_change_keeps_its_place() {
+        let api = |opts: BuildOpts, messages: &[Message]| api_request(&opts, messages, "test").unwrap();
+        let to = |effort: &str| Message { role: Role::User, content: MessageContent::Blocks(vec![ContentBlock::Effort { effort: effort.into() }]), turn_scoped: false };
+        let history = [Message::user("one"), Message::assistant("ok"), to("low"), to("max"), Message::user("two")];
+        let v = api(BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium"), &history);
+        assert_eq!(v["input"][2], json!({ "type": "configuration_update", "reasoning": { "effort": "max" } }));
+        assert_eq!(v["input"][3]["content"][0]["text"], "two");
+        assert_eq!(v["reasoning"]["effort"], "medium");
+        let paced = api(BuildOpts::new("gpt-6.3-astra", 1).with_effort("persistent"), &history);
+        assert_eq!(paced["reasoning"]["effort"], "disabled");
+        let moved = [Message::user("one"), to("persistent"), Message::user("two")];
+        let v = api(BuildOpts::new("gpt-6.1-sol", 1).with_effort("medium"), &moved);
+        assert_eq!(v["input"][1]["reasoning"]["effort"], "medium");
+        assert_eq!(api(BuildOpts::new("gpt-6.3-astra", 1), &moved)["input"].as_array().unwrap().len(), 2, "no effort of its own to go back to");
+        let old = api(BuildOpts::new("gpt-5.5", 1).with_effort("medium"), &history);
+        assert_eq!(old["input"].as_array().unwrap().len(), 3, "{old}");
+    }
+
+    /// The plan route refuses the item a change is made with, so there the
+    /// effort in force is the request's own.
+    ///
+    /// Falsified by an item on this route, or an effort other than the last.
+    #[test]
+    fn the_plan_route_takes_a_change_as_the_request_effort() {
+        let to = |effort: &str| Message {
+            role: Role::User, content: MessageContent::Blocks(vec![ContentBlock::Effort { effort: effort.into() }]), turn_scoped: false,
+        };
+        let opts = || BuildOpts::new("gpt-6.3-astra", 1).with_effort("medium");
+        let mut history = vec![Message::user("one"), to("max"), Message::assistant("ok"), Message::user("two"), to("persistent")];
+        let v = body(opts(), &history);
+        assert_eq!(v["reasoning"]["effort"], "disabled");
+        assert_eq!(v["input"].as_array().unwrap().len(), 3, "{v}");
+        history.push(to("medium"));
+        assert_eq!(body(opts(), &history)["reasoning"]["effort"], "medium");
+        assert_eq!(body(opts(), &history[..1])["reasoning"]["effort"], "medium");
     }
 
     /// Tools are function tools; a request without tools names none.
@@ -529,13 +696,12 @@ mod tests {
         assert!(first["content"][0].get("phase").is_none(), "phase sits on the item, not the part: {first}");
     }
 
-    /// Unless a character turns `replay_phase` on, no assistant message
-    /// carries a `phase`, whatever its position: the request is as it was
-    /// before the setting existed.
+    /// Unless a character turns `replay_phase` on, no `phase` is derived for a
+    /// message the server recorded none on.
     ///
     /// Falsified by a `phase` on any message when the setting is unset or off.
     #[test]
-    fn no_phase_is_sent_unless_replay_phase_is_on() {
+    fn no_phase_is_derived_unless_replay_phase_is_on() {
         let [call, result] = calls("c1", "looking");
         let history = [Message::user("one"), call, result, blocks_message("done"), Message::user("two")];
         for opts in [BuildOpts::new("m", 1), BuildOpts::new("m", 1).with_replay_phase("off")] {

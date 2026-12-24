@@ -195,7 +195,7 @@ fn build_user_block(
             }
         }
         ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => None,
-        ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => None,
+        ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } | ContentBlock::Effort { .. } => None,
     }
 }
 
@@ -242,7 +242,7 @@ fn build_assistant_block(
                 ..Default::default()
             })
         }
-        ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => None,
+        ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } | ContentBlock::Effort { .. } => None,
         // Lowering left only this dialect's own: each part goes back as
         // written, with its signature.
         // `build_request` refused any that does not parse.

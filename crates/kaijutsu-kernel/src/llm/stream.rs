@@ -47,7 +47,8 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
-    /// The citations of the open text block, before its `TextEnd`.
+    /// The provider's record of the open text block, before its `TextEnd`: its
+    /// citations and, from the Responses API, the message's `phase`.
     TextCitations(super::ProviderRaw),
     /// The provider called one of its hosted tools; the kernel records it
     /// and never runs it.
@@ -139,6 +140,7 @@ pub fn request_shape(opts: &BuildOpts, messages: &[super::Message]) -> String {
                         ContentBlock::HostedCall { raw, .. } => ("hosted_call", raw.block.to_string().len()),
                         ContentBlock::HostedResult { raw, .. } => ("hosted_result", raw.block.to_string().len()),
                         ContentBlock::CitedText { text, .. } => ("cited_text", text.len()),
+                        ContentBlock::Effort { .. } => ("effort", 0),
                         ContentBlock::Reasoning { text, .. } => {
                             reasoning += 1;
                             ("reasoning", text.len())
@@ -344,7 +346,8 @@ pub struct BuildOpts {
     pub verbosity: Option<String>,
     /// ChatGPT plan route reasoning summary (`none` | `auto` | `concise` | `detailed`).
     pub reasoning_summary: Option<String>,
-    /// ChatGPT plan route assistant `phase` replay (`on` | `off`).
+    /// Responses assistant `phase`: `on` also derives one where the server
+    /// recorded none, `off` sends none, unset replays the recorded ones.
     pub replay_phase: Option<String>,
     /// Count of messages already present before this turn's first inference.
     /// Standalone callers can leave the boundary unknown.

@@ -2,7 +2,8 @@
 //!
 //! Sends `response.create` frames and feeds the same event objects into
 //! [`super::Stream`]. [`Pool`] caches at most one idle connection per session
-//! (`IDLE_LIMIT` / `AGE_LIMIT`); connections close on failure or cancellation.
+//! (`IDLE_LIMIT` / `AGE_LIMIT`), whose pings a task answers while it waits
+//! ([`hold`]); connections close on failure or cancellation.
 //! Supports `previous_response_id` continuation (WS-only) and retries once in
 //! full before the first event, falling back to HTTP if upgrade fails or times out.
 
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -44,6 +47,55 @@ const RESEND_CODES: [&str; 2] = ["previous_response_not_found", "websocket_conne
 /// The longest a WebSocket upgrade may take; a slower one goes over HTTP.
 const UPGRADE_LIMIT: Duration = Duration::from_secs(30);
 
+/// How often a parked connection pings the server.
+const PING_EVERY: Duration = Duration::from_secs(25);
+
+/// The longest a ping or pong may take to send before the connection counts
+/// as lost.
+const PING_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest a request waits for its idle connection before it opens a new
+/// one.
+const HAND_BACK_LIMIT: Duration = Duration::from_secs(1);
+
+/// Keep `socket` alive until `stop` fires, then hand it back. The server
+/// drops a connection that leaves its pings unanswered, and a socket answers
+/// only while something reads it. `None` when the server closed it, sent
+/// anything but metadata, or `left` ran out.
+async fn hold(mut socket: Socket, left: Duration, every: Duration, mut stop: oneshot::Receiver<()>) -> Option<Socket> {
+    let end = tokio::time::sleep(left);
+    tokio::pin!(end);
+    let mut pings = tokio::time::interval(every);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate.
+    pings.tick().await;
+    loop {
+        let sending = tokio::select! {
+            biased;
+            _ = &mut stop => return Some(socket),
+            _ = &mut end => {
+                let _ = tokio::time::timeout(PING_LIMIT, socket.close(None)).await;
+                return None;
+            }
+            _ = pings.tick() => tokio::time::timeout(PING_LIMIT, socket.send(Message::Ping(Default::default()))).await,
+            frame = socket.next() => match frame {
+                // Reading a ping queues its pong; the flush sends it.
+                Some(Ok(Message::Ping(_))) => tokio::time::timeout(PING_LIMIT, socket.flush()).await,
+                Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
+                Some(Ok(Message::Text(text))) if is_metadata(&text) => continue,
+                other => {
+                    tracing::debug!(frame = ?other.map(|f| f.map(|m| m.len())), "an idle Responses WebSocket ended");
+                    return None;
+                }
+            },
+        };
+        if !matches!(sending, Ok(Ok(()))) {
+            tracing::debug!("an idle Responses WebSocket did not take a ping or pong");
+            return None;
+        }
+    }
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// When and with what bearer a connection was opened, and when it went idle.
@@ -56,7 +108,13 @@ struct Lease {
 
 impl Lease {
     fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.idle_since) >= IDLE_LIMIT || now.duration_since(self.opened) >= AGE_LIMIT
+        self.left(now).is_zero()
+    }
+
+    /// How much longer the connection may wait for a request.
+    fn left(&self, now: Instant) -> Duration {
+        IDLE_LIMIT.saturating_sub(now.duration_since(self.idle_since))
+            .min(AGE_LIMIT.saturating_sub(now.duration_since(self.opened)))
     }
 }
 
@@ -67,10 +125,26 @@ struct Connection {
     last: Option<Exchange>,
 }
 
+/// An idle connection whose socket a [`hold`] task keeps alive. Dropping it
+/// ends the task and closes the socket.
+struct Parked {
+    stop: oneshot::Sender<()>,
+    holding: JoinHandle<Option<Socket>>,
+    lease: Lease,
+    last: Option<Exchange>,
+}
+
+impl Parked {
+    /// Whether the connection can still take a request.
+    fn usable(&self, now: Instant) -> bool {
+        !self.lease.expired(now) && !self.holding.is_finished()
+    }
+}
+
 /// The idle connections of one backend, at most one per cache session.
 #[derive(Default)]
 pub struct Pool {
-    idle: parking_lot::Mutex<HashMap<String, Connection>>,
+    idle: parking_lot::Mutex<HashMap<String, Parked>>,
     /// Set when the server answered an upgrade with 404, 405, or 426; every
     /// later request goes over HTTP.
     refused: AtomicBool,
@@ -91,23 +165,38 @@ impl Pool {
         self.refused.load(Ordering::Relaxed)
     }
 
-    /// Take `session`'s idle connection if it was opened with `bearer` and
-    /// has not expired. Expired connections of every session are closed.
-    fn take(&self, session: &str, bearer: &str) -> Option<Connection> {
-        let mut idle = self.idle.lock();
-        let now = Instant::now();
-        idle.retain(|_, c| !c.lease.expired(now));
-        idle.remove(session).filter(|c| c.lease.bearer == bearer)
+    /// Take `session`'s idle connection if it was opened with `bearer` and is
+    /// still open. Expired and closed connections of every session are dropped.
+    async fn take(&self, session: &str, bearer: &str) -> Option<Connection> {
+        let parked = {
+            let mut idle = self.idle.lock();
+            let now = Instant::now();
+            idle.retain(|_, c| c.usable(now));
+            idle.remove(session).filter(|c| c.lease.bearer == bearer)?
+        };
+        // A hold that ended meanwhile has no receiver and answers `None`.
+        let _ = parked.stop.send(());
+        let mut holding = parked.holding;
+        let Ok(held) = tokio::time::timeout(HAND_BACK_LIMIT, &mut holding).await else {
+            // Stuck sending a ping, so the connection is no use.
+            holding.abort();
+            return None;
+        };
+        let socket = held.ok().flatten()?;
+        Some(Connection { socket, lease: parked.lease, last: parked.last })
     }
 
     /// Keep `connection` idle for `session`'s next request, replacing any
     /// connection already kept for it.
     fn put(&self, session: String, mut connection: Connection) {
-        let mut idle = self.idle.lock();
         let now = Instant::now();
         connection.lease.idle_since = now;
-        idle.retain(|_, c| !c.lease.expired(now));
-        idle.insert(session, connection);
+        let Connection { socket, lease, last } = connection;
+        let (stop, stopped) = oneshot::channel();
+        let holding = tokio::spawn(hold(socket, lease.left(now), PING_EVERY, stopped));
+        let mut idle = self.idle.lock();
+        idle.retain(|_, c| c.usable(now));
+        idle.insert(session, Parked { stop, holding, lease, last });
     }
 }
 
@@ -239,7 +328,7 @@ pub(crate) async fn open(
     slot: Option<Slot>,
 ) -> Result<Opened, OpenError> {
     let Request { session, body, bearer, wait } = request;
-    let mut kept = pool.take(session, bearer);
+    let mut kept = pool.take(session, bearer).await;
     for attempt in 0..2 {
         let reused = kept.is_some();
         let mut conn = match kept.take() {
@@ -517,9 +606,9 @@ fn props(body: &Value) -> Value {
 
 /// The comparable pieces of `items`.
 ///
-/// Reasoning items are left out: the request builder drops reasoning from
-/// before the current turn, while a continued response keeps it on the
-/// server. A message gives one piece per content part, so a message the
+/// Reasoning items are left out: for a model without `all_turns` the request
+/// builder drops earlier turns' reasoning, while a continued response keeps it
+/// on the server. A message gives one piece per content part, so a message the
 /// server sent as two items compares equal to one the builder joined. Ids,
 /// statuses, and annotations are left out, and function call arguments
 /// compare as JSON.
@@ -694,23 +783,22 @@ mod tests {
             json!({ "type": "function_call_output", "call_id": "call_1", "output": "ok" }),
             json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "drift" }] }),
         ]);
-        opts.history_len = Some(next.len());
-        assert!(input(&body(&opts, &next)).iter().all(|i| i["type"] != "reasoning"));
     }
 
-    /// A new user turn continues although the builder dropped the last
-    /// turn's reasoning from the input.
+    /// A new user turn continues with only its message, and the full body it
+    /// would resend carries the last turn's reasoning, so the model reads the
+    /// same context whichever way the request goes.
     ///
-    /// Falsified by a full resend because the reasoning item is missing.
+    /// Falsified by a full resend, or a full body without the reasoning.
     #[test]
-    fn a_new_turn_continues_without_the_dropped_reasoning() {
+    fn a_new_turn_continues_and_its_full_body_keeps_the_reasoning() {
         let opts = opts();
         let first = [Message::user("one")];
         let full = body(&opts, &first);
         let last = Exchange::after(&full, &output("R1", Some("hello"), None), "resp_1".into());
         let next = [Message::user("one"), assistant("R1", Some("hello"), None), Message::user("two")];
         let next_body = body(&opts, &next);
-        assert!(input(&next_body).iter().all(|i| i["type"] != "reasoning"), "the builder keeps old reasoning: {next_body}");
+        assert!(input(&next_body).iter().any(|i| i["encrypted_content"] == "R1"), "a full resend keeps what the server holds: {next_body}");
         let cont = continuation(&last, &next_body).expect("a new turn continues");
         assert_eq!(cont.input, [json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "two" }] })]);
     }
@@ -833,6 +921,53 @@ mod tests {
         assert!(lease(AGE_LIMIT, minute).expired(now), "old");
     }
 
+    /// A parked connection pings the server on its own clock, and comes back
+    /// open when asked for.
+    ///
+    /// Falsified by a server that sees no ping, or a lost socket.
+    #[tokio::test]
+    async fn a_parked_connection_pings_the_server() {
+        let (base, seen) = test_server::serve(|_, _| test_server::Answer::Accept).await;
+        let target = Target { url: Target::url(&format!("{base}/v1")), headers: &[] };
+        let Ok(conn) = connect(&target, "s", "b", Duration::from_secs(5)).await else { panic!("no connection") };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let holding = tokio::spawn(hold(conn.socket, Duration::from_secs(60), Duration::from_millis(20), stopped));
+        for _ in 0..100 {
+            if seen.lock().unwrap()[0].pings > 1 { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen.lock().unwrap()[0].pings > 1, "no ping while parked");
+        stop.send(()).unwrap();
+        assert!(holding.await.unwrap().is_some(), "the socket is handed back open");
+    }
+
+    /// A connection stuck sending a ping is given up, and the request goes on
+    /// without it.
+    #[tokio::test]
+    async fn a_stuck_parked_connection_does_not_hold_up_a_request() {
+        let pool = Pool::default();
+        let now = Instant::now();
+        let (stop, _stopped) = oneshot::channel();
+        pool.idle.lock().insert("s".into(), Parked {
+            stop, holding: tokio::spawn(std::future::pending()),
+            lease: Lease { opened: now, idle_since: now, bearer: "b".into() }, last: None,
+        });
+        let taken = tokio::time::timeout(Duration::from_secs(5), pool.take("s", "b")).await;
+        assert!(taken.expect("the wait is bounded").is_none());
+    }
+
+    /// A parked connection closes itself when its time is up, with no request
+    /// to notice it.
+    #[tokio::test]
+    async fn a_parked_connection_closes_when_its_time_is_up() {
+        let (base, _seen) = test_server::serve(|_, _| test_server::Answer::Accept).await;
+        let target = Target { url: Target::url(&format!("{base}/v1")), headers: &[] };
+        let Ok(conn) = connect(&target, "s", "b", Duration::from_secs(5)).await else { panic!("no connection") };
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let held = tokio::time::timeout(Duration::from_secs(5), hold(conn.socket, Duration::from_millis(30), PING_EVERY, stopped)).await;
+        assert!(held.expect("the hold ends by itself").is_none());
+    }
+
     /// The WebSocket URL follows the base URL's scheme.
     #[test]
     fn the_url_follows_the_scheme() {
@@ -879,6 +1014,9 @@ pub(crate) mod test_server {
         Refuse(u16, &'static str),
         /// Send these events, one text frame each, and keep the connection.
         Events(Vec<Value>),
+        /// Send these events, then ping, and close the connection unless a
+        /// pong arrives within 500 ms.
+        EventsThenPing(Vec<Value>),
         /// Close the connection without answering.
         Close,
     }
@@ -898,6 +1036,7 @@ pub(crate) mod test_server {
         pub headers: HashMap<String, String>,
         pub refused: bool,
         pub frames: Vec<Value>,
+        pub pings: usize,
     }
 
     type Answerer = Box<dyn FnMut(usize, Ask<'_>) -> Answer + Send>;
@@ -945,6 +1084,9 @@ pub(crate) mod test_server {
                     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(socket, upgrade).await else { return };
                     let mut n = 0;
                     while let Some(Ok(message)) = ws.next().await {
+                        if matches!(message, Message::Ping(_)) {
+                            log.lock().unwrap()[index].pings += 1;
+                        }
                         let Message::Text(text) = message else { continue };
                         let frame: Value = serde_json::from_str(&text).unwrap();
                         log.lock().unwrap()[index].frames.push(frame.clone());
@@ -956,6 +1098,22 @@ pub(crate) mod test_server {
                                     if ws.send(Message::text(event.to_string())).await.is_err() {
                                         return;
                                     }
+                                }
+                            }
+                            Answer::EventsThenPing(events) => {
+                                for event in events {
+                                    ws.send(Message::text(event.to_string())).await.unwrap();
+                                }
+                                ws.send(Message::Ping(Default::default())).await.unwrap();
+                                let pong = async {
+                                    while let Some(Ok(message)) = ws.next().await {
+                                        if matches!(message, Message::Pong(_)) { return true }
+                                    }
+                                    false
+                                };
+                                if !tokio::time::timeout(std::time::Duration::from_millis(500), pong).await.unwrap_or(false) {
+                                    let _ = ws.close(None).await;
+                                    return;
                                 }
                             }
                             Answer::Close => {

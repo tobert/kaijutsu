@@ -9,6 +9,7 @@ pub mod council;
 pub mod db_config;
 pub mod decisions;
 pub mod deepseek;
+pub mod effort;
 pub mod endpoint;
 pub mod gemini;
 pub mod hosted;
@@ -272,12 +273,17 @@ pub enum ContentBlock {
         is_error: bool,
         raw: ProviderRaw,
     },
-    /// Reply text carrying the provider's citations (`citations.block` is
-    /// the citation list). Other dialects read it as plain text.
+    /// Reply text carrying the provider's record of it. `citations.block` is
+    /// the citation list, or for the Responses API an object with
+    /// `annotations` and the message's `phase`. Other dialects read it as
+    /// plain text.
     CitedText {
         text: String,
         citations: ProviderRaw,
     },
+    /// The reasoning effort from this place in the conversation on, in a user
+    /// message of its own ([`effort`]). Only the Responses API reads it.
+    Effort { effort: String },
 }
 
 /// A provider's own record of a block, replayed byte for byte only to the
@@ -422,7 +428,7 @@ impl Message {
             .into_iter()
             .filter(|block| match block {
                 ContentBlock::Reasoning { signature, .. } => signature.as_deref().is_some_and(|s| !s.is_empty()),
-                ContentBlock::Text { text } => !text.trim().is_empty(),
+                ContentBlock::Text { text } | ContentBlock::CitedText { text, .. } => !text.trim().is_empty(),
                 _ => true,
             })
             .collect();
@@ -1178,7 +1184,7 @@ impl Provider {
         self.kind().sends_output_limit()
     }
 
-    fn kind(&self) -> BackendKind {
+    pub(crate) fn kind(&self) -> BackendKind {
         match self {
             Self::Claude(_) => BackendKind::Anthropic,
             Self::DeepSeek(_) => BackendKind::DeepSeek,
@@ -1717,6 +1723,19 @@ mod tests {
     /// One status table for every provider that has no case of its own:
     /// permanent client errors stop, the transient ones and 5xx retry, and a
     /// status no HTTP error carries is a broken exchange.
+    /// Text with only whitespace is left out of a reply whether or not the
+    /// provider recorded something on it; providers reject empty text.
+    #[test]
+    fn a_reply_leaves_out_blank_text_with_a_provider_record() {
+        let blank = || ContentBlock::CitedText {
+            text: " \n".into(),
+            citations: ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: serde_json::json!({ "phase": "commentary" }) },
+        };
+        assert!(Message::assistant_reply(vec![blank()]).is_none());
+        let kept = Message::assistant_reply(vec![blank(), ContentBlock::Text { text: "hi".into() }]).unwrap();
+        assert_eq!(kept.as_text(), Some("hi"));
+    }
+
     #[test]
     fn http_status_picks_the_error_and_its_retry() {
         use super::LlmError as E;
