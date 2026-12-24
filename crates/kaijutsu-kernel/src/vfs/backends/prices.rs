@@ -213,6 +213,24 @@ mod tests {
         assert_eq!(text(&fs, HISTORY).await.lines().count(), 5);
     }
 
+    /// The same rule for models, which are stored apart from tools.
+    #[tokio::test]
+    async fn current_holds_each_models_price_in_force() {
+        let fs = fs();
+        for (model, from, input) in [("m", 100, 2_000_000), ("m", 50, 1_000_000), ("m", i64::MAX, 3_000_000), ("n", 100, 4_000_000)] {
+            fs.db
+                .lock()
+                .insert_model_price(&crate::kernel_db::NewModelPrice {
+                    provider: "anthropic".into(), model: model.into(), effective_from: from, input, output: 0,
+                    cache_read: None, cache_write_5m: None, cache_write_1h: None, source: String::new(), set_by: None,
+                })
+                .unwrap();
+        }
+        let current = text(&fs, CURRENT).await;
+        assert_eq!(current.lines().count(), 5, "header, then input and output for each model: {current}");
+        assert!(current.contains(",m,input,usd,1000000,2.00,") && current.contains(",n,input,usd,1000000,4.00,"), "{current}");
+    }
+
     #[tokio::test]
     async fn an_insert_advances_both_generations_and_attr_matches_the_body() {
         let fs = fs();
