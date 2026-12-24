@@ -1,0 +1,109 @@
+//! Spend outside a turn: a provider call the kernel makes about a context's
+//! work rather than as it.
+//!
+//! A guardian's judgment, a decisions judge's answer, a gate replay and a hand
+//! probe are not turns of the context, so they stay out of `turns` and out of
+//! everything that reads it (refusal holds, turn lists, the context's own
+//! subtotal). Each reply is one `side_calls` row and one reading on the meter.
+//!
+//! A failure to record is logged and goes no further: accounting never changes
+//! what a gate decides.
+
+use kaijutsu_types::ContextId;
+
+use crate::kernel_db::{KernelDb, NewSideCall};
+use crate::llm::UsageExtra;
+use crate::llm::decisions::Decided;
+
+/// What a call outside a turn was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideRole {
+    /// A chat guardian judging a submission.
+    Guardian,
+    /// A decisions judge judging a submission.
+    Judge,
+    /// `kj gate replay` asking again about recorded evidence.
+    Replay,
+    /// `kj backend decide`, asked by hand.
+    Probe,
+}
+
+impl SideRole {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Guardian => "guardian",
+            Self::Judge => "judge",
+            Self::Replay => "replay",
+            Self::Probe => "probe",
+        }
+    }
+}
+
+/// One attempt at a call, made before it is sent so `started_at` picks the
+/// price in force then.
+pub(crate) struct SideCall<'a> {
+    db: &'a parking_lot::Mutex<KernelDb>,
+    /// The context the call was about; for a replay or a probe, the one that asked.
+    context: Option<ContextId>,
+    role: SideRole,
+    provider: &'a str,
+    model: &'a str,
+    started_at: i64,
+}
+
+impl<'a> SideCall<'a> {
+    pub(crate) fn begin(
+        db: &'a parking_lot::Mutex<KernelDb>,
+        context: Option<ContextId>,
+        role: SideRole,
+        provider: &'a str,
+        model: &'a str,
+    ) -> Self {
+        Self { db, context, role, provider, model, started_at: kaijutsu_types::now_millis() as i64 }
+    }
+
+    /// Record a chat reply's usage. `None` counts are kept as unknown. These
+    /// calls offer no hosted tools, so there are no per-call uses to keep.
+    pub(crate) fn chat(&self, input: Option<u64>, output: Option<u64>, extra: &Option<UsageExtra>) {
+        self.record(input, output, extra, None, None);
+    }
+
+    /// Record a decisions reply, whether or not its answers were usable. A
+    /// call the provider refused with no usage spent nothing we know of and
+    /// leaves no row.
+    pub(crate) fn decided(&self, decided: &Decided) {
+        if !decided.answered && decided.usage.is_none() {
+            return;
+        }
+        let served = decided.result.as_ref().ok().map(|r| r.model.as_str());
+        let usage = decided.usage.as_ref();
+        self.record(usage.map(|u| u.input_tokens), usage.map(|u| u.output_tokens), &None, served, usage.and_then(|u| u.cost));
+    }
+
+    fn record(
+        &self,
+        input: Option<u64>,
+        output: Option<u64>,
+        extra: &Option<UsageExtra>,
+        served_model: Option<&str>,
+        reported_usd: Option<f64>,
+    ) {
+        let role = self.role.as_str();
+        let written = super::llm_stream::record_turn_spend(self.db, None, self.provider, self.model, input, output, extra)
+            .and_then(|raw| {
+                self.db.lock().insert_side_call(&NewSideCall {
+                    context_id: self.context,
+                    role,
+                    provider: self.provider,
+                    model: self.model,
+                    served_model,
+                    started_at: self.started_at,
+                    usage: (input.is_some() && output.is_some()).then_some(raw),
+                    reported_usd,
+                })
+            });
+        if let Err(error) = written {
+            tracing::error!(%error, role, provider = self.provider, model = self.model, "a call's spend could not be recorded");
+        }
+    }
+}

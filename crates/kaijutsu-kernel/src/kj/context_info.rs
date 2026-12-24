@@ -71,6 +71,8 @@ pub(super) struct InfoView<'a> {
     pub review: &'a Result<crate::approval_identity::ResolvedContextReview, String>,
     /// What the context's turns cost; `None` when it has recorded no calls.
     pub cost: Option<&'a crate::pricing::ContextCost>,
+    /// What calls about the context outside its turns cost, by role.
+    pub side_costs: &'a crate::pricing::SideCosts,
     /// `gate.toml`, as the kernel's config mount holds it now.
     pub gate: &'a super::gate_policy::GateConfigLoad,
 }
@@ -814,6 +816,14 @@ fn environment(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     ))
 }
 
+fn cost_json(c: &crate::pricing::ContextCost) -> serde_json::Value {
+    serde_json::json!({
+        "micros": (c.priced_calls > 0).then_some(c.micros),
+        "priced_calls": c.priced_calls,
+        "unpriced_calls": c.unpriced_calls,
+    })
+}
+
 fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     use super::context::{describe_cost, describe_tool_uses, tool_uses_json};
     let (db, id) = (view.db, view.row.context_id);
@@ -873,6 +883,10 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     if let Some(cost) = view.cost {
         section = section.line(format!("Cost:    {}", describe_cost(cost)));
     }
+    // Apart from the context's own cost: the two are never one figure.
+    for (role, cost) in view.side_costs {
+        section = section.line(format!("Cost ({role}): {}", describe_cost(cost)));
+    }
     Ok(Some(
         section
             .field("usage", serde_json::json!(usage.as_ref().map(|u| serde_json::json!({
@@ -900,11 +914,8 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             }))
             // `micros` is null when no call could be priced: an unknown cost
             // is not a zero one.
-            .field("cost", serde_json::json!(view.cost.map(|c| serde_json::json!({
-                "micros": (c.priced_calls > 0).then_some(c.micros),
-                "priced_calls": c.priced_calls,
-                "unpriced_calls": c.unpriced_calls,
-            })))),
+            .field("cost", serde_json::json!(view.cost.map(cost_json)))
+            .field("side_costs", view.side_costs.iter().map(|(role, c)| (role.clone(), cost_json(c))).collect::<serde_json::Map<_, _>>().into()),
     ))
 }
 
@@ -939,6 +950,7 @@ mod tests {
             trace_id: None,
             review: &review,
             cost: None,
+            side_costs: &Default::default(),
             gate: &gate,
         };
         build(&view, sections)

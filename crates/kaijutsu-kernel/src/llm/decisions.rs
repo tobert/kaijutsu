@@ -1001,11 +1001,27 @@ impl From<RawUsage> for DecisionUsage {
     }
 }
 
+/// The usage a reply body reports, apart from whether the rest of it can be
+/// read. `None` when it gives no input count, which is unknown and not zero.
+fn reported_usage(body: &str) -> Option<DecisionUsage> {
+    #[derive(Deserialize)]
+    struct Reply {
+        usage: RawUsage,
+    }
+    let usage = serde_json::from_str::<Reply>(body).ok()?.usage;
+    (usage.input_tokens.is_some() || usage.total_input_tokens.is_some()).then(|| usage.into())
+}
+
 /// What a decisions call produced: the checked answers or the failure, and
 /// the reply body when one arrived.
 #[derive(Debug)]
 pub struct Decided {
     pub raw: Option<String>,
+    /// Whether the provider accepted the request and replied, usable or not.
+    pub answered: bool,
+    /// The usage the reply reported, read whether or not its answers were
+    /// usable. `None` when it reported none.
+    pub usage: Option<DecisionUsage>,
     pub result: Result<DecisionResponse, DecideError>,
 }
 
@@ -1295,11 +1311,13 @@ impl Client {
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Decided {
-        let mut raw = None;
-        let result = self.decide_into(model, input, questions, timeout, origin, &mut raw).await;
-        Decided { raw, result }
+        let (mut raw, mut answered) = (None, false);
+        let result = self.decide_into(model, input, questions, timeout, origin, &mut raw, &mut answered).await;
+        let usage = raw.as_deref().and_then(reported_usage);
+        Decided { raw, answered, usage, result }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn decide_into(
         &self,
         model: &str,
@@ -1308,6 +1326,7 @@ impl Client {
         timeout: Duration,
         origin: Option<Origin>,
         raw: &mut Option<String>,
+        answered: &mut bool,
     ) -> Result<DecisionResponse, DecideError> {
         let req = DecisionRequest::new(self.wire, model, input, questions)?;
         let timeout = timeout.min(self.request_timeout);
@@ -1345,6 +1364,7 @@ impl Client {
         };
         let (status, body, truncated) = tokio::time::timeout_at(deadline, call).await.map_err(|_| timed_out())??;
         *raw = Some(body.clone());
+        *answered = status.is_success();
         if truncated {
             return Err(DecideError::Unreadable(format!("the reply is larger than {MAX_REPLY_BYTES} bytes")));
         }

@@ -252,3 +252,37 @@ fn tool_uses_are_priced_by_their_own_providers_row() {
         ContextCost { micros: 30_000, priced_calls: 4, unpriced_calls: 0 }
     );
 }
+
+/// Calls outside a turn are costed by role: the provider's figure where it
+/// gave one, else the price in force at the start, else unknown. They never
+/// join the context's own cost.
+#[test]
+fn side_costs_prefer_the_reported_cost_and_keep_unknown_apart() {
+    use crate::pricing::{ContextCost, InputStyle, context_costs, side_costs};
+    let db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let ctx = make_context_row(Some("side-costs"));
+    insert_context_with_doc(&db, &ctx, ws_id);
+    db.insert_model_price(&new_price("m", 1_000, 1_000_000, 5_000_000)).unwrap();
+    db.insert_model_price(&new_price("m", 5_000, 2_000_000, 5_000_000)).unwrap();
+    let record = |role: &'static str, started_at, usage: Option<RawUsage>, reported_usd| {
+        db.insert_side_call(&NewSideCall {
+            context_id: Some(ctx.context_id), role, provider: "anthropic", model: "m", served_model: None,
+            started_at, usage, reported_usd,
+        })
+    };
+    let hundred = Some(RawUsage { input: 100, ..Default::default() });
+    record("guardian", 2_000, hundred, None).unwrap();
+    record("guardian", 6_000, hundred, None).unwrap();
+    record("guardian", 500, hundred, None).unwrap();
+    record("guardian", 6_000, None, None).unwrap();
+    record("judge", 6_000, hundred, Some(0.00125)).unwrap();
+    record("judge", 6_000, None, Some(0.0)).unwrap();
+    for bad in [-0.1, f64::NAN, f64::INFINITY] {
+        assert!(record("judge", 1, None, Some(bad)).is_err(), "{bad}");
+    }
+    let costs = side_costs(&db, ctx.context_id, |_| Some(InputStyle::ExcludesCache)).unwrap();
+    assert_eq!(costs["guardian"], ContextCost { micros: 300, priced_calls: 2, unpriced_calls: 2 });
+    assert_eq!(costs["judge"], ContextCost { micros: 1_250, priced_calls: 2, unpriced_calls: 0 }, "a reported zero is a known cost");
+    assert!(context_costs(&db, Some(ctx.context_id), |_| Some(InputStyle::ExcludesCache)).unwrap().is_empty());
+}

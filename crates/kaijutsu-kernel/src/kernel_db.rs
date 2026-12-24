@@ -56,6 +56,7 @@ pub(crate) use blocks::{APPEND_CHUNK_SQL, DIVERGENCE_SEEN_SQL, BlockRowDivergenc
 mod well_known;
 mod workspaces;
 mod roster;
+mod side_calls;
 mod usage;
 mod context_bindings;
 mod context_env;
@@ -108,6 +109,7 @@ pub use hooks::{HookRow, HookScriptRow};
 pub use client_state::DirtyFileBuffer;
 pub use well_known::WellKnownRole;
 pub use workspaces::{WorkspaceRow, WorkspacePathRow};
+pub use side_calls::{NewSideCall, SideCallGroup, SideCost};
 pub use usage::{ContextUsageRow, TurnStart, RawUsage, TurnRow, TurnTotals, context_used_pct};
 pub use context_env::{ContextShellRow, ContextEnvRow};
 pub use cache_hydration::DEFAULT_HYDRATION_WINDOW;

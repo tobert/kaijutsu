@@ -460,6 +460,7 @@ impl KjDispatcher {
         include_unlabeled: bool,
         origin: Option<crate::llm::session::Origin>,
     ) -> KjResult {
+        use crate::runtime::side_calls::{SideCall, SideRole};
         use crate::vfs::VfsOps;
         if guardian_name.is_none() && model_spec.is_none() {
             return KjResult::Err(
@@ -637,6 +638,9 @@ impl KjDispatcher {
                 }
             };
 
+            let spend = SideCall::begin(
+                self.kernel_db(), origin.map(|o| o.context), SideRole::Replay, provider.name(), &resolved.model,
+            );
             let (replay_allowed, replay_label, detail): (Option<bool>, &str, String) = if is_decisions {
                 let Some(client) = provider.decisions() else {
                     return KjResult::Err(format!(
@@ -649,20 +653,12 @@ impl KjDispatcher {
                     crate::council::decisions_judge::QUESTION.to_string(),
                     q.into(),
                 )]);
-                match client
-                    .decide(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline, origin)
-                    .await
-                {
+                let decided = client
+                    .decide_kept(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline, origin)
+                    .await;
+                spend.decided(&decided);
+                match decided.result {
                     Ok(resp) => {
-                        let _ = crate::runtime::llm_stream::record_turn_spend(
-                            self.kernel_db(),
-                            None,
-                            client.provider_name(),
-                            &resolved.model,
-                            Some(resp.usage.input_tokens),
-                            Some(resp.usage.output_tokens),
-                            &None,
-                        );
                         match resp.answers.get(crate::council::decisions_judge::QUESTION).and_then(crate::llm::decisions::Answer::as_choice) {
                         Some(ans) => match crate::council::decisions_judge::Probabilities::of(ans) {
                             Ok(p) => {
@@ -696,15 +692,7 @@ impl KjDispatcher {
                 );
                 match tokio::time::timeout(deadline, provider.prompt_with_system(opts, &prompt_text)).await {
                     Ok(Ok(reply)) => {
-                        let _ = crate::runtime::llm_stream::record_turn_spend(
-                            self.kernel_db(),
-                            None,
-                            provider.name(),
-                            &resolved.model,
-                            reply.usage.input_tokens,
-                            reply.usage.output_tokens,
-                            &reply.usage.extra,
-                        );
+                        spend.chat(reply.usage.input_tokens, reply.usage.output_tokens, &reply.usage.extra);
                         match crate::council::guardian::parse_assessment(&reply.text) {
                             Ok(a) => {
                                 let outcome = a.outcome();
@@ -721,15 +709,7 @@ impl KjDispatcher {
                     }
                     Ok(Err(e)) => {
                         if let Some(usage) = e.usage.as_ref() {
-                            let _ = crate::runtime::llm_stream::record_turn_spend(
-                                self.kernel_db(),
-                                None,
-                                provider.name(),
-                                &resolved.model,
-                                usage.input_tokens,
-                                usage.output_tokens,
-                                &usage.extra,
-                            );
+                            spend.chat(usage.input_tokens, usage.output_tokens, &usage.extra);
                         }
                         (None, "miss", e.to_string())
                     }

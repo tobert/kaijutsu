@@ -173,6 +173,7 @@ pub(crate) async fn judge(
     action: &serde_json::Value,
     programs: &[ShownProgram],
 ) -> Judged {
+    use crate::runtime::side_calls::{SideCall, SideRole};
     let started = std::time::Instant::now();
     let mut judged = Judged::begin(JudgeKind::Decisions, resolved, config);
     let evidence = match super::guardian::evidence(
@@ -216,7 +217,15 @@ pub(crate) async fn judge(
     let origin = crate::llm::session::Origin::context(context);
     let decided = match super::retry::infer(
         config, &mut judged.attempts, client.endpoint().map(AsRef::as_ref),
-        |left| client.decide_kept(&resolved.model, state.clone(), questions.clone(), left, Some(origin)),
+        |left| {
+            let request = client.decide_kept(&resolved.model, state.clone(), questions.clone(), left, Some(origin));
+            async {
+                let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Judge, client.provider_name(), &resolved.model);
+                let decided = request.await;
+                spend.decided(&decided);
+                decided
+            }
+        },
         |reply| reply.result.as_ref().is_err_and(|e| e.retryable()),
     ).await {
         Ok(reply) => reply,
@@ -246,13 +255,6 @@ pub(crate) async fn judge(
             return judged.missed(started, cause);
         }
     };
-    let usage = &response.usage;
-    if let Err(e) = crate::runtime::llm_stream::record_turn_spend(
-        kernel.kernel_db(), None, client.provider_name(), &resolved.model,
-        Some(usage.input_tokens), Some(usage.output_tokens), &None,
-    ) {
-        tracing::error!(target: "kaijutsu::council", error = %e, "the decisions judge's spend could not be recorded");
-    }
     let Some(answer) = response.answers.get(QUESTION).and_then(crate::llm::decisions::Answer::as_choice) else {
         let cause = format!("{} failed: the reply has no verdict", judged.name());
         return judged.missed(started, cause);

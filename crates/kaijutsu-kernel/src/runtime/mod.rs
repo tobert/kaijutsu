@@ -17,6 +17,7 @@ pub mod admission;
 pub mod rc_lifecycle;
 pub mod prompt;
 pub mod console_assist;
+pub(crate) mod side_calls;
 pub mod turn_request;
 pub mod approval_resume;
 pub(crate) mod reviewer_wake;

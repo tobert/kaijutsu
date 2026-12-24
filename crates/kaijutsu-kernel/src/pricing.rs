@@ -16,11 +16,11 @@
 //! style. A tool use with no price in force is unknown: it counts as unpriced
 //! calls and adds nothing to the dollar figure.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use kaijutsu_types::ContextId;
 
-use crate::kernel_db::{CostGroup, KernelDb, KernelDbResult, ModelPriceRow, ToolPriceRow};
+use crate::kernel_db::{CostGroup, KernelDb, KernelDbResult, ModelPriceRow, SideCost, ToolPriceRow};
 use crate::llm::BackendKind;
 
 /// How a provider's `input` count relates to its cache counts.
@@ -108,6 +108,47 @@ pub struct ContextCost {
     /// Billable items with no price: model calls with no price in force or a
     /// price missing a rate they needed, and tool uses with no tool price.
     pub unpriced_calls: u64,
+}
+
+/// Costs outside a context's turns, keyed by the role in `side_calls`.
+pub type SideCosts = BTreeMap<String, ContextCost>;
+
+/// What the calls made about a context outside its turns have cost, by role.
+/// The provider's own figure is used where it gave one, and the price in force
+/// where it gave counts. A call with neither is unpriced.
+pub fn side_costs(
+    db: &KernelDb,
+    context: ContextId,
+    style_of: impl Fn(&str) -> Option<InputStyle>,
+) -> KernelDbResult<SideCosts> {
+    let mut costs = SideCosts::new();
+    for group in db.side_call_groups(context)? {
+        let micros = match group.cost {
+            SideCost::Reported(micros) => Some(micros),
+            SideCost::Unknown | SideCost::Counted { price_id: None, .. } => None,
+            SideCost::Counted { usage, price_id: Some(id) } => {
+                db.get_model_price(id)?.zip(style_of(&group.provider)).and_then(|(price, style)| {
+                    let tokens = Tokens {
+                        input: usage.input,
+                        output: usage.output,
+                        cache_read: usage.cache_read,
+                        cache_write: usage.cache_write,
+                        cache_write_1h: usage.cache_write_1h,
+                    };
+                    cost_micros(&price, style, &tokens)
+                })
+            }
+        };
+        let entry = costs.entry(group.role).or_default();
+        match micros {
+            Some(m) => {
+                entry.micros = entry.micros.saturating_add(m);
+                entry.priced_calls += group.calls;
+            }
+            None => entry.unpriced_calls += group.calls,
+        }
+    }
+    Ok(costs)
 }
 
 /// The cost of one context, or of every context with turns, each turn priced

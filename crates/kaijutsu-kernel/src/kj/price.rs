@@ -249,11 +249,12 @@ impl KjDispatcher {
     }
 
     /// What one context's turns have cost, each priced by the price in force
-    /// when it started. `None` when the context has recorded no calls.
+    /// when it started, and what the calls made about it outside its turns
+    /// have cost, by role. The first is `None` when it has recorded no calls.
     pub(crate) async fn context_cost(
         &self,
         context: kaijutsu_types::ContextId,
-    ) -> Result<Option<crate::pricing::ContextCost>, String> {
+    ) -> Result<(Option<crate::pricing::ContextCost>, crate::pricing::SideCosts), String> {
         use crate::pricing::InputStyle;
         let styles: std::collections::HashMap<String, InputStyle> = self
             .kernel()
@@ -267,7 +268,9 @@ impl KjDispatcher {
         let db = self.kernel_db().lock();
         let mut costs = crate::pricing::context_costs(&db, Some(context), |p| styles.get(p).copied())
             .map_err(|e| format!("context cost unreadable: {e}"))?;
-        Ok(costs.remove(&context))
+        let side = crate::pricing::side_costs(&db, context, |p| styles.get(p).copied())
+            .map_err(|e| format!("cost outside turns unreadable: {e}"))?;
+        Ok((costs.remove(&context), side))
     }
 
     fn price_list(&self) -> KjResult {

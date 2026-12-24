@@ -587,11 +587,15 @@ impl KjDispatcher {
             ));
         };
         let choice = crate::llm::decisions::Choice::new(question, parsed);
-        let answer = client
-            .decide(model, state, std::collections::BTreeMap::from([("q".to_string(), choice.into())]),
+        let spend = crate::runtime::side_calls::SideCall::begin(
+            self.kernel_db(), origin.map(|o| o.context), crate::runtime::side_calls::SideRole::Probe, client.provider_name(), model,
+        );
+        let decided = client
+            .decide_kept(model, state, std::collections::BTreeMap::from([("q".to_string(), choice.into())]),
                 std::time::Duration::from_secs(timeout), origin)
             .await;
-        let response = match answer {
+        spend.decided(&decided);
+        let response = match decided.result {
             Ok(response) => response,
             Err(e) => return KjResult::Err(format!("kj backend decide: {e}")),
         };
@@ -1444,7 +1448,13 @@ mod tests {
     async fn decide_asks_one_choice_by_hand() {
         use kaijutsu_council::test_server::{reply, serve};
         let d = seeded().await;
-        let c = test_caller();
+        let ctx = super::super::test_helpers::register_context(&d, Some("prober"), None, kaijutsu_types::PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        for cap in [crate::mcp::Capability::House, crate::mcp::Capability::ConfigWrite] {
+            binding.grant(cap);
+        }
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        let c = super::super::test_helpers::performer_caller(&d, ctx);
         let answer = r#"{"model":"typesafe/jev-1.13-20260917","answers":{"q":{"type":"choice","choice":"ask",
             "probabilities":{"allow":0.25,"ask":0.75},"confidence":0.75}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.00001}}"#;
         let (base, seen) = serve(vec![reply(200, answer)]).await;
@@ -1485,6 +1495,16 @@ mod tests {
         }
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
         assert_eq!(body["questions"]["q"]["criteria"]["ask"], "needs a person");
+        // The cost the provider reported is kept on the asking context.
+        let info = d.dispatch(&argv(&["context", "info", "."]), &c).await;
+        match &info {
+            KjResult::Ok { message, data, .. } => {
+                assert!(message.contains("Cost (probe): "), "{message}");
+                let probe = &data.as_ref().unwrap()["side_costs"]["probe"];
+                assert_eq!((&probe["micros"], &probe["priced_calls"]), (&serde_json::json!(10), &serde_json::json!(1)), "{probe}");
+            }
+            other => panic!("{other:?}"),
+        }
 
         match d.dispatch(&argv(&["backend", "decide", "ollama", "m", "--state", "s", "--question", "q",
             "--option", "a=x", "--option", "b=y"]), &c).await {

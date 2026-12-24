@@ -4686,6 +4686,53 @@ async fn a_decisions_failure_is_a_miss_and_asks() {
     rig.finish().await;
 }
 
+/// The seat's recorded calls outside a turn, as `(role, calls, cost)`.
+fn side_calls(rig: &Rig) -> Vec<(String, u64, crate::kernel_db::SideCost)> {
+    let db = rig.d.kernel_db().lock();
+    let context = rig.ctx.inv.context_id.unwrap();
+    assert!(db.context_cost_groups(Some(context)).unwrap().is_empty(), "a judgment is not a turn of the seat");
+    db.side_call_groups(context).unwrap().into_iter().map(|g| (g.role, g.calls, g.cost)).collect()
+}
+
+/// A judge's spend is recorded on the judged context whether its reply was
+/// usable, unusable or carried the provider's own cost. A reply that reports
+/// no usage is unknown, and an attempt the provider refused leaves nothing.
+#[tokio::test]
+async fn a_decisions_judges_spend_reaches_the_judged_context() {
+    use crate::kernel_db::{RawUsage, SideCost};
+    use kaijutsu_council::test_server::reply;
+    let counted = |input, output| SideCost::Counted { usage: RawUsage { input, output, ..Default::default() }, price_id: None };
+    let unusable = r#"{"answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2}}"#;
+    let costed = r#"{"answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2, "cost": 0.00125}}"#;
+    for (replies, want) in [
+        (vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], vec![counted(900, 1)]),
+        (vec![reply(200, unusable)], vec![counted(700, 2)]),
+        (vec![reply(200, costed)], vec![SideCost::Reported(1_250)]),
+        (vec![reply(200, r#"{"answers": {}}"#)], vec![SideCost::Unknown]),
+        (vec![overloaded_reply(); 3], vec![]),
+    ] {
+        let (rig, _) = decisions_rig_attempts(Via::Tool, replies, None).await;
+        let _ = rig.submit("echo spend-recorded").await;
+        let want: Vec<_> = want.into_iter().map(|cost| ("judge".to_string(), 1, cost)).collect();
+        assert_eq!(side_calls(&rig), want);
+        rig.finish().await;
+    }
+}
+
+/// A chat guardian's call is recorded on the judged context, apart from the
+/// context's own turns, even when its answer cannot be read.
+#[tokio::test]
+async fn a_chat_guardians_spend_reaches_the_judged_context() {
+    for answer in [GUARDIAN_ALLOW, "Looks fine to me!"] {
+        let (rig, _) = guardian_rig(Via::Tool, answer).await;
+        let _ = rig.submit("echo spend-recorded").await;
+        let calls = side_calls(&rig);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0].0.as_str(), calls[0].1), ("guardian", 1));
+        rig.finish().await;
+    }
+}
+
 /// One transient failure and then an allow is one decision: the judge is
 /// asked twice with the same request, and the command runs once.
 ///

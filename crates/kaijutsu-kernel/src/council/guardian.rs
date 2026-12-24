@@ -581,6 +581,7 @@ pub(crate) async fn judge(
     action: &serde_json::Value,
     programs: &[ShownProgram],
 ) -> Judged {
+    use crate::runtime::side_calls::{SideCall, SideRole};
     let started = std::time::Instant::now();
     let mut judged = Judged::begin(JudgeKind::Guardian, resolved, config);
     let evidence = match evidence(
@@ -610,17 +611,14 @@ pub(crate) async fn judge(
         &resolved.tunables,
     );
     let call = |_| async {
+        let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Guardian, provider.name(), &resolved.model);
         let reply = provider.prompt_with_system(opts.clone(), &text).await;
         let usage = match &reply {
             Ok(reply) => Some(&reply.usage),
             Err(failed) => failed.usage.as_ref(),
         };
-        if let Some(usage) = usage
-            && let Err(e) = crate::runtime::llm_stream::record_turn_spend(
-                kernel.kernel_db(), None, provider.name(), &resolved.model, usage.input_tokens, usage.output_tokens, &usage.extra,
-            )
-        {
-            tracing::error!(target: "kaijutsu::council", error = %e, "the guardian's spend could not be recorded");
+        if let Some(usage) = usage {
+            spend.chat(usage.input_tokens, usage.output_tokens, &usage.extra);
         }
         reply
     };

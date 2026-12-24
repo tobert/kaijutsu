@@ -928,8 +928,8 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj context info: {e}")),
             }
         };
-        let cost = match self.context_cost(row.context_id).await {
-            Ok(cost) => cost,
+        let (cost, side_costs) = match self.context_cost(row.context_id).await {
+            Ok(costs) => costs,
             Err(e) => return KjResult::Err(format!("kj context info: {e}")),
         };
         // A context with no performer still routes its asks: the gate climbs
@@ -956,6 +956,7 @@ impl KjDispatcher {
             trace_id,
             review: &review,
             cost: cost.as_ref(),
+            side_costs: &side_costs,
             gate: &gate,
         };
         match super::context_info::build(&view, super::context_info::REGISTRY) {

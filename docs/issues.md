@@ -898,7 +898,6 @@ A chat model (the guardian) or a Decisions API (the decisions judge) on a contex
 
 - **No structured output.** No provider client sends a JSON schema (`text.format` on Responses, `response_format` on chat completions), so the answer format is asked for in the prompt and parsed strictly; drift is a recorded miss. Adding a schema to `BuildOpts` would remove most parse misses.
 - **No tools.** Codex's guardian may run read-only commands (check a path before a delete, read git remotes). Ours judges from the prompt alone; the policy says so.
-- **Spend has no turn.** The call's tokens are recorded with no turn and no context, so `kj` spend views do not attribute them to the judged context.
 - **The guardian reads only the shell gate.** `kj` verb asks and hook asks never reach it, as with the council.
 - **Not live-tested.** Every check runs on the mock provider or a loopback Decisions server; no chatgpt, anthropic, or Decisions judge has judged a real submission yet.
 - **The decisions judge's threshold is not on its row.** `council_decisions.allow_at` needs a `mass_floor` beside it, which a Decisions answer has none of, so the row leaves the threshold empty; the ask note carries it. A comparison across judges reads `allow_at` from `gate.toml`.
@@ -974,8 +973,8 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Error usage & split pricing.** Turn errors during cancellation drop usage; provider cache fields (lemonade/llama.cpp) need validation.
 - **Granular cost tracking.** Cost is tracked as a context lifetime total without per-model breakdowns or per-turn cost in `kj context turns`.
 - **Tool pricing & peak rates.** Provider-billed tool uses lack automated capture, and fixed pricing models undercount peak-rate or long-prompt billing tiers.
-- **Calls outside a turn reach no context total.** The chat guardian, the Decisions judge and `kj gate replay` call `record_turn_spend` with no turn, so only OTel sees them. `kj backend decide` and the council judge (`council/gate.rs::ask_within`) record nothing. Embedding replies' usage is never read. These need a record of their own, keyed by context and role, not an invented turn.
-- **Decisions usage is dropped on failure, and its reported cost always.** The judge and replay record only a reply that parsed. `DecisionUsage.cost`, the provider's own dollar figure, is printed by `kj backend decide` and kept nowhere.
+- **Some calls still reach no record.** `runtime/side_calls.rs` records the guardian, the decisions judge, `kj gate replay` and `kj backend decide` by context and role. The council judge (`council/gate.rs::ask_within`) records nothing, and embedding replies' usage is never read. `kj decide` sends nothing yet; its live path should record each cell through `SideCall`.
+- **Cost by role stops at `kj context info`.** The wire and the TUI carry only the context's own subtotal.
 - **A call with no usage report leaves no trace.** A timeout or cancel before the counts arrive should read as unknown.
 - **The meter cannot separate roles.** `gen_ai.client.*` carries provider, model and token type. Add the role to the metric; keep the context id on spans.
 - **Token counts overlap by provider.** `input` includes cached tokens for some providers and not others (`pricing.rs::InputStyle`), so a script that multiplies counts by the `/run/prices` rates would bill a cache hit twice. Record counts that do not overlap before exposing them.
