@@ -22,6 +22,7 @@ use kaijutsu_kernel::block_store::shared_block_store_with_db;
 use kaijutsu_kernel::drift::shared_drift_router;
 use kaijutsu_kernel::invocation::Invocation;
 use kaijutsu_kernel::kernel_db::{ContextPlacement, KernelDb};
+use kaijutsu_kernel::mcp::loaded::loaded_set;
 use kaijutsu_kernel::mcp::{Capability, InstanceId};
 use kaijutsu_kernel::seed_scripts::{diff_rc_tree, ensure_rc_seed_files, seed_body, shipped_characters};
 use kaijutsu_kernel::vfs::{AuthorityGuard, LocalBackend};
@@ -35,7 +36,6 @@ const HOST_AUTHORITY_TOML: &str = r#"version = 1
 grants = [
   "*",
   "facade:*",
-  "builtin.turn",
   "drift",
   "drive",
   "fork",
@@ -224,18 +224,6 @@ async fn latest_rc_outcome(h: &Harness, caller: &KjCaller, ctx: ContextId, verb:
     (outcome, show.message().to_string())
 }
 
-
-fn loaded_text(h: &Harness, ctx: ContextId) -> String {
-    h.store
-        .block_snapshots(ctx)
-        .unwrap()
-        .iter()
-        .filter(|b| b.kind == BlockKind::Notification)
-        .map(|b| b.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 async fn attach_session(h: &Harness, caller: &KjCaller, session: &str) -> KjResult {
     h.dispatcher
         .dispatch(
@@ -267,6 +255,11 @@ fn claude_seed_invariants_and_no_shipped_authority_file() {
     for link in ["create/S16-handoff.kai", "create/S45-shell-guard.kai", "create/S46-commit-guard.kai", "fork/S50-council-seats.kai"] {
         assert!(tmp.path().join("claude").join(link).is_symlink(), "{link} links into lib");
     }
+    assert!(seed_body("/config/rc/claude/done/S10-notify.kai").is_none(), "claude is interactive: no done hook");
+    let env = seed_body("/config/rc/claude/create/S05-env.md").expect("claude env");
+    assert!(!env.contains("call `done`"), "claude env must not instruct a done call: {env}");
+    let binding = seed_body("/config/rc/claude/create/S10-binding.kai").expect("claude binding");
+    assert!(!binding.contains("builtin.turn"), "claude binding must not grant done: {binding}");
 }
 
 #[test]
@@ -302,7 +295,6 @@ fn claude_native_context_is_broad_and_loads_a_small_set() {
                 Capability::AllInstances,
                 Capability::AllFacades,
                 Capability::Instance(InstanceId::new("builtin.block")),
-                Capability::Instance(InstanceId::new("builtin.turn")),
                 Capability::Facade("submit_input".into()),
                 Capability::Drift,
                 Capability::Drive,
@@ -312,15 +304,30 @@ fn claude_native_context_is_broad_and_loads_a_small_set() {
             ] {
                 assert!(binding.allows(&cap), "native claude should allow {cap:?}");
             }
-            for cap in NEVER.into_iter().chain([Capability::Exec, Capability::Cc]) {
+            for cap in NEVER.into_iter().chain([
+                Capability::Exec,
+                Capability::Cc,
+                Capability::Instance(InstanceId::new("builtin.turn")),
+            ]) {
                 assert!(!binding.allows(&cap), "native claude must not allow {cap:?}");
             }
             assert!(!binding.is_admin());
 
-            let loaded = loaded_text(&h, ctx);
-            for tool in ["shell", "tool_search", "done", "read", "edit"] {
-                assert!(loaded.contains(tool), "native claude should load '{tool}': {loaded}");
-            }
+            let loaded: Vec<String> = loaded_set(&blocks)
+                .iter()
+                .map(|(instance, tool)| format!("{}:{tool}", instance.as_str()))
+                .collect();
+            let mut got = loaded.clone();
+            got.sort();
+            let mut want = vec![
+                "builtin.file:edit".to_string(),
+                "builtin.file:read".to_string(),
+                "builtin.shell:shell".to_string(),
+                "builtin.tool_search:tool_search".to_string(),
+            ];
+            want.sort();
+            assert_eq!(got, want, "native claude loaded tools");
+            assert!(!got.iter().any(|tool| tool == "builtin.turn:done"), "native claude must not load done: {got:?}");
         });
     });
 }
@@ -406,6 +413,8 @@ fn claude_host_authority_file_admits_both_placements_and_optional_house() {
             let client_b = h.kernel.broker().binding(&client_ctx).await.unwrap();
             assert!(native_b.allows(&Capability::Transport) && client_b.allows(&Capability::Transport));
             assert!(!native_b.allows(&Capability::House) && !client_b.allows(&Capability::House));
+            assert!(!native_b.allows(&Capability::Instance(InstanceId::new("builtin.turn"))));
+            assert!(!client_b.allows(&Capability::Instance(InstanceId::new("builtin.turn"))));
 
             // Music time: the console turns on house for one native context.
             let native_hex = native_ctx.to_hex();

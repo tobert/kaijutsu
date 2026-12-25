@@ -94,19 +94,21 @@ version = 1
 grants = ["*", "facade:*", "drive", "drift", "transport", "exec", "editor", "cc"]
 
 [native]   # kernel-run contexts
-grants = ["*", "facade:*", "builtin.turn", "drift", "drive", "fork", "editor", "transport"]
+grants = ["*", "facade:*", "drift", "drive", "fork", "editor", "transport"]
 optional = ["exec", "house"]   # the console turns one on for one context
 ```
 
 - **Client:** no `fork` (`kj fork` refuses a client-driven context, and a
   subagent attaches through the session instead), no `house`, no `operator`,
   no config-write, no system.
-- **Native:** every instance and facade, the turn tools, and `transport`, so
-  it can join a track. No `cc`, no `operator`. `exec` and `house` are off
+- **Native:** every instance and facade, and `transport`, so it can join a
+  track. No `cc`, no `operator`. `exec` and `house` are off
   until the console enables one for one context (`kj binding allow 'house'
   '<ctx>'` before music, for `kj play`, `kj audio` and `kj midi`); neither is
   inherited from a bridged session, and an activated optional grant does not
-  follow a fork.
+  follow a fork. Neither placement grants `builtin.turn`: `claude` is an
+  interactive collaborator seat and closes a turn with a plain reply
+  (`docs/rc.md`, "The `done` verb").
 - **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
   "ask"` instead of `"allow"`.
 
@@ -118,7 +120,8 @@ It follows `rc/gemini/` script for script.
   Session-placed contexts skip it; Claude Code has its own system prompt.
 - `create/S05-env.md`: runtime mechanics, including tool search and music.
 - `create/S10-binding.kai`: requests the profile matching its placement and
-  binds the loadouts above.
+  binds the loadouts above. Neither profile loads `done`; no `done/` hook
+  ships, since the `done` hook belongs to driven seats (`actor`, `coder`).
 - `S45-shell-guard` and `S50-council-seats`, as the seed tests require.
 - `rc.toml`: `[sessions] placement = "client"`.
 - No keys, host names, paths, or credentials in any seed file.

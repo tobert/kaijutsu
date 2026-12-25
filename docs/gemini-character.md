@@ -46,7 +46,7 @@ through `KJ_PLACEMENT` and `kj binding profile`:
 |---|---|---|
 | `create/S00-stance.kai` + `.md` | Authors `S00-stance.md` as `System/Text` | Skips (`KJ_PLACEMENT=session`) |
 | `create/S05-env.kai` + `.md` | Authors `S05-env.md` as `System/Text` | Skips (`KJ_PLACEMENT=session`) |
-| `create/S10-binding.kai` | Verifies `kj binding profile 'native'`, binds minimal native fallback loadout, loads `shell`, `tool_search`, `done`, `read`, `edit` | Verifies `kj binding profile 'session'`, binds minimal client fallback loadout, loads no provider tools |
+| `create/S10-binding.kai` | Verifies `kj binding profile 'native'`, binds minimal native fallback loadout, loads `shell`, `tool_search`, `read`, `edit` | Verifies `kj binding profile 'session'`, binds minimal client fallback loadout, loads no provider tools |
 | `create/S11-person-input.kai` | Sources `lib/create/S11-person-input.kai` (`facade:edit_input`, `facade:submit_input`, `facade:commit_capture`) | Skips (`KJ_PLACEMENT=session`) |
 | `create/S16-handoff.kai` | Symlink to `lib/create/S16-handoff.kai` | Same |
 | `create/S17-predecessor.kai` | Symlink to `lib/create/S17-predecessor.kai` | Same |
@@ -59,7 +59,10 @@ through `KJ_PLACEMENT` and `kj binding profile`:
 | `create/S50-council-seats.kai` | Symlink to `lib/create/S50-council-seats.kai` | Same |
 | `drift/S40-cache.kai` | Symlink to `lib/drift/S40-cache.kai` | Same |
 | `fork/S30-cache.kai`, `S40-datetime.kai`, `S50-council-seats.kai` | Cache, datetime, council seats on fork | Client contexts refuse `kj fork` |
-| `done/S10-notify.kai` | Reports autonomous turn completion to `.supervisor` and wakes a model supervisor with `kj drive .supervisor --if-idle \|\| true` | Client contexts run no kernel turns |
+
+`gemini` is an interactive collaborator seat: neither placement grants
+`builtin.turn` or ships a `done/` hook. It closes a turn with a plain reply
+(`docs/rc.md`, "The `done` verb").
 
 ### Why `authority.toml` is not shipped
 
@@ -85,14 +88,15 @@ placement = "client"
 
 ### Host `authority.toml` (`<config-root>/rc/gemini/authority.toml`)
 
-Minimal per-placement grants, with no inherited administration (`operator`,
-`house`, `admin`, `config-write`, `system`, `transport`, `cc`, `*`, and
-`facade:*` are all omitted). Once this file exists on the host, the kernel
-writes the placement's `grants` at context creation and enforces the ceiling on
-every check. `S10-binding.kai` runs under `set -e`: its `kj binding profile`
-fails closed on a placement mismatch, and each `kj binding allow` repeats a
-grant. A file narrower than the shipped loadout fails the rc create
-lifecycle loudly: the context is still created, with the file's grants but
+Minimal per-placement grants, with no inherited administration or turn
+closure (`operator`, `house`, `admin`, `config-write`, `system`, `transport`,
+`cc`, `*`, `facade:*`, and `builtin.turn` are all omitted). Once this file
+exists on the host, the kernel writes the placement's `grants` at context
+creation and enforces the ceiling on every check. `S10-binding.kai` runs under
+`set -e`: its `kj binding profile` fails closed on a placement mismatch, and
+each `kj binding allow` repeats a grant. A file narrower than the shipped
+loadout fails the rc create lifecycle loudly: the context is still created,
+with the file's grants but
 without the tools `S10` would have loaded, and the reply to `kj context
 create` or `kj session attach` warns that the lifecycle failed and names the
 refused entry, placement, and file (also as `authority_denials` in its data),
@@ -114,7 +118,6 @@ grants = [
   "builtin.file",
   "builtin.tasks",
   "builtin.tool_search",
-  "builtin.turn",
   "drift",
   "drive",
   "fork",
@@ -139,19 +142,18 @@ Why each boundary is drawn here:
 - **Native `[native]`:** Allows VFS inspection and editing (`builtin.file`),
   kaish/`kj` verbs (`facade:shell`), person conversation (`facade:edit_input`,
   `facade:submit_input`, `facade:commit_capture`), task tracking
-  (`builtin.tasks`), tool discovery (`builtin.tool_search`), autonomous turn
-  closure (`builtin.turn`), coordination (`drift`, `drive`, `fork`), and
-  `kj vi` saves (`editor`). Host subprocess execution (`exec`) is off by default
-  and turned on per context only from the human console (`kj binding allow
-  'exec' '<ctx>'`).
+  (`builtin.tasks`), tool discovery (`builtin.tool_search`), coordination
+  (`drift`, `drive`, `fork`), and `kj vi` saves (`editor`). Host subprocess
+  execution (`exec`) is off by default and turned on per context only from
+  the human console (`kj binding allow 'exec' '<ctx>'`).
 - **Bridged `[client]`:** Allows `kj` coordination and VFS reads through
   `kaijutsu-mcp` (`facade:shell`, `builtin.file`, `builtin.tool_search`,
   `drift`, `drive`, `editor`). Omits `fork` (client contexts refuse forks),
-  `builtin.turn` (no kernel turns), compose-input facades (input arrives in
-  Antigravity), and `cc` (Claude Code specific). `exec` stays optional because
-  Antigravity runs workspace commands in its own sandbox; `supervise` stays
-  optional in case an operator explicitly enables direct-actor supervision on
-  one bridged session.
+  compose-input facades (input arrives in Antigravity), and `cc` (Claude Code
+  specific). Neither placement grants `builtin.turn`. `exec` stays optional
+  because Antigravity runs workspace commands in its own sandbox; `supervise`
+  stays optional in case an operator explicitly enables direct-actor
+  supervision on one bridged session.
 
 ### Proposed local `gate.toml` section (`/config/kernel/gate.toml`)
 
@@ -323,7 +325,8 @@ Verified in isolation in `crates/kaijutsu-kernel/tests/gemini_character.rs`:
 - Native `gemini` contexts load `S00-stance.md` and `S05-env.md` into the
   rendered system prompt, bind the exact minimal native loadout (no `exec`,
   `operator`, `house`, `admin`, `config-write`, `system`, `transport`,
-  `supervise`, or `cc`), and load `shell`, `tool_search`, `done`, `read`, `edit`.
+  `supervise`, `cc`, or `builtin.turn`), and load `shell`, `tool_search`,
+  `read`, `edit`.
 - Bridged `gemini` contexts (`rc.toml` `[sessions] placement = "client"` via
   `kj session attach`) persist `ContextPlacement::Client`, receive no `model`
   or `distill` slot, author zero native `System/Text` instruction blocks, bind

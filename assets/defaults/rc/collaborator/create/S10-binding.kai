@@ -1,5 +1,3 @@
 set -e
-kj binding allow "builtin.turn:done"
-kj tool load 'builtin.turn:done'
 kj binding allow "facade:edit_input"
 kj binding allow "facade:submit_input"

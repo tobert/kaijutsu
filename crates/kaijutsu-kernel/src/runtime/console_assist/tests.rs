@@ -1262,7 +1262,7 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
 
 // ---- the reviewed collaborator template ----
 
-const COLLABORATOR_BINDING_SHA256: &str = "2791e1d5e14d9d5a960a73c5be352748fdace229b0bcc91007e478fec8edac44";
+const COLLABORATOR_BINDING_SHA256: &str = "4b4d1961cb5a47dc8ab92809309185e181f7bf07e020127bfdc190f51f4245b7";
 const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
 
 impl Rig {
@@ -1295,7 +1295,7 @@ fn the_collaborator_seed_is_the_reviewed_content() {
     assert_eq!(
         hex(embedded.as_bytes()), COLLABORATOR_BINDING_SHA256,
         "assets/defaults/rc/collaborator/create/S10-binding.kai changed: the template needs re-review \
-         (inert: no turn, no beat, no exec; the only model tool is builtin.turn:done; the only other grants are the owner's edit_input and submit_input facades) before this pin is updated",
+         (inert: no turn, no beat, no exec, no model tool; the only grants are the owner's edit_input and submit_input facades) before this pin is updated",
     );
     let pinned = shipped_create_pin("collaborator");
     assert_eq!(pinned, vec![(s("S10-binding.kai"), s(COLLABORATOR_BINDING_SHA256))]);
@@ -1310,10 +1310,10 @@ fn production_reviews_exactly_the_collaborator_directory() {
     }
 }
 
-/// Allow-once on the shipped collaborator template: the context offers
-/// exactly `builtin.turn:done`, nothing starts, and a `done` call wakes nothing.
+/// Allow-once on the shipped collaborator template: the context offers no
+/// model tools, nothing starts, and a `done` call is refused and wakes nothing.
 #[tokio::test]
-async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wakes_nothing() {
+async fn a_collaborator_made_from_the_shipped_template_offers_no_tools_and_wakes_nothing() {
     let rig = Rig::new(vec![propose_reply("scribe", "collaborator"), text_reply("NEVER-CONSUMED")]).await;
     rig.install_collaborator_sheet();
     let child = rig.child();
@@ -1332,16 +1332,15 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
 
     // (a) What a model request loads: the tools bound to the context that it
     // has also loaded, the filter `build_tool_definitions` applies. The
-    // binding itself allows only `builtin.turn:done`, so the bound set and
-    // the offered set are both exactly `done`.
+    // binding grants no model tool, so both sets are empty.
     let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
     let loaded = crate::mcp::loaded::loaded_set(&rig.kernel().blocks().block_snapshots(created).unwrap());
     let offered: Vec<(String, String)> = bound.iter()
         .filter(|(_, tool)| loaded.contains(&(tool.instance.clone(), tool.name.clone())))
         .map(|(visible, tool)| (tool.instance.as_str().to_string(), visible.clone())).collect();
-    assert_eq!(offered, vec![(s("builtin.turn"), s("done"))], "effective tools: {offered:?}");
+    assert!(offered.is_empty(), "effective tools: {offered:?}");
     let bound_names: Vec<(&str, &str)> = bound.iter().map(|(visible, tool)| (tool.instance.as_str(), visible.as_str())).collect();
-    assert_eq!(bound_names, vec![("builtin.turn", "done")], "the binding grants more than done: {bound_names:?}");
+    assert!(bound_names.is_empty(), "the binding grants a model tool: {bound_names:?}");
 
     let runs_after_create = rig.rc_run_count();
 
@@ -1352,8 +1351,8 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
     assert!(rig.turns(created) == 0 && !rig.kernel().turn_in_flight(created), "the collaborator ran a turn");
     assert!(!rig.texts(created).iter().any(|b| b.0 == Role::Model || b.0 == Role::User), "{:?}", rig.texts(created));
 
-    // (c) A `done` in the new context returns its report and wakes nothing:
-    // no turn, no continuation, no done lifecycle (the template has no done/).
+    // (c) A `done` call in the new context is refused and wakes nothing:
+    // no turn, no continuation, no done lifecycle.
     let blocks = rig.texts(created).len();
     let contexts = rig.mark(child).contexts;
     let call = tool_call_ctx(created, rig.owner, Some(kaijutsu_types::TurnId::new()));
@@ -1363,8 +1362,11 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
             arguments: serde_json::json!({"status": "done", "feedback": "finished"}),
         },
         &call, tokio_util::sync::CancellationToken::new(),
-    ).await.unwrap();
-    assert!(!result.is_error, "{:?}", result.content);
+    ).await;
+    assert!(
+        matches!(result, Err(crate::mcp::McpError::CapabilityDenied { .. })),
+        "the collaborator accepted done: {result:?}",
+    );
     rig.settle(child).await;
     rig.settle(created).await;
     assert_eq!((rig.turns(child), rig.turns(created), rig.kernel().turns_in_flight().len()), (turns_before.0, 0, 0), "done woke a turn");
@@ -1377,7 +1379,7 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
 /// The collaborator's two person facades are RPC gates, not model tools: the
 /// binding passes `edit_input` and `submit_input` and nothing else (no shell
 /// of either kind, no capture commit), and a model call to the shell tool
-/// that the facade would project is refused. The model's roster stays `done`.
+/// that the facade would project is refused. The model's roster stays empty.
 #[tokio::test]
 async fn a_collaborators_facades_are_the_persons_and_give_its_model_no_shell() {
     let rig = Rig::new(vec![propose_reply("scribe", "collaborator")]).await;
@@ -1401,7 +1403,7 @@ async fn a_collaborators_facades_are_the_persons_and_give_its_model_no_shell() {
     // The model's roster: the granted facades add no tool and no projected instance.
     let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
     let names: Vec<(&str, &str)> = bound.iter().map(|(visible, tool)| (tool.instance.as_str(), visible.as_str())).collect();
-    assert_eq!(names, vec![("builtin.turn", "done")], "bound tools: {names:?}");
+    assert!(names.is_empty(), "bound tools: {names:?}");
     let binding = broker.binding(&created).await.unwrap();
     for instance in ["builtin.shell", "builtin.shell_readonly", "builtin.shell_operations", "builtin.shell_check"] {
         assert!(!binding.allows(&crate::mcp::binding::Capability::Instance(crate::mcp::InstanceId::new(instance))), "{instance} is allowed");
@@ -1424,7 +1426,7 @@ async fn a_collaborators_facades_are_the_persons_and_give_its_model_no_shell() {
 #[tokio::test]
 async fn an_edited_or_extended_collaborator_template_is_refused() {
     let edits: [(&str, String, &str); 2] = [
-        (COLLABORATOR_BINDING, format!("set -e\nkj binding allow \"builtin.turn:done\"\nkj tool load 'builtin.turn:done'\n{MARKER_LINE}"), "S10-binding.kai"),
+        (COLLABORATOR_BINDING, format!("set -e\nkj binding allow \"facade:edit_input\"\nkj binding allow \"facade:submit_input\"\n{MARKER_LINE}"), "S10-binding.kai"),
         ("/config/rc/collaborator/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}"), "not the reviewed shipped ones"),
     ];
     for (path, body, why) in &edits {

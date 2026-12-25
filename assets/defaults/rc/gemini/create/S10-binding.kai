@@ -19,18 +19,17 @@ if test "${KJ_PLACEMENT:-native}" = "session"; then
 fi
 
 kj binding profile 'native'
-# Native (kernel-placed) loadout: VFS file tools, tasks, turn closure,
-# drift/drive/fork coordination, and writable kaish shell without host exec.
+# Native (kernel-placed) loadout: VFS file tools, tasks, drift/drive/fork
+# coordination, and writable kaish shell without host exec.
 kj binding allow "facade:shell"
 kj binding allow "builtin.file"
 kj binding allow "builtin.tasks"
 kj binding allow "builtin.tool_search"
-kj binding allow "builtin.turn"
 kj binding allow "drift"
 kj binding allow "drive"
 kj binding allow "fork"
 kj binding allow "editor"
 
 # Loaded tools for native model requests (docs/tools.md).
-kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'
 kj tool load 'builtin.file:read' 'builtin.file:edit'

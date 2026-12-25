@@ -21,6 +21,7 @@ use kaijutsu_kernel::block_store::shared_block_store_with_db;
 use kaijutsu_kernel::drift::shared_drift_router;
 use kaijutsu_kernel::invocation::Invocation;
 use kaijutsu_kernel::kernel_db::{ContextPlacement, KernelDb};
+use kaijutsu_kernel::mcp::loaded::loaded_set;
 use kaijutsu_kernel::mcp::{Capability, InstanceId};
 use kaijutsu_kernel::seed_scripts::{diff_rc_tree, ensure_rc_seed_files, seed_body, shipped_characters};
 use kaijutsu_kernel::vfs::{AuthorityGuard, LocalBackend, VfsOps};
@@ -40,7 +41,6 @@ grants = [
   "builtin.file",
   "builtin.tasks",
   "builtin.tool_search",
-  "builtin.turn",
   "drift",
   "drive",
   "fork",
@@ -250,6 +250,11 @@ fn gemini_seed_invariants_and_no_shipped_authority_file() {
     assert!(tmp.path().join("gemini/create/S46-commit-guard.kai").is_symlink());
     assert!(tmp.path().join("gemini/create/S50-council-seats.kai").is_symlink());
     assert!(tmp.path().join("gemini/fork/S50-council-seats.kai").is_symlink());
+    assert!(seed_body("/config/rc/gemini/done/S10-notify.kai").is_none(), "gemini is interactive: no done hook");
+    let env = seed_body("/config/rc/gemini/create/S05-env.md").expect("gemini env");
+    assert!(!env.contains("call `done`"), "gemini env must not instruct a done call: {env}");
+    let binding = seed_body("/config/rc/gemini/create/S10-binding.kai").expect("gemini binding");
+    assert!(!binding.contains("builtin.turn"), "gemini binding must not grant done: {binding}");
 }
 
 #[test]
@@ -310,7 +315,6 @@ fn gemini_native_context_loads_stance_env_and_minimal_loadout() {
                 Capability::Instance(InstanceId::new("builtin.file")),
                 Capability::Instance(InstanceId::new("builtin.tasks")),
                 Capability::Instance(InstanceId::new("builtin.tool_search")),
-                Capability::Instance(InstanceId::new("builtin.turn")),
                 Capability::Drift,
                 Capability::Drive,
                 Capability::Fork,
@@ -330,21 +334,28 @@ fn gemini_native_context_loads_stance_env_and_minimal_loadout() {
                 Capability::Cc,
                 Capability::Instance(InstanceId::new("builtin.block")),
                 Capability::Instance(InstanceId::new("builtin.bindings")),
+                Capability::Instance(InstanceId::new("builtin.turn")),
             ] {
                 assert!(!binding.allows(&cap), "native gemini must not allow {cap:?}");
             }
             assert!(!binding.is_admin());
 
-            // Loaded tools are recorded as ToolLoaded notifications.
-            let loaded_text: String = blocks
+            // Loaded tools are the structured ToolLoaded notification set.
+            let loaded: Vec<String> = loaded_set(&blocks)
                 .iter()
-                .filter(|b| b.kind == BlockKind::Notification)
-                .map(|b| b.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            for tool in ["shell", "tool_search", "done", "read", "edit"] {
-                assert!(loaded_text.contains(tool), "native gemini should load '{tool}': {loaded_text}");
-            }
+                .map(|(instance, tool)| format!("{}:{tool}", instance.as_str()))
+                .collect();
+            let mut got = loaded.clone();
+            got.sort();
+            let mut want = vec![
+                "builtin.file:edit".to_string(),
+                "builtin.file:read".to_string(),
+                "builtin.shell:shell".to_string(),
+                "builtin.tool_search:tool_search".to_string(),
+            ];
+            want.sort();
+            assert_eq!(got, want, "native gemini loaded tools");
+            assert!(!got.iter().any(|tool| tool == "builtin.turn:done"), "native gemini must not load done: {got:?}");
         });
     });
 }
@@ -507,7 +518,7 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
             let native_b = h.kernel.broker().binding(&native_ctx).await.unwrap();
             let client_b = h.kernel.broker().binding(&client_ctx).await.unwrap();
             assert!(native_b.allows(&Capability::Fork) && !client_b.allows(&Capability::Fork));
-            assert!(native_b.allows(&Capability::Instance(InstanceId::new("builtin.turn"))));
+            assert!(!native_b.allows(&Capability::Instance(InstanceId::new("builtin.turn"))));
             assert!(!client_b.allows(&Capability::Instance(InstanceId::new("builtin.turn"))));
             assert!(!native_b.allows(&Capability::Exec) && !client_b.allows(&Capability::Exec));
             assert!(!native_b.allows(&Capability::Operator) && !client_b.allows(&Capability::Operator));
@@ -606,53 +617,6 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
             assert!(!refused.is_ok(), "a file without [client] must refuse the attach: {}", refused.message());
             assert!(refused.message().contains("[client]"), "{}", refused.message());
             assert_eq!(h.db.lock().list_all_contexts().unwrap().len(), before, "a refused create leaves no context");
-        });
-    });
-}
-
-#[test]
-fn gemini_done_script_notifies_console_supervisor_without_error() {
-    run_on_rc_stack(|| {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let h = harness(false).await;
-            let (root_ctx, root_caller) = setup_root_and_gemini(&h, true).await;
-
-            let res = h
-                .dispatcher
-                .dispatch(&argv(&["context", "create", "gemini", "--name", "gemini-done"]), &root_caller)
-                .await;
-            assert!(res.is_ok(), "create gemini failed: {}", res.message());
-            let ctx = h.db.lock().resolve_context("gemini-done").unwrap();
-
-            let before_drifts = h
-                .store
-                .block_snapshots(root_ctx)
-                .unwrap()
-                .into_iter()
-                .filter(|b| b.kind == BlockKind::Drift)
-                .count();
-
-            let admission = h.kernel.admit_context(ctx).expect("admit done rc");
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let mut inv = kaijutsu_kernel::rc::RcInvocation::new("done", &admission, &cancel);
-            inv.vars.insert("KJ_DONE_STATUS".into(), "done".into());
-            inv.vars.insert("KJ_DONE_FEEDBACK".into(), "isolated done check passed".into());
-            let outcome = kaijutsu_kernel::rc::run(&h.dispatcher, inv, &root_caller).await;
-            assert!(outcome.is_ok(), "done rc verb failed: {outcome:?}");
-            let (rc_outcome, detail) = latest_rc_outcome(&h, &root_caller, ctx, "done").await;
-            assert_eq!(rc_outcome.as_deref(), Some("ok"), "{detail}");
-
-            let drifts: Vec<String> = h
-                .store
-                .block_snapshots(root_ctx)
-                .unwrap()
-                .into_iter()
-                .filter(|b| b.kind == BlockKind::Drift)
-                .map(|b| b.content)
-                .collect();
-            assert_eq!(drifts.len(), before_drifts + 1, "done must push drift to .senpai: {drifts:?}");
-            assert!(drifts.last().unwrap().contains("gemini 'gemini-done' finished"));
-            assert!(drifts.last().unwrap().contains("isolated done check passed"));
         });
     });
 }

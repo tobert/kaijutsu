@@ -215,7 +215,9 @@ pub struct RcSeedReport {
 /// guard. Each context type now owns its whole stance, so the shared base and
 /// its links are gone; the mcp stance went because an outside agent's own
 /// system prompt is the only one its model reads. Astra's `S02-astra`
-/// instructions gave way to her own `S00-stance.md`.
+/// instructions gave way to her own `S00-stance.md`. The interactive
+/// collaborator seats (`gemini`, `claude`) dropped their `done` hook, which
+/// belongs on driven seats.
 pub const RETIRED_RC_SEEDS: &[&str] = &[
     "lib/create/S00-base.kai",
     "lib/create/S00-base.md",
@@ -235,6 +237,10 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
     "musician/create/S05-chair.md",
     "astra/create/S02-astra.kai",
     "astra/create/S02-astra.md",
+    "claude/done/S10-notify.kai",
+    "claude/done/10-notify.kai",
+    "gemini/done/S10-notify.kai",
+    "gemini/done/10-notify.kai",
 ];
 
 /// Directories, relative to the rc root, that earlier seeds installed and the
@@ -1175,12 +1181,10 @@ mod tests {
             body.lines().collect::<Vec<_>>(),
             [
                 "set -e",
-                "kj binding allow \"builtin.turn:done\"",
-                "kj tool load 'builtin.turn:done'",
                 "kj binding allow \"facade:edit_input\"",
                 "kj binding allow \"facade:submit_input\"",
             ],
-            "the binding allows only done and the two person input facades"
+            "the binding allows only the two person input facades"
         );
         assert!(seed_files().iter().any(|(p, _)| p == path));
 
@@ -1460,6 +1464,58 @@ mod tests {
             assert_eq!(report.kept, vec!["storyteller/submit/S10-reminder.kai".to_string()]);
         }
         assert!(std::fs::symlink_metadata(&script).is_err(), "still removed");
+    }
+
+    /// The retired `gemini` and `claude` `done` hooks match both the legacy
+    /// `S10-notify.kai` spelling and the bare `10-notify.kai` alias, and each
+    /// spelling's `.keep` protects it from forced removal.
+    #[test]
+    fn retired_done_hooks_match_both_spellings_with_keep_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        ensure_rc_seed_files(root).expect("seed");
+        let paths = [
+            "gemini/done/S10-notify.kai",
+            "gemini/done/10-notify.kai",
+            "claude/done/S10-notify.kai",
+            "claude/done/10-notify.kai",
+        ];
+        for rel in paths {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        }
+        let plain = reseed_rc_files(root, false).unwrap();
+        let mut want: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        want.sort();
+        assert_eq!(plain.retired, want, "{plain:?}");
+        assert!(plain.removed.is_empty(), "{plain:?}");
+        for rel in paths {
+            assert!(root.join(rel).is_file(), "{rel} was removed without force");
+        }
+
+        let force = reseed_rc_files(root, true).unwrap();
+        let mut removed = force.removed.clone();
+        removed.sort();
+        assert_eq!(removed, want, "{force:?}");
+        for rel in paths {
+            assert!(std::fs::symlink_metadata(root.join(rel)).is_err(), "{rel} survived force");
+        }
+
+        for rel in paths {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "# owned\n").unwrap();
+            std::fs::write(root.join(format!("{rel}.keep")), "").unwrap();
+        }
+        let kept = reseed_rc_files(root, true).unwrap();
+        assert!(kept.removed.is_empty(), "{kept:?}");
+        let mut kept_got = kept.kept.clone();
+        kept_got.sort();
+        assert_eq!(kept_got, want, "{kept:?}");
+        for rel in paths {
+            assert!(root.join(rel).is_file(), "{rel} was removed despite .keep");
+        }
     }
 
     /// A retired seed with a `.keep` is the player's now: force does not

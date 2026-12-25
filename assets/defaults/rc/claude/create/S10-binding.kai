@@ -27,8 +27,7 @@ fi
 kj binding profile 'native'
 kj binding allow "*"
 kj binding allow "facade:*"
-# `*` does not cover the opt-in turn instance or any kj verb authority.
-kj binding allow "builtin.turn"
+# `*` does not cover opt-in instances or any kj verb authority.
 kj binding allow "drift"
 kj binding allow "drive"
 kj binding allow "fork"
@@ -37,5 +36,5 @@ kj binding allow "transport"
 
 # Loaded tools for native model requests (docs/tools.md); tool_search finds
 # the rest of the binding.
-kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'
 kj tool load 'builtin.file:read' 'builtin.file:edit'

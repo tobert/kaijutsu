@@ -54,21 +54,17 @@ pub struct ReviewedTemplate {
 /// script nobody reviewed.
 ///
 /// `collaborator` is the one entry. Its `create/` bucket is a single script,
-/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"`,
-/// `kj tool load 'builtin.turn:done'`, then `kj binding allow` for
-/// `facade:edit_input` and `facade:submit_input`. That is inert: the bucket
-/// starts no turn, sends no prompt, attaches no beat or transport, drives and
-/// pings nothing, and runs no network or exec.
+/// `S10-binding.kai`, which runs `kj binding allow` for `facade:edit_input`
+/// and `facade:submit_input` and grants nothing else. That is inert: the
+/// bucket starts no turn, sends no prompt, attaches no beat or transport,
+/// drives and pings nothing, and runs no network or exec.
 ///
-/// The binding grants two kinds of capability. The model tool surface is
-/// `builtin.turn:done` alone: it is the only tool allowed and the only one
-/// loaded, and the turn loop acts on `done` only inside a turn. The two
-/// facades are RPC gates, not model tools. `Broker::check_facade` consults
-/// them for `edit_input` and `submit_input` (and `commit_capture`, which is
-/// not granted), so a person's connection can type into and submit the
+/// The binding grants no model tool and no tool is loaded. The two facades
+/// are RPC gates, not model tools. `Broker::check_facade` consults them for
+/// `edit_input` and `submit_input` (and `commit_capture`, which is not
+/// granted), so a person's connection can type into and submit the
 /// collaborator's compose draft without any operator grant. They are never
-/// offered to the model. There is no `shell` or `shell_readonly` facade, and
-/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The
+/// offered to the model. There is no `shell` or `shell_readonly` facade. The
 /// shipped content is pinned by sha256 in the tests, and no character uses
 /// the directory until a collaborator-enabled setup installs a sheet for it.
 ///
