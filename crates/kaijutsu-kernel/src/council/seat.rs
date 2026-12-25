@@ -388,7 +388,7 @@ mod tests {
         let first = messages[5]["content"].as_str().unwrap();
         assert_eq!(
             first,
-            r#"{"command":"grep -rn TODO src","character":"coder","cwd":"/work","statements":[{"index":0,"kind":"command","commands":[{"name":"grep","runs":"kaish builtin","args":["-rn","TODO","src"],"paths":[{"word":"src","path":"/work/src","mount":"/work","access":"rw"}]}]}],"mount_access":"ro mounts refuse writes by kaish builtins and redirects; rw mounts allow them. A host program is not limited by kaijutsu mounts."}"#
+            r#"{"command":"grep -rn TODO src","character":"coder","cwd":"/work","statements":[{"index":0,"kind":"command","commands":[{"name":"grep","runs":"kaish builtin","args":["-rn","TODO","src"],"paths":[{"word":"src","path":"/work/src","mount":"/work","access":"rw"}]}]}],"mount_access":"ro mounts refuse writes by kaish builtins and redirects; rw mounts allow them."}"#
         );
         let second: serde_json::Value = serde_json::from_str(messages[7]["content"].as_str().unwrap()).unwrap();
         assert_eq!(second["statements"][0]["commands"][0]["redirects"][0]["writes"], "/work/notes.md");

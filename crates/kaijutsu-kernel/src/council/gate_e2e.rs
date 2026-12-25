@@ -4478,6 +4478,10 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(body["model"], "typesafe/jev-1.13");
         let state = body["state"].as_str().expect("the state is the prompt text");
+        assert!(
+            state.starts_with("# Guardian policy\n\nYou judge one planned shell submission"),
+            "{via:?}: static policy must sit at the top of state: {state}"
+        );
         for want in [
             "echo decisions-ran",
             r#""trusted":true,"text":"please print a greeting"}"#,
@@ -4488,8 +4492,7 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         }
         let question = &body["questions"]["verdict"];
         let instructions = question["instructions"].as_str().unwrap();
-        assert!(instructions.starts_with("You judge one planned shell submission"), "{instructions}");
-        assert!(instructions.ends_with(super::decisions_judge::VERDICT_MAPPING), "{instructions}");
+        assert_eq!(instructions, super::decisions_judge::VERDICT_MAPPING, "{instructions}");
         let options: Vec<&str> = question["criteria"].as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(options, ["allow", "ask", "report"]);
         drop(seen);
@@ -4539,13 +4542,21 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         assert_eq!(body["model"], "gpt-6-luna");
         assert!(body.get("state").is_none(), "{body}");
         let input = body["input"].as_str().expect("the input is the prompt text");
+        assert!(
+            input.starts_with("# Guardian policy\n\nYou judge one planned shell submission"),
+            "{via:?}: static policy must sit at the top of input for prompt caching: {input}"
+        );
+        let policy_pos = input.find("# Guardian policy").unwrap();
+        let house_pos = input.find("# The workspace's AGENTS.md").unwrap();
+        let action_pos = input.find("# The planned action").unwrap();
+        assert!(policy_pos < house_pos && house_pos < action_pos, "{input}");
         for want in ["echo decisions-ran", r#""trusted":true,"text":"please print a greeting"}"#, "council-seat-performer"] {
             assert!(input.contains(want), "{via:?}: the input lacks {want}: {input}");
         }
         let questions = body["questions"].as_array().expect("OpenAI takes an array of questions");
         let verdict = questions.iter().find(|q| q["name"] == "verdict").expect("a verdict question");
         assert_eq!(verdict["type"], "choice");
-        assert!(verdict["instructions"].as_str().unwrap().ends_with(super::decisions_judge::VERDICT_MAPPING));
+        assert_eq!(verdict["instructions"].as_str().unwrap(), super::decisions_judge::VERDICT_MAPPING);
         let choices: Vec<&str> = verdict["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect();
         assert_eq!(choices, ["allow", "ask", "report"]);
         assert!(verdict["choices"][0]["description"].as_str().is_some_and(|d| !d.is_empty()));

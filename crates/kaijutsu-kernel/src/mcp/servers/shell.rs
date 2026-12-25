@@ -235,12 +235,14 @@ fn result_contract(limit: PreviewLimit) -> String {
 fn description(read_only: bool, limit: PreviewLimit) -> String {
     if !read_only {
         return format!(
-            "Run a command in this context. Read-only builtins and `kj` reads \
-             run immediately; writes and host commands on PATH pass the \
-             approval gate. Never wrap commands in `sh -c`, `bash -c`, or \
-             `python3 -c` — write kaish directly, or put multi-step work in a \
-             script file and load `shell_check` (`kj tool load 'shell_check'`) \
-             to check it before you run it.\n\n{ABOUT_KAISH_CORE}\n\n{}",
+            "Run a command in this context. Read-only `kj` commands and \
+             statically allowed commands run immediately; other commands \
+             (including kaish builtins, writes, and host commands on PATH) \
+             pass the approval gate and bound guardian. Never wrap commands \
+             in `sh -c`, `bash -c`, or `python3 -c` — write kaish directly, \
+             or put multi-step work in a script file and load `shell_check` \
+             (`kj tool load 'shell_check'`) to check it before you run \
+             it.\n\n{ABOUT_KAISH_CORE}\n\n{}",
             result_contract(limit)
         );
     }
@@ -3249,6 +3251,18 @@ mod tests {
         assert!(streams_of(&result).contains("default-run-in-background"));
         assert!(body_of(&result)["operation_id"].is_null(),
             "a call that omits run_in_background must not mint an operation receipt");
+    }
+
+    #[test]
+    fn writable_shell_description_matches_gate_routing_for_kaish_builtins() {
+        let desc = tool_description();
+        assert!(
+            !desc.contains("Read-only builtins and `kj` reads run immediately"),
+            "writable shell description must not claim kaish read-only builtins bypass the gate: {desc}"
+        );
+        assert!(desc.contains("Read-only `kj` commands"), "{desc}");
+        assert!(desc.contains("kaish builtins"), "{desc}");
+        assert!(desc.contains("approval gate"), "{desc}");
     }
 
 }

@@ -365,11 +365,13 @@ struct TierTable {
 }
 
 /// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch,
-/// default guardian character name, and/or per-section decisions `allow_at`.
+/// default guardian character name, shared policy profile name, and/or
+/// per-section decisions `allow_at`.
 #[derive(Clone, Debug, PartialEq)]
 struct GuardianBlock {
     enabled: Option<bool>,
     character: Option<String>,
+    profile: Option<String>,
     allow_at: Option<f64>,
 }
 
@@ -512,7 +514,7 @@ pub(crate) struct CouncilConfig {
 }
 
 /// `[guardian]` settings (`docs/approval-identity.md`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GuardianConfig {
     pub(crate) deadline_ms: u64,
     pub(crate) max_attempts: u32,
@@ -521,6 +523,9 @@ pub(crate) struct GuardianConfig {
     pub(crate) house_rules_tokens: u64,
     pub(crate) allow_at: f64,
     pub(crate) vibe: bool,
+    /// Optional shared policy profile under `/config/kernel/council/guardians/<name>.md`.
+    /// When `None`, the judge falls back to `<guardian_name>.md`.
+    pub(crate) profile: Option<String>,
 }
 
 impl Default for GuardianConfig {
@@ -532,6 +537,7 @@ impl Default for GuardianConfig {
             house_rules_tokens: DEFAULT_GUARDIAN_HOUSE_RULES_TOKENS,
             allow_at: 0.9,
             vibe: true,
+            profile: None,
         }
     }
 }
@@ -670,6 +676,7 @@ struct CouncilSwitchToml {
 #[serde(deny_unknown_fields)]
 struct GuardianToml {
     character: Option<String>,
+    profile: Option<String>,
     deadline_ms: Option<i64>,
     max_attempts: Option<i64>,
     transcript_tokens: Option<i64>,
@@ -684,6 +691,7 @@ struct GuardianToml {
 struct GuardianSwitchToml {
     enabled: Option<bool>,
     character: Option<String>,
+    profile: Option<String>,
     allow_at: Option<f64>,
 }
 
@@ -866,6 +874,19 @@ impl GateConfig {
         Ok(CouncilBlock { enabled: switch.enabled, contexts: switch.contexts.clone(), judge: switch.judge.clone() })
     }
 
+    fn parse_guardian_profile(section: &str, raw: Option<&String>) -> Result<Option<String>, GateConfigError> {
+        let Some(name) = raw else { return Ok(None) };
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(GateConfigError::Parse(format!(
+                "{section} profile: `{name}` must be a non-empty name using ASCII letters, digits, `-`, or `_`"
+            )));
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
     fn guardian_from(raw: &GuardianToml) -> Result<(GuardianConfig, Option<String>), GateConfigError> {
         let defaults = GuardianConfig::default();
         let positive = |key: &str, value: Option<i64>, default: u64| match value {
@@ -880,6 +901,7 @@ impl GateConfig {
             Some(name) => Some(name.trim().to_string()),
             None => None,
         };
+        let profile = Self::parse_guardian_profile("[guardian]", raw.profile.as_ref())?;
         let cfg = GuardianConfig {
             deadline_ms: positive("deadline_ms", raw.deadline_ms, defaults.deadline_ms)?,
             max_attempts: match raw.max_attempts {
@@ -895,6 +917,7 @@ impl GateConfig {
                 Some(v) => return Err(GateConfigError::Parse(format!("[guardian] allow_at: {v} must satisfy 0 < allow_at <= 1"))),
             },
             vibe: raw.vibe.unwrap_or(defaults.vibe),
+            profile,
         };
         Ok((cfg, character))
     }
@@ -904,9 +927,9 @@ impl GateConfig {
         section: &Section,
     ) -> Result<GuardianBlock, GateConfigError> {
         let header = format!("{}.guardian]", section.header().trim_end_matches(']'));
-        if raw.enabled.is_none() && raw.character.is_none() && raw.allow_at.is_none() {
+        if raw.enabled.is_none() && raw.character.is_none() && raw.profile.is_none() && raw.allow_at.is_none() {
             return Err(GateConfigError::Parse(format!(
-                "{header}: specify `enabled`, `character`, or `allow_at` (or remove the empty section)"
+                "{header}: specify `enabled`, `character`, `profile`, or `allow_at` (or remove the empty section)"
             )));
         }
         let character = match &raw.character {
@@ -916,6 +939,7 @@ impl GateConfig {
             Some(name) => Some(name.trim().to_string()),
             None => None,
         };
+        let profile = Self::parse_guardian_profile(&header, raw.profile.as_ref())?;
         let allow_at = match raw.allow_at {
             None => None,
             Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => Some(v),
@@ -925,12 +949,12 @@ impl GateConfig {
                 )));
             }
         };
-        if raw.enabled == Some(false) && (character.is_some() || allow_at.is_some()) {
+        if raw.enabled == Some(false) && (character.is_some() || profile.is_some() || allow_at.is_some()) {
             return Err(GateConfigError::Parse(format!(
-                "{header}: guardian is enabled = false, so `character` and `allow_at` would do nothing; remove them or omit enabled = false"
+                "{header}: guardian is enabled = false, so `character`, `profile`, and `allow_at` would do nothing; remove them or omit enabled = false"
             )));
         }
-        Ok(GuardianBlock { enabled: raw.enabled, character, allow_at })
+        Ok(GuardianBlock { enabled: raw.enabled, character, profile, allow_at })
     }
 
     fn judge_policy(
@@ -1199,7 +1223,7 @@ impl GateConfig {
 
     /// The `[guardian]` settings (or defaults when the file has none).
     pub(crate) fn guardian_config(&self) -> GuardianConfig {
-        self.guardian
+        self.guardian.clone()
     }
 
     /// Whether `gate.toml` declares a `[council]` section.
@@ -1210,17 +1234,22 @@ impl GateConfig {
     /// The guardian settings for a context `performer` plays. Model judges are
     /// on by default whenever a guardian is bound; a `[<section>.guardian]`
     /// block with `enabled = false` opts out, and a later section's
-    /// `enabled = true` (or `character` / `allow_at`) re-enables it. Any
-    /// per-section `allow_at` layers over `[guardian] allow_at`, narrowest wins.
+    /// `enabled = true` (or `character` / `profile` / `allow_at`) re-enables it.
+    /// Any per-section `allow_at` and `profile` layer over `[guardian]`, narrowest wins.
     pub(crate) fn guardian_for(&self, performer: Option<&GatePerformer>) -> Option<GuardianConfig> {
         if self.guardian_disabled_by(performer).is_some() {
             return None;
         }
-        let mut cfg = self.guardian;
+        let mut cfg = self.guardian.clone();
         if let Some(performer) = performer {
             for section in performer.sections() {
-                if let Some(allow_at) = self.table(&section).and_then(|t| t.guardian.as_ref()).and_then(|b| b.allow_at) {
-                    cfg.allow_at = allow_at;
+                if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
+                    if let Some(allow_at) = block.allow_at {
+                        cfg.allow_at = allow_at;
+                    }
+                    if let Some(profile) = &block.profile {
+                        cfg.profile = Some(profile.clone());
+                    }
                 }
             }
         }
@@ -1236,8 +1265,8 @@ impl GateConfig {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
                     if let Some(enabled) = block.enabled {
                         disabled_by = if enabled { None } else { Some(section) };
-                    } else if block.character.is_some() || block.allow_at.is_some() {
-                        // Configuring a guardian character or threshold in a narrower section re-enables it.
+                    } else if block.character.is_some() || block.profile.is_some() || block.allow_at.is_some() {
+                        // Configuring a guardian character, profile, or threshold in a narrower section re-enables it.
                         disabled_by = None;
                     }
                 }
@@ -1284,6 +1313,29 @@ impl GateConfig {
         }
         for (ch, table) in &self.character {
             if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
+                out.push((format!("[character.{ch}.guardian]"), name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Every `(section_header, profile_name)` referenced in `gate.toml`,
+    /// for `kj gate check`.
+    pub(crate) fn referenced_guardian_profiles(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(name) = &self.guardian.profile {
+            out.push(("[guardian]".to_string(), name.clone()));
+        }
+        for (dir, table) in &self.rc {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.profile.as_ref()) {
+                out.push((format!("[rc.{dir}.guardian]"), name.clone()));
+            }
+        }
+        if let Some(name) = self.root.as_ref().and_then(|t| t.guardian.as_ref()).and_then(|b| b.profile.as_ref()) {
+            out.push(("[root.guardian]".to_string(), name.clone()));
+        }
+        for (ch, table) in &self.character {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.profile.as_ref()) {
                 out.push((format!("[character.{ch}.guardian]"), name.clone()));
             }
         }
@@ -4412,11 +4464,48 @@ enabled = false
         assert_eq!(cfg.guardian_character_for(Some(&strict)), Some(("strict-g".into(), "[character.strict-kohai.guardian]".into())));
         assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none());
 
-        // Validation: empty character, empty table, or enabled = false with character/allow_at are refused.
+        // Validation: empty character, empty table, or enabled = false with character/profile/allow_at are refused.
         assert!(council_err("[guardian]\ncharacter = \"\"\n").contains("name a guardian character"));
-        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled`, `character`, or `allow_at`"));
+        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled`, `character`, `profile`, or `allow_at`"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\ncharacter = \"oss-g\"\n").contains("enabled = false"));
+        assert!(council_err("[rc.kohai.guardian]\nenabled = false\nprofile = \"coder\"\n").contains("enabled = false"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\nallow_at = 0.7\n").contains("enabled = false"));
+    }
+
+    #[test]
+    fn guardian_profile_layers_from_global_to_rc_to_character_and_validates_names() {
+        let cfg = config(
+            "[guardian]\nprofile = \"assistant\"\n\
+             [rc.coder.guardian]\nprofile = \"coder\"\n\
+             [character.lead.guardian]\nprofile = \"supervisor\"\n\
+             [rc.toolie.guardian]\nenabled = false\n\
+             [character.special-toolie.guardian]\nprofile = \"coder\"\n",
+        );
+        let other = GatePerformer { name: "actor".into(), rc_dir: Some("actor".into()), root: false };
+        let coder = GatePerformer { name: "coder".into(), rc_dir: Some("coder".into()), root: false };
+        let lead = GatePerformer { name: "lead".into(), rc_dir: Some("coder".into()), root: false };
+        let toolie = GatePerformer { name: "toolie".into(), rc_dir: Some("toolie".into()), root: false };
+        let special_toolie = GatePerformer { name: "special-toolie".into(), rc_dir: Some("toolie".into()), root: false };
+
+        assert_eq!(cfg.guardian_for(Some(&other)).unwrap().profile.as_deref(), Some("assistant"));
+        assert_eq!(cfg.guardian_for(Some(&coder)).unwrap().profile.as_deref(), Some("coder"));
+        assert_eq!(cfg.guardian_for(Some(&lead)).unwrap().profile.as_deref(), Some("supervisor"));
+        assert!(cfg.guardian_for(Some(&toolie)).is_none());
+        assert_eq!(cfg.guardian_for(Some(&special_toolie)).unwrap().profile.as_deref(), Some("coder"));
+        assert_eq!(
+            cfg.referenced_guardian_profiles(),
+            vec![
+                ("[guardian]".into(), "assistant".into()),
+                ("[rc.coder.guardian]".into(), "coder".into()),
+                ("[character.lead.guardian]".into(), "supervisor".into()),
+                ("[character.special-toolie.guardian]".into(), "coder".into()),
+            ]
+        );
+
+        for bad in ["", "  ", "../evil", "coder.md", "has space", "a/b"] {
+            let m = council_err(&format!("[guardian]\nprofile = \"{bad}\"\n"));
+            assert!(m.contains("[guardian] profile"), "{bad:?}: {m}");
+        }
     }
 
     #[test]

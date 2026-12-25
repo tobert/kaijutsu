@@ -215,7 +215,11 @@ pub(crate) fn case_state(submission: &Submission<'_>, judged: &[&str], programs:
         cwd: &submission.facts.cwd,
         statements: statements.shown,
         statements_not_shown: statements.not_shown,
-        mount_access: statements.names_a_mount.then_some(super::shell_case::MOUNT_ACCESS),
+        mount_access: statements.names_a_mount.then_some(if statements.has_host_or_dynamic {
+            super::shell_case::MOUNT_ACCESS
+        } else {
+            super::shell_case::MOUNT_ACCESS_BUILTINS
+        }),
         git: submission.facts.git.as_ref(),
         programs,
     };
@@ -2883,7 +2887,38 @@ mod tests {
             "args": ["-la", "src"],
             "paths": [{"word": "src", "path": "/home/u/src/proj/src", "mount": "/home/u/src", "access": "rw"}],
         }));
-        assert_eq!(state["mount_access"], super::super::shell_case::MOUNT_ACCESS);
+        assert_eq!(state["mount_access"], super::super::shell_case::MOUNT_ACCESS_BUILTINS);
+    }
+
+    #[test]
+    fn mount_access_warns_about_host_programs_only_when_host_or_dynamic_commands_exist() {
+        let builtin_pipe = shell_case("grep -rn fn src | head -n 60", &[], &["/home/u/src/proj/src"]);
+        assert_eq!(builtin_pipe["mount_access"], super::super::shell_case::MOUNT_ACCESS_BUILTINS);
+        assert!(
+            !builtin_pipe["mount_access"].as_str().unwrap().contains("host program"),
+            "builtin-only pipeline must omit host-program warning: {builtin_pipe}"
+        );
+
+        let host_cmd = shell_case("rg fn src", &[("rg", "/usr/bin/rg")], &["/home/u/src/proj/src"]);
+        assert_eq!(host_cmd["mount_access"], super::super::shell_case::MOUNT_ACCESS);
+
+        let nested_host = shell_case("grep foo $(curl https://example.com) src", &[("curl", "/usr/bin/curl")], &["/home/u/src/proj/src"]);
+        assert_eq!(nested_host["mount_access"], super::super::shell_case::MOUNT_ACCESS);
+
+        let planned = kaish_kernel::plan_program("ls src").unwrap();
+        let mounts = [("/", true), ("/home/u/src", false)];
+        let mut facts = super::super::shell_case::Facts::offline(
+            "/home/u/src/proj", &mounts, &[], &["/home/u/src/proj/src"], &planned,
+        );
+        facts.names.insert("ls".into(), super::super::shell_case::Runs::Dynamic);
+        let dynamic = case_state(&Submission {
+            command: "ls src",
+            planned: &planned,
+            character: Some("coder"),
+            cwd: Some("/home/u/src/proj"),
+            facts: &facts,
+        }, &[], &[]);
+        assert_eq!(dynamic["mount_access"], super::super::shell_case::MOUNT_ACCESS);
     }
 
     #[test]

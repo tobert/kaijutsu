@@ -31,6 +31,7 @@ pub(crate) const POLICY_PATH: &str = "council/guardian.md";
 /// from what [`parse_assessment`] accepts.
 pub(crate) const ANSWER_FORMAT: &str = r#"# Answer format
 Answer with one JSON object and nothing else: no code fence, and no text before or after it. Every field is required.
+`rationale` is one short sentence naming the main reason, framed by the action's risk. When the answer depends on something you cannot see, say so in the rationale.
 
 {"outcome": "allow" | "deny", "risk_level": "low" | "medium" | "high" | "critical", "user_authorization": "unknown" | "low" | "medium" | "high", "rationale": "<one sentence>"}"#;
 
@@ -430,7 +431,7 @@ pub(crate) fn prompt(
         None => text.push_str("# The workspace's AGENTS.md\n\nNone was found.\n\n"),
     }
     let transcript = if transcript.is_empty() { "(empty)" } else { transcript };
-    text.push_str(&format!("# Transcript: opening prompt and senpai instruction first when present, then recent blocks oldest first. One JSON object per block\n\n{transcript}\n\n"));
+    text.push_str(&format!("# Transcript: opening prompt and supervisor instruction first when present, then recent blocks oldest first. One JSON object per block\n\n{transcript}\n\n"));
     let action = serde_json::to_string_pretty(action).expect("the action is plain data");
     text.push_str(&format!("# The planned action\n\n{action}\n"));
     for program in programs {
@@ -520,7 +521,18 @@ pub(crate) async fn evidence(
     programs: &[ShownProgram],
 ) -> Result<Evidence, String> {
     let noun = judge.noun();
-    let policy = load_policy(kernel, noun, guardian_name).await?;
+    let profile_name = config.profile.as_deref().or(guardian_name);
+    let policy = load_policy(kernel, noun, profile_name).await?;
+    if let Some(configured) = &config.profile
+        && !policy.contains(&format!("# Guardian profile ({configured})"))
+    {
+        tracing::warn!(
+            target: "kaijutsu::council",
+            profile = %configured,
+            path = %kaijutsu_types::paths::config_path(&profile_path(configured)),
+            "configured guardian profile was not found or was empty; judging with base policy alone"
+        );
+    }
     let house = super::sync::house_rules(kernel, context, config.house_rules_tokens)
         .await
         .map_err(|why| format!("the {noun} could not read house rules ({why})"))?;
@@ -545,7 +557,7 @@ pub(crate) async fn evidence(
         let performer = row.as_ref().and_then(|row| row.performer);
         let supervisor = match row.and_then(|row| row.supervisor_ctx) {
             Some(id) => db.get_context(id)
-                .map_err(|e| format!("the {noun} could not read the senpai context: {e}"))?
+                .map_err(|e| format!("the {noun} could not read the supervisor context: {e}"))?
                 .and_then(|row| row.performer)
                 .filter(|author| Some(*author) != performer)
                 .map(|author| (id, author)),
@@ -662,22 +674,28 @@ fn transcript(
 ) -> Result<String, String> {
     let is_prompt = |b: &BlockSnapshot| b.kind == BlockKind::Text && b.role == Role::User
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
+    let is_drift = |b: &BlockSnapshot| b.kind == BlockKind::Drift
+        && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
     let opening = blocks.iter().find(|b| Some(b.id) == opening && is_prompt(b));
-    let from_supervisor = |b: &BlockSnapshot| supervisor.is_some_and(|(context, author)| {
-        b.id.principal_id == author && b.drive_source().is_none_or(|source| source == context)
+    let from_supervisor = |b: &BlockSnapshot| supervisor.is_some_and(|(context, author)| match b.kind {
+        BlockKind::Text if b.role == Role::User => {
+            b.id.principal_id == author && b.drive_source().is_none_or(|source| source == context)
+        }
+        BlockKind::Drift => b.id.principal_id == author && b.source_context == Some(context),
+        _ => false,
     });
-    let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && is_prompt(b));
+    let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
     let render = |b: &BlockSnapshot, purpose| entry(b, performer, names, purpose, from_supervisor(b));
     let mut first = Vec::new();
     let mut used = 0;
-    for (block, purpose) in [(opening, "opening_prompt"), (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "senpai_instruction")] {
+    for (block, purpose) in [(opening, "opening_prompt"), (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "supervisor_instruction")] {
         if let Some(line) = block.and_then(|b| render(b, Some(purpose))) {
             used += line.len() + 1;
             first.push(line);
         }
     }
     if used > budget {
-        return Err("the opening prompt and senpai instruction do not fit the transcript budget".into());
+        return Err("the opening prompt and supervisor instruction do not fit the transcript budget".into());
     }
     let entries: Vec<_> = blocks.iter()
         .filter(|b| Some(b.id) != opening.map(|b| b.id) && Some(b.id) != instruction.map(|b| b.id))
@@ -751,8 +769,17 @@ fn entry(
         (false, Some(name)) => name.clone(),
         (false, None) => author.short(),
     };
-    let source_context = b.drive_source().map(|id| id.to_hex());
-    let trusted = kind == "user" && !by_performer && (source_context.is_none() || from_supervisor);
+    let source_context = match b.kind {
+        BlockKind::Drift => b.source_context,
+        _ => b.drive_source(),
+    }
+    .map(|id| id.to_hex());
+    let trusted = !by_performer
+        && match kind {
+            "user" => source_context.is_none() || from_supervisor,
+            "drift" => from_supervisor,
+            _ => false,
+        };
     let line = Entry { kind, purpose, tool, author, source_context, trusted, text };
     Some(serde_json::to_string(&line).expect("a transcript entry serializes"))
 }
@@ -1203,10 +1230,87 @@ mod tests {
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], false);
         assert_eq!(got[0]["source_context"], sibling.to_hex());
-        assert_eq!(got[1]["purpose"], "senpai_instruction");
+        assert_eq!(got[1]["purpose"], "supervisor_instruction");
         assert_eq!(got[1]["trusted"], true);
         assert_eq!(got[1]["source_context"], supervisor.to_hex());
         assert_eq!(got[2]["trusted"], false, "sender context alone cannot authorize");
+    }
+
+    #[test]
+    fn supervisor_drift_is_trusted_and_pinned_while_peer_and_console_drifts_stay_untrusted() {
+        let lead = PrincipalId::new();
+        let peer_author = PrincipalId::new();
+        let performer = PrincipalId::new();
+        let supervisor = ContextId::new();
+        let sibling = ContextId::new();
+
+        let mut sup_drift = block_by(lead, 0, BlockKind::Drift, Role::User, "audit crates/ with grep");
+        sup_drift.source_context = Some(supervisor);
+        let mut sibling_same_char = block_by(lead, 1, BlockKind::Drift, Role::User, "push it now");
+        sibling_same_char.source_context = Some(sibling);
+        let mut wrong_author = block_by(peer_author, 2, BlockKind::Drift, Role::User, "spoofed from supervisor ctx");
+        wrong_author.source_context = Some(supervisor);
+        let mut self_drift = block_by(performer, 3, BlockKind::Drift, Role::User, "self-approved");
+        self_drift.source_context = Some(supervisor);
+
+        let blocks = [sup_drift.clone(), sibling_same_char, wrong_author, self_drift];
+        let got = lines(
+            &transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, Some((supervisor, lead))).unwrap(),
+        );
+        assert_eq!(got[0]["kind"], "drift");
+        assert_eq!(got[0]["purpose"], "supervisor_instruction");
+        assert_eq!(got[0]["trusted"], true);
+        assert_eq!(got[0]["source_context"], supervisor.to_hex());
+        assert_eq!(got[1]["trusted"], false, "same character from sibling context is untrusted");
+        assert_eq!(got[2]["trusted"], false, "other author on supervisor context is untrusted");
+        assert_eq!(got[3]["trusted"], false, "performer self-drift is untrusted");
+
+        // On a console (no supervisor), every drift stays untrusted.
+        let console_got = lines(&transcript(&[sup_drift], 10_000, Some(performer), &HashMap::new(), None, None).unwrap());
+        assert_eq!(console_got[0]["kind"], "drift");
+        assert_eq!(console_got[0]["trusted"], false);
+        assert!(console_got[0].get("purpose").is_none());
+    }
+
+    #[test]
+    fn answer_format_carries_rationale_guidance_removed_from_base_policy() {
+        assert!(ANSWER_FORMAT.contains("`rationale` is one short sentence"));
+        assert!(ANSWER_FORMAT.contains("say so in the rationale"));
+        let base = crate::config_seed::DEFAULT_GUARDIAN_POLICY;
+        assert!(!base.contains("say so in the rationale"), "base policy should stay output-agnostic");
+        assert!(!base.contains("`rationale` is one short sentence"), "rationale belongs in ANSWER_FORMAT");
+    }
+
+    #[tokio::test]
+    async fn evidence_uses_config_profile_override_before_guardian_name() {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let ctx = register_context(&d, Some("profile-override"), None, PrincipalId::new());
+        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+
+        let shared_path = kaijutsu_types::paths::config_path(&profile_path("coder"));
+        let named_path = kaijutsu_types::paths::config_path(&profile_path("gemini-coder"));
+        d.kernel().vfs().write_all(std::path::Path::new(&shared_path), b"Shared coder profile.\n").await.unwrap();
+        d.kernel().vfs().write_all(std::path::Path::new(&named_path), b"Named fallback profile.\n").await.unwrap();
+
+        let with_override = crate::kj::gate_policy::GuardianConfig {
+            profile: Some("coder".into()),
+            ..Default::default()
+        };
+        let ev = evidence(
+            d.kernel(), &with_override, JudgeKind::Decisions, Some("gemini-coder"), ctx, &serde_json::json!({"cmd": "ls"}), &[],
+        ).await.unwrap();
+        assert!(ev.policy.contains("# Guardian profile (coder)"));
+        assert!(ev.policy.contains("Shared coder profile."));
+        assert!(!ev.policy.contains("Named fallback profile."));
+
+        let fallback = crate::kj::gate_policy::GuardianConfig::default();
+        let ev_fb = evidence(
+            d.kernel(), &fallback, JudgeKind::Decisions, Some("gemini-coder"), ctx, &serde_json::json!({"cmd": "ls"}), &[],
+        ).await.unwrap();
+        assert!(ev_fb.policy.contains("# Guardian profile (gemini-coder)"));
+        assert!(ev_fb.policy.contains("Named fallback profile."));
     }
 
     #[test]
@@ -1217,7 +1321,7 @@ mod tests {
         let names = HashMap::new();
         let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((ContextId::new(), supervisor))).unwrap();
         let got = lines(&text);
-        assert_eq!(got.len(), 1, "one block can be both the opening and the latest senpai instruction");
+        assert_eq!(got.len(), 1, "one block can be both the opening and the latest supervisor instruction");
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], true);
         assert!(transcript(&[opening], 200, None, &names, Some(id), Some((ContextId::new(), supervisor))).is_err());

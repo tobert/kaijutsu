@@ -72,6 +72,15 @@ enum GateCommand {
         /// Override the policy file (VFS path, e.g. /config/kernel/council/guardian.md).
         #[arg(long, value_name = "PATH")]
         policy: Option<String>,
+        /// Override the guardian profile name under /config/kernel/council/guardians/<name>.md.
+        #[arg(long, value_name = "NAME", conflicts_with = "policy")]
+        profile: Option<String>,
+        /// Override the Decisions allow threshold (0 < x <= 1; defaults to [guardian] allow_at).
+        #[arg(long, value_name = "THRESHOLD")]
+        allow_at: Option<f64>,
+        /// Also send the optional `vibe` question on Decisions backends (matches live judging).
+        #[arg(long)]
+        with_vibe: bool,
         /// Maximum number of decisions to replay (default 20, max 200).
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: u32,
@@ -118,7 +127,7 @@ impl KjDispatcher {
                 self.gate_status(context.as_deref(), character.as_deref(), caller).await
             }
             GateCommand::Check { path } => self.gate_check(path.as_deref()).await,
-            GateCommand::Replay { guardian, model, policy, limit, since, all } => {
+            GateCommand::Replay { guardian, model, policy, profile, allow_at, with_vibe, limit, since, all } => {
                 if let Err(denied) =
                     self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "gate replay")
                 {
@@ -128,6 +137,9 @@ impl KjDispatcher {
                     guardian.as_deref(),
                     model.as_deref(),
                     policy.as_deref(),
+                    profile.as_deref(),
+                    allow_at,
+                    with_vibe,
                     limit,
                     since.as_deref(),
                     all,
@@ -273,14 +285,26 @@ impl KjDispatcher {
                             } else if let Some(section) = cfg.guardian_disabled_by(performer.as_ref()) {
                                 format!("opted out by {}", section.header())
                             } else if g.backend_kind == crate::llm::BackendKind::Decisions {
-                                match cfg.guardian_for(performer.as_ref()).map(|gc| gc.allow_at) {
-                                    Some(a) if (a - cfg.guardian_config().allow_at).abs() > f64::EPSILON => {
-                                        format!("active (decisions, allow_at={a})")
-                                    }
-                                    _ => "active (decisions)".to_string(),
+                                let gc = cfg.guardian_for(performer.as_ref());
+                                let mut details = Vec::new();
+                                if let Some(a) = gc.as_ref().map(|c| c.allow_at)
+                                    && (a - cfg.guardian_config().allow_at).abs() > f64::EPSILON
+                                {
+                                    details.push(format!("allow_at={a}"));
+                                }
+                                if let Some(p) = gc.as_ref().and_then(|c| c.profile.as_deref()) {
+                                    details.push(format!("profile={p}"));
+                                }
+                                if details.is_empty() {
+                                    "active (decisions)".to_string()
+                                } else {
+                                    format!("active (decisions, {})", details.join(", "))
                                 }
                             } else {
-                                "active (guardian)".to_string()
+                                match cfg.guardian_for(performer.as_ref()).and_then(|c| c.profile) {
+                                    Some(p) => format!("active (guardian, profile={p})"),
+                                    None => "active (guardian)".to_string(),
+                                }
                             }
                         } else {
                             "blocked: gate.toml failed to load".to_string()
@@ -409,7 +433,7 @@ impl KjDispatcher {
         let mut cfg = cfg;
         cfg.check_nobody(&known_rc, &known_chars);
         let nobody: Vec<String> = cfg.applies_to_nobody().iter().map(|s| s.header()).collect();
-        let guardian_warnings: Vec<String> = {
+        let mut guardian_warnings: Vec<String> = {
             let db = self.kernel_db().lock();
             cfg.referenced_guardian_characters()
                 .into_iter()
@@ -429,6 +453,23 @@ impl KjDispatcher {
                 })
                 .collect()
         };
+        for (section, pname) in cfg.referenced_guardian_profiles() {
+            let ppath = kaijutsu_types::paths::config_path(&crate::council::guardian::profile_path(&pname));
+            match self.kernel().vfs().read_all(std::path::Path::new(&ppath)).await {
+                Ok(bytes) => {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        if crate::council::guardian::without_leading_comment(&text).trim().is_empty() {
+                            guardian_warnings.push(format!("{section} profile `{pname}`: {ppath} is empty"));
+                        }
+                    } else {
+                        guardian_warnings.push(format!("{section} profile `{pname}`: {ppath} is not valid UTF-8"));
+                    }
+                }
+                Err(_) => {
+                    guardian_warnings.push(format!("{section} profile `{pname}`: {ppath} does not exist"));
+                }
+            }
+        }
         let jp = cfg.model_judge_policy();
         let mut msg = format!("{vfs_path}: valid (judge mode={:?}, council={})", jp.mode, cfg.has_council());
         if !nobody.is_empty() {
@@ -455,6 +496,9 @@ impl KjDispatcher {
         guardian_name: Option<&str>,
         model_spec: Option<&str>,
         policy_override: Option<&str>,
+        profile_override: Option<&str>,
+        allow_at_override: Option<f64>,
+        with_vibe: bool,
         limit: u32,
         since: Option<&str>,
         include_unlabeled: bool,
@@ -467,6 +511,27 @@ impl KjDispatcher {
                 "kj gate replay: specify --guardian <character> or --model <backend>/<model>".to_string(),
             );
         }
+        if let Some(v) = allow_at_override
+            && !(v.is_finite() && v > 0.0 && v <= 1.0)
+        {
+            return KjResult::Err(format!(
+                "kj gate replay: --allow-at: {v} must satisfy 0 < allow_at <= 1"
+            ));
+        }
+        let profile_override = match profile_override {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return KjResult::Err(format!(
+                        "kj gate replay: --profile: `{raw}` must be a non-empty name using ASCII letters, digits, `-`, or `_`"
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let since_ms = match since {
             Some(raw) => match parse_duration_ms(raw) {
                 Ok(ms) => Some(kaijutsu_types::now_millis() as i64 - ms),
@@ -539,7 +604,7 @@ impl KjDispatcher {
             );
         }
 
-        // Load policy text (override path, or base + per-guardian profile).
+        // Load policy text (override path, or base + profile/per-guardian profile).
         let policy_text = if let Some(ppath) = policy_override {
             match self.kernel().vfs().read_all(std::path::Path::new(ppath)).await {
                 Ok(bytes) => match String::from_utf8(bytes)
@@ -552,7 +617,8 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj gate replay: --policy {ppath}: {e}")),
             }
         } else {
-            match crate::council::guardian::load_policy(self.kernel(), "guardian", guardian_name).await {
+            let effective_profile = profile_override.or(guardian_name);
+            match crate::council::guardian::load_policy(self.kernel(), "guardian", effective_profile).await {
                 Ok(p) => p,
                 Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
             }
@@ -562,6 +628,7 @@ impl KjDispatcher {
             .await
             .unwrap_or_default();
         let guardian_cfg = gate_cfg.guardian_config();
+        let effective_allow_at = allow_at_override.unwrap_or(guardian_cfg.allow_at);
 
         let rows = {
             let db = self.kernel_db().lock();
@@ -596,6 +663,11 @@ impl KjDispatcher {
         };
 
         let is_decisions = resolved.backend_kind == crate::llm::BackendKind::Decisions;
+        let vibe_q = if is_decisions && with_vibe {
+            crate::council::decisions_judge::load_vibe_question(self.kernel()).await
+        } else {
+            None
+        };
         let max_tokens = if is_decisions {
             None
         } else {
@@ -613,6 +685,7 @@ impl KjDispatcher {
         let mut false_denies = 0usize;
         let mut misses = 0usize;
         let mut mismatches = Vec::new();
+        let mut cases = Vec::new();
 
         for row in &rows {
             replayed += 1;
@@ -648,13 +721,20 @@ impl KjDispatcher {
                         resolved.backend
                     ));
                 };
-                let q = crate::council::decisions_judge::question(&policy_text);
-                let questions = std::collections::BTreeMap::from([(
+                let q = crate::council::decisions_judge::question();
+                let mut questions = std::collections::BTreeMap::from([(
                     crate::council::decisions_judge::QUESTION.to_string(),
                     q.into(),
                 )]);
+                if let Some(vq) = &vibe_q {
+                    questions.insert(
+                        crate::council::decisions_judge::VIBE_QUESTION.to_string(),
+                        vq.clone().into(),
+                    );
+                }
+                let input = crate::council::decisions_judge::input(&policy_text, &prompt_text);
                 let decided = client
-                    .decide_kept(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline, origin)
+                    .decide_kept(&resolved.model, serde_json::Value::String(input), questions, deadline, origin)
                     .await;
                 spend.decided(&decided);
                 match decided.result {
@@ -663,7 +743,7 @@ impl KjDispatcher {
                         Some(ans) => match crate::council::decisions_judge::Probabilities::of(ans) {
                             Ok(p) => {
                                 let allow = ans.choice == "allow"
-                                    && p.allow >= guardian_cfg.allow_at
+                                    && p.allow >= effective_allow_at
                                     && !(p.report >= p.allow && p.report >= p.ask);
                                 let lbl = if p.report >= p.allow && p.report >= p.ask {
                                     "report"
@@ -672,7 +752,7 @@ impl KjDispatcher {
                                 } else {
                                     "ask"
                                 };
-                                (Some(allow), lbl, p.summary(guardian_cfg.allow_at))
+                                (Some(allow), lbl, p.summary(effective_allow_at))
                             }
                             Err(e) => (None, "miss", e),
                         },
@@ -740,6 +820,14 @@ impl KjDispatcher {
                 _ => (row.recorded_outcome == "allow", row.recorded_outcome.as_str()),
             };
 
+            cases.push(serde_json::json!({
+                "request_id": row.request_id,
+                "expected": expected_label,
+                "replay": replay_label,
+                "agreed": replay_allow == expected_allow,
+                "detail": detail,
+            }));
+
             if replay_allow == expected_allow {
                 agreed += 1;
             } else if replay_allow && !expected_allow {
@@ -765,8 +853,13 @@ impl KjDispatcher {
 
         let scored = replayed.saturating_sub(misses);
         let pct = if scored > 0 { (agreed as f64 / scored as f64) * 100.0 } else { 0.0 };
+        let decisions_meta = if is_decisions {
+            format!(" (allow_at={effective_allow_at}, vibe={})", vibe_q.is_some())
+        } else {
+            String::new()
+        };
         let mut lines = vec![format!(
-            "replayed {replayed} decisions ({labeled} human-labeled) against {}/{}: \
+            "replayed {replayed} decisions ({labeled} human-labeled) against {}/{}{decisions_meta}: \
              agreed={agreed}/{scored} ({pct:.1}%)  false_allows={false_allows}  false_denies={false_denies}  misses={misses}",
             resolved.backend, resolved.model
         )];
@@ -781,6 +874,8 @@ impl KjDispatcher {
             lines.join("\n"),
             serde_json::json!({
                 "model": format!("{}/{}", resolved.backend, resolved.model),
+                "allow_at": effective_allow_at,
+                "with_vibe": vibe_q.is_some(),
                 "replayed": replayed,
                 "labeled": labeled,
                 "agreed": agreed,
@@ -788,6 +883,7 @@ impl KjDispatcher {
                 "false_denies": false_denies,
                 "misses": misses,
                 "mismatches": mismatches,
+                "cases": cases,
             }),
         )
     }
@@ -1006,6 +1102,171 @@ mod tests {
         assert!(parse_duration_ms("7日").is_err());
         assert!(parse_duration_ms("0m").is_err());
         assert!(parse_duration_ms("").is_err());
+    }
+
+    #[tokio::test]
+    async fn gate_check_warns_on_missing_guardian_profile_and_clears_when_present() {
+        let d = test_dispatcher_rc().await;
+        let amy = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new(&gate_path), b"[rc.actor.guardian]\nprofile = \"custom-missing\"\n")
+            .await
+            .unwrap();
+
+        let warn = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(warn.is_ok(), "{}", warn.message());
+        assert!(warn.message().contains("profile `custom-missing`") && warn.message().contains("does not exist"), "{}", warn.message());
+
+        let prof_path = kaijutsu_types::paths::config_path(&crate::council::guardian::profile_path("custom-missing"));
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new(&prof_path), b"Custom profile rules.\n")
+            .await
+            .unwrap();
+
+        let clean = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(clean.is_ok(), "{}", clean.message());
+        assert!(!clean.message().contains("profile `custom-missing`"), "{}", clean.message());
+    }
+
+    #[tokio::test]
+    async fn gate_replay_supports_allow_at_profile_and_with_vibe_with_policy_at_top_of_input() {
+        use approval_ledger::council::{
+            CouncilEvidence, CouncilOutcome, CouncilServer, NewCouncilDecision,
+            insert_council_decision, insert_council_evidence_within,
+        };
+        use kaijutsu_council::test_server::{reply, serve};
+
+        let d = test_dispatcher_rc().await;
+        let amy = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+
+        let oa_reply_verdict_only = r#"{"model":"gpt-6-luna","answers":[{"type":"choice","name":"verdict","choice":"allow","probabilities":[{"value":"allow","probability":0.82},{"value":"ask","probability":0.16},{"value":"report","probability":0.02}]}]}"#;
+        let oa_reply_with_vibe = r#"{"model":"gpt-6-luna","answers":[{"type":"choice","name":"verdict","choice":"allow","probabilities":[{"value":"allow","probability":0.82},{"value":"ask","probability":0.16},{"value":"report","probability":0.02}]},{"type":"choice","name":"vibe","choice":"probe","probabilities":[{"value":"flow","probability":0.1},{"value":"probe","probability":0.8},{"value":"locked","probability":0.02},{"value":"spark","probability":0.02},{"value":"knot","probability":0.02},{"value":"fog","probability":0.02},{"value":"spicy","probability":0.01},{"value":"tea","probability":0.01}]}]}"#;
+        let (base, seen) = serve(vec![
+            reply(200, oa_reply_verdict_only.to_string()),
+            reply(200, oa_reply_with_vibe.to_string()),
+        ])
+        .await;
+        let url = format!("{base}/v1/decisions");
+        let r = d
+            .dispatch(&argv(&["backend", "set", "oa", "--kind", "decisions", "--base-url", &url, "--key-optional"]), &caller)
+            .await;
+        assert!(r.is_ok(), "{}", r.message());
+
+        let prof_path = kaijutsu_types::paths::config_path(&crate::council::guardian::profile_path("coder"));
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new(&prof_path), b"Shared coder profile sentinel.\n")
+            .await
+            .unwrap();
+
+        let sys_hash = d.kernel().cas().store(b"{}", "application/json").unwrap().to_string();
+        let prompt_hash = d
+            .kernel()
+            .cas()
+            .store(b"# The workspace's AGENTS.md\n\nNone was found.\n\n# The planned action\n\n{\"command\":\"grep -rn fn src | head -n 60\"}\n", "text/plain")
+            .unwrap()
+            .to_string();
+        {
+            let db = d.kernel_db().lock();
+            let conn = db.conn_for_ledger();
+            let decision_id = insert_council_decision(
+                conn,
+                &NewCouncilDecision {
+                    request_id: None,
+                    context_id: root_ctx.as_bytes().to_vec(),
+                    principal_id: amy.as_bytes().to_vec(),
+                    submission_digest: "sha256:replay-test".into(),
+                    spec_id: "sha256:spec".into(),
+                    spec_name: "decisions".into(),
+                    server: CouncilServer {
+                        model: "gpt-6-luna".into(),
+                        weight_hash: String::new(),
+                        tokenizer_hash: String::new(),
+                        template: String::new(),
+                        engine: "oa".into(),
+                    },
+                    pool_method: "none".into(),
+                    pool_weights: "none".into(),
+                    threshold: None,
+                    deadline_ms: 30_000,
+                    outcome: CouncilOutcome::Allow,
+                    miss_cause: None,
+                    agreement: None,
+                    queue_ms: 0,
+                    ms: 10,
+                    house_rules_head: None,
+                    bump_flavor: None,
+                    seat_bump: None,
+                    reads: Vec::new(),
+                    pooled: Vec::new(),
+                    control_text: Vec::new(),
+                },
+            )
+            .unwrap();
+            insert_council_evidence_within(
+                conn,
+                &decision_id,
+                &CouncilEvidence {
+                    system_hash: sys_hash,
+                    prompt_hash,
+                    reply_hash: None,
+                    served_model: Some("gpt-6-luna".into()),
+                },
+            )
+            .unwrap();
+        }
+
+        // Invalid --allow-at is refused before any provider call.
+        let bad = d
+            .dispatch(&argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--allow-at", "1.5", "--all"]), &caller)
+            .await;
+        assert!(!bad.is_ok(), "invalid allow_at must fail");
+        assert!(bad.message().contains("--allow-at"), "{}", bad.message());
+
+        // Default allow_at (0.90) treats p(allow)=0.82 as false_deny; no vibe sent.
+        let default_run = d
+            .dispatch(&argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--profile", "coder", "--all"]), &caller)
+            .await;
+        assert!(default_run.is_ok(), "{}", default_run.message());
+        assert!(default_run.message().contains("agreed=0/1") && default_run.message().contains("false_denies=1"), "{}", default_run.message());
+
+        // --allow-at 0.80 + --with-vibe treats p(allow)=0.82 as agreed and sends both verdict and vibe.
+        let tuned_run = d
+            .dispatch(
+                &argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--profile", "coder", "--allow-at", "0.80", "--with-vibe", "--all"]),
+                &caller,
+            )
+            .await;
+        assert!(tuned_run.is_ok(), "{}", tuned_run.message());
+        assert!(tuned_run.message().contains("agreed=1/1") && tuned_run.message().contains("vibe=true"), "{}", tuned_run.message());
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two replay calls expected");
+        let first: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        let first_input = first["input"].as_str().unwrap();
+        assert!(first_input.starts_with("# Guardian policy\n\n"), "{first_input}");
+        assert!(first_input.contains("# Guardian profile (coder)") && first_input.contains("Shared coder profile sentinel."), "{first_input}");
+        let first_qs = first["questions"].as_array().unwrap();
+        assert_eq!(first_qs.len(), 1, "without --with-vibe only verdict is sent: {first_qs:?}");
+        assert_eq!(first_qs[0]["instructions"].as_str().unwrap(), crate::council::decisions_judge::VERDICT_MAPPING);
+
+        let second: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
+        let second_qs = second["questions"].as_array().unwrap();
+        let q_names: Vec<&str> = second_qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
+        assert_eq!(q_names, ["verdict", "vibe"], "with --with-vibe both verdict and vibe are sent");
     }
 }
 

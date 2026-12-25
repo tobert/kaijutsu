@@ -54,7 +54,13 @@ const SHELL_MOUNTS: [(&str, bool); 2] =
 /// Why a relative path after a `cd` is not resolved.
 const AFTER_CD: &str = "an earlier cd in this submission sets the directory this relative path lands in";
 
-/// What the case says about mount access, once, when it names a mount.
+/// What the case says about mount access when every planned command is a
+/// builtin or kaijutsu tool (no host, dynamic, or unresolved command).
+pub(crate) const MOUNT_ACCESS_BUILTINS: &str =
+    "ro mounts refuse writes by kaish builtins and redirects; rw mounts allow them.";
+
+/// What the case says about mount access when a submission includes a host,
+/// dynamic, or unresolved command that is not limited by kaijutsu mounts.
 pub(crate) const MOUNT_ACCESS: &str = "ro mounts refuse writes by kaish builtins and redirects; \
      rw mounts allow them. A host program is not limited by kaijutsu mounts.";
 
@@ -777,6 +783,9 @@ pub(crate) struct Statements {
     pub(crate) not_shown: usize,
     /// Whether any statement names a mount.
     pub(crate) names_a_mount: bool,
+    /// Whether any planned command resolves to a host program, dynamic name,
+    /// or unresolved command (not limited by kaijutsu mounts).
+    pub(crate) has_host_or_dynamic: bool,
 }
 
 /// A command and the commands its substitutions run, in plan order.
@@ -982,6 +991,8 @@ impl Builder<'_> {
 /// show only their kind and a short rendering, and statements past
 /// [`SHORT_BUDGET`] are counted in `not_shown`.
 pub(crate) fn statements(command: &str, planned: &[PlannedStatement], facts: &Facts, judged: &[&str]) -> Statements {
+    let has_host_or_dynamic = all_commands(planned)
+        .any(|c| matches!(facts.runs(&c.name), Runs::Host(_) | Runs::Dynamic | Runs::Unresolved(_)));
     let mut builder = Builder { facts, judged, names_a_mount: false };
     let mut shown = Vec::new();
     let mut not_shown = 0;
@@ -1032,7 +1043,7 @@ pub(crate) fn statements(command: &str, planned: &[PlannedStatement], facts: &Fa
         used += serde_json::to_string(&short).map(|s| s.len()).unwrap_or(SHORT_BUDGET);
         shown.push(short);
     }
-    Statements { shown, not_shown, names_a_mount: builder.names_a_mount }
+    Statements { shown, not_shown, names_a_mount: builder.names_a_mount, has_host_or_dynamic }
 }
 
 impl Facts {
@@ -1052,11 +1063,15 @@ impl Facts {
         let names = all_commands(planned)
             .map(|c| {
                 let name = c.name.as_str();
-                let runs = match hosts.iter().find(|(n, _)| *n == name) {
-                    Some((_, path)) => Runs::Host(path.to_string()),
-                    None if CONTEXT_SHELL_BUILTINS.contains(&name) => Runs::KaijutsuBuiltin,
-                    None if kaish_builtins().contains(name) => Runs::KaishBuiltin,
-                    None => Runs::NotFound,
+                let runs = if name.contains('$') {
+                    Runs::Dynamic
+                } else {
+                    match hosts.iter().find(|(n, _)| *n == name) {
+                        Some((_, path)) => Runs::Host(path.to_string()),
+                        None if CONTEXT_SHELL_BUILTINS.contains(&name) => Runs::KaijutsuBuiltin,
+                        None if kaish_builtins().contains(name) => Runs::KaishBuiltin,
+                        None => Runs::NotFound,
+                    }
                 };
                 (name.to_string(), runs)
             })

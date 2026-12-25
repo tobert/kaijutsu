@@ -52,6 +52,21 @@ pub const DEFAULT_COUNCIL_PROGRAM_GATE: &str =
 /// body, read at each guardian decision.
 pub const DEFAULT_GUARDIAN_POLICY: &str = include_str!("../../../assets/defaults/council/guardian.md");
 
+/// Embedded guardian role profile for supervisors, seeded to
+/// `/config/kernel/council/guardians/supervisor.md`.
+pub const DEFAULT_GUARDIAN_PROFILE_SUPERVISOR: &str =
+    include_str!("../../../assets/defaults/council/guardians/supervisor.md");
+
+/// Embedded guardian role profile for coding actors, seeded to
+/// `/config/kernel/council/guardians/coder.md`.
+pub const DEFAULT_GUARDIAN_PROFILE_CODER: &str =
+    include_str!("../../../assets/defaults/council/guardians/coder.md");
+
+/// Embedded guardian role profile for interactive assistants and non-coding
+/// actors, seeded to `/config/kernel/council/guardians/assistant.md`.
+pub const DEFAULT_GUARDIAN_PROFILE_ASSISTANT: &str =
+    include_str!("../../../assets/defaults/council/guardians/assistant.md");
+
 /// Embedded council spec a director's seat is read under, seeded to
 /// `/config/kernel/council/direction-check.json` (`docs/council.md`,
 /// "Council contexts are kaijutsu contexts").
@@ -124,6 +139,9 @@ pub fn config_seed_files() -> Vec<(String, &'static str)> {
         (config_path("council/direction-check.json"), DEFAULT_COUNCIL_DIRECTION_CHECK),
         (config_path("council/vibe.json"), DEFAULT_COUNCIL_VIBE),
         (config_path("council/guardian.md"), DEFAULT_GUARDIAN_POLICY),
+        (config_path("council/guardians/supervisor.md"), DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
+        (config_path("council/guardians/coder.md"), DEFAULT_GUARDIAN_PROFILE_CODER),
+        (config_path("council/guardians/assistant.md"), DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
         (config_path("continuation.toml"), DEFAULT_CONTINUATION_CONFIG),
         (config_path("distillation.md"), DEFAULT_DISTILLATION_PROMPT),
         (config_path("continuation.md"), DEFAULT_CONTINUATION_PROMPT),
@@ -553,6 +571,25 @@ mod tests {
         std::fs::write(&spec, "{}").unwrap();
         assert_eq!(seed_entries_into_dir(tree, config_seed_files(), dir.path()).unwrap(), 0);
         assert_eq!(std::fs::read_to_string(&spec).unwrap(), "{}");
+    }
+
+    #[test]
+    fn guardian_profiles_are_seeded_and_available_for_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = kaijutsu_types::paths::CONFIG_ROOT;
+        let written = seed_entries_into_dir(tree, config_seed_files(), dir.path()).unwrap();
+        assert_eq!(written, config_seed_files().len());
+
+        for (rel, body) in [
+            ("council/guardians/supervisor.md", DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
+            ("council/guardians/coder.md", DEFAULT_GUARDIAN_PROFILE_CODER),
+            ("council/guardians/assistant.md", DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
+        ] {
+            assert_eq!(config_seed_body(&config_path(rel)), Some(body), "{rel}");
+            let seeded = std::fs::read_to_string(dir.path().join(rel)).unwrap();
+            assert_eq!(seeded, body, "{rel}");
+            assert!(!body.trim().is_empty(), "{rel}");
+        }
     }
 
     #[test]

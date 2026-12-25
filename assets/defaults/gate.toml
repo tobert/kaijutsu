@@ -112,6 +112,7 @@
 #
 #   [guardian]                              # optional; these are the defaults
 #   character = "guardian"                  # optional default guardian character for all non-console contexts
+#   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant
 #   deadline_ms = 30000                     # integer > 0; bounds all model attempts and waits together
 #   max_attempts = 3                        # 1..=3 including the first call; 1 disables retries
 #   transcript_tokens = 8000                # the transcript tail it reads, at four bytes a token
@@ -119,9 +120,16 @@
 #   allow_at = 0.9                          # decisions judge threshold; 0 < x <= 1
 #   vibe = true                             # optional operational-weather question on decisions judges
 #
-#   [rc.actor.guardian]
+#   [rc.coder.guardian]
 #   character = "oss-guardian"              # override default guardian per rc directory (or [character.<name>.guardian])
+#   profile = "coder"                       # override shared guardian profile (defaults to <guardian_name>.md when unset)
 #   allow_at = 0.75                         # optional per-section decisions threshold override; 0 < x <= 1
+#
+#   [rc.actor.guardian]
+#   profile = "assistant"                   # role profile for general non-coding actors and interactive collaborators
+#
+#   [rc.supervisor.guardian]
+#   profile = "supervisor"                  # role profile for coordinating teams and assigned contexts
 #
 #   [rc.toolie.guardian]
 #   enabled = false                         # opt out a directory or character from bound model judges
