@@ -88,9 +88,12 @@ impl McpServerLike for BuiltinToolSearchServer {
             instance: self.instance_id.clone(),
             name: "tool_search".to_string(),
             description: Some(
-                "Find tools whose name or description matches a substring \
-                 query. Returns highest-scoring matches across the calling \
-                 context's visible tools."
+                "Search the tools bound to this context by substring in name \
+                 or description; returns highest-scoring matches with \
+                 instance, name, and description. It only searches: load a \
+                 hit with `kj tool load '<name>'` or \
+                 `kj tool load '<instance>:<tool>'` through `shell`; the load \
+                 applies to your next request."
                     .to_string(),
             ),
             input_schema: tool_input_schema::<ToolSearchParams>(),
@@ -203,5 +206,26 @@ mod tests {
         // Name-only match is still a hit even if description is None.
         let s = score_tool("read", "file_read", None).unwrap();
         assert_eq!(s, 3);
+    }
+
+    /// Search only finds tools; a discovered bound tool stays out of the
+    /// request until `kj tool load` puts it there. The description must say
+    /// both, or a model cannot tell how to use a hit.
+    #[tokio::test]
+    async fn the_description_says_search_does_not_load_and_names_the_load_command() {
+        let server = BuiltinToolSearchServer::new(Weak::new());
+        let ctx = CallContext::new(
+            kaijutsu_types::PrincipalId::new(),
+            kaijutsu_types::ContextId::new(),
+            kaijutsu_types::SessionId::new(),
+            kaijutsu_types::KernelId::new(),
+        );
+        let tools = server.list_tools(&ctx).await.unwrap();
+        assert_eq!(tools.len(), 1);
+        let description = tools[0].description.as_deref().unwrap();
+        assert!(description.contains("only searches"), "{description}");
+        assert!(description.contains("kj tool load '<name>'"), "{description}");
+        assert!(description.contains("kj tool load '<instance>:<tool>'"), "{description}");
+        assert!(description.contains("next request"), "{description}");
     }
 }

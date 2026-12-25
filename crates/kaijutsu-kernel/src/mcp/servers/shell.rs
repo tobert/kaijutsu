@@ -45,8 +45,9 @@ pub struct ShellParams {
     pub stdin: Option<String>,
     /// Return immediately with an operation ID instead of waiting. Default
     /// `false` (waits for completion). Use `true` for long-running work, then
-    /// collect results with `kj wait --operation '<id>'` or
-    /// `read_shell_operation`.
+    /// collect results with `kj wait --operation '<id>'`. `read_shell_operation`
+    /// is not loaded by default: load it with
+    /// `kj tool load 'read_shell_operation'` to page stdout and stderr.
     #[serde(default)]
     pub run_in_background: bool,
     /// With `run_in_background: true`: omitted keeps the legacy completion
@@ -238,7 +239,8 @@ fn description(read_only: bool, limit: PreviewLimit) -> String {
              run immediately; writes and host commands on PATH pass the \
              approval gate. Never wrap commands in `sh -c`, `bash -c`, or \
              `python3 -c` — write kaish directly, or put multi-step work in a \
-             script file and check it with `shell_check` before you run it.\n\n{ABOUT_KAISH_CORE}\n\n{}",
+             script file and load `shell_check` (`kj tool load 'shell_check'`) \
+             to check it before you run it.\n\n{ABOUT_KAISH_CORE}\n\n{}",
             result_contract(limit)
         );
     }
@@ -680,6 +682,21 @@ mod tests {
             }
             println!("{} description: {description}\nschema: {}", tool.name, tool.input_schema);
         }
+    }
+
+    /// `shell_check` and `read_shell_operation` ride with `facade:shell` but
+    /// are not loaded by default; the shell names the command that loads one.
+    #[test]
+    fn unloaded_shell_helpers_name_the_load_command() {
+        let text = description(false, PreviewLimit::DEFAULT);
+        assert!(text.contains("kj tool load 'shell_check'"), "{text}");
+        let schema = tool_input_schema::<ShellParams>();
+        let background = schema["properties"]["run_in_background"]["description"].as_str().unwrap();
+        assert!(
+            background.contains("read_shell_operation")
+                && background.contains("kj tool load 'read_shell_operation'"),
+            "{background}"
+        );
     }
 
     /// The description names every fact line a model turn reads after a

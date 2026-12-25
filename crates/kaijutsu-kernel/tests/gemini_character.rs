@@ -284,6 +284,12 @@ fn gemini_native_context_loads_stance_env_and_minimal_loadout() {
             let env = seed_body("/config/rc/gemini/create/S05-env.md").unwrap();
             assert!(instructions.contains(&stance), "missing stance block: {instructions:?}");
             assert!(instructions.contains(&env), "missing env block: {instructions:?}");
+            for omitted in ["exec", "operator", "house", "admin", "config-write", "system", "transport", "cc"] {
+                assert!(
+                    env.contains(&format!("`{omitted}`")),
+                    "native env must name the omitted `{omitted}` grant: {env}"
+                );
+            }
 
             let ctx_caller = KjCaller::new(
                 Invocation::new(root_caller.inv.principal_id, Some(ctx), SessionId::new())
