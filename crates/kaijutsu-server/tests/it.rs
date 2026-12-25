@@ -63,7 +63,6 @@ mod ledger_rpc_wire;
 mod live_eval;
 mod mcp_boot;
 mod mcp_session_hub_wire;
-mod monty_experiment_flag;
 mod midi_exchange_wire;
 mod mock_fixture_shape;
 mod offline_kj;

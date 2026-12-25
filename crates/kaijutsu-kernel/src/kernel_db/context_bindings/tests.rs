@@ -730,15 +730,15 @@ pub(super) mod authority {
     }
 
     /// Falsified by the reset-source branch of a fork copying a
-    /// `builtin.monty` basis entry to the child: the binding branch strips
+    /// `builtin.perform` basis entry to the child: the binding branch strips
     /// instances a child never inherits, and the basis must agree.
     #[test]
-    fn a_fork_of_a_reset_source_does_not_pass_on_a_monty_basis() {
+    fn a_fork_of_a_reset_source_does_not_pass_on_a_non_inherited_basis() {
         let mut rig = Rig::new();
         let src = rig.context(false);
-        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"builtin.monty\"]\n");
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"builtin.perform\"]\n");
         rig.effective(src);
-        rig.db.write_binding_basis(src, &caps(&["drift", "builtin.monty"])).unwrap();
+        rig.db.write_binding_basis(src, &caps(&["drift", "builtin.perform"])).unwrap();
         assert!(rig.db.delete_context_binding(src).unwrap());
         let child = make_context_row(None);
         let ws = rig.db.get_context(src).unwrap().unwrap().workspace_id.unwrap_or_else(|| setup_test_db(&rig.db));

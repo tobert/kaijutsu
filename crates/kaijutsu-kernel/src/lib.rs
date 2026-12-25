@@ -44,8 +44,6 @@ pub mod kj;
 pub mod ledger_view;
 pub mod llm;
 pub mod mcp;
-#[cfg(feature = "monty-experiment")]
-pub mod monty;
 pub mod midi_exchange;
 pub mod midi_identity;
 pub mod midi_presence;

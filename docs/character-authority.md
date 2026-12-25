@@ -123,7 +123,7 @@ the audit trail.
   nothing effective (the instance grant still covers the tool) is refused and
   not stored. A revocation covers what it names and what that entry
   contains: an instance covers its tools, `*` every instance `*` grants (not
-  opt-in instances such as `builtin.turn` or `builtin.monty`, nor
+  opt-in instances such as `builtin.turn`, nor
   context-scoped servers), `facade:*`
   every facade, and a facade (`facade:shell`) the builtin instances and tools it
   projects (`builtin.shell`, `builtin.shell:*`); an instance query and a tool
@@ -202,7 +202,7 @@ the audit trail.
   one read. A context no
   authority file bounds ignores revocation rows.
 - **Fork and rotation.** The child's binding is the source's effective binding,
-  without instances a child never inherits (`builtin.monty`), cut to the
+  without instances a child never inherits (`builtin.perform`), cut to the
   child's placement `grants` (an activated optional entry does not
   follow a fork; activations are not copied), so a derived context never holds more than its source or its
   own file allows, and the child carries the source's revocations. The

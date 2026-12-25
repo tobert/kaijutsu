@@ -131,16 +131,12 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// `builtin.notes` grants access to a performer's track notes.
 /// `builtin.console` is a console assist context's `propose` tool; only
 /// the assist's own binding names it.
-/// `builtin.monty` is the Monty lab's guest. It is listed in every build,
-/// including those without the lab, so that a stored `*` grant, revocation
-/// or authority ceiling means the same thing in every binary.
 /// `builtin.perform` plays a physical instrument.
-pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty", "builtin.console", "builtin.perform"];
+pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.console", "builtin.perform"];
 
 /// Instances a fork's child does not inherit; rc or a person grants them by
-/// name to each context. `builtin.monty` runs in-process Python (see
-/// `docs/monty-lab.md`). Listed in every build, like [`OPT_IN_INSTANCES`].
-pub const NOT_INHERITED_INSTANCES: &[&str] = &["builtin.monty", "builtin.perform"];
+/// name to each context. Listed in every build, like [`OPT_IN_INSTANCES`].
+pub const NOT_INHERITED_INSTANCES: &[&str] = &["builtin.perform"];
 
 /// True if `*` covers `instance`.
 fn star_covers(instance: &InstanceId) -> bool {
@@ -1271,6 +1267,13 @@ mod tests {
         let mut star = ContextToolBinding::new();
         star.grant(Capability::AllInstances);
         assert!(!star.allows_tool(&perform, "play_note"), "`*` must not grant physical output");
+        assert!(!star.ceiling_permits(&Capability::Instance(perform.clone())));
+        assert!(!Capability::AllInstances.covers(&Capability::Instance(perform.clone())));
+        assert_eq!(
+            star.revoke_cover(&Capability::Instance(perform.clone())),
+            None,
+            "revoking it is not inert under *"
+        );
         let mut named = ContextToolBinding::new();
         named.grant(Capability::Instance(perform.clone()));
         assert!(named.allows_tool(&perform, "play_note"), "naming it grants it");
@@ -1489,24 +1492,6 @@ mod tests {
 
         b.grant(Capability::Instance(turn.clone()));
         assert!(b.allows_tool(&turn, "done"), "an rc directory grants it by name");
-    }
-
-    /// The Monty lab's instance is opt-in in every build, not only where the
-    /// lab is compiled: a stored `*` grant, revocation or authority ceiling
-    /// must mean the same thing whichever binary reads it.
-    #[test]
-    fn all_instances_never_covers_builtin_monty_in_any_build() {
-        let monty = inst("builtin.monty");
-        let mut b = ContextToolBinding::new();
-        b.grant(Capability::AllInstances);
-        assert!(!b.allows_tool(&monty, "monty"));
-        assert!(!b.ceiling_permits(&Capability::Instance(monty.clone())));
-        assert!(!Capability::AllInstances.covers(&Capability::Instance(monty.clone())));
-        assert_eq!(b.revoke_cover(&Capability::Instance(monty.clone())), None, "revoking it is not inert under *");
-        assert!(b.allows_tool(&inst("builtin.file"), "read"), "control: * still covers the rest");
-
-        b.grant(Capability::Instance(monty.clone()));
-        assert!(b.allows_tool(&monty, "monty"), "only an explicit grant names it");
     }
 
     #[test]

@@ -126,9 +126,6 @@ pub struct SshServerConfig {
     pub unlisted: Vec<PathBuf>,
     /// Interactive or headless (`--headless`). Default: interactive.
     pub mode: KernelMode,
-    /// Run the experimental in-process Monty guest (`--monty-experiment`).
-    /// Needs a build with the `monty` feature. Default: off.
-    pub monty_experiment: bool,
     /// Maximum number of concurrent SSH connections. Default: 100.
     pub max_connections: usize,
     /// RAII guard that removes an `ephemeral()` temp dir on drop (`Arc` preserves `Clone`).
@@ -138,25 +135,6 @@ pub struct SshServerConfig {
     root_key: Option<std::sync::Arc<russh::keys::PrivateKey>>,
 }
 
-
-/// Turn on the experiments the configuration asks for. A request this build
-/// cannot honor fails start-up rather than running without it.
-pub async fn enable_experiments(kernel: &kaijutsu_kernel::Kernel, config: &SshServerConfig) -> Result<(), String> {
-    if !config.monty_experiment {
-        return Ok(());
-    }
-    #[cfg(feature = "monty")]
-    {
-        kernel.enable_monty_experiment().await.map_err(|e| format!("--monty-experiment: {e}"))?;
-        log::warn!("--monty-experiment: in-process Python is on; memory is not bounded and a fault can end this kernel");
-        Ok(())
-    }
-    #[cfg(not(feature = "monty"))]
-    {
-        let _ = kernel;
-        Err("--monty-experiment: this build has no Monty; rebuild kaijutsu-server with --features monty".into())
-    }
-}
 
 /// Check the paths to unlist and return them with trailing slashes
 /// trimmed. Each must be absolute and may not be `/`; a refusal names the
@@ -389,7 +367,6 @@ impl SshServerConfig {
             rw_mounts: Vec::new(),
             unlisted: Vec::new(),
             mode: KernelMode::Interactive,
-            monty_experiment: false,
             max_connections: 100,
             _cleanup: Some(std::sync::Arc::new(TempDirGuard(path))),
             root_key: Some(std::sync::Arc::new(root_key)),
@@ -431,7 +408,6 @@ impl SshServerConfig {
             rw_mounts: Vec::new(),
             unlisted: Vec::new(),
             mode: KernelMode::Interactive,
-            monty_experiment: false,
             max_connections: 100,
             _cleanup: None,
             root_key: None,
@@ -610,10 +586,6 @@ impl SshServer {
         )
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to create shared kernel: {}", e)))?;
-
-        enable_experiments(&shared_kernel.kernel, &self.config)
-            .await
-            .map_err(std::io::Error::other)?;
 
         // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;

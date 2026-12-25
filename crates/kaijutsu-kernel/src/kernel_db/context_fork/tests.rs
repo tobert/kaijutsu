@@ -126,32 +126,31 @@ fn insert_forked_context_rolls_back_rows_on_config_failure() {
     );
 }
 
-/// `builtin.monty` is an experiment granted by name to one context. A fork
-/// copies the loadout but not that grant, in every build, whether the grant
-/// is the whole instance or one tool. Rotation and the rc lifecycle grant it
-/// again by name.
+/// `builtin.perform` is granted by name to one context. A fork copies the
+/// loadout but not that grant, in every build, whether the grant is the whole
+/// instance or one tool. Rotation and the rc lifecycle grant it again by name.
 #[test]
-fn insert_forked_context_drops_the_monty_grant() {
+fn insert_forked_context_drops_the_perform_grant() {
     use crate::mcp::{Capability, ContextToolBinding, InstanceId};
     let mut db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
-    let src = make_context_row(Some("ifc-monty-src"));
+    let src = make_context_row(Some("ifc-perform-src"));
     insert_context_with_doc(&db, &src, ws_id);
-    let monty = InstanceId::new("builtin.monty");
+    let perform = InstanceId::new("builtin.perform");
     let mut binding = ContextToolBinding::new();
     binding.grant(Capability::Facade("shell".into()));
-    binding.grant(Capability::Instance(monty.clone()));
-    binding.grant(Capability::Tool { instance: monty.clone(), tool: "monty".into() });
+    binding.grant(Capability::Instance(perform.clone()));
+    binding.grant(Capability::Tool { instance: perform.clone(), tool: "play_note".into() });
     db.upsert_context_binding(src.context_id, &binding).unwrap();
-    assert!(db.get_context_binding(src.context_id).unwrap().unwrap().allows_tool(&monty, "monty"));
+    assert!(db.get_context_binding(src.context_id).unwrap().unwrap().allows_tool(&perform, "play_note"));
 
-    let tgt = make_context_row(Some("ifc-monty-tgt"));
+    let tgt = make_context_row(Some("ifc-perform-tgt"));
     db.insert_forked_context(&tgt, ws_id, src.context_id, None).unwrap();
 
     let child = db.get_context_binding(tgt.context_id).unwrap().unwrap();
     assert!(child.allows(&Capability::Facade("shell".into())), "the loadout follows the fork");
-    assert!(!child.allows_tool(&monty, "monty"), "the Monty grant must not follow the fork");
-    assert!(!child.allows(&Capability::Instance(monty)), "no instance grant either");
+    assert!(!child.allows_tool(&perform, "play_note"), "the perform grant must not follow the fork");
+    assert!(!child.allows(&Capability::Instance(perform)), "no instance grant either");
 }
 
 /// A fork keeps its parent's loadout but not the grants for MCP servers

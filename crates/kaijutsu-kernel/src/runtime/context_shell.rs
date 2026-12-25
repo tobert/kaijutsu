@@ -231,10 +231,6 @@ impl EmbeddedKaish {
                   _sid: SessionId,
                   tools: &mut kaish_kernel::ToolRegistry| {
                 let d = kj_dispatcher;
-                #[cfg(feature = "monty-experiment")]
-                if model_facing && !read_only && let Some(make) = d.kernel().monty_guest.get() {
-                    tools.register_arc(make(Arc::downgrade(d.kernel().broker()), context_id));
-                }
                 tools.register(crate::runtime::vi_builtin::ViBuiltin::new(
                     d.clone(), "vi", identity, scm.clone(),
                 ));

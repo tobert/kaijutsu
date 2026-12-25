@@ -205,8 +205,8 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **External commands share the kernel's cgroup.** Host commands that kaish
   starts (`cargo test` from a kohai) run inside the kernel unit's cgroup.
   The unit's memory peak (36 GB, cache and anon not separable afterwards)
-  came from them, not from the kernel heap (about 0.7 GB anon). The new
-  Monty guard (`MemoryMax=40G`, `OOMPolicy=continue`) therefore bounds
+  came from them, not from the kernel heap (about 0.7 GB anon). The unit's
+  memory guard (`MemoryMax=40G`, `OOMPolicy=continue`) therefore bounds
   builds too, and an OOM kill picks the largest process. Give external
   commands their own transient scope or sub-cgroup with its own limits,
   so the kernel's bound covers only the kernel and its in-process guests.
@@ -342,39 +342,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
     caller. A person reads it on the host.
   - The runtime `mount` RPC guards a new mount's authority files but not
     the kernel state; the table is frozen after boot, so it adds none today.
-
-## Monty lab: what the first experiment leaves open (2026-12-16)
-
-- **Guest cancellation is untested.** `cancellation_reaches_both_calls`
-  (`tests/monty_lab.rs`) passes on the broker's own cancellation race in
-  `call_tool`, whether or not the guest sees the token
-  (`bin/monty_lab/guest.rs`). Nothing checks that admission is released or
-  that a request after a cancel succeeds. If the guest finishes first, the
-  test panics on a null `error` instead of failing.
-- **The value bound is off by one for a root container.** The root counts
-  as one of the 128 visits, so a 128-item list is refused;
-  `monty-lab.md` says 128 values (`guest.rs` `project`).
-- **The builtin keeps its construction context.** The shell registers
-  `monty` with the context it was built for (`runtime/context_shell.rs`),
-  so after `kj context switch` it checks the old context's binding.
-- **The lab has no authority service.** `Kernel::new_monty_lab` never
-  reaches `register_builtin_mcp_servers`, which installs it, so the lab
-  tests run no ceiling or revocation check on `builtin.monty`.
-- **The council misreads `monty`.** With the server experiment on, a
-  writable shell registers `monty` beyond `CONTEXT_SHELL_BUILTINS`
-  (`runtime/context_shell.rs`), so the council's shell case classifies it
-  as a tool or refused command, not a kaijutsu builtin
-  (`council/shell_case.rs`).
-- **A stuck guest holds the permit and can stall shutdown.** The worker
-  thread's runtime waits for a blocking task that keeps running after its
-  caller gave up (`runtime/worker.rs`, `Kernel::shutdown_runtime_worker`).
-- **Untested wiring.** No test covers `--monty-experiment` reaching
-  `SshServerConfig` (`kaijutsu-server/src/main.rs`), the guest's own
-  shell-grant check (always preceded by the broker's), or that `compute`
-  sets no memory limit when unarmed (`monty/guest.rs`).
-- **Reader errors end the run.** A malformed or oversized request line
-  exits 1 instead of answering with a per-request error, and lines after
-  the sixteenth are ignored without notice (`bin/monty_lab/main.rs`).
 
 ## Client status and console follow-up (2026-12-13)
 
