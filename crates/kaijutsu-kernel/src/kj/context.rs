@@ -9,6 +9,7 @@ use super::format::{
     ContextBound, format_context_table, format_context_tree, format_fork_lineage,
 };
 use super::refs::{parse_context_ref, resolve_context_ref};
+use super::context_status::parse_status_timeout;
 use super::{boxed, clap_help_for, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
@@ -143,6 +144,38 @@ enum ContextCommand {
         /// Inspect every live context answering to this supervisor.
         #[arg(long, value_name = "CONTEXT")]
         supervisor: Option<String>,
+        /// Emit only rows changed since the caller's stored baseline (or a full
+        /// `[baseline]` snapshot when none exists). Omits the raw `[data]` mirror
+        /// unless `--json` is also passed.
+        #[arg(long)]
+        delta: bool,
+        /// Compare against this opaque cursor token instead of the caller's
+        /// stored baseline (pins an explicit baseline for scripts/retries).
+        /// Tokens come from `--json`; they are bound to this caller and scope.
+        #[arg(long, value_name = "CURSOR")]
+        since: Option<String>,
+        /// Wait for a qualifying change, bounded by `--timeout`. Emits the
+        /// baseline instead of waiting when none exists yet.
+        #[arg(long)]
+        wait: bool,
+        /// Stop waiting after this many seconds (`120`, `90s`, `20m`, `2h`, `7d`; at most 7d).
+        #[arg(long, default_value_t = 120, value_parser = parse_status_timeout)]
+        timeout: u64,
+        /// Least important change that counts: `attention` (default), `op`,
+        /// `fill`/`fill:N` (percent threshold, default 10), or `any`.
+        #[arg(long, value_name = "CLASS")]
+        min_change: Option<String>,
+        /// Include the structured `[data]` payload (plain status always keeps
+        /// it; `--delta` omits it without `--json`). With `--delta`/`--since`/
+        /// `--wait`, data is an object: {"cursor": string, "baseline": bool,
+        /// "unchanged": bool, "changed": [{"key", "short_id", "label",
+        /// "changes": [string]}], "rows": [row objects]}. On an unchanged
+        /// result `rows` reflects current state while `cursor` stays at the
+        /// older baseline. `cursor` is an opaque token for a later `--since`,
+        /// bound to this caller context, effective subject, and normalized
+        /// target scope.
+        #[arg(long)]
+        json: bool,
     },
     /// List a context's model turns, newest first: who performed each, which
     /// model answered, how it ended, and the provider's token counts
@@ -804,8 +837,18 @@ impl KjDispatcher {
             ContextCommand::Info { context } => {
                 boxed(|| self.context_info(context.as_deref(), caller)).await
             }
-            ContextCommand::Status { contexts, supervisor } => {
-                self.context_status(&contexts, supervisor.as_deref(), caller)
+            ContextCommand::Status { contexts, supervisor, delta, since, wait, timeout, min_change, json } => {
+                boxed(|| self.context_status(
+                    &contexts,
+                    supervisor.as_deref(),
+                    delta,
+                    since.as_deref(),
+                    wait,
+                    timeout,
+                    min_change.as_deref(),
+                    json,
+                    caller,
+                )).await
             }
             ContextCommand::Turns { context, limit } => {
                 self.context_turns(context.as_deref(), limit, caller)
@@ -1621,6 +1664,9 @@ impl KjDispatcher {
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
+        // A new child changed the supervisor's membership; wake any
+        // `kj context status --supervisor --wait` parked on it.
+        self.membership_changed();
 
         // Register in DriftRouter
         {
@@ -2337,6 +2383,9 @@ impl KjDispatcher {
         // The in-memory drift router must agree with the row, or an active
         // session can write a drift op that resurrects the context.
         self.archived_in_router(std::iter::once(target_id).chain(archived.shadows.iter().copied()));
+        self.archived_membership_changed(
+            std::iter::once(target_id).chain(archived.shadows.iter().copied()),
+        );
         if archived.swept_asks > 0 {
             crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
         }
@@ -2626,6 +2675,7 @@ impl KjDispatcher {
         match outcome {
             // Live either way: clear a HUD mark a lagging archive may have left.
             PromoteOutcome::Promoted => {
+                self.membership_changed();
                 self.kernel().hud().restore(target_id);
                 KjResult::ok(format!("promoted {}", target_id.short()))
             }
@@ -2634,6 +2684,7 @@ impl KjDispatcher {
                 KjResult::ok(format!("{} already promoted", target_id.short()))
             }
             PromoteOutcome::Resurrected { concluded } => {
+                self.membership_changed();
                 // Mirror archive's DriftRouter sync in reverse: the router
                 // still holds Archived and would keep the context dead to
                 // sessions. Conclusion is orthogonal to placement — a
@@ -2726,6 +2777,7 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj context demote: {e}")),
             }
         };
+        let shadow_ids = archived.shadows.clone();
         self.archived_in_router(archived.shadows);
         if archived.swept_asks > 0 {
             crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
@@ -2739,6 +2791,9 @@ impl KjDispatcher {
             DemoteOutcome::Demoted => KjResult::ok(format!("demoted {}", target_id.short())),
             DemoteOutcome::Archived => {
                 self.archived_in_router(std::iter::once(target_id));
+                self.archived_membership_changed(
+                    std::iter::once(target_id).chain(shadow_ids),
+                );
                 KjResult::ok(format!(
                     "{} demoted past the rim — archived",
                     target_id.short()
@@ -2768,6 +2823,7 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj context {verb}: {e}"));
             }
         }
+        self.membership_changed();
 
         if paused {
             KjResult::ok(format!("paused {}", target_id.short()))
@@ -2947,10 +3003,13 @@ impl KjDispatcher {
                 .map_err(|e| e.to_string())?
         })();
         match moved {
-            Ok((row, supervisor)) => KjResult::ok_with_data(
-                format!("{} now answers to {}", context_line(&db, &row), context_line(&db, &supervisor)),
-                serde_json::json!({ "context": context_json(&db, &row), "supervisor": context_json(&db, &supervisor) }),
-            ),
+            Ok((row, supervisor)) => {
+                self.membership_changed();
+                KjResult::ok_with_data(
+                    format!("{} now answers to {}", context_line(&db, &row), context_line(&db, &supervisor)),
+                    serde_json::json!({ "context": context_json(&db, &row), "supervisor": context_json(&db, &supervisor) }),
+                )
+            }
             Err(e) => KjResult::Err(format!("kj context set --supervisor: {e}")),
         }
     }
@@ -2958,6 +3017,21 @@ impl KjDispatcher {
 
 
 impl KjDispatcher {
+
+    /// Wake parked `kj context status --wait` callers after a membership or
+    /// tracked-state change (create, archive, reparent, promote, pause).
+    pub(super) fn membership_changed(&self) {
+        self.kernel().notify_context_membership_changed();
+    }
+
+    /// As [`Self::membership_changed`], and drop status baselines/cursors
+    /// scoped to contexts that just left the live set.
+    pub(super) fn archived_membership_changed(&self, archived: impl IntoIterator<Item = ContextId>) {
+        for id in archived {
+            self.kernel().prune_context_status_for_context(id);
+        }
+        self.membership_changed();
+    }
 
     /// Mark `archived` contexts archived in the drift router, so it agrees
     /// with their rows and frees their labels, and detach them from the beat

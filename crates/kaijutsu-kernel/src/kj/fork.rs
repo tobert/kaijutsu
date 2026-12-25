@@ -767,6 +767,7 @@ impl KjDispatcher {
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
+        self.membership_changed();
 
         // Register in DriftRouter
         {
@@ -1024,6 +1025,7 @@ impl KjDispatcher {
 
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
+        self.membership_changed();
 
         {
             let mut drift = self.drift_router().write();

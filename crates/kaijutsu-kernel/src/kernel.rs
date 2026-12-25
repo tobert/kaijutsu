@@ -63,6 +63,105 @@ pub enum KernelMode {
 /// Asks whether an agent character has a live enrolled key for a person.
 pub type AgentEnrollmentCheck = Arc<dyn Fn(kaijutsu_types::PrincipalId, kaijutsu_types::PrincipalId) -> bool + Send + Sync>;
 
+/// Version tag stored with every `kj context status` cursor. Bumping it
+/// invalidates old opaque cursor IDs cleanly.
+pub(crate) const CONTEXT_STATUS_CURSOR_VERSION: u32 = 1;
+
+/// Cap on stored status baselines and opaque cursors. Entries fall off in
+/// insertion order; a cursor that fell off fails cleanly and is never reused.
+const CONTEXT_STATUS_CAPACITY: usize = 512;
+
+/// What a `kj context status` baseline or cursor is bound to: the caller's
+/// context, the effective ledger subject, and the normalized target scope.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextStatusBinding {
+    pub caller_context_id: Option<ContextId>,
+    pub subject: String,
+    pub scope: String,
+    pub scope_ids: Vec<ContextId>,
+}
+
+#[derive(Clone, Debug)]
+struct StoredStatusCursor {
+    version: u32,
+    binding: ContextStatusBinding,
+    snapshot: String,
+}
+
+#[derive(Default)]
+struct ContextStatusInner {
+    cursors: std::collections::HashMap<String, StoredStatusCursor>,
+    cursor_order: std::collections::VecDeque<String>,
+    baselines: std::collections::HashMap<String, String>,
+    baseline_order: std::collections::VecDeque<String>,
+}
+
+impl ContextStatusInner {
+    fn insert_cursor(&mut self, token: String, stored: StoredStatusCursor) {
+        if self.cursors.insert(token.clone(), stored).is_none() {
+            self.cursor_order.push_back(token);
+        }
+        while self.cursors.len() > CONTEXT_STATUS_CAPACITY {
+            let Some(old) = self.cursor_order.pop_front() else { break };
+            if self.cursors.remove(&old).is_some() {
+                self.remove_baselines_for_cursor(&old);
+            }
+        }
+    }
+
+    fn remove_baselines_for_cursor(&mut self, token: &str) {
+        let stale: Vec<String> = self
+            .baselines
+            .iter()
+            .filter(|(_, cursor)| cursor.as_str() == token)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            self.remove_baseline(&key);
+        }
+    }
+
+    fn remove_baseline(&mut self, key: &str) {
+        if self.baselines.remove(key).is_some() {
+            let baselines = &self.baselines;
+            self.baseline_order.retain(|k| baselines.contains_key(k));
+        }
+    }
+
+    fn set_baseline(&mut self, key: String, token: String) {
+        if self.baselines.insert(key.clone(), token).is_none() {
+            self.baseline_order.push_back(key);
+        }
+        while self.baselines.len() > CONTEXT_STATUS_CAPACITY {
+            let Some(old) = self.baseline_order.pop_front() else { break };
+            self.baselines.remove(&old);
+        }
+    }
+}
+
+/// In-memory baselines and opaque cursors for `kj context status --delta`,
+/// plus a watch signal bumped when context membership or status changes.
+/// Baselines are intentionally ephemeral: after a restart the first
+/// `--delta` reports `[baseline]`.
+pub(crate) struct ContextStatusState {
+    inner: parking_lot::Mutex<ContextStatusInner>,
+    membership: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    rescans: std::sync::atomic::AtomicU64,
+}
+
+impl Default for ContextStatusState {
+    fn default() -> Self {
+        let (membership, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: parking_lot::Mutex::new(ContextStatusInner::default()),
+            membership,
+            #[cfg(test)]
+            rescans: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
 /// The Kernel: fundamental primitive of kaijutsu.
 ///
 /// Everything is a kernel. A kernel:
@@ -181,6 +280,8 @@ pub struct Kernel {
     hud: crate::hud::KernelHudStore,
     /// Rate limiter, concurrency bound, and attempted-block memory for UI glosses.
     summarizer: crate::runtime::summarizer::SummarizerState,
+    /// Ephemeral status baselines and membership wake signal for `kj context status`.
+    context_status: ContextStatusState,
 }
 
 /// Removes its directory on drop.
@@ -487,6 +588,7 @@ impl Kernel {
             path_watcher: Default::default(),
             hud: Default::default(),
             summarizer: Default::default(),
+            context_status: Default::default(),
         };
         crate::runtime::command::recover_settlements(&kernel).expect("recover shell command projections");
         kernel.rc_settlements.recover().expect("recover rc lifecycle settlements");
@@ -509,6 +611,175 @@ impl Kernel {
 
     /// Background UI gloss limiter and attempted-block memory.
     pub(crate) fn summarizer(&self) -> &crate::runtime::summarizer::SummarizerState { &self.summarizer }
+
+    /// Return `(snapshot_json, cursor_id)` for the caller's stored baseline.
+    pub(crate) fn context_status_baseline(&self, key: &str) -> Option<(String, String)> {
+        let inner = self.context_status.inner.lock();
+        let token = inner.baselines.get(key)?.clone();
+        let stored = inner.cursors.get(&token)?;
+        Some((stored.snapshot.clone(), token))
+    }
+
+    fn issue_context_status_cursor_locked(
+        inner: &mut ContextStatusInner,
+        binding: ContextStatusBinding,
+        snapshot: String,
+    ) -> String {
+        let token = format!("status-{}", ContextId::new().to_hex());
+        inner.insert_cursor(
+            token.clone(),
+            StoredStatusCursor { version: CONTEXT_STATUS_CURSOR_VERSION, binding, snapshot },
+        );
+        token
+    }
+
+    /// Replace the baseline under `key` with `snapshot`, returning a fresh
+    /// opaque cursor ID bound to `binding`.
+    pub(crate) fn store_context_status_baseline(
+        &self,
+        key: String,
+        binding: ContextStatusBinding,
+        snapshot: String,
+    ) -> String {
+        let mut inner = self.context_status.inner.lock();
+        let token = Self::issue_context_status_cursor_locked(&mut inner, binding, snapshot);
+        inner.set_baseline(key, token.clone());
+        token
+    }
+
+    /// Insert a baseline only when none exists for `key`; `None` means a
+    /// concurrent call already stored one.
+    pub(crate) fn insert_context_status_baseline_if_absent(
+        &self,
+        key: String,
+        binding: ContextStatusBinding,
+        snapshot: String,
+    ) -> Option<String> {
+        let mut inner = self.context_status.inner.lock();
+        if inner.baselines.contains_key(&key) {
+            return None;
+        }
+        let token = Self::issue_context_status_cursor_locked(&mut inner, binding, snapshot);
+        inner.set_baseline(key, token.clone());
+        Some(token)
+    }
+
+    /// Advance a stateful baseline only if it still points at
+    /// `expected_cursor`; `None` means a concurrent call already advanced it.
+    pub(crate) fn advance_context_status_baseline(
+        &self,
+        key: &str,
+        expected_cursor: &str,
+        binding: ContextStatusBinding,
+        snapshot: String,
+    ) -> Option<String> {
+        let mut inner = self.context_status.inner.lock();
+        if inner.baselines.get(key).map(String::as_str) != Some(expected_cursor) {
+            return None;
+        }
+        let token = Self::issue_context_status_cursor_locked(&mut inner, binding, snapshot);
+        inner.set_baseline(key.to_string(), token.clone());
+        Some(token)
+    }
+
+    /// Issue a standalone opaque cursor ID for a snapshot without touching
+    /// any stateful baseline (used by explicit `--since` callers).
+    pub(crate) fn issue_context_status_cursor(
+        &self,
+        binding: ContextStatusBinding,
+        snapshot: String,
+    ) -> String {
+        let mut inner = self.context_status.inner.lock();
+        Self::issue_context_status_cursor_locked(&mut inner, binding, snapshot)
+    }
+
+    /// Validate an opaque cursor against the current caller binding and return
+    /// `(snapshot_json, cursor_id)`. Unknown, expired, version-mismatched,
+    /// foreign-caller, or wrong-scope cursors fail with a description.
+    pub(crate) fn validate_context_status_cursor(
+        &self,
+        token: &str,
+        binding: &ContextStatusBinding,
+    ) -> Result<(String, String), String> {
+        let inner = self.context_status.inner.lock();
+        let Some(stored) = inner.cursors.get(token) else {
+            return Err("is unknown or expired; run `kj context status --delta` for a fresh baseline".into());
+        };
+        if stored.version != CONTEXT_STATUS_CURSOR_VERSION {
+            return Err(format!(
+                "was issued with version {} but this kernel expects version {CONTEXT_STATUS_CURSOR_VERSION}; run `kj context status --delta` for a fresh baseline",
+                stored.version
+            ));
+        }
+        if stored.binding.caller_context_id != binding.caller_context_id {
+            return Err("belongs to a different caller context".into());
+        }
+        if stored.binding.subject != binding.subject {
+            return Err("belongs to a different caller".into());
+        }
+        if stored.binding.scope != binding.scope {
+            return Err("was issued for a different target scope".into());
+        }
+        Ok((stored.snapshot.clone(), token.to_string()))
+    }
+
+    /// Drop stored baselines/cursors whose caller context or scope includes
+    /// `context`; called when a context is archived.
+    pub(crate) fn prune_context_status_for_context(&self, context: ContextId) {
+        let mut inner = self.context_status.inner.lock();
+        let removed: Vec<String> = inner
+            .cursors
+            .iter()
+            .filter(|(_, stored)| {
+                stored.binding.caller_context_id == Some(context)
+                    || stored.binding.scope_ids.contains(&context)
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in removed {
+            inner.cursors.remove(&token);
+        }
+        let valid: std::collections::HashSet<String> = inner.cursors.keys().cloned().collect();
+        inner.baselines.retain(|_, token| valid.contains(token));
+        let ContextStatusInner { cursors, cursor_order, baselines, baseline_order } = &mut *inner;
+        cursor_order.retain(|token| cursors.contains_key(token));
+        baseline_order.retain(|key| baselines.contains_key(key));
+    }
+
+    pub(crate) fn notify_context_membership_changed(&self) {
+        self.context_status
+            .membership
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_context_membership(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.context_status.membership.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn context_status_storage_sizes(&self) -> (usize, usize, usize, usize) {
+        let inner = self.context_status.inner.lock();
+        (
+            inner.cursors.len(),
+            inner.cursor_order.len(),
+            inner.baselines.len(),
+            inner.baseline_order.len(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_context_status_rescan(&self) {
+        self.context_status
+            .rescans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn context_status_rescan_count(&self) -> u64 {
+        self.context_status
+            .rescans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 
     /// Model turns waiting on their own asks.
     pub(crate) fn held_asks(&self) -> &crate::runtime::held_asks::HeldAsks { &self.held_asks }

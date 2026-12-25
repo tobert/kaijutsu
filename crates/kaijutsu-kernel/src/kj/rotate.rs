@@ -1234,6 +1234,9 @@ impl KjDispatcher {
         let commit = self.kernel_db().lock().commit_rotation(predecessor, successor).map_err(|e| e.to_string())?;
         self.archived_in_router(commit.shadows.iter().copied());
         self.archived_in_router(std::iter::once(predecessor));
+        self.archived_membership_changed(
+            commit.shadows.iter().copied().chain(std::iter::once(predecessor)),
+        );
         if commit.swept_asks > 0 {
             crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
         }
