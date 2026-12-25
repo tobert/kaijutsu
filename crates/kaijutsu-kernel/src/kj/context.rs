@@ -4296,7 +4296,7 @@ pub(crate) mod tests {
         assert_eq!(data["performer_name"], "banto");
         let blocks = d.block_store().block_snapshots(context).unwrap();
         let instructions = crate::llm::extract_system_prompt_sections(&blocks).join("\n");
-        assert!(instructions.contains("You are banto. Watch for work that needs attention"), "{instructions}");
+        assert!(instructions.contains("You steward active work and watch queues that need attention"), "{instructions}");
         assert!(!instructions.contains("obsolete-name"));
         assert!(!instructions.contains("remember-the-operator-task"));
         assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
@@ -7922,7 +7922,7 @@ pub(crate) mod tests {
         // The stance sends reports up through `.senpai`; the turn-start
         // `<situation>` it points to names the supervisor (context_info tests).
         for said in [
-            "You are banto.",
+            "You steward active work and watch queues that need attention.",
             "plain text reply and no tool call",
             "`ERR` means that check failed",
             "`<situation>` records your context, performer, model, and supervisor at turn start.",
