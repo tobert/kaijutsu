@@ -130,35 +130,45 @@ pub(crate) struct WaitArgs {
 }
 
 /// Whether a block is an *input* to a turn rather than something a turn
-/// produced. A turn is seeded by a user or system block and answers with model
-/// and tool blocks, so this is what anchors "the current turn".
-fn is_turn_input(role: Role) -> bool {
-    matches!(role, Role::User | Role::System)
+/// produced. A turn is seeded by a user block or a system instruction
+/// (`Role::System` / `BlockKind::Text`) and answers with model and tool
+/// blocks. System diagnostic/epilogue blocks — a settlement `Trace`, a stream
+/// `Error`, or a turn-end `Notification` — are written *after* the answer and
+/// must not move the anchor past it, or an idle context whose log ends in one
+/// never satisfies the ran-guard. A ping notice is the one notification that
+/// seeds a turn, and its admission mints the turn lease before it can be
+/// waited on, so the turn registry covers that window.
+fn is_turn_input(b: &BlockSnapshot) -> bool {
+    match b.role {
+        Role::User => true,
+        Role::System => b.kind == BlockKind::Text,
+        _ => false,
+    }
 }
 
 /// Index of the block the current turn hangs off — the last turn input in the
 /// log. `None` when the log holds no input at all, which reads as "anchor
 /// before everything".
 fn derive_anchor(blocks: &[BlockSnapshot]) -> Option<usize> {
-    blocks.iter().rposition(|b| is_turn_input(b.role))
+    blocks.iter().rposition(is_turn_input)
 }
 
-/// The durable verdict: the turn both **ran** (a model block sits after
-/// `floor`) and **settled** (no turn in flight, per `Kernel::turn_in_flight` —
-/// not block status; see that method's doc for why).
+/// The durable verdict: the turn both **ran** (a block sits after `floor`)
+/// and **settled** (no turn in flight, per `Kernel::turn_in_flight` — not
+/// block status; see that method's doc for why).
 ///
 /// The ran-guard is what makes unconditional quiet-polling safe. Between the
-/// seed landing and the model's first block the context is idle but the turn
+/// seed landing and the turn's first block the context is idle but the turn
 /// has not happened yet; resolving there would report a finished turn before
-/// the model ever spoke.
+/// the model ever spoke. A failed turn can end without any model block — its
+/// stream `Error` and turn-end notice are the only evidence it ran — so the
+/// guard admits any block written after the anchor, not only a model one.
 fn turn_ran_and_settled(blocks: &[BlockSnapshot], floor: Option<usize>, in_flight: bool) -> bool {
     if in_flight {
         return false;
     }
     let start = floor.map_or(0, |i| i + 1);
-    blocks
-        .get(start..)
-        .is_some_and(|rest| rest.iter().any(|b| b.role == Role::Model))
+    blocks.get(start..).is_some_and(|rest| !rest.is_empty())
 }
 
 /// Truncate at a UTF-8 character boundary at or below `max` bytes.
@@ -1131,6 +1141,44 @@ mod tests {
         assert!(!turn_ran_and_settled(&blocks, derive_anchor(&blocks), false));
     }
 
+    /// Live bug: a settlement trace after the model's output (or an empty
+    /// thinking block before it) is a turn epilogue, not a new seed. Anchoring
+    /// on it hides the model block and an idle context times out as `running`.
+    #[test]
+    fn trailing_system_trace_after_the_answer_keeps_the_anchor_on_the_seed() {
+        let blocks = vec![
+            user("do the thing"),
+            model("done"),
+            snap(Role::Model, BlockKind::Thinking, Status::Done, ""),
+            snap(Role::System, BlockKind::Trace, Status::Done, "S10 notify [ok]"),
+        ];
+        assert_eq!(derive_anchor(&blocks), Some(0));
+        assert!(turn_ran_and_settled(&blocks, derive_anchor(&blocks), false));
+    }
+
+    /// Live bug: a failed turn can leave only a stream error and turn-end
+    /// notice after the seed — no model block at all. Those are epilogues the
+    /// turn wrote, and their presence proves the turn ran.
+    #[test]
+    fn failed_turn_error_and_notice_are_epilogues_not_a_new_seed() {
+        let blocks = vec![
+            user("go"),
+            model("partial answer"),
+            snap(Role::System, BlockKind::Error, Status::Error, "stream error: broke"),
+            snap(Role::System, BlockKind::Notification, Status::Done, "[The previous turn failed before it finished]"),
+        ];
+        assert_eq!(derive_anchor(&blocks), Some(0));
+        assert!(turn_ran_and_settled(&blocks, derive_anchor(&blocks), false));
+
+        let no_reply = vec![
+            user("go"),
+            snap(Role::System, BlockKind::Error, Status::Error, "stream error: broke"),
+            snap(Role::System, BlockKind::Notification, Status::Done, "[The previous turn failed before it finished]"),
+        ];
+        assert_eq!(derive_anchor(&no_reply), Some(0));
+        assert!(turn_ran_and_settled(&no_reply, derive_anchor(&no_reply), false));
+    }
+
     #[test]
     fn not_in_flight_with_a_model_block_after_the_floor_is_completed() {
         let blocks = vec![user("do the thing"), model("done")];
@@ -1348,6 +1396,74 @@ mod tests {
             "no event was published, so the durable log must be what resolved it"
         );
         assert_eq!(data["blocks"].as_array().unwrap().len(), 2);
+    }
+
+    /// Live bug: a settled context whose log ends in an rc settlement trace
+    /// after the model's answer must resolve at once, not park to `running`.
+    #[tokio::test]
+    async fn a_trailing_trace_after_the_answer_resolves_without_parking() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("traced"), None, principal);
+        seed(
+            &d,
+            ctx,
+            principal,
+            &[
+                (Role::User, BlockKind::Text, Status::Done, "do the thing"),
+                (Role::Model, BlockKind::Text, Status::Done, "did it"),
+                (Role::Model, BlockKind::Thinking, Status::Done, ""),
+                (Role::System, BlockKind::Trace, Status::Done, "S10 notify [ok]"),
+            ],
+        );
+        let c = caller_with_context(ctx);
+
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            d.dispatch(&[s("wait"), s("--timeout"), s("5")], &c),
+        )
+        .await
+        .expect("wait must resolve from the log without parking");
+        assert!(r.is_ok(), "wait failed: {}", r.message());
+        let data = data_of(&r);
+        assert_eq!(data["status"], "completed");
+        assert_eq!(data["resolved_by"], "log");
+    }
+
+    /// Live bug: an idle context whose last turn failed before replying leaves
+    /// a system error and a turn-end notice. Waiting must resolve from them.
+    #[tokio::test]
+    async fn a_failed_turn_with_trailing_error_and_notice_resolves_without_parking() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("failed-tail"), None, principal);
+        seed(
+            &d,
+            ctx,
+            principal,
+            &[
+                (Role::User, BlockKind::Text, Status::Done, "go"),
+                (Role::System, BlockKind::Error, Status::Error, "stream error: provider fell over"),
+                (
+                    Role::System,
+                    BlockKind::Notification,
+                    Status::Done,
+                    "[The previous turn failed before it finished]",
+                ),
+            ],
+        );
+        let c = caller_with_context(ctx);
+
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            d.dispatch(&[s("wait"), s("--timeout"), s("5")], &c),
+        )
+        .await
+        .expect("wait must resolve from the log without parking");
+        assert!(r.is_ok(), "wait failed: {}", r.message());
+        let data = data_of(&r);
+        assert_eq!(data["status"], "completed");
+        assert_eq!(data["resolved_by"], "log");
     }
 
     /// Terminal events supply outcome details after the last lease settles.
