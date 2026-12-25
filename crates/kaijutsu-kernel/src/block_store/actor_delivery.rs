@@ -215,12 +215,12 @@ mod tests {
             paused_at: None,
             origin_host: None,
             performer: None,
-            senpai_ctx: None,
+            supervisor_ctx: None,
             persona: None,
             board_id: None,
         }, ws).unwrap();
         guard.update_performer(context_id, Some(performer)).unwrap();
-        guard.set_context_senpai(context_id, Some(console)).unwrap();
+        guard.set_context_supervisor(context_id, Some(console)).unwrap();
         guard.in_transaction(|tx| tx.start_actor_instance(context_id)).unwrap();
         context_id
     }

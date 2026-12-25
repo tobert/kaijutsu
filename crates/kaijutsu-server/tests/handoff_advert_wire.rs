@@ -41,7 +41,7 @@ async fn check_create_output(kernel: &KernelHandle, context: ContextId, advertis
 async fn bound_shell(server: &SharedKernel, context: ContextId, command: &str) -> (bool, Value) {
     let db = server.kernel_db.lock();
     let performer = db.get_context(context).unwrap().unwrap().performer.expect("context performer");
-    let reviewer = db.context_holder(db.senpai_of(context).unwrap().expect("context senpai")).unwrap();
+    let reviewer = db.context_holder(db.supervisor_of(context).unwrap().expect("context senpai")).unwrap();
     drop(db);
     let caller = CallContext::new(performer, context, SessionId::new(), server.kernel.id())
         .with_actor(performer, reviewer);
@@ -69,13 +69,13 @@ fn handoff_advert_uses_the_bound_shell_and_survives_a_missing_skill() {
             let result = kernel.execute_kj_quiet(root, &["character", "create", character, "--rc", character].map(String::from)).await.unwrap();
             assert_eq!(result.exit_code, 0, "{character}: {}", result.stderr);
         }
-        let senpai = create(&kernel, root, "handoff-senpai", "supervisor").await;
+        let supervisor = create(&kernel, root, "handoff-senpai", "supervisor").await;
         let astra = create(&kernel, root, "handoff-astra", "astra").await;
         let control = create(&kernel, root, "handoff-control", PERFORMER).await;
-        for (context, advertised) in [(senpai, true), (astra, true), (control, false)] {
+        for (context, advertised) in [(supervisor, true), (astra, true), (control, false)] {
             check_create_output(&kernel, context, advertised).await;
         }
-        for context in [senpai, astra, control] {
+        for context in [supervisor, astra, control] {
             let (error, list) = bound_shell(&server, context, "kj skill list").await;
             assert!(!error, "{list}");
             let listed = list["stdout"].as_str().expect("list stdout");

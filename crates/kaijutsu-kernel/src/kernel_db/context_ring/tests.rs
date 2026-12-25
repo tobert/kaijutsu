@@ -2,10 +2,10 @@ use super::*;
 
 /// Insert `row` answering to the kernel's root console, as every live
 /// context but a root console does.
-fn insert_kohai_with_doc(db: &KernelDb, row: &ContextRow, ws_id: WorkspaceId) {
+fn insert_actor_with_doc(db: &KernelDb, row: &ContextRow, ws_id: WorkspaceId) {
     insert_context_with_doc(db, row, ws_id);
     let (_, console) = db.seed_test_root_console().unwrap();
-    db.set_context_senpai(row.context_id, Some(console)).unwrap();
+    db.set_context_supervisor(row.context_id, Some(console)).unwrap();
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn promote_resurrects_an_archived_context() {
     let ws_id = setup_test_db(&db);
     let row = make_context_row(Some("lazarus"));
     let cid = row.context_id;
-    insert_kohai_with_doc(&db, &row, ws_id);
+    insert_actor_with_doc(&db, &row, ws_id);
 
     assert!(db.archive_context(cid).unwrap());
 
@@ -262,7 +262,7 @@ fn promote_resurrects_a_concluded_context_without_unconcluding() {
     let ws_id = setup_test_db(&db);
     let row = make_context_row(Some("done-but-back"));
     let cid = row.context_id;
-    insert_kohai_with_doc(&db, &row, ws_id);
+    insert_actor_with_doc(&db, &row, ws_id);
 
     assert!(db.conclude_context(cid).unwrap());
     let concluded_stamp = db.get_context(cid).unwrap().unwrap().concluded_at.unwrap();
@@ -313,7 +313,7 @@ fn resurrection_stamps_a_fresh_promoted_at() {
     let ws_id = setup_test_db(&db);
     let row = make_context_row(Some("stale-seat"));
     let cid = row.context_id;
-    insert_kohai_with_doc(&db, &row, ws_id);
+    insert_actor_with_doc(&db, &row, ws_id);
 
     // Defensive shape `archive_context` can't produce (it clears
     // promoted_at): an archived row still carrying an old seat stamp.
@@ -452,7 +452,7 @@ fn resurrecting_restores_live_or_concluded_from_the_timestamps() {
     let ws_id = setup_test_db(&db);
 
     let plain = make_context_row(Some("plain"));
-    insert_kohai_with_doc(&db, &plain, ws_id);
+    insert_actor_with_doc(&db, &plain, ws_id);
     db.archive_context(plain.context_id).unwrap();
     db.promote_context(plain.context_id).unwrap();
     let loaded = db.get_context(plain.context_id).unwrap().unwrap();
@@ -461,7 +461,7 @@ fn resurrecting_restores_live_or_concluded_from_the_timestamps() {
     assert!(!loaded.is_archived());
 
     let done = make_context_row(Some("done"));
-    insert_kohai_with_doc(&db, &done, ws_id);
+    insert_actor_with_doc(&db, &done, ws_id);
     db.conclude_context(done.context_id).unwrap();
     db.archive_context(done.context_id).unwrap();
     assert_eq!(
@@ -478,10 +478,10 @@ fn resurrecting_restores_live_or_concluded_from_the_timestamps() {
     );
 }
 
-/// An archived context with no senpai stays archived: promoting it would make
+/// An archived context with no supervisor stays archived: promoting it would make
 /// a live context that answers to no one. A root console resurrects.
 #[test]
-fn promoting_an_archived_context_with_no_senpai_refuses() {
+fn promoting_an_archived_context_with_no_supervisor_refuses() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let (_, console) = db.seed_test_root_console().unwrap();
@@ -494,7 +494,7 @@ fn promoting_an_archived_context_with_no_senpai_refuses() {
     assert!(db.get_context(bare.context_id).unwrap().unwrap().is_archived(), "it stays archived");
 
     // A root console whose `root_ctx` was cleared, as retirement clears it,
-    // is no root console once archived, so it too has no senpai to come
+    // is no root console once archived, so it too has no supervisor to come
     // back under.
     let (amy, _) = db.seed_test_root_console().unwrap();
     db.set_character_root_ctx(amy, None).unwrap();
@@ -535,7 +535,7 @@ fn a_demote_refuses_a_step_that_changed_after_its_caller_decided_it() {
     let ws_id = setup_test_db(&db);
     let row = make_context_row(Some("raced"));
     let cid = row.context_id;
-    insert_kohai_with_doc(&db, &row, ws_id);
+    insert_actor_with_doc(&db, &row, ws_id);
 
     let error = db.demote_context_with_shadows(cid, true, None).unwrap_err().to_string();
     assert!(error.contains("kj context demote"), "{error}");
@@ -561,11 +561,11 @@ fn archiving_a_hub_with_a_live_session_refuses_inside_the_write() {
     let ws_id = setup_test_db(&db);
     let (amy, _) = db.seed_test_root_console().unwrap();
     let hub = make_context_row(Some("mcp/amy"));
-    insert_kohai_with_doc(&db, &hub, ws_id);
+    insert_actor_with_doc(&db, &hub, ws_id);
     db.set_character_mcp_hub_ctx(amy, Some(hub.context_id)).unwrap();
     let mut session = make_context_row(Some("session"));
     session.forked_from = Some(hub.context_id);
-    insert_kohai_with_doc(&db, &session, ws_id);
+    insert_actor_with_doc(&db, &session, ws_id);
 
     let error = db.archive_context(hub.context_id).unwrap_err().to_string();
     assert!(error.contains("MCP hub") && error.contains("session"), "{error}");
@@ -653,12 +653,12 @@ fn only_a_committed_rotation_retires_the_predecessors_continuation() {
     let db = KernelDb::temporary().unwrap();
     let ws = setup_test_db(&db);
     let old = make_context_row(Some("old"));
-    insert_kohai_with_doc(&db, &old, ws);
+    insert_actor_with_doc(&db, &old, ws);
     let epoch = db.begin_continuation(old.context_id, 100).unwrap().epoch;
     db.record_continuation_request(old.context_id, epoch, 200).unwrap();
     db.record_continuation_yield(old.context_id, epoch, 300).unwrap();
     let next = make_context_row(Some("next"));
-    insert_kohai_with_doc(&db, &next, ws);
+    insert_actor_with_doc(&db, &next, ws);
     let next_epoch = db.begin_continuation(next.context_id, 400).unwrap().epoch;
     db.commit_rotation(old.context_id, next.context_id).unwrap();
     assert_eq!(db.continuation_epoch(old.context_id).unwrap(), None);
@@ -675,11 +675,11 @@ fn a_rotate_to_an_archived_successor_leaves_the_predecessor_live() {
     let ws_id = setup_test_db(&db);
     let (amy, _console) = db.seed_test_root_console().unwrap();
     let old = make_context_row(Some("rot-old"));
-    insert_kohai_with_doc(&db, &old, ws_id);
+    insert_actor_with_doc(&db, &old, ws_id);
     db.set_character_handoff_ctx(amy, Some(old.context_id)).unwrap();
     assert_eq!(db.promote_context(old.context_id).unwrap(), PromoteOutcome::Promoted);
     let successor = make_context_row(Some("rot-next"));
-    insert_kohai_with_doc(&db, &successor, ws_id);
+    insert_actor_with_doc(&db, &successor, ws_id);
     assert!(db.archive_context(successor.context_id).unwrap());
 
     let error = db.commit_rotation(old.context_id, successor.context_id).unwrap_err();

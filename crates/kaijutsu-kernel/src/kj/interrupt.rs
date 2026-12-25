@@ -290,7 +290,7 @@ mod tests {
     }
 
     /// A seat holding `drive` without `operator` interrupts itself, its
-    /// senpai, and (with `senpai`) its direct kohai, as `kj drive` reaches.
+    /// supervisor, and (with `senpai`) its direct actor, as `kj drive` reaches.
     #[tokio::test]
     async fn interrupt_is_scoped_like_drive() {
         use crate::mcp::Capability;
@@ -298,11 +298,11 @@ mod tests {
         let principal = PrincipalId::new();
         let root = register_context(&d, Some("up"), None, principal);
         let lead = register_context(&d, Some("lead"), None, principal);
-        let kohai = register_context(&d, Some("worker"), None, principal);
+        let actor = register_context(&d, Some("worker"), None, principal);
         let other = register_context(&d, Some("other"), None, principal);
-        d.kernel_db().lock().set_context_senpai(lead, Some(root)).unwrap();
-        d.kernel_db().lock().set_context_senpai(kohai, Some(lead)).unwrap();
-        let _leases = [root, lead, kohai, other].map(|c| d.kernel().turns().begin(c));
+        d.kernel_db().lock().set_context_supervisor(lead, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(actor, Some(lead)).unwrap();
+        let _leases = [root, lead, actor, other].map(|c| d.kernel().turns().begin(c));
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(Capability::Drive);
         binding.grant(Capability::Supervise);
@@ -330,15 +330,15 @@ mod tests {
         assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
     }
 
-    /// A kohai (`drive` alone) interrupts itself and its senpai, not a peer.
+    /// A actor (`drive` alone) interrupts itself and its supervisor, not a peer.
     #[tokio::test]
-    async fn a_kohai_with_drive_interrupts_itself_and_its_senpai() {
+    async fn a_actor_with_drive_interrupts_itself_and_its_supervisor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let lead = register_context(&d, Some("lead"), None, principal);
         let me = register_context(&d, Some("me"), None, principal);
         let peer = register_context(&d, Some("peer"), None, principal);
-        d.kernel_db().lock().set_context_senpai(me, Some(lead)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(me, Some(lead)).unwrap();
         let _leases = [lead, me, peer].map(|c| d.kernel().turns().begin(c));
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::Drive);

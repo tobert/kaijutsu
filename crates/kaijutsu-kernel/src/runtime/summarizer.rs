@@ -662,7 +662,7 @@ mod tests {
             paused_at: None,
             origin_host: None,
             performer: None,
-            senpai_ctx: None,
+            supervisor_ctx: None,
             persona: None,
             board_id: None,
         }
@@ -691,14 +691,14 @@ mod tests {
             .lock()
             .get_or_create_default_workspace(PrincipalId::system())
             .unwrap();
-        let senpai = make_context("root", ws);
+        let supervisor = make_context("root", ws);
         let row = make_context("lane", ws);
         let ctx_id = row.context_id;
 
         // `create_document` writes the `documents` rows that `contexts` references.
         kernel
             .blocks()
-            .create_document(senpai.context_id, DocumentKind::Conversation, None)
+            .create_document(supervisor.context_id, DocumentKind::Conversation, None)
             .unwrap();
         kernel
             .blocks()
@@ -721,13 +721,13 @@ mod tests {
                 root: false,
             })
             .unwrap();
-            db.insert_context(&senpai).unwrap();
+            db.insert_context(&supervisor).unwrap();
             db.insert_context(&row).unwrap();
             if client_driven {
-                db.write_context_character_client(ctx_id, performer, Some(senpai.context_id))
+                db.write_context_character_client(ctx_id, performer, Some(supervisor.context_id))
                     .unwrap();
             } else {
-                db.write_context_character(ctx_id, performer, Some(senpai.context_id), None)
+                db.write_context_character(ctx_id, performer, Some(supervisor.context_id), None)
                     .unwrap();
             }
             if bind_slot {

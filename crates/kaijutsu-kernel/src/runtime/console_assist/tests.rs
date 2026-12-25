@@ -49,7 +49,7 @@ impl Rig {
         d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
         d.kernel().register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
             .await.unwrap();
-        // The test rc tree drops kohai's host-exec grant; the reviewed
+        // The test rc tree drops actor's host-exec grant; the reviewed
         // template is the shipped one, so the tree gets the shipped body back.
         // Host execution itself stays off in this kernel.
         crate::kj::test_helpers::install_rc_script_file(
@@ -160,7 +160,7 @@ async fn ensure_child_is_lazy_idempotent_and_starts_no_turn() {
     assert_eq!((row.assist_ctx, row.console_ctx, row.epoch, row.stopped_at), (child, rig.console, 1, None));
     let context = db.get_context(child).unwrap().unwrap();
     assert_eq!(context.performer, Some(row.actor));
-    assert_eq!(context.senpai_ctx, Some(rig.console));
+    assert_eq!(context.supervisor_ctx, Some(rig.console));
     assert!(db.is_internal_actor(row.actor).unwrap());
     assert_eq!(db.get_character_model(row.actor).unwrap().unwrap().model, "mock-model");
     assert!(db.get_character_model(rig.owner).unwrap().is_none(), "the root console's character gets no model");
@@ -408,7 +408,7 @@ async fn a_fork_and_a_rotation_are_inert() {
     {
         let db = rig.d.kernel_db().lock();
         db.in_transaction(|db| crate::kj::context::insert_new_context_rows(
-            db, &ContextRow { performer: None, senpai_ctx: None, ..successor.clone() },
+            db, &ContextRow { performer: None, supervisor_ctx: None, ..successor.clone() },
             crate::kj::context::CharacterPlacement::Rotate { predecessor: child },
         )).unwrap();
     }
@@ -644,7 +644,7 @@ async fn rehearsal_deny_then_allow_makes_one_inert_collaborator() {
         let row = db.get_context(created).unwrap().unwrap();
         let template = db.get_character_by_name("kohai-tester").unwrap().unwrap().principal_id;
         assert_eq!(row.performer, Some(template), "performed by the template");
-        assert_eq!(db.senpai_of(created).unwrap(), Some(rig.console), "answers to the owner's console");
+        assert_eq!(db.supervisor_of(created).unwrap(), Some(rig.console), "answers to the owner's console");
         assert_eq!(row.created_by, rig.owner);
         assert!(db.list_turns(created, 10).unwrap().is_empty(), "no turn in the collaborator");
         let proposal = db.console_proposal(&second.request_id).unwrap().unwrap();
@@ -1653,7 +1653,7 @@ mod read_gate {
     #[tokio::test]
     async fn a_lineage_rooted_at_a_model_console_fails_closed() {
         let rig = Rig::new(vec![]).await;
-        // A legacy console: no senpai, performed by a character that is not a root.
+        // A legacy console: no supervisor, performed by a character that is not a root.
         let model = PrincipalId::new();
         let legacy = register_context(&rig.d, Some("legacy-console"), None, model);
         {
@@ -1671,7 +1671,7 @@ mod read_gate {
     }
 
     #[tokio::test]
-    async fn a_missing_ancestor_or_a_senpai_cycle_fails_closed() {
+    async fn a_missing_ancestor_or_a_supervisor_cycle_fails_closed() {
         let rig = Rig::new(vec![]).await;
         let orphan = owned_context(&rig, "orphan");
         let (a, b) = (owned_context(&rig, "loop-a"), owned_context(&rig, "loop-b"));

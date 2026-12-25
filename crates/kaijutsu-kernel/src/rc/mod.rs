@@ -158,8 +158,8 @@ pub const VERB_ARCHIVE: &str = "archive";
 /// The done verb: fired by the kernel after an autonomous turn ends, whether
 /// the model called `done` or the turn stopped another way. Scripts see how it
 /// ended as `KJ_DONE_*` variables ([`DoneInfo::vars`]) and typically tell the
-/// context's senpai. A turn a person prompted and a cancelled turn fire
-/// nothing. The context stays live, so the senpai may drive it again.
+/// context's supervisor. A turn a person prompted and a cancelled turn fire
+/// nothing. The context stays live, so the supervisor may drive it again.
 pub const VERB_DONE: &str = "done";
 
 /// Canonical verbs shared by lifecycle dispatch and script path validation.
@@ -236,7 +236,7 @@ impl DoneInfo {
 
     /// The report of a rotation's signoff call.
     ///
-    /// `done` in that call is the leaving context's last word to its senpai, so
+    /// `done` in that call is the leaving context's last word to its supervisor, so
     /// its verb runs even in a turn a person prompted — the one case
     /// [`Self::from_ending`] suppresses. Otherwise the mapping is the same: a
     /// report with an `EndTurn` ending, and nothing for a cancelled turn.

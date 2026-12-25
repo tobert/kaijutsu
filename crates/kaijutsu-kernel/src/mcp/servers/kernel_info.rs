@@ -102,10 +102,10 @@ impl McpServerLike for KernelInfoServer {
             )));
         }
 
-        let (performer, senpai) = {
+        let (performer, supervisor) = {
             let db = self.kernel_db.lock();
             let performer = row.as_ref().and_then(|r| r.performer).map(|p| db.name_for(p));
-            let senpai = row.as_ref().and_then(|r| r.senpai_ctx).map(|s_id| {
+            let supervisor = row.as_ref().and_then(|r| r.supervisor_ctx).map(|s_id| {
                 let s_row = db.get_context(s_id).ok().flatten();
                 let s_char = s_row.as_ref().and_then(|r| r.performer).map(|p| db.name_for(p));
                 serde_json::json!({
@@ -115,7 +115,7 @@ impl McpServerLike for KernelInfoServer {
                     "character": s_char,
                 })
             });
-            (performer, senpai)
+            (performer, supervisor)
         };
         // The model of the context's `model` slot; absent when it has none.
         let bound = crate::model_resolution::context_model(&self.kernel_db.lock(), context)
@@ -132,7 +132,7 @@ impl McpServerLike for KernelInfoServer {
             "model": model,
             "provider": provider,
             "performer": performer,
-            "supervisor": senpai,
+            "supervisor": supervisor,
             "trace_id": handle.map(|h| hex32(h.trace_id)),
             "forked_from": handle.and_then(|h| h.forked_from.map(|p| p.short())),
         });
@@ -174,7 +174,7 @@ mod tests {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer, senpai_ctx: None, persona: None, board_id: None,
+            performer, supervisor_ctx: None, persona: None, board_id: None,
         }
     }
 

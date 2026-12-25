@@ -266,15 +266,15 @@ pub fn seed_turn_identity(
         .expect("seed the performer's character sheet");
     db.assign_test_review(context, Some(performer.principal_id), None)
         .expect("assign the performer");
-    // A context answers to its senpai's holder. One made from a context
+    // A context answers to its supervisor's holder. One made from a context
     // nobody performs has no reviewer, so home it under a root console.
-    let routable = db.senpai_of(context).ok().flatten()
-        .is_some_and(|senpai| db.context_holder(senpai).ok().flatten().is_some());
+    let routable = db.supervisor_of(context).ok().flatten()
+        .is_some_and(|supervisor| db.context_holder(supervisor).ok().flatten().is_some());
     if !routable {
         let console = db.list_characters(false).expect("list characters").into_iter()
             .find(|c| c.root).and_then(|c| c.root_ctx);
         if let Some(console) = console.filter(|console| *console != context) {
-            db.set_context_senpai(context, Some(console)).expect("home the seeded context under a root console");
+            db.set_context_supervisor(context, Some(console)).expect("home the seeded context under a root console");
         }
     }
     performer.principal_id

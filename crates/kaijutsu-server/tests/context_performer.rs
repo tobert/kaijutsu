@@ -58,10 +58,10 @@ fn create_context_records_the_requester_and_the_named_performer() {
             "the performer is the character the create names, not the requester"
         );
         assert_ne!(row.performer, Some(root.principal_id));
-        let senpai = kernel.kernel_db.lock().senpai_of(context_id).unwrap();
-        assert!(senpai.is_some(), "ordinary context creation records a senpai");
+        let supervisor = kernel.kernel_db.lock().supervisor_of(context_id).unwrap();
+        assert!(supervisor.is_some(), "ordinary context creation records a senpai");
         assert_eq!(
-            senpai, row.forked_from,
+            supervisor, row.forked_from,
             "the context it was created from is its senpai"
         );
         drop(kj);

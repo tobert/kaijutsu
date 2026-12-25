@@ -157,13 +157,13 @@ pub enum KernelDbError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    /// The senpai climb reached a context with no senpai and nobody above it
+    /// The supervisor climb reached a context with no supervisor and nobody above it
     /// to land on. Distinct from a fault: an escalation refuses on it, and the
     /// reviewer-context chain ends on it.
     #[error("{0}")]
     NoReviewerAbove(String),
 
-    /// Stored state contradicts an invariant, such as a senpai cycle or a
+    /// Stored state contradicts an invariant, such as a supervisor cycle or a
     /// character with no sheet. A fault to report, never a refusal the caller
     /// can repair by changing its request.
     #[error("{0}")]
@@ -893,7 +893,7 @@ fn row_to_context_row(row: &rusqlite::Row<'_>) -> SqliteResult<ContextRow> {
         paused_at: row.get(15)?,
         origin_host: row.get(16)?,
         performer: read_opt_principal_id(row, 17)?,
-        senpai_ctx: read_opt_context_id(row, 18)?,
+        supervisor_ctx: read_opt_context_id(row, 18)?,
         persona: row.get(19)?,
         board_id: read_opt_board_id(row, 20)?,
     })

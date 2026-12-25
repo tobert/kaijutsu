@@ -3381,7 +3381,7 @@ async fn a_judged_seat_records_each_gated_call_and_its_outcome_in_one_shadow() {
         let judge = db.get_character_by_name(super::shadow::JUDGE).unwrap().unwrap();
         let copy = db.context_character(shadow.context_id).unwrap().expect("the shadow has a context character");
         assert_eq!(copy.principal_id, judge.principal_id, "the judge character performs the shadow");
-        assert_eq!(copy.senpai_ctx, rig.ctx.inv.context_id, "a shadow answers to its seat");
+        assert_eq!(copy.supervisor_ctx, rig.ctx.inv.context_id, "a shadow answers to its seat");
         assert_eq!(
             db.list_context_slots(shadow.context_id).unwrap().into_iter().map(|s| (s.role, s.model)).collect::<Vec<_>>(),
             [("distill".to_string(), "judge-model".to_string()), ("model".to_string(), "judge-model".to_string())],
@@ -3547,7 +3547,7 @@ async fn a_shadow_whose_label_is_taken_takes_the_next_free_one() {
 
 /// `kj context archive` of a judged seat archives its judge shadow in the
 /// same transaction, and leaves an ordinary fork of the seat live, though
-/// the fork's parent is its senpai too.
+/// the fork's parent is its supervisor too.
 ///
 /// Falsified by archiving the seat alone, or by archiving every child.
 #[tokio::test]
@@ -4132,20 +4132,20 @@ async fn a_chat_guardian_does_not_retry_a_content_filter() {
 }
 
 #[tokio::test]
-async fn the_guardian_reads_the_opening_prompt_and_senpai_instruction_before_the_tail() {
+async fn the_guardian_reads_the_opening_prompt_and_supervisor_instruction_before_the_tail() {
     use kaijutsu_types::{BlockKind, ContentType, Role, Status};
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
     let kernel = rig.d.kernel();
     let context = rig.ctx.inv.context_id.unwrap();
-    let senpai = rig.ctx.inv.reviewer_id.expect("the seat has a senpai reviewer");
+    let supervisor = rig.ctx.inv.reviewer_id.expect("the seat has a senpai reviewer");
     let requester = character(kernel, "brief-writer", false);
     let append = |role, text: &str, author| kernel.blocks().insert_block_as(
         context, None, kernel.blocks().last_block_id(context).as_ref(), role,
         BlockKind::Text, text, Status::Done, ContentType::Plain, Some(author),
     ).unwrap();
-    append(Role::User, "A superseded instruction", senpai);
+    append(Role::User, "A superseded instruction", supervisor);
     let opening = append(Role::User, "Opening brief: read the generated report", requester);
-    append(Role::User, "Senpai instruction: leave the source alone", senpai);
+    append(Role::User, "Senpai instruction: leave the source alone", supervisor);
     for _ in 0..20 {
         append(Role::Model, &"filler ".repeat(300), rig.ctx.inv.actor_id);
     }

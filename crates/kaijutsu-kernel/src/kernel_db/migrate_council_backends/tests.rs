@@ -72,13 +72,13 @@ fn old() -> Old {
     };
     let judge = character("judge", mk);
     let coder = character("coder", deepseek);
-    let context = |label: &str, parent: Option<ContextId>, senpai: Option<ContextId>, performer: PrincipalId| {
+    let context = |label: &str, parent: Option<ContextId>, supervisor: Option<ContextId>, performer: PrincipalId| {
         let mut row = make_context_row(Some(label));
         row.forked_from = parent;
         insert_context_with_doc(&db, &row, ws);
         db.conn.execute(
             "UPDATE contexts SET performer = ?1, senpai_ctx = ?2 WHERE context_id = ?3",
-            params![blob_param(performer.as_bytes()), senpai.map(|s| s.as_bytes().to_vec()), blob_param(row.context_id.as_bytes())],
+            params![blob_param(performer.as_bytes()), supervisor.map(|s| s.as_bytes().to_vec()), blob_param(row.context_id.as_bytes())],
         ).unwrap();
         row.context_id
     };

@@ -1020,10 +1020,10 @@ impl KjDispatcher {
         })
     }
 
-    /// Whether `argv` is a senpai-verb shape of an enrolled agent key's own-seat
+    /// Whether `argv` is a supervisor-verb shape of an enrolled agent key's own-seat
     /// bootstrap: `session attach`, `session list`, `session show`, or
     /// `character show` of its own character, as [`effect::seat_bootstrap`]
-    /// reads them. Asked only of a house or senpai verb.
+    /// reads them. Asked only of a house or supervisor verb.
     fn is_enrolled_seat_bootstrap(&self, argv: &[String], caller: &KjCaller) -> bool {
         self.enrolled_bootstrap(caller).is_some_and(|bootstrap| matches!(
             effect::seat_bootstrap(argv, &bootstrap.agent_name),
@@ -1915,12 +1915,12 @@ pub(crate) mod test_helpers {
         caller
     }
 
-    /// Make `performer` perform `context`, keeping a senpai it was given since it
+    /// Make `performer` perform `context`, keeping a supervisor it was given since it
     /// was registered: the fixture writes the performance under the registered intent.
     fn perform(dispatcher: &KjDispatcher, context: ContextId, performer: PrincipalId) {
         let db = dispatcher.kernel_db().lock();
-        if let Some(senpai) = db.get_context(context).unwrap().and_then(|row| row.senpai_ctx) {
-            db.note_senpai_intent(context, Some(senpai)).unwrap();
+        if let Some(supervisor) = db.get_context(context).unwrap().and_then(|row| row.supervisor_ctx) {
+            db.note_supervisor_intent(context, Some(supervisor)).unwrap();
         }
         db.update_performer(context, Some(performer)).unwrap();
     }
@@ -1981,7 +1981,7 @@ pub(crate) mod test_helpers {
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         db.update_performer(context, Some(caller.inv.actor_id)).unwrap();
-        // Contexts registered under `context` are its kohai, each run by a
+        // Contexts registered under `context` are its actor, each run by a
         // stand-in character.
         let children: Vec<ContextId> = db.list_all_contexts().unwrap().into_iter()
             .filter(|row| row.forked_from == Some(context) && row.context_id != context)
@@ -2053,13 +2053,13 @@ pub(crate) mod test_helpers {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 // A context registered under a parent answers to it, as a create or a fork would.
             };
             db.insert_context(&row).unwrap();
             // A context registered under a parent answers to it once both
             // have instances, as a create or a fork would.
-            db.note_senpai_intent(id, forked_from).unwrap();
+            db.note_supervisor_intent(id, forked_from).unwrap();
 
             // Grant test contexts a fully-capable loadout by default so the kj
             // capability gates don't trip verb-*mechanics* tests. Capability
@@ -2997,7 +2997,7 @@ mod house_verb_tests {
     }
 
     #[tokio::test]
-    async fn senpai_seat_runs_senpai_verbs_and_is_refused_house_verbs() {
+    async fn supervisor_seat_runs_supervisor_verbs_and_is_refused_house_verbs() {
         let d = test_dispatcher().await;
         let mut binding = worker_binding();
         binding.grant(Capability::Supervise);

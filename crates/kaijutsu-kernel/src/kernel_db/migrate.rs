@@ -211,7 +211,7 @@ impl KernelDb {
         if pre_context_character {
             Self::ensure_legacy_cast_tables(conn)?;
             Self::ensure_pre_context_character_columns(conn)?;
-            Self::migrate_senpai_edges(conn)?;
+            Self::migrate_supervisor_edges(conn)?;
             Self::drop_old_routing(conn)?;
         }
         Self::drop_structural_edges(conn)?;

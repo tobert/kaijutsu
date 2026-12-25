@@ -343,7 +343,7 @@ fn fk_violation_is_validation_error() {
         demoted_at: None,
         paused_at: None,
         origin_host: None,
-        performer: None, senpai_ctx: None, persona: None, board_id: None,
+        performer: None, supervisor_ctx: None, persona: None, board_id: None,
     };
     let err = db.insert_context(&row).unwrap_err();
     assert!(
@@ -356,7 +356,7 @@ fn fk_violation_is_validation_error() {
 
 // ── 22c. the `root` flag ────────────────────────────────────────────
 
-// ── 22e. the senpai migration ───────────────────────────────────────
+// ── 22e. the supervisor migration ───────────────────────────────────────
 
 /// `open_read_only` reads an existing `kernel.db` without running
 /// `SCHEMA` or migrations — the lockout-recovery path

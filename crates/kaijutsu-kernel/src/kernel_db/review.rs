@@ -1,15 +1,15 @@
-//! Senpai chain, review routing, and authority.
+//! Supervisor chain, review routing, and authority.
 
 use super::*;
 
 /// Where a review route starts (`docs/senpai-kohai.md`, "Routing").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewFrom {
-    /// An ask raised in this existing context: routing starts at its senpai.
+    /// An ask raised in this existing context: routing starts at its supervisor.
     Context(ContextId),
-    /// A context not yet written whose senpai will be this context (a create
-    /// before the insert): routing starts at that senpai.
-    Senpai(ContextId),
+    /// A context not yet written whose supervisor will be this context (a create
+    /// before the insert): routing starts at that supervisor.
+    Supervisor(ContextId),
 }
 
 /// An act the one authority rule governs (`docs/senpai-kohai.md`, "Authority").
@@ -48,8 +48,8 @@ impl GovernedAct {
 /// Which half of the authority rule matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authority {
-    /// The actor holds the context's senpai.
-    SenpaiHolder,
+    /// The actor holds the context's supervisor.
+    SupervisorHolder,
     /// The actor is the context's lineage root.
     LineageRoot,
     /// The actor performs the context and archives it.
@@ -64,10 +64,10 @@ pub struct ReviewQuery {
     pub actor: PrincipalId,
     /// Climb past the context held by this reviewer before landing: an
     /// escalation, or the reviewer-context chain, asks for the holder above
-    /// the one it already has. The reviewer must hold a senpai on the chain.
+    /// the one it already has. The reviewer must hold a supervisor on the chain.
     pub past: Option<PrincipalId>,
     /// Whether a live root `actor` confirms its own statement when the climb
-    /// reaches a context with no senpai. Routing an ask does; an escalation
+    /// reaches a context with no supervisor. Routing an ask does; an escalation
     /// or a chain walk instead refuses there, naming the context.
     pub confirm_at_top: bool,
 }
@@ -78,12 +78,12 @@ impl ReviewQuery {
         Self { from: ReviewFrom::Context(context), actor, past: None, confirm_at_top: true }
     }
 
-    /// The reviewer of an ask `actor` would raise in a context whose senpai is `senpai`.
-    pub fn under(senpai: ContextId, actor: PrincipalId) -> Self {
-        Self { from: ReviewFrom::Senpai(senpai), actor, past: None, confirm_at_top: true }
+    /// The reviewer of an ask `actor` would raise in a context whose supervisor is `senpai`.
+    pub fn under(supervisor: ContextId, actor: PrincipalId) -> Self {
+        Self { from: ReviewFrom::Supervisor(supervisor), actor, past: None, confirm_at_top: true }
     }
 
-    /// The holder above `reviewer` on the senpai chain: climb past the
+    /// The holder above `reviewer` on the supervisor chain: climb past the
     /// context `reviewer` holds, and refuse rather than self-confirm at the top.
     pub fn above(mut self, reviewer: PrincipalId) -> Self {
         self.past = Some(reviewer);
@@ -107,7 +107,7 @@ pub enum EffectiveReviewer {
     /// (`docs/approval-identity.md`).
     SelfConfirmation(PrincipalId),
     /// A non-root actor acts in a root context the live root holds, and that
-    /// root reviews it. The context has no senpai: the holder is the root
+    /// root reviews it. The context has no supervisor: the holder is the root
     /// itself.
     TopHolder(PrincipalId),
 }
@@ -138,9 +138,9 @@ impl KernelDb {
         }
     }
 
-    /// The senpai context of `context`, or `None` for a root console (or a
+    /// The supervisor context of `context`, or `None` for a root console (or a
     /// context with no row).
-    pub fn senpai_of(&self, context: ContextId) -> KernelDbResult<Option<ContextId>> {
+    pub fn supervisor_of(&self, context: ContextId) -> KernelDbResult<Option<ContextId>> {
         Ok(self
             .conn
             .query_row(
@@ -152,69 +152,69 @@ impl KernelDb {
             .flatten())
     }
 
-    /// The nearest performer on the senpai chain strictly above `context`,
-    /// climbing past senpais with no performer: the context that holds it and
-    /// the performer. `None` when the chain ends without one. A senpai cycle is
+    /// The nearest performer on the supervisor chain strictly above `context`,
+    /// climbing past supervisors with no performer: the context that holds it and
+    /// the performer. `None` when the chain ends without one. A supervisor cycle is
     /// corruption and refuses.
-    pub fn senpai_holder(&self, context: ContextId) -> KernelDbResult<Option<(ContextId, PrincipalId)>> {
+    pub fn supervisor_holder(&self, context: ContextId) -> KernelDbResult<Option<(ContextId, PrincipalId)>> {
         let mut visited = HashSet::from([context]);
-        let mut at = self.senpai_of(context)?;
-        while let Some(senpai) = at {
-            if !visited.insert(senpai) {
+        let mut at = self.supervisor_of(context)?;
+        while let Some(supervisor) = at {
+            if !visited.insert(supervisor) {
                 return Err(KernelDbError::Corrupt(format!(
                     "context {} is its own supervisor ancestor; the supervisor chain has a cycle",
-                    self.context_name(senpai)
+                    self.context_name(supervisor)
                 )));
             }
             let row = self
-                .get_context(senpai)?
-                .ok_or_else(|| KernelDbError::NotFound(format!("supervisor context {}", senpai.short())))?;
+                .get_context(supervisor)?
+                .ok_or_else(|| KernelDbError::NotFound(format!("supervisor context {}", supervisor.short())))?;
             if let Some(performer) = row.performer {
-                return Ok(Some((senpai, performer)));
+                return Ok(Some((supervisor, performer)));
             }
-            at = row.senpai_ctx;
+            at = row.supervisor_ctx;
         }
         Ok(None)
     }
 
-    /// The live kohai of `context`: the contexts whose senpai it is, oldest
-    /// first. A context with no kohai (or no context character) lists none.
-    pub fn list_kohai(&self, context: ContextId) -> KernelDbResult<Vec<ContextRow>> {
-        let mut kohai = Vec::new();
-        for id in self.kohai_of(context)? {
-            kohai.push(self.get_context(id)?.ok_or_else(|| {
+    /// The live actor of `context`: the contexts whose supervisor it is, oldest
+    /// first. A context with no actor (or no context character) lists none.
+    pub fn list_actors(&self, context: ContextId) -> KernelDbResult<Vec<ContextRow>> {
+        let mut actor = Vec::new();
+        for id in self.actors_of(context)? {
+            actor.push(self.get_context(id)?.ok_or_else(|| {
                 KernelDbError::NotFound(format!("kohai {} of context {}", id.short(), context.short()))
             })?);
         }
-        Ok(kohai)
+        Ok(actor)
     }
 
     /// Route a review: the one resolver behind every reviewer decision
     /// (`docs/senpai-kohai.md`, "Routing").
     ///
     /// Let K be the ask's context. The reviewer is the performer of K's
-    /// senpai context when it is live and is neither the actor nor the
+    /// supervisor context when it is live and is neither the actor nor the
     /// reviewer `past`; a character that is, is climbed past to its own
-    /// senpai, and so is a senpai with no performer. A retired character
+    /// supervisor, and so is a supervisor with no performer. A retired character
     /// refuses by name: the climb never substitutes another. At a context with
-    /// no senpai (a root console) the live root character that performs it
+    /// no supervisor (a root console) the live root character that performs it
     /// confirms its own statement when `confirm_at_top`; otherwise the climb
     /// refuses, naming the actor and the context.
     ///
-    /// A missing context, a senpai with no row and a senpai cycle are
+    /// A missing context, a supervisor with no row and a supervisor cycle are
     /// corruption and are errors, never an exhausted climb.
     pub fn route_review(&self, query: ReviewQuery) -> KernelDbResult<EffectiveReviewer> {
         let ReviewQuery { from, actor, past, confirm_at_top } = query;
         let mut passed = past.is_none();
-        let (origin, mut below, mut senpai): (Option<ContextId>, Option<ContextRow>, Option<ContextId>) = match from {
+        let (origin, mut below, mut supervisor): (Option<ContextId>, Option<ContextRow>, Option<ContextId>) = match from {
             ReviewFrom::Context(context) => {
                 let row = self.get_context(context)?.ok_or_else(|| {
                     KernelDbError::NotFound(format!("context {} has no row to resolve a reviewer from", context.short()))
                 })?;
-                let senpai = row.senpai_ctx;
-                (Some(context), Some(row), senpai)
+                let supervisor = row.supervisor_ctx;
+                (Some(context), Some(row), supervisor)
             }
-            ReviewFrom::Senpai(context) => (None, None, Some(context)),
+            ReviewFrom::Supervisor(context) => (None, None, Some(context)),
         };
         // The performer of the context the ask is raised in never reviews it,
         // whoever the actor is: a fork's performer is its source's holder.
@@ -224,7 +224,7 @@ impl KernelDb {
             visited.insert(row.context_id);
         }
         loop {
-            let Some(senpai_id) = senpai else {
+            let Some(supervisor_id) = supervisor else {
                 let at = below.as_ref().expect("a climb with no senpai started at a context");
                 if !passed {
                     let who = past.map_or_else(String::new, |p| self.name_for(p));
@@ -235,39 +235,39 @@ impl KernelDb {
                 }
                 return self.at_top(at, origin, actor, confirm_at_top);
             };
-            if !visited.insert(senpai_id) {
+            if !visited.insert(supervisor_id) {
                 return Err(KernelDbError::Corrupt(format!(
                     "context {} is its own supervisor ancestor; the supervisor chain has a cycle",
-                    self.context_name(senpai_id)
+                    self.context_name(supervisor_id)
                 )));
             }
-            let above = self.get_context(senpai_id)?.ok_or_else(|| {
-                KernelDbError::NotFound(format!("supervisor context {} has no row, so the climb cannot continue", senpai_id.short()))
+            let above = self.get_context(supervisor_id)?.ok_or_else(|| {
+                KernelDbError::NotFound(format!("supervisor context {} has no row, so the climb cannot continue", supervisor_id.short()))
             })?;
             #[cfg(feature = "actor-delivery")]
-            if above.is_archived() && let Some(id) = self.dormant_supervisor(senpai_id)? {
+            if above.is_archived() && let Some(id) = self.dormant_supervisor(supervisor_id)? {
                 // The actor still supervises the child but cannot receive a
                 // review. Its own supervisor may have rotated during sleep.
                 passed |= above.performer == past;
-                senpai = Some(self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?);
+                supervisor = Some(self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?);
                 below = Some(above);
                 continue;
             }
             let under = below.as_ref().map_or_else(|| "the new context".to_string(), |b| self.context_name(b.context_id));
             let Some(holder) = above.performer else {
-                senpai = above.senpai_ctx;
+                supervisor = above.supervisor_ctx;
                 below = Some(above);
                 continue;
             };
             if !passed {
                 // Still climbing to the context the current reviewer holds.
                 passed = Some(holder) == past;
-                senpai = above.senpai_ctx;
+                supervisor = above.supervisor_ctx;
                 below = Some(above);
                 continue;
             }
             if holder == actor || Some(holder) == past || Some(holder) == performer {
-                senpai = above.senpai_ctx;
+                supervisor = above.supervisor_ctx;
                 below = Some(above);
                 continue;
             }
@@ -286,7 +286,7 @@ impl KernelDb {
         }
     }
 
-    /// The climb reached `at`, a context with no senpai. `origin` is the
+    /// The climb reached `at`, a context with no supervisor. `origin` is the
     /// context the ask was raised in, when there is one.
     pub(super) fn at_top(&self, at: &ContextRow, origin: Option<ContextId>, actor: PrincipalId, confirm_at_top: bool) -> KernelDbResult<EffectiveReviewer> {
         let name = origin.map_or_else(|| self.context_name(at.context_id), |context| self.context_name(context));
@@ -324,7 +324,7 @@ impl KernelDb {
         ))
     }
 
-    /// The root character at the top of `context_id`'s senpai chain: the
+    /// The root character at the top of `context_id`'s supervisor chain: the
     /// performer of the context the chain ends at. The inner `Err` says why
     /// the lineage has no live root; the outer `Err` is a fault.
     pub(super) fn lineage_root_of_context(&self, context_id: ContextId) -> KernelDbResult<Result<PrincipalId, String>> {
@@ -355,7 +355,7 @@ impl KernelDb {
         self.lineage_root_of_context(context_id)
     }
 
-    /// The root character at the top of `context_id`'s senpai chain. It
+    /// The root character at the top of `context_id`'s supervisor chain. It
     /// holds routing authority over every context in that lineage
     /// (`docs/approval-identity.md`). A top held by a non-root or a retired
     /// root, a top with no performer, and a broken chain all refuse.
@@ -370,7 +370,7 @@ impl KernelDb {
     /// root: the top is not a root console, is not a root, is retired, or has
     /// no sheet, and when `context_id` itself has no row
     /// (`approvals.context_id` has no foreign key, so an ask may outlive its
-    /// context). A fault (a missing ancestor, a senpai cycle, a database
+    /// context). A fault (a missing ancestor, a supervisor cycle, a database
     /// error) is an `Err`, never `None`.
     pub fn live_lineage_root(&self, context_id: ContextId) -> KernelDbResult<Option<PrincipalId>> {
         if self.get_context(context_id)?.is_none() {
@@ -380,7 +380,7 @@ impl KernelDb {
     }
 
     /// The root console a new performer-less context answers to when no
-    /// senpai was named (`docs/senpai-kohai.md`, "Authority"): the console at the top of `origin`'s senpai chain, when
+    /// supervisor was named (`docs/senpai-kohai.md`, "Authority"): the console at the top of `origin`'s supervisor chain, when
     /// `origin` is the context the creating act ran in and that console is a
     /// live root's; else the console of the only live root. A kernel with no
     /// live root console, or several and no usable `origin`, refuses.
@@ -417,9 +417,9 @@ impl KernelDb {
 
     /// Whether `actor` may archive `target` from the live context it plays
     /// without the Operator capability or a separate shell approval. This
-    /// follows the direct senpai edge, not fork provenance. Existing archive
+    /// follows the direct supervisor edge, not fork provenance. Existing archive
     /// refusals still apply.
-    pub(crate) fn may_archive_direct_kohai(
+    pub(crate) fn may_archive_direct_actor(
         &self,
         target: ContextId,
         seat: Option<ContextId>,
@@ -430,14 +430,14 @@ impl KernelDb {
         if row.is_archived() {
             return Ok(false);
         }
-        let Some(senpai) = self.get_context(seat)? else { return Ok(false) };
-        if senpai.is_archived() || senpai.performer != Some(actor) {
+        let Some(supervisor) = self.get_context(seat)? else { return Ok(false) };
+        if supervisor.is_archived() || supervisor.performer != Some(actor) {
             return Ok(false);
         }
-        let direct_or_rotated_senpai = match row.senpai_ctx {
+        let direct_or_rotated_supervisor = match row.supervisor_ctx {
             Some(s) if s == seat => true,
-            // The commit of a rotation moves live kohai to the successor. A
-            // kohai archived then and promoted later still names the archived
+            // The commit of a rotation moves live actor to the successor. A
+            // actor archived then and promoted later still names the archived
             // predecessor; the seat whose `ROTATED_FROM` names that
             // predecessor supervises it. No other archived context of the
             // same character does.
@@ -452,18 +452,18 @@ impl KernelDb {
             }
             None => false,
         };
-        if !direct_or_rotated_senpai {
+        if !direct_or_rotated_supervisor {
             return Ok(false);
         }
         Ok(self.shadow_kind(&row)?.is_none() && !self.is_console(target)?)
     }
 
     /// The one authority rule (`docs/senpai-kohai.md`, "Authority"): the
-    /// performer of `target`'s senpai (climbing past senpais with no
+    /// performer of `target`'s supervisor (climbing past supervisors with no
     /// performer), or the lineage root, may perform `act` on it. The context's
     /// own performer may also archive it. The inner `Err` is the refusal,
-    /// naming the rule, the senpai's character and the root; the outer `Err` is
-    /// a fault (a missing row, a senpai cycle). The context's own performer is
+    /// naming the rule, the supervisor's character and the root; the outer `Err` is
+    /// a fault (a missing row, a supervisor cycle). The context's own performer is
     /// refused for every other act; `kj context rotate` admits it before this
     /// check.
     pub fn context_authority(
@@ -475,9 +475,9 @@ impl KernelDb {
         let row = self.get_context(target)?.ok_or_else(|| KernelDbError::NotFound(format!(
             "context {} has no row to check authority over", target.short()
         )))?;
-        let holder = self.senpai_holder(target)?.map(|(_, performer)| performer);
+        let holder = self.supervisor_holder(target)?.map(|(_, performer)| performer);
         if holder == Some(actor) {
-            return Ok(Ok(Authority::SenpaiHolder));
+            return Ok(Ok(Authority::SupervisorHolder));
         }
         if act == GovernedAct::Archive && row.performer == Some(actor) {
             return Ok(Ok(Authority::OwnPerformer));
@@ -505,18 +505,18 @@ impl KernelDb {
     /// `senpai` (or the nearest performer above it), or is `senpai`'s lineage
     /// root (`docs/senpai-kohai.md`, "Creating, forking, rotating"). The inner
     /// `Err` is the refusal.
-    pub fn may_place_under(&self, senpai: ContextId, actor: PrincipalId) -> KernelDbResult<Result<Authority, String>> {
-        let row = self.get_context(senpai)?.ok_or_else(|| KernelDbError::NotFound(format!(
-            "supervisor context {}", senpai.short()
+    pub fn may_place_under(&self, supervisor: ContextId, actor: PrincipalId) -> KernelDbResult<Result<Authority, String>> {
+        let row = self.get_context(supervisor)?.ok_or_else(|| KernelDbError::NotFound(format!(
+            "supervisor context {}", supervisor.short()
         )))?;
         let holder = match row.performer {
             Some(performer) => Some(performer),
-            None => self.senpai_holder(senpai)?.map(|(_, performer)| performer),
+            None => self.supervisor_holder(supervisor)?.map(|(_, performer)| performer),
         };
         if holder == Some(actor) {
-            return Ok(Ok(Authority::SenpaiHolder));
+            return Ok(Ok(Authority::SupervisorHolder));
         }
-        let root = self.lineage_root_of_context(senpai)?;
+        let root = self.lineage_root_of_context(supervisor)?;
         if root.as_ref() == Ok(&actor) {
             return Ok(Ok(Authority::LineageRoot));
         }
@@ -527,7 +527,7 @@ impl KernelDb {
         };
         Ok(Err(format!(
             "only the holder of {} ({holder_name}) or its lineage root ({root_name}) may place a context under it",
-            self.context_name(senpai)
+            self.context_name(supervisor)
         )))
     }
 }

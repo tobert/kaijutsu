@@ -185,8 +185,8 @@ impl KjDispatcher {
     }
 
     /// A context's performer and its rc lifecycle load into it; a
-    /// lifecycle also loads into its kohai; any other caller needs the
-    /// target's senpai holder or lineage root, the authority that moves,
+    /// lifecycle also loads into its actor; any other caller needs the
+    /// target's supervisor holder or lineage root, the authority that moves,
     /// rotates, and archives it. An archived context takes no loads.
     fn authorize_tool_load(&self, target: ContextId, caller: &KjCaller) -> Result<(), String> {
         use crate::kernel_db::GovernedAct;
@@ -488,42 +488,42 @@ mod tests {
         assert!(r.message().starts_with(&format!("context {}: 10 bound, 1 loaded", ctx.short())), "{}", r.message());
     }
 
-    /// A senpai's performer loads into its kohai, within the kohai's binding.
+    /// A supervisor's performer loads into its actor, within the actor's binding.
     #[tokio::test]
-    async fn a_senpai_loads_into_its_kohai_and_no_further() {
+    async fn a_supervisor_loads_into_its_actor_and_no_further() {
         let d = dispatcher().await;
-        let senpai = bound_context(&d, "senpai", &file_and_shell()).await;
-        let kohai = bound_context(&d, "kohai", &[Capability::Facade("shell".into())]).await;
+        let supervisor = bound_context(&d, "senpai", &file_and_shell()).await;
+        let actor = bound_context(&d, "kohai", &[Capability::Facade("shell".into())]).await;
         let stranger = bound_context(&d, "stranger", &file_and_shell()).await;
-        let senpai_caller = performer(&d, senpai);
-        let kohai_caller = performer(&d, kohai);
+        let supervisor_caller = performer(&d, supervisor);
+        let actor_caller = performer(&d, actor);
         {
             let db = d.kernel_db().lock();
-            db.update_performer(senpai, Some(senpai_caller.inv.actor_id)).unwrap();
-            db.set_context_senpai(kohai, Some(senpai)).unwrap();
+            db.update_performer(supervisor, Some(supervisor_caller.inv.actor_id)).unwrap();
+            db.set_context_supervisor(actor, Some(supervisor)).unwrap();
         }
 
-        let r = d.dispatch(&argv(&["tool", "load", "-c", "kohai", "shell"]), &senpai_caller).await;
+        let r = d.dispatch(&argv(&["tool", "load", "-c", "kohai", "shell"]), &supervisor_caller).await;
         assert!(r.is_ok(), "{}", r.message());
-        assert!(loaded(&d, kohai).contains(&(InstanceId::new("builtin.shell"), "shell".to_string())));
-        let load = d.block_store().block_snapshots(kohai).unwrap().into_iter()
+        assert!(loaded(&d, actor).contains(&(InstanceId::new("builtin.shell"), "shell".to_string())));
+        let load = d.block_store().block_snapshots(actor).unwrap().into_iter()
             .find(crate::mcp::loaded::is_tool_load).unwrap();
-        assert_eq!(load.id.principal_id, senpai_caller.inv.principal_id);
+        assert_eq!(load.id.principal_id, supervisor_caller.inv.principal_id);
 
-        // The senpai holds builtin.file; the kohai does not.
-        let before = block_count(&d, kohai);
-        let r = d.dispatch(&argv(&["tool", "load", "-c", "kohai", "read"]), &senpai_caller).await;
+        // The supervisor holds builtin.file; the actor does not.
+        let before = block_count(&d, actor);
+        let r = d.dispatch(&argv(&["tool", "load", "-c", "kohai", "read"]), &supervisor_caller).await;
         assert!(!r.is_ok() && r.message().contains("not bound"), "{}", r.message());
-        assert_eq!(block_count(&d, kohai), before);
+        assert_eq!(block_count(&d, actor), before);
 
         let before = block_count(&d, stranger);
-        let r = d.dispatch(&argv(&["tool", "load", "-c", "stranger", "shell"]), &senpai_caller).await;
+        let r = d.dispatch(&argv(&["tool", "load", "-c", "stranger", "shell"]), &supervisor_caller).await;
         assert!(!r.is_ok(), "an unrelated context is refused");
         assert!(r.message().contains("may load tools into it"), "{}", r.message());
         assert_eq!(block_count(&d, stranger), before);
 
-        // A kohai cannot load into its senpai either.
-        let r = d.dispatch(&argv(&["tool", "load", "-c", "senpai", "shell"]), &kohai_caller).await;
+        // A actor cannot load into its supervisor either.
+        let r = d.dispatch(&argv(&["tool", "load", "-c", "senpai", "shell"]), &actor_caller).await;
         assert!(!r.is_ok(), "{}", r.message());
     }
 
@@ -541,7 +541,7 @@ mod tests {
     }
 
     /// A caller joined to a context it does not perform (`kj context switch`)
-    /// is not that context's own load: it needs the senpai rule.
+    /// is not that context's own load: it needs the supervisor rule.
     #[tokio::test]
     async fn joining_a_context_does_not_make_its_loads_your_own() {
         let d = dispatcher().await;

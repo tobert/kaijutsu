@@ -32,7 +32,7 @@ fn worker_binding() -> ContextToolBinding {
     b
 }
 
-fn senpai_binding() -> ContextToolBinding {
+fn supervisor_binding() -> ContextToolBinding {
     let mut b = worker_binding();
     b.grant(Capability::Supervise);
     b
@@ -75,7 +75,7 @@ fn register_bound_context(
     d: &KjDispatcher,
     label: &str,
     performer: PrincipalId,
-    senpai_ctx: Option<ContextId>,
+    supervisor_ctx: Option<ContextId>,
     binding: &ContextToolBinding,
 ) -> ContextId {
     let ctx = ContextId::new();
@@ -101,7 +101,7 @@ fn register_bound_context(
             paused_at: None,
             origin_host: None,
             performer: Some(performer),
-            senpai_ctx,
+            supervisor_ctx,
             persona: None,
             board_id: None,
         };
@@ -346,7 +346,7 @@ async fn create_list_post_reply_read_and_backref() {
 }
 
 #[tokio::test]
-async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
+async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate() {
     let d = test_dispatcher().await;
     let (_root_id, root_console) = seed_root(&d);
     let banto_id = create_character(&d, "banto", false).await;
@@ -354,12 +354,12 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     let terra_b_id = create_character(&d, "terra-b", false).await;
 
     let banto_ctx = register_bound_context(&d, "banto", banto_id, Some(root_console), &worker_binding());
-    let kohai_a_ctx = register_bound_context(&d, "kohai-a", terra_a_id, Some(banto_ctx), &worker_binding());
-    let kohai_b_ctx = register_bound_context(&d, "kohai-b", terra_b_id, Some(banto_ctx), &worker_binding());
+    let actor_a_ctx = register_bound_context(&d, "kohai-a", terra_a_id, Some(banto_ctx), &worker_binding());
+    let actor_b_ctx = register_bound_context(&d, "kohai-b", terra_b_id, Some(banto_ctx), &worker_binding());
 
     let banto = caller_as(banto_id, Some(banto_ctx));
-    let kohai_a = caller_as(terra_a_id, Some(kohai_a_ctx));
-    let kohai_b = caller_as(terra_b_id, Some(kohai_b_ctx));
+    let actor_a = caller_as(terra_a_id, Some(actor_a_ctx));
+    let actor_b = caller_as(terra_b_id, Some(actor_b_ctx));
 
     // Reading `.` or `.senpai` before any write returns clean empty result and creates no board.
     let empty_dot = d.dispatch(&[s("board"), s("topics"), s(".")], &banto).await;
@@ -367,11 +367,11 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     assert!(empty_dot.message().contains("no topics"), "{}", empty_dot.message());
     assert_eq!(d.kernel_db().lock().get_context(banto_ctx).unwrap().unwrap().board_id, None);
 
-    let empty_senpai = d.dispatch(&[s("board"), s("topics"), s(".supervisor")], &kohai_a).await;
-    assert!(empty_senpai.is_ok(), "{}", empty_senpai.message());
+    let empty_supervisor = d.dispatch(&[s("board"), s("topics"), s(".supervisor")], &actor_a).await;
+    assert!(empty_supervisor.is_ok(), "{}", empty_supervisor.message());
     assert_eq!(d.kernel_db().lock().get_context(banto_ctx).unwrap().unwrap().board_id, None);
 
-    // Kohai A writes to `.senpai` -> lazily creates banto's working board.
+    // Actor A writes to `.senpai` -> lazily creates banto's working board.
     let post_a = d
         .dispatch(
             &[
@@ -382,7 +382,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
                 s("CI Failures"),
                 s("flaky test in block_store"),
             ],
-            &kohai_a,
+            &actor_a,
         )
         .await;
     assert!(post_a.is_ok(), "kohai_a post failed: {}", post_a.message());
@@ -395,11 +395,11 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
         .board_id
         .expect("banto context board must be lazily created");
 
-    // Kohai B replies via `.senpai/ci-failures` and banto reads via `./ci-failures`.
+    // Actor B replies via `.senpai/ci-failures` and banto reads via `./ci-failures`.
     let reply_b = d
         .dispatch(
             &[s("board"), s("reply"), s(".supervisor/ci-failures"), s("reproduced locally")],
-            &kohai_b,
+            &actor_b,
         )
         .await;
     assert!(reply_b.is_ok(), "kohai_b reply failed: {}", reply_b.message());
@@ -417,7 +417,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     }
     let banto_v2 = caller_as(banto_id, Some(banto_v2_ctx));
 
-    // Successor sees the same board via `.` and un-reparented kohai still reaches it via `.senpai`!
+    // Successor sees the same board via `.` and un-reparented actor still reaches it via `.senpai`!
     assert_eq!(
         d.kernel_db().lock().get_context(banto_v2_ctx).unwrap().unwrap().board_id,
         Some(board_id)
@@ -425,7 +425,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     let reply_after_rotate = d
         .dispatch(
             &[s("board"), s("reply"), s(".supervisor/ci-failures"), s("patch ready")],
-            &kohai_a,
+            &actor_a,
         )
         .await;
     assert!(
@@ -443,15 +443,15 @@ async fn moderation_hide_lock_resolve_reopen_pin_archive_and_authority() {
     let d = test_dispatcher().await;
     let (root_id, root_ctx) = seed_root(&d);
     let owner_id = create_character(&d, "librarian", false).await;
-    let senpai_id = create_character(&d, "senpai", false).await;
+    let supervisor_id = create_character(&d, "senpai", false).await;
     let outsider_id = create_character(&d, "stranger", false).await;
 
-    let senpai_ctx = register_bound_context(&d, "senpai-ctx", senpai_id, Some(root_ctx), &worker_binding());
-    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(senpai_ctx), &worker_binding());
+    let supervisor_ctx = register_bound_context(&d, "senpai-ctx", supervisor_id, Some(root_ctx), &worker_binding());
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(supervisor_ctx), &worker_binding());
     let outsider_ctx = register_bound_context(&d, "out-ctx", outsider_id, Some(root_ctx), &worker_binding());
 
     let owner = caller_as(owner_id, Some(owner_ctx));
-    let senpai = caller_as(senpai_id, Some(senpai_ctx));
+    let supervisor = caller_as(supervisor_id, Some(supervisor_ctx));
     let outsider = caller_as(outsider_id, Some(outsider_ctx));
     let root = caller_as(root_id, Some(root_ctx));
 
@@ -461,11 +461,11 @@ async fn moderation_hide_lock_resolve_reopen_pin_archive_and_authority() {
         .await;
     assert!(!denied_create.is_ok(), "outsider must not create board for another character");
 
-    // Senpai CAN create a board for librarian.
-    let senpai_create = d
-        .dispatch(&[s("board"), s("create"), s("notes"), s("--for"), s("librarian")], &senpai)
+    // Supervisor CAN create a board for librarian.
+    let supervisor_create = d
+        .dispatch(&[s("board"), s("create"), s("notes"), s("--for"), s("librarian")], &supervisor)
         .await;
-    assert!(senpai_create.is_ok(), "senpai create failed: {}", senpai_create.message());
+    assert!(supervisor_create.is_ok(), "senpai create failed: {}", supervisor_create.message());
 
     // Post + reply on open board.
     assert!(
@@ -563,7 +563,7 @@ async fn moderation_hide_lock_resolve_reopen_pin_archive_and_authority() {
     assert!(reopen_by_slug.is_ok(), "reopen archived topic by slug failed: {}", reopen_by_slug.message());
     assert!(d.dispatch(&[s("board"), s("archive"), s("librarian/notes/topic-one")], &owner).await.is_ok());
 
-    // Curated board: owner & senpai publish directly, outsider is held with an ask.
+    // Curated board: owner & supervisor publish directly, outsider is held with an ask.
     assert!(
         d.dispatch(&[s("board"), s("set"), s("librarian/notes"), s("--policy"), s("curated")], &owner)
             .await
@@ -582,14 +582,14 @@ async fn moderation_hide_lock_resolve_reopen_pin_archive_and_authority() {
     } else {
         panic!("expected structured data with held=true, got {outsider_curated:?}");
     }
-    let senpai_curated = d
+    let supervisor_curated = d
         .dispatch(
             &[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Senpai Ok"), s("body")],
-            &senpai,
+            &supervisor,
         )
         .await;
-    assert!(senpai_curated.is_ok(), "{}", senpai_curated.message());
-    if let KjResult::Ok { data: Some(ref v), .. } = senpai_curated {
+    assert!(supervisor_curated.is_ok(), "{}", supervisor_curated.message());
+    if let KjResult::Ok { data: Some(ref v), .. } = supervisor_curated {
         assert_eq!(v["held"], false);
     }
 
@@ -803,15 +803,15 @@ async fn curated_board_held_post_ledger_allow_and_deny_lifecycle() {
     let d = test_dispatcher().await;
     let (root_id, root_ctx) = seed_root(&d);
     let lib_id = create_character(&d, "librarian", false).await;
-    let senpai_id = create_character(&d, "senpai", false).await;
+    let supervisor_id = create_character(&d, "senpai", false).await;
     let writer_id = create_character(&d, "writer", false).await;
 
-    let senpai_ctx = register_bound_context(&d, "senpai-ctx", senpai_id, Some(root_ctx), &senpai_binding());
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(senpai_ctx), &senpai_binding());
+    let supervisor_ctx = register_bound_context(&d, "senpai-ctx", supervisor_id, Some(root_ctx), &supervisor_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(supervisor_ctx), &supervisor_binding());
     let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
 
     let lib = caller_as(lib_id, Some(lib_ctx));
-    let senpai = caller_as(senpai_id, Some(senpai_ctx));
+    let supervisor = caller_as(supervisor_id, Some(supervisor_ctx));
     let writer = caller_as(writer_id, Some(writer_ctx));
     let root = caller_as(root_id, Some(root_ctx));
 
@@ -824,8 +824,8 @@ async fn curated_board_held_post_ledger_allow_and_deny_lifecycle() {
         .is_ok()
     );
 
-    // Owner, senpai, and root publish directly without opening a ledger ask.
-    for (who, title) in [(&lib, "Owner Direct"), (&senpai, "Senpai Direct"), (&root, "Root Direct")] {
+    // Owner, supervisor, and root publish directly without opening a ledger ask.
+    for (who, title) in [(&lib, "Owner Direct"), (&supervisor, "Senpai Direct"), (&root, "Root Direct")] {
         let res = d
             .dispatch(
                 &[s("board"), s("post"), s("librarian/kb"), s("--title"), s(title), s("direct body")],
@@ -1029,7 +1029,7 @@ async fn promote_copies_visible_posts_sets_promoted_from_and_respects_curated_po
     let lib_id = create_character(&d, "librarian", false).await;
     let dev_id = create_character(&d, "dev", false).await;
 
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let dev_ctx = register_bound_context(&d, "dev-ctx", dev_id, Some(root_ctx), &worker_binding());
     let lib = caller_as(lib_id, Some(lib_ctx));
     let dev = caller_as(dev_id, Some(dev_ctx));
@@ -1191,7 +1191,7 @@ async fn promote_summarize_uses_caller_distill_slot() {
             paused_at: None,
             origin_host: None,
             performer: None,
-            senpai_ctx: Some(root_ctx),
+            supervisor_ctx: Some(root_ctx),
             persona: None,
             board_id: None,
         };
@@ -1302,7 +1302,7 @@ async fn gate_toml_overrides_curated_and_open_board_policies() {
     let trusted_id = create_character(&d, "trusted", false).await;
     let noisy_id = create_character(&d, "noisy", false).await;
 
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let trusted_ctx = register_bound_context(&d, "trusted-ctx", trusted_id, Some(root_ctx), &worker_binding());
     let noisy_ctx = register_bound_context(&d, "noisy-ctx", noisy_id, Some(root_ctx), &worker_binding());
 
@@ -1378,7 +1378,7 @@ async fn curated_board_held_posts_are_rate_limited() {
     let (_root_id, root_ctx) = seed_root(&d);
     let lib_id = create_character(&d, "librarian", false).await;
     let writer_id = create_character(&d, "writer", false).await;
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
     let lib = caller_as(lib_id, Some(lib_ctx));
     let writer = caller_as(writer_id, Some(writer_ctx));
@@ -1926,17 +1926,17 @@ async fn locked_board_refuses_every_write_verb_except_root_or_house() {
     let d = test_dispatcher().await;
     let (root_id, root_ctx) = seed_root(&d);
     let owner_id = create_character(&d, "librarian", false).await;
-    let senpai_id = create_character(&d, "senpai", false).await;
+    let supervisor_id = create_character(&d, "senpai", false).await;
     let creator_id = create_character(&d, "author", false).await;
     let unrelated_id = create_character(&d, "stranger", false).await;
 
-    let senpai_ctx = register_bound_context(&d, "senpai-ctx", senpai_id, Some(root_ctx), &worker_binding());
-    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(senpai_ctx), &worker_binding());
+    let supervisor_ctx = register_bound_context(&d, "senpai-ctx", supervisor_id, Some(root_ctx), &worker_binding());
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(supervisor_ctx), &worker_binding());
     let creator_ctx = register_bound_context(&d, "author-ctx", creator_id, Some(root_ctx), &worker_binding());
     let unrelated_ctx = register_bound_context(&d, "out-ctx", unrelated_id, Some(root_ctx), &worker_binding());
 
     let owner = caller_as(owner_id, Some(owner_ctx));
-    let senpai = caller_as(senpai_id, Some(senpai_ctx));
+    let supervisor = caller_as(supervisor_id, Some(supervisor_ctx));
     let creator = caller_as(creator_id, Some(creator_ctx));
     let unrelated = caller_as(unrelated_id, Some(unrelated_ctx));
     let root = caller_as(root_id, Some(root_ctx));
@@ -1972,7 +1972,7 @@ async fn locked_board_refuses_every_write_verb_except_root_or_house() {
         ("set", vec![s("set"), s("librarian/vault"), s("--policy"), s("open")]),
     ];
 
-    for (role, who) in [("owner", &owner), ("senpai", &senpai), ("creator", &creator), ("unrelated", &unrelated)] {
+    for (role, who) in [("owner", &owner), ("senpai", &supervisor), ("creator", &creator), ("unrelated", &unrelated)] {
         for (verb, args) in &verbs {
             let mut argv = vec![s("board")];
             argv.extend(args.iter().cloned());
@@ -2095,7 +2095,7 @@ async fn open_board_edit_meets_the_gate_hold_decision() {
     let (_root_id, root_ctx) = seed_root(&d);
     let lib_id = create_character(&d, "librarian", false).await;
     let noisy_id = create_character(&d, "noisy", false).await;
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let noisy_ctx = register_bound_context(&d, "noisy-ctx", noisy_id, Some(root_ctx), &worker_binding());
     let lib = caller_as(lib_id, Some(lib_ctx));
     let noisy = caller_as(noisy_id, Some(noisy_ctx));
@@ -2150,7 +2150,7 @@ async fn held_post_without_an_ask_cannot_be_published_by_unhide() {
     let (_root_id, root_ctx) = seed_root(&d);
     let lib_id = create_character(&d, "librarian", false).await;
     let writer_id = create_character(&d, "writer", false).await;
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
     let lib = caller_as(lib_id, Some(lib_ctx));
     let writer = caller_as(writer_id, Some(writer_ctx));
@@ -2436,7 +2436,7 @@ async fn post_count_is_the_visible_post_count_after_every_verb() {
     let (_root_id, root_ctx) = seed_root(&d);
     let lib_id = create_character(&d, "librarian", false).await;
     let writer_id = create_character(&d, "writer", false).await;
-    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &supervisor_binding());
     let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
     let lib = caller_as(lib_id, Some(lib_ctx));
     let writer = caller_as(writer_id, Some(writer_ctx));

@@ -820,7 +820,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guardian_binding_resolves_context_then_performer_then_senpai_live() {
+    async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {
         let d = test_dispatcher_rc().await;
         let amy = test_reviewer_principal();
         let root_ctx = register_context(&d, Some("amy"), None, amy);
@@ -848,41 +848,41 @@ mod tests {
             assert!(r.is_ok(), "{gname}: {}", r.message());
         }
 
-        // Create senpai and kohai characters + contexts.
+        // Create supervisor and actor characters + contexts.
         let r = d.dispatch(&argv(&["character", "create", "senpai", "--rc", "supervisor"]), &caller).await;
         assert!(r.is_ok(), "{}", r.message());
         let r = d.dispatch(&argv(&["character", "create", "kohai", "--rc", "actor"]), &caller).await;
         assert!(r.is_ok(), "{}", r.message());
 
-        let (senpai_id, kohai_id) = {
+        let (supervisor_id, actor_id) = {
             let db = d.kernel_db().lock();
             (
                 db.get_character_by_name("senpai").unwrap().unwrap().principal_id,
                 db.get_character_by_name("kohai").unwrap().unwrap().principal_id,
             )
         };
-        let senpai_ctx = register_context(&d, Some("senpai-lane"), Some(root_ctx), amy);
-        let kohai_ctx = register_context(&d, Some("kohai-lane"), Some(senpai_ctx), amy);
+        let supervisor_ctx = register_context(&d, Some("senpai-lane"), Some(root_ctx), amy);
+        let actor_ctx = register_context(&d, Some("kohai-lane"), Some(supervisor_ctx), amy);
         {
             let db = d.kernel_db().lock();
-            db.update_performer(senpai_ctx, Some(senpai_id)).unwrap();
-            db.update_performer(kohai_ctx, Some(kohai_id)).unwrap();
-            db.set_context_senpai(senpai_ctx, Some(root_ctx)).unwrap();
-            db.set_context_senpai(kohai_ctx, Some(senpai_ctx)).unwrap();
+            db.update_performer(supervisor_ctx, Some(supervisor_id)).unwrap();
+            db.update_performer(actor_ctx, Some(actor_id)).unwrap();
+            db.set_context_supervisor(supervisor_ctx, Some(root_ctx)).unwrap();
+            db.set_context_supervisor(actor_ctx, Some(supervisor_ctx)).unwrap();
         }
 
         // 1. Initially unbound.
         assert_eq!(
-            model_resolution::resolve_guardian(&d.kernel_db().lock(), kohai_ctx).unwrap(),
+            model_resolution::resolve_guardian(&d.kernel_db().lock(), actor_ctx).unwrap(),
             GuardianLookup::None
         );
 
-        // 2. Bind on senpai context -> kohai inherits live with no rotation!
+        // 2. Bind on supervisor context -> actor inherits live with no rotation!
         let r = d
             .dispatch(&argv(&["context", "set", "senpai-lane", "--guardian", "oss-guardian"]), &caller)
             .await;
         assert!(r.is_ok(), "{}", r.message());
-        match model_resolution::resolve_guardian(&d.kernel_db().lock(), kohai_ctx).unwrap() {
+        match model_resolution::resolve_guardian(&d.kernel_db().lock(), actor_ctx).unwrap() {
             GuardianLookup::Resolved(g) => {
                 assert_eq!(g.guardian_name, "oss-guardian");
                 assert_eq!(g.model, "oss-v1");
@@ -891,12 +891,12 @@ mod tests {
             other => panic!("expected senpai inheritance, got {other:?}"),
         }
 
-        // 3. Performer default overrides senpai!
+        // 3. Performer default overrides supervisor!
         let r = d
             .dispatch(&argv(&["character", "set", "kohai", "--guardian", "strict-guardian"]), &caller)
             .await;
         assert!(r.is_ok(), "{}", r.message());
-        match model_resolution::resolve_guardian(&d.kernel_db().lock(), kohai_ctx).unwrap() {
+        match model_resolution::resolve_guardian(&d.kernel_db().lock(), actor_ctx).unwrap() {
             GuardianLookup::Resolved(g) => {
                 assert_eq!(g.guardian_name, "strict-guardian");
                 assert_eq!(g.model, "strict-v1");
@@ -910,7 +910,7 @@ mod tests {
             .dispatch(&argv(&["context", "set", "kohai-lane", "--guardian", "oss-guardian"]), &caller)
             .await;
         assert!(r.is_ok(), "{}", r.message());
-        match model_resolution::resolve_guardian(&d.kernel_db().lock(), kohai_ctx).unwrap() {
+        match model_resolution::resolve_guardian(&d.kernel_db().lock(), actor_ctx).unwrap() {
             GuardianLookup::Resolved(g) => {
                 assert_eq!(g.guardian_name, "oss-guardian");
                 assert_eq!(g.source, GuardianSource::Context);
@@ -923,7 +923,7 @@ mod tests {
             .dispatch(&argv(&["character", "model", "set", "oss-guardian", "mock/oss-v2", "--max-tokens", "4096"]), &caller)
             .await;
         assert!(r.is_ok(), "{}", r.message());
-        match model_resolution::resolve_guardian(&d.kernel_db().lock(), kohai_ctx).unwrap() {
+        match model_resolution::resolve_guardian(&d.kernel_db().lock(), actor_ctx).unwrap() {
             GuardianLookup::Resolved(g) => {
                 assert_eq!(g.model, "oss-v2");
             }
@@ -960,15 +960,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let status_kohai = d.dispatch(&argv(&["gate", "status", "--context", "kohai-lane"]), &caller).await;
-        assert!(status_kohai.is_ok(), "{}", status_kohai.message());
-        assert!(status_kohai.message().contains("strict-guardian (mock/strict-v1)"), "{}", status_kohai.message());
-        assert!(status_kohai.message().contains("gate.toml [rc.actor.guardian]"), "{}", status_kohai.message());
+        let status_actor = d.dispatch(&argv(&["gate", "status", "--context", "kohai-lane"]), &caller).await;
+        assert!(status_actor.is_ok(), "{}", status_actor.message());
+        assert!(status_actor.message().contains("strict-guardian (mock/strict-v1)"), "{}", status_actor.message());
+        assert!(status_actor.message().contains("gate.toml [rc.actor.guardian]"), "{}", status_actor.message());
 
-        let status_senpai = d.dispatch(&argv(&["gate", "status", "--context", "senpai-lane"]), &caller).await;
-        assert!(status_senpai.is_ok(), "{}", status_senpai.message());
-        assert!(status_senpai.message().contains("oss-guardian (mock/oss-v2)"), "{}", status_senpai.message());
-        assert!(status_senpai.message().contains("gate.toml [guardian]"), "{}", status_senpai.message());
+        let status_supervisor = d.dispatch(&argv(&["gate", "status", "--context", "senpai-lane"]), &caller).await;
+        assert!(status_supervisor.is_ok(), "{}", status_supervisor.message());
+        assert!(status_supervisor.message().contains("oss-guardian (mock/oss-v2)"), "{}", status_supervisor.message());
+        assert!(status_supervisor.message().contains("gate.toml [guardian]"), "{}", status_supervisor.message());
 
         let check = d.dispatch(&argv(&["gate", "check"]), &caller).await;
         assert!(check.is_ok() && !check.message().contains("warning:"), "{}", check.message());
@@ -982,7 +982,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             db.update_performer(self_ctx, Some(guardian_id)).unwrap();
-            db.set_context_senpai(self_ctx, Some(root_ctx)).unwrap();
+            db.set_context_supervisor(self_ctx, Some(root_ctx)).unwrap();
         }
         match model_resolution::resolve_guardian_with_config(
             &d.kernel_db().lock(),

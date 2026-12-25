@@ -107,13 +107,13 @@ fn a_target_is_watched_once_per_context() {
 fn promote_leaves_watches_stopped_until_added_again() {
     let db = KernelDb::temporary().unwrap();
     let ws = setup_test_db(&db);
-    let senpai = make_context_row(None);
-    insert_context_with_doc(&db, &senpai, ws);
+    let supervisor = make_context_row(None);
+    insert_context_with_doc(&db, &supervisor, ws);
     let mut row = make_context_row(None);
-    row.senpai_ctx = Some(senpai.context_id);
+    row.supervisor_ctx = Some(supervisor.context_id);
     insert_context_with_doc(&db, &row, ws);
     let ctx = row.context_id;
-    db.set_context_senpai(ctx, Some(senpai.context_id)).unwrap();
+    db.set_context_supervisor(ctx, Some(supervisor.context_id)).unwrap();
     let w = db.add_path_watch(ctx, "/w/a", "/h/a", PrincipalId::new()).unwrap();
     db.record_path_event("/h/a", true, 10, true).unwrap();
     db.archive_context(ctx).unwrap();

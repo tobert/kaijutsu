@@ -259,7 +259,7 @@ pub(super) mod fixtures {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         edit(&mut row);
         // The performer is not a column: it becomes the context's character.
@@ -278,7 +278,7 @@ pub(super) mod fixtures {
                 if let Some(parent) = row.forked_from
                     && db.context_character(parent).expect("read the parent's context character").is_some()
                 {
-                    db.set_context_senpai(id, Some(parent)).expect("place the context under its parent");
+                    db.set_context_supervisor(id, Some(parent)).expect("place the context under its parent");
                 }
             }
         }

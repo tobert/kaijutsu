@@ -7,7 +7,7 @@
 //! has a judge shadow when its performer's council block names a judge character
 //! (`judge = "<character>"`); the shadow is created on the first call the
 //! gate evaluates for that seat. The shadow is performed by the judge
-//! character, has the seat as its parent and its senpai, and copies its
+//! character, has the seat as its parent and its supervisor, and copies its
 //! slots from the judge character. It is found as the live child of the seat
 //! that character performs.
 //!
@@ -564,7 +564,7 @@ fn judge_shadow(kernel: &crate::Kernel, seat: ContextId, config: &GateConfigLoad
                 crate::kj::context::insert_new_context_rows(
                     db,
                     &row,
-                    crate::kj::context::CharacterPlacement::Start { performer: sheet.principal_id, senpai: Some(seat) },
+                    crate::kj::context::CharacterPlacement::Start { performer: sheet.principal_id, supervisor: Some(seat) },
                 )?;
                 db.mark_judge_shadow(row.context_id)
             })?;
@@ -658,7 +658,7 @@ pub(crate) fn judge_labels(
 
 /// A shadow's row: a child of its source, labeled `<kind>-<source>`, or
 /// the first free `<kind>-<source>-<n>` when a live context holds that. The
-/// caller gives it its performer and senpai.
+/// caller gives it its performer and supervisor.
 pub(crate) fn shadow_row(db: &crate::kernel_db::KernelDb, seat: &ContextRow, kind: &str) -> KernelDbResult<ContextRow> {
     let label = crate::kj::context::first_free_label(db, &format!("{kind}-{}", name_of(seat)))?;
     Ok(ContextRow {
@@ -679,7 +679,7 @@ pub(crate) fn shadow_row(db: &crate::kernel_db::KernelDb, seat: &ContextRow, kin
         demoted_at: None,
         paused_at: None,
         origin_host: None,
-        performer: None, senpai_ctx: None, persona: None, board_id: None,
+        performer: None, supervisor_ctx: None, persona: None, board_id: None,
     })
 }
 
@@ -753,7 +753,7 @@ mod tests {
                 crate::kj::context::insert_new_context_rows(
                     db,
                     &row,
-                    crate::kj::context::CharacterPlacement::Start { performer: judge_id, senpai: Some(bad_seat) },
+                    crate::kj::context::CharacterPlacement::Start { performer: judge_id, supervisor: Some(bad_seat) },
                 )?;
                 db.mark_judge_shadow(row.context_id)
             })
@@ -778,7 +778,7 @@ mod tests {
                 crate::kj::context::insert_new_context_rows(
                     db,
                     &row,
-                    crate::kj::context::CharacterPlacement::Start { performer: judge_id, senpai: Some(good_seat) },
+                    crate::kj::context::CharacterPlacement::Start { performer: judge_id, supervisor: Some(good_seat) },
                 )?;
                 db.mark_judge_shadow(row.context_id)
             })

@@ -96,7 +96,7 @@ impl KernelDb {
             }
             let row = db.get_context(context)?.ok_or_else(|| invalid("no such context"))?;
             let label = row.label.ok_or_else(|| invalid("name the actor before suspension"))?;
-            let parent = row.senpai_ctx.ok_or_else(|| invalid("missing supervisor"))?;
+            let parent = row.supervisor_ctx.ok_or_else(|| invalid("missing supervisor"))?;
             let supervisor = match db.actor_instance(parent)? {
                 Some(actor) => Some(actor.id),
                 None => db.dormant_supervisor(parent)?,
@@ -159,13 +159,13 @@ impl KernelDb {
                 context_id: next, label: Some(checkpoint.label), context_state: kaijutsu_types::ContextState::Live,
                 created_at: now_millis(), archived_at: None, concluded_at: None, last_activity_at: None,
                 promoted_at: None, demoted_at: None, paused_at: None, forked_from: None, fork_kind: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None, ..old
+                performer: None, supervisor_ctx: None, persona: None, board_id: None, ..old
             };
             // Start selects today's approved character slots and verifies the
             // reviewer. Do not mint a new actor, rerun create or restore grants
             // added to the character while the worker was asleep.
             let mut binding = db.get_context_binding(previous)?.unwrap_or_default();
-            insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: checkpoint.performer, senpai: Some(parent) })?;
+            insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: checkpoint.performer, supervisor: Some(parent) })?;
             db.copy_binding_revocations(previous, next)?;
             db.copy_binding_activations(previous, next)?;
             if let Some(table) = db.placement_authority_for(checkpoint.performer, ContextPlacement::Kernel)? {

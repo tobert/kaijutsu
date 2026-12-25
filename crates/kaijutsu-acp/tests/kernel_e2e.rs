@@ -182,12 +182,12 @@ async fn serve_kernel(
     let shared = kernel_rx.await.expect("the server hands back its kernel");
 
     {
-        // Bootstrap creates the shipped kohai with the mock model; a session
+        // Bootstrap creates the shipped actor with the mock model; a session
         // runs its character's one model, copied under `model`.
         let db = shared.kernel_db.lock();
-        let kohai = db.get_character_by_name(PERFORMER).unwrap().expect("bootstrap creates the kohai");
-        assert_eq!(kohai.rc_dir.as_deref(), Some("actor"));
-        assert_eq!(db.get_character_model(kohai.principal_id).unwrap().expect("the kohai has a model").model, "mock-model");
+        let actor = db.get_character_by_name(PERFORMER).unwrap().expect("bootstrap creates the kohai");
+        assert_eq!(actor.rc_dir.as_deref(), Some("actor"));
+        assert_eq!(db.get_character_model(actor.principal_id).unwrap().expect("the kohai has a model").model, "mock-model");
     }
     let mock = MockClient::new("").with_scripted_stream(script);
     shared.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
@@ -794,7 +794,7 @@ fn deleting_a_session_archives_its_context_and_its_judge_shadow() {
             temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
         })
         .expect("give the judge its council server");
-        db.note_senpai_intent(shadow, Some(seat)).expect("the shadow answers to the session");
+        db.note_supervisor_intent(shadow, Some(seat)).expect("the shadow answers to the session");
         db.update_performer(shadow, Some(judge)).expect("the judge character performs the shadow");
         db.mark_judge_shadow(shadow).expect("the council made it as the session's shadow");
     }

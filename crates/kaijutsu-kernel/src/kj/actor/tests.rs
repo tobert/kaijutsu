@@ -9,7 +9,7 @@ async fn actor_control_requires_the_current_console_and_its_user_key() {
     let d = test_dispatcher_persistent().await;
     let (root, console) = d.kernel_db().lock().seed_test_root_console().unwrap();
     let worker = register_context(&d, Some("candidate"), None, root);
-    d.kernel_db().lock().note_senpai_intent(worker, Some(console)).unwrap();
+    d.kernel_db().lock().note_supervisor_intent(worker, Some(console)).unwrap();
     d.kernel_db().lock().assign_stand_in_character(worker, PrincipalId::new()).unwrap();
     let owner = KjCaller::new(Invocation::new(root, Some(console), SessionId::new()));
     let check = |c: &KjCaller| d.actor_console(&d.kernel_db().lock(), c, worker).is_ok();

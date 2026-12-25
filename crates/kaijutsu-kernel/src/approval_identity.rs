@@ -1,4 +1,4 @@
-//! Resolve approval reviewers from the senpai edge (`docs/senpai-kohai.md`).
+//! Resolve approval reviewers from the supervisor edge (`docs/senpai-kohai.md`).
 
 use kaijutsu_types::{ContextId, PrincipalId};
 
@@ -69,7 +69,7 @@ impl Kernel {
     }
 
     /// Require a model performer to differ from its resolved reviewer, for a
-    /// context that exists or one about to be written under a senpai.
+    /// context that exists or one about to be written under a supervisor.
     pub async fn validate_model_review_assignment(
         &self,
         from: ReviewFrom,
@@ -133,7 +133,7 @@ mod tests {
     }
 
     /// A live context under `senpai`, played by `played_by`.
-    fn context(kernel: &Kernel, label: &str, senpai: Option<ContextId>, played_by: Option<PrincipalId>) -> ContextId {
+    fn context(kernel: &Kernel, label: &str, supervisor: Option<ContextId>, played_by: Option<PrincipalId>) -> ContextId {
         let context_id = ContextId::new();
         let db = kernel.kernel_db().lock();
         let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
@@ -143,13 +143,13 @@ mod tests {
             created_at: kaijutsu_types::now_millis() as i64, created_by: PrincipalId::system(),
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
             concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
-            origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+            origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
         if let Some(performer) = played_by {
             db.update_performer(context_id, Some(performer)).unwrap();
         }
-        if let Some(senpai) = senpai {
-            db.set_context_senpai(context_id, Some(senpai)).unwrap();
+        if let Some(supervisor) = supervisor {
+            db.set_context_supervisor(context_id, Some(supervisor)).unwrap();
         }
         context_id
     }
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_senpais_holder_reviews_and_a_retired_or_unnamed_holder_refuses() {
+    async fn the_supervisors_holder_reviews_and_a_retired_or_unnamed_holder_refuses() {
         let (kernel, ids) = kernel_with_characters(&["amy", "lead", "coder"]).await;
         let [amy, lead, coder] = ids.as_slice() else { unreachable!() };
         kernel.kernel_db().lock().update_character_root(*amy, true).unwrap();
@@ -193,7 +193,7 @@ mod tests {
         let error = kernel.resolve_context_review(lane).await.unwrap_err();
         assert!(error.contains("lead") && error.contains("retired"), "{error}");
 
-        // A senpai with no performer is climbed past: the child below it
+        // A supervisor with no performer is climbed past: the child below it
         // answers to the performer above it.
         let unheld = context(&kernel, "unheld", Some(root), None);
         let child = context(&kernel, "child-of-unheld", Some(unheld), Some(*coder));
@@ -208,9 +208,9 @@ mod tests {
         kernel.kernel_db().lock().update_character_root(*amy, true).unwrap();
         let root = context(&kernel, "amy", None, Some(*amy));
         let seat = context(&kernel, "lead-seat", Some(root), Some(*lead));
-        assert!(kernel.validate_model_review_assignment(ReviewFrom::Senpai(seat), *coder).await.is_ok());
-        // The performer is the holder of its own senpai: the climb goes past it.
-        let review = kernel.validate_model_review_assignment(ReviewFrom::Senpai(seat), *lead).await.unwrap();
+        assert!(kernel.validate_model_review_assignment(ReviewFrom::Supervisor(seat), *coder).await.is_ok());
+        // The performer is the holder of its own supervisor: the climb goes past it.
+        let review = kernel.validate_model_review_assignment(ReviewFrom::Supervisor(seat), *lead).await.unwrap();
         assert_eq!(review.reviewer.principal_id, *amy);
         // A model acting in a root's console is reviewed by that root, and the
         // source says so.
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_routes_new_asks_to_the_current_senpai_not_a_running_turns_snapshot() {
+    async fn gate_routes_new_asks_to_the_current_supervisor_not_a_running_turns_snapshot() {
         use crate::kj::{gate, gate_policy, test_helpers};
         let dispatcher = test_helpers::test_dispatcher().await;
         let amy = test_helpers::test_reviewer_principal();
@@ -250,7 +250,7 @@ mod tests {
         let before = dispatcher.kernel().resolve_context_review(context).await.unwrap();
         assert_eq!(before.reviewer.principal_id, lead);
         let stale_caller = test_helpers::caller_with_context(context).with_actor(coder, Some(lead));
-        dispatcher.kernel_db().lock().set_context_senpai(context, Some(root)).unwrap();
+        dispatcher.kernel_db().lock().set_context_supervisor(context, Some(root)).unwrap();
         let spec = || gate::GateSpec {
             publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook,
             instance: "builtin.test".into(), tool: "approval-policy-test".into(), hook_id: None,

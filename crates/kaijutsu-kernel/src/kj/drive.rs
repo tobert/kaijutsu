@@ -83,14 +83,14 @@ impl KjDispatcher {
             return Ok(());
         }
         let db = self.kernel_db().lock();
-        let own_senpai = caller.inv.context_id.and_then(|own| db.senpai_of(own).ok().flatten());
-        let target_senpai = db.senpai_of(target).ok().flatten();
+        let own_supervisor = caller.inv.context_id.and_then(|own| db.supervisor_of(own).ok().flatten());
+        let target_supervisor = db.supervisor_of(target).ok().flatten();
         drop(db);
-        let is_own_senpai = own_senpai == Some(target);
+        let is_own_supervisor = own_supervisor == Some(target);
         let is_direct_actor = caller.inv.context_id.is_some()
-            && target_senpai == caller.inv.context_id
+            && target_supervisor == caller.inv.context_id
             && self.require_cap(caller, crate::mcp::Capability::Supervise, verb).is_ok();
-        if is_own_senpai || is_direct_actor {
+        if is_own_supervisor || is_direct_actor {
             return Ok(());
         }
         Err(KjResult::Err(format!(
@@ -789,14 +789,14 @@ mod tests {
         let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let (notif_tx, _) = tokio::sync::broadcast::channel(1);
         // The driven model previews work for a third context. Its own
-        // requester is not the performing actor or the worker's senpai.
+        // requester is not the performing actor or the worker's supervisor.
         #[cfg(feature = "actor-projection")]
         let (worker, lead, inspect, previews) = {
             let lead = register_rooted_context(&d, Some("lead"), PrincipalId::new());
             let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
             let db = d.kernel_db().clone();
             db.lock().in_transaction(|db| {
-                db.set_context_senpai(worker, Some(lead))?;
+                db.set_context_supervisor(worker, Some(lead))?;
                 for id in [lane, lead, worker] { db.start_actor_instance(id)?; }
                 Ok(())
             }).unwrap();
@@ -976,27 +976,27 @@ mod tests {
         assert!(result.is_ok(), "drive with the `drive` cap should pass: {}", result.message());
     }
 
-    /// A seat that holds `drive` without `operator` (a kohai) may drive itself
+    /// A seat that holds `drive` without `operator` (a actor) may drive itself
     /// and the context it answers to, and no other context. `operator` reaches
     /// any context.
     #[tokio::test]
-    async fn drive_without_operator_reaches_only_itself_and_its_senpai() {
+    async fn drive_without_operator_reaches_only_itself_and_its_supervisor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
-        let senpai = register_context(&d, Some("up"), None, principal);
-        let kohai = register_context(&d, Some("kohai"), None, principal);
+        let supervisor = register_context(&d, Some("up"), None, principal);
+        let actor = register_context(&d, Some("kohai"), None, principal);
         let other = register_context(&d, Some("other"), None, principal);
-        for ctx in [senpai, kohai, other] {
+        for ctx in [supervisor, actor, other] {
             seed_with_block(&d, ctx, principal);
         }
-        d.kernel_db().lock().set_context_senpai(kohai, Some(senpai)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(actor, Some(supervisor)).unwrap();
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::AllInstances);
         binding.grant(crate::mcp::Capability::AllFacades);
         binding.grant(crate::mcp::Capability::House);
         binding.grant(crate::mcp::Capability::Drive);
-        d.kernel_db().lock().upsert_context_binding(kohai, &binding).unwrap();
-        let c = performer_caller(&d, kohai);
+        d.kernel_db().lock().upsert_context_binding(actor, &binding).unwrap();
+        let c = performer_caller(&d, actor);
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         for reachable in [".supervisor", "up", "."] {
@@ -1012,33 +1012,33 @@ mod tests {
         );
 
         binding.grant(crate::mcp::Capability::Operator);
-        d.kernel_db().lock().upsert_context_binding(kohai, &binding).unwrap();
+        d.kernel_db().lock().upsert_context_binding(actor, &binding).unwrap();
         let result = d.dispatch(&[s("drive"), s("other")], &c).await;
         assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 
     /// A seat that holds `drive` + `senpai` (without `operator` or `house`)
-    /// may drive itself, its senpai, and any direct kohai that answers to it,
+    /// may drive itself, its supervisor, and any direct actor that answers to it,
     /// and no unrelated context.
     #[tokio::test]
-    async fn drive_with_senpai_reaches_direct_kohai_but_not_unrelated() {
+    async fn drive_with_supervisor_reaches_direct_actor_but_not_unrelated() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let root = register_context(&d, Some("up"), None, principal);
-        let senpai = register_context(&d, Some("lead"), None, principal);
-        let kohai = register_context(&d, Some("worker"), None, principal);
+        let supervisor = register_context(&d, Some("lead"), None, principal);
+        let actor = register_context(&d, Some("worker"), None, principal);
         let other = register_context(&d, Some("other"), None, principal);
-        for ctx in [root, senpai, kohai, other] {
+        for ctx in [root, supervisor, actor, other] {
             seed_with_block(&d, ctx, principal);
         }
-        d.kernel_db().lock().set_context_senpai(senpai, Some(root)).unwrap();
-        d.kernel_db().lock().set_context_senpai(kohai, Some(senpai)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(supervisor, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(actor, Some(supervisor)).unwrap();
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::Drive);
         binding.grant(crate::mcp::Capability::Supervise);
-        d.kernel_db().lock().upsert_context_binding(senpai, &binding).unwrap();
-        let c = performer_caller(&d, senpai);
+        d.kernel_db().lock().upsert_context_binding(supervisor, &binding).unwrap();
+        let c = performer_caller(&d, supervisor);
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         for reachable in [".", ".supervisor", "worker"] {
@@ -1052,7 +1052,7 @@ mod tests {
 
     /// The denial and the help name every context the rule reaches.
     #[tokio::test]
-    async fn drive_denial_and_help_name_direct_kohai() {
+    async fn drive_denial_and_help_name_direct_actor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let me = register_context(&d, Some("me"), None, principal);
@@ -1068,23 +1068,23 @@ mod tests {
         assert!(help.message().contains("direct actors"), "{}", help.message());
     }
 
-    /// A kohai holding `drive` (without `house` or `senpai`) can wake `.senpai`.
+    /// A actor holding `drive` (without `house` or `senpai`) can wake `.senpai`.
     #[tokio::test]
-    async fn kohai_with_drive_can_drive_senpai_without_house_or_senpai() {
+    async fn actor_with_drive_can_drive_supervisor_without_house_or_supervisor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
-        let senpai = register_context(&d, Some("lead"), None, principal);
-        let kohai = register_context(&d, Some("worker"), None, principal);
-        for ctx in [senpai, kohai] {
+        let supervisor = register_context(&d, Some("lead"), None, principal);
+        let actor = register_context(&d, Some("worker"), None, principal);
+        for ctx in [supervisor, actor] {
             seed_with_block(&d, ctx, principal);
         }
-        d.kernel_db().lock().set_context_senpai(kohai, Some(senpai)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(actor, Some(supervisor)).unwrap();
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::Drive);
-        d.kernel_db().lock().upsert_context_binding(kohai, &binding).unwrap();
+        d.kernel_db().lock().upsert_context_binding(actor, &binding).unwrap();
         let _sub = d.kernel().turn_flows().subscribe("turn.requested");
 
-        let result = d.dispatch(&[s("drive"), s(".supervisor")], &performer_caller(&d, kohai)).await;
+        let result = d.dispatch(&[s("drive"), s(".supervisor")], &performer_caller(&d, actor)).await;
         assert!(result.is_ok(), "kohai with drive should drive .senpai without house: {}", result.message());
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     /// A turn that fails before it starts still tells the `done` verb, so a
-    /// senpai hears about a kohai that never got going.
+    /// supervisor hears about a actor that never got going.
     #[tokio::test]
     async fn a_turn_that_fails_to_start_runs_the_done_verb_as_failed() {
         let d = std::sync::Arc::new(test_dispatcher().await);

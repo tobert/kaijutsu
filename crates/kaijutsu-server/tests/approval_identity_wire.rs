@@ -95,7 +95,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let work = common::seed_context(&kernel, lead, "coder-work").await.unwrap();
         let row = kernel.kernel_db.lock().get_context(work).unwrap().unwrap();
         assert_eq!(row.created_by, lead);
-        assert!(kernel.kernel_db.lock().senpai_of(work).unwrap().is_some(), "the creating context is the new context's senpai");
+        assert!(kernel.kernel_db.lock().supervisor_of(work).unwrap().is_some(), "the creating context is the new context's senpai");
         let coder_client = connect(addr, coder_key, "kohai").await;
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
         kernel.kernel_db.lock().assign_test_review_recasting(work, Some(coder), None).unwrap();
@@ -129,7 +129,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         kj(&amy_kj, work, &["ledger", "allow", &ask.request_id]).await;
         assert!(kernel.kernel_db.lock().get_approval(&ask.request_id).unwrap().unwrap().status.is_allowed());
 
-        // A later ask routes to the senpai's holder again; only Amy (its
+        // A later ask routes to the supervisor's holder again; only Amy (its
         // reviewer or the lineage root) reassigns it, and then only the new
         // reviewer answers.
         coder_kj.join_context(work, "coder-work").await.unwrap();

@@ -249,7 +249,7 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
 
 /// The reads a caller who does not hold the named context may run quietly.
 /// An allow-list, audited verb by verb: each one writes nothing and consults
-/// no capability, loadout or senpai relation of the context the call names.
+/// no capability, loadout or supervisor relation of the context the call names.
 /// The `cas` reads write one thing, the kernel's record of the read, and are
 /// decided by the caller's own character, not by the named context
 /// (`docs/operating.md`, "Stored objects"). `cas get --out` writes a host file
@@ -257,7 +257,7 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
 /// Everything else, including every read that lazily persists (`tool list`,
 /// `swap list`, `diff`, `roster list`, `binding show`, `context info`, `wait`,
 /// `board topics|recent|search`) or reads that context's authority (`system`,
-/// `ledger`, `board recent --others`), and every house or senpai verb, takes
+/// `ledger`, `board recent --others`), and every house or supervisor verb, takes
 /// the shell gate. `(verb, leaves)`: an empty `leaves` allows the whole verb,
 /// whose every leaf must declare [`Effect::Read`].
 const QUIET_READS: &[(&str, &[&str])] = &[

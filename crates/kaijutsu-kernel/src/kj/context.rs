@@ -415,28 +415,28 @@ struct EgressAssignment {
     caller_actor: kaijutsu_types::PrincipalId,
 }
 
-/// How a new context row gets its performer, senpai and slots.
+/// How a new context row gets its performer, supervisor and slots.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CharacterPlacement {
     /// The context has no performer (a handoff log, scratch) and answers to
     /// `senpai`.
-    Senpai(ContextId),
+    Supervisor(ContextId),
     /// The context is new, performed by `performer`, under
     /// `senpai`, with the character's model and slots copied fresh (a
     /// created context, or a judge shadow under its seat).
-    Start { performer: kaijutsu_types::PrincipalId, senpai: Option<ContextId> },
+    Start { performer: kaijutsu_types::PrincipalId, supervisor: Option<ContextId> },
     /// The context is a shadow performed by `performer` under `senpai`, with
     /// the slots copied fresh and its `model` slot taken from the
     /// character's slot of `model_role`.
-    Shadow { performer: kaijutsu_types::PrincipalId, senpai: ContextId, model_role: &'static str },
+    Shadow { performer: kaijutsu_types::PrincipalId, supervisor: ContextId, model_role: &'static str },
     /// The context is the successor of `predecessor`: its character, with
-    /// the character's model and slots copied fresh and the predecessor's senpai.
+    /// the character's model and slots copied fresh and the predecessor's supervisor.
     /// A client-driven predecessor refuses.
     Rotate { predecessor: ContextId },
     /// The context mirrors an external agent session that drives it, performed
     /// by `performer` under `senpai`: the character's slots are copied except
     /// `model` and `distill`, and its placement is `client` for its life.
-    Session { performer: kaijutsu_types::PrincipalId, senpai: ContextId },
+    Session { performer: kaijutsu_types::PrincipalId, supervisor: ContextId },
 }
 
 /// What `kj session attach` hands `context_create` for a client-driven
@@ -460,7 +460,7 @@ pub(crate) fn client_rotation_refusal(name: &str) -> String {
 
 /// Insert a new context only while its model approval assignment is valid.
 /// The check follows insertion within one database transaction so a retirement
-/// or a senpai move cannot leave a visible self-reviewed model context.
+/// or a supervisor move cannot leave a visible self-reviewed model context.
 fn insert_new_context_checked(db: &KernelDb, row: &ContextRow, placement: CharacterPlacement) -> KernelDbResult<()> {
     db.in_transaction(|db| {
         insert_new_context_rows(db, row, placement)?;
@@ -503,9 +503,9 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
         Ok(())
     };
     let performer = match placement {
-        CharacterPlacement::Start { performer, senpai } => {
+        CharacterPlacement::Start { performer, supervisor } => {
             live_character(performer)?;
-            if senpai.is_none() {
+            if supervisor.is_none() {
                 return Err(KernelDbError::Validation(
                     "a new context answers to a supervisor: only a root console has none, and `kj character create` makes it".into(),
                 ));
@@ -529,7 +529,7 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             live_character(performer)?;
             Some(performer)
         }
-        CharacterPlacement::Senpai(_) => None,
+        CharacterPlacement::Supervisor(_) => None,
     };
     // A converted performer's grants come from its authority file, resolved
     // before anything is written so an unplaceable character creates nothing.
@@ -545,18 +545,18 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
     };
     db.insert_context_with_document(row, default_ws)?;
     match placement {
-        CharacterPlacement::Senpai(senpai) => {
-            db.check_senpai_edge(row.context_id, None, Some(senpai))?;
-            db.set_context_senpai(row.context_id, Some(senpai))?;
+        CharacterPlacement::Supervisor(supervisor) => {
+            db.check_supervisor_edge(row.context_id, None, Some(supervisor))?;
+            db.set_context_supervisor(row.context_id, Some(supervisor))?;
         }
-        CharacterPlacement::Start { performer, senpai } => {
-            db.write_context_character(row.context_id, performer, senpai, None)?;
+        CharacterPlacement::Start { performer, supervisor } => {
+            db.write_context_character(row.context_id, performer, supervisor, None)?;
         }
-        CharacterPlacement::Shadow { performer, senpai, model_role } => {
-            db.write_context_character_modeled(row.context_id, performer, Some(senpai), None, Some(model_role))?;
+        CharacterPlacement::Shadow { performer, supervisor, model_role } => {
+            db.write_context_character_modeled(row.context_id, performer, Some(supervisor), None, Some(model_role))?;
         }
-        CharacterPlacement::Session { performer, senpai } => {
-            db.write_context_character_client(row.context_id, performer, Some(senpai))?;
+        CharacterPlacement::Session { performer, supervisor } => {
+            db.write_context_character_client(row.context_id, performer, Some(supervisor))?;
         }
         CharacterPlacement::Rotate { predecessor } => {
             // The successor rides the predecessor's beat tracks, as a fork does.
@@ -564,9 +564,9 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             // Watches restart on the successor; the predecessor's stay with it.
             db.copy_watches(predecessor, row.context_id)?;
             let predecessor = db.require_context_character(predecessor)?;
-            // Only a root console rotates into a context with no senpai.
-            db.check_senpai_edge(row.context_id, Some(predecessor.principal_id), predecessor.senpai_ctx)?;
-            db.write_context_character(row.context_id, predecessor.principal_id, predecessor.senpai_ctx, predecessor.persona.as_deref())?;
+            // Only a root console rotates into a context with no supervisor.
+            db.check_supervisor_edge(row.context_id, Some(predecessor.principal_id), predecessor.supervisor_ctx)?;
+            db.write_context_character(row.context_id, predecessor.principal_id, predecessor.supervisor_ctx, predecessor.persona.as_deref())?;
         }
     }
     if let Some(table) = initial_grants {
@@ -764,7 +764,7 @@ impl KjDispatcher {
         // it exists to provide) stay ungated. `conclude`/`promote`/`demote`
         // check per-target authority in `require_placement_authority`; bulk
         // `archive`/`rotate` take Operator or a live root character; single
-        // `archive` checks the direct-senpai exception after target resolution.
+        // `archive` checks the direct-supervisor exception after target resolution.
         let changes_controls = matches!(&parsed.command, ContextCommand::Control(c) if c.changes_list());
         if (changes_controls || matches!(
             parsed.command,
@@ -900,12 +900,12 @@ impl KjDispatcher {
         }
     }
 
-    async fn context_list(&self, tree: bool, senpai: Option<&str>, caller: &KjCaller) -> KjResult {
+    async fn context_list(&self, tree: bool, supervisor: Option<&str>, caller: &KjCaller) -> KjResult {
         let db = self.kernel_db().lock();
-        if let Some(senpai) = senpai {
+        if let Some(supervisor) = supervisor {
             let listed = (|| -> Result<Vec<ContextRow>, String> {
-                let senpai = resolve_senpai_arg(senpai, caller, &db, true)?;
-                db.list_kohai(senpai).map_err(|e| e.to_string())
+                let supervisor = resolve_supervisor_arg(supervisor, caller, &db, true)?;
+                db.list_actors(supervisor).map_err(|e| e.to_string())
             })();
             match listed {
                 Ok(contexts) => {
@@ -960,7 +960,7 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context info: {e}")),
         };
         // A context with no performer still routes its asks: the gate climbs
-        // the senpai chain with the system as the actor.
+        // the supervisor chain with the system as the actor.
         let review = match row.performer {
             Some(_) => self.kernel().resolve_context_review(row.context_id).await,
             None => self.kernel().resolve_context_review_for(row.context_id, PrincipalId::system()).await,
@@ -1256,14 +1256,14 @@ impl KjDispatcher {
         &self,
         label: Option<&str>,
         parent: Option<&str>,
-        senpai: Option<&str>,
+        supervisor: Option<&str>,
         character: &str,
         cwd_optional: bool,
         config: ContextConfigArgs,
         client_session: Option<&ClientSession>,
         caller: &KjCaller,
     ) -> KjResult {
-        self.context_create_expecting(label, parent, senpai, character, cwd_optional, config, client_session, caller, None).await
+        self.context_create_expecting(label, parent, supervisor, character, cwd_optional, config, client_session, caller, None).await
     }
 
     /// [`Self::context_create`] for a template someone reviewed. With
@@ -1276,7 +1276,7 @@ impl KjDispatcher {
         &self,
         label: Option<&str>,
         parent: Option<&str>,
-        senpai: Option<&str>,
+        supervisor: Option<&str>,
         character: &str,
         cwd_optional: bool,
         config: ContextConfigArgs,
@@ -1342,10 +1342,10 @@ impl KjDispatcher {
             }
             (sheet.principal_id, label, rc_dir)
         };
-        // Without operator, supervisors create only kohai. Live root
+        // Without operator, supervisors create only actor. Live root
         // characters and the rc lifecycle retain full scope.
         // An enrolled agent key that lacks it makes only its own seat, whatever
-        // character it runs; the shape is checked once the parent and senpai are known.
+        // character it runs; the shape is checked once the parent and supervisor are known.
         let mut own_seat_only = None;
         if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() {
             match self.caller_is_live_root(caller) {
@@ -1385,14 +1385,14 @@ impl KjDispatcher {
             }
         };
 
-        // The senpai: the context `--senpai` names, which the caller's
+        // The supervisor: the context `--senpai` names, which the caller's
         // character must be the character of or the lineage root of, or else
         // the caller's own context. A caller with no context has nothing to
         // answer to, and the kernel does not guess one.
-        let senpai_ctx = {
+        let supervisor_ctx = {
             let db = self.kernel_db().lock();
-            let (context, via_flag) = match senpai {
-                Some(senpai) => match resolve_senpai_arg(senpai, caller, &db, false) {
+            let (context, via_flag) = match supervisor {
+                Some(supervisor) => match resolve_supervisor_arg(supervisor, caller, &db, false) {
                     Ok(id) => (id, true),
                     Err(e) => return KjResult::Err(format!("kj context create: --supervisor: {e}")),
                 },
@@ -1406,11 +1406,11 @@ impl KjDispatcher {
                     ),
                 },
             };
-            // By default, anyone may start a kohai in a root's own console
+            // By default, anyone may start a actor in a root's own console
             // (the gate's ask to the root is the control there), and a
             // context's own rc lifecycle may start one under itself, as it
-            // may archive its own kohai. Every other context, and any
-            // explicit --senpai, follows the placing rule.
+            // may archive its own actor. Every other context, and any
+            // explicit --supervisor, follows the placing rule.
             let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
             let exempt = !via_flag && (in_rc_lifecycle || match db.is_root_console(context) {
                 Ok(root_console) => root_console,
@@ -1429,7 +1429,7 @@ impl KjDispatcher {
         if let Some(bootstrap) = &own_seat_only {
             let hub = super::session::live_hub_of_console(&self.kernel_db().lock(), bootstrap.console);
             let placed_under_console = parent_id == Some(bootstrap.console) || matches!((&hub, parent_id), (Ok(Some(hub)), Some(parent)) if *hub == parent);
-            if performer != bootstrap.agent || !cwd_only || senpai.is_some() || senpai_ctx != bootstrap.console || !placed_under_console {
+            if performer != bootstrap.agent || !cwd_only || supervisor.is_some() || supervisor_ctx != bootstrap.console || !placed_under_console {
                 return KjResult::Err(format!(
                     "kj context create: an enrolled agent key makes only its own seat: performed by {}, under the \
                      console it works from, answering to it, with no setting but --cwd",
@@ -1528,7 +1528,7 @@ impl KjDispatcher {
         // The requester remains the context creator; rc output belongs to the
         // invoking performer.
         let admission = {
-            // The context does not exist yet, so routing starts at the senpai
+            // The context does not exist yet, so routing starts at the supervisor
             // it will name. A context a person performs runs no model turn,
             // so it has no model performer to review.
             // Resolve the authority file first, outside the insert transaction,
@@ -1548,7 +1548,7 @@ impl KjDispatcher {
                 Err(error) => return KjResult::Err(format!("kj context create: {error}")),
             };
             if !person
-                && let Err(error) = self.kernel().validate_model_review_assignment(crate::kernel_db::ReviewFrom::Senpai(senpai_ctx), performer).await
+                && let Err(error) = self.kernel().validate_model_review_assignment(crate::kernel_db::ReviewFrom::Supervisor(supervisor_ctx), performer).await
             {
                 return KjResult::Err(format!("kj context create: {error}"));
             }
@@ -1570,7 +1570,7 @@ impl KjDispatcher {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             };
             let db = self.kernel_db().lock();
             let mut row = row;
@@ -1585,7 +1585,7 @@ impl KjDispatcher {
             }
             let inserted = match client_session {
                 None => {
-                    let placement = CharacterPlacement::Start { performer, senpai: Some(senpai_ctx) };
+                    let placement = CharacterPlacement::Start { performer, supervisor: Some(supervisor_ctx) };
                     match &execution {
                         Some(binding) => db.in_transaction(|db| {
                             insert_new_context_rows(db, &row, placement)?;
@@ -1603,7 +1603,7 @@ impl KjDispatcher {
                             session.rc_dir
                         )));
                     }
-                    insert_new_context_rows(db, &row, CharacterPlacement::Session { performer, senpai: senpai_ctx })?;
+                    insert_new_context_rows(db, &row, CharacterPlacement::Session { performer, supervisor: supervisor_ctx })?;
                     db.upsert_agent_session(&crate::kernel_db::AgentSessionRow { context_id: new_id, ..session.binding.clone() })
                 }),
             };
@@ -1917,7 +1917,7 @@ impl KjDispatcher {
             };
             // Scratch answers to the root console above the context that
             // asked for it, else the only live root's.
-            let senpai = match db.default_console_for(caller.inv.context_id) {
+            let supervisor = match db.default_console_for(caller.inv.context_id) {
                 Ok(console) => console,
                 Err(e) => return KjResult::Err(format!("kj context scratch: {e}")),
             };
@@ -1939,7 +1939,7 @@ impl KjDispatcher {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: Some(senpai), persona: None, board_id: None,
+                performer: None, supervisor_ctx: Some(supervisor), persona: None, board_id: None,
             };
             if let Err(e) = db.insert_placed_context(&row, default_ws) {
                 return KjResult::Err(format!("kj context scratch: {e}"));
@@ -1973,7 +1973,7 @@ impl KjDispatcher {
 
     /// The authority rule for a verb nested in an rc lifecycle, with the
     /// context whose lifecycle runs as the actor: passes only when the
-    /// target's senpai is that context (its kohai, such as a judge shadow).
+    /// target's supervisor is that context (its actor, such as a judge shadow).
     /// A lifecycle has no more power than its context, so the context's
     /// character lends it nothing. A lifecycle with no context refuses.
     pub(crate) fn require_lifecycle_authority(
@@ -1995,7 +1995,7 @@ impl KjDispatcher {
             let row = db.get_context(target)?.ok_or_else(|| crate::kernel_db::KernelDbError::NotFound(format!(
                 "context {} has no row to check authority over", target.short()
             )))?;
-            if row.senpai_ctx == Some(seat) {
+            if row.supervisor_ctx == Some(seat) {
                 return Ok(Ok(()));
             }
             let seat_label = db.get_context(seat)?.and_then(|r| r.label).unwrap_or_else(|| seat.short());
@@ -2258,8 +2258,8 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
         };
         if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
-            let direct_kohai = self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id);
-            match direct_kohai {
+            let direct_actor = self.kernel_db().lock().may_archive_direct_actor(target_id, caller.inv.context_id, caller.inv.actor_id);
+            match direct_actor {
                 Ok(true) => {}
                 Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
                 Ok(false) => return denied,
@@ -2278,9 +2278,9 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
         }
         // A nested archive from an rc lifecycle (an archive bucket retiring
-        // its context's kohai) is checked with the seat — the context whose
+        // its context's actor) is checked with the seat — the context whose
         // lifecycle runs — as the actor, not whoever started the lifecycle:
-        // the seat may archive only its own kohai.
+        // the seat may archive only its own actor.
         let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
         let authority = if in_rc_lifecycle {
             self.require_lifecycle_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive)
@@ -2288,8 +2288,8 @@ impl KjDispatcher {
             self.require_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive).map(|_| ())
         };
         // A lineage with no live root has nobody above it to archive it, so
-        // any live person may. A broken lineage (a senpai cycle, a missing
-        // senpai) is a fault and refuses.
+        // any live person may. A broken lineage (a supervisor cycle, a missing
+        // supervisor) is a fault and refuses.
         let authority = match authority {
             Err(refusal) if person && !in_rc_lifecycle => match self.kernel_db().lock().live_lineage_root(target_id) {
                 Ok(None) => Ok(()),
@@ -2446,11 +2446,11 @@ impl KjDispatcher {
     /// - Console callers need Operator and cannot demote/conclude root consoles or the console.
     /// - Other seats need Operator and cannot act on root consoles, the console, or their own contexts.
     ///
-    /// Note: `who_answers_for` below builds the refusal suffix naming the senpai holder / lineage root.
+    /// Note: `who_answers_for` below builds the refusal suffix naming the supervisor holder / lineage root.
     fn who_answers_for(&self, caller: &KjCaller) -> String {
         let Some(here) = caller.inv.context_id else { return String::new() };
         let db = self.kernel_db().lock();
-        let holder = db.senpai_holder(here).ok().flatten().map(|(_, performer)| performer);
+        let holder = db.supervisor_holder(here).ok().flatten().map(|(_, performer)| performer);
         let root = db.lineage_root(here).ok();
         let mut names = Vec::new();
         if let Some(holder) = holder {
@@ -2895,7 +2895,7 @@ pub(super) fn resolve_character_arg(
 /// reference resolver would read it as the current context. With
 /// `include_archived`, a label or id prefix that matches no live context also
 /// searches the archived ones.
-fn resolve_senpai_arg(
+fn resolve_supervisor_arg(
     arg: &str,
     caller: &KjCaller,
     db: &KernelDb,
@@ -2933,8 +2933,8 @@ impl KjDispatcher {
         let db = self.kernel_db().lock();
         let moved = (|| -> Result<(ContextRow, ContextRow), String> {
             let (target, _) = resolve_character_arg(context, caller, &db)?;
-            let supervisor = resolve_senpai_arg(supervisor, caller, &db, false)?;
-            db.in_transaction(|db| Ok(set_senpai(db, target, supervisor, caller)))
+            let supervisor = resolve_supervisor_arg(supervisor, caller, &db, false)?;
+            db.in_transaction(|db| Ok(set_supervisor(db, target, supervisor, caller)))
                 .map_err(|e| e.to_string())?
         })();
         match moved {
@@ -2999,10 +2999,10 @@ impl KjDispatcher {
 
 /// The checks and the write behind `kj context set --senpai`, inside the caller's
 /// transaction. The inner `Err` is the refusal.
-fn set_senpai(
+fn set_supervisor(
     db: &KernelDb,
     target: ContextId,
-    senpai: ContextId,
+    supervisor: ContextId,
     caller: &KjCaller,
 ) -> Result<(ContextRow, ContextRow), String> {
     let row = db.get_context(target).map_err(|e| e.to_string())?
@@ -3019,20 +3019,20 @@ fn set_senpai(
             db.context_name(target)
         ));
     }
-    let senpai_row = db.get_context(senpai).map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("supervisor {} has no row", senpai.short()))?;
+    let supervisor_row = db.get_context(supervisor).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("supervisor {} has no row", supervisor.short()))?;
     db.context_authority(target, caller.inv.actor_id, GovernedAct::Move).map_err(|e| e.to_string())??;
-    db.may_place_under(senpai, caller.inv.actor_id).map_err(|e| e.to_string())??;
-    if senpai_row.is_archived() {
+    db.may_place_under(supervisor, caller.inv.actor_id).map_err(|e| e.to_string())??;
+    if supervisor_row.is_archived() {
         return Err(format!(
             "{} is archived; a context answers to a live supervisor, or `kj context promote` it first",
-            db.context_name(senpai)
+            db.context_name(supervisor)
         ));
     }
-    // The holder is the senpai's performer, or the nearest performer above it.
-    let holder = match senpai_row.performer {
+    // The holder is the supervisor's performer, or the nearest performer above it.
+    let holder = match supervisor_row.performer {
         Some(performer) => Some(performer),
-        None => db.senpai_holder(senpai).map_err(|e| e.to_string())?.map(|(_, performer)| performer),
+        None => db.supervisor_holder(supervisor).map_err(|e| e.to_string())?.map(|(_, performer)| performer),
     };
     let live = match holder {
         Some(holder) => db.get_character(holder).map_err(|e| e.to_string())?.is_some_and(|c| c.retired_at.is_none()),
@@ -3041,7 +3041,7 @@ fn set_senpai(
     if !live {
         return Err(format!(
             "{} has no live holder: its character is retired or it has none, so nobody would answer for {}",
-            db.context_name(senpai), db.context_name(target)
+            db.context_name(supervisor), db.context_name(target)
         ));
     }
     // An ask raised in the moved context, or in a context below it, may
@@ -3049,9 +3049,9 @@ fn set_senpai(
     let mut below = vec![target];
     let mut next = 0;
     while next < below.len() {
-        for kohai in db.kohai_of(below[next]).map_err(|e| e.to_string())? {
-            if !below.contains(&kohai) {
-                below.push(kohai);
+        for actor in db.actors_of(below[next]).map_err(|e| e.to_string())? {
+            if !below.contains(&actor) {
+                below.push(actor);
             }
         }
         next += 1;
@@ -3060,9 +3060,9 @@ fn set_senpai(
     if pending.iter().any(|ask| below.iter().any(|c| ask.context_id.as_slice() == c.as_bytes())) {
         return Err(format!("settle or cancel the pending asks of {} before moving it", db.context_name(target)));
     }
-    db.set_context_senpai(target, Some(senpai)).map_err(|e| e.to_string())?;
+    db.set_context_supervisor(target, Some(supervisor)).map_err(|e| e.to_string())?;
     let moved = db.get_context(target).map_err(|e| e.to_string())?.unwrap_or(row);
-    Ok((moved, senpai_row))
+    Ok((moved, supervisor_row))
 }
 
 // Verb class: kj/effect.rs
@@ -3307,7 +3307,7 @@ pub(crate) mod tests {
             second.message()
         );
         let scratch = d.kernel_db().lock().find_context_by_label("scratch").unwrap().unwrap();
-        assert_eq!(d.kernel_db().lock().senpai_of(scratch.context_id).unwrap(), Some(console), "scratch answers to the only live root's console");
+        assert_eq!(d.kernel_db().lock().supervisor_of(scratch.context_id).unwrap(), Some(console), "scratch answers to the only live root's console");
     }
 
     #[tokio::test]
@@ -3345,7 +3345,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_senpai_holder_can_change_the_egress_list_when_the_lineage_root_is_retired() {
+    async fn the_supervisor_holder_can_change_the_egress_list_when_the_lineage_root_is_retired() {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let lead = PrincipalId::new();
@@ -3371,7 +3371,7 @@ pub(crate) mod tests {
                 [amy.as_bytes().as_slice()],
             ).unwrap();
         }
-        // The test is the egress authority a senpai holder has, not a loadout: the
+        // The test is the egress authority a supervisor holder has, not a loadout: the
         // holder performs nothing here, so the control plane runs the verb for it.
         let lead_caller = crate::kj::KjCaller { privileged: true, ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new())) };
         let assign = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &lead_caller).await;
@@ -3396,14 +3396,14 @@ pub(crate) mod tests {
     }
 
     /// A context with no performer (a hub, a handoff log) routes its asks to
-    /// the holder of its senpai; `kj context info` shows that reviewer, not an error.
+    /// the holder of its supervisor; `kj context info` shows that reviewer, not an error.
     #[tokio::test]
     async fn context_info_shows_the_reviewer_of_a_context_with_no_performer() {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let root = crate::kj::test_helpers::register_root_context(&d);
         let bare = register_context(&d, Some("no-performer"), Some(root), amy);
-        d.kernel_db().lock().set_context_senpai(bare, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(bare, Some(root)).unwrap();
         assert_eq!(d.kernel_db().lock().get_context(bare).unwrap().unwrap().performer, None, "precondition");
         let caller = crate::kj::test_helpers::caller_with_context(bare);
 
@@ -3418,7 +3418,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn context_info_keeps_metadata_when_the_senpai_holder_is_retired() {
+    async fn context_info_keeps_metadata_when_the_supervisor_holder_is_retired() {
         let d = test_dispatcher().await;
         let owner = PrincipalId::new();
         let retired = PrincipalId::new();
@@ -3481,9 +3481,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The holder of a context's senpai may widen its egress list.
+    /// The holder of a context's supervisor may widen its egress list.
     #[tokio::test]
-    async fn context_set_egress_allow_is_permitted_for_the_senpai_holder() {
+    async fn context_set_egress_allow_is_permitted_for_the_supervisor_holder() {
         let d = test_dispatcher().await;
         let amy_id = test_reviewer_principal();
         let director = PrincipalId::new();
@@ -3522,7 +3522,7 @@ pub(crate) mod tests {
         }
         let expected = d.kernel().resolve_context_review(context).await.unwrap();
         assert_eq!(expected.reviewer.principal_id, lead);
-        d.kernel_db().lock().set_context_senpai(context, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(context, Some(root)).unwrap();
         let cfg = ContextConfig {
             egress: Some(EgressAssignment {
                 allow: vec!["crates.io".to_string()],
@@ -3678,7 +3678,7 @@ pub(crate) mod tests {
     }
 
     /// `kj context set --egress-allow` follows the one rule: the lane's
-    /// senpai holder (banto) and its lineage root (amy) may; the lane's own
+    /// supervisor holder (banto) and its lineage root (amy) may; the lane's own
     /// performer and a sibling may not, and the refusal names the rule.
     #[tokio::test]
     async fn context_set_egress_follows_the_one_authority_rule() {
@@ -3708,7 +3708,7 @@ pub(crate) mod tests {
     }
 
     /// Rotate and archive follow the same rule. A sibling may do neither; the
-    /// senpai's holder may do both, and the lane's own performer archives it
+    /// supervisor's holder may do both, and the lane's own performer archives it
     /// too (`a_performer_archives_its_own_context_of_any_type`).
     #[tokio::test]
     async fn rotate_and_archive_follow_the_one_authority_rule() {
@@ -3810,7 +3810,7 @@ pub(crate) mod tests {
     }
 
     /// `--top` is gone (spec answer 2): `--senpai <ctx>` names any other
-    /// senpai the caller has authority over.
+    /// supervisor the caller has authority over.
     #[tokio::test]
     async fn context_create_has_no_top_flag() {
         let d = test_dispatcher().await;
@@ -3821,10 +3821,10 @@ pub(crate) mod tests {
         assert!(d.kernel_db().lock().find_context_by_label("top-child").unwrap().is_none());
     }
 
-    /// The new context's senpai is the context it is created from, whatever
+    /// The new context's supervisor is the context it is created from, whatever
     /// `--parent` names: `--parent` is provenance only.
     #[tokio::test]
-    async fn context_create_makes_the_callers_context_the_senpai() {
+    async fn context_create_makes_the_callers_context_the_supervisor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let caller_ctx = register_context(&d, Some("senpai-caller"), None, principal);
@@ -3839,16 +3839,16 @@ pub(crate) mod tests {
 
         let db = d.kernel_db().lock();
         let default = db.find_context_by_label("kohai-default").unwrap().unwrap();
-        assert_eq!((default.forked_from, db.senpai_of(default.context_id).unwrap()), (Some(caller_ctx), Some(caller_ctx)));
+        assert_eq!((default.forked_from, db.supervisor_of(default.context_id).unwrap()), (Some(caller_ctx), Some(caller_ctx)));
         let named = db.find_context_by_label("kohai-parented").unwrap().unwrap();
         assert_eq!(named.forked_from, Some(elsewhere), "--parent still sets provenance");
-        assert_eq!(db.senpai_of(named.context_id).unwrap(), Some(caller_ctx), "but the senpai is the context the create ran from");
+        assert_eq!(db.supervisor_of(named.context_id).unwrap(), Some(caller_ctx), "but the senpai is the context the create ran from");
     }
 
-    /// A create from no context has no senpai to name, and the kernel does
+    /// A create from no context has no supervisor to name, and the kernel does
     /// not guess one: it refuses and commits nothing.
     #[tokio::test]
-    async fn context_create_with_no_calling_context_refuses_instead_of_guessing_a_senpai() {
+    async fn context_create_with_no_calling_context_refuses_instead_of_guessing_a_supervisor() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         register_context(&d, Some("only-parent"), None, principal);
@@ -4001,8 +4001,8 @@ pub(crate) mod tests {
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
     }
 
-    /// A root character is a model context: a senpai can assign it as the
-    /// performer of a kohai it creates, and the instance records it.
+    /// A root character is a model context: a supervisor can assign it as the
+    /// performer of a actor it creates, and the instance records it.
     #[tokio::test]
     async fn a_root_character_can_be_assigned_as_a_performer() {
         let d = test_dispatcher().await;
@@ -4050,7 +4050,7 @@ pub(crate) mod tests {
         assert!(created.is_ok(), "a person performs a context under their root console: {}", created.message());
         let lane = d.kernel_db().lock().find_context_by_label("owner-lane").unwrap().expect("the context exists");
         assert_eq!(d.kernel_db().lock().context_character(lane.context_id).unwrap().unwrap().principal_id, amy);
-        assert_eq!(lane.senpai_ctx, Some(context), "it answers to the context it was opened from");
+        assert_eq!(lane.supervisor_ctx, Some(context), "it answers to the context it was opened from");
     }
 
     /// A person's shell child under their own root console is performed by
@@ -4319,7 +4319,7 @@ pub(crate) mod tests {
                 context_state: ContextState::Live, created_at: 1, created_by: amy,
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
                 concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
-                origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+                origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
         }
         let caller = caller_with_context(bare).with_actor(amy, None);
@@ -4345,7 +4345,7 @@ pub(crate) mod tests {
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
-        // A senpai must be held by someone; amy performs the parent.
+        // A supervisor must be held by someone; amy performs the parent.
         d.kernel_db().lock().update_performer(parent, Some(amy)).unwrap();
         let mut caller = test_caller();
         caller.inv.context_id = Some(parent);
@@ -4421,9 +4421,9 @@ pub(crate) mod tests {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
-        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, senpai: None }).unwrap_err();
+        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: None }).unwrap_err();
         assert!(error.to_string().contains("performer must name a live character"), "{error}");
         let db = d.kernel_db().lock();
         assert!(db.get_context(context_id).unwrap().is_none());
@@ -4464,11 +4464,11 @@ pub(crate) mod tests {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let top = register_context(&d, Some("held-by-performer"), None, amy);
         d.kernel_db().lock().assign_stand_in_character(top, performer).unwrap();
-        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, senpai: Some(top) }).unwrap_err();
+        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: Some(top) }).unwrap_err();
         assert!(error.to_string().contains("nobody reviews") && error.to_string().contains("reviewer-changed-after-validation"), "{error}");
         let db = d.kernel_db().lock();
         assert!(db.get_context(context_id).unwrap().is_none());
@@ -4489,11 +4489,11 @@ pub(crate) mod tests {
         assert!(!d.kernel_db().lock().get_context(root).unwrap().unwrap().is_archived());
     }
 
-    /// A context with no senpai is its character's root console, which
-    /// `kj character create` makes. A kohai start with no senpai refuses, and
-    /// so does clearing the senpai of a context that is not a root console.
+    /// A context with no supervisor is its character's root console, which
+    /// `kj character create` makes. A actor start with no supervisor refuses, and
+    /// so does clearing the supervisor of a context that is not a root console.
     #[tokio::test]
-    async fn only_a_root_console_has_no_senpai() {
+    async fn only_a_root_console_has_no_supervisor() {
         let d = test_dispatcher().await;
         let performer = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -4502,26 +4502,26 @@ pub(crate) mod tests {
         let root = register_root_context(&d);
         let lane = register_context(&d, Some("topless-lane"), Some(root), test_reviewer_principal());
         d.kernel_db().lock().update_performer(lane, Some(performer)).unwrap();
-        d.kernel_db().lock().set_context_senpai(lane, Some(root)).unwrap();
-        let error = d.kernel_db().lock().set_context_senpai(lane, None).unwrap_err();
+        d.kernel_db().lock().set_context_supervisor(lane, Some(root)).unwrap();
+        let error = d.kernel_db().lock().set_context_supervisor(lane, None).unwrap_err();
         assert!(error.to_string().contains("root console"), "{error}");
-        assert_eq!(d.kernel_db().lock().senpai_of(lane).unwrap(), Some(root), "nothing was written");
+        assert_eq!(d.kernel_db().lock().supervisor_of(lane).unwrap(), Some(root), "nothing was written");
 
         let context_id = ContextId::new();
         let row = crate::kernel_db::ContextRow {
             context_id, label: Some(s("topless-start")), system_prompt: None, context_state: ContextState::Live,
             created_at: 1, created_by: test_reviewer_principal(), forked_from: None,
             fork_kind: None, archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
-            last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+            last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
-        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, senpai: None }).unwrap_err();
+        let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: None }).unwrap_err();
         assert!(error.to_string().contains("root console"), "{error}");
         assert!(d.kernel_db().lock().get_context(context_id).unwrap().is_none(), "nothing was inserted");
     }
 
     /// A person is exempt from self-review in every context they perform.
     #[tokio::test]
-    async fn a_person_starts_a_kohai_under_their_console_and_rotates_it() {
+    async fn a_person_starts_a_actor_under_their_console_and_rotates_it() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
         let amy = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
@@ -4529,10 +4529,10 @@ pub(crate) mod tests {
             context_id: ContextId::new(), label: Some(label.to_string()), system_prompt: None, context_state: ContextState::Live,
             created_at: 1, created_by: amy, forked_from: None, fork_kind: None, archived_at: None,
             workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
-            demoted_at: None, paused_at: None, origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+            demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
-        let kohai = row("root-kohai");
-        insert_new_context_checked(&d.kernel_db().lock(), &kohai, CharacterPlacement::Start { performer: amy, senpai: Some(root) })
+        let actor = row("root-kohai");
+        insert_new_context_checked(&d.kernel_db().lock(), &actor, CharacterPlacement::Start { performer: amy, supervisor: Some(root) })
             .expect("a person performs a kohai under their own console");
 
         let successor = row("root-successor");
@@ -4540,9 +4540,9 @@ pub(crate) mod tests {
             .expect("a person rotates their own console");
     }
 
-    /// The default senpai, the caller's own context, follows the placing
+    /// The default supervisor, the caller's own context, follows the placing
     /// rule as `--senpai` does: a character that neither plays that context,
-    /// holds its senpai, nor is its lineage root cannot start a kohai under it.
+    /// holds its supervisor, nor is its lineage root cannot start a actor under it.
     #[tokio::test]
     async fn context_create_under_a_context_the_caller_cannot_place_under_is_refused() {
         let d = test_dispatcher().await;
@@ -4556,7 +4556,7 @@ pub(crate) mod tests {
         let root = register_root_context(&d);
         let seat = register_context(&d, Some("owner-seat"), Some(root), test_reviewer_principal());
         d.kernel_db().lock().update_performer(seat, Some(owner)).unwrap();
-        d.kernel_db().lock().set_context_senpai(seat, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(seat, Some(root)).unwrap();
         let visiting = { let base = test_caller(); crate::kj::KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: visitor, actor_id: visitor, context_id: Some(seat), ..base.inv.clone() }, ..base } };
         let refused = d.dispatch(&[s("context"), s("create"), s("performer-x"), s("--name"), s("visited")], &visiting).await;
         assert!(!refused.is_ok(), "a visitor placed a kohai under the owner's context");
@@ -5488,7 +5488,7 @@ pub(crate) mod tests {
 
     /// A worker without Operator moves nothing. Another context's refusal
     /// names the capability and the characters that answer for the worker's
-    /// context, its senpai's performer and its lineage root, or the console;
+    /// context, its supervisor's performer and its lineage root, or the console;
     /// its own context's refusal says to ask the console.
     #[tokio::test]
     async fn a_worker_without_operator_places_nothing() {
@@ -5578,10 +5578,10 @@ pub(crate) mod tests {
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
-    /// The narrow exception follows the live senpai seat, not fork provenance
+    /// The narrow exception follows the live supervisor seat, not fork provenance
     /// or the actor alone. It does not grant authority over judge shadows.
     #[tokio::test]
-    async fn a_senpai_without_operator_archives_only_its_direct_kohai() {
+    async fn a_supervisor_without_operator_archives_only_its_direct_actor() {
         let f = placement_fixture().await;
         let shadow = register_context(&f.d, Some("judge-lane"), Some(f.seat), f.banto);
         let fork = register_context(&f.d, Some("provenance-only"), Some(f.seat), f.banto);
@@ -5592,31 +5592,31 @@ pub(crate) mod tests {
             db.upsert_context_binding(f.seat, &binding).unwrap();
             db.update_performer(shadow, Some(f.coder)).unwrap();
             db.mark_judge_shadow(shadow).unwrap();
-            db.set_context_senpai(fork, Some(f.root)).unwrap();
+            db.set_context_supervisor(fork, Some(f.root)).unwrap();
         }
-        let mut senpai = placement_caller(f.seat, f.banto);
+        let mut supervisor = placement_caller(f.seat, f.banto);
         let archive = |target: &str| vec![s("context"), s("archive"), s(target)];
-        let result = f.d.dispatch(&archive("lane"), &senpai).await;
+        let result = f.d.dispatch(&archive("lane"), &supervisor).await;
         assert!(result.is_latch(), "archive still needs confirmation: {result:?}");
-        senpai.confirmed = true;
+        supervisor.confirmed = true;
         for (target, id, caller) in [
-            ("judge-lane", shadow, senpai.clone()),
-            ("provenance-only", fork, senpai.clone()),
-            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: f.coder, ..senpai.inv.clone() }, ..senpai.clone() }),
-            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(f.elsewhere), ..senpai.inv.clone() }, ..senpai.clone() }),
+            ("judge-lane", shadow, supervisor.clone()),
+            ("provenance-only", fork, supervisor.clone()),
+            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: f.coder, ..supervisor.inv.clone() }, ..supervisor.clone() }),
+            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(f.elsewhere), ..supervisor.inv.clone() }, ..supervisor.clone() }),
         ] {
             let refused = f.d.dispatch(&archive(target), &caller).await;
             assert!(!refused.is_ok() && refused.message().contains("'operator'"), "{target}: {refused:?}");
             assert!(!placement_row(&f, id).is_archived());
         }
-        let archived = f.d.dispatch(&archive("lane"), &senpai).await;
+        let archived = f.d.dispatch(&archive("lane"), &supervisor).await;
         assert!(archived.is_ok(), "{}", archived.message());
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
-    /// A senpai without `operator` creates only kohai.
+    /// A supervisor without `operator` creates only actor.
     #[tokio::test]
-    async fn a_senpai_without_operator_creates_only_kohai() {
+    async fn a_supervisor_without_operator_creates_only_actor() {
         let f = placement_fixture().await;
         {
             let mut db = f.d.kernel_db().lock();
@@ -5628,23 +5628,23 @@ pub(crate) mod tests {
             binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
-        let senpai = placement_caller(f.lane, f.coder);
-        let refused = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &senpai).await;
+        let supervisor = placement_caller(f.lane, f.coder);
+        let refused = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &supervisor).await;
         assert!(!refused.is_ok(), "a senpai must not create a banto: {refused:?}");
         assert!(refused.message().contains("actor"), "{}", refused.message());
         assert!(f.d.kernel_db().lock().find_context_by_label("boss").unwrap().is_none());
 
-        let remote = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--execution"), s("key"), s("--workspace"), s("repo")], &senpai).await;
+        let remote = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--execution"), s("key"), s("--workspace"), s("repo")], &supervisor).await;
         assert!(!remote.is_ok() && remote.message().contains("operator"), "{}", remote.message());
 
-        let made = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--name"), s("lane2")], &senpai).await;
+        let made = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--name"), s("lane2")], &supervisor).await;
         assert!(made.is_ok(), "a senpai creates a kohai: {}", made.message());
     }
 
     /// The rule yields the create path's own errors first: an unknown
-    /// character and a character with no rc directory are not "not kohai".
+    /// character and a character with no rc directory are not "not actor".
     #[tokio::test]
-    async fn a_senpai_create_keeps_the_actionable_errors() {
+    async fn a_supervisor_create_keeps_the_actionable_errors() {
         let f = placement_fixture().await;
         {
             let mut db = f.d.kernel_db().lock();
@@ -5656,16 +5656,16 @@ pub(crate) mod tests {
             binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
-        let senpai = placement_caller(f.lane, f.coder);
-        let missing = f.d.dispatch(&[s("context"), s("create"), s("ghost")], &senpai).await;
+        let supervisor = placement_caller(f.lane, f.coder);
+        let missing = f.d.dispatch(&[s("context"), s("create"), s("ghost")], &supervisor).await;
         assert!(missing.message().contains("no character named"), "{}", missing.message());
-        let no_rc = f.d.dispatch(&[s("context"), s("create"), s("no-rc")], &senpai).await;
+        let no_rc = f.d.dispatch(&[s("context"), s("create"), s("no-rc")], &supervisor).await;
         assert!(no_rc.message().contains("no rc directory"), "{}", no_rc.message());
     }
 
-    /// A live root character acting from a senpai seat keeps full create reach.
+    /// A live root character acting from a supervisor seat keeps full create reach.
     #[tokio::test]
-    async fn a_live_root_from_a_senpai_seat_creates_any_character() {
+    async fn a_live_root_from_a_supervisor_seat_creates_any_character() {
         let f = placement_fixture().await;
         {
             let mut db = f.d.kernel_db().lock();
@@ -5830,10 +5830,10 @@ pub(crate) mod tests {
         assert!(placement_row(&f, f.console).is_archived());
     }
 
-    /// A senpai cycle refuses and names the cycle rather than treating it as
+    /// A supervisor cycle refuses and names the cycle rather than treating it as
     /// having no live root.
     #[tokio::test]
-    async fn a_person_does_not_archive_a_context_in_a_senpai_cycle() {
+    async fn a_person_does_not_archive_a_context_in_a_supervisor_cycle() {
         let f = placement_fixture().await;
         let [x, y] = ["loop-x", "loop-y"].map(|label| register_context(&f.d, Some(label), Some(f.elsewhere), f.bob));
         {
@@ -5842,10 +5842,10 @@ pub(crate) mod tests {
                 db.update_performer(context, Some(f.coder)).unwrap();
             }
             let conn = db.conn_for_test_mut();
-            for (context, senpai) in [(x, y), (y, x)] {
+            for (context, supervisor) in [(x, y), (y, x)] {
                 conn.execute(
                     "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-                    rusqlite::params![senpai.as_bytes().to_vec(), context.as_bytes().to_vec()],
+                    rusqlite::params![supervisor.as_bytes().to_vec(), context.as_bytes().to_vec()],
                 ).unwrap();
             }
         }
@@ -7757,14 +7757,14 @@ pub(crate) mod tests {
 
     // ── kj context prompt ─────────────────────────────────────────────
 
-    /// The banto stance names its senpai from `kj context info` and points
+    /// The banto stance names its supervisor from `kj context info` and points
     /// reports at `kj drift push .senpai`.
     #[test]
-    fn banto_stance_names_its_senpai_from_the_kernel_fact() {
-        crate::on_rc_thread(banto_stance_names_its_senpai_from_the_kernel_fact_body);
+    fn banto_stance_names_its_supervisor_from_the_kernel_fact() {
+        crate::on_rc_thread(banto_stance_names_its_supervisor_from_the_kernel_fact_body);
     }
 
-    async fn banto_stance_names_its_senpai_from_the_kernel_fact_body() {
+    async fn banto_stance_names_its_supervisor_from_the_kernel_fact_body() {
         let d = std::sync::Arc::new(test_dispatcher_rc().await);
         d.set_self_arc();
         let principal = PrincipalId::new();
@@ -7787,7 +7787,7 @@ pub(crate) mod tests {
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let flat = result.message().split_whitespace().collect::<Vec<_>>().join(" ");
         // The stance sends reports up through `.senpai`; the turn-start
-        // `<situation>` it points to names the senpai (context_info tests).
+        // `<situation>` it points to names the supervisor (context_info tests).
         for said in [
             "You are banto.",
             "plain text reply and no tool call",
@@ -7996,10 +7996,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `<situation>` names the context's instance and senpai beside its
-    /// performer (root consoles have no senpai, so no element).
+    /// `<situation>` names the context's instance and supervisor beside its
+    /// performer (root consoles have no supervisor, so no element).
     #[tokio::test]
-    async fn context_prompt_situation_names_the_senpai() {
+    async fn context_prompt_situation_names_the_supervisor() {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let root = register_root_context(&d);
@@ -8049,7 +8049,7 @@ pub(crate) mod tests {
         assert!(root_situation.contains(&format!("<performer id=\"{amy}\" name=\"amy\"/>")), "{root_situation}");
 
         // The edge is the context character's: moving it changes the fact.
-        d.kernel_db().lock().set_context_senpai(lane, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(lane, Some(root)).unwrap();
         let moved = situation(lane).await;
         assert!(
             moved.contains(&format!("<supervisor id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
@@ -8057,10 +8057,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `kj context info` names the context's senpai and its character; a
+    /// `kj context info` names the context's supervisor and its character; a
     /// context with no performer shows neither.
     #[tokio::test]
-    async fn context_info_shows_the_senpai_of_a_context_character() {
+    async fn context_info_shows_the_supervisor_of_a_context_character() {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let root = register_root_context(&d);

@@ -70,8 +70,8 @@ impl KjDispatcher {
     }
 
     /// Resolve who reviews a held post on `board`: the board's live owning
-    /// character (when distinct from the caller), otherwise its senpai chain,
-    /// otherwise the caller's senpai chain, otherwise any live root character.
+    /// character (when distinct from the caller), otherwise its supervisor chain,
+    /// otherwise the caller's supervisor chain, otherwise any live root character.
     pub(super) fn resolve_board_reviewer(
         &self,
         board: &BoardRow,
@@ -102,7 +102,7 @@ impl KjDispatcher {
                 }
             }
         } else {
-            // Context board: first live owning context's performer or its senpai.
+            // Context board: first live owning context's performer or its supervisor.
             let owners = db
                 .contexts_for_board(board.board_id)
                 .map_err(|e| e.to_string())?;

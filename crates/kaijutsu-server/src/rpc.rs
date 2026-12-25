@@ -1119,7 +1119,7 @@ fn bootstrap_discovered_context(
         });
     }
 
-    let senpai = db.default_console_for(None)?;
+    let supervisor = db.default_console_for(None)?;
     let row = ContextRow {
         context_id,
         label: None,
@@ -1138,7 +1138,7 @@ fn bootstrap_discovered_context(
         demoted_at: None,
         paused_at: None,
         origin_host: None,
-        performer: None, senpai_ctx: Some(senpai), persona: None, board_id: None,
+        performer: None, supervisor_ctx: Some(supervisor), persona: None, board_id: None,
     };
     let default_ws = db.get_or_create_default_workspace(row.created_by)?;
     match db.insert_placed_context(&row, default_ws) {
@@ -1213,7 +1213,7 @@ mod context_bootstrap_tests {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let ws = db
             .get_or_create_default_workspace(row.created_by)

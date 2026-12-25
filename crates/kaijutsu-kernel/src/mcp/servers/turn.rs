@@ -67,7 +67,7 @@ pub struct DoneParams {
     /// input, or an external dependency. `gave_up`: attempted and could not
     /// solve. `refused`: unsafe or too ambiguous to act without guessing.
     pub status: DoneStatus,
-    /// Concise report for your senpai. For `done`: outcome, checks run, and
+    /// Concise report for your supervisor. For `done`: outcome, checks run, and
     /// anything unverified. For `blocked`, `gave_up`, or `refused`: what was
     /// tried, exact error or missing fact, and what is needed next.
     pub feedback: String,
@@ -82,10 +82,10 @@ pub struct BuiltinTurnServer {
 }
 
 /// Who reads a context's `done` report: the context it answers to, its
-/// senpai.
+/// supervisor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reader {
-    /// The context has no senpai on record, or the senpai has no performer.
+    /// The context has no supervisor on record, or the supervisor has no performer.
     Unknown,
     /// A model plays the supervisor, which may have more for this context.
     Supervisor,
@@ -110,8 +110,8 @@ impl BuiltinTurnServer {
     fn reader(&self, context: kaijutsu_types::ContextId) -> Reader {
         let Some(db) = &self.kernel_db else { return Reader::Unknown };
         let db = db.lock();
-        let Ok(Some(senpai)) = db.senpai_of(context) else { return Reader::Unknown };
-        let performer = db.get_context(senpai).ok().flatten().and_then(|row| row.performer);
+        let Ok(Some(supervisor)) = db.supervisor_of(context) else { return Reader::Unknown };
+        let performer = db.get_context(supervisor).ok().flatten().and_then(|row| row.performer);
         match performer.and_then(|p| db.get_character(p).ok().flatten()) {
             Some(sheet) if sheet.root => Reader::Person,
             Some(_) => Reader::Supervisor,
@@ -241,8 +241,8 @@ mod tests {
         tools.iter().find(|t| t.name == "done").and_then(|t| t.description.clone()).expect("done is offered")
     }
 
-    /// A context's report goes to its senpai, and the description says who
-    /// that is: a model senpai may have more work, a person's attention is
+    /// A context's report goes to its supervisor, and the description says who
+    /// that is: a model supervisor may have more work, a person's attention is
     /// what a `done` is likely to get.
     #[tokio::test]
     async fn the_description_names_who_reads_the_report() {
@@ -260,15 +260,15 @@ mod tests {
             db.insert_character(&character(person, "person", true)).unwrap();
         }
         let console = register_context(&d, Some("console"), None, person);
-        let senpai = register_context(&d, Some("senpai"), None, model);
-        let kohai = register_context(&d, Some("kohai"), None, model);
+        let supervisor = register_context(&d, Some("senpai"), None, model);
+        let actor = register_context(&d, Some("kohai"), None, model);
         let alone = register_context(&d, Some("alone"), None, model);
         {
             let db = d.kernel_db().lock();
             db.update_performer(console, Some(person)).unwrap();
-            db.update_performer(senpai, Some(model)).unwrap();
-            db.set_context_senpai(senpai, Some(console)).unwrap();
-            db.set_context_senpai(kohai, Some(senpai)).unwrap();
+            db.update_performer(supervisor, Some(model)).unwrap();
+            db.set_context_supervisor(supervisor, Some(console)).unwrap();
+            db.set_context_supervisor(actor, Some(supervisor)).unwrap();
         }
         let server = BuiltinTurnServer::new().with_kernel_db(d.kernel_db().clone());
         let described = |context| {
@@ -280,12 +280,12 @@ mod tests {
             }
         };
 
-        let to_senpai = described(kohai).await;
-        assert!(to_senpai.contains("supervisor") && !to_senpai.contains("person"), "{to_senpai}");
-        let to_person = described(senpai).await;
+        let to_supervisor = described(actor).await;
+        assert!(to_supervisor.contains("supervisor") && !to_supervisor.contains("person"), "{to_supervisor}");
+        let to_person = described(supervisor).await;
         assert!(to_person.contains("person") && to_person.contains("blocked"), "{to_person}");
         assert!(!to_person.contains("your senpai"), "{to_person}");
-        // A context with no senpai on record gets the shared text.
+        // A context with no supervisor on record gets the shared text.
         let neutral = described(alone).await;
         assert!(!neutral.contains("supervisor") && !neutral.contains("person"), "{neutral}");
     }

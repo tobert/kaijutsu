@@ -50,9 +50,9 @@ fn lab_context(kernel: &Kernel) -> Result<CallContext> {
         context_state: ContextState::Live, created_at: 0, created_by: actor, forked_from: None,
         fork_kind: None, archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
         last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None, origin_host: None,
-        performer: None, senpai_ctx: Some(parent), persona: None, board_id: None,
+        performer: None, supervisor_ctx: Some(parent), persona: None, board_id: None,
     }, workspace)?;
-    db.note_senpai_intent(context, Some(parent))?;
+    db.note_supervisor_intent(context, Some(parent))?;
     db.assign_stand_in_character(context, actor)?;
     drop(db);
     kernel.blocks().create_document(context, DocKind::Conversation, None)?;

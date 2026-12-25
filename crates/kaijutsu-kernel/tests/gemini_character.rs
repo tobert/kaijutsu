@@ -605,7 +605,7 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
 }
 
 #[test]
-fn gemini_done_script_notifies_console_senpai_without_error() {
+fn gemini_done_script_notifies_console_supervisor_without_error() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let h = harness(false).await;

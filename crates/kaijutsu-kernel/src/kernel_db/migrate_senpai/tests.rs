@@ -2,7 +2,7 @@ use super::*;
 
 /// A database from before the director column has `reviewer_id` but no
 /// `director_id`. The open that added the director column cleared every
-/// such reviewer, so the senpai migration maps none of them as an
+/// such reviewer, so the supervisor migration maps none of them as an
 /// override: the context takes its nearest ancestor and is not reported.
 /// The drop then removes `reviewer_id`.
 #[test]
@@ -32,12 +32,12 @@ fn a_reviewer_from_before_the_director_column_is_not_an_override() {
         "UPDATE contexts SET reviewer_id = ?1 WHERE context_id = ?2",
         params![blob_param(judge.as_bytes()), blob_param(lane.context_id.as_bytes())],
     ).unwrap();
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SENPAI_MIGRATION]).unwrap();
+    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SUPERVISOR_MIGRATION]).unwrap();
 
     KernelDb::apply_additive_migrations(&db.conn).unwrap();
 
-    assert_eq!(db.senpai_of(lane.context_id).unwrap(), Some(seat.context_id));
-    assert!(db.senpai_migration_report().unwrap().is_empty());
+    assert_eq!(db.supervisor_of(lane.context_id).unwrap(), Some(seat.context_id));
+    assert!(db.supervisor_migration_report().unwrap().is_empty());
     let has_reviewer: bool = db.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contexts') WHERE name = 'reviewer_id')", [], |r| r.get(0),
     ).unwrap();
@@ -174,7 +174,7 @@ fn dropping_structural_edges_refuses_an_unknown_kind() {
 }
 
 
-/// Give the database the routing schema the pre-senpai kernel had:
+/// Give the database the routing schema the pre-supervisor kernel had:
 /// `contexts.reviewer_id`, `contexts.director_id` and the delegation
 /// tables. Idempotent.
 fn ensure_old_routing_schema(db: &KernelDb) {
@@ -205,7 +205,7 @@ fn ensure_old_routing_schema(db: &KernelDb) {
     ).unwrap();
 }
 
-/// An active delegation row as the pre-senpai kernel wrote it.
+/// An active delegation row as the pre-supervisor kernel wrote it.
 fn old_delegation(db: &KernelDb, director: PrincipalId, reviewer: PrincipalId, granted_by: PrincipalId) {
     ensure_old_routing_schema(db);
     db.conn.execute(
@@ -232,8 +232,8 @@ fn has_table(db: &KernelDb, table: &str) -> bool {
     ).unwrap()
 }
 
-/// A context as the pre-senpai kernel wrote it: routed by `forked_from`,
-/// `played_by`, `director_id` and `reviewer_id`, with no senpai.
+/// A context as the pre-supervisor kernel wrote it: routed by `forked_from`,
+/// `played_by`, `director_id` and `reviewer_id`, with no supervisor.
 fn old_context(
     db: &KernelDb,
     ws_id: WorkspaceId,
@@ -263,27 +263,27 @@ fn set_old_routing(db: &KernelDb, ctx: &ContextRow, director: Option<PrincipalId
     ).unwrap();
 }
 
-/// The open steps from the senpai mapping through the routing drop.
-fn senpai_open_steps(conn: &Connection) -> KernelDbResult<()> {
-    KernelDb::migrate_senpai_edges(conn)?;
+/// The open steps from the supervisor mapping through the routing drop.
+fn supervisor_open_steps(conn: &Connection) -> KernelDbResult<()> {
+    KernelDb::migrate_supervisor_edges(conn)?;
     KernelDb::drop_old_routing(conn)
 }
 
-/// Run the senpai migration the way an upgrading kernel does: the marker is absent.
-fn run_senpai_migration(db: &KernelDb) -> KernelDbResult<()> {
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SENPAI_MIGRATION]).unwrap();
-    KernelDb::migrate_senpai_edges(&db.conn)
+/// Run the supervisor migration the way an upgrading kernel does: the marker is absent.
+fn run_supervisor_migration(db: &KernelDb) -> KernelDbResult<()> {
+    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SUPERVISOR_MIGRATION]).unwrap();
+    KernelDb::migrate_supervisor_edges(&db.conn)
 }
 
 /// Write the stored `senpai_ctx` of a context that predates instances.
-fn set_stored_senpai(db: &KernelDb, ctx: &ContextRow, senpai: &ContextRow) {
+fn set_stored_supervisor(db: &KernelDb, ctx: &ContextRow, supervisor: &ContextRow) {
     db.conn.execute(
         "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-        params![blob_param(senpai.context_id.as_bytes()), blob_param(ctx.context_id.as_bytes())],
+        params![blob_param(supervisor.context_id.as_bytes()), blob_param(ctx.context_id.as_bytes())],
     ).unwrap();
 }
 
-fn senpai_of(db: &KernelDb, ctx: &ContextRow) -> Option<ContextId> {
+fn supervisor_of(db: &KernelDb, ctx: &ContextRow) -> Option<ContextId> {
     db.conn.query_row(
         "SELECT senpai_ctx FROM contexts WHERE context_id = ?1",
         [blob_param(ctx.context_id.as_bytes())], |r| read_opt_context_id(r, 0),
@@ -291,15 +291,15 @@ fn senpai_of(db: &KernelDb, ctx: &ContextRow) -> Option<ContextId> {
 }
 
 fn report_of(db: &KernelDb) -> Vec<(ContextId, Option<ContextId>, String)> {
-    db.senpai_migration_report().unwrap()
+    db.supervisor_migration_report().unwrap()
 }
 
-/// The nearest-ancestor case maps exactly: each context's senpai is the
+/// The nearest-ancestor case maps exactly: each context's supervisor is the
 /// nearest context above it whose holder the old resolver named, and
 /// nothing is reported. A self-held fork skips its own seat, a
 /// holderless parent is walked past, and a root console stays a top.
 #[test]
-fn senpai_migration_maps_the_nearest_ancestor_case_exactly() {
+fn supervisor_migration_maps_the_nearest_ancestor_case_exactly() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, amy] = seed_characters(&db, &["coder", "banto", "amy"])[..] else { unreachable!() };
@@ -319,18 +319,18 @@ fn senpai_migration_maps_the_nearest_ancestor_case_exactly() {
     let under_retired = old_context(&db, ws_id, "under-retired", Some(&retired_seat), Some(coder), 10);
     assert!(db.retire_character(gone, 1).unwrap());
 
-    run_senpai_migration(&db).unwrap();
+    run_supervisor_migration(&db).unwrap();
     run_context_character_migration(&db).unwrap();
 
-    assert_eq!(senpai_of(&db, &root), None, "a root console is a top");
-    assert_eq!(senpai_of(&db, &seat), Some(root.context_id));
-    assert_eq!(senpai_of(&db, &lane), Some(seat.context_id), "the lane's reviewer was banto, who plays the seat");
-    assert_eq!(senpai_of(&db, &self_fork), Some(root.context_id), "banto cannot review itself: the nearest holder that is not banto is amy's console");
-    assert_eq!(senpai_of(&db, &holderless), Some(seat.context_id));
-    assert_eq!(senpai_of(&db, &under_holderless), Some(seat.context_id), "walked past the parent nobody holds, as the old walk did");
-    assert_eq!(senpai_of(&db, &client), Some(root.context_id), "a context nobody performs answers to the nearest holder above it");
-    assert_eq!(senpai_of(&db, &scratch), None, "a parentless system context is a top");
-    assert_eq!(senpai_of(&db, &under_retired), Some(retired_seat.context_id), "the old walk stopped at the retired holder and refused by name");
+    assert_eq!(supervisor_of(&db, &root), None, "a root console is a top");
+    assert_eq!(supervisor_of(&db, &seat), Some(root.context_id));
+    assert_eq!(supervisor_of(&db, &lane), Some(seat.context_id), "the lane's reviewer was banto, who plays the seat");
+    assert_eq!(supervisor_of(&db, &self_fork), Some(root.context_id), "banto cannot review itself: the nearest holder that is not banto is amy's console");
+    assert_eq!(supervisor_of(&db, &holderless), Some(seat.context_id));
+    assert_eq!(supervisor_of(&db, &under_holderless), Some(seat.context_id), "walked past the parent nobody holds, as the old walk did");
+    assert_eq!(supervisor_of(&db, &client), Some(root.context_id), "a context nobody performs answers to the nearest holder above it");
+    assert_eq!(supervisor_of(&db, &scratch), None, "a parentless system context is a top");
+    assert_eq!(supervisor_of(&db, &under_retired), Some(retired_seat.context_id), "the old walk stopped at the retired holder and refused by name");
     let error = db.route_review(ReviewQuery::ask(under_retired.context_id, coder)).unwrap_err().to_string();
     assert!(error.contains("gone") && error.contains("retired"), "the new resolver refuses the same way: {error}");
     assert_eq!(report_of(&db), vec![], "every one of these was the nearest-ancestor case");
@@ -346,7 +346,7 @@ fn senpai_migration_maps_the_nearest_ancestor_case_exactly() {
 /// The migration routes every context to the reviewer the old resolver
 /// would have named for its performer: same answer before and after.
 #[test]
-fn senpai_migration_preserves_the_reviewer_the_old_resolver_named() {
+fn supervisor_migration_preserves_the_reviewer_the_old_resolver_named() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, judge, amy] = seed_characters(&db, &["coder", "banto", "judge", "amy"])[..] else { unreachable!() };
@@ -360,13 +360,13 @@ fn senpai_migration_preserves_the_reviewer_the_old_resolver_named() {
     let judge_seat = old_context(&db, ws_id, "judge-seat", Some(&root), Some(judge), 5);
     let _ = judge_seat;
 
-    run_senpai_migration(&db).unwrap();
+    run_supervisor_migration(&db).unwrap();
     run_context_character_migration(&db).unwrap();
 
     for (ctx, performer, reviewer) in [(&lane, coder, banto), (&seat, banto, amy), (&judged, coder, amy)] {
         assert_eq!(db.route_review(ReviewQuery::ask(ctx.context_id, performer)).unwrap().reviewer(), reviewer, "{:?}", ctx.label);
     }
-    assert_eq!(senpai_of(&db, &judged), Some(root.context_id), "the override named amy, who holds an ancestor: nearest-ancestor case");
+    assert_eq!(supervisor_of(&db, &judged), Some(root.context_id), "the override named amy, who holds an ancestor: nearest-ancestor case");
     assert_eq!(report_of(&db), vec![]);
 }
 
@@ -374,7 +374,7 @@ fn senpai_migration_preserves_the_reviewer_the_old_resolver_named() {
 /// maps to that character's root console when it is a root, else to its
 /// most recent live context, and the context is reported with the reason.
 #[test]
-fn senpai_migration_reports_what_it_cannot_map_to_an_ancestor() {
+fn supervisor_migration_reports_what_it_cannot_map_to_an_ancestor() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, judge, bob, amy] = seed_characters(&db, &["coder", "banto", "judge", "bob", "amy"])[..] else { unreachable!() };
@@ -399,12 +399,12 @@ fn senpai_migration_reports_what_it_cannot_map_to_an_ancestor() {
     set_old_routing(&db, &delegated, Some(banto), None);
     old_delegation(&db, banto, judge, amy);
 
-    run_senpai_migration(&db).unwrap();
+    run_supervisor_migration(&db).unwrap();
 
-    assert_eq!(senpai_of(&db, &to_bob), Some(bob_console.context_id), "a root reviewer outside the lineage: its root console");
-    assert_eq!(senpai_of(&db, &to_judge), Some(newer.context_id), "else its most recent live context, never an archived one");
-    assert_eq!(senpai_of(&db, &delegated), Some(newer.context_id));
-    assert_eq!(senpai_of(&db, &seat), Some(root.context_id), "the seat itself was the nearest-ancestor case");
+    assert_eq!(supervisor_of(&db, &to_bob), Some(bob_console.context_id), "a root reviewer outside the lineage: its root console");
+    assert_eq!(supervisor_of(&db, &to_judge), Some(newer.context_id), "else its most recent live context, never an archived one");
+    assert_eq!(supervisor_of(&db, &delegated), Some(newer.context_id));
+    assert_eq!(supervisor_of(&db, &seat), Some(root.context_id), "the seat itself was the nearest-ancestor case");
     // The delegation also named the seat's other contexts of banto's direction.
     let report = report_of(&db);
     let reported: std::collections::BTreeMap<_, _> = report.iter().map(|(c, s, why)| (*c, (*s, why.clone()))).collect();
@@ -419,32 +419,32 @@ fn senpai_migration_reports_what_it_cannot_map_to_an_ancestor() {
     }
 }
 
-/// The migration runs once: a later call does not recompute senpai edges
+/// The migration runs once: a later call does not recompute supervisor edges
 /// that were moved since.
 #[test]
-fn senpai_migration_runs_once() {
+fn supervisor_migration_runs_once() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [banto, coder] = seed_characters(&db, &["banto", "coder"])[..] else { unreachable!() };
     let top = old_context(&db, ws_id, "once-top", None, Some(banto), 1);
     let other = old_context(&db, ws_id, "once-other", None, Some(banto), 2);
     let kid = old_context(&db, ws_id, "once-kid", Some(&top), Some(coder), 3);
-    run_senpai_migration(&db).unwrap();
-    assert_eq!(senpai_of(&db, &kid), Some(top.context_id));
+    run_supervisor_migration(&db).unwrap();
+    assert_eq!(supervisor_of(&db, &kid), Some(top.context_id));
 
-    set_stored_senpai(&db, &kid, &other);
-    KernelDb::migrate_senpai_edges(&db.conn).unwrap();
-    assert_eq!(senpai_of(&db, &kid), Some(other.context_id), "the marker keeps the moved edge");
+    set_stored_supervisor(&db, &kid, &other);
+    KernelDb::migrate_supervisor_edges(&db.conn).unwrap();
+    assert_eq!(supervisor_of(&db, &kid), Some(other.context_id), "the marker keeps the moved edge");
 }
 
 /// On a database with the old routing (an override, a delegation, the
-/// two tables), opening maps every context to its senpai first, then
+/// two tables), opening maps every context to its supervisor first, then
 /// drops `contexts.reviewer_id`, `contexts.director_id` and both
 /// delegation tables. Each context whose old route was not its nearest
 /// ancestor stays in the report, which keeps the old reviewer. A second
 /// open does nothing.
 #[test]
-fn opening_an_old_database_maps_the_senpai_then_drops_the_old_routing() {
+fn opening_an_old_database_maps_the_supervisor_then_drops_the_old_routing() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, judge, amy] = seed_characters(&db, &["coder", "banto", "judge", "amy"])[..] else { unreachable!() };
@@ -459,14 +459,14 @@ fn opening_an_old_database_maps_the_senpai_then_drops_the_old_routing() {
     let delegated = old_context(&db, ws_id, "delegated", Some(&seat), Some(coder), 6);
     set_old_routing(&db, &delegated, Some(banto), None);
     old_delegation(&db, banto, judge, amy);
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SENPAI_MIGRATION]).unwrap();
+    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SUPERVISOR_MIGRATION]).unwrap();
 
-    senpai_open_steps(&db.conn).unwrap();
+    supervisor_open_steps(&db.conn).unwrap();
     run_context_character_migration(&db).unwrap();
 
-    assert_eq!(senpai_of(&db, &lane), Some(seat.context_id));
-    assert_eq!(senpai_of(&db, &overridden), Some(judge_seat.context_id), "the override named judge: its live context");
-    assert_eq!(senpai_of(&db, &delegated), Some(judge_seat.context_id), "the delegation named judge too");
+    assert_eq!(supervisor_of(&db, &lane), Some(seat.context_id));
+    assert_eq!(supervisor_of(&db, &overridden), Some(judge_seat.context_id), "the override named judge: its live context");
+    assert_eq!(supervisor_of(&db, &delegated), Some(judge_seat.context_id), "the delegation named judge too");
     for column in ["reviewer_id", "director_id"] {
         assert!(!has_column(&db, "contexts", column), "contexts.{column} is dropped");
     }
@@ -482,13 +482,13 @@ fn opening_an_old_database_maps_the_senpai_then_drops_the_old_routing() {
         assert_eq!(db.route_review(ReviewQuery::ask(ctx.context_id, coder)).unwrap().reviewer(), reviewer, "{:?}", ctx.label);
     }
 
-    senpai_open_steps(&db.conn).unwrap();
+    supervisor_open_steps(&db.conn).unwrap();
     assert_eq!(report_of(&db).len(), 2, "a second open changes nothing");
 }
 
 /// A database the step-1 kernel already mapped (the marker is set) still
 /// carries the columns and tables; opening drops them and leaves every
-/// senpai as it was. A migration that refuses drops nothing, so the old
+/// supervisor as it was. A migration that refuses drops nothing, so the old
 /// routing is still there to map on the next try.
 #[test]
 fn the_drop_follows_a_recorded_mapping_and_never_a_refused_one() {
@@ -501,26 +501,26 @@ fn the_drop_follows_a_recorded_mapping_and_never_a_refused_one() {
     let seat = old_context(&db, ws_id, "banto", Some(&root), Some(banto), 2);
     let bad = old_context(&db, ws_id, "bad", Some(&seat), Some(coder), 3);
     set_old_routing(&db, &bad, Some(banto), Some(nobody));
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SENPAI_MIGRATION]).unwrap();
+    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::SUPERVISOR_MIGRATION]).unwrap();
 
-    let error = senpai_open_steps(&db.conn).unwrap_err().to_string();
+    let error = supervisor_open_steps(&db.conn).unwrap_err().to_string();
     assert!(error.contains("bad") && error.contains("nobody"), "{error}");
     assert!(has_column(&db, "contexts", "reviewer_id") && has_column(&db, "contexts", "director_id"), "a refused mapping drops nothing");
     assert!(has_table(&db, "approval_reviewer_delegations"));
 
     set_old_routing(&db, &bad, Some(banto), None);
-    set_stored_senpai(&db, &bad, &seat);
-    db.conn.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [KernelDb::SENPAI_MIGRATION]).unwrap();
-    senpai_open_steps(&db.conn).unwrap();
+    set_stored_supervisor(&db, &bad, &seat);
+    db.conn.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [KernelDb::SUPERVISOR_MIGRATION]).unwrap();
+    supervisor_open_steps(&db.conn).unwrap();
     assert!(!has_column(&db, "contexts", "reviewer_id") && !has_column(&db, "contexts", "director_id"));
     assert!(!has_table(&db, "approval_reviewer_delegations") && !has_table(&db, "approval_reviewer_delegation_events"));
-    assert_eq!(senpai_of(&db, &bad), Some(seat.context_id), "the recorded mapping is kept");
+    assert_eq!(supervisor_of(&db, &bad), Some(seat.context_id), "the recorded mapping is kept");
 }
 
 /// A context the migration cannot map refuses the whole migration, naming
-/// every such context. Nothing is written: no senpai, no report, no marker.
+/// every such context. Nothing is written: no supervisor, no report, no marker.
 #[test]
-fn senpai_migration_refuses_an_unmappable_context_and_names_each() {
+fn supervisor_migration_refuses_an_unmappable_context_and_names_each() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, nobody, gone, amy] = seed_characters(&db, &["coder", "banto", "nobody", "gone", "amy"])[..] else { unreachable!() };
@@ -541,16 +541,16 @@ fn senpai_migration_refuses_an_unmappable_context_and_names_each() {
     set_old_routing(&db, &archived_bad, Some(banto), Some(nobody));
     db.archive_context(archived_bad.context_id).unwrap();
 
-    let error = run_senpai_migration(&db).unwrap_err().to_string();
+    let error = run_supervisor_migration(&db).unwrap_err().to_string();
     assert!(error.contains("bad-override") && error.contains("nobody"), "{error}");
     assert!(error.contains("retired-override") && error.contains("gone"), "{error}");
     assert!(!error.contains("archived-bad") && !error.contains("fine"), "{error}");
     assert!(error.contains("senpai"), "{error}");
 
-    assert_eq!(senpai_of(&db, &fine), None, "a refused migration writes nothing");
+    assert_eq!(supervisor_of(&db, &fine), None, "a refused migration writes nothing");
     assert_eq!(report_of(&db), vec![]);
     let marker: bool = db.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)", [KernelDb::SENPAI_MIGRATION], |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)", [KernelDb::SUPERVISOR_MIGRATION], |r| r.get(0),
     ).unwrap();
     assert!(!marker, "so the next open tries again");
 }
@@ -558,7 +558,7 @@ fn senpai_migration_refuses_an_unmappable_context_and_names_each() {
 /// An archived context that cannot be mapped is left a top and reported;
 /// it never blocks the migration.
 #[test]
-fn senpai_migration_leaves_an_unmappable_archived_context_a_top_and_reports_it() {
+fn supervisor_migration_leaves_an_unmappable_archived_context_a_top_and_reports_it() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let [coder, banto, nobody, amy] = seed_characters(&db, &["coder", "banto", "nobody", "amy"])[..] else { unreachable!() };
@@ -572,18 +572,18 @@ fn senpai_migration_leaves_an_unmappable_archived_context_a_top_and_reports_it()
     let archived_ok = old_context(&db, ws_id, "archived-ok", Some(&seat), Some(coder), 4);
     db.archive_context(archived_ok.context_id).unwrap();
 
-    run_senpai_migration(&db).unwrap();
-    assert_eq!(senpai_of(&db, &archived), None);
-    assert_eq!(senpai_of(&db, &archived_ok), Some(seat.context_id), "archived contexts map like live ones");
+    run_supervisor_migration(&db).unwrap();
+    assert_eq!(supervisor_of(&db, &archived), None);
+    assert_eq!(supervisor_of(&db, &archived_ok), Some(seat.context_id), "archived contexts map like live ones");
     let report = report_of(&db);
     assert_eq!(report.len(), 1, "{report:?}");
     assert_eq!((report[0].0, report[0].1), (archived.context_id, None));
     assert!(report[0].2.contains("archived") && report[0].2.contains("nobody"), "{report:?}");
 }
 
-/// A kernel.db opened with no senpai marker and no report table maps its edges on `open`.
+/// A kernel.db opened with no supervisor marker and no report table maps its edges on `open`.
 #[test]
-fn opening_a_pre_senpai_database_adds_the_column_and_maps_the_edges() {
+fn opening_a_pre_supervisor_database_adds_the_column_and_maps_the_edges() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kernel.db");
     let (lane, seat, root, amy) = {
@@ -602,7 +602,7 @@ fn opening_a_pre_senpai_database_adds_the_column_and_maps_the_edges() {
         (lane, seat, root, amy)
     };
     let db = KernelDb::open(&path).unwrap();
-    assert_eq!(db.senpai_of(lane.context_id).unwrap(), Some(seat.context_id));
-    assert_eq!(db.senpai_of(seat.context_id).unwrap(), Some(root.context_id));
+    assert_eq!(db.supervisor_of(lane.context_id).unwrap(), Some(seat.context_id));
+    assert_eq!(db.supervisor_of(seat.context_id).unwrap(), Some(root.context_id));
     assert_eq!(db.lineage_root(lane.context_id).unwrap(), amy);
 }

@@ -125,7 +125,7 @@ fn new_row(label: &str) -> ContextRow {
         demoted_at: None,
         paused_at: None,
         origin_host: None,
-        performer: None, senpai_ctx: None, persona: None, board_id: None,
+        performer: None, supervisor_ctx: None, persona: None, board_id: None,
     }
 }
 
@@ -159,13 +159,13 @@ fn the_binding_lands_in_the_transaction_that_inserts_the_context() {
 
 async fn the_binding_lands_in_the_transaction_that_inserts_the_context_body() {
     let rig = Rig::new(Some(FILE)).await;
-    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let supervisor = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
     let row = new_row("direct");
     let id = row.context_id;
     let db = rig.d.kernel_db().lock();
     db.settle_authority(rig.performer).unwrap();
     let outcome: Result<(), KernelDbError> = db.in_transaction(|db| {
-        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })?;
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, supervisor: Some(supervisor) })?;
         let inside = db.get_context_binding(id)?.expect("written with the row");
         assert!(inside.allows(&Capability::Transport) && inside.allows(&Capability::Drive));
         Err(KernelDbError::Validation("rolled back".into()))
@@ -183,13 +183,13 @@ fn a_client_session_gets_the_client_table() {
 
 async fn a_client_session_gets_the_client_table_body() {
     let rig = Rig::new(Some(FILE)).await;
-    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let supervisor = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
     let row = new_row("session");
     let id = row.context_id;
     let db = rig.d.kernel_db().lock();
     db.settle_authority(rig.performer).unwrap();
     db.in_transaction(|db| {
-        insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+        insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, supervisor })
     })
     .unwrap();
     let b = db.get_context_binding(id).unwrap().unwrap();
@@ -471,11 +471,11 @@ fn a_transaction_may_not_resolve_an_unsettled_authority_file() {
 
 async fn a_transaction_may_not_resolve_an_unsettled_authority_file_body() {
     let rig = Rig::new(Some(FILE)).await;
-    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let supervisor = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
     let row = new_row("unsettled");
     let db = rig.d.kernel_db().lock();
     let outcome = db.in_transaction(|db| {
-        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, supervisor: Some(supervisor) })
     });
     let err = outcome.unwrap_err().to_string();
     assert!(err.contains("settle"), "{err}");
@@ -483,7 +483,7 @@ async fn a_transaction_may_not_resolve_an_unsettled_authority_file_body() {
     db.settle_authority(rig.performer).unwrap();
     assert!(db.character_authority_latched(rig.performer).unwrap(), "settled outside a transaction, durably");
     db.in_transaction(|db| {
-        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, supervisor: Some(supervisor) })
     })
     .unwrap();
 }
@@ -1714,14 +1714,14 @@ fn an_optional_context_servers_must_be_activated_before_a_scoped_allow() {
 
 async fn an_optional_context_servers_must_be_activated_before_a_scoped_allow_body() {
     let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
-    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let supervisor = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
     let row = new_row("session");
     let ctx = row.context_id;
     {
         let db = rig.d.kernel_db().lock();
         db.settle_authority(rig.performer).unwrap();
         db.in_transaction(|db| {
-            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, supervisor })
         })
         .unwrap();
     }
@@ -1838,14 +1838,14 @@ fn optional_context_servers_counts_only_after_activation() {
 async fn optional_context_servers_counts_only_after_activation_body() {
     let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
     // The [client] table lists it as optional; make a client-placed context.
-    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let supervisor = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
     let row = new_row("session");
     let ctx = row.context_id;
     {
         let db = rig.d.kernel_db().lock();
         db.settle_authority(rig.performer).unwrap();
         db.in_transaction(|db| {
-            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, supervisor })
         })
         .unwrap();
     }
@@ -2921,7 +2921,7 @@ async fn music_broker_shell_matrix_allow_deny_body() {
     }
     let plain = register_context(&rig.d, Some("broker-none"), None, plain_principal);
     rig.d.kernel_db().lock().update_performer(plain, Some(plain_principal)).unwrap();
-    rig.d.kernel_db().lock().set_context_senpai(plain, Some(listener)).unwrap();
+    rig.d.kernel_db().lock().set_context_supervisor(plain, Some(listener)).unwrap();
     let mut plain_binding = ContextToolBinding::new();
     plain_binding.grant(Capability::Facade("shell".into()));
     rig.d.kernel().broker().set_binding(plain, plain_binding).await.unwrap();

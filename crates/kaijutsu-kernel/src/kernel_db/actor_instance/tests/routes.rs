@@ -10,7 +10,7 @@ pub(super) fn started(db: &KernelDb, ws: WorkspaceId, parent: &ContextRow, perfo
 
 pub(super) fn rotated(db: &KernelDb, ws: WorkspaceId, from: ContextId, label: &str) -> ContextId {
     let row = db.get_context(from).unwrap().unwrap();
-    let parent = db.get_context(row.senpai_ctx.unwrap()).unwrap().unwrap();
+    let parent = db.get_context(row.supervisor_ctx.unwrap()).unwrap().unwrap();
     let next = seed_performed(db, ws, &parent, row.performer.unwrap(), label);
     db.record_rotation_start(from, next).unwrap();
     db.commit_rotation(from, next).unwrap();
@@ -28,7 +28,7 @@ pub(super) fn issuing(db: &KernelDb, sender: ContextId, requester: PrincipalId) 
 }
 
 #[test]
-fn two_requests_follow_their_own_senders_and_the_workers_current_senpai() {
+fn two_requests_follow_their_own_senders_and_the_workers_current_supervisor() {
     let db = KernelDb::temporary().unwrap();
     let ws = setup_test_db(&db);
     let console = console_row(&db);
@@ -77,7 +77,7 @@ fn two_requests_follow_their_own_senders_and_the_workers_current_senpai() {
         }
     }
     let replacement = started(&db, ws, &console, chars[2], "other-lead");
-    db.set_context_senpai(next_worker, Some(replacement)).unwrap();
+    db.set_context_supervisor(next_worker, Some(replacement)).unwrap();
     for (request, before, reply) in requests {
         let moved = db.actor_request_routes(request).unwrap();
         assert_eq!((moved.id, moved.requester), (before.id, before.requester));
@@ -112,11 +112,11 @@ fn a_missing_destination_does_not_redirect_or_hide_the_other_route() {
     let sender = started(&db, ws, &console, chars[0], "sender");
     let inv = issuing(&db, sender, chars[3]);
     let request = db.preview_actor_request(&inv, worker).unwrap().unwrap();
-    db.set_context_senpai(worker, Some(console.context_id)).unwrap();
+    db.set_context_supervisor(worker, Some(console.context_id)).unwrap();
     let root = db.actor_request_routes(&request).unwrap();
     assert_eq!(root.supervisor, None, "a console has no projected actor");
     assert_eq!(root.reply_to.unwrap().current_context, sender);
-    db.set_context_senpai(worker, Some(lead)).unwrap();
+    db.set_context_supervisor(worker, Some(lead)).unwrap();
     db.finish_turn(inv.turn.unwrap(), 2000, "end_turn").unwrap();
     db.archive_context(sender).unwrap();
     let other = started(&db, ws, &console, chars[0], "sender");

@@ -96,7 +96,7 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
         }).await;
 
         let (addr, server) = start_server_with_kernel_handle().await;
-        // Test-only standing allow for the disposable kohai actors' real
+        // Test-only standing allow for the disposable actor actors' real
         // foreground shell calls. No other context or running kernel sees it.
         server.kernel.vfs().write_all(
             std::path::Path::new("/config/kernel/gate.toml"),

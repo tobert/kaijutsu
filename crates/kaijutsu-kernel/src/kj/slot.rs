@@ -1612,7 +1612,7 @@ mod tests {
                     paused_at: None,
                     origin_host: None,
                     performer: None,
-                    senpai_ctx: None,
+                    supervisor_ctx: None,
                     persona: None, board_id: None,
                 },
                 ws,

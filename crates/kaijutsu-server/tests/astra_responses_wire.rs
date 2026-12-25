@@ -254,7 +254,7 @@ fn an_effort_span_holds_until_it_is_reset() {
 }
 
 /// Delegation runs through the shipped Astra gate. The child's reviewer
-/// follows a rotated senpai even when the reviewer reconnects from scratch.
+/// follows a rotated supervisor even when the reviewer reconnects from scratch.
 #[test]
 fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
     run_local(|| async {

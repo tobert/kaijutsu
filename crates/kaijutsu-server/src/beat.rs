@@ -311,7 +311,7 @@ impl BeatScheduler {
                 format!("beat: score context workspace for {}: {e}", track_id.as_str())
             })?;
             // The score answers to the console of the only live root.
-            let senpai = db.default_console_for(None).map_err(|e| {
+            let supervisor = db.default_console_for(None).map_err(|e| {
                 format!("beat: score context for {} has no senpai: {e}", track_id.as_str())
             })?;
             let row = ContextRow {
@@ -332,7 +332,7 @@ impl BeatScheduler {
                 workspace_id: None,
                 preset_id: None,
                 origin_host: None,
-                performer: None, senpai_ctx: Some(senpai), persona: None, board_id: None,
+                performer: None, supervisor_ctx: Some(supervisor), persona: None, board_id: None,
             };
             db.insert_placed_context(&row, ws).map_err(|e| {
                 format!("beat: creating score context for {}: {e}", track_id.as_str())
@@ -2190,7 +2190,7 @@ mod tests {
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                 preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                 demoted_at: None, paused_at: None, origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, workspace).unwrap();
             db.update_performer(context, Some(performer)).unwrap();
         }
@@ -2233,7 +2233,7 @@ mod tests {
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                 preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                 demoted_at: None, paused_at: None, origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, workspace).unwrap();
             if performer.is_some() {
                 db.update_performer(context, performer).unwrap();
@@ -3763,7 +3763,7 @@ mod tests {
                     demoted_at: None,
                     paused_at: None,
                     origin_host: None,
-                    performer: None, senpai_ctx: None, persona: None, board_id: None,
+                    performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 },
                 ws,
             )
@@ -3819,7 +3819,7 @@ mod tests {
                     demoted_at: None,
                     paused_at: None,
                     origin_host: None,
-                    performer: None, senpai_ctx: None, persona: None, board_id: None,
+                    performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
             )
@@ -4867,7 +4867,7 @@ mod tests {
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                 preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                 demoted_at: None, paused_at: None, origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, workspace).unwrap();
             db.update_performer(context, Some(performer)).unwrap();
         }
@@ -5358,7 +5358,7 @@ mod tests {
                     demoted_at: None,
                     paused_at: None,
                     origin_host: None,
-                    performer: None, senpai_ctx: None, persona: None, board_id: None,
+                    performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 },
                 ws,
             )
@@ -5499,7 +5499,7 @@ mod tests {
                 concluded_at: None, last_activity_at: None, promoted_at: None,
                 demoted_at: None, paused_at: None, workspace_id: None,
                 preset_id: None, origin_host: None, performer: None,
-                senpai_ctx: None, persona: None, board_id: None,
+                supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
             documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
         }

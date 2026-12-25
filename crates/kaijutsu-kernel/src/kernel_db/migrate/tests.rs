@@ -355,7 +355,7 @@ fn house_capability_migrates_onto_pre_existing_bindings_once() {
 }
 
 #[test]
-fn supervise_capability_migration_moves_senpai_to_supervise_once() {
+fn supervise_capability_migration_moves_supervisor_to_supervise_once() {
     use crate::mcp::{Capability, ContextToolBinding};
 
     let mut db = KernelDb::temporary().unwrap();

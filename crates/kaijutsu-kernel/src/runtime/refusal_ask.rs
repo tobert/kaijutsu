@@ -11,7 +11,7 @@ use crate::Kernel;
 
 impl Kernel {
     /// Open the ask for `turn`, the context's turn the provider refused (its
-    /// record already says `refused`), addressed to the reviewer the senpai
+    /// record already says `refused`), addressed to the reviewer the supervisor
     /// chain gives that context. Returns the new ask's id, or `None` when an
     /// ask for this turn is still open or answered and not yet settled, or
     /// when the context is private to a console owner (an assist context or a

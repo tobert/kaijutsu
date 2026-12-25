@@ -1,4 +1,4 @@
-//! Migration `context-characters-v1`: the context character table of the senpai/kohai model,
+//! Migration `context-characters-v1`: the context character table of the supervisor/actor model,
 //! written from the columns an older `contexts` row carried. `context-fold-v1`
 //! (`migrate_fold.rs`) moves its rows into `contexts`.
 
@@ -32,7 +32,7 @@ fn insert_context_character(
     conn: &Connection,
     context_id: ContextId,
     principal_id: PrincipalId,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
     persona: Option<&str>,
     created_at: i64,
 ) -> KernelDbResult<()> {
@@ -42,7 +42,7 @@ fn insert_context_character(
         params![
             blob_param(context_id.as_bytes()),
             blob_param(principal_id.as_bytes()),
-            senpai.as_ref().map(|s| s.as_bytes().to_vec()),
+            supervisor.as_ref().map(|s| s.as_bytes().to_vec()),
             persona,
             created_at,
         ],
@@ -67,7 +67,7 @@ struct MigCtx {
     model: Option<String>,
     cast_id: Option<CastId>,
     played_by: Option<PrincipalId>,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
 }
 
 impl MigCtx {
@@ -263,7 +263,7 @@ struct Note {
 #[derive(Debug, Clone)]
 struct Planned {
     principal: PrincipalId,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
 }
 
 impl KernelDb {
@@ -318,7 +318,7 @@ impl KernelDb {
                     model: r.get(7)?,
                     cast_id: read_opt_cast_id(r, 8)?,
                     played_by: read_opt_principal_id(r, 9)?,
-                    senpai: read_opt_context_id(r, 10)?,
+                    supervisor: read_opt_context_id(r, 10)?,
                 })
             })?
             .collect::<SqliteResult<_>>()?
@@ -361,7 +361,7 @@ impl KernelDb {
                 continue;
             }
             if let Some(principal) = c.played_by {
-                planned.insert(c.id, Planned { principal, senpai: c.senpai });
+                planned.insert(c.id, Planned { principal, supervisor: c.supervisor });
             }
         }
         // A judge shadow is the character of the context it judges, answering to it.
@@ -370,7 +370,7 @@ impl KernelDb {
             match planned.get(&source) {
                 Some(judged) if by_id.get(&source).is_some_and(|s| !s.is_judge_shadow()) => {
                     let principal = judged.principal;
-                    planned.insert(c.id, Planned { principal, senpai: Some(source) });
+                    planned.insert(c.id, Planned { principal, supervisor: Some(source) });
                 }
                 _ => unmapped.push((
                     c.id,
@@ -385,19 +385,19 @@ impl KernelDb {
         for id in &ids {
             let c = &by_id[id];
             let principal = planned[id].principal;
-            let mut senpai = planned[id].senpai;
-            if senpai.is_some() && root_console_of.get(id) == Some(&principal) {
+            let mut supervisor = planned[id].supervisor;
+            if supervisor.is_some() && root_console_of.get(id) == Some(&principal) {
                 notes.push(Note {
                     kind: "dropped",
                     context: Some(*id),
                     text: format!(
                         "a root console has no senpai: senpai_ctx {} is not carried",
-                        name_of(senpai.expect("checked"))
+                        name_of(supervisor.expect("checked"))
                     ),
                 });
-                senpai = None;
+                supervisor = None;
             }
-            if let Some(target) = senpai
+            if let Some(target) = supervisor
                 && !planned.contains_key(&target)
             {
                 if c.archived {
@@ -409,12 +409,12 @@ impl KernelDb {
                             name_of(target)
                         ),
                     });
-                    senpai = None;
+                    supervisor = None;
                 } else {
                     refused.push(format!("{}: its senpai {} has no context character", c.name(), name_of(target)));
                 }
             }
-            planned.get_mut(id).expect("planned").senpai = senpai;
+            planned.get_mut(id).expect("planned").supervisor = supervisor;
         }
         // A cycle: a live context in it refuses; a cycle of archived contexts is
         // broken at its newest member.
@@ -436,7 +436,7 @@ impl KernelDb {
                         let live: Vec<&ContextId> = ring.iter().filter(|c| !by_id[*c].archived).collect();
                         if live.is_empty() {
                             let newest = *ring.iter().max_by_key(|c| (by_id[*c].created_at, **c)).expect("a ring");
-                            planned.get_mut(&newest).expect("planned").senpai = None;
+                            planned.get_mut(&newest).expect("planned").supervisor = None;
                             notes.push(Note {
                                 kind: "dropped",
                                 context: Some(newest),
@@ -453,16 +453,16 @@ impl KernelDb {
                         break;
                     }
                     path.push(id);
-                    at = planned.get(&id).and_then(|p| p.senpai).filter(|s| planned.contains_key(s));
+                    at = planned.get(&id).and_then(|p| p.supervisor).filter(|s| planned.contains_key(s));
                 }
                 done.extend(path);
             }
         }
-        // A live context with no senpai must be its character's root console.
+        // A live context with no supervisor must be its character's root console.
         for id in &ids {
             let c = &by_id[id];
             let p = &planned[id];
-            if !c.archived && p.senpai.is_none() && root_console_of.get(id) != Some(&p.principal) {
+            if !c.archived && p.supervisor.is_none() && root_console_of.get(id) != Some(&p.principal) {
                 refused.push(format!(
                     "{}: it has no senpai and is not the root console of its character",
                     c.name()
@@ -498,11 +498,11 @@ impl KernelDb {
             if planned.contains_key(&c.id) || unmapped_ids.contains(&c.id) {
                 continue;
             }
-            if let Some(senpai) = c.senpai {
+            if let Some(supervisor) = c.supervisor {
                 notes.push(Note {
                     kind: "unmapped",
                     context: Some(c.id),
-                    text: format!("no performer: left without a context character; its senpai_ctx {} is kept", name_of(senpai)),
+                    text: format!("no performer: left without a context character; its senpai_ctx {} is kept", name_of(supervisor)),
                 });
             }
             if c.cast_id.is_some() || c.model.is_some() {
@@ -595,7 +595,7 @@ impl KernelDb {
         // Writes.
         for id in &ids {
             let p = &planned[id];
-            insert_context_character(&tx, *id, p.principal, p.senpai, None, by_id[id].created_at)?;
+            insert_context_character(&tx, *id, p.principal, p.supervisor, None, by_id[id].created_at)?;
         }
         for (id, slots) in &resolved {
             for (role, slot) in slots {

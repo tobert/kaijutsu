@@ -85,7 +85,7 @@ impl KjDispatcher {
             let parsed = parse_context_ref(supervisor_ref);
             let resolved = resolve_context_ref(&parsed, caller, &db);
             match resolved {
-                Ok(supervisor_id) => match db.list_kohai(supervisor_id) {
+                Ok(supervisor_id) => match db.list_actors(supervisor_id) {
                     Ok(actors) => {
                         for a in actors {
                             if seen.insert(a.context_id) {

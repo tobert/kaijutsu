@@ -69,7 +69,7 @@ fn two_senders_sharing_a_performer_keep_distinct_replies_and_refuse_guesses() {
     let a = started(&db, ws, &console, chars[0], "sender-a");
     let b = started(&db, ws, &console, chars[0], "sender-b");
     drift(&mut db, &[a, b, worker]);
-    assert_eq!(db.senpai_of(worker).unwrap(), Some(lead), "worker has its own direct supervisor");
+    assert_eq!(db.supervisor_of(worker).unwrap(), Some(lead), "worker has its own direct supervisor");
     let inv_a = issuing(&db, a, chars[3]);
     let inv_b = issuing(&db, b, chars[4]);
     let assign_a = db.reserve_actor_assignment(&inv_a, worker, "first").unwrap();
@@ -106,8 +106,8 @@ fn rotation_and_supervisor_reassignment_never_redirect_reply() {
     let sender_next = rotated(&db, ws, sender, "sender-next");
     let lead_next = rotated(&db, ws, lead, "lead-next");
     drift(&mut db, &[worker_next, sender_next]);
-    db.set_context_senpai(worker_next, Some(replacement)).unwrap();
-    assert_eq!(db.senpai_of(worker_next).unwrap(), Some(replacement), "worker has a replacement supervisor");
+    db.set_context_supervisor(worker_next, Some(replacement)).unwrap();
+    assert_eq!(db.supervisor_of(worker_next).unwrap(), Some(replacement), "worker has a replacement supervisor");
     let worker_inv = issuing(&db, worker_next, chars[1]);
     let reply = db.reserve_actor_reply(&worker_inv, Some(assignment.assignment), "result").unwrap();
     assert_eq!((reply.source_context, reply.target_context, reply.performer), (worker_next, sender_next, chars[1]));
@@ -189,7 +189,7 @@ fn failed_reply_keeps_open_and_completion_records_direct_supervisor_once() {
     let sibling_inv = issuing(&db, sibling, chars[1]);
     assert!(db.reserve_actor_reply(&sibling_inv, Some(assignment.assignment), "wrong").is_err());
     assert_eq!(db.actor_assignments(&worker_inv).unwrap()[0].state, "open", "failed reply leaves assignment open");
-    db.set_context_senpai(worker, Some(replacement)).unwrap();
+    db.set_context_supervisor(worker, Some(replacement)).unwrap();
     let reply = db.reserve_actor_reply(&worker_inv, Some(assignment.assignment), "result").unwrap();
     deliver(&db, &reply, 2);
     let worker_list = db.actor_assignments(&worker_inv).unwrap();

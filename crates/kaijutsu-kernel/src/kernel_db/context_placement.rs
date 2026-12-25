@@ -71,14 +71,14 @@ mod tests {
     fn performed(db: &KernelDb, client: bool) -> (ContextId, PrincipalId) {
         let ws = setup_test_db(db);
         let performer = seed_characters(db, &[&format!("p-{}", ContextId::new().short())])[0];
-        let senpai = make_context_row(None);
-        insert_context_with_doc(db, &senpai, ws);
+        let supervisor = make_context_row(None);
+        insert_context_with_doc(db, &supervisor, ws);
         let row = make_context_row(None);
         insert_context_with_doc(db, &row, ws);
         if client {
-            db.write_context_character_client(row.context_id, performer, Some(senpai.context_id)).unwrap();
+            db.write_context_character_client(row.context_id, performer, Some(supervisor.context_id)).unwrap();
         } else {
-            db.write_context_character(row.context_id, performer, Some(senpai.context_id), None).unwrap();
+            db.write_context_character(row.context_id, performer, Some(supervisor.context_id), None).unwrap();
         }
         (row.context_id, performer)
     }

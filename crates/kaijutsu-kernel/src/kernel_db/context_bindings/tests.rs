@@ -265,14 +265,14 @@ pub(super) mod authority {
         /// A context of the character storing `drive`, `drift` and `*`.
         pub(super) fn context(&mut self, client: bool) -> ContextId {
             let ws = setup_test_db(&self.db);
-            let senpai = make_context_row(None);
-            insert_context_with_doc(&self.db, &senpai, ws);
+            let supervisor = make_context_row(None);
+            insert_context_with_doc(&self.db, &supervisor, ws);
             let row = make_context_row(None);
             insert_context_with_doc(&self.db, &row, ws);
             if client {
-                self.db.write_context_character_client(row.context_id, self.performer, Some(senpai.context_id)).unwrap();
+                self.db.write_context_character_client(row.context_id, self.performer, Some(supervisor.context_id)).unwrap();
             } else {
-                self.db.write_context_character(row.context_id, self.performer, Some(senpai.context_id), None).unwrap();
+                self.db.write_context_character(row.context_id, self.performer, Some(supervisor.context_id), None).unwrap();
             }
             self.db.upsert_context_binding(row.context_id, &caps(&["drive", "drift", "cc", "*"])).unwrap();
             row.context_id

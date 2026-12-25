@@ -143,10 +143,10 @@ fn subagent_label(session_label: &str, subagent_type: Option<&str>, subagent: &s
 struct Placement {
     /// `forked_from` of the new context.
     parent: ContextId,
-    /// `--senpai`, when the senpai is not the caller's own context.
-    senpai: Option<ContextId>,
+    /// `--senpai`, when the supervisor is not the caller's own context.
+    supervisor: Option<ContextId>,
     /// The context the new one answers to, for the reply.
-    senpai_ctx: ContextId,
+    supervisor_ctx: ContextId,
     label: String,
     character: String,
     /// A subagent's session placement, which it takes; `None` for a session,
@@ -160,7 +160,7 @@ struct Attached {
     created: bool,
     previous: Option<ContextId>,
     parent: Option<ContextId>,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
     cwd_refused: Option<String>,
     /// For a context whose newest create lifecycle did not finish ok, of any
     /// placement: what happened to it.
@@ -175,7 +175,7 @@ impl Attached {
             "created": self.created,
             "previous_context": self.previous.map(|c| c.to_hex()),
             "parent": self.parent.map(|c| c.to_hex()),
-            "supervisor": self.senpai.map(|c| c.to_hex()),
+            "supervisor": self.supervisor.map(|c| c.to_hex()),
             "cwd_refused": self.cwd_refused,
         });
         if let Some(lifecycle) = &self.create_lifecycle {
@@ -338,7 +338,7 @@ impl KjDispatcher {
                     created: false,
                     previous: None,
                     parent: ctx.forked_from,
-                    senpai: db.senpai_of(row.context_id).map_err(|e| e.to_string())?,
+                    supervisor: db.supervisor_of(row.context_id).map_err(|e| e.to_string())?,
                     cwd_refused: None,
                     create_lifecycle: create_lifecycle_report(&db, row.context_id)?,
                 });
@@ -383,7 +383,7 @@ impl KjDispatcher {
             .context_create(
                 Some(&placement.label),
                 Some(&placement.parent.to_hex()),
-                placement.senpai.map(|s| s.to_hex()).as_deref(),
+                placement.supervisor.map(|s| s.to_hex()).as_deref(),
                 &placement.character,
                 cwd.is_some(),
                 ContextConfigArgs::with_cwd(cwd.map(str::to_owned)),
@@ -417,7 +417,7 @@ impl KjDispatcher {
             created: true,
             previous: existing.map(|row| row.context_id),
             parent: Some(placement.parent),
-            senpai: Some(placement.senpai.unwrap_or(placement.senpai_ctx)),
+            supervisor: Some(placement.supervisor.unwrap_or(placement.supervisor_ctx)),
             cwd_refused,
             create_lifecycle: create_lifecycle_report(&db, context)?,
         })
@@ -649,7 +649,7 @@ fn place_session(
     let character = performer_name(db, character, caller)?;
     let parent = live_hub_of_console(db, caller_ctx)?.unwrap_or(caller_ctx);
     let label = free_label(db, &session_label(agent, session, cwd))?;
-    Ok(Placement { parent, senpai: None, senpai_ctx: caller_ctx, label, character, inherited: None })
+    Ok(Placement { parent, supervisor: None, supervisor_ctx: caller_ctx, label, character, inherited: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,9 +683,9 @@ fn place_subagent(
     };
     let parent_label = parent_row.label.clone().unwrap_or_else(|| parent.short());
     let label = free_label(db, &subagent_label(&parent_label, subagent_type, subagent))?;
-    let senpai = (caller_ctx != parent).then_some(parent);
+    let supervisor = (caller_ctx != parent).then_some(parent);
     let inherited = Some(db.context_placement(parent).map_err(|e| e.to_string())?);
-    Ok(Placement { parent, senpai, senpai_ctx: parent, label, character, inherited })
+    Ok(Placement { parent, supervisor, supervisor_ctx: parent, label, character, inherited })
 }
 
 #[cfg(test)]
@@ -770,7 +770,7 @@ mod tests {
         let db = d.kernel_db().lock();
         let row = db.get_agent_session("claude-code", "sess-0001-abcd", "").unwrap().unwrap();
         assert_eq!(row.context_id, ctx);
-        assert_eq!(db.senpai_of(ctx).unwrap(), Some(console));
+        assert_eq!(db.supervisor_of(ctx).unwrap(), Some(console));
         let performer = db.get_context(ctx).unwrap().unwrap().performer.unwrap();
         assert_eq!(db.get_character(performer).unwrap().unwrap().name, "kohai-tester");
     }
@@ -855,7 +855,7 @@ mod tests {
     }
 
     /// From a root console whose sheet names a live hub the hub is the
-    /// parent and the console the senpai.
+    /// parent and the console the supervisor.
     ///
     /// Falsified by reading the parent from the caller's context only.
     #[tokio::test]
@@ -869,7 +869,7 @@ mod tests {
         let ctx = id(&reply["context_id"]);
         let db = d.kernel_db().lock();
         assert_eq!(db.get_context(ctx).unwrap().unwrap().forked_from, Some(hub));
-        assert_eq!(db.senpai_of(ctx).unwrap(), Some(console));
+        assert_eq!(db.supervisor_of(ctx).unwrap(), Some(console));
     }
 
     /// A hub that is archived is not placed under; the console is the parent.
@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(id(&reply["parent"]), console);
     }
 
-    /// A caller that is not a root console is both parent and senpai.
+    /// A caller that is not a root console is both parent and supervisor.
     #[tokio::test]
     async fn a_session_from_another_context_hangs_under_that_context() {
         let d = test_dispatcher().await;
@@ -942,7 +942,7 @@ mod tests {
         let child = id(&from_own["context_id"]);
         {
             let db = d.kernel_db().lock();
-            assert_eq!(db.senpai_of(child).unwrap(), Some(session_ctx));
+            assert_eq!(db.supervisor_of(child).unwrap(), Some(session_ctx));
             assert_eq!(db.get_context(child).unwrap().unwrap().performer, Some(performer));
             let row = db.get_agent_session("claude-code", "sess-0001-abcd", "agent-aaaa-1111").unwrap().unwrap();
             assert_eq!((row.context_id, row.subagent_type.as_deref()), (child, Some("Explore")));
@@ -974,17 +974,17 @@ mod tests {
     /// `session attach` creates through `context_create`, so a seat without
     /// `operator` cannot reach a banto that way; a live root character can.
     #[tokio::test]
-    async fn attach_follows_the_senpai_create_rule() {
+    async fn attach_follows_the_supervisor_create_rule() {
         let d = test_dispatcher().await;
         let (console, amy) = console(&d);
         let mut sheet = |name: &str| crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: kaijutsu_types::PrincipalId::new(), name: name.into(), created_at: 1, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false };
         d.kernel_db().lock().insert_character(&sheet("some-banto")).unwrap();
-        let mut senpai = crate::mcp::ContextToolBinding::new();
-        senpai.grant(crate::mcp::Capability::Supervise);
+        let mut supervisor = crate::mcp::ContextToolBinding::new();
+        supervisor.grant(crate::mcp::Capability::Supervise);
         let lead = register_context(&d, Some("lead"), Some(console), test_reviewer_principal());
-        d.kernel_db().lock().upsert_context_binding(lead, &senpai).unwrap();
+        d.kernel_db().lock().upsert_context_binding(lead, &supervisor).unwrap();
         let mut seat = caller_with_context(lead);
         seat.inv.actor_id = kaijutsu_types::PrincipalId::new();
         seat.inv.principal_id = kaijutsu_types::PrincipalId::new();
@@ -994,7 +994,7 @@ mod tests {
         assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty());
         let _ = &mut sheet;
 
-        d.kernel_db().lock().upsert_context_binding(console, &senpai).unwrap();
+        d.kernel_db().lock().upsert_context_binding(console, &supervisor).unwrap();
         let root = attach(&d, &amy, &["--character", "some-banto"]).await;
         assert!(!root.message().contains("only actors"), "a live root is not narrowed: {}", root.message());
     }
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, holder);
     }
 
-    /// Drive, a kohai's `done` wake, a drift wake script, a direct request,
+    /// Drive, a actor's `done` wake, a drift wake script, a direct request,
     /// and a person's prompt each start no turn in a client context whose
     /// performer has a model.
     ///
@@ -1530,14 +1530,14 @@ mod tests {
         }
         assert_eq!(blocks(&d), before, "a refused drive writes no seed");
 
-        // A kohai under the client context: its `done` script drives `.senpai --if-idle`.
+        // A actor under the client context: its `done` script drives `.senpai --if-idle`.
         let as_session = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer,
             ..caller_with_context(ctx).inv }, ..caller_with_context(ctx) };
-        let kohai = d.dispatch(&argv(&["context", "create", "kohai-tester", "--name", "client-kohai"]), &as_session).await;
-        assert!(kohai.is_ok(), "{}", kohai.message());
-        let kohai = id(&data(&kohai)["context_id"]);
-        assert_eq!(d.kernel_db().lock().senpai_of(kohai).unwrap(), Some(ctx));
-        let done = d.dispatch(&argv(&["drive", ".supervisor", "--if-idle"]), &KjCaller { privileged: true, ..caller_with_context(kohai) }).await;
+        let actor = d.dispatch(&argv(&["context", "create", "kohai-tester", "--name", "client-kohai"]), &as_session).await;
+        assert!(actor.is_ok(), "{}", actor.message());
+        let actor = id(&data(&actor)["context_id"]);
+        assert_eq!(d.kernel_db().lock().supervisor_of(actor).unwrap(), Some(ctx));
+        let done = d.dispatch(&argv(&["drive", ".supervisor", "--if-idle"]), &KjCaller { privileged: true, ..caller_with_context(actor) }).await;
         assert!(!done.is_ok() && done.message().contains("external client"), "{}", done.message());
 
         // A drift wake script runs `kj drive --if-idle` in the target.
@@ -1820,10 +1820,10 @@ mod tests {
     }
 
     /// The authority is the own seat and nothing wider: another performer, another
-    /// parent or senpai, any setting but `--cwd`, a subagent, another's seat, the
+    /// parent or supervisor, any setting but `--cwd`, a subagent, another's seat, the
     /// console, and every operator verb stay refused, and nothing is created.
     #[tokio::test]
-    async fn an_enrolled_agent_gets_no_other_placement_performer_senpai_or_verb() {
+    async fn an_enrolled_agent_gets_no_other_placement_performer_supervisor_or_verb() {
         let e = enrolled().await;
         let someone_elses = register_context(&e.d, Some("theirs"), Some(e.console), PrincipalId::new());
         let bystander = character(&e.d, "bystander", "actor");
@@ -1905,7 +1905,7 @@ mod tests {
     /// seat otherwise may not create; without it that rule refuses, and so
     /// after a revocation.
     #[tokio::test]
-    async fn the_enrollment_is_what_lets_a_non_kohai_agent_attach() {
+    async fn the_enrollment_is_what_lets_a_non_actor_agent_attach() {
         let e = enrolled_running("banto").await;
         let argv_attach = ["session", "attach", "--agent", "a", "--session", "s-banto"];
         let past = e.d.dispatch(&argv(&argv_attach), &e.agent).await;
@@ -1962,7 +1962,7 @@ mod tests {
     /// The verb gate lets an enrolled key through with the seat-bootstrap
     /// shapes only (`effect::seat_bootstrap`): its own character sheet, not the
     /// person's, another agent's or the list of characters, and no other house
-    /// or senpai verb.
+    /// or supervisor verb.
     #[tokio::test]
     async fn an_enrolled_agent_reads_only_its_own_character_sheet() {
         let e = enrolled().await;

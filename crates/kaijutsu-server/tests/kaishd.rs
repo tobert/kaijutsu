@@ -158,7 +158,7 @@ async fn call_shell(server: &SharedKernel, context: ContextId, command: &str, ba
     let (performer, reviewer) = {
         let db = server.kernel_db.lock();
         let performer = db.get_context(context).unwrap().unwrap().performer.unwrap();
-        (performer, db.context_holder(db.senpai_of(context).unwrap().unwrap()).unwrap())
+        (performer, db.context_holder(db.supervisor_of(context).unwrap().unwrap()).unwrap())
     };
     let caller = CallContext::new(performer, context, SessionId::new(), server.kernel.id()).with_actor(performer, reviewer);
     let mut arguments = json!({"command": command});

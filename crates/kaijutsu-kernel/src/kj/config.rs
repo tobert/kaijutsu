@@ -584,8 +584,8 @@ mod tests {
     async fn reset_meets_the_callers_config_reach() {
         use crate::vfs::VfsOps;
         let d = test_dispatcher_rc().await;
-        let kohai = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
-        let character = KjCaller { privileged: false, ..test_caller().with_actor(kohai, Some(test_reviewer_principal())) };
+        let actor = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
+        let character = KjCaller { privileged: false, ..test_caller().with_actor(actor, Some(test_reviewer_principal())) };
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None,
             mcp_hub_ctx: None, principal_id: test_reviewer_principal(), name: "amy".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: true }).unwrap();

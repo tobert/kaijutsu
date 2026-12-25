@@ -208,8 +208,8 @@ mod tests {
     #[tokio::test]
     async fn db_backup_is_a_persons_act() {
         let d = test_dispatcher().await;
-        let kohai = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
-        let character = test_caller().with_actor(kohai, Some(test_reviewer_principal()));
+        let actor = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
+        let character = test_caller().with_actor(actor, Some(test_reviewer_principal()));
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("refused.db");
         let refused = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &character).await;

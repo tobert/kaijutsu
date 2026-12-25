@@ -136,7 +136,7 @@ pub enum BoardWritePolicy {
     /// Posts land directly as `Status::Done`, `excluded = false`.
     #[default]
     Open,
-    /// Owner, senpai chain, and root publish directly; others land held for review.
+    /// Owner, supervisor chain, and root publish directly; others land held for review.
     Curated,
     /// Read-only except root or house.
     Locked,

@@ -35,14 +35,14 @@ pub(crate) fn supervisor_fact(
     let Some(row) = db.context_character(context_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    let supervisor = match row.senpai_ctx {
+    let supervisor = match row.supervisor_ctx {
         Some(supervisor) => {
             let context = db.get_context(supervisor).map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("supervisor context {} has no row", supervisor.short()))?;
             // A supervisor with no performer is answered for by the performer above it.
             let holder = match context.performer {
                 Some(performer) => performer,
-                None => db.senpai_holder(supervisor).map_err(|e| e.to_string())?
+                None => db.supervisor_holder(supervisor).map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("supervisor {} has no performer on its supervisor chain", supervisor.short()))?.1,
             };
             Some(SupervisorFact {

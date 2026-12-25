@@ -199,7 +199,7 @@ fn a_session_end_archives_only_when_the_process_exits() {
     });
 }
 
-/// A subagent is a child context whose senpai is the session's context.
+/// A subagent is a child context whose supervisor is the session's context.
 /// Falsified by writing the subagent's turns into the parent, or by
 /// mirroring its prompt as a tool block.
 #[test]

@@ -595,7 +595,7 @@ impl KjDispatcher {
             }
         };
         // A snapshot writes only into the caller's own context: --into may
-        // name it but no other, whatever the senpai/kohai relation (Astra,
+        // name it but no other, whatever the supervisor/actor relation (Astra,
         // 2026-12-19). Checked before any node request or CAS write.
         if target != home {
             return KjResult::Err("kj audio snapshot: --into may only name this context; the pointer block is never written into another context".into());

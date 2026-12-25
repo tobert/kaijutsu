@@ -292,7 +292,7 @@ pub fn is_held_private(db: Option<&KernelDb>, ctx: ContextId, block: &kaijutsu_t
 /// Whether the body of `block` (of `ctx`) may be read as `as_`. A block that
 /// is not a private held drift ([`is_held_private`]) always may. A private one
 /// reads only for the verified `user` key of the person who owns the console
-/// (the live root at the top of its senpai chain, as for [`may_input`]); a
+/// (the live root at the top of its supervisor chain, as for [`may_input`]); a
 /// console with no such person, a legacy model console, reads for nobody. A
 /// database error withholds. The answer comes from the tables on every call.
 ///
@@ -347,12 +347,12 @@ impl std::error::Error for InputRefusal {}
 /// draft, prompt it, run a shell in it or author a block into it.
 ///
 /// Only the owner may, and the owner is the live root person at the top of
-/// the context's senpai chain ([`KernelDb::live_lineage_root`]). A senpai or
-/// lead connection does not type into a kohai's draft. An assist context and
+/// the context's supervisor chain ([`KernelDb::live_lineage_root`]). A supervisor or
+/// lead connection does not type into a actor's draft. An assist context and
 /// a copy of one take no input here at all: the assisted submit is their only
 /// way in. A lineage with no live root (a legacy model console, a retired
 /// root, a context that is not there) refuses, and so does anything that
-/// cannot be read: a missing ancestor, a senpai cycle, a database error. The
+/// cannot be read: a missing ancestor, a supervisor cycle, a database error. The
 /// answer comes from the tables on every call.
 ///
 /// The capability checks (`facade:edit_input` and the rest) are a second
@@ -583,12 +583,12 @@ pub fn ensure_child(
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         db.in_transaction(|db| {
             crate::kj::context::insert_new_context_rows(
                 db, &row,
-                crate::kj::context::CharacterPlacement::Start { performer: actor, senpai: Some(console_ctx) },
+                crate::kj::context::CharacterPlacement::Start { performer: actor, supervisor: Some(console_ctx) },
             )?;
             db.write_initial_binding(row.context_id, &assist_binding())
         }).map_err(|e| format!("could not make the console assist context: {e}"))?;

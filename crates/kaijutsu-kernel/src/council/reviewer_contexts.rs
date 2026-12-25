@@ -115,7 +115,7 @@ pub(crate) fn reviewer_context_chain(
         if root {
             break;
         }
-        // The chain ends where the senpai climb runs out of contexts.
+        // The chain ends where the supervisor climb runs out of contexts.
         next = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, actor).above(principal)) {
             Ok(routed) => Some(routed.reviewer()),
             Err(KernelDbError::NoReviewerAbove(_)) => None,
@@ -269,7 +269,7 @@ case = "shell"
         let system = character(&f.kernel, "system", false);
         let system_seat = live_context_with(&f.kernel, "system-seat", |r| r.performer = Some(system));
         let ctx = live_context_with(&f.kernel, "odd", |r| r.performer = Some(f.coder));
-        f.kernel.kernel_db().lock().set_context_senpai(ctx, Some(system_seat)).unwrap();
+        f.kernel.kernel_db().lock().set_context_supervisor(ctx, Some(system_seat)).unwrap();
         let error = f.chain(REVIEWER_CONTEXTS_ON, ctx, f.coder).unwrap_err();
         assert!(error.contains("council-system"), "{error}");
     }

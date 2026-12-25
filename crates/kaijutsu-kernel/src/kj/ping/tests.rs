@@ -62,10 +62,10 @@ fn insert_char(
 fn register_live_context(
     d: &crate::kj::KjDispatcher,
     label: &str,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
     performer: PrincipalId,
 ) -> ContextId {
-    let ctx = register_context(d, Some(label), senpai, performer);
+    let ctx = register_context(d, Some(label), supervisor, performer);
     d.kernel_db()
         .lock()
         .update_performer(ctx, Some(performer))
@@ -84,11 +84,11 @@ async fn worker_without_drive_can_ping_sibling_and_writes_trusted_notice() {
     insert_char(&d, alice_id, "ping-alice", false);
     insert_char(&d, bob_id, "ping-bob", false);
 
-    let senpai = register_live_context(&d, "banto-room", None, banto_id);
-    let alice = register_live_context(&d, "alice-lane", Some(senpai), alice_id);
-    let bob = register_live_context(&d, "bob-lane", Some(senpai), bob_id);
+    let supervisor = register_live_context(&d, "banto-room", None, banto_id);
+    let alice = register_live_context(&d, "alice-lane", Some(supervisor), alice_id);
+    let bob = register_live_context(&d, "bob-lane", Some(supervisor), bob_id);
 
-    // Narrow alice's loadout to worker-only (no drive, senpai, operator, house).
+    // Narrow alice's loadout to worker-only (no drive, supervisor, operator, house).
     d.kernel_db()
         .lock()
         .upsert_context_binding(alice, &crate::mcp::ContextToolBinding::new())
@@ -137,9 +137,9 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
     insert_char(&d, alice_id, "hint-alice", false);
     insert_char(&d, bob_id, "hint-bob", false);
 
-    let senpai = register_live_context(&d, "hint-banto-ctx", None, banto_id);
-    let alice = register_live_context(&d, "hint-alice-ctx", Some(senpai), alice_id);
-    let bob = register_live_context(&d, "hint-bob-ctx", Some(senpai), bob_id);
+    let supervisor = register_live_context(&d, "hint-banto-ctx", None, banto_id);
+    let alice = register_live_context(&d, "hint-alice-ctx", Some(supervisor), alice_id);
+    let bob = register_live_context(&d, "hint-bob-ctx", Some(supervisor), bob_id);
 
     // Alice posts a topic to `.senpai` (the shared coordination board).
     let alice_caller = caller_with_context(alice).with_actor(alice_id, Some(banto_id));
@@ -158,7 +158,7 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
         .await;
     assert!(post.is_ok(), "board post failed: {}", post.message());
 
-    // Alice pings bob (sibling) and senpai.
+    // Alice pings bob (sibling) and supervisor.
     let res_bob = d.dispatch(&[s("ping"), s("hint-bob-ctx")], &alice_caller).await;
     assert!(res_bob.is_ok(), "ping bob failed: {}", res_bob.message());
     let bob_notice = d.block_store().block_snapshots(bob).unwrap().pop().unwrap();
@@ -177,18 +177,18 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
         "ping notice must never leak post bodies"
     );
 
-    let res_senpai = d.dispatch(&[s("ping"), s(".supervisor")], &alice_caller).await;
-    assert!(res_senpai.is_ok(), "ping senpai failed: {}", res_senpai.message());
-    let senpai_notice = d.block_store().block_snapshots(senpai).unwrap().pop().unwrap();
+    let res_supervisor = d.dispatch(&[s("ping"), s(".supervisor")], &alice_caller).await;
+    assert!(res_supervisor.is_ok(), "ping senpai failed: {}", res_supervisor.message());
+    let supervisor_notice = d.block_store().block_snapshots(supervisor).unwrap().pop().unwrap();
     assert!(
-        senpai_notice.content.contains("your actor"),
+        supervisor_notice.content.contains("your actor"),
         "expected actor relation: {}",
-        senpai_notice.content
+        supervisor_notice.content
     );
     assert!(
-        senpai_notice.content.contains("- \"CI Failures\" #1 — `kj board read '"),
+        supervisor_notice.content.contains("- \"CI Failures\" #1 — `kj board read '"),
         "expected board read hint: {}",
-        senpai_notice.content
+        supervisor_notice.content
     );
 }
 

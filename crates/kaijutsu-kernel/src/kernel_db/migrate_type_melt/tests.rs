@@ -74,12 +74,12 @@ fn an_old_database_runs_the_whole_chain_and_ends_without_the_type_columns() {
         let console = make_context_row(Some("console"));
         insert_context_with_doc(&db, &console, ws);
         db.update_performer(console.context_id, Some(banto)).unwrap();
-        db.set_context_senpai(console.context_id, Some(root_console)).unwrap();
+        db.set_context_supervisor(console.context_id, Some(root_console)).unwrap();
         set_legacy_context_type(&db, console.context_id, "console");
 
         let handoff = make_context_row(Some("handoff/banto"));
         insert_context_with_doc(&db, &handoff, ws);
-        db.set_context_senpai(handoff.context_id, Some(root_console)).unwrap();
+        db.set_context_supervisor(handoff.context_id, Some(root_console)).unwrap();
         set_legacy_context_type(&db, handoff.context_id, "handoff");
         db.set_character_handoff_ctx(banto, Some(handoff.context_id)).unwrap();
 
@@ -119,7 +119,7 @@ fn an_old_database_runs_the_whole_chain_and_ends_without_the_type_columns() {
     let row = |ctx| db.get_context(ctx).unwrap().unwrap();
     assert_eq!(row(console).label.as_deref(), Some("console"));
     assert_eq!(row(console).performer, Some(banto));
-    assert_eq!(row(console).senpai_ctx, Some(root_console));
+    assert_eq!(row(console).supervisor_ctx, Some(root_console));
     assert_eq!(row(handoff).performer, None);
     assert_eq!(row(root_console).performer, Some(amy));
     // Slots are intact.
@@ -195,7 +195,7 @@ fn an_old_database_without_the_character_type_still_votes_from_its_contexts() {
     let lane = make_context_row(Some("mcp-1"));
     insert_context_with_doc(&db, &lane, ws);
     db.update_performer(lane.context_id, Some(lead)).unwrap();
-    db.set_context_senpai(lane.context_id, Some(root_console)).unwrap();
+    db.set_context_supervisor(lane.context_id, Some(root_console)).unwrap();
     set_legacy_context_type(&db, lane.context_id, "mcp");
     db.conn.execute("ALTER TABLE characters DROP COLUMN context_type", []).unwrap();
     db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::RC_DIR_BACKFILL_MIGRATION]).unwrap();

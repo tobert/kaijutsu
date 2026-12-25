@@ -58,17 +58,17 @@ async fn fixture_with_slots(
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
-        // The reviewer holds the performer's senpai.
-        let senpai = ContextId::new();
+        // The reviewer holds the performer's supervisor.
+        let supervisor = ContextId::new();
         let ws = db.get_or_create_default_workspace(reviewer).unwrap();
         db.insert_context_with_document(&crate::ContextRow {
-            context_id: senpai, label: Some("reviewer-seat".into()), system_prompt: None,
+            context_id: supervisor, label: Some("reviewer-seat".into()), system_prompt: None,
             context_state: ContextState::Live,
             created_at: 0, created_by: reviewer,
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
             demoted_at: None, paused_at: None, origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
         db.insert_context(&crate::ContextRow {
             context_id: context, label: None, system_prompt: None,
@@ -77,9 +77,9 @@ async fn fixture_with_slots(
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
             demoted_at: None, paused_at: None, origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }).unwrap();
-        db.update_performer(senpai, Some(reviewer)).unwrap();
+        db.update_performer(supervisor, Some(reviewer)).unwrap();
         // The performer's slots give its context a `default` slot only
         // when a mock provider is wanted; without one the binding has
         // no model.
@@ -87,7 +87,7 @@ async fn fixture_with_slots(
             db.seed_test_slot_entries(actor, slot_entries).unwrap();
         }
         db.update_performer(context, Some(actor)).unwrap();
-        db.set_context_senpai(context, Some(senpai)).unwrap();
+        db.set_context_supervisor(context, Some(supervisor)).unwrap();
     }
     if let Some(mock) = mock {
         kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
@@ -117,7 +117,7 @@ fn bare_context(kernel: &Kernel, creator: PrincipalId) -> ContextId {
         forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
         preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
         demoted_at: None, paused_at: None, origin_host: None,
-        performer: None, senpai_ctx: None, persona: None, board_id: None,
+        performer: None, supervisor_ctx: None, persona: None, board_id: None,
     }, ws).unwrap();
     context
 }
@@ -742,7 +742,7 @@ async fn a_turn_that_fails_after_the_input_commits_still_returns_the_input() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
-/// A context with a senpai but no performer names the missing
+/// A context with a supervisor but no performer names the missing
 /// performer, not the reviewer walk that cannot start without one, and
 /// a headless turn's transcript carries the same text, once.
 #[tokio::test]
@@ -856,10 +856,10 @@ async fn a_turn_whose_context_has_no_model_slot_refuses_naming_the_fix() {
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
             demoted_at: None, paused_at: None, origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
-        let senpai = db.senpai_of(context).unwrap();
-        db.write_context_character(successor, performer, senpai, None).unwrap();
+        let supervisor = db.supervisor_of(context).unwrap();
+        db.write_context_character(successor, performer, supervisor, None).unwrap();
     }
     let after = kernel.blocks().insert_block_as(successor, None, None, Role::User,
         BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.inv.principal_id)).unwrap();
@@ -2935,7 +2935,7 @@ async fn media_with_different_slot_substitutes_cached_rendition_description() {
             forked_from: Some(context), fork_kind: None, archived_at: None, workspace_id: None,
             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
             demoted_at: None, paused_at: None, origin_host: None,
-            performer: Some(actor), senpai_ctx: Some(context), persona: None, board_id: None,
+            performer: Some(actor), supervisor_ctx: Some(context), persona: None, board_id: None,
         }, ws).unwrap();
         db.mark_shadow(shadow, crate::kernel_db::DESCRIBE_SHADOW).unwrap();
         drop(db);

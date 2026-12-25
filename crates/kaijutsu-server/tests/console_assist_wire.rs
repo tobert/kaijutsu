@@ -102,7 +102,7 @@ impl Rig {
             ("agent", performer, KeyRole::Unknown),
             // A second key on the agent's character, for rotation.
             ("agent2", performer, KeyRole::Unknown),
-            // A kohai agent, whose seat the kernel lets it create without `operator`.
+            // A actor agent, whose seat the kernel lets it create without `operator`.
             ("scout", scout, KeyRole::Unknown),
         ] {
             let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
@@ -150,7 +150,7 @@ impl Rig {
                             created_by: amy, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                             demoted_at: None, paused_at: None, origin_host: None, performer: None,
-                            senpai_ctx: None, persona: None, board_id: None,
+                            supervisor_ctx: None, persona: None, board_id: None,
                         },
                         workspace,
                     ).unwrap();
@@ -574,7 +574,7 @@ mod read_gate {
                     created_by: self.amy, forked_from: Some(self.console), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
                     promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: None,
-                    senpai_ctx: None, persona: None, board_id: None,
+                    supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
             ).unwrap();
@@ -599,7 +599,7 @@ mod read_gate {
                     created_by: owner, forked_from: Some(self.console), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
                     promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
-                    senpai_ctx: None, persona: None, board_id: None,
+                    supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
             ).unwrap();
@@ -1119,7 +1119,7 @@ fn the_owner_submits_to_a_collaborator_made_by_allow_once_with_no_grant() {
 }
 
 /// Who may type into a context. The owner is the live root person at the top
-/// of the context's senpai chain, and only that person's `user` key, re-read
+/// of the context's supervisor chain, and only that person's `user` key, re-read
 /// from `auth.db` on every call, edits, submits, prompts or runs a shell
 /// there. A refusal reads as a context that does not exist, and it comes
 /// before anything is written.
@@ -1560,7 +1560,7 @@ mod input_authority {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
             let bob = rig.bob_principal();
-            // A console that a model character plays, with no senpai and no root above it.
+            // A console that a model character plays, with no supervisor and no root above it.
             let legacy = ContextId::new();
             {
                 let db = rig.kernel.kernel_db.lock();
@@ -1572,7 +1572,7 @@ mod input_authority {
                         created_by: bob, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                         preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                         demoted_at: None, paused_at: None, origin_host: None, performer: None,
-                        senpai_ctx: None, persona: None, board_id: None,
+                        supervisor_ctx: None, persona: None, board_id: None,
                     },
                     workspace,
                 ).unwrap();
@@ -2107,7 +2107,7 @@ mod input_authority {
             });
         }
 
-        /// A house or senpai verb is shown or refused by the loadout of the context it
+        /// A house or supervisor verb is shown or refused by the loadout of the context it
         /// names, so reading one quietly would borrow that loadout.
         /// Reads that lazily persist, or that read the named context's own authority,
         /// are not quiet reads: the audit found each of these writes or consults it.
@@ -2130,7 +2130,7 @@ mod input_authority {
         }
 
         #[test]
-        fn a_quiet_read_of_a_house_or_senpai_verb_takes_the_gate() {
+        fn a_quiet_read_of_a_house_or_supervisor_verb_takes_the_gate() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
@@ -2316,7 +2316,7 @@ mod input_authority {
                         created_by: person, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                         preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                         demoted_at: None, paused_at: None, origin_host: None, performer: None,
-                        senpai_ctx: None, persona: None, board_id: None,
+                        supervisor_ctx: None, persona: None, board_id: None,
                     },
                     workspace,
                 ).unwrap();
@@ -2832,7 +2832,7 @@ mod wake_combined {
                     created_by: self.amy, forked_from: Some(assist), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
                     promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
-                    senpai_ctx: None, persona: None, board_id: None,
+                    supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
             ).unwrap();

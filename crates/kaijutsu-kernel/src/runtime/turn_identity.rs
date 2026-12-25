@@ -109,7 +109,7 @@ mod tests {
         }
     }
 
-    /// A routing error the senpai's holder can repair refuses; corruption and
+    /// A routing error the supervisor's holder can repair refuses; corruption and
     /// every other failure is a fault.
     #[test]
     fn routing_errors_split_into_refusals_and_faults() {
@@ -151,7 +151,7 @@ impl From<IdentityError> for String {
     }
 }
 
-/// A routing error that the senpai's holder can repair (nobody above the
+/// A routing error that the supervisor's holder can repair (nobody above the
 /// performer, a retired holder) refuses; stored state that contradicts an
 /// invariant, and every other failure, is a fault.
 fn identity_error_from(error: crate::kernel_db::KernelDbError) -> IdentityError {

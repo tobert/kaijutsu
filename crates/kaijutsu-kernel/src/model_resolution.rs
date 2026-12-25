@@ -520,7 +520,7 @@ pub fn turn_media_slots(db: &KernelDb, context_id: ContextId) -> KernelDbResult<
 }
 
 /// Where a context's guardian binding came from (most specific wins:
-/// context -> performer -> nearest senpai ancestor -> gate.toml).
+/// context -> performer -> nearest supervisor ancestor -> gate.toml).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardianSource {
     /// Bound directly on the context (`contexts.guardian_id`).
@@ -582,7 +582,7 @@ impl ResolvedGuardian {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // Public return enum; variants carry owned resolution metadata
 pub enum GuardianLookup {
-    /// No guardian character is bound on the context, its performer, or its senpai chain.
+    /// No guardian character is bound on the context, its performer, or its supervisor chain.
     None,
     /// A live guardian character with a configured model.
     Resolved(ResolvedGuardian),
@@ -697,7 +697,7 @@ pub fn resolve_guardian(db: &KernelDb, context_id: ContextId) -> KernelDbResult<
 
 /// Like [`resolve_guardian`], with an optional `gate.toml` fallback
 /// `(guardian_character_name, section_header)` applied when no context,
-/// performer, or senpai binding is set.
+/// performer, or supervisor binding is set.
 pub fn resolve_guardian_with_config(
     db: &KernelDb,
     context_id: ContextId,
@@ -715,23 +715,23 @@ pub fn resolve_guardian_with_config(
         return resolve_guardian_character(db, gid, GuardianSource::Performer(db.name_for(performer_id)));
     }
     let mut visited = std::collections::HashSet::from([context_id]);
-    let mut cursor = row.senpai_ctx;
-    let mut self_matched_senpai: Option<(String, GuardianSource)> = None;
-    while let Some(senpai_id) = cursor {
-        if !visited.insert(senpai_id) || visited.len() > 64 {
+    let mut cursor = row.supervisor_ctx;
+    let mut self_matched_supervisor: Option<(String, GuardianSource)> = None;
+    while let Some(supervisor_id) = cursor {
+        if !visited.insert(supervisor_id) || visited.len() > 64 {
             break;
         }
-        let Some(senpai_row) = db.get_context(senpai_id)? else { break };
-        if let Some(gid) = db.get_context_guardian(senpai_id)? {
-            let label = senpai_row.label.unwrap_or_else(|| senpai_id.short());
+        let Some(supervisor_row) = db.get_context(supervisor_id)? else { break };
+        if let Some(gid) = db.get_context_guardian(supervisor_id)? {
+            let label = supervisor_row.label.unwrap_or_else(|| supervisor_id.short());
             if row.performer != Some(gid) {
                 return resolve_guardian_character(db, gid, GuardianSource::Supervisor(label));
             }
-            if self_matched_senpai.is_none() {
-                self_matched_senpai = Some((db.name_for(gid), GuardianSource::Supervisor(label)));
+            if self_matched_supervisor.is_none() {
+                self_matched_supervisor = Some((db.name_for(gid), GuardianSource::Supervisor(label)));
             }
         }
-        cursor = senpai_row.senpai_ctx;
+        cursor = supervisor_row.supervisor_ctx;
     }
     if let Some((gname, section)) = config_fallback {
         let source = GuardianSource::GateConfig(section.to_string());
@@ -757,7 +757,7 @@ pub fn resolve_guardian_with_config(
         }
         return resolve_guardian_character(db, sheet.principal_id, source);
     }
-    if let Some((guardian_name, source)) = self_matched_senpai {
+    if let Some((guardian_name, source)) = self_matched_supervisor {
         return Ok(GuardianLookup::Misconfigured {
             guardian_name: guardian_name.clone(),
             source: source.clone(),

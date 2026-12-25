@@ -58,7 +58,7 @@ impl KjDispatcher {
         if let Some(performer) = row.performer.filter(|p| *p != caller.inv.actor_id) {
             lines.push(format!("performed by {}", db.name_for(performer)));
         }
-        if let Some(supervisor) = row.senpai_ctx {
+        if let Some(supervisor) = row.supervisor_ctx {
             let name = db.context_name(supervisor);
             lines.push(format!("supervisor: {name}"));
             data["supervisor"] = serde_json::json!({"context_id": supervisor.to_hex(), "name": name});
@@ -104,7 +104,7 @@ mod tests {
     }
 
     /// A session context's whoami names its character, the person it acts
-    /// for, its senpai, and the session it mirrors. Falsified by reporting
+    /// for, its supervisor, and the session it mirrors. Falsified by reporting
     /// the requester as the character, or by dropping the session.
     #[tokio::test]
     async fn whoami_in_a_session_context_names_who_where_and_the_session() {

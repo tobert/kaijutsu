@@ -312,10 +312,10 @@ impl World {
         );
     }
 
-    fn set_senpai(&self, ctx: &ContextRow, senpai: &ContextRow) {
+    fn set_supervisor(&self, ctx: &ContextRow, supervisor: &ContextRow) {
         self.exec(
             "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-            params![blob_param(senpai.context_id.as_bytes()), blob_param(ctx.context_id.as_bytes())],
+            params![blob_param(supervisor.context_id.as_bytes()), blob_param(ctx.context_id.as_bytes())],
         );
     }
 
@@ -412,7 +412,7 @@ fn write_copies_the_cast_and_fills_unset_parameters_from_the_model_row() {
     let image = w.db.context_slot(conv.context_id, "image").unwrap().unwrap();
     assert_eq!((image.backend_id, image.max_tokens), (w.nagaya, None), "a council server needs no max_tokens");
     assert_eq!(row.persona.as_deref(), Some("be terse"));
-    assert_eq!((row.principal_id, row.senpai_ctx), (who, None));
+    assert_eq!((row.principal_id, row.supervisor_ctx), (who, None));
     assert_eq!(w.cc(&conv), Some(row));
 }
 
@@ -928,7 +928,7 @@ fn a_context_may_have_no_slot_for_a_role() {
 /// The triggers: a context's slots are never changed or deleted, its
 /// principal and persona never change, and `senpai_ctx` stays movable.
 #[test]
-fn slots_principal_and_persona_are_never_changed_but_the_senpai_moves() {
+fn slots_principal_and_persona_are_never_changed_but_the_supervisor_moves() {
     let w = world();
     let house = w.house();
     let who = w.character("coder");
@@ -955,8 +955,8 @@ fn slots_principal_and_persona_are_never_changed_but_the_senpai_moves() {
     assert_eq!(w.cc(&conv).unwrap().persona.as_deref(), Some("persona"));
     assert_eq!(w.slots(&conv).len(), 3);
 
-    w.db.set_context_senpai(conv.context_id, Some(other.context_id)).unwrap();
-    assert_eq!(w.cc(&conv).unwrap().senpai_ctx, Some(other.context_id), "senpai_ctx is the one column that moves");
+    w.db.set_context_supervisor(conv.context_id, Some(other.context_id)).unwrap();
+    assert_eq!(w.cc(&conv).unwrap().supervisor_ctx, Some(other.context_id), "senpai_ctx is the one column that moves");
     w.exec("UPDATE contexts SET label = 'renamed' WHERE context_id = ?1", params![blob_param(conv.context_id.as_bytes())]);
 }
 
@@ -997,16 +997,16 @@ fn the_performer_and_the_root_console_are_read_from_the_context_character() {
     assert_eq!(w.db.root_console(who).unwrap(), None, "only a root character has a console");
 }
 
-/// A context row carries its performer, senpai and persona: they are
+/// A context row carries its performer, supervisor and persona: they are
 /// columns of the row, written with it and read back.
 #[test]
-fn a_context_row_stores_its_performer_senpai_and_persona() {
+fn a_context_row_stores_its_performer_supervisor_and_persona() {
     let w = world();
     let who = w.character("coder");
-    let senpai = w.ctx("senpai", "coder", None, None);
+    let supervisor = w.ctx("senpai", "coder", None, None);
     let mut row = make_context_row(Some("stores-columns"));
     row.performer = Some(who);
-    row.senpai_ctx = Some(senpai.context_id);
+    row.supervisor_ctx = Some(supervisor.context_id);
     row.persona = Some("persona".to_string());
     w.db.insert_document(&DocumentRow {
         document_id: row.context_id,
@@ -1019,9 +1019,9 @@ fn a_context_row_stores_its_performer_senpai_and_persona() {
     }).unwrap();
     w.db.insert_context(&row).unwrap();
     let read = w.db.get_context(row.context_id).unwrap().unwrap();
-    assert_eq!((read.performer, read.senpai_ctx, read.persona.as_deref()), (Some(who), Some(senpai.context_id), Some("persona")));
+    assert_eq!((read.performer, read.supervisor_ctx, read.persona.as_deref()), (Some(who), Some(supervisor.context_id), Some("persona")));
     let character = w.db.context_character(row.context_id).unwrap().unwrap();
-    assert_eq!((character.principal_id, character.senpai_ctx), (who, Some(senpai.context_id)));
+    assert_eq!((character.principal_id, character.supervisor_ctx), (who, Some(supervisor.context_id)));
 }
 
 #[test]
@@ -1044,9 +1044,9 @@ fn a_context_gets_one_context_character_once() {
 
 /// A fork copies its source's context character: the same principal and
 /// persona, every slot verbatim even after the cast changed, and the source
-/// as senpai. Written through the transaction a fork uses.
+/// as supervisor. Written through the transaction a fork uses.
 #[test]
-fn a_fork_copies_the_slots_verbatim_and_takes_the_forker_as_senpai() {
+fn a_fork_copies_the_slots_verbatim_and_takes_the_forker_as_supervisor() {
     let mut w = world();
     let house = w.house();
     let lead = w.character("lead");
@@ -1066,7 +1066,7 @@ fn a_fork_copies_the_slots_verbatim_and_takes_the_forker_as_senpai() {
 
     let copy = w.db.context_character(child.context_id).unwrap().expect("the fork has a context character");
     assert_eq!((copy.principal_id, copy.persona.as_deref()), (who, Some("persona")));
-    assert_eq!(copy.senpai_ctx, Some(source.context_id), "the forker, not the forker's senpai");
+    assert_eq!(copy.supervisor_ctx, Some(source.context_id), "the forker, not the forker's senpai");
     assert_eq!(content(w.db.list_context_slots(child.context_id).unwrap()), content(w.slots(&source)), "slots are copied verbatim");
     assert_eq!(w.db.context_slot(child.context_id, "model").unwrap().unwrap().model, "ds-flash", "not the edited cast");
     assert_eq!(w.db.get_context(child.context_id).unwrap().unwrap().performer, Some(who));
@@ -1079,10 +1079,10 @@ fn a_fork_copies_the_slots_verbatim_and_takes_the_forker_as_senpai() {
 }
 
 /// A rotation's successor is the same character with slots copied fresh from
-/// the character and the predecessor's senpai, through the placement `kj context
+/// the character and the predecessor's supervisor, through the placement `kj context
 /// rotate` writes.
 #[test]
-fn a_rotation_copies_fresh_slots_and_keeps_the_predecessors_senpai() {
+fn a_rotation_copies_fresh_slots_and_keeps_the_predecessors_supervisor() {
     let w = world();
     let house = w.house();
     let lead = w.character("lead");
@@ -1100,7 +1100,7 @@ fn a_rotation_copies_fresh_slots_and_keeps_the_predecessors_senpai() {
     insert_new_context_rows(&w.db, &successor, CharacterPlacement::Rotate { predecessor: lane.context_id }).unwrap();
 
     let copy = w.db.context_character(successor.context_id).unwrap().unwrap();
-    assert_eq!((copy.principal_id, copy.senpai_ctx), (who, Some(seat.context_id)), "the same character, the predecessor's senpai");
+    assert_eq!((copy.principal_id, copy.supervisor_ctx), (who, Some(seat.context_id)), "the same character, the predecessor's senpai");
     let slot = w.db.context_slot(successor.context_id, "model").unwrap().unwrap();
     assert_eq!((slot.model.as_str(), slot.backend_id), ("claude-x", w.anthropic), "slots are read fresh from the character");
     let old = w.db.context_slot(lane.context_id, "model").unwrap().unwrap();
@@ -1132,15 +1132,15 @@ fn root_ctx_moves_at_commit_rotation() {
     assert_eq!(w.db.root_console(amy).unwrap(), Some(successor.context_id), "the commit moves the console");
     assert_eq!(w.db.root_console(bob).unwrap(), Some(bob_console.context_id), "another root's console stays");
     assert!(w.db.get_context(old.context_id).unwrap().unwrap().is_archived());
-    assert_eq!(w.db.senpai_of(old.context_id).unwrap(), Some(successor.context_id), "the archived console answers to its successor, so promote and move can repair it");
-    assert_eq!(w.db.senpai_of(bob_console.context_id).unwrap(), None, "another root's console stays a top");
-    assert_eq!(w.db.senpai_of(successor.context_id).unwrap(), None, "the successor is the top");
+    assert_eq!(w.db.supervisor_of(old.context_id).unwrap(), Some(successor.context_id), "the archived console answers to its successor, so promote and move can repair it");
+    assert_eq!(w.db.supervisor_of(bob_console.context_id).unwrap(), None, "another root's console stays a top");
+    assert_eq!(w.db.supervisor_of(successor.context_id).unwrap(), None, "the successor is the top");
 }
 
-/// A live context a root character performs, with no senpai, that no
+/// A live context a root character performs, with no supervisor, that no
 /// character's `root_ctx` names is a rotation's successor that never
 /// committed. Boot archives it and leaves the console, a person's context
-/// with a senpai, a context with no performer, a top a model character
+/// with a supervisor, a context with no performer, a top a model character
 /// performs, and archived rows alone. Falsified by selecting by label.
 #[test]
 fn an_uncommitted_root_successor_is_archived_and_nothing_else() {
@@ -1174,7 +1174,7 @@ fn an_uncommitted_root_successor_is_archived_and_nothing_else() {
 }
 
 #[test]
-fn the_kohai_and_the_live_contexts_of_a_character_are_read_from_the_edge() {
+fn the_actor_and_the_live_contexts_of_a_character_are_read_from_the_edge() {
     let w = world();
     let [lead, coder] = [w.character("lead"), w.character("coder")];
     let seat = w.ctx("seat", "lead", None, None);
@@ -1187,18 +1187,18 @@ fn the_kohai_and_the_live_contexts_of_a_character_are_read_from_the_edge() {
     }
     w.db.archive_context(gone.context_id).unwrap();
 
-    assert_eq!(w.db.kohai_of(seat.context_id).unwrap(), vec![a.context_id, b.context_id], "live kohai, oldest first");
+    assert_eq!(w.db.actors_of(seat.context_id).unwrap(), vec![a.context_id, b.context_id], "live kohai, oldest first");
     assert_eq!(w.db.character_live_contexts(coder).unwrap(), vec![a.context_id, b.context_id]);
     assert_eq!(w.db.character_live_contexts(lead).unwrap(), vec![seat.context_id]);
-    assert!(w.db.kohai_of(a.context_id).unwrap().is_empty());
+    assert!(w.db.actors_of(a.context_id).unwrap().is_empty());
 }
 
 // ── Migration `context-characters-v1` ───────────────────────────────
 
 /// Every performed context gets a context character of its performer with
-/// the senpai it had; a root console has none and a handoff log gets none.
+/// the supervisor it had; a root console has none and a handoff log gets none.
 #[test]
-fn performed_contexts_get_context_characters_with_their_senpai() {
+fn performed_contexts_get_context_characters_with_their_supervisor() {
     let w = legacy_world();
     let house = w.house();
     let [amy, lead, coder] = [w.character("amy"), w.character("lead"), w.character("coder")];
@@ -1213,14 +1213,14 @@ fn performed_contexts_get_context_characters_with_their_senpai() {
         params![blob_param(handoff.context_id.as_bytes()), blob_param(lead.as_bytes())],
     );
     let seat = w.ctx("seat", "coder", Some(lead), None);
-    w.set_senpai(&seat, &console);
+    w.set_supervisor(&seat, &console);
     let lane = w.ctx("lane", "coder", Some(coder), Some(&seat));
-    w.set_senpai(&lane, &seat);
+    w.set_supervisor(&lane, &seat);
     let scratch = w.ctx("scratch", "default", None, None);
 
     w.migrate().unwrap();
 
-    let row = |ctx: &ContextRow| w.cc(ctx).map(|r| (r.principal_id, r.senpai_ctx));
+    let row = |ctx: &ContextRow| w.cc(ctx).map(|r| (r.principal_id, r.supervisor_ctx));
     assert_eq!(row(&console), Some((amy, None)), "a root console has no senpai");
     assert_eq!(row(&seat), Some((lead, Some(console.context_id))));
     assert_eq!(row(&lane), Some((coder, Some(seat.context_id))));
@@ -1239,7 +1239,7 @@ fn a_judge_shadow_gets_the_character_of_the_context_it_judges() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let seat = w.ctx("seat", "coder", Some(who), None);
-    w.set_senpai(&seat, &console);
+    w.set_supervisor(&seat, &console);
     let live_shadow = w.ctx("shadow", "judge", None, Some(&seat));
     let old_shadow = w.ctx("old-shadow", "judge", None, Some(&seat));
     w.set_cast(&live_shadow, house);
@@ -1250,7 +1250,7 @@ fn a_judge_shadow_gets_the_character_of_the_context_it_judges() {
 
     for shadow in [&live_shadow, &old_shadow] {
         let row = w.cc(shadow).unwrap_or_else(|| panic!("{:?} has a context character", shadow.label));
-        assert_eq!((row.principal_id, row.senpai_ctx), (who, Some(seat.context_id)), "archived shadows are found too");
+        assert_eq!((row.principal_id, row.supervisor_ctx), (who, Some(seat.context_id)), "archived shadows are found too");
     }
     assert_eq!(
         w.slots(&live_shadow).into_iter().map(|s| s.role).collect::<Vec<_>>(),
@@ -1300,8 +1300,8 @@ fn a_shared_cast_is_copied_into_each_context() {
     w.console(amy, &console);
     let a = w.ctx("a", "coder", Some(one), None);
     let b = w.ctx("b", "coder", Some(two), None);
-    w.set_senpai(&a, &console);
-    w.set_senpai(&b, &console);
+    w.set_supervisor(&a, &console);
+    w.set_supervisor(&b, &console);
 
     w.migrate().unwrap();
 
@@ -1323,9 +1323,9 @@ fn a_context_with_an_override_keeps_its_model() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let seat = w.ctx("seat", "coder", Some(who), None);
-    w.set_senpai(&seat, &console);
+    w.set_supervisor(&seat, &console);
     let overridden = w.ctx("overridden", "coder", Some(who), Some(&seat));
-    w.set_senpai(&overridden, &seat);
+    w.set_supervisor(&overridden, &seat);
     w.set_override(&overridden, "anthropic", "claude-x");
 
     w.migrate().unwrap();
@@ -1352,7 +1352,7 @@ fn a_context_resolved_through_llm_defaults_keeps_that_model() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let ctx = w.ctx("plain", "coder", Some(who), None);
-    w.set_senpai(&ctx, &console);
+    w.set_supervisor(&ctx, &console);
 
     w.migrate().unwrap();
 
@@ -1376,7 +1376,7 @@ fn max_tokens_is_pinned_slot_then_model_then_defaults_then_64000() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let ctx = w.ctx("pins", "coder", Some(who), None);
-    w.set_senpai(&ctx, &console);
+    w.set_supervisor(&ctx, &console);
 
     w.migrate().unwrap();
 
@@ -1393,7 +1393,7 @@ fn an_unresolvable_context_gets_no_slot_and_is_listed() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let ctx = w.ctx("lost", "coder", Some(who), None);
-    w.set_senpai(&ctx, &console);
+    w.set_supervisor(&ctx, &console);
 
     w.migrate().unwrap();
 
@@ -1414,13 +1414,13 @@ fn a_self_edge_or_a_cycle_among_live_contexts_refuses_the_whole_migration_naming
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let fine = w.ctx("fine", "coder", Some(who), None);
-    w.set_senpai(&fine, &console);
+    w.set_supervisor(&fine, &console);
     let a = w.ctx("loop-a", "coder", Some(who), None);
     let b = w.ctx("loop-b", "coder", Some(who), None);
-    w.set_senpai(&a, &b);
-    w.set_senpai(&b, &a);
+    w.set_supervisor(&a, &b);
+    w.set_supervisor(&b, &a);
     let own = w.ctx("own-senpai", "coder", Some(who), None);
-    w.set_senpai(&own, &own);
+    w.set_supervisor(&own, &own);
 
     let error = w.migrate().unwrap_err().to_string();
 
@@ -1442,21 +1442,21 @@ fn a_cycle_among_archived_contexts_is_broken_and_listed() {
     w.console(amy, &console);
     let a = w.ctx("old-a", "coder", Some(who), None);
     let b = w.ctx("old-b", "coder", Some(who), None);
-    w.set_senpai(&a, &b);
-    w.set_senpai(&b, &a);
+    w.set_supervisor(&a, &b);
+    w.set_supervisor(&b, &a);
     w.archive(&a);
     w.archive(&b);
 
     w.migrate().unwrap();
 
-    assert_eq!(w.cc(&b).unwrap().senpai_ctx, None, "broken at the newest member");
-    assert_eq!(w.cc(&a).unwrap().senpai_ctx, Some(b.context_id));
+    assert_eq!(w.cc(&b).unwrap().supervisor_ctx, None, "broken at the newest member");
+    assert_eq!(w.cc(&a).unwrap().supervisor_ctx, Some(b.context_id));
     let dropped: Vec<_> = w.notes("dropped").into_iter().filter_map(|n| n.context_id).collect();
     assert_eq!(dropped, vec![b.context_id]);
 }
 
 #[test]
-fn a_live_context_with_no_senpai_that_is_not_a_root_console_refuses() {
+fn a_live_context_with_no_supervisor_that_is_not_a_root_console_refuses() {
     let w = legacy_world();
     let house = w.house();
     let [amy, who] = [w.character("amy"), w.character("coder")];
@@ -1473,9 +1473,9 @@ fn a_live_context_with_no_senpai_that_is_not_a_root_console_refuses() {
     assert!(!error.contains("archived-top"), "only live contexts refuse: {error}");
     assert_eq!(w.cc(&stray), None, "nothing was written");
 
-    w.set_senpai(&stray, &console);
+    w.set_supervisor(&stray, &console);
     w.migrate().unwrap();
-    assert_eq!(w.cc(&archived).unwrap().senpai_ctx, None, "an archived top is carried as it was");
+    assert_eq!(w.cc(&archived).unwrap().supervisor_ctx, None, "an archived top is carried as it was");
 }
 
 #[test]
@@ -1488,17 +1488,17 @@ fn values_the_migration_does_not_carry_are_reported() {
     w.console(amy, &console);
     // A root console's senpai_ctx.
     let elsewhere = w.ctx("elsewhere", "default", None, None);
-    w.set_senpai(&console, &elsewhere);
+    w.set_supervisor(&console, &elsewhere);
     let seat = w.ctx("seat", "coder", Some(lead), None);
-    w.set_senpai(&seat, &console);
+    w.set_supervisor(&seat, &console);
     // A context nobody plays: its senpai_ctx, cast and override run nothing.
     let unplayed = w.ctx("unplayed", "coder", None, None);
-    w.set_senpai(&unplayed, &seat);
+    w.set_supervisor(&unplayed, &seat);
     w.set_cast(&unplayed, house);
     w.set_override(&unplayed, "anthropic", "claude-x");
-    // An archived context whose senpai has no context character.
+    // An archived context whose supervisor has no context character.
     let archived = w.ctx("archived-lane", "coder", Some(nobody), None);
-    w.set_senpai(&archived, &unplayed);
+    w.set_supervisor(&archived, &unplayed);
     w.archive(&archived);
 
     w.migrate().unwrap();
@@ -1507,17 +1507,17 @@ fn values_the_migration_does_not_carry_are_reported() {
         w.notes(kind).iter().any(|n| n.context_id == Some(ctx.context_id) && n.note.contains(needle))
     };
     assert!(about("dropped", &console, "root console"), "{:?}", w.notes("dropped"));
-    assert_eq!(w.cc(&console).unwrap().senpai_ctx, None);
+    assert_eq!(w.cc(&console).unwrap().supervisor_ctx, None);
     assert!(about("unmapped", &unplayed, "senpai_ctx"), "{:?}", w.notes("unmapped"));
     assert!(about("dropped", &unplayed, "cast"), "{:?}", w.notes("dropped"));
     assert!(about("dropped", &archived, "no context character"), "{:?}", w.notes("dropped"));
-    assert_eq!(w.cc(&archived).unwrap().senpai_ctx, None);
+    assert_eq!(w.cc(&archived).unwrap().supervisor_ctx, None);
     assert_eq!(w.cc(&unplayed), None);
 }
 
-/// A live context whose senpai has no context character refuses.
+/// A live context whose supervisor has no context character refuses.
 #[test]
-fn a_live_context_under_a_senpai_without_a_context_character_refuses() {
+fn a_live_context_under_a_supervisor_without_a_context_character_refuses() {
     let w = legacy_world();
     let house = w.house();
     let [amy, who] = [w.character("amy"), w.character("coder")];
@@ -1526,7 +1526,7 @@ fn a_live_context_under_a_senpai_without_a_context_character_refuses() {
     w.console(amy, &console);
     let unplayed = w.ctx("unplayed", "coder", None, None);
     let lane = w.ctx("lane", "coder", Some(who), None);
-    w.set_senpai(&lane, &unplayed);
+    w.set_supervisor(&lane, &unplayed);
 
     let error = w.migrate().unwrap_err().to_string();
     assert!(error.contains("lane") && error.contains("unplayed") && error.contains("no context character"), "{error}");
@@ -1551,7 +1551,7 @@ fn live_contexts_without_a_gate_or_distill_slot_are_listed() {
     let c = w.ctx("gone", "coder", Some(gone), None);
     let shadow = w.ctx("shadow", "judge", None, Some(&a));
     for ctx in [&a, &b, &c] {
-        w.set_senpai(ctx, &console);
+        w.set_supervisor(ctx, &console);
     }
     w.archive(&c);
 
@@ -1575,7 +1575,7 @@ fn the_migration_runs_once() {
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
     let seat = w.ctx("seat", "coder", Some(who), None);
-    w.set_senpai(&seat, &console);
+    w.set_supervisor(&seat, &console);
     w.migrate().unwrap();
     let later = w.ctx("later", "coder", Some(who), None);
 
@@ -1622,7 +1622,7 @@ fn an_open_carries_the_old_columns_into_context_characters_then_drops_them() {
     w.default_cast(lead, house);
     let console = w.ctx("amy", "root", Some(amy), None);
     w.console(amy, &console);
-    // The senpai migration maps each edge from `forked_from` first.
+    // The supervisor migration maps each edge from `forked_from` first.
     let seat = w.ctx("seat", "coder", Some(lead), Some(&console));
     let overridden = w.ctx("overridden", "coder", Some(who), Some(&seat));
     w.set_override(&overridden, "anthropic", "claude-x");
@@ -1665,13 +1665,13 @@ fn an_open_carries_the_old_columns_into_context_characters_then_drops_them() {
     assert_eq!(w.db.get_context(seat.context_id).unwrap().unwrap().performer, Some(lead), "the performer was carried before the column went");
     let slot = w.db.context_slot(overridden.context_id, "coder").unwrap().expect("the override's slot");
     assert_eq!((slot.backend_id, slot.model.as_str()), (w.anthropic, "claude-x"), "the override was carried into the slots");
-    assert_eq!(w.db.senpai_of(overridden.context_id).unwrap(), Some(seat.context_id), "the senpai edge was carried");
+    assert_eq!(w.db.supervisor_of(overridden.context_id).unwrap(), Some(seat.context_id), "the senpai edge was carried");
     assert_eq!(w.count("turns"), 1, "a turn survives the open");
     assert_eq!(w.count("presets"), 1, "a preset survives the loss of its columns");
     assert_eq!(w.count("senpai_migration_report"), 1, "kj context info still reads the report");
 
     KernelDb::apply_additive_migrations(&w.db.conn).unwrap();
-    assert_eq!(w.db.senpai_of(overridden.context_id).unwrap(), Some(seat.context_id), "a second open changes nothing");
+    assert_eq!(w.db.supervisor_of(overridden.context_id).unwrap(), Some(seat.context_id), "a second open changes nothing");
 }
 
 /// The drop refuses before `context-characters-v1` has recorded its mapping:
@@ -1747,25 +1747,25 @@ fn insert_new_context_rows_refuses_a_performer_with_no_sheet() {
     let row = make_context_row(Some("new"));
 
     let start = insert_new_context_rows(
-        &w.db, &row, CharacterPlacement::Start { performer: sheetless, senpai: Some(top.context_id) },
+        &w.db, &row, CharacterPlacement::Start { performer: sheetless, supervisor: Some(top.context_id) },
     ).unwrap_err().to_string();
     assert!(start.contains("character"), "{start}");
     assert!(w.db.get_context(row.context_id).unwrap().is_none(), "nothing was written");
 }
 
-/// A context with no senpai must be performed by a LIVE root character: a
+/// A context with no supervisor must be performed by a LIVE root character: a
 /// retired root has no console to make. The root flag alone still makes a
 /// person for the wire facts. Falsified by checking the root flag alone.
 #[test]
-fn only_a_live_root_performs_a_context_with_no_senpai() {
+fn only_a_live_root_performs_a_context_with_no_supervisor() {
     let w = world();
     let amy = w.character("amy");
     w.db.update_character_root(amy, true).unwrap();
     let top = w.ctx("amy-top", "default", None, None);
-    assert!(w.db.check_senpai_edge(top.context_id, Some(amy), None).is_ok(), "a live root may");
+    assert!(w.db.check_supervisor_edge(top.context_id, Some(amy), None).is_ok(), "a live root may");
 
     w.db.retire_character(amy, 2).unwrap();
-    let error = w.db.check_senpai_edge(top.context_id, Some(amy), None).unwrap_err().to_string();
+    let error = w.db.check_supervisor_edge(top.context_id, Some(amy), None).unwrap_err().to_string();
     assert!(error.contains("needs a supervisor") && error.contains("live root"), "{error}");
     assert!(w.db.is_person(amy).unwrap(), "a retired root is still a person for the facts");
     assert!(!w.db.is_live_person(amy).unwrap());

@@ -1,6 +1,6 @@
-//! Tests for the senpai edge through the general verbs: `kj context
-//! info|list --senpai|set --senpai`, `kj drift push .senpai`, the `.senpai`
-//! context reference, and `kj context create`'s senpai placement.
+//! Tests for the supervisor edge through the general verbs: `kj context
+//! info|list --supervisor|set --supervisor`, `kj drift push .supervisor`, the `.supervisor`
+//! context reference, and `kj context create`'s supervisor placement.
 
 use kaijutsu_types::{ContextId, PrincipalId};
 
@@ -57,7 +57,7 @@ fn data(result: &KjResult) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn context_info_names_the_senpai_its_holder_the_root_and_the_reviewer() {
+async fn context_info_names_the_supervisor_its_holder_the_root_and_the_reviewer() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let shown = d.dispatch(&[s("context"), s("info")], &caller(h.coder, h.lane)).await;
@@ -85,11 +85,11 @@ async fn context_info_names_the_senpai_its_holder_the_root_and_the_reviewer() {
     assert!(self::data(&top)["supervisor"].is_null());
 }
 
-/// The holder of the lane's senpai (banto) may move it under a context
+/// The holder of the lane's supervisor (banto) may move it under a context
 /// banto holds, but not under one it does not; the lineage root (amy)
 /// may move it anywhere in its lineage. The move reroutes the asks.
 #[tokio::test]
-async fn context_move_moves_a_kohai_under_the_rule_and_reroutes_its_asks() {
+async fn context_move_moves_a_actor_under_the_rule_and_reroutes_its_asks() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let lane = h.lane.to_hex();
@@ -100,7 +100,7 @@ async fn context_move_moves_a_kohai_under_the_rule_and_reroutes_its_asks() {
     )), "{}", refused.message());
     let moved = d.dispatch(&[s("context"), s("set"), lane.clone(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.judge_seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
     assert_eq!(d.kernel().resolve_context_review(h.lane).await.unwrap().reviewer.name, "judge");
     let back = d.dispatch(&[s("context"), s("set"), h.other.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.banto, h.seat)).await;
     assert!(back.is_ok(), "banto holds other-lane's senpai and the target seat: {}", back.message());
@@ -109,7 +109,7 @@ async fn context_move_moves_a_kohai_under_the_rule_and_reroutes_its_asks() {
 /// A root character's console is the top of its lineage, and a judge
 /// shadow answers to the context it shadows: `kj context set --senpai` moves
 /// neither, even for the lineage root. A judge shadow is a context the
-/// council made as one, whose parent is its senpai.
+/// council made as one, whose parent is its supervisor.
 ///
 /// Falsified by telling a shadow by its label: a context another character
 /// performs moves.
@@ -120,17 +120,17 @@ async fn context_move_refuses_a_root_console_and_a_judge_shadow() {
     let refused = d.dispatch(&[s("context"), s("set"), h.root.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(!refused.is_ok(), "a root console has no senpai");
     assert!(refused.message().contains("root console"), "{}", refused.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.root).unwrap(), None);
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.root).unwrap(), None);
 
     let judge = d.kernel_db().lock().get_character_by_name("judge").unwrap().unwrap().principal_id;
     let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.amy);
     d.kernel_db().lock().update_performer(shadow, Some(judge)).unwrap();
     d.kernel_db().lock().mark_judge_shadow(shadow).unwrap();
-    assert_eq!(d.kernel_db().lock().senpai_of(shadow).unwrap(), Some(h.lane));
+    assert_eq!(d.kernel_db().lock().supervisor_of(shadow).unwrap(), Some(h.lane));
     let refused = d.dispatch(&[s("context"), s("set"), shadow.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(!refused.is_ok(), "a judge shadow stays under the context it shadows");
     assert!(refused.message().contains("judge shadow"), "{}", refused.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(shadow).unwrap(), Some(h.lane));
+    assert_eq!(d.kernel_db().lock().supervisor_of(shadow).unwrap(), Some(h.lane));
 
     let moved = d.dispatch(&[s("context"), s("set"), h.other.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(moved.is_ok(), "a context no judge performs moves: {}", moved.message());
@@ -161,7 +161,7 @@ fn give_judge_a_council_model(d: &KjDispatcher) -> PrincipalId {
 }
 
 /// A gate.toml that does not load refuses nothing for a judge shadow: an
-/// ordinary fork, whose parent is its senpai, still moves.
+/// ordinary fork, whose parent is its supervisor, still moves.
 ///
 /// Falsified by refusing every context shaped like a shadow when gate.toml
 /// does not load.
@@ -172,36 +172,36 @@ async fn context_move_moves_an_ordinary_fork_when_gate_toml_does_not_load() {
     write_gate_toml(&d, "[council\nthis is not toml").await;
     let moved = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.judge_seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
 }
 
 /// A character whose model is on a council server plays chat contexts like
-/// any other: its kohai that answers to its parent is no judge shadow, so it
+/// any other: its actor that answers to its parent is no judge shadow, so it
 /// moves, whether or not gate.toml loads.
 ///
 /// Falsified by telling a judge shadow by its performer's backend.
 #[tokio::test]
-async fn context_move_moves_a_kohai_whose_character_has_a_council_model() {
+async fn context_move_moves_a_actor_whose_character_has_a_council_model() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let judge = give_judge_a_council_model(&d);
     for gate in ["[global]\n", "[council\nthis is not toml"] {
         write_gate_toml(&d, gate).await;
-        let kohai = register_context(&d, None, Some(h.lane), h.amy);
-        d.kernel_db().lock().update_performer(kohai, Some(judge)).unwrap();
-        let moved = d.dispatch(&[s("context"), s("set"), kohai.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+        let actor = register_context(&d, None, Some(h.lane), h.amy);
+        d.kernel_db().lock().update_performer(actor, Some(judge)).unwrap();
+        let moved = d.dispatch(&[s("context"), s("set"), actor.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
         assert!(moved.is_ok(), "{gate:?}: {}", moved.message());
-        assert_eq!(d.kernel_db().lock().senpai_of(kohai).unwrap(), Some(h.seat));
+        assert_eq!(d.kernel_db().lock().supervisor_of(actor).unwrap(), Some(h.seat));
     }
 }
 
 /// `kj context archive` of a context archives its judge shadow in the same
 /// transaction, says so, and marks the shadow archived in the drift router,
-/// which frees its label there. A kohai the same character performs, which
+/// which frees its label there. A actor the same character performs, which
 /// the council did not make, stays live.
 ///
 /// Falsified by archiving the shadow's row and leaving the router holding it
-/// live, or by archiving the kohai as a shadow.
+/// live, or by archiving the actor as a shadow.
 #[tokio::test]
 async fn archiving_a_context_archives_its_judge_shadow_in_the_row_and_the_router() {
     let d = test_dispatcher().await;
@@ -210,26 +210,26 @@ async fn archiving_a_context_archives_its_judge_shadow_in_the_row_and_the_router
     let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.amy);
     d.kernel_db().lock().update_performer(shadow, Some(judge)).unwrap();
     d.kernel_db().lock().mark_judge_shadow(shadow).unwrap();
-    let kohai = register_context(&d, Some("judge-kohai"), Some(h.lane), h.amy);
-    d.kernel_db().lock().update_performer(kohai, Some(judge)).unwrap();
+    let actor = register_context(&d, Some("judge-kohai"), Some(h.lane), h.amy);
+    d.kernel_db().lock().update_performer(actor, Some(judge)).unwrap();
     let confirmed = KjCaller { confirmed: true, ..caller(h.amy, h.root) };
     let archived = d.dispatch(&[s("context"), s("archive"), h.lane.to_hex()], &confirmed).await;
     assert!(archived.is_ok(), "{}", archived.message());
     assert!(archived.message().contains("judge shadow judge-lane"), "{}", archived.message());
     assert!(d.kernel_db().lock().get_context(shadow).unwrap().unwrap().archived_at.is_some());
-    assert!(d.kernel_db().lock().get_context(kohai).unwrap().unwrap().archived_at.is_none(), "the kohai is no shadow");
+    assert!(d.kernel_db().lock().get_context(actor).unwrap().unwrap().archived_at.is_none(), "the kohai is no shadow");
     let router = d.drift_router().read();
     assert_eq!(router.context_state(shadow), Some(kaijutsu_types::ContextState::Archived));
     assert!(router.resolve_context("judge-lane").is_err(), "the router frees the label");
 }
 
 /// `kj context set --senpai` refuses the context itself and a sibling (the rule), a
-/// cycle, a senpai with no live holder, and a context with pending asks.
+/// cycle, a supervisor with no live holder, and a context with pending asks.
 #[tokio::test]
-async fn context_move_refuses_the_rule_a_cycle_a_holderless_senpai_and_pending_asks() {
+async fn context_move_refuses_the_rule_a_cycle_a_holderless_supervisor_and_pending_asks() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let set = |ctx: ContextId, senpai: ContextId| vec![s("context"), s("set"), ctx.to_hex(), s("--supervisor"), senpai.to_hex()];
+    let set = |ctx: ContextId, supervisor: ContextId| vec![s("context"), s("set"), ctx.to_hex(), s("--supervisor"), supervisor.to_hex()];
     for refused in [h.coder, h.sibling] {
         let result = d.dispatch(&set(h.lane, h.root), &caller(refused, h.lane)).await;
         assert!(!result.is_ok());
@@ -240,7 +240,7 @@ async fn context_move_refuses_the_rule_a_cycle_a_holderless_senpai_and_pending_a
     let cycle = d.dispatch(&set(h.seat, h.lane), &caller(h.amy, h.root)).await;
     assert!(!cycle.is_ok() && cycle.message().contains("cycle"), "{}", cycle.message());
 
-    // A context with no performer and no senpai has nobody to answer for the kohai.
+    // A context with no performer and no supervisor has nobody to answer for the actor.
     let empty = register_context(&d, Some("nobody-holds"), Some(h.root), h.amy);
     d.kernel_db().lock().conn_for_ledger().execute_batch(&format!(
         "DROP TRIGGER contexts_performer_fixed; DROP TRIGGER contexts_senpai_required;
@@ -259,13 +259,13 @@ async fn context_move_refuses_the_rule_a_cycle_a_holderless_senpai_and_pending_a
     assert!(outcome.ask.is_some());
     let pending = d.dispatch(&set(h.lane, h.judge_seat), &caller(h.amy, h.root)).await;
     assert!(!pending.is_ok() && pending.message().contains("pending asks"), "{}", pending.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.seat), "every refusal changed nothing");
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat), "every refusal changed nothing");
 }
 
-/// Setting the senpai again clears the migration's note, which `kj context
+/// Setting the supervisor again clears the migration's note, which `kj context
 /// info` prints until then.
 #[tokio::test]
-async fn context_info_prints_the_migration_note_until_the_senpai_is_set_again() {
+async fn context_info_prints_the_migration_note_until_the_supervisor_is_set_again() {
     let d = test_dispatcher().await;
     let h = house(&d);
     d.kernel_db().lock().conn_for_ledger().execute(
@@ -282,7 +282,7 @@ async fn context_info_prints_the_migration_note_until_the_senpai_is_set_again() 
 }
 
 /// The context-character migration's notes for a context print with the
-/// senpai migration's, and only that context's.
+/// supervisor migration's, and only that context's.
 #[tokio::test]
 async fn context_info_prints_the_context_character_migration_notes() {
     let d = test_dispatcher().await;
@@ -319,7 +319,7 @@ async fn context_info_prints_the_context_character_migration_notes() {
 }
 
 #[tokio::test]
-async fn list_senpai_lists_the_live_contexts_that_answer_to_a_context() {
+async fn list_supervisor_lists_the_live_contexts_that_answer_to_a_context() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let gone = register_context(&d, Some("gone-lane"), Some(h.seat), h.amy);
@@ -340,7 +340,7 @@ async fn list_senpai_lists_the_live_contexts_that_answer_to_a_context() {
 }
 
 /// `kj context create` makes a new context performed by the named
-/// character. Its senpai is the caller's context, and its slots copy the
+/// character. Its supervisor is the caller's context, and its slots copy the
 /// character's slots.
 #[tokio::test]
 async fn context_create_makes_a_context_character_under_the_callers_context() {
@@ -354,7 +354,7 @@ async fn context_create_makes_a_context_character_under_the_callers_context() {
     let character = db.context_character(fresh.context_id).unwrap().expect("the new context has a context character");
     assert_eq!(character.principal_id, h.coder);
     assert_eq!(fresh.created_by, h.banto, "the requester made it");
-    assert_eq!(character.senpai_ctx, Some(h.seat), "its senpai is the caller's context");
+    assert_eq!(character.supervisor_ctx, Some(h.seat), "its senpai is the caller's context");
     assert!(db.list_context_slots(fresh.context_id).unwrap().is_empty(), "the character has no slot to copy");
     assert_eq!(fresh.performer, Some(h.coder));
     drop(db);
@@ -364,7 +364,7 @@ async fn context_create_makes_a_context_character_under_the_callers_context() {
 /// `--senpai` names any context it is given, and only when the caller's
 /// character is that context's character or its lineage root; `--parent` is provenance only and may differ.
 #[tokio::test]
-async fn context_create_senpai_needs_the_caller_to_hold_it_or_be_its_root() {
+async fn context_create_supervisor_needs_the_caller_to_hold_it_or_be_its_root() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let create = |label: &str, extra: &[&str]| {
@@ -383,22 +383,22 @@ async fn context_create_senpai_needs_the_caller_to_hold_it_or_be_its_root() {
     assert_eq!(row.forked_from, Some(h.lane), "--parent records provenance");
     {
         let db = d.kernel_db().lock();
-        assert_eq!(db.senpai_of(row.context_id).unwrap(), Some(h.judge_seat), "--senpai routes");
+        assert_eq!(db.supervisor_of(row.context_id).unwrap(), Some(h.judge_seat), "--senpai routes");
     }
 
     let own = d.dispatch(&create("by-holder", &["--supervisor", "banto-seat"]), &caller(h.banto, h.lane)).await;
     assert!(own.is_ok(), "banto holds banto-seat: {}", own.message());
     let row = d.kernel_db().lock().find_context_by_label("by-holder").unwrap().unwrap();
     assert_eq!(row.forked_from, Some(h.lane));
-    assert_eq!(d.kernel_db().lock().senpai_of(row.context_id).unwrap(), Some(h.seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(row.context_id).unwrap(), Some(h.seat));
 }
 
-/// `kj drift push .senpai` lands the text in the senpai's log as a drift
+/// `kj drift push .senpai` lands the text in the supervisor's log as a drift
 /// block from the reporting context, with no context id to type. A
-/// context with no senpai, an archived senpai and an empty report are
+/// context with no supervisor, an archived supervisor and an empty report are
 /// refused, and nothing lands.
 #[tokio::test]
-async fn drift_push_senpai_drifts_the_text_to_the_senpai_and_needs_no_id() {
+async fn drift_push_supervisor_drifts_the_text_to_the_supervisor_and_needs_no_id() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for ctx in [h.root, h.seat, h.lane] {
@@ -450,7 +450,7 @@ async fn context_create_needs_a_live_character_caller() {
     assert!(d.kernel_db().lock().find_context_by_label("orphan").unwrap().is_none());
 }
 
-/// A fork is a kohai of the context it forked from: the verbs read the
+/// A fork is a actor of the context it forked from: the verbs read the
 /// edge of the context they name, and moving a fork moves that fork only.
 #[tokio::test]
 async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
@@ -482,15 +482,15 @@ async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
     let moved = d.dispatch(&[s("context"), s("set"), s("lane-fork"), s("--supervisor"), s("judge-seat")], &caller(h.amy, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     let db = d.kernel_db().lock();
-    assert_eq!(db.senpai_of(fork).unwrap(), Some(h.judge_seat));
-    assert_eq!(db.senpai_of(h.lane).unwrap(), Some(h.seat), "the lane stays where it was");
+    assert_eq!(db.supervisor_of(fork).unwrap(), Some(h.judge_seat));
+    assert_eq!(db.supervisor_of(h.lane).unwrap(), Some(h.seat), "the lane stays where it was");
 }
 
 /// Archiving a context archives that context only. A push to it and a
 /// `kj context set --senpai` onto it refuse, and the contexts that answer to it stay live. Promoting it
 /// makes both work again.
 #[tokio::test]
-async fn an_archived_senpai_refuses_pushes_and_sets_until_promoted() {
+async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for ctx in [h.root, h.seat, h.lane, h.other] {
@@ -506,8 +506,8 @@ async fn an_archived_senpai_refuses_pushes_and_sets_until_promoted() {
     {
         let db = d.kernel_db().lock();
         assert!(db.get_context(h.seat).unwrap().unwrap().is_archived());
-        for kohai in [h.lane, h.other, h.root] {
-            assert!(!db.get_context(kohai).unwrap().unwrap().is_archived(), "archive named only the seat");
+        for actor in [h.lane, h.other, h.root] {
+            assert!(!db.get_context(actor).unwrap().unwrap().is_archived(), "archive named only the seat");
         }
     }
 
@@ -517,7 +517,7 @@ async fn an_archived_senpai_refuses_pushes_and_sets_until_promoted() {
     assert_eq!(drifts(h.seat), 0, "a refused report lands nothing");
     let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(!onto.is_ok() && onto.message().contains("is archived"), "{}", onto.message());
-    // The contexts stranded under the archived senpai are found by it.
+    // The contexts stranded under the archived supervisor are found by it.
     let stranded = d.dispatch(&[s("context"), s("list"), s("--supervisor"), h.seat.to_hex()], &caller(h.coder, h.lane)).await;
     assert_eq!(data(&stranded), serde_json::json!(["lane", "other-lane"]), "{}", stranded.message());
 
@@ -568,7 +568,7 @@ async fn context_move_refuses_while_a_fork_of_the_context_has_a_pending_ask() {
 /// `.senpai` follows `senpai_ctx` and `.parent` follows `forked_from`, in any
 /// order. A step with nothing to follow names the context and the step.
 #[tokio::test]
-async fn the_senpai_ref_chain_follows_senpai_and_parent_steps_in_any_order() {
+async fn the_supervisor_ref_chain_follows_supervisor_and_parent_steps_in_any_order() {
     let d = test_dispatcher().await;
     let h = house(&d);
     // lane: forked from banto-seat, but now answers to judge-seat (forked from amy).
@@ -601,7 +601,7 @@ async fn the_senpai_ref_chain_follows_senpai_and_parent_steps_in_any_order() {
 
 /// `kj context set --senpai` is one act per call: it names no other option.
 #[tokio::test]
-async fn context_set_senpai_conflicts_with_the_other_set_options() {
+async fn context_set_supervisor_conflicts_with_the_other_set_options() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for extra in [
@@ -617,25 +617,25 @@ async fn context_set_senpai_conflicts_with_the_other_set_options() {
         assert!(!refused.is_ok(), "{argv:?}: {}", refused.message());
         assert!(refused.message().contains("cannot be used with"), "{argv:?}: {}", refused.message());
     }
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.seat), "a conflict changed nothing");
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat), "a conflict changed nothing");
 }
 
 /// `kj context set --senpai <ctx>` with no context names the current one, and
 /// `kj context list --senpai` refuses `--tree`.
 #[tokio::test]
-async fn context_set_senpai_defaults_to_the_current_context_and_list_senpai_refuses_tree() {
+async fn context_set_supervisor_defaults_to_the_current_context_and_list_supervisor_refuses_tree() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let moved = d.dispatch(&[s("context"), s("set"), s("--supervisor"), s("judge-seat")], &caller(h.amy, h.lane)).await;
     assert!(moved.is_ok(), "{}", moved.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.judge_seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
     let tree = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("."), s("--tree")], &caller(h.amy, h.root)).await;
     assert!(!tree.is_ok() && tree.message().contains("cannot be used with"), "{}", tree.message());
 }
 
 /// `kj senpai` is gone, not aliased: every old subcommand is unknown.
 #[tokio::test]
-async fn kj_senpai_is_gone() {
+async fn kj_supervisor_is_gone() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for argv in [
@@ -650,9 +650,9 @@ async fn kj_senpai_is_gone() {
     }
 }
 
-/// The bespoke senpai verbs are gone: the general verbs do their work.
+/// The bespoke supervisor verbs are gone: the general verbs do their work.
 #[tokio::test]
-async fn the_bespoke_senpai_verbs_are_gone() {
+async fn the_bespoke_supervisor_verbs_are_gone() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for argv in [
@@ -665,10 +665,10 @@ async fn the_bespoke_senpai_verbs_are_gone() {
     }
 }
 
-/// `kj context list --senpai` names an archived senpai by label or by the
+/// `kj context list --senpai` names an archived supervisor by label or by the
 /// short id `kj context info` prints, and still lists its live contexts.
 #[tokio::test]
-async fn list_senpai_finds_the_contexts_stranded_under_an_archived_senpai() {
+async fn list_supervisor_finds_the_contexts_stranded_under_an_archived_supervisor() {
     let d = test_dispatcher().await;
     let h = house(&d);
     d.kernel_db().lock().archive_context(h.seat).unwrap();
@@ -683,7 +683,7 @@ async fn list_senpai_finds_the_contexts_stranded_under_an_archived_senpai() {
 
 /// Two archived contexts that match one prefix refuse and name the candidates.
 #[tokio::test]
-async fn list_senpai_refuses_an_ambiguous_archived_senpai() {
+async fn list_supervisor_refuses_an_ambiguous_archived_supervisor() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let (a, b) = (register_context(&d, Some("old-a"), Some(h.root), h.amy), register_context(&d, Some("old-b"), Some(h.root), h.amy));
@@ -697,12 +697,12 @@ async fn list_senpai_refuses_an_ambiguous_archived_senpai() {
 
 /// An empty `--senpai` is a refusal, not the current context.
 #[tokio::test]
-async fn an_empty_senpai_value_refuses_on_set_and_create() {
+async fn an_empty_supervisor_value_refuses_on_set_and_create() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let set = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), s("")], &caller(h.amy, h.root)).await;
     assert!(!set.is_ok() && set.message().contains("--supervisor needs a context"), "{}", set.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat));
     let create = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("empty-senpai"), s("--supervisor"), s("")], &caller(h.banto, h.seat)).await;
     assert!(!create.is_ok() && create.message().contains("--supervisor needs a context"), "{}", create.message());
     assert!(d.kernel_db().lock().find_context_by_label("empty-senpai").unwrap().is_none());
@@ -710,7 +710,7 @@ async fn an_empty_senpai_value_refuses_on_set_and_create() {
 
 /// A claimed ask is unresolved too, so it blocks the move like a pending one.
 #[tokio::test]
-async fn context_set_senpai_refuses_while_an_ask_is_claimed() {
+async fn context_set_supervisor_refuses_while_an_ask_is_claimed() {
     let d = test_dispatcher().await;
     let h = house(&d);
     let gate_caller = { let base = caller(h.coder, h.lane); KjCaller { inv: crate::invocation::Invocation { reviewer_id: Some(h.banto), ..base.inv.clone() }, ..base } };
@@ -720,5 +720,5 @@ async fn context_set_senpai_refuses_while_an_ask_is_claimed() {
     approval_ledger::claim::claim(d.kernel_db().lock().conn_for_ledger(), &ask.request_id, h.banto.as_bytes()).unwrap();
     let result = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(!result.is_ok() && result.message().contains("pending asks"), "{}", result.message());
-    assert_eq!(d.kernel_db().lock().senpai_of(h.lane).unwrap(), Some(h.seat));
+    assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat));
 }

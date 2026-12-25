@@ -1,4 +1,4 @@
-//! Senpai edge migration, pre-character-slot columns, and structural edge drops.
+//! Supervisor edge migration, pre-character-slot columns, and structural edge drops.
 
 use super::*;
 
@@ -36,10 +36,10 @@ impl KernelDb {
         Ok(())
     }
 
-    pub(super) const SENPAI_MIGRATION: &'static str = "senpai-edges-v1";
+    pub(super) const SUPERVISOR_MIGRATION: &'static str = "senpai-edges-v1";
 
     /// Set `senpai_ctx` for every context from what routed it before the
-    /// senpai edge (`docs/senpai-kohai.md`, "Migration"), once. The old
+    /// supervisor edge (`docs/senpai-kohai.md`, "Migration"), once. The old
     /// columns and tables are read where they still exist;
     /// [`Self::drop_old_routing`] removes them after this has run.
     ///
@@ -47,7 +47,7 @@ impl KernelDb {
     /// resolver would have, acting as C's performer:
     ///
     /// - With an explicit reviewer override, or else the director's active
-    ///   delegation, the reviewer R is that character. The senpai is the
+    ///   delegation, the reviewer R is that character. The supervisor is the
     ///   nearest strict ancestor of C whose holder is R. With none, it is R's
     ///   root console when R is a root, else R's most recent live context
     ///   other than C; either is reported.
@@ -60,11 +60,11 @@ impl KernelDb {
     /// A live context that fits none of these refuses the whole migration,
     /// naming each one; nothing is written. An archived one is left a top and
     /// reported instead, since it answers no asks.
-    pub(super) fn migrate_senpai_edges(conn: &Connection) -> KernelDbResult<()> {
+    pub(super) fn migrate_supervisor_edges(conn: &Connection) -> KernelDbResult<()> {
         use std::collections::{BTreeMap, HashMap};
         let done: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
-            [Self::SENPAI_MIGRATION], |row| row.get(0),
+            [Self::SUPERVISOR_MIGRATION], |row| row.get(0),
         )?;
         if done {
             return Ok(());
@@ -126,7 +126,7 @@ impl KernelDb {
 
         enum Plan {
             Top,
-            Senpai { senpai: ContextId, note: Option<String>, old_reviewer: Option<PrincipalId> },
+            Supervisor { supervisor: ContextId, note: Option<String>, old_reviewer: Option<PrincipalId> },
             Unmapped(String),
         }
 
@@ -170,7 +170,7 @@ impl KernelDb {
                     Some(_) => {}
                 }
                 if let Some(ancestor) = chain.iter().find(|a| holder(a) == Some(reviewer)) {
-                    return Plan::Senpai { senpai: ancestor.context_id, note: None, old_reviewer: Some(reviewer) };
+                    return Plan::Supervisor { supervisor: ancestor.context_id, note: None, old_reviewer: Some(reviewer) };
                 }
                 let who = name_of(reviewer);
                 let sheet = &characters[&reviewer];
@@ -178,8 +178,8 @@ impl KernelDb {
                     .and_then(|ctx| by_id.get(&ctx))
                     .filter(|r| r.archived_at.is_none() && r.context_id != c.context_id);
                 if let Some(console) = console {
-                    return Plan::Senpai {
-                        senpai: console.context_id,
+                    return Plan::Supervisor {
+                        supervisor: console.context_id,
                         note: Some(format!(
                             "its {source} named {who}, who holds nothing above it: mapped to {who}'s root console; \
                              set its senpai again with `kj context set '<ctx>' --senpai '<ctx>'`"
@@ -191,8 +191,8 @@ impl KernelDb {
                     .filter(|o| o.archived_at.is_none() && o.played_by == Some(reviewer) && o.context_id != c.context_id)
                     .max_by_key(|o| (o.created_at, o.context_id));
                 return match recent {
-                    Some(recent) => Plan::Senpai {
-                        senpai: recent.context_id,
+                    Some(recent) => Plan::Supervisor {
+                        supervisor: recent.context_id,
                         note: Some(format!(
                             "its {source} named {who}, who holds nothing above it: mapped to {who}'s most recent live context; \
                              set its senpai again with `kj context set '<ctx>' --senpai '<ctx>'`"
@@ -207,7 +207,7 @@ impl KernelDb {
             // The old walk, acting as the performer (or as nobody).
             for ancestor in chain {
                 if let Some(h) = holder(ancestor) && Some(h) != c.played_by {
-                    return Plan::Senpai { senpai: ancestor.context_id, note: None, old_reviewer: Some(h) };
+                    return Plan::Supervisor { supervisor: ancestor.context_id, note: None, old_reviewer: Some(h) };
                 }
             }
             Plan::Top
@@ -219,10 +219,10 @@ impl KernelDb {
         for c in &contexts {
             match plan(c) {
                 Plan::Top => { assigned.insert(c.context_id, None); }
-                Plan::Senpai { senpai, note, old_reviewer } => {
-                    assigned.insert(c.context_id, Some(senpai));
+                Plan::Supervisor { supervisor, note, old_reviewer } => {
+                    assigned.insert(c.context_id, Some(supervisor));
                     if let Some(note) = note {
-                        report.push((c.context_id, Some(senpai), note, old_reviewer));
+                        report.push((c.context_id, Some(supervisor), note, old_reviewer));
                     }
                 }
                 Plan::Unmapped(why) if c.archived_at.is_some() => {
@@ -260,26 +260,26 @@ impl KernelDb {
         }
 
         let now = now_millis();
-        for (context, senpai) in &assigned {
+        for (context, supervisor) in &assigned {
             tx.execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-                params![senpai.as_ref().map(|id| id.as_bytes().to_vec()), blob_param(context.as_bytes())],
+                params![supervisor.as_ref().map(|id| id.as_bytes().to_vec()), blob_param(context.as_bytes())],
             )?;
         }
-        for (context, senpai, note, old_reviewer) in &report {
+        for (context, supervisor, note, old_reviewer) in &report {
             tx.execute(
                 "INSERT OR REPLACE INTO senpai_migration_report (context_id, senpai_ctx, note, old_reviewer, recorded_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     blob_param(context.as_bytes()),
-                    senpai.as_ref().map(|id| id.as_bytes().to_vec()),
+                    supervisor.as_ref().map(|id| id.as_bytes().to_vec()),
                     note,
                     old_reviewer.as_ref().map(|id| id.as_bytes().to_vec()),
                     now,
                 ],
             )?;
         }
-        tx.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [Self::SENPAI_MIGRATION])?;
+        tx.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [Self::SUPERVISOR_MIGRATION])?;
         tx.commit()?;
         info!(
             mapped = assigned.values().filter(|s| s.is_some()).count(),
@@ -289,10 +289,10 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Drop the routing the senpai edge replaced: `contexts.reviewer_id`,
+    /// Drop the routing the supervisor edge replaced: `contexts.reviewer_id`,
     /// `contexts.director_id`, and the delegation table and its events
     /// (`docs/senpai-kohai.md`, "Removed"). Runs only once
-    /// [`Self::migrate_senpai_edges`] has recorded its mapping, which read
+    /// [`Self::migrate_supervisor_edges`] has recorded its mapping, which read
     /// them; a mapping that refused leaves them for the next open. What they
     /// said survives as each context's `senpai_ctx`, and, where that was not
     /// the nearest ancestor, as the old reviewer in `senpai_migration_report`.
@@ -300,7 +300,7 @@ impl KernelDb {
     pub(super) fn drop_old_routing(conn: &Connection) -> KernelDbResult<()> {
         let mapped: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
-            [Self::SENPAI_MIGRATION], |row| row.get(0),
+            [Self::SUPERVISOR_MIGRATION], |row| row.get(0),
         )?;
         if !mapped {
             return Err(KernelDbError::Validation(
@@ -343,7 +343,7 @@ impl KernelDb {
     /// guarded by what is still there, so a database already on the new shape
     /// does nothing. The preset values are logged before they go;
     /// `senpai_migration_report` stays, because `kj context info` prints its
-    /// notes until the senpai is set again.
+    /// notes until the supervisor is set again.
     pub(super) fn drop_pre_context_character_columns(conn: &Connection) -> KernelDbResult<()> {
         let mapped: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
@@ -476,10 +476,10 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Contexts whose senpai the migration could not take from the nearest
-    /// ancestor: `(context, the senpai it chose, the note)`. `kj context info`
-    /// prints the note until the senpai is set again.
-    pub fn senpai_migration_report(&self) -> KernelDbResult<Vec<(ContextId, Option<ContextId>, String)>> {
+    /// Contexts whose supervisor the migration could not take from the nearest
+    /// ancestor: `(context, the supervisor it chose, the note)`. `kj context info`
+    /// prints the note until the supervisor is set again.
+    pub fn supervisor_migration_report(&self) -> KernelDbResult<Vec<(ContextId, Option<ContextId>, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT context_id, senpai_ctx, note FROM senpai_migration_report ORDER BY recorded_at, context_id",
         )?;

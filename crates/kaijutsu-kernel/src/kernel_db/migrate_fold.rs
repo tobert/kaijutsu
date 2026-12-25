@@ -1,6 +1,6 @@
 //! Migration `context-fold-v1`: the `context_characters` table folds into
 //! `contexts` (`performer`, `senpai_ctx`, `persona`), and every live context
-//! gets a senpai (`docs/senpai-kohai.md`, "Migration").
+//! gets a supervisor (`docs/senpai-kohai.md`, "Migration").
 
 use super::*;
 
@@ -55,7 +55,7 @@ struct FoldCtx {
     label: Option<String>,
     forked_from: Option<ContextId>,
     archived: bool,
-    senpai: Option<ContextId>,
+    supervisor: Option<ContextId>,
 }
 
 impl FoldCtx {
@@ -95,17 +95,17 @@ impl KernelDb {
 
     /// Fold `context_characters` into `contexts`, once, in one transaction.
     ///
-    /// Copies each row's principal, senpai and persona into the context's
+    /// Copies each row's principal, supervisor and persona into the context's
     /// `performer`, `senpai_ctx` and `persona`. Every live context that has no
-    /// senpai and is not a root console gets one: the only live root's console
+    /// supervisor and is not a root console gets one: the only live root's console
     /// when the kernel has exactly one live root, else the console of the live
-    /// root at the top of the senpai chain above its nearest `forked_from`
+    /// root at the top of the supervisor chain above its nearest `forked_from`
     /// ancestor, for an archived context as for a live one. A live context
     /// with neither refuses the whole migration, naming it. An archived one
-    /// with neither keeps a NULL senpai and never refuses: it answers no asks,
+    /// with neither keeps a NULL supervisor and never refuses: it answers no asks,
     /// the database trigger only fires on an update to NULL, and each is
-    /// listed in `context_character_migration_report` as `archived_no_senpai`.
-    /// Each assignment is listed as `senpai_assigned`. Then
+    /// listed in `context_character_migration_report` as `archived_no_supervisor`.
+    /// Each assignment is listed as `supervisor_assigned`. Then
     /// `context_slots` is rebuilt to reference `contexts` and
     /// `context_characters` is dropped. The presence of the table is the whole
     /// state of the migration.
@@ -152,7 +152,7 @@ impl KernelDb {
                     label: r.get(1)?,
                     forked_from: read_opt_context_id(r, 2)?,
                     archived: r.get::<_, Option<i64>>(3)?.is_some(),
-                    senpai: read_opt_context_id(r, 4)?,
+                    supervisor: read_opt_context_id(r, 4)?,
                 })
             })?
             .collect::<SqliteResult<_>>()?
@@ -170,7 +170,7 @@ impl KernelDb {
         live_roots.sort();
         let name_of = |id: ContextId| by_id.get(&id).map_or_else(|| id.short(), |c| c.name());
 
-        // The live root console at the top of the senpai chain above `from`'s
+        // The live root console at the top of the supervisor chain above `from`'s
         // nearest `forked_from` ancestor that reaches one.
         let lineage_console = |from: &FoldCtx| -> Option<ContextId> {
             let mut ancestor = from.forked_from;
@@ -181,7 +181,7 @@ impl KernelDb {
                 }
                 let mut top = id;
                 let mut chain = HashSet::new();
-                while let Some(above) = by_id.get(&top).and_then(|c| c.senpai) {
+                while let Some(above) = by_id.get(&top).and_then(|c| c.supervisor) {
                     if !chain.insert(top) {
                         break;
                     }
@@ -198,7 +198,7 @@ impl KernelDb {
         let mut assigned: Vec<(ContextId, ContextId, &'static str)> = Vec::new();
         let mut refused: Vec<String> = Vec::new();
         let mut archived_bare: Vec<ContextId> = Vec::new();
-        for c in contexts.iter().filter(|c| c.senpai.is_none() && !console_ids.contains(&c.id)) {
+        for c in contexts.iter().filter(|c| c.supervisor.is_none() && !console_ids.contains(&c.id)) {
             if let [only] = live_roots.as_slice() {
                 assigned.push((c.id, *only, "the console of the only live root"));
             } else if let Some(console) = lineage_console(c) {
@@ -280,8 +280,8 @@ impl KernelDb {
         tx.commit()?;
         info!(
             folded,
-            senpai_assigned = assigned.len(),
-            archived_without_senpai = archived_bare.len(),
+            supervisor_assigned = assigned.len(),
+            archived_without_supervisor = archived_bare.len(),
             "folded the context characters into contexts"
         );
         Ok(())

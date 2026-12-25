@@ -32,13 +32,13 @@ fn a_context_created_through_kj_is_parented_by_the_context_it_runs_from() {
         let row = kernel.kernel_db.lock().get_context(lane).unwrap().unwrap();
         assert_eq!(row.forked_from, Some(parent.context_id));
         assert_eq!(row.created_by, root.principal_id);
-        assert_eq!(kernel.kernel_db.lock().senpai_of(lane).unwrap(), Some(parent.context_id), "the context it was created from is its senpai");
+        assert_eq!(kernel.kernel_db.lock().supervisor_of(lane).unwrap(), Some(parent.context_id), "the context it was created from is its senpai");
         let performer = kernel.kernel_db.lock().get_character_by_name(PERFORMER).unwrap().unwrap();
         assert_eq!(row.performer, Some(performer.principal_id), "the context is performed by the named character");
         let db = kernel.kernel_db.lock();
         let character = db.context_character(lane).unwrap().expect("the new context has a context character");
         assert_eq!(character.principal_id, performer.principal_id);
-        assert_eq!(character.senpai_ctx, Some(parent.context_id), "its senpai is the context it was created from");
+        assert_eq!(character.supervisor_ctx, Some(parent.context_id), "its senpai is the context it was created from");
         drop(db);
         assert_eq!(
             kernel.documents.block_snapshots(parent.context_id).unwrap().len(),

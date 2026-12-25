@@ -1351,8 +1351,8 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         assert_eq!(child.created_by, caller.inv.principal_id, "Amy requested the work");
         assert_eq!(child.performer, Some(coder));
         let lead_work = lookup_context_id(&d, "lead-work");
-        let senpai = d.kernel_db().lock().senpai_of(child_id).unwrap();
-        assert_eq!(senpai, Some(lead_work), "the lead's context is its coder's senpai");
+        let supervisor = d.kernel_db().lock().supervisor_of(child_id).unwrap();
+        assert_eq!(supervisor, Some(lead_work), "the lead's context is its coder's senpai");
         assert_eq!(
             d.kernel().resolve_context_review(child_id).await.unwrap().reviewer.principal_id,
             lead,
@@ -3279,11 +3279,11 @@ esac
 
     // ── rotation signoff ──────────────────────────────────────────────────
 
-    /// A context played by `rc-mcp` under a `mid` senpai: the `mcp` loadout
+    /// A context played by `rc-mcp` under a `mid` supervisor: the `mcp` loadout
     /// carries the writable shell and its gate allows an uncovered statement,
     /// so a model tool call can run `kj context rotate`. The test installs an
-    /// `archive` lifecycle that leaves a marker and the shipped kohai `done` lifecycle,
-    /// which reports to the senpai. `grant_done` gives the seat its ordinary
+    /// `archive` lifecycle that leaves a marker and the shipped actor `done` lifecycle,
+    /// which reports to the supervisor. `grant_done` gives the seat its ordinary
     /// `builtin.turn` grant; without it, only a rotation signoff may offer
     /// `done`.
     async fn rotate_fixture(grant_done: bool) -> (std::sync::Arc<KjDispatcher>, KjCaller, ContextId, ContextId) {
@@ -3395,7 +3395,7 @@ esac
     /// exactly one inference, offering only `done`, and leaves the predecessor
     /// live until that inference ends. The archive lifecycle runs after it,
     /// the label and handoff move to the successor, and the ordinary `done`
-    /// lifecycle still reports to the senpai.
+    /// lifecycle still reports to the supervisor.
     #[test]
     fn rotate_signoff_defers_archive_and_offers_one_final_done_call() {
         crate::on_rc_thread(rotate_signoff_defers_archive_and_offers_one_final_done_call_body);
@@ -5010,7 +5010,7 @@ esac
     }
 
     /// A turn the provider refused reports `declined` and carries none of the
-    /// provider's words, so the refusal text stays out of the senpai's history.
+    /// provider's words, so the refusal text stays out of the supervisor's history.
     #[test]
     fn done_info_reports_a_refusal_without_the_providers_words() {
         use crate::flows::{TurnFlow, TurnOrigin::Autonomous};
@@ -5035,20 +5035,20 @@ esac
             Some(DoneReport { status: "done".into(), feedback: "x".into() }), false).is_none());
     }
 
-    /// A kohai under a senpai, created from the shipped rc, whose mock model
-    /// calls `done`. Returns the senpai and the kohai's label.
-    async fn kohai_that_calls_done(d: &std::sync::Arc<KjDispatcher>, status: &str) -> (ContextId, &'static str) {
+    /// A actor under a supervisor, created from the shipped rc, whose mock model
+    /// calls `done`. Returns the supervisor and the actor's label.
+    async fn actor_that_calls_done(d: &std::sync::Arc<KjDispatcher>, status: &str) -> (ContextId, &'static str) {
         use crate::llm::StreamEvent;
         let stop = |reason: &str| StreamEvent::Done { stop_reason: Some(reason.into()), input_tokens: None, output_tokens: None, extra: None };
-        kohai_with_script(d, vec![vec![
+        actor_with_script(d, vec![vec![
             StreamEvent::ToolUse { id: "call_done".into(), name: "done".into(),
                 input: serde_json::json!({"status": status, "feedback": "fixed the build"}), signature: None },
             stop("tool_use"),
         ]]).await
     }
 
-    /// Like [`kohai_that_calls_done`], with the kohai's model replying as `script` says.
-    async fn kohai_with_script(d: &std::sync::Arc<KjDispatcher>, script: Vec<Vec<crate::llm::StreamEvent>>) -> (ContextId, &'static str) {
+    /// Like [`actor_that_calls_done`], with the actor's model replying as `script` says.
+    async fn actor_with_script(d: &std::sync::Arc<KjDispatcher>, script: Vec<Vec<crate::llm::StreamEvent>>) -> (ContextId, &'static str) {
         use crate::llm::{MockClient, Provider};
         d.set_self_arc();
         d.kernel().broker().set_kj_dispatcher(d).await;
@@ -5059,8 +5059,8 @@ esac
         let r = d.dispatch(&created("mid", "actor"), &console).await;
         assert!(r.is_ok(), "create the senpai: {}", r.message());
         let mid = lookup_context_id(d, "mid");
-        let kohai_character = rc_performer(d, "actor");
-        let principal = d.kernel_db().lock().get_character_by_name(&kohai_character).unwrap().unwrap().principal_id;
+        let actor_character = rc_performer(d, "actor");
+        let principal = d.kernel_db().lock().get_character_by_name(&actor_character).unwrap().unwrap().principal_id;
         d.kernel_db().lock().seed_test_slots(principal, "mock", "mock-model", &["model"]).unwrap();
         let mut args = created("kh", "actor");
         args.extend(["--supervisor".to_string(), "mid".to_string()]);
@@ -5077,7 +5077,7 @@ esac
         (mid, "kh")
     }
 
-    async fn senpai_hears(d: &KjDispatcher, mid: ContextId) -> Option<String> {
+    async fn supervisor_hears(d: &KjDispatcher, mid: ContextId) -> Option<String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let heard = d.block_store().block_snapshots(mid).unwrap().into_iter()
@@ -5088,15 +5088,15 @@ esac
         }
     }
 
-    /// A kohai that calls `done` tells its senpai what it reported and wakes
-    /// the senpai when the senpai is idle.
+    /// A actor that calls `done` tells its supervisor what it reported and wakes
+    /// the supervisor when the supervisor is idle.
     #[test]
-    fn a_kohai_that_calls_done_tells_an_idle_senpai_and_wakes_it() {
+    fn a_actor_that_calls_done_tells_an_idle_supervisor_and_wakes_it() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
-            let (mid, label) = kohai_that_calls_done(&d, "done").await;
-            let note = senpai_hears(&d, mid).await.expect("the senpai's log never heard the kohai finish");
+            let (mid, label) = actor_that_calls_done(&d, "done").await;
+            let note = supervisor_hears(&d, mid).await.expect("the senpai's log never heard the kohai finish");
             assert!(note.starts_with("actor 'kh' finished."), "{note}");
             assert!(note.contains("fixed the build") && note.contains(&format!("kj drive '{label}'")), "{note}");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -5113,31 +5113,31 @@ esac
         });
     }
 
-    /// The heading says each ending in plain words, so a senpai does not read
+    /// The heading says each ending in plain words, so a supervisor does not read
     /// a status token.
     #[test]
-    fn a_kohai_that_is_blocked_says_so_in_plain_words() {
+    fn a_actor_that_is_blocked_says_so_in_plain_words() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
-            let (mid, _) = kohai_that_calls_done(&d, "blocked").await;
-            let note = senpai_hears(&d, mid).await;
+            let (mid, _) = actor_that_calls_done(&d, "blocked").await;
+            let note = supervisor_hears(&d, mid).await;
             let note = note.expect("the senpai's log never heard the kohai");
             assert!(note.starts_with("actor 'kh' is blocked."), "{note}");
             d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }
 
-    /// A kohai whose request the provider refused tells its senpai so, in
+    /// A actor whose request the provider refused tells its supervisor so, in
     /// plain words and without the provider's text, and does not invite a
     /// repeat of the same work.
     #[test]
-    fn a_kohai_the_provider_declined_tells_its_senpai_without_the_providers_words() {
+    fn a_actor_the_provider_declined_tells_its_supervisor_without_the_providers_words() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             let refusal = crate::llm::StreamEvent::Error(crate::llm::StreamError::new(
                 crate::llm::StreamErrorKind::Unknown("cyber_policy".into()), "This content was flagged for possible risk."));
-            let (mid, _) = kohai_with_script(&d, vec![vec![refusal]]).await;
-            let note = senpai_hears(&d, mid).await.expect("the senpai's log never heard the kohai");
+            let (mid, _) = actor_with_script(&d, vec![vec![refusal]]).await;
+            let note = supervisor_hears(&d, mid).await.expect("the senpai's log never heard the kohai");
             assert!(note.starts_with("actor 'kh' was declined by the provider."), "{note}");
             assert!(!note.contains("flagged") && !note.contains("cyber_policy"), "{note}");
             assert!(!note.contains("To keep it going"), "no invitation to repeat the work: {note}");
@@ -5145,14 +5145,14 @@ esac
         });
     }
 
-    /// A busy senpai still hears the kohai, in its log, and is not given a
+    /// A busy supervisor still hears the actor, in its log, and is not given a
     /// second turn.
     #[test]
-    fn a_kohai_that_calls_done_leaves_a_busy_senpai_its_turn() {
+    fn a_actor_that_calls_done_leaves_a_busy_supervisor_its_turn() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
-            // The senpai is created inside the helper, so hold its turn open
+            // The supervisor is created inside the helper, so hold its turn open
             // from the first event that names it.
             let holder = {
                 let d = d.clone();
@@ -5165,9 +5165,9 @@ esac
                     }
                 })
             };
-            let (mid, _) = kohai_that_calls_done(&d, "done").await;
+            let (mid, _) = actor_that_calls_done(&d, "done").await;
             let running = holder.await.unwrap();
-            senpai_hears(&d, mid).await.expect("the senpai's log never heard the kohai finish");
+            supervisor_hears(&d, mid).await.expect("the senpai's log never heard the kohai finish");
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             while let Some(event) = requested.try_recv() {
                 assert!(!matches!(event.payload, crate::flows::TurnFlow::Requested { context_id, .. } if context_id == mid),
@@ -5539,8 +5539,8 @@ esac
 
     /// [`archivable`], run by `character`.
     fn archivable_by(d: &KjDispatcher, label: &str, parent: Option<ContextId>, dir: &str, character: PrincipalId) -> ContextId {
-        let senpai = parent.unwrap_or_else(|| crate::kj::test_helpers::register_root_context(d));
-        let ctx = register_context(d, Some(label), Some(senpai), character);
+        let supervisor = parent.unwrap_or_else(|| crate::kj::test_helpers::register_root_context(d));
+        let ctx = register_context(d, Some(label), Some(supervisor), character);
         d.kernel_db().lock().update_performer(ctx, Some(character)).unwrap();
         perform_with_rc_dir(d, ctx, dir);
         d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
@@ -5680,7 +5680,7 @@ esac
 
     /// A nested `kj context archive` inside an rc lifecycle is checked with
     /// the seat — the context whose lifecycle runs — as the actor, not
-    /// whoever archived the seat: it may archive a kohai of the seat, and
+    /// whoever archived the seat: it may archive a actor of the seat, and
     /// may not archive a context the seat does not hold, even when the
     /// archiver (amy, the lineage root) could have.
     ///
@@ -5710,8 +5710,8 @@ esac
         assert!(contents.contains("only its own actors") && contents.contains("stranger is not one"), "the refusal is recorded in the seat: {contents}");
     }
 
-    /// A nested archive passes only for a kohai of the seat itself. The
-    /// seat's holder holding the target's senpai through another seat lends
+    /// A nested archive passes only for a actor of the seat itself. The
+    /// seat's holder holding the target's supervisor through another seat lends
     /// the lifecycle nothing.
     #[tokio::test]
     async fn an_archive_lifecycle_does_not_borrow_its_holders_authority() {
@@ -5792,12 +5792,12 @@ esac
     }
 
     #[test]
-    fn senpai_create_loads_stance_and_env() {
+    fn supervisor_create_loads_stance_and_env() {
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("supervisor"));
     }
 
     #[test]
-    fn kohai_create_loads_stance_and_env() {
+    fn actor_create_loads_stance_and_env() {
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("actor"));
     }
 
@@ -5851,11 +5851,11 @@ esac
         });
     }
 
-    /// A senpai and a kohai each get one card in a NOTIFICATION block that
-    /// names the label, the senpai, the reviewer, and the cwd; the run leaves
+    /// A supervisor and a actor each get one card in a NOTIFICATION block that
+    /// names the label, the supervisor, the reviewer, and the cwd; the run leaves
     /// no Error block, and the card stays out of the cached system prompt.
     #[test]
-    fn senpai_and_kohai_creates_write_one_arrival_card() {
+    fn supervisor_and_actor_creates_write_one_arrival_card() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
@@ -5887,7 +5887,7 @@ esac
         });
     }
 
-    /// The senpai's route to `banto` says it is not running while no context
+    /// The supervisor's route to `banto` says it is not running while no context
     /// has that label, and names the context once one does.
     #[test]
     fn the_arrival_card_route_says_whether_banto_is_running() {
@@ -5915,10 +5915,10 @@ esac
         });
     }
 
-    /// A context with no cwd, and a context with no senpai, still get a card
+    /// A context with no cwd, and a context with no supervisor, still get a card
     /// and a clean run.
     #[test]
-    fn the_arrival_card_survives_no_cwd_and_no_senpai() {
+    fn the_arrival_card_survives_no_cwd_and_no_supervisor() {
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
@@ -5930,7 +5930,7 @@ esac
             let run = find_run_for_context(&d, ctx, "create").expect("run row");
             assert_eq!(run.outcome, Some(RcOutcome::Ok));
 
-            // A root context: no senpai, no performer-set reviewer.
+            // A root context: no supervisor, no performer-set reviewer.
             let root = register_context(&d, Some("root-console"), None, PrincipalId::new());
             perform_with_rc_dir(&d, root, "supervisor");
             let admission = admit(&d, root);
@@ -5945,10 +5945,10 @@ esac
         });
     }
 
-    /// The shipped set: the senpai, kohai, and banto directories link the
-    /// shared card, and only the senpai ships a route.
+    /// The shipped set: the supervisor, actor, and banto directories link the
+    /// shared card, and only the supervisor ships a route.
     #[test]
-    fn the_arrival_card_ships_to_senpai_kohai_and_banto() {
+    fn the_arrival_card_ships_to_supervisor_actor_and_banto() {
         for dir in ["supervisor", "actor", "banto"] {
             let link = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S18-arrival.kai")).expect(dir);
             assert_eq!(link.trim(), "/config/rc/lib/create/S18-arrival.kai");

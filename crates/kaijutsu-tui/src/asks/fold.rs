@@ -734,7 +734,7 @@ mod tests {
     fn answered_rows_fold_remember_scope_user_actor_and_redemption_states() {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
-        let senpai = PrincipalId::new();
+        let supervisor = PrincipalId::new();
         let mut app = App::new("amy");
         app.principal = Some(me);
 
@@ -774,7 +774,7 @@ mod tests {
         retired.summary.status = kaijutsu_types::AskStatus::Denied;
         retired.publication_abandoned = Some("caller exited".into());
         retired.decision = Some(Decision {
-            decided_by: reviewer(senpai, "senpai"),
+            decided_by: reviewer(supervisor, "senpai"),
             option: Some("deny".into()),
             remember_scope: None,
             auto_reason: None,

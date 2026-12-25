@@ -738,35 +738,35 @@ impl KernelDb {
 
     /// True if `candidate_principal` or `candidate_ctx` appears strictly above
     /// `target_context` on its `senpai_ctx` chain.
-    pub fn is_on_senpai_chain_of_context(
+    pub fn is_on_supervisor_chain_of_context(
         &self,
         candidate_principal: PrincipalId,
         candidate_ctx: Option<ContextId>,
         target_context: ContextId,
     ) -> KernelDbResult<bool> {
         let mut visited = HashSet::from([target_context]);
-        let mut at = self.senpai_of(target_context)?;
-        while let Some(senpai_id) = at {
-            if !visited.insert(senpai_id) {
+        let mut at = self.supervisor_of(target_context)?;
+        while let Some(supervisor_id) = at {
+            if !visited.insert(supervisor_id) {
                 break;
             }
-            if candidate_ctx == Some(senpai_id) {
+            if candidate_ctx == Some(supervisor_id) {
                 return Ok(true);
             }
-            let Some(row) = self.get_context(senpai_id)? else {
+            let Some(row) = self.get_context(supervisor_id)? else {
                 break;
             };
             if row.performer == Some(candidate_principal) {
                 return Ok(true);
             }
-            at = row.senpai_ctx;
+            at = row.supervisor_ctx;
         }
         Ok(false)
     }
 
     /// True if `candidate_principal` or `candidate_ctx` appears on the
     /// `senpai_ctx` chain above any live context performed by `target_character`.
-    pub fn is_on_senpai_chain_of_character(
+    pub fn is_on_supervisor_chain_of_character(
         &self,
         candidate_principal: PrincipalId,
         candidate_ctx: Option<ContextId>,
@@ -781,7 +781,7 @@ impl KernelDb {
             })?
             .collect::<SqliteResult<Vec<_>>>()?;
         for ctx_id in ctx_ids {
-            if self.is_on_senpai_chain_of_context(candidate_principal, candidate_ctx, ctx_id)? {
+            if self.is_on_supervisor_chain_of_context(candidate_principal, candidate_ctx, ctx_id)? {
                 return Ok(true);
             }
         }

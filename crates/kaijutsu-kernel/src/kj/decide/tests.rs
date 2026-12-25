@@ -57,7 +57,7 @@ fn worker_binding() -> ContextToolBinding {
     b
 }
 
-fn senpai_binding() -> ContextToolBinding {
+fn supervisor_binding() -> ContextToolBinding {
     let mut b = worker_binding();
     b.grant(Capability::Supervise);
     b.grant(Capability::Drive);
@@ -1168,8 +1168,8 @@ async fn real_dispatcher_and_broker_enforce_effective_house_boundary() {
     let r = d.dispatch(&argv(&["decide", "report", "--results-json", "{}"]), &unjoined).await;
     assert!(!r.is_ok() && r.message().contains("no active context"), "{r:?}");
 
-    // Worker and Senpai seats: hidden from help and refused on direct dispatch + broker shell.
-    for (label, binding) in [("worker", worker_binding()), ("senpai", senpai_binding())] {
+    // Worker and Supervisor seats: hidden from help and refused on direct dispatch + broker shell.
+    for (label, binding) in [("worker", worker_binding()), ("senpai", supervisor_binding())] {
         let p = PrincipalId::new();
         let ctx = register_context(&d, Some(label), None, p);
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();

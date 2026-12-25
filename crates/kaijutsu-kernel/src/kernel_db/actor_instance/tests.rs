@@ -16,11 +16,11 @@ fn console_row(db: &KernelDb) -> ContextRow {
 fn seed_performed(
     db: &KernelDb,
     ws: WorkspaceId,
-    senpai: &ContextRow,
+    supervisor: &ContextRow,
     performer: PrincipalId,
     label: &str,
 ) -> ContextId {
-    senpai_ctx_row(db, ws, label, Some(senpai), Some(performer)).context_id
+    supervisor_ctx_row(db, ws, label, Some(supervisor), Some(performer)).context_id
 }
 
 fn start_projection(db: &KernelDb, context: ContextId) {

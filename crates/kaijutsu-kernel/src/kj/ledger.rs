@@ -2140,7 +2140,7 @@ fn session_remember_applies(
     Ok(())
 }
 
-/// Reassign a pending ask up the senpai chain (`None`) or to `to` (lineage
+/// Reassign a pending ask up the supervisor chain (`None`) or to `to` (lineage
 /// root only). Naming `to` on a held drift is the person's own act, as
 /// releasing it is: it needs `named_with_user_key`, the caller's connection's
 /// own fact about its key, as [`decide_ask`] does.
@@ -2261,7 +2261,7 @@ pub fn escalate_ask(
     result
 }
 
-/// The next holder above an ask's current reviewer on the senpai chain,
+/// The next holder above an ask's current reviewer on the supervisor chain,
 /// excluding the performer.
 fn next_reviewer_above(
     db: &crate::kernel_db::KernelDb,
@@ -2276,7 +2276,7 @@ fn next_reviewer_above(
         .unwrap_or_else(|| current_reviewer.to_string());
     let context = ContextId::try_from_slice(&row.context_id)
         .ok_or_else(|| refuse(format!("ask '{request_id}' has no readable context to walk")))?;
-    // Escalation climbs the senpai chain past the context the current
+    // Escalation climbs the supervisor chain past the context the current
     // reviewer holds, and never lands on the character that performed it. An
     // ask with no recorded performer climbs past the current reviewer alone.
     let performer = row.actor_id.as_deref().and_then(PrincipalId::try_from_slice);
@@ -3058,11 +3058,11 @@ mod tests {
         assert!(listing.asks.iter().all(|a| a.lineage_root.is_none()), "{listing:?}");
     }
 
-    /// A broken senpai chain is a fault, not a lineage without a root: the
+    /// A broken supervisor chain is a fault, not a lineage without a root: the
     /// listing and an escalation refuse and name it, instead of reading as
     /// "no root" (which would turn into a misleading authorization error).
     #[tokio::test]
-    async fn a_senpai_cycle_fails_the_listing_and_the_escalation_loudly() {
+    async fn a_supervisor_cycle_fails_the_listing_and_the_escalation_loudly() {
         let d = test_dispatcher().await;
         let amy = crate::kj::test_helpers::test_reviewer_principal();
         let c = registered_caller(&d);
@@ -3071,7 +3071,7 @@ mod tests {
         {
             // The root context now answers to its own descendant.
             let db = d.kernel_db().lock();
-            let root = db.senpai_of(ctx).unwrap().expect("the caller's context has a senpai");
+            let root = db.supervisor_of(ctx).unwrap().expect("the caller's context has a senpai");
             db.conn_for_ledger().execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
                 rusqlite::params![ctx.as_bytes().as_slice(), root.as_bytes().as_slice()],
@@ -4112,7 +4112,7 @@ mod tests {
         };
         let banto = character("banto");
         let kei = character("kei");
-        // Each context's senpai is its parent here (`register_context`).
+        // Each context's supervisor is its parent here (`register_context`).
         // A lane with no named performer is run by a stand-in worker: every
         // context that routes needs a context character.
         let worker = character("worker");
@@ -4145,7 +4145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_character_rule_covers_the_lanes_whose_senpai_its_character_holds_and_nothing_else() {
+    async fn a_character_rule_covers_the_lanes_whose_supervisor_its_character_holds_and_nothing_else() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
@@ -4210,7 +4210,7 @@ mod tests {
     /// context the character holds, and any `--parent` (provenance only),
     /// and still asks for `--senpai` naming a context it does not hold.
     #[tokio::test]
-    async fn a_character_create_rule_covers_kohai_of_what_it_holds() {
+    async fn a_character_create_rule_covers_actor_of_what_it_holds() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
@@ -4242,7 +4242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_drift_along_the_senpai_edge_needs_no_ask_both_ways() {
+    async fn a_drift_along_the_supervisor_edge_needs_no_ask_both_ways() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
@@ -4301,7 +4301,7 @@ mod tests {
         let own = fork("own-fork", seat, banto);
         let person = fork("person-fork", seat, amy);
         let grandchild = fork("own-grandchild", own, banto);
-        // A fork of a kohai is two hops from the seat.
+        // A fork of a actor is two hops from the seat.
         fork("lane-fork", house.lane_a, banto);
         let from = |context| crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..house.banto.inv.clone() }, ..house.banto.clone() };
         let cases: &[(kaijutsu_types::ContextId, &str, crate::kj::gate::GateVerdict)] = &[
@@ -4349,7 +4349,7 @@ mod tests {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
-        // `kj drive` asks on the first call (no senpai-edge bypass) and
+        // `kj drive` asks on the first call (no supervisor-edge bypass) and
         // supports exact character-rule target rechecking when `lane-a` moves.
         let source = "kj drive lane-a --prompt go";
 
@@ -4367,7 +4367,7 @@ mod tests {
         assert_eq!(covered.verdict, Allowed, "{}", covered.reason);
         assert!(covered.reason.contains("user rule"), "{}", covered.reason);
 
-        d.kernel_db().lock().set_context_senpai(house.lane_a, Some(house.root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(house.lane_a, Some(house.root)).unwrap();
         let moved = gate_once(&d, &house.banto, planned_shell_spec(source)).await;
         assert_eq!(moved.verdict, Pending, "lane-a is amy's now: {}", moved.reason);
 
@@ -5873,7 +5873,7 @@ mod tests {
     }
 
     /// Escalation follows the one authority rule: the holder of the ask
-    /// context's senpai (here also its assigned reviewer) climbs; a sibling
+    /// context's supervisor (here also its assigned reviewer) climbs; a sibling
     /// may not. Naming the next reviewer with `--to` is the lineage root's
     /// override alone.
     #[tokio::test]

@@ -1007,19 +1007,19 @@ mod tests {
         d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\n").await.unwrap();
         let parent = register_rooted_context(&d, Some("parent"), PrincipalId::new());
         let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
-        d.kernel_db().lock().set_context_senpai(worker, Some(parent)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(worker, Some(parent)).unwrap();
         let sender = actor_caller(&broker, &d, parent).await;
         let reviewer = actor_caller(&broker, &d, worker).await;
         for ctx in [parent, worker] { d.block_store().load_one_from_db(ctx).unwrap(); }
         let sent = broker.call_tool(call_write("kj drift push worker --assign 'review'"), &sender, CancellationToken::new()).await.unwrap();
         assert!(!sent.is_error, "{}", body_of(&sent));
         let decoy = register_rooted_context(&d, Some(".reply-to"), PrincipalId::new());
-        d.kernel_db().lock().set_context_senpai(worker, Some(decoy)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(worker, Some(decoy)).unwrap();
         let blocked = broker.call_tool(call_write("kj drift push .reply-to 'no grant'"), &reviewer, CancellationToken::new()).await.unwrap();
         assert!(blocked.is_error && body_of(&blocked).to_string().contains("standing allow"), "{}", body_of(&blocked));
         assert_eq!(d.kernel_db().lock().actor_assignments(&sender.inv).unwrap()[0].state, "open");
         assert!(approval_ledger::ask::list_pending(d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
-        d.kernel_db().lock().set_context_senpai(worker, Some(parent)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(worker, Some(parent)).unwrap();
         let reply = broker.call_tool(call_write("kj drift push .reply-to 'accepted'"), &reviewer, CancellationToken::new()).await.unwrap();
         assert!(!reply.is_error, "{}", body_of(&reply));
         let rows = d.kernel_db().lock().actor_assignments(&sender.inv).unwrap();

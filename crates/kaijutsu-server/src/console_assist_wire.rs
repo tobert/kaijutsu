@@ -243,7 +243,7 @@ fn verified_user(conn: &ConnectionState) -> Result<PrincipalId, Refused> {
 
 /// Gate a call that types into, prompts, runs a shell in or authors a block
 /// into `ctx`: the connection's key must be a `user` key of the person who
-/// owns `ctx` (the live root at the top of its senpai chain), as of this call.
+/// owns `ctx` (the live root at the top of its supervisor chain), as of this call.
 /// It runs before the capability check, which still runs after it. A refusal
 /// reads as a context that is not there.
 pub(crate) fn gate_input(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId) -> Result<(), InputRefusal> {

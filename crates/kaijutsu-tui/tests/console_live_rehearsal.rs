@@ -146,7 +146,7 @@ impl Rig {
                             created_by: amy, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
                             demoted_at: None, paused_at: None, origin_host: None, performer: None,
-                            senpai_ctx: None, persona: None, board_id: None,
+                            supervisor_ctx: None, persona: None, board_id: None,
                         },
                         workspace,
                     ).unwrap();
@@ -249,16 +249,16 @@ impl Rig {
 struct Quiet {
     console: (usize, usize),
     assist: (usize, usize),
-    senpai: (usize, usize),
+    supervisor: (usize, usize),
     rc_runs: usize,
 }
 
 impl Rig {
     fn quiet(&self, assist: ContextId, collaborator: ContextId) -> Quiet {
-        let senpai = self.kernel.kernel_db.lock().get_context(collaborator).unwrap().unwrap().senpai_ctx
+        let supervisor = self.kernel.kernel_db.lock().get_context(collaborator).unwrap().unwrap().supervisor_ctx
             .expect("a collaborator answers to a senpai");
         let at = |context| (self.turns(context), self.blocks(context));
-        Quiet { console: at(self.console), assist: at(assist), senpai: at(senpai), rc_runs: self.rc_verbs().len() }
+        Quiet { console: at(self.console), assist: at(assist), supervisor: at(supervisor), rc_runs: self.rc_verbs().len() }
     }
 }
 
@@ -585,8 +585,8 @@ fn a_person_denies_then_allows_and_enters_the_collaborator_it_made() {
         let HostExit::Handoff(info) = exit else { panic!("g did not hand off: {exit:?}; {:?}", seat.session.notice) };
         assert_eq!((info.id, info.label.as_str(), info.performer.as_deref()), (created, LABEL, Some(TEMPLATE)));
         assert_eq!(rig.turns(created), 0, "entering ran no turn");
-        let senpai = rig.kernel.kernel_db.lock().get_context(created).unwrap().unwrap().senpai_ctx;
-        assert_eq!(senpai, Some(rig.console), "the collaborator answers to the console");
+        let supervisor = rig.kernel.kernel_db.lock().get_context(created).unwrap().unwrap().supervisor_ctx;
+        assert_eq!(supervisor, Some(rig.console), "the collaborator answers to the console");
 
         // (g) The ordinary seat on the collaborator: typed text plus Enter is a
         // real first turn on the scripted model, and the transcript shows both

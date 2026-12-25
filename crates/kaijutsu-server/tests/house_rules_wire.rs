@@ -123,8 +123,8 @@ async fn house_rules_block(label: &str, cwd: &Path) -> Option<BlockSnapshot> {
     let performer = common::rc_performer(&kj, "actor").await.unwrap();
     let argv = context_create_argv(label, &performer, Some(cwd.to_str().unwrap()));
     let result = kj.execute_kj_quiet(parent.context_id, &argv).await.unwrap();
-    let kohai = context_id_from_create_result(&result).expect("kj context create succeeds");
-    kj.get_blocks(kohai, &BlockQuery::All).await.unwrap()
+    let actor = context_id_from_create_result(&result).expect("kj context create succeeds");
+    kj.get_blocks(actor, &BlockQuery::All).await.unwrap()
         .into_iter().find(|b| b.content.starts_with("<house_rules "))
 }
 

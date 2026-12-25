@@ -73,7 +73,7 @@ fn target(db: &crate::kernel_db::KernelDb, ask: &approval_ledger::types::Approva
             db.context_slot(row.context_id, "model").ok()??;
             return Some(row.context_id);
         }
-        row = db.get_context(row.senpai_ctx?).ok()??;
+        row = db.get_context(row.supervisor_ctx?).ok()??;
     }
     None
 }
@@ -229,8 +229,8 @@ mod tests {
     }
 
     /// An asking lane under `senpai`, performed by `h.actor`.
-    fn lane_under(h: &Rig, label: &str, senpai: ContextId) -> ContextId {
-        let lane = register_context(&h.d, Some(label), Some(senpai), h.actor);
+    fn lane_under(h: &Rig, label: &str, supervisor: ContextId) -> ContextId {
+        let lane = register_context(&h.d, Some(label), Some(supervisor), h.actor);
         h.d.kernel_db().lock().assign_stand_in_character(lane, h.actor).unwrap();
         seed_conversation(&h.d, lane, h.actor, "lane ready");
         lane
@@ -472,7 +472,7 @@ mod tests {
         let mut events = kernel.turn_flows().subscribe("turn.requested");
         seed_conversation(&h.d, h.root, test_reviewer_principal(), "root ready");
 
-        // A person (root reviewer) reached through a real senpai edge.
+        // A person (root reviewer) reached through a real supervisor edge.
         let human_lane = register_context(&h.d, Some("human-lane"), Some(h.root), h.actor);
         h.d.kernel_db().lock().assign_stand_in_character(human_lane, h.actor).unwrap();
         let _human_ask = add_ask_at(&h, human_lane, h.actor, test_reviewer_principal(), Origin::ShellGate, "SECRET-CONSOLE-BODY");

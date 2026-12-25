@@ -1,8 +1,8 @@
-//! Context characters: the dynamic layer of the senpai/kohai model.
+//! Context characters: the dynamic layer of the supervisor/actor model.
 //!
 //! A context character is one character in one context: the `performer`,
 //! `senpai_ctx` and `persona` columns of the `contexts` row. A context whose
-//! `performer` is NULL runs no turns but still answers to a senpai. Its
+//! `performer` is NULL runs no turns but still answers to a supervisor. Its
 //! `context_slots` are a copy of the character's own slots as they were when
 //! the context was made, with every parameter the slot leaves unset filled
 //! from the model's `backend_models` row. Nothing but `senpai_ctx` changes
@@ -20,12 +20,12 @@ use super::{
     read_context_id, read_opt_context_id, read_opt_principal_id, read_principal_id,
 };
 
-/// The performer of a context, with the context's senpai and persona.
+/// The performer of a context, with the context's supervisor and persona.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextCharacterRow {
     pub context_id: ContextId,
     pub principal_id: PrincipalId,
-    pub senpai_ctx: Option<ContextId>,
+    pub supervisor_ctx: Option<ContextId>,
     pub persona: Option<String>,
     pub created_at: i64,
 }
@@ -219,7 +219,7 @@ fn row_to_character(row: &rusqlite::Row<'_>) -> SqliteResult<ContextCharacterRow
     Ok(ContextCharacterRow {
         context_id: read_context_id(row, 0)?,
         principal_id: read_principal_id(row, 1)?,
-        senpai_ctx: read_opt_context_id(row, 2)?,
+        supervisor_ctx: read_opt_context_id(row, 2)?,
         persona: row.get(3)?,
         created_at: row.get(4)?,
     })
@@ -256,8 +256,8 @@ const SLOT_COLS: &str = "context_id, role, backend_id, model, max_tokens, contex
                          verbosity, reasoning_summary, replay_phase";
 
 /// Give `child` a copy of `source`'s performance: the same performer and
-/// persona and every slot verbatim, with `source` as its senpai. A source with
-/// no performer gives the child only the senpai edge. Returns whether a
+/// persona and every slot verbatim, with `source` as its supervisor. A source with
+/// no performer gives the child only the supervisor edge. Returns whether a
 /// performer was copied.
 /// Refuse a performer with no character sheet: every performer the kernel
 /// writes names one, and `rc` and `kj` read the sheet to run the context.
@@ -344,10 +344,10 @@ impl KernelDb {
     ///
     /// - A context's performer and persona never change once the performer is
     ///   set; its slots are never changed or deleted.
-    /// - A context's senpai never becomes NULL unless the context is a
+    /// - A context's supervisor never becomes NULL unless the context is a
     ///   character's root console (`characters.root_ctx`). There is no insert
     ///   trigger: a root console is inserted before `root_ctx` points at it,
-    ///   so the insert paths check in Rust ([`Self::check_senpai_edge`]).
+    ///   so the insert paths check in Rust ([`Self::check_supervisor_edge`]).
     ///
     /// `senpai_ctx` stays updatable (`kj context set --senpai`).
     pub(super) fn ensure_context_guards(conn: &Connection) -> KernelDbResult<()> {
@@ -372,18 +372,18 @@ impl KernelDb {
         Ok(())
     }
 
-    /// The one Rust check on a senpai edge about to be written. `senpai`
+    /// The one Rust check on a supervisor edge about to be written. `senpai`
     /// must exist and not be `context`; `None` is allowed only for a context
     /// a live root character performs ([`Self::is_live_person`]), which is
     /// that character's root console once `characters.root_ctx` is pointed
     /// at it after the row is written.
-    pub fn check_senpai_edge(
+    pub fn check_supervisor_edge(
         &self,
         context: ContextId,
         performer: Option<PrincipalId>,
-        senpai: Option<ContextId>,
+        supervisor: Option<ContextId>,
     ) -> KernelDbResult<()> {
-        let Some(senpai) = senpai else {
+        let Some(supervisor) = supervisor else {
             let root = match performer {
                 Some(performer) => self.is_live_person(performer)?,
                 None => false,
@@ -397,14 +397,14 @@ impl KernelDb {
             }
             return Ok(());
         };
-        if senpai == context {
+        if supervisor == context {
             return Err(KernelDbError::Validation(format!(
                 "context {} cannot be its own supervisor",
                 self.context_name(context)
             )));
         }
-        if self.get_context(senpai)?.is_none() {
-            return Err(KernelDbError::NotFound(format!("supervisor context {}", senpai.short())));
+        if self.get_context(supervisor)?.is_none() {
+            return Err(KernelDbError::NotFound(format!("supervisor context {}", supervisor.short())));
         }
         Ok(())
     }
@@ -575,8 +575,8 @@ impl KernelDb {
     /// (none gives a context with no slots). Refuses, and writes nothing,
     /// when a slot is missing a required parameter, the performer has no character sheet,
     /// the context already has a performer,
-    /// or a `senpai` is not a valid edge ([`Self::check_senpai_edge`]). A
-    /// `None` senpai is the creator's to justify: the row was written by
+    /// or a `senpai` is not a valid edge ([`Self::check_supervisor_edge`]). A
+    /// `None` supervisor is the creator's to justify: the row was written by
     /// [`Self::insert_placed_context`] or `insert_new_context_rows`, which
     /// refuse it for any context but a root console, and the database refuses
     /// a later update to NULL.
@@ -584,10 +584,10 @@ impl KernelDb {
         &self,
         context_id: ContextId,
         principal_id: PrincipalId,
-        senpai: Option<ContextId>,
+        supervisor: Option<ContextId>,
         persona: Option<&str>,
     ) -> KernelDbResult<ContextCharacterRow> {
-        self.write_performance(context_id, principal_id, senpai, persona, ModelSource::Character)
+        self.write_performance(context_id, principal_id, supervisor, persona, ModelSource::Character)
     }
 
     /// [`Self::write_context_character`] for a context an external client
@@ -599,9 +599,9 @@ impl KernelDb {
         &self,
         context_id: ContextId,
         principal_id: PrincipalId,
-        senpai: Option<ContextId>,
+        supervisor: Option<ContextId>,
     ) -> KernelDbResult<ContextCharacterRow> {
-        self.write_performance(context_id, principal_id, senpai, None, ModelSource::Client)
+        self.write_performance(context_id, principal_id, supervisor, None, ModelSource::Client)
     }
 
     /// [`Self::write_context_character`] for a context whose `model` slot is
@@ -612,7 +612,7 @@ impl KernelDb {
         &self,
         context_id: ContextId,
         principal_id: PrincipalId,
-        senpai: Option<ContextId>,
+        supervisor: Option<ContextId>,
         persona: Option<&str>,
         model_role: Option<&str>,
     ) -> KernelDbResult<ContextCharacterRow> {
@@ -620,14 +620,14 @@ impl KernelDb {
             Some(role) => ModelSource::Slot(role),
             None => ModelSource::Character,
         };
-        self.write_performance(context_id, principal_id, senpai, persona, source)
+        self.write_performance(context_id, principal_id, supervisor, persona, source)
     }
 
     fn write_performance(
         &self,
         context_id: ContextId,
         principal_id: PrincipalId,
-        senpai: Option<ContextId>,
+        supervisor: Option<ContextId>,
         persona: Option<&str>,
         source: ModelSource<'_>,
     ) -> KernelDbResult<ContextCharacterRow> {
@@ -642,8 +642,8 @@ impl KernelDb {
                 )));
             }
             require_character_sheet(&db.conn, principal_id)?;
-            if senpai.is_some() {
-                db.check_senpai_edge(context_id, Some(principal_id), senpai)?;
+            if supervisor.is_some() {
+                db.check_supervisor_edge(context_id, Some(principal_id), supervisor)?;
             }
             let placement = matches!(source, ModelSource::Client).then_some(super::context_placement::CLIENT);
             db.conn.execute(
@@ -651,7 +651,7 @@ impl KernelDb {
                 params![
                     blob_param(context_id.as_bytes()),
                     blob_param(principal_id.as_bytes()),
-                    senpai.as_ref().map(|s| s.as_bytes().to_vec()),
+                    supervisor.as_ref().map(|s| s.as_bytes().to_vec()),
                     persona,
                     placement,
                 ],
@@ -665,8 +665,8 @@ impl KernelDb {
 
     /// Test fixture: give `child` a copy of `source`'s performance, as a
     /// fork does: same performer and persona, slots verbatim, `source` as
-    /// senpai. `None` when `source` has no performer, which gives the child
-    /// the senpai edge alone.
+    /// supervisor. `None` when `source` has no performer, which gives the child
+    /// the supervisor edge alone.
     #[cfg(any(test, feature = "test-util"))]
     pub fn copy_context_character(&self, source: ContextId, child: ContextId) -> KernelDbResult<Option<ContextCharacterRow>> {
         self.atomically(|db| {
@@ -683,7 +683,7 @@ impl KernelDb {
         })
     }
 
-    /// The performer of a context with the context's senpai and persona, or
+    /// The performer of a context with the context's supervisor and persona, or
     /// `None` for a context that has no performer.
     pub fn context_character(&self, context_id: ContextId) -> KernelDbResult<Option<ContextCharacterRow>> {
         Ok(self
@@ -737,9 +737,9 @@ impl KernelDb {
         }
     }
 
-    /// The live (not archived) contexts whose senpai is `context_id`, oldest
+    /// The live (not archived) contexts whose supervisor is `context_id`, oldest
     /// first.
-    pub fn kohai_of(&self, context_id: ContextId) -> KernelDbResult<Vec<ContextId>> {
+    pub fn actors_of(&self, context_id: ContextId) -> KernelDbResult<Vec<ContextId>> {
         let mut stmt = self.conn.prepare(
             "SELECT context_id FROM contexts
              WHERE senpai_ctx = ?1 AND archived_at IS NULL
@@ -809,7 +809,7 @@ impl KernelDb {
 
     /// Whether `principal_id` is a live person: a root character that is
     /// not retired. What a person may still make or hold (a context with no
-    /// senpai, a console) reads this.
+    /// supervisor, a console) reads this.
     pub fn is_live_person(&self, principal_id: PrincipalId) -> KernelDbResult<bool> {
         Ok(self.get_character(principal_id)?.is_some_and(|sheet| sheet.is_live_root()))
     }
@@ -920,7 +920,7 @@ impl KernelDb {
     }
 
     /// Archive each live context a live root character performs that has no
-    /// senpai and that no character's `root_ctx` names. A root console's
+    /// supervisor and that no character's `root_ctx` names. A root console's
     /// rotation inserts its successor before `commit_rotation` moves
     /// `root_ctx`; a rotation that stopped between the two leaves such a
     /// row, which no verb can place or promote. The predecessor is still the
@@ -959,8 +959,8 @@ impl KernelDb {
         Ok(())
     }
 
-    /// The context at the top of `context_id`'s senpai chain (the one with
-    /// no senpai) and its performer. A cycle and a senpai that has no row are
+    /// The context at the top of `context_id`'s supervisor chain (the one with
+    /// no supervisor) and its performer. A cycle and a supervisor that has no row are
     /// corruption and refuse.
     pub fn lineage_top(&self, context_id: ContextId) -> KernelDbResult<(ContextId, Option<PrincipalId>)> {
         let mut current = context_id;
@@ -984,60 +984,60 @@ impl KernelDb {
                 current = self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?;
                 continue;
             }
-            match row.senpai_ctx {
-                Some(senpai) => current = senpai,
+            match row.supervisor_ctx {
+                Some(supervisor) => current = supervisor,
                 None => return Ok((current, row.performer)),
             }
         }
     }
 
-    /// Point `context`'s senpai at `senpai`, or make it a root console with
-    /// `None`. Refuses a senpai with no row, a context that is its own senpai,
+    /// Point `context`'s supervisor at `senpai`, or make it a root console with
+    /// `None`. Refuses a supervisor with no row, a context that is its own supervisor,
     /// a cycle, and a `None` for a context that is not a root console. Who may
     /// move it, and the pending-ask rule, belong to the caller. The edge is the
     /// one mutable column of the dynamic layer, and the migration's notes about
-    /// it (`senpai_migration_report`, and the senpai kinds of
+    /// it (`senpai_migration_report`, and the supervisor kinds of
     /// `context_character_migration_report`) stand until it is set again.
-    pub fn set_context_senpai(&self, context: ContextId, senpai: Option<ContextId>) -> KernelDbResult<()> {
+    pub fn set_context_supervisor(&self, context: ContextId, supervisor: Option<ContextId>) -> KernelDbResult<()> {
         let row = self
             .get_context(context)?
             .ok_or_else(|| KernelDbError::NotFound(format!("context {}", context.short())))?;
-        if senpai.is_none() && !self.is_root_console(context)? {
+        if supervisor.is_none() && !self.is_root_console(context)? {
             return Err(KernelDbError::Validation(format!(
                 "context {} is not a root console, and only a root console has no senpai; \
                  `kj character create` makes a root's console",
                 self.context_name(context)
             )));
         }
-        self.check_senpai_edge(context, row.performer, senpai)?;
-        if let Some(senpai) = senpai {
+        self.check_supervisor_edge(context, row.performer, supervisor)?;
+        if let Some(supervisor) = supervisor {
             let mut visited = HashSet::new();
-            let mut walk = self.senpai_of(senpai)?;
+            let mut walk = self.supervisor_of(supervisor)?;
             while let Some(above) = walk {
                 if above == context {
                     return Err(KernelDbError::Validation(format!(
                         "making {} the senpai of {} would close a senpai cycle",
-                        self.context_name(senpai),
+                        self.context_name(supervisor),
                         self.context_name(context)
                     )));
                 }
                 if !visited.insert(above) {
                     break; // an existing loop above; not ours to report here
                 }
-                walk = self.senpai_of(above)?;
+                walk = self.supervisor_of(above)?;
             }
         }
         self.conn.execute(
             "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-            params![senpai.as_ref().map(|s| s.as_bytes().to_vec()), blob_param(context.as_bytes())],
+            params![supervisor.as_ref().map(|s| s.as_bytes().to_vec()), blob_param(context.as_bytes())],
         )?;
         self.conn.execute(
             "DELETE FROM senpai_migration_report WHERE context_id = ?1",
             params![blob_param(context.as_bytes())],
         )?;
-        // `senpai_assigned` and `archived_no_senpai` are about the senpai alone;
+        // `supervisor_assigned` and `archived_no_supervisor` are about the supervisor alone;
         // the older `dropped` and `unmapped` kinds also carry cast and label
-        // notes, so only those that name the senpai go.
+        // notes, so only those that name the supervisor go.
         self.conn.execute(
             "DELETE FROM context_character_migration_report
              WHERE context_id = ?1

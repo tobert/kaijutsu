@@ -1440,7 +1440,7 @@ mod tests {
         let home = register_context(&dispatcher, Some("archive-home"), None, principal);
         let target = register_context(&dispatcher, Some("retained"), Some(home), principal);
         // The shell performs as the system principal; it holds `home`, the
-        // target's senpai, so the authority rule lets it archive.
+        // target's supervisor, so the authority rule lets it archive.
         dispatcher.kernel_db().lock().update_performer(home, Some(PrincipalId::system())).unwrap();
         dispatcher.kernel_db().lock().update_performer(target, Some(principal)).unwrap();
         let kaish = embedded_with_kj(dispatcher.clone(), home).await;

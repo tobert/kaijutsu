@@ -5,7 +5,7 @@
 //! 2. Performer config in `/config/kernel/gate.toml`, narrowest first:
 //!    `[character.<name>]`, `[root]` (if root), `[rc.<dir>]`.
 //! 3. Global config (`[global]` in `gate.toml`).
-//! 4. Builtin (`Effect::Read`, `kj ledger`, `kj ... --help`, or senpai-edge / MCP-hub exemptions).
+//! 4. Builtin (`Effect::Read`, `kj ledger`, `kj ... --help`, or supervisor-edge / MCP-hub exemptions).
 //! 5. Uncovered tier (`uncovered = "allow"` in `gate.toml`, else `ask`).
 //!
 //! Structural vetoes (redirects, background, heredocs, opaque args) block `Allow` (except
@@ -1769,8 +1769,8 @@ pub(super) fn evaluate_with_reply(
     let family = family_layer_per_gated_statement(db, spec, &caller, &context)?;
     let ignore_inert = layers.config.ignore_inert_redirects;
     let edge = |cmd: &PlannedCommand| {
-        senpai_edge_drift(db, cmd, &caller, ignore_inert, reply)
-            .or_else(|| senpai_edge_archive(db, cmd, &caller, ignore_inert))
+        supervisor_edge_drift(db, cmd, &caller, ignore_inert, reply)
+            .or_else(|| supervisor_edge_archive(db, cmd, &caller, ignore_inert))
             .or_else(|| mcp_session_attach(db, cmd, &caller, ignore_inert))
     };
     let lower = lower_layers_per_gated_statement(spec, layers, &edge);
@@ -1957,13 +1957,13 @@ pub(crate) fn family_keys_for_program(statements: &[PlannedStatement]) -> Result
 enum CharacterTarget {
     /// The call acts on this context reference; `None` is the caller's
     /// current context, which the verb resolves the same way. Covered when
-    /// the actor holds that context's senpai.
+    /// the actor holds that context's supervisor.
     Context(Option<String>),
     /// `kj context create --senpai <ctx>`: the new context answers to this
     /// one. Covered when the actor holds it.
     NewUnder(String),
     /// `kj context create` under the caller's current context: the new
-    /// context's senpai is the caller's own.
+    /// context's supervisor is the caller's own.
     NewChild,
     /// A verb the condition does not read, or a form of one that acts on
     /// more than one context (`--children`).
@@ -2031,7 +2031,7 @@ fn wraps_kj(cmd: &PlannedCommand) -> bool {
 /// Whether a `character` allow rule may cover `cmd` for `caller`'s actor.
 ///
 /// Covers non-`kj` commands (except `kj`/`kjc` binaries), builtin-allowed `kj` reads,
-/// `kj drive`/`interrupt`/`context archive` when the actor holds the target's senpai,
+/// `kj drive`/`interrupt`/`context archive` when the actor holds the target's supervisor,
 /// `kj context create --senpai <ctx>` when the actor holds `<ctx>`, and bare `kj context create`.
 pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> bool {
     if spells_kj(cmd) {
@@ -2046,8 +2046,8 @@ pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &Rul
     match character_target(&args) {
         CharacterTarget::NewChild => true,
         CharacterTarget::Unread => false,
-        CharacterTarget::NewUnder(senpai) => {
-            super::refs::resolve_context_arg_from(Some(&senpai), caller.context_id, db)
+        CharacterTarget::NewUnder(supervisor) => {
+            super::refs::resolve_context_arg_from(Some(&supervisor), caller.context_id, db)
                 .ok()
                 .and_then(|id| db.context_holder(id).ok().flatten())
                 .is_some_and(|holder| holder == caller.actor_id)
@@ -2055,8 +2055,8 @@ pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &Rul
         CharacterTarget::Context(target) => {
             super::refs::resolve_context_arg_from(target.as_deref(), caller.context_id, db)
                 .ok()
-                .and_then(|id| db.senpai_of(id).ok().flatten())
-                .and_then(|senpai| db.context_holder(senpai).ok().flatten())
+                .and_then(|id| db.supervisor_of(id).ok().flatten())
+                .and_then(|supervisor| db.context_holder(supervisor).ok().flatten())
                 .is_some_and(|holder| holder == caller.actor_id)
         }
     }
@@ -2070,8 +2070,8 @@ fn redirects_ok(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> bool {
     }
 }
 
-/// Allow `kj drift push` along the caller's senpai edge (except forks made by another character).
-fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool, reply: Option<ContextId>) -> Option<Decision> {
+/// Allow `kj drift push` along the caller's supervisor edge (except forks made by another character).
+fn supervisor_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool, reply: Option<ContextId>) -> Option<Decision> {
     #[cfg(not(feature = "actor-delivery"))]
     let _ = reply;
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
@@ -2104,7 +2104,7 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
                     && crate::kernel_db::actor_instance::ActorInstanceId::parse_hex(dst).is_some()
                 {
                     // A 32-hex actor ID may address a dormant worker; require
-                    // an explicit standing rule rather than a senpai-edge shortcut.
+                    // an explicit standing rule rather than a supervisor-edge shortcut.
                     return None;
                 }
                 let target = match dst.as_str() {
@@ -2124,7 +2124,7 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
                     return None;
                 }
                 let target_row = db.get_context(target).ok()??;
-                if here_row.senpai_ctx == Some(target) {
+                if here_row.supervisor_ctx == Some(target) {
                     // A fork made by someone other than its character keeps the gate.
                     let fork = target_row.performer == Some(here_row.principal_id);
                     let own = db.get_context(here).ok()??.created_by == here_row.principal_id;
@@ -2132,7 +2132,7 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
                         return None;
                     }
                     edge(format!("kj drift push to {}, its supervisor", label(target)))
-                } else if target_row.senpai_ctx == Some(here) {
+                } else if target_row.supervisor_ctx == Some(here) {
                     edge(format!("kj drift push to {}, which answers to it", label(target)))
                 } else {
                     None
@@ -2144,8 +2144,8 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
     }
 }
 
-/// Archive of a direct kohai from the live seat the caller plays (`docs/contexts.md`).
-fn senpai_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
+/// Archive of a direct actor from the live seat the caller plays (`docs/contexts.md`).
+fn supervisor_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
     }
@@ -2166,7 +2166,7 @@ fn senpai_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller,
     }
     let target = archive.try_get_one::<String>("context").ok()??;
     let target = super::refs::resolve_context_arg_from(Some(target.as_str()), Some(here), db).ok()?;
-    if !db.may_archive_direct_kohai(target, Some(here), caller.actor_id).ok()? {
+    if !db.may_archive_direct_actor(target, Some(here), caller.actor_id).ok()? {
         return None;
     }
     let label = db
@@ -2237,7 +2237,7 @@ fn lower_layers_per_gated_statement(spec: &GateSpec, layers: Layers<'_>, edge: &
 }
 
 /// The database checks [`statement_verdict`] consults for a command no key
-/// decided: a drift along the senpai edge, the archive of a direct kohai from
+/// decided: a drift along the supervisor edge, the archive of a direct actor from
 /// the seat the caller plays, or a context created under the caller's own MCP
 /// hub. `Some` names the allow. Only [`evaluate`] reads the database;
 /// [`evaluate_planned`] passes a check that finds none.
@@ -2245,8 +2245,8 @@ type EdgeCheck<'a> = dyn Fn(&PlannedCommand) -> Option<Decision> + 'a;
 
 /// One statement's verdict: the fold of its commands' verdicts. A
 /// statement with no commands is not an allow. A command no key decides
-/// is allowed when it drifts along the caller's senpai edge, archives its
-/// direct kohai, or creates a context under the caller's own MCP hub, before
+/// is allowed when it drifts along the caller's supervisor edge, archives its
+/// direct actor, or creates a context under the caller's own MCP hub, before
 /// the uncovered tier.
 fn statement_verdict(statement: &PlannedStatement, layers: Layers<'_>, edge: &EdgeCheck<'_>) -> PolicyVerdict {
     let verdicts: Vec<PolicyVerdict> = statement
@@ -2900,7 +2900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_of_a_direct_kohai_allows_along_the_senpai_edge() {
+    async fn archive_of_a_direct_actor_allows_along_the_supervisor_edge() {
         use crate::kj::test_helpers::{register_context, test_dispatcher, test_reviewer_principal};
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
@@ -2938,8 +2938,8 @@ mod tests {
             }
             db.mark_judge_shadow(shadow).unwrap();
             db.set_character_console_ctx(banto, Some(console)).unwrap();
-            db.set_context_senpai(forked, Some(root)).unwrap();
-            db.set_context_senpai(adopted, Some(seat)).unwrap();
+            db.set_context_supervisor(forked, Some(root)).unwrap();
+            db.set_context_supervisor(adopted, Some(seat)).unwrap();
         }
         let caller = RuleCaller { context_id: Some(seat), principal_id: banto, actor_id: banto };
         let verdict = |source: &str, cfg: &GateConfig| {
@@ -4374,11 +4374,11 @@ enabled = false
              [character.strict-kohai.guardian]\ncharacter = \"strict-g\"\n\
              [rc.toolie.guardian]\nenabled = false\n",
         );
-        let kohai = GatePerformer { name: "kohai".into(), rc_dir: Some("kohai".into()), root: false };
+        let actor = GatePerformer { name: "kohai".into(), rc_dir: Some("kohai".into()), root: false };
         let strict = GatePerformer { name: "strict-kohai".into(), rc_dir: Some("kohai".into()), root: false };
         let coder = GatePerformer { name: "coder".into(), rc_dir: Some("coder".into()), root: false };
         assert_eq!(cfg.guardian_character_for(Some(&coder)), Some(("default-g".into(), "[guardian]".into())));
-        assert_eq!(cfg.guardian_character_for(Some(&kohai)), Some(("oss-g".into(), "[rc.kohai.guardian]".into())));
+        assert_eq!(cfg.guardian_character_for(Some(&actor)), Some(("oss-g".into(), "[rc.kohai.guardian]".into())));
         assert_eq!(cfg.guardian_character_for(Some(&strict)), Some(("strict-g".into(), "[character.strict-kohai.guardian]".into())));
         assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none());
 

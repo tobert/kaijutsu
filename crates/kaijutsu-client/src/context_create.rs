@@ -1,7 +1,7 @@
 //! Create a context through `kj context create`.
 //!
 //! The kernel has no RPC for creating a context. A client runs `kj context
-//! create` from an existing context, which becomes the new context's senpai
+//! create` from an existing context, which becomes the new context's supervisor
 //! and, unless `--parent` names another, its `forked_from`, so every context
 //! has a root above it (`docs/character.md`, "Bootstrap: the person creates
 //! themself"). The kernel never chooses that context; a client that has no

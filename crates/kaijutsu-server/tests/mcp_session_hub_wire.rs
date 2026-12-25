@@ -102,7 +102,7 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
                 assert_eq!(row.forked_from, Some(hub.context_id), "{name}'s session is forked from the hub");
                 assert_eq!(row.created_by, db.get_character_by_name(name).unwrap().unwrap().principal_id);
                 let character = db.context_character(session).unwrap().expect("a session has a context character");
-                assert_eq!(character.senpai_ctx, Some(console.context_id), "the root console is the senpai");
+                assert_eq!(character.supervisor_ctx, Some(console.context_id), "the root console is the senpai");
                 assert_eq!(db.get_character(character.principal_id).unwrap().unwrap().name, name);
             }
             assert!(db.list_pending_asks().unwrap().is_empty(), "registration raised no ask: {:?}", db.list_pending_asks().unwrap());

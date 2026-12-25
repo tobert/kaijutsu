@@ -2797,7 +2797,7 @@ mod tests {
     }
 
     /// A top-level session attach from the lineage root's console raises no
-    /// ask, with or without a named performer. From a kohai of the console,
+    /// ask, with or without a named performer. From a actor of the console,
     /// with `--subagent`, with an argument in a variable, or with no hub on
     /// the root's sheet, the ordinary layers decide and ask.
     ///

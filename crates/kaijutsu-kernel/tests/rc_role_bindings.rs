@@ -554,21 +554,21 @@ async fn only_house_seats_hold_the_house_capability_body() {
     }
 }
 
-/// A kohai keeps the work authorities (drift, fork, exec, editor, drive) and
+/// A actor keeps the work authorities (drift, fork, exec, editor, drive) and
 /// drops the ones that run the instrument: the kj verbs for context lifecycle
 /// and the beat belong to a house context.
 #[test]
-fn kohai_loadout_is_a_worker_loadout() {
+fn actor_loadout_is_a_worker_loadout() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime")
-            .block_on(kohai_loadout_is_a_worker_loadout_body());
+            .block_on(actor_loadout_is_a_worker_loadout_body());
     });
 }
 
-async fn kohai_loadout_is_a_worker_loadout_body() {
+async fn actor_loadout_is_a_worker_loadout_body() {
     let h = harness().await;
     let ctx = create_typed(&h, "kohai-seat", "actor").await;
     let binding = h.kernel.broker().binding(&ctx).await
@@ -583,21 +583,21 @@ async fn kohai_loadout_is_a_worker_loadout_body() {
     }
 }
 
-/// A senpai carries a narrow orchestration loadout: `senpai`, `drive`, `fork`,
+/// A supervisor carries a narrow orchestration loadout: `senpai`, `drive`, `fork`,
 /// `drift`, `exec`, `editor`, file/tasks tools, and shell — without `house`,
 /// `operator`, `admin`, `config-write`, `transport`, `system`, or `builtin.block`.
 #[test]
-fn senpai_loadout_is_a_narrow_orchestration_loadout() {
+fn supervisor_loadout_is_a_narrow_orchestration_loadout() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime")
-            .block_on(senpai_loadout_is_a_narrow_orchestration_loadout_body());
+            .block_on(supervisor_loadout_is_a_narrow_orchestration_loadout_body());
     });
 }
 
-async fn senpai_loadout_is_a_narrow_orchestration_loadout_body() {
+async fn supervisor_loadout_is_a_narrow_orchestration_loadout_body() {
     let h = harness().await;
     let ctx = create_typed(&h, "senpai-seat", "supervisor").await;
     let binding = h.kernel.broker().binding(&ctx).await.expect("senpai rc must seed a binding");
@@ -617,7 +617,7 @@ async fn senpai_loadout_is_a_narrow_orchestration_loadout_body() {
 }
 
 #[test]
-fn astra_uses_the_senpai_loadout_with_her_own_stance() {
+fn astra_uses_the_supervisor_loadout_with_her_own_stance() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let h = harness().await;

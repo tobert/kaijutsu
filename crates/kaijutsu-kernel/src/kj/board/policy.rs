@@ -10,7 +10,7 @@
 //!   may still `unlock` a topic.
 //! - An archived topic accepts only `reopen`, and only from a moderator.
 //! - Moderation verbs (`set`, `archive`, `pin`, `unpin`, `lock`, `unlock`,
-//!   `hide`, `unhide`) need a moderator: the board owner, its senpai chain,
+//!   `hide`, `unhide`) need a moderator: the board owner, its supervisor chain,
 //!   root, `house`, or `operator`.
 //! - `resolve` and `reopen` accept the topic creator or a moderator, and
 //!   refuse a pinned topic so a pin is dropped only by `unpin`; `archive`
@@ -74,7 +74,7 @@ impl BoardVerb {
 pub(super) struct BoardActor {
     /// A live root character, or holding `house`.
     pub root_or_house: bool,
-    /// Board owner, on its senpai chain, root, `house`, or `operator`. For
+    /// Board owner, on its supervisor chain, root, `house`, or `operator`. For
     /// `create`, the same relation to the owning character.
     pub moderator: bool,
     /// Created the target topic.
@@ -376,7 +376,7 @@ impl KjDispatcher {
     }
 
     /// True if caller can moderate a character (is that character, on its
-    /// senpai chain, or root/`house`/`operator`).
+    /// supervisor chain, or root/`house`/`operator`).
     pub(super) fn can_moderate_character(
         &self,
         target_character: PrincipalId,
@@ -389,11 +389,11 @@ impl KjDispatcher {
         if self.caller_is_root_house_or_operator(caller, db)? {
             return Ok(true);
         }
-        db.is_on_senpai_chain_of_character(caller.inv.actor_id, caller.inv.context_id, target_character)
+        db.is_on_supervisor_chain_of_character(caller.inv.actor_id, caller.inv.context_id, target_character)
             .map_err(|e| e.to_string())
     }
 
-    /// True if caller is board owner, on owner's senpai chain, or
+    /// True if caller is board owner, on owner's supervisor chain, or
     /// root/`house`/`operator`.
     fn can_moderate_board(&self, board: &BoardRow, caller: &KjCaller, db: &KernelDb) -> Result<bool, String> {
         if let Some(owner_char) = board.owner_character {
@@ -408,7 +408,7 @@ impl KjDispatcher {
                 return Ok(true);
             }
             if db
-                .is_on_senpai_chain_of_context(caller.inv.actor_id, caller.inv.context_id, ctx.context_id)
+                .is_on_supervisor_chain_of_context(caller.inv.actor_id, caller.inv.context_id, ctx.context_id)
                 .map_err(|e| e.to_string())?
             {
                 return Ok(true);

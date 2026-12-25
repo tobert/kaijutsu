@@ -48,7 +48,7 @@ impl Rig {
         if let Some(performer) = performer {
             self.db.update_performer(row.context_id, Some(performer)).unwrap();
         }
-        self.db.set_context_senpai(row.context_id, Some(self.root_console.context_id)).unwrap();
+        self.db.set_context_supervisor(row.context_id, Some(self.root_console.context_id)).unwrap();
         row
     }
 
@@ -408,7 +408,7 @@ fn migrations_that_read_context_type_record_themselves_when_the_column_is_gone()
 }
 
 #[test]
-fn rc_dir_actor_cutover_moves_senpai_and_kohai_once() {
+fn rc_dir_actor_cutover_moves_supervisor_and_actor_once() {
     let db = KernelDb::temporary().unwrap();
     let lead = PrincipalId::new();
     let worker = PrincipalId::new();

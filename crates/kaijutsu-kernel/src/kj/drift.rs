@@ -633,13 +633,13 @@ impl KjDispatcher {
         Some(format!("context '{name}' is {why}"))
     }
 
-    /// For a push to the caller's own archived senpai, the two ways to reach
-    /// a live senpai again; empty for any other refused target.
-    fn archived_senpai_way_out(&self, from: ContextId, target: ContextId) -> &'static str {
+    /// For a push to the caller's own archived supervisor, the two ways to reach
+    /// a live supervisor again; empty for any other refused target.
+    fn archived_supervisor_way_out(&self, from: ContextId, target: ContextId) -> &'static str {
         let db = self.kernel_db().lock();
-        let archived_senpai = db.get_context(from).ok().flatten().is_some_and(|row| row.senpai_ctx == Some(target))
+        let archived_supervisor = db.get_context(from).ok().flatten().is_some_and(|row| row.supervisor_ctx == Some(target))
             && db.get_context(target).ok().flatten().is_some_and(|row| row.is_archived());
-        if archived_senpai {
+        if archived_supervisor {
             "; `kj context promote` it to reach it again, or move this context under a live supervisor with `kj context set '<ctx>' --supervisor '<ctx>'`"
         } else {
             ""
@@ -716,7 +716,7 @@ impl KjDispatcher {
         if let Some(why) = self.drift_target_refusal(target_id) {
             return KjResult::Err(format!(
                 "kj drift notify: {why}{}",
-                self.archived_senpai_way_out(context_id, target_id)
+                self.archived_supervisor_way_out(context_id, target_id)
             ));
         }
 
@@ -805,7 +805,7 @@ impl KjDispatcher {
         // never land) — on both the immediate-delivery and `--stage` paths,
         // since both share this one resolution point.
         if let Some(why) = self.drift_target_refusal(target_id) {
-            return KjResult::Err(format!("kj drift push: {why}{}", self.archived_senpai_way_out(context_id, target_id)));
+            return KjResult::Err(format!("kj drift push: {why}{}", self.archived_supervisor_way_out(context_id, target_id)));
         }
 
         // Determine content and drift kind

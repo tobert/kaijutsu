@@ -58,7 +58,7 @@ impl Rig {
             context_state: ContextState::Live, created_at: 0, created_by: self.actor, forked_from,
             fork_kind: None, archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
             last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None, origin_host: None,
-            performer: None, senpai_ctx: Some(self.parent), persona: None, board_id: None,
+            performer: None, supervisor_ctx: Some(self.parent), persona: None, board_id: None,
         };
         {
             let mut db = self.kernel.kernel_db().lock();
@@ -67,7 +67,7 @@ impl Rig {
                 Some(source) => db.insert_forked_context(&row, workspace, source, None).unwrap(),
                 None => db.insert_context_with_document(&row, workspace).unwrap(),
             }
-            db.note_senpai_intent(context, Some(self.parent)).unwrap();
+            db.note_supervisor_intent(context, Some(self.parent)).unwrap();
             db.assign_stand_in_character(context, self.actor).unwrap();
         }
         if forked_from.is_none() {

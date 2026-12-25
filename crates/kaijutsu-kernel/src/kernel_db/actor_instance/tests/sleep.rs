@@ -58,7 +58,7 @@ fn dormant_actor_reopens_and_resumes_with_rotated_supervisor() {
     let row = db.get_context(resumed.current_context).unwrap().unwrap();
     assert_eq!(row.label.as_deref(), Some("worker"));
     assert_eq!(row.performer, Some(performer));
-    assert_eq!(db.senpai_of(resumed.current_context).unwrap(), Some(lead_next));
+    assert_eq!(db.supervisor_of(resumed.current_context).unwrap(), Some(lead_next));
     let after = db.get_context_binding(resumed.current_context).unwrap().unwrap();
     assert_eq!(after.capabilities(), drift.capabilities());
     assert_eq!(db.get_context(old).unwrap().unwrap().context_state, kaijutsu_types::ContextState::Archived);

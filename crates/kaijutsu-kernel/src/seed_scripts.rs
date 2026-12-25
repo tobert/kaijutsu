@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn senpai_reseed_adds_the_guide_but_preserves_an_installed_stance() {
+    fn supervisor_reseed_adds_the_guide_but_preserves_an_installed_stance() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let stance = "supervisor/create/S00-stance.md";
@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_tree_gets_the_shared_and_kohai_seeds() {
+    fn fresh_tree_gets_the_shared_and_actor_seeds() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let n = ensure_rc_seed_files(dir.path()).expect("seed");
         assert_eq!(n, seed_files().len(), "every seed file should be written");
@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     /// Characters compose their own instructions. Astra owns her stance and
-    /// shares the senpai environment.
+    /// shares the supervisor environment.
     #[test]
     fn rc_ships_no_shared_base_and_each_character_selects_a_stance() {
         let seeds = seed_files();
@@ -1811,7 +1811,7 @@ mod tests {
         assert!(reaching.is_empty(), "seeds that reach the network: {reaching:#?}");
     }
 
-    /// banto, senpai, and kohai speak of characters and their rc directories,
+    /// banto, supervisor, and actor speak of characters and their rc directories,
     /// not of types or seats, and author markdown stance blocks.
     #[test]
     fn orchestration_stances_use_current_character_terms() {

@@ -236,7 +236,7 @@ fn rotation_carries_board_id_and_keeps_board_live_until_final_context_archives()
 
     let pred_row = db.get_context(pred).unwrap().unwrap();
     let succ_row = db.get_context(succ).unwrap().unwrap();
-    // Predecessor is archived but keeps its board_id pointer for kohai.
+    // Predecessor is archived but keeps its board_id pointer for actor.
     assert!(pred_row.is_archived());
     assert_eq!(pred_row.board_id, Some(board.board_id));
     // Successor received the same board_id and is live.

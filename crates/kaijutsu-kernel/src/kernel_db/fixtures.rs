@@ -29,7 +29,7 @@ impl KernelDb {
                 context_state: ContextState::Live, created_at: now_millis(),
                 created_by: principal_id, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                 preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None,
-                paused_at: None, origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+                paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
             },
             workspace,
         )?;
@@ -39,18 +39,18 @@ impl KernelDb {
     }
 
     /// Test fixture: record that `context` should answer to `senpai`.
-    /// [`Self::update_performer`] gives the context character this senpai when
+    /// [`Self::update_performer`] gives the context character this supervisor when
     /// it writes it, and a context that already has one is moved at once, so a
     /// fixture may build a chain in either order. The note lives in a
     /// temporary table of this connection.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn note_senpai_intent(&self, context: ContextId, senpai: Option<ContextId>) -> KernelDbResult<()> {
+    pub fn note_supervisor_intent(&self, context: ContextId, supervisor: Option<ContextId>) -> KernelDbResult<()> {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS test_senpai_intent (context_id BLOB NOT NULL PRIMARY KEY, senpai_ctx BLOB)",
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO test_senpai_intent (context_id, senpai_ctx) VALUES (?1, ?2)",
-            params![blob_param(context.as_bytes()), senpai.as_ref().map(|id| id.as_bytes().to_vec())],
+            params![blob_param(context.as_bytes()), supervisor.as_ref().map(|id| id.as_bytes().to_vec())],
         )?;
         if self.context_character(context)?.is_some() {
             // A `None` makes a top that is no root console, which the guard
@@ -58,7 +58,7 @@ impl KernelDb {
             self.conn.execute_batch("DROP TRIGGER IF EXISTS contexts_senpai_required")?;
             let written = self.conn.execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",
-                params![senpai.as_ref().map(|id| id.as_bytes().to_vec()), blob_param(context.as_bytes())],
+                params![supervisor.as_ref().map(|id| id.as_bytes().to_vec()), blob_param(context.as_bytes())],
             );
             Self::ensure_context_guards(&self.conn)?;
             written?;
@@ -67,7 +67,7 @@ impl KernelDb {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub(super) fn has_senpai_intent_table(&self) -> KernelDbResult<bool> {
+    pub(super) fn has_supervisor_intent_table(&self) -> KernelDbResult<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'test_senpai_intent')",
             [], |r| r.get(0),
@@ -75,8 +75,8 @@ impl KernelDb {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub(super) fn senpai_intent(&self, context: ContextId) -> KernelDbResult<Option<ContextId>> {
-        if !self.has_senpai_intent_table()? {
+    pub(super) fn supervisor_intent(&self, context: ContextId) -> KernelDbResult<Option<ContextId>> {
+        if !self.has_supervisor_intent_table()? {
             return Ok(None);
         }
         Ok(self.conn
@@ -90,7 +90,7 @@ impl KernelDb {
     }
 
     /// Test fixture: give `context` a context character of `played_by`, the
-    /// way creation does, under the senpai [`Self::note_senpai_intent`] named.
+    /// way creation does, under the supervisor [`Self::note_supervisor_intent`] named.
     /// A context that already has this character's context character is left
     /// alone; a different character rewrites it (see
     /// [`Self::recast_test_character`]) and `None` refuses.
@@ -268,7 +268,7 @@ impl KernelDb {
     }
 
     /// Write `id`'s context character as creation does. A root character's
-    /// first context with no senpai becomes its console. An existing context
+    /// first context with no supervisor becomes its console. An existing context
     /// character of another character is rewritten. A performer with no sheet
     /// gets one here, `performer-<id>`, that runs rc directory `default`: the
     /// production write paths refuse a performer with none
@@ -300,9 +300,9 @@ impl KernelDb {
             )?;
             return Ok(self.require_context_character(id)?);
         }
-        let senpai = self.senpai_intent(id)?;
-        let row = self.write_context_character(id, played_by, senpai, None)?;
-        if senpai.is_none()
+        let supervisor = self.supervisor_intent(id)?;
+        let row = self.write_context_character(id, played_by, supervisor, None)?;
+        if supervisor.is_none()
             && let Some(sheet) = self.get_character(played_by)?
             && sheet.root
             && sheet.root_ctx.is_none()
@@ -315,7 +315,7 @@ impl KernelDb {
     /// Test fixture: make `context` performed by `played_by` and reviewed by
     /// `reviewer`: the reviewer holds a seat context (created on first use)
     /// with its own context character, and the context is placed under the
-    /// seat, so routing follows the senpai edge like production. With no
+    /// seat, so routing follows the supervisor edge like production. With no
     /// reviewer only the performer is set; with no performer a stand-in
     /// character runs a context that has no context character yet.
     #[cfg(any(test, feature = "test-util"))]
@@ -345,20 +345,20 @@ impl KernelDb {
                     created_at: now_millis(), created_by: reviewer, forked_from: None, fork_kind: None,
                     archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
                     last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
-                    origin_host: None, performer: None, senpai_ctx: None, persona: None, board_id: None,
+                    origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 };
-                // The reviewer's own senpai is where the context answered
+                // The reviewer's own supervisor is where the context answered
                 // before, so the climb continues where the old walk did.
-                let previous = self.senpai_of(context)?;
+                let previous = self.supervisor_of(context)?;
                 self.insert_context_with_document(&row, ws)?;
                 self.assign_context_character(seat, reviewer)?;
                 if let Some(previous) = previous {
-                    self.set_context_senpai(seat, Some(previous))?;
+                    self.set_context_supervisor(seat, Some(previous))?;
                 }
                 seat
             }
         };
-        self.set_context_senpai(context, Some(seat))
+        self.set_context_supervisor(context, Some(seat))
     }
 }
 

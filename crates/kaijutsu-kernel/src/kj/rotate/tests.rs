@@ -92,7 +92,7 @@ async fn rotate_carries_the_seat_to_its_successor_body() {
     assert!(new.promoted_at.is_some(), "the successor takes the ring seat");
     assert_eq!(new.forked_from, Some(f.root), "created from the predecessor's own parent");
     assert_eq!(new.performer, before.performer);
-    assert_eq!(db.senpai_of(successor).unwrap(), db.senpai_of(before.context_id).unwrap());
+    assert_eq!(db.supervisor_of(successor).unwrap(), db.supervisor_of(before.context_id).unwrap());
     assert_eq!(new.system_prompt.as_deref(), Some("seat prompt"));
     assert_eq!(new.workspace_id, before.workspace_id);
     let env: std::collections::HashMap<_, _> = db.get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
@@ -768,7 +768,7 @@ async fn rotate_a_root_context_body() {
     let row = db.get_context(successor).unwrap().unwrap();
     assert_eq!((row.forked_from, row.label.as_deref(), row.performer), (None, Some("amy"), Some(f.amy)));
     assert!(db.get_context(f.root).unwrap().unwrap().is_archived(), "the old root context is archived");
-    assert_eq!(db.senpai_of(f.root).unwrap(), Some(successor), "the archived root answers to its successor");
+    assert_eq!(db.supervisor_of(f.root).unwrap(), Some(successor), "the archived root answers to its successor");
 }
 
 /// A successor with no loadout does not take over: the predecessor keeps
@@ -890,7 +890,7 @@ async fn rc_admission_fault_rotation_leaves_predecessor_live() {
 }
 
 /// A root console's rotation that fails before the commit archives its
-/// successor: that row has no senpai and no `root_ctx` naming it, so a
+/// successor: that row has no supervisor and no `root_ctx` naming it, so a
 /// live one could never be promoted or moved. The console stays.
 #[tokio::test]
 async fn rc_admission_fault_in_a_root_rotation_archives_the_successor() {
@@ -1314,13 +1314,13 @@ async fn an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_ag
 }
 
 /// The emitted help for `kj context rotate` says what the commit does to
-/// kohai: live ones follow the successor.
+/// actor: live ones follow the successor.
 #[test]
-fn rotate_help_says_live_kohai_follow_the_successor() {
-    crate::on_rc_thread(rotate_help_says_live_kohai_follow_the_successor_body);
+fn rotate_help_says_live_actor_follow_the_successor() {
+    crate::on_rc_thread(rotate_help_says_live_actor_follow_the_successor_body);
 }
 
-async fn rotate_help_says_live_kohai_follow_the_successor_body() {
+async fn rotate_help_says_live_actor_follow_the_successor_body() {
     let f = rotation_fixture().await;
     let help = f.d.dispatch(&[s("context"), s("rotate"), s("--help")], &rotation_caller(f.seat, f.banto)).await;
     assert!(help.is_ok(), "{}", help.message());
@@ -1665,10 +1665,10 @@ async fn rotation_restarts_watches_on_the_successor_body() {
     assert_eq!(db.list_watches(f.seat).unwrap()[0].changes, 1, "the archived predecessor's watch is inert");
 }
 
-/// The successor keeps the predecessor's senpai and inherits all live
-/// kohai. Archived kohai stay pointing at the archived predecessor and are
-/// not listed by `list_kohai`.
-async fn rotate_keeps_the_senpai_and_reparents_live_kohai_body() {
+/// The successor keeps the predecessor's supervisor and inherits all live
+/// actor. Archived actor stay pointing at the archived predecessor and are
+/// not listed by `list_actors`.
+async fn rotate_keeps_the_supervisor_and_reparents_live_actor_body() {
     let f = rotation_fixture().await;
     let lane = register_context(&f.d, Some("seat-lane"), Some(f.seat), f.amy);
     let old_lane = register_context(&f.d, Some("seat-old-lane"), Some(f.seat), f.amy);
@@ -1678,25 +1678,25 @@ async fn rotate_keeps_the_senpai_and_reparents_live_kohai_body() {
         db.update_performer(old_lane, Some(f.coder)).unwrap();
         db.archive_context(old_lane).unwrap();
     }
-    let senpai = |ctx: ContextId| f.d.kernel_db().lock().senpai_of(ctx).unwrap();
-    let seat_senpai = senpai(f.seat);
-    assert_eq!(senpai(lane), Some(f.seat));
+    let supervisor = |ctx: ContextId| f.d.kernel_db().lock().supervisor_of(ctx).unwrap();
+    let seat_supervisor = supervisor(f.seat);
+    assert_eq!(supervisor(lane), Some(f.seat));
 
     let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
     let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
     let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
 
-    assert_eq!(senpai(successor), seat_senpai, "the successor answers to the predecessor's senpai");
-    assert_eq!(senpai(lane), Some(successor), "live kohai follow the rotated senpai");
-    assert_eq!(senpai(old_lane), Some(f.seat), "archived kohai stay on the archived predecessor");
+    assert_eq!(supervisor(successor), seat_supervisor, "the successor answers to the predecessor's senpai");
+    assert_eq!(supervisor(lane), Some(successor), "live kohai follow the rotated senpai");
+    assert_eq!(supervisor(old_lane), Some(f.seat), "archived kohai stay on the archived predecessor");
     let db = f.d.kernel_db().lock();
     assert_eq!(
-        db.list_kohai(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
+        db.list_actors(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
         vec![lane],
         "the successor inherits live kohai"
     );
-    assert!(db.list_kohai(f.seat).unwrap().is_empty(), "the archived predecessor has no live kohai left");
+    assert!(db.list_actors(f.seat).unwrap().is_empty(), "the archived predecessor has no live kohai left");
     assert_eq!(
         db.route_review(crate::kernel_db::ReviewQuery::ask(lane, f.coder)).unwrap().reviewer(),
         f.banto,
@@ -1704,10 +1704,10 @@ async fn rotate_keeps_the_senpai_and_reparents_live_kohai_body() {
     );
 }
 
-/// A rotated root console has no senpai, becomes the root character's
+/// A rotated root console has no supervisor, becomes the root character's
 /// console at the commit, and reparents live seats under the old console
 /// to the successor.
-async fn rotate_a_root_moves_its_console_and_reparents_live_kohai_body() {
+async fn rotate_a_root_moves_its_console_and_reparents_live_actor_body() {
     let f = rotation_fixture().await;
     let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &rotation_caller(f.root, f.amy)).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
@@ -1715,25 +1715,25 @@ async fn rotate_a_root_moves_its_console_and_reparents_live_kohai_body() {
     let successor = db.get_character(f.amy).unwrap().unwrap().root_ctx.unwrap();
     assert_ne!(successor, f.root);
     assert_eq!(db.root_console(f.amy).unwrap(), Some(successor));
-    assert_eq!(db.senpai_of(successor).unwrap(), None);
-    assert_eq!(db.senpai_of(f.seat).unwrap(), Some(successor), "live seats follow the rotated root console");
+    assert_eq!(db.supervisor_of(successor).unwrap(), None);
+    assert_eq!(db.supervisor_of(f.seat).unwrap(), Some(successor), "live seats follow the rotated root console");
     assert_eq!(
-        db.list_kohai(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
+        db.list_actors(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
         vec![f.seat],
         "the rotated root console inherits its live seats"
     );
-    assert!(db.list_kohai(f.root).unwrap().is_empty(), "the archived console has no live seats left");
+    assert!(db.list_actors(f.root).unwrap().is_empty(), "the archived console has no live seats left");
     assert_eq!(db.lineage_root(f.seat).unwrap(), f.amy);
 }
 
 #[test]
-fn rotate_keeps_the_senpai_and_reparents_live_kohai() {
-    crate::on_rc_thread(rotate_keeps_the_senpai_and_reparents_live_kohai_body);
+fn rotate_keeps_the_supervisor_and_reparents_live_actor() {
+    crate::on_rc_thread(rotate_keeps_the_supervisor_and_reparents_live_actor_body);
 }
 
 #[test]
-fn rotate_a_root_moves_its_console_and_reparents_live_kohai() {
-    crate::on_rc_thread(rotate_a_root_moves_its_console_and_reparents_live_kohai_body);
+fn rotate_a_root_moves_its_console_and_reparents_live_actor() {
+    crate::on_rc_thread(rotate_a_root_moves_its_console_and_reparents_live_actor_body);
 }
 
 #[test]

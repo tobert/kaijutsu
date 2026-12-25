@@ -1,5 +1,5 @@
-//! `/config/rc/lib/recipes/pair.kai` composes a senpai and a kohai
-//! (`docs/senpai-kohai.md`, "Composing senpai and kohai"): run from a
+//! `/config/rc/lib/recipes/pair.kai` composes a supervisor and a actor
+//! (`docs/senpai-kohai.md`, "Composing supervisor and actor"): run from a
 //! person's root console, it creates a context of the first character
 //! answering to the caller, then a context of the second answering to the
 //! first.
@@ -11,7 +11,7 @@ use kaijutsu_server::{SshServer, SshServerConfig};
 use kaijutsu_types::Status;
 
 #[test]
-fn the_pair_recipe_makes_a_senpai_and_a_kohai_that_answers_to_it() {
+fn the_pair_recipe_makes_a_supervisor_and_a_actor_that_answers_to_it() {
     run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -48,8 +48,8 @@ fn the_pair_recipe_makes_a_senpai_and_a_kohai_that_answers_to_it() {
         };
         let lead = performed_by("lead");
         let hand = performed_by("hand");
-        assert_eq!(lead.senpai_ctx, Some(root), "the senpai answers to the caller");
-        assert_eq!(hand.senpai_ctx, Some(lead.context_id), "the kohai answers to the senpai");
+        assert_eq!(lead.supervisor_ctx, Some(root), "the senpai answers to the caller");
+        assert_eq!(hand.supervisor_ctx, Some(lead.context_id), "the kohai answers to the senpai");
         assert!(out.contains(&lead.context_id.to_hex()) && out.contains(&hand.context_id.to_hex()), "both are printed: {out}");
     });
 }

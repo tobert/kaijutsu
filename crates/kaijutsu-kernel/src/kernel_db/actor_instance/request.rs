@@ -87,7 +87,7 @@ impl KernelDb {
     }
 
     /// Read both destinations in one snapshot. Supervision follows the
-    /// worker's direct senpai edge, not the walk to an eligible reviewer.
+    /// worker's direct supervisor edge, not the walk to an eligible reviewer.
     /// A parent outside this projection has no actor address.
     pub fn actor_request_routes(&self, request: &ActorRequest) -> KernelDbResult<ActorRequestRoutes> {
         if self.conn.is_autocommit() {
@@ -96,7 +96,7 @@ impl KernelDb {
         let reply_to = self.current_actor(request.sender)?;
         let worker = self.current_actor(request.worker)?;
         let supervisor = if let Some(worker) = worker
-            && let Some(parent) = self.senpai_of(worker.current_context)?
+            && let Some(parent) = self.supervisor_of(worker.current_context)?
         {
             self.actor_instance(parent)?
         } else { None };

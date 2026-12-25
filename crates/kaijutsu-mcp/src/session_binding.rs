@@ -229,7 +229,7 @@ impl RemoteState {
     }
 
     /// Archive an ended session's context and its subagents' contexts, the
-    /// children first so none is left live under an archived senpai, and
+    /// children first so none is left live under an archived supervisor, and
     /// drop the bindings. The kernel's bindings decide what is archived, so
     /// children this connection never cached (after a reconnect) are not
     /// stranded; the cache is the fallback only when the kernel cannot be

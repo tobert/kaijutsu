@@ -39,10 +39,10 @@ pub(super) fn into_pre_context_character(db: &KernelDb) {
 }
 
 /// Put a database built through the current API back on the shape before
-/// `context-fold-v1`: the performer, senpai and persona of each performed
+/// `context-fold-v1`: the performer, supervisor and persona of each performed
 /// context move into a `context_characters` table, `context_slots` references
 /// it, and `contexts` loses the three columns. A performer-less context loses
-/// its senpai with them, as it had none then. The next
+/// its supervisor with them, as it had none then. The next
 /// `apply_additive_migrations` is the fold.
 #[cfg(test)]
 pub(super) fn into_pre_fold(db: &KernelDb) {
@@ -121,7 +121,7 @@ pub(super) fn make_context_row(label: Option<&str>) -> ContextRow {
         demoted_at: None,
         paused_at: None,
         origin_host: None,
-        performer: None, senpai_ctx: None, persona: None, board_id: None,
+        performer: None, supervisor_ctx: None, persona: None, board_id: None,
     }
 }
 
@@ -212,11 +212,11 @@ pub(super) fn seed_characters(db: &KernelDb, names: &[&str]) -> Vec<PrincipalId>
 }
 
 /// Insert `ctx` under `senpai` (`None` = a top), played by `holder`.
-pub(super) fn senpai_ctx_row(
+pub(super) fn supervisor_ctx_row(
     db: &KernelDb,
     ws_id: WorkspaceId,
     label: &str,
-    senpai: Option<&ContextRow>,
+    supervisor: Option<&ContextRow>,
     holder: Option<PrincipalId>,
 ) -> ContextRow {
     let mut row = make_context_row(Some(label));
@@ -224,8 +224,8 @@ pub(super) fn senpai_ctx_row(
     if let Some(holder) = holder {
         db.update_performer(row.context_id, Some(holder)).unwrap();
     }
-    if let Some(senpai) = senpai {
-        db.set_context_senpai(row.context_id, Some(senpai.context_id)).unwrap();
+    if let Some(supervisor) = supervisor {
+        db.set_context_supervisor(row.context_id, Some(supervisor.context_id)).unwrap();
     }
     row.performer = holder;
     row
@@ -233,7 +233,7 @@ pub(super) fn senpai_ctx_row(
 
 /// Run `context-characters-v1` over the rows a test wrote with the old columns,
 /// then read its `context_characters` rows through the `contexts` columns the
-/// API reads (what `context-fold-v1` copies, without its senpai assignment
+/// API reads (what `context-fold-v1` copies, without its supervisor assignment
 /// or its drop of the table).
 pub(super) fn run_context_character_migration(db: &KernelDb) -> KernelDbResult<()> {
     db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::CONTEXT_CHARACTERS_MIGRATION]).unwrap();

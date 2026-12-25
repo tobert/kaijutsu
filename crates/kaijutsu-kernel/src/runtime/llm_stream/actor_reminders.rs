@@ -54,10 +54,10 @@ mod tests {
                 forked_from: None, fork_kind: None, archived_at: None, concluded_at: None,
                 workspace_id: Some(ws), preset_id: None, last_activity_at: None,
                 promoted_at: None, demoted_at: None, paused_at: None, origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
             guard.update_performer(context, Some(performer)).unwrap();
-            guard.set_context_senpai(context, Some(console)).unwrap();
+            guard.set_context_supervisor(context, Some(console)).unwrap();
             guard.in_transaction(|tx| tx.start_actor_instance(context)).unwrap();
             assert!(guard.actor_instance(context).unwrap().is_some());
         }

@@ -131,7 +131,7 @@ pub fn resolve_context_ref_from(
                     })?;
                 let next = match step {
                     RefStep::Parent => row.forked_from,
-                    RefStep::Supervisor => row.senpai_ctx,
+                    RefStep::Supervisor => row.supervisor_ctx,
                 };
                 current = next.ok_or_else(|| {
                     let short = current.short();
@@ -286,7 +286,7 @@ mod tests {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let ws_id = db.get_or_create_default_workspace(principal).unwrap();
         db.insert_context_with_document(&row, ws_id).unwrap();
@@ -328,7 +328,7 @@ mod tests {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             },
             ws_id,
         )
@@ -354,7 +354,7 @@ mod tests {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             },
             ws_id,
         )
@@ -380,7 +380,7 @@ mod tests {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             },
             ws_id,
         )

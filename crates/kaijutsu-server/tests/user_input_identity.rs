@@ -148,7 +148,7 @@ async fn two_connections(mock_llm: bool) -> TwoConnections {
     let addr = listener.local_addr().unwrap();
     let mut config = SshServerConfig::ephemeral(addr.port());
     // A is the owner: its `user` key is bound to the root person, who tops the
-    // senpai chain of every context here, so A may type into them. B is another
+    // supervisor chain of every context here, so A may type into them. B is another
     // principal, which may not.
     let a_principal = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
         .unwrap().get_character_by_name(SshServerConfig::EPHEMERAL_ROOT).unwrap().expect("the ephemeral root").principal_id;

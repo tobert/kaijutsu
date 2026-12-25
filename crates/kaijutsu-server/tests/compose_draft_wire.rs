@@ -943,7 +943,7 @@ fn a_chat_submit_in_the_root_console_runs_the_draft_as_shell() {
     });
 }
 
-/// Outside the human root, a performer whose senpai chain ends at a context
+/// Outside the human root, a performer whose supervisor chain ends at a context
 /// it holds itself has no one to review it, and the submit is refused as a
 /// refusal, not a fault.
 #[test]
@@ -958,10 +958,10 @@ fn a_chat_submit_with_nobody_above_the_performer_is_refused() {
         {
             let db = live_kernel.kernel_db.lock();
             db.assign_test_review_recasting(context_id, Some(performer), None).unwrap();
-            db.note_senpai_intent(context_id, None).unwrap();
+            db.note_supervisor_intent(context_id, None).unwrap();
         }
 
-        // A context with no senpai has no live root above it, so it has no
+        // A context with no supervisor has no live root above it, so it has no
         // owner either: the owner gate refuses before the review does, in the
         // words of a context that is not there.
         let error = kernel.submit_input(context_id, false).await.unwrap_err();

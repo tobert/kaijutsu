@@ -464,7 +464,7 @@ impl KjDispatcher {
         // A rotation that never committed leaves its successor live.
         self.abandon_unfinished_rotations()?;
         // A root-console rotation that never committed leaves its successor
-        // live with no senpai; the predecessor is still the console.
+        // live with no supervisor; the predecessor is still the console.
         let abandoned = self.kernel_db().lock().archive_uncommitted_root_successors().map_err(|e| e.to_string())?;
         for successor in abandoned.archived {
             let _ = self.drift_router().write().set_state(successor, ContextState::Archived);
@@ -544,18 +544,18 @@ impl KjDispatcher {
     }
 
     /// Point `ctx`, the live console or MCP hub (`what`) of the root `sheet`,
-    /// at the sheet's live root console when its senpai is an archived or
-    /// missing context, with a warning naming both. A senpai that is live is
+    /// at the sheet's live root console when its supervisor is an archived or
+    /// missing context, with a warning naming both. A supervisor that is live is
     /// left as it is.
     fn move_to_root_console(&self, sheet: &CharacterRow, ctx: ContextId, what: &str) -> Result<(), String> {
         let db = self.kernel_db().lock();
         let moved = (|| -> crate::kernel_db::KernelDbResult<Option<(ContextId, ContextId)>> {
             let Some(root_ctx) = db.root_console(sheet.principal_id)? else { return Ok(None) };
-            let Some(old) = db.senpai_of(ctx)? else { return Ok(None) };
+            let Some(old) = db.supervisor_of(ctx)? else { return Ok(None) };
             if old == root_ctx || db.get_context(old)?.is_some_and(|row| !row.is_archived()) {
                 return Ok(None);
             }
-            db.set_context_senpai(ctx, Some(root_ctx))?;
+            db.set_context_supervisor(ctx, Some(root_ctx))?;
             Ok(Some((old, root_ctx)))
         })()
         .map_err(|e| format!("could not move {}'s {what} {} to its root console: {e}", sheet.name, ctx.short()))?;
@@ -713,7 +713,7 @@ impl KjDispatcher {
                     demoted_at: None,
                     paused_at: None,
                     origin_host: None,
-                    performer: None, senpai_ctx: Some(console), persona: None, board_id: None,
+                    performer: None, supervisor_ctx: Some(console), persona: None, board_id: None,
                 };
                 db.insert_placed_context(&row, default_ws)
                     .map_err(|e| format!("could not create the MCP hub '{label}': {e}"))?;
@@ -793,15 +793,15 @@ impl KjDispatcher {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             };
             db.settle_authority(character)
                 .map_err(|e| format!("could not create the root context '{}': {e}", sheet.name))?;
             db.in_transaction(|db| {
                 let default_ws = db.get_or_create_default_workspace(requester)?;
-                // A root console is the one context with no senpai; the performer
+                // A root console is the one context with no supervisor; the performer
                 // is written after the row, so check the edge with it named.
-                db.check_senpai_edge(new_id, Some(character), None)?;
+                db.check_supervisor_edge(new_id, Some(character), None)?;
                 db.insert_context_with_document(&row, default_ws)?;
                 db.write_context_character(new_id, character, None, None)?;
                 if let Some(table) = db.placement_authority_for(character, crate::kernel_db::ContextPlacement::Kernel)? {
@@ -1007,7 +1007,7 @@ impl KjDispatcher {
                     contexts.iter().map(|c| serde_json::json!({
                         "id": c.to_hex(),
                         "name": db.context_name(*c),
-                        "supervisor": db.senpai_of(*c).ok().flatten().map(|s| db.context_name(s)),
+                        "supervisor": db.supervisor_of(*c).ok().flatten().map(|s| db.context_name(s)),
                     })).collect(),
                 );
                 KjResult::ok_with_data(text, data)
@@ -1508,7 +1508,7 @@ fn check_console(
         Some(_) => {}
         None => return Err(format!("context '{label}' is performed by a character with no sheet")),
     }
-    if row.senpai_ctx != Some(root_console) {
+    if row.supervisor_ctx != Some(root_console) {
         return Err(format!(
             "context '{label}' does not answer to {}'s root console '{}'; `kj context set '{label}' --supervisor '{}'` first",
             sheet.name,
@@ -1953,11 +1953,11 @@ mod tests {
         assert_eq!(row.forked_from, None);
         assert_eq!(row.created_by, caller.inv.principal_id, "the requester stays the creator");
         assert!(row.archived_at.is_none());
-        assert_eq!(d.kernel_db().lock().senpai_of(root_ctx).unwrap(), None, "a root console answers to nobody: it confirms itself");
+        assert_eq!(d.kernel_db().lock().supervisor_of(root_ctx).unwrap(), None, "a root console answers to nobody: it confirms itself");
         {
             let db = d.kernel_db().lock();
             let character = db.context_character(root_ctx).unwrap().expect("the root console has a context character");
-            assert_eq!((character.principal_id, character.senpai_ctx), (sheet.principal_id, None), "a root console has no senpai");
+            assert_eq!((character.principal_id, character.supervisor_ctx), (sheet.principal_id, None), "a root console has no senpai");
             assert_eq!(db.root_console(sheet.principal_id).unwrap(), Some(root_ctx));
         }
 
@@ -1993,7 +1993,7 @@ mod tests {
         assert_eq!(hub.forked_from, None);
         assert!(hub.archived_at.is_none());
         assert!(d.kernel_db().lock().context_character(hub.context_id).unwrap().is_none(), "a hub has no performer");
-        assert_eq!(hub.senpai_ctx, sheet.root_ctx, "a hub answers to its root's console");
+        assert_eq!(hub.supervisor_ctx, sheet.root_ctx, "a hub answers to its root's console");
         assert_eq!(d.kernel_db().lock().lineage_root(hub.context_id).unwrap(), sheet.principal_id);
         assert!(d.drift_router().read().get(hub.context_id).is_some(), "the hub is registered with the drift router");
         assert_ne!(Some(hub.context_id), sheet.root_ctx);
@@ -2032,7 +2032,7 @@ mod tests {
             d.drift_router().write().set_state(old.context_id, kaijutsu_types::ContextState::Archived).unwrap();
             let row = crate::kernel_db::ContextRow {
                 context_id: hub, label: Some("mcp/sovereign".into()),
-                created_by: sheet.principal_id, senpai_ctx: sheet.root_ctx, ..old.clone()
+                created_by: sheet.principal_id, supervisor_ctx: sheet.root_ctx, ..old.clone()
             };
             let ws = db.get_or_create_default_workspace(sheet.principal_id).unwrap();
             db.insert_placed_context(&row, ws).unwrap();
@@ -2293,12 +2293,12 @@ mod tests {
         assert!(!db.get_context(root).unwrap().unwrap().is_archived());
         let hub_row = db.get_context(hub).unwrap().unwrap();
         assert!(!hub_row.is_archived());
-        assert_eq!(hub_row.senpai_ctx, Some(root), "the fresh hub answers to the fresh root console");
+        assert_eq!(hub_row.supervisor_ctx, Some(root), "the fresh hub answers to the fresh root console");
         assert_eq!(after.console_ctx, None, "an archived console pointer is cleared");
     }
 
     /// A root-console rotation that stopped before its commit left a live
-    /// context the root performs with no senpai. Boot archives it and keeps
+    /// context the root performs with no supervisor. Boot archives it and keeps
     /// the console.
     #[tokio::test]
     async fn boot_archives_an_uncommitted_root_console_successor() {
@@ -2308,7 +2308,7 @@ mod tests {
         let console = d.kernel_db().lock().get_character(amy).unwrap().unwrap().root_ctx.expect("console");
         let stray = super::super::test_helpers::register_context(&d, Some("amy-next"), None, amy);
         d.kernel_db().lock().update_performer(stray, Some(amy)).unwrap();
-        assert_eq!(d.kernel_db().lock().senpai_of(stray).unwrap(), None, "precondition: no senpai");
+        assert_eq!(d.kernel_db().lock().supervisor_of(stray).unwrap(), None, "precondition: no senpai");
 
         d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
 
@@ -2923,7 +2923,7 @@ mod tests {
         assert!(d.dispatch(&[s("character"), s("set"), s("boss"), s("--console"), s("con")], &caller).await.is_ok());
         assert!(d.dispatch(&[s("character"), s("create"), s("carol"), s("--root")], &caller).await.is_ok());
         let carol_root = sheet(&d, "carol").root_ctx.expect("carol's root console");
-        d.kernel_db().lock().set_context_senpai(con, Some(carol_root)).unwrap();
+        d.kernel_db().lock().set_context_supervisor(con, Some(carol_root)).unwrap();
 
         let refused = d.dispatch(&[s("character"), s("set"), s("carol"), s("--console"), s("con")], &caller).await;
         let KjResult::Err(message) = refused else { panic!("expected a refusal, got {refused:?}") };
@@ -3117,12 +3117,12 @@ mod tests {
         let fresh = sheet(&d, "boss").root_ctx.expect("a fresh root console");
         assert_ne!(fresh, old_root);
         assert_eq!(sheet(&d, "boss").console_ctx, Some(con), "the live console stays the console");
-        assert_eq!(d.kernel_db().lock().senpai_of(con).unwrap(), Some(fresh), "the console answers to the fresh root console");
+        assert_eq!(d.kernel_db().lock().supervisor_of(con).unwrap(), Some(fresh), "the console answers to the fresh root console");
     }
 
     // ── M5f: what the M5e review found ──
 
-    /// Boot repoints a live MCP hub whose senpai is an archived root console to
+    /// Boot repoints a live MCP hub whose supervisor is an archived root console to
     /// the fresh root console.
     #[tokio::test]
     async fn boot_moves_a_live_hub_to_the_fresh_root_console() {
@@ -3131,7 +3131,7 @@ mod tests {
         let boss = sheet(&d, "boss");
         let old_root = boss.root_ctx.expect("boss has a root console");
         let hub = boss.mcp_hub_ctx.expect("boss has an MCP hub");
-        assert_eq!(d.kernel_db().lock().senpai_of(hub).unwrap(), Some(old_root), "precondition: the hub answers to it");
+        assert_eq!(d.kernel_db().lock().supervisor_of(hub).unwrap(), Some(old_root), "precondition: the hub answers to it");
         {
             let db = d.kernel_db().lock();
             // No archive path takes a live root console; clear its pointer
@@ -3148,7 +3148,7 @@ mod tests {
         let fresh = sheet(&d, "boss").root_ctx.expect("a fresh root console");
         assert_ne!(fresh, old_root);
         assert_eq!(sheet(&d, "boss").mcp_hub_ctx, Some(hub), "the live hub stays the hub");
-        assert_eq!(d.kernel_db().lock().senpai_of(hub).unwrap(), Some(fresh), "the hub answers to the fresh root console");
+        assert_eq!(d.kernel_db().lock().supervisor_of(hub).unwrap(), Some(fresh), "the hub answers to the fresh root console");
     }
 
     /// `--no-root` snapshots its archive set before lifecycles run and refuses
@@ -3220,10 +3220,10 @@ mod tests {
         assert!(d.kernel_db().lock().get_context(root_ctx).unwrap().unwrap().is_archived(), "it stays archived");
     }
 
-    /// Promoting a context whose senpai is archived refuses and names `promote`
+    /// Promoting a context whose supervisor is archived refuses and names `promote`
     /// and `set --senpai`.
     #[tokio::test]
-    async fn promote_onto_an_archived_senpai_refuses_naming_the_remedies() {
+    async fn promote_onto_an_archived_supervisor_refuses_naming_the_remedies() {
         let (d, [root_ctx, con, _hub]) = demotion_fixture().await;
         let boss = sheet(&d, "boss").principal_id;
         let demoted = d.dispatch(&no_root("boss"), &caller_as(boss)).await;

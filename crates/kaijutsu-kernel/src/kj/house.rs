@@ -119,7 +119,7 @@ pub(crate) fn filter_help(help: &str, binding: &ContextToolBinding) -> String {
     out
 }
 
-/// `kj help` text without house or senpai verbs (worker view).
+/// `kj help` text without house or supervisor verbs (worker view).
 #[cfg(test)]
 pub(crate) fn without_house_verbs(help: &str) -> String {
     filter_help(help, &ContextToolBinding::default())

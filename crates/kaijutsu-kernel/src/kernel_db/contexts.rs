@@ -59,7 +59,7 @@ pub struct ContextRow {
     pub performer: Option<PrincipalId>,
     /// The context this one answers to. `None` only for a character's root
     /// console (`docs/senpai-kohai.md`, "The model").
-    pub senpai_ctx: Option<ContextId>,
+    pub supervisor_ctx: Option<ContextId>,
     /// The performer's persona for this context; `None` until characters have one.
     pub persona: Option<String>,
     /// This context's working board (`docs/board.md`), lazily created on first
@@ -122,9 +122,9 @@ impl KernelDb {
     /// console; `characters.root_ctx` is pointed at it after the insert).
     /// Every production creator of a context goes through this check or
     /// through `insert_new_context_rows`, which applies it too
-    /// ([`Self::check_senpai_edge`]).
+    /// ([`Self::check_supervisor_edge`]).
     pub fn insert_placed_context(&self, row: &ContextRow, default_workspace_id: WorkspaceId) -> KernelDbResult<()> {
-        self.check_senpai_edge(row.context_id, row.performer, row.senpai_ctx)?;
+        self.check_supervisor_edge(row.context_id, row.performer, row.supervisor_ctx)?;
         self.insert_context_with_document(row, default_workspace_id)
     }
 
@@ -177,7 +177,7 @@ impl KernelDb {
                     row.paused_at,
                     row.origin_host,
                     row.performer.as_ref().map(|id| id.as_bytes().to_vec()),
-                    row.senpai_ctx.as_ref().map(|id| id.as_bytes().to_vec()),
+                    row.supervisor_ctx.as_ref().map(|id| id.as_bytes().to_vec()),
                     row.persona,
                     row.board_id.as_ref().map(|id| id.as_bytes().to_vec()),
                 ],

@@ -315,7 +315,7 @@ impl KernelDb {
         // carries the result text or creates a second copy of the drift.
         let supervisor = if message.result {
             let worker = worker.ok_or_else(|| invalid("missing worker context"))?;
-            Some(self.senpai_of(worker)?.ok_or_else(|| invalid("missing worker supervisor"))?)
+            Some(self.supervisor_of(worker)?.ok_or_else(|| invalid("missing worker supervisor"))?)
         } else { None };
         if self.conn.execute(
             "UPDATE actor_assignments SET state = ?3, completed_at = ?4, supervisor_context = ?5

@@ -576,7 +576,7 @@ impl KjDispatcher {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
                 let supervisor_id = db
-                    .senpai_of(ctx_id)
+                    .supervisor_of(ctx_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "this context has no supervisor context".to_string())?;
                 let supervisor = db
@@ -635,7 +635,7 @@ impl KjDispatcher {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
                 let supervisor_id = db
-                    .senpai_of(ctx_id)
+                    .supervisor_of(ctx_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "this context has no supervisor context".to_string())?;
                 let supervisor = db

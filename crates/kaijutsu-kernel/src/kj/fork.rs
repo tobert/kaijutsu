@@ -698,7 +698,7 @@ impl KjDispatcher {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             };
             let default_ws =
                 match db.get_or_create_default_workspace(caller.inv.principal_id) {
@@ -1009,7 +1009,7 @@ impl KjDispatcher {
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
-                performer: None, senpai_ctx: None, persona: None, board_id: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
             };
             let default_ws =
                 match db.get_or_create_default_workspace(caller.inv.principal_id) {
@@ -2480,7 +2480,7 @@ mod tests {
     /// context row's `created_by` is the opposite — it names the requester
     /// who created the context.
     /// The forking context, not the forking actor, is what the child
-    /// answers to (`fork_makes_the_forking_context_the_senpai`); the row
+    /// answers to (`fork_makes_the_forking_context_the_supervisor`); the row
     /// still names the requester as its creator.
     #[tokio::test]
     async fn fork_child_names_the_requester_as_its_creator() {
@@ -2516,7 +2516,7 @@ mod tests {
             let db = d.kernel_db().lock();
             db.assign_stand_in_character(top, PrincipalId::new()).unwrap();
             db.assign_stand_in_character(source, PrincipalId::new()).unwrap();
-            db.set_context_senpai(source, Some(top)).unwrap();
+            db.set_context_supervisor(source, Some(top)).unwrap();
         }
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
         let c = performer_caller(&d, source);
@@ -2531,8 +2531,8 @@ mod tests {
             db.context_character(source).unwrap().unwrap().principal_id,
             "the fork is performed by its source's character"
         );
-        assert_eq!(db.senpai_of(child).unwrap(), Some(source), "and answers to the context it forked from");
-        assert_eq!(db.senpai_of(source).unwrap(), Some(top), "the source keeps its own senpai");
+        assert_eq!(db.supervisor_of(child).unwrap(), Some(source), "and answers to the context it forked from");
+        assert_eq!(db.supervisor_of(source).unwrap(), Some(top), "the source keeps its own senpai");
     }
 
     /// A root character's console is not forked: the fork would be a second
@@ -2575,7 +2575,7 @@ mod tests {
         let db = d.kernel_db().lock();
         let (child_row, source_row) = (db.context_character(child).unwrap().unwrap(), db.context_character(source).unwrap().unwrap());
         assert_eq!(child_row.principal_id, source_row.principal_id);
-        assert_eq!(child_row.senpai_ctx, Some(source));
+        assert_eq!(child_row.supervisor_ctx, Some(source));
     }
 
     #[tokio::test]
@@ -3198,7 +3198,7 @@ mod tests {
         let db = d.kernel_db().lock();
         let child = db.find_context_by_label("child").unwrap().unwrap();
         assert_eq!(child.performer, Some(character_id));
-        assert_eq!(db.senpai_of(child.context_id).unwrap(), Some(source), "a fork answers to the context it forked from");
+        assert_eq!(db.supervisor_of(child.context_id).unwrap(), Some(source), "a fork answers to the context it forked from");
     }
 
     /// A fork copies the slots its source has, not the character's current
@@ -3268,7 +3268,7 @@ mod tests {
         let child = db.find_context_by_label("child").unwrap().unwrap();
         assert_eq!(child.performer, None);
         assert_eq!(db.context_character(child.context_id).unwrap(), None);
-        assert_eq!(child.senpai_ctx, Some(source), "every context answers to a senpai");
+        assert_eq!(child.supervisor_ctx, Some(source), "every context answers to a senpai");
     }
 
     // ====================================================================

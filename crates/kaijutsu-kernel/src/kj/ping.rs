@@ -341,12 +341,12 @@ impl KjDispatcher {
                         .and_then(|r| r.label)
                         .filter(|l| !l.is_empty())
                         .unwrap_or_else(|| src.short());
-                    let src_senpai = db.senpai_of(src).ok().flatten();
-                    let rel = if target.senpai_ctx == Some(src) {
+                    let src_supervisor = db.supervisor_of(src).ok().flatten();
+                    let rel = if target.supervisor_ctx == Some(src) {
                         Some("your supervisor")
-                    } else if src_senpai == Some(target.context_id) {
+                    } else if src_supervisor == Some(target.context_id) {
                         Some("your actor")
-                    } else if target.senpai_ctx.is_some() && target.senpai_ctx == src_senpai {
+                    } else if target.supervisor_ctx.is_some() && target.supervisor_ctx == src_supervisor {
                         Some("sibling")
                     } else {
                         None
@@ -362,15 +362,15 @@ impl KjDispatcher {
             };
 
             // Collect shared boards visible to the target: its own working
-            // board, its senpai's working board, and boards owned by its
+            // board, its supervisor's working board, and boards owned by its
             // performer character.
             let mut boards: Vec<kaijutsu_types::BoardId> = Vec::new();
             if let Some(bid) = target.board_id {
                 boards.push(bid);
             }
-            if let Some(senpai_ctx) = target.senpai_ctx
-                && let Ok(Some(senpai_row)) = db.get_context(senpai_ctx)
-                && let Some(bid) = senpai_row.board_id
+            if let Some(supervisor_ctx) = target.supervisor_ctx
+                && let Ok(Some(supervisor_row)) = db.get_context(supervisor_ctx)
+                && let Some(bid) = supervisor_row.board_id
                 && !boards.contains(&bid)
             {
                 boards.push(bid);

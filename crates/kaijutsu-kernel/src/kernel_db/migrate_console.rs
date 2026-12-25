@@ -98,9 +98,9 @@ impl KernelDb {
             }
             let shell = db.get_context(root)?.ok_or_else(|| KernelDbError::NotFound(root.to_string()))?;
             let old = db.get_context(previous)?.ok_or_else(|| KernelDbError::NotFound(previous.to_string()))?;
-            if shell.is_archived() || shell.concluded_at.is_some() || shell.senpai_ctx.is_some()
+            if shell.is_archived() || shell.concluded_at.is_some() || shell.supervisor_ctx.is_some()
                 || shell.performer != Some(owner.principal_id) || old.is_archived()
-                || old.senpai_ctx != Some(root) || old.performer.is_none() || owner.mcp_hub_ctx == Some(previous)
+                || old.supervisor_ctx != Some(root) || old.performer.is_none() || owner.mcp_hub_ctx == Some(previous)
             {
                 return Err(KernelDbError::Validation("invalid human and model console pair".into()));
             }
@@ -119,8 +119,8 @@ impl KernelDb {
                 return Err(KernelDbError::Validation("the model console is already archived".into()));
             }
             for source in std::iter::once(previous).chain(archived.shadows) {
-                for child in db.kohai_of(source)? {
-                    db.set_context_senpai(child, Some(root))?;
+                for child in db.actors_of(source)? {
+                    db.set_context_supervisor(child, Some(root))?;
                 }
             }
             if let Some(hub) = owner.mcp_hub_ctx

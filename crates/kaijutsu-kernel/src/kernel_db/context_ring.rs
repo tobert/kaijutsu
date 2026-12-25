@@ -310,7 +310,7 @@ impl KernelDb {
     }
 
     /// Finish a rotation in one transaction: archive `predecessor` and its
-    /// shadows ([`Self::archive_with_shadows`]), reparent live kohai of
+    /// shadows ([`Self::archive_with_shadows`]), reparent live actor of
     /// `predecessor` to `successor`, give `successor` its label and ring
     /// placement, and point a character's `handoff_ctx` at the successor when
     /// it named the predecessor. A predecessor that is missing or already
@@ -318,9 +318,9 @@ impl KernelDb {
     /// before the pointers move ([`Self::require_live_rotation_successor`]); a
     /// refused rotation rolls back, so the predecessor stays live. Moves a
     /// character's `root_ctx` and `console_ctx` the same way; the archived
-    /// root console then takes the successor as its senpai. Both pointers
+    /// root console then takes the successor as its supervisor. Both pointers
     /// move before the archive, which would otherwise refuse a root console
-    /// and clear the console pointer. Archived kohai — including the
+    /// and clear the console pointer. Archived actor — including the
     /// predecessor's shadows — keep their historical `senpai_ctx`.
     pub fn commit_rotation(
         &self,
@@ -336,7 +336,7 @@ impl KernelDb {
             db.require_live_rotation_successor(predecessor, successor)?;
             #[cfg(feature = "actor-projection")]
             db.rotate_actor_instance(predecessor, successor)?;
-            // A console pointer moving does not touch the predecessor's senpai.
+            // A console pointer moving does not touch the predecessor's supervisor.
             db.conn.execute(
                 "UPDATE characters SET console_ctx = ?1 WHERE console_ctx = ?2",
                 params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes())],
@@ -347,7 +347,7 @@ impl KernelDb {
             )?;
             // Copy predecessor's working board pointer onto successor BEFORE
             // archiving predecessor so the board stays live while predecessor
-            // keeps its pointer for historical/archived kohai.
+            // keeps its pointer for historical/archived actor.
             if let Some(board_id) = row.board_id {
                 db.set_context_board_id(successor, board_id)?;
             }
@@ -382,9 +382,9 @@ impl KernelDb {
             // Only a committed handover retires the predecessor's remaining
             // automatic wakes. An abort preserves the original window.
             db.sign_off_continuation(predecessor, kaijutsu_types::now_millis() as i64)?;
-            // Reparent live kohai to the successor so workers follow their
-            // rotating senpai (root -> banto, banto -> senpai/kohai,
-            // senpai -> kohai). Archived kohai — including the predecessor's
+            // Reparent live actor to the successor so workers follow their
+            // rotating supervisor (root -> banto, banto -> supervisor/actor,
+            // supervisor -> actor). Archived actor — including the predecessor's
             // shadows archived above — stay pointing at the predecessor.
             db.conn.execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE senpai_ctx = ?2 AND archived_at IS NULL AND context_id != ?1",
@@ -721,8 +721,8 @@ impl KernelDb {
         }
 
         if archived_at.is_some() {
-            if self.senpai_of(id)?.is_none() && !self.is_root_console(id)? {
-                // Only a live root performs a context with no senpai, so one
+            if self.supervisor_of(id)?.is_none() && !self.is_root_console(id)? {
+                // Only a live root performs a context with no supervisor, so one
                 // whose performer is now an ordinary character was its root
                 // console, and `--root` makes a new one instead.
                 let former = match self.get_context(id)?.and_then(|row| row.performer) {
@@ -744,20 +744,20 @@ impl KernelDb {
                     self.context_name(id)
                 )));
             }
-            // A live context answers to a live senpai, as `kj context set
-            // --senpai` requires.
+            // A live context answers to a live supervisor, as `kj context set
+            // --supervisor` requires.
             // The remedies name both by full id, which reaches an archived
             // context.
-            if let Some(senpai) = self.senpai_of(id)?
-                && self.get_context(senpai)?.is_some_and(|row| row.is_archived())
+            if let Some(supervisor) = self.supervisor_of(id)?
+                && self.get_context(supervisor)?.is_some_and(|row| row.is_archived())
             {
                 return Err(KernelDbError::Validation(format!(
-                    "context {name} answers to {senpai_name}, which is archived, and a live context answers to a \
-                     live supervisor; bring {senpai_name} back first with `kj context promote '{senpai_id}'`, or move \
+                    "context {name} answers to {supervisor_name}, which is archived, and a live context answers to a \
+                     live supervisor; bring {supervisor_name} back first with `kj context promote '{supervisor_id}'`, or move \
                      {name} under a live one with `kj context set '{id_hex}' --supervisor '<ctx>'`",
                     name = self.context_name(id),
-                    senpai_name = self.context_name(senpai),
-                    senpai_id = senpai.to_hex(),
+                    supervisor_name = self.context_name(supervisor),
+                    supervisor_id = supervisor.to_hex(),
                     id_hex = id.to_hex(),
                 )));
             }

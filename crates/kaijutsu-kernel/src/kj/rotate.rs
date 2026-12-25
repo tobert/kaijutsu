@@ -397,7 +397,7 @@ impl KjDispatcher {
     /// Creates an unlabeled successor with fresh character slots, copied
     /// env/cwd, and runs its `create` lifecycle. If it gains a usable loadout,
     /// archives the predecessor (after its `archive` lifecycle), reparents live
-    /// kohai, and moves label/ring seat/`handoff_ctx`/`root_ctx`. Supports
+    /// actor, and moves label/ring seat/`handoff_ctx`/`root_ctx`. Supports
     /// `--migrate` (copy conversation without old system prompt) and `--compact`
     /// (summary + last `--keep` turns). Handoff logs have no performer and swap
     /// `characters.handoff_ctx` without a loadout check.
@@ -468,7 +468,7 @@ impl KjDispatcher {
         }
         let placement = match (&character, &handoff_owner) {
             (Some(character), _) => {
-                // Check senpai-kohai authority, plus allow the context's own performer.
+                // Check supervisor-actor authority, plus allow the context's own performer.
                 if character.principal_id != caller.inv.actor_id {
                     // A rotation from an rc lifecycle is checked with the seat
                     // whose lifecycle runs as the actor, as archive is.
@@ -496,8 +496,8 @@ impl KjDispatcher {
                         Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
                     }
                 }
-                match predecessor.senpai_ctx {
-                    Some(senpai) => CharacterPlacement::Senpai(senpai),
+                match predecessor.supervisor_ctx {
+                    Some(supervisor) => CharacterPlacement::Supervisor(supervisor),
                     None => return KjResult::Err(format!(
                         "kj context rotate: {name} has no supervisor for its successor to answer to; \
                          `kj context set '<ctx>' --supervisor '<ctx>'` gives it one"
@@ -509,7 +509,7 @@ impl KjDispatcher {
                  so there is no character to give a successor to"
             )),
         };
-        let is_handoff_log = matches!(placement, CharacterPlacement::Senpai(_));
+        let is_handoff_log = matches!(placement, CharacterPlacement::Supervisor(_));
         if continue_work {
             if let Err(refusal) = self.validate_rotate_continue(&predecessor, &name, is_handoff_log, caller) {
                 return refusal;
@@ -597,7 +597,7 @@ impl KjDispatcher {
             promoted_at: None,
             demoted_at: None,
             paused_at: None,
-            performer: None, senpai_ctx: None, persona: None, board_id: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
             ..predecessor.clone()
         };
         let admission = {

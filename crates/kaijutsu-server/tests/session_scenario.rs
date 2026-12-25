@@ -45,7 +45,7 @@
 //!   coder character's model (`kj character model set <coder>`), which gives
 //!   it `mock-coder-a` or `mock-coder-b`.
 //! - **banto starts its own lanes.** `kj context create <coder> --name <lane>`
-//!   makes a context whose senpai is banto's context, so the assignment
+//!   makes a context whose supervisor is banto's context, so the assignment
 //!   happens inside banto's own scripted turn; amy assigns nothing.
 //! - The kernel worker reserves `KAISH_RC_THREAD_STACK` for nested kaish
 //!   (`crates/kaijutsu-kernel/src/runtime/worker.rs`), and
@@ -262,7 +262,7 @@ async fn boot() -> Scenario {
     });
     let kernel = kernel_rx.await.expect("server dropped the kernel handle");
 
-    // The shipped kohai `done` lifecycle drifts and wakes the senpai when a
+    // The shipped actor `done` lifecycle drifts and wakes the supervisor when a
     // lane's turn ends; that wake would consume banto's scripted turns at a
     // racy moment. The lanes here report with their own `kj drift push`.
 
@@ -360,7 +360,7 @@ fn kaijutsu_session_scenario() {
         // Turn 1a: amy submits a prompt in banto's seat. banto's mock script
         // creates lane-a and lane-b, each a context of its coder
         // character under banto's own context (`kj context create coder-x
-        // --name lane-x`; `docs/senpai-kohai.md`, "Creating, forking,
+        // --name lane-x`; `docs/supervisor-actor.md`, "Creating, forking,
         // rotating").
         //
         // banto directs the lanes it created, so banto's own turn names

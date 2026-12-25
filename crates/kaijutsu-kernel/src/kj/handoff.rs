@@ -357,7 +357,7 @@ impl KjDispatcher {
         let label = format!("handoff/{}", target.name);
         // The log answers to the root console of the lineage root of the
         // context the note ran in, else of the only live root.
-        let senpai = db.default_console_for(caller.inv.context_id).map_err(|e| {
+        let supervisor = db.default_console_for(caller.inv.context_id).map_err(|e| {
             format!("could not place {}'s handoff log under a root console: {e}", target.name)
         })?;
         let row = ContextRow {
@@ -378,7 +378,7 @@ impl KjDispatcher {
             demoted_at: None,
             paused_at: None,
             origin_host: None,
-            performer: None, senpai_ctx: Some(senpai), persona: None, board_id: None,
+            performer: None, supervisor_ctx: Some(supervisor), persona: None, board_id: None,
         };
         db.insert_placed_context(&row, default_ws)
             .map_err(|e| e.to_string())?;
@@ -746,7 +746,7 @@ mod tests {
         let sheet = db.list_characters(false).unwrap().into_iter().find(|c| c.name == "banto").unwrap();
         let log = sheet.handoff_ctx.expect("the note minted the log");
         assert_eq!(db.context_character(log).unwrap(), None, "a log has no performer");
-        assert_eq!(db.senpai_of(log).unwrap(), Some(console), "and answers to the root console");
+        assert_eq!(db.supervisor_of(log).unwrap(), Some(console), "and answers to the root console");
         assert_eq!(db.lineage_root(log).unwrap(), root);
     }
 }

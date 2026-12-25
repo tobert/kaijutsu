@@ -15,22 +15,22 @@ fn rig() -> Rig {
     let [amy, coder] = seed_characters(&db, &["amy", "coder"])[..] else { unreachable!() };
     db.update_character_root(amy, true).unwrap();
     db.seed_test_slots(coder, "mock", "m", &["model", "distill"]).unwrap();
-    let console = senpai_ctx_row(&db, ws, "console", None, Some(amy));
+    let console = supervisor_ctx_row(&db, ws, "console", None, Some(amy));
     assert_eq!(db.root_console(amy).unwrap(), Some(console.context_id), "the fixture points the root at its console");
     Rig { db, ws, amy, coder, console }
 }
 
 impl Rig {
-    /// A live context forked from `parent` with the given performer and senpai.
-    fn context(&self, label: &str, parent: Option<&ContextRow>, senpai: Option<&ContextRow>, performer: Option<PrincipalId>) -> ContextRow {
+    /// A live context forked from `parent` with the given performer and supervisor.
+    fn context(&self, label: &str, parent: Option<&ContextRow>, supervisor: Option<&ContextRow>, performer: Option<PrincipalId>) -> ContextRow {
         let mut row = make_context_row(Some(label));
         row.forked_from = parent.map(|p| p.context_id);
         insert_context_with_doc(&self.db, &row, self.ws);
         if let Some(performer) = performer {
             self.db.update_performer(row.context_id, Some(performer)).unwrap();
         }
-        if let Some(senpai) = senpai {
-            self.db.set_context_senpai(row.context_id, Some(senpai.context_id)).unwrap();
+        if let Some(supervisor) = supervisor {
+            self.db.set_context_supervisor(row.context_id, Some(supervisor.context_id)).unwrap();
         }
         row
     }
@@ -61,11 +61,11 @@ impl Rig {
     }
 }
 
-/// The fold keeps every performer, senpai, persona and slot, rebuilds the
+/// The fold keeps every performer, supervisor, persona and slot, rebuilds the
 /// slots' foreign key onto `contexts`, drops the table, and a second open
 /// changes nothing.
 #[test]
-fn the_fold_keeps_every_performer_senpai_and_slot_and_drops_the_table() {
+fn the_fold_keeps_every_performer_supervisor_and_slot_and_drops_the_table() {
     let r = rig();
     let seat = r.context("seat", None, Some(&r.console), Some(r.coder));
     let lane = r.context("lane", Some(&seat), Some(&seat), Some(r.coder));
@@ -81,7 +81,7 @@ fn the_fold_keeps_every_performer_senpai_and_slot_and_drops_the_table() {
     assert!(!KernelDb::has_table(&r.db.conn, "context_characters").unwrap(), "the table is dropped");
     for old in &before {
         let new = r.db.get_context(old.context_id).unwrap().unwrap();
-        assert_eq!((new.performer, new.senpai_ctx, new.persona.clone()), (old.performer, old.senpai_ctx, old.persona.clone()), "{:?}", old.label);
+        assert_eq!((new.performer, new.supervisor_ctx, new.persona.clone()), (old.performer, old.supervisor_ctx, old.persona.clone()), "{:?}", old.label);
     }
     assert_eq!(r.db.list_context_slots(lane.context_id).unwrap(), slots_before, "the slots are as they were");
     let references: Vec<String> = r
@@ -95,7 +95,7 @@ fn the_fold_keeps_every_performer_senpai_and_slot_and_drops_the_table() {
         .unwrap();
     assert_eq!(references, vec!["backends", "contexts"], "context_slots references contexts, not the dropped table");
     assert!(r.migrated());
-    assert_eq!(r.db.senpai_of(r.console.context_id).unwrap(), None, "the root console stays a top");
+    assert_eq!(r.db.supervisor_of(r.console.context_id).unwrap(), None, "the root console stays a top");
     assert_eq!(r.notes("senpai_assigned"), vec![], "every senpai was already there");
     // The guards are back, and a new context can take slots.
     let error = r.db.conn.execute("UPDATE contexts SET performer = NULL WHERE context_id = ?1", params![blob_param(seat.context_id.as_bytes())]).unwrap_err().to_string();
@@ -108,10 +108,10 @@ fn the_fold_keeps_every_performer_senpai_and_slot_and_drops_the_table() {
     assert_eq!(r.db.context_character_migration_report().unwrap().len(), report_len, "a second open changes nothing");
 }
 
-/// A context with no senpai that is not a root console gets one, live or
+/// A context with no supervisor that is not a root console gets one, live or
 /// archived: the only live root's console. Each is reported.
 #[test]
-fn a_live_context_with_no_senpai_gets_the_only_live_roots_console() {
+fn a_live_context_with_no_supervisor_gets_the_only_live_roots_console() {
     let r = rig();
     let scratch = r.context("scratch", None, None, None);
     let hub = r.context("hub", None, None, None);
@@ -124,7 +124,7 @@ fn a_live_context_with_no_senpai_gets_the_only_live_roots_console() {
     r.fold().unwrap();
 
     for ctx in [&scratch, &hub, &log] {
-        assert_eq!(r.db.senpai_of(ctx.context_id).unwrap(), Some(r.console.context_id), "{:?}", ctx.label);
+        assert_eq!(r.db.supervisor_of(ctx.context_id).unwrap(), Some(r.console.context_id), "{:?}", ctx.label);
         assert_eq!(r.db.context_character(ctx.context_id).unwrap(), None, "and still no performer");
     }
     let mut assigned = r.notes("senpai_assigned");
@@ -132,15 +132,15 @@ fn a_live_context_with_no_senpai_gets_the_only_live_roots_console() {
     let mut expected = vec![scratch.context_id, hub.context_id, log.context_id, dead.context_id];
     expected.sort();
     assert_eq!(assigned, expected);
-    assert_eq!(r.db.senpai_of(dead.context_id).unwrap(), Some(r.console.context_id), "an archived context gets one too");
+    assert_eq!(r.db.supervisor_of(dead.context_id).unwrap(), Some(r.console.context_id), "an archived context gets one too");
     assert_eq!(r.notes("archived_no_senpai"), vec![], "none is left without");
-    assert_eq!(r.db.senpai_of(r.console.context_id).unwrap(), None);
+    assert_eq!(r.db.supervisor_of(r.console.context_id).unwrap(), None);
     assert_eq!(r.db.route_review(ReviewQuery::ask(log.context_id, r.coder)).unwrap().reviewer(), r.amy);
 }
 
 /// An archived context that no rule can place keeps NULL, is reported as
-/// `archived_no_senpai`, never refuses the migration, and can be given a
-/// senpai later.
+/// `archived_no_supervisor`, never refuses the migration, and can be given a
+/// supervisor later.
 #[test]
 fn an_archived_context_no_rule_can_place_keeps_null_and_never_refuses() {
     let r = rig();
@@ -151,11 +151,11 @@ fn an_archived_context_no_rule_can_place_keeps_null_and_never_refuses() {
 
     r.fold().unwrap();
 
-    assert_eq!(r.db.senpai_of(dead.context_id).unwrap(), None);
+    assert_eq!(r.db.supervisor_of(dead.context_id).unwrap(), None);
     assert_eq!(r.notes("archived_no_senpai"), vec![dead.context_id]);
     assert_eq!(r.notes("senpai_assigned"), vec![]);
     r.db.update_label(dead.context_id, Some("dead-renamed")).unwrap();
-    r.db.set_context_senpai(dead.context_id, Some(r.console.context_id)).unwrap();
+    r.db.set_context_supervisor(dead.context_id, Some(r.console.context_id)).unwrap();
 }
 
 /// With several live roots an archived context takes the console its
@@ -165,7 +165,7 @@ fn an_archived_context_takes_the_lineage_console_when_several_roots_are_live() {
     let r = rig();
     let [bob] = seed_characters(&r.db, &["bob"])[..] else { unreachable!() };
     r.db.update_character_root(bob, true).unwrap();
-    let bob_console = senpai_ctx_row(&r.db, r.ws, "bob", None, Some(bob));
+    let bob_console = supervisor_ctx_row(&r.db, r.ws, "bob", None, Some(bob));
     let lane = r.context("bob-lane", None, Some(&bob_console), Some(r.coder));
     let dead = r.context("dead-child", Some(&lane), None, None);
     r.db.archive_context(dead.context_id).unwrap();
@@ -175,9 +175,9 @@ fn an_archived_context_takes_the_lineage_console_when_several_roots_are_live() {
 
     r.fold().unwrap();
 
-    assert_eq!(r.db.senpai_of(dead.context_id).unwrap(), Some(bob_console.context_id));
+    assert_eq!(r.db.supervisor_of(dead.context_id).unwrap(), Some(bob_console.context_id));
     assert_eq!(r.notes("senpai_assigned"), vec![dead.context_id]);
-    assert_eq!(r.db.senpai_of(lost.context_id).unwrap(), None, "no rule reaches it");
+    assert_eq!(r.db.supervisor_of(lost.context_id).unwrap(), None, "no rule reaches it");
     assert_eq!(r.notes("archived_no_senpai"), vec![lost.context_id]);
 }
 
@@ -189,7 +189,7 @@ fn with_several_roots_the_forked_from_lineage_decides_and_an_ambiguous_context_r
     let r = rig();
     let [bob] = seed_characters(&r.db, &["bob"])[..] else { unreachable!() };
     r.db.update_character_root(bob, true).unwrap();
-    let bob_console = senpai_ctx_row(&r.db, r.ws, "bob", None, Some(bob));
+    let bob_console = supervisor_ctx_row(&r.db, r.ws, "bob", None, Some(bob));
     assert_eq!(r.db.root_console(bob).unwrap(), Some(bob_console.context_id));
     let lane = r.context("bob-lane", None, Some(&bob_console), Some(r.coder));
     let child = r.context("bob-child", Some(&lane), None, None);
@@ -210,15 +210,15 @@ fn with_several_roots_the_forked_from_lineage_decides_and_an_ambiguous_context_r
     ).unwrap();
     r.fold().unwrap();
     for ctx in [&child, &grandchild, &orphan] {
-        assert_eq!(r.db.senpai_of(ctx.context_id).unwrap(), Some(bob_console.context_id), "{:?}", ctx.label);
+        assert_eq!(r.db.supervisor_of(ctx.context_id).unwrap(), Some(bob_console.context_id), "{:?}", ctx.label);
     }
     assert_eq!(r.db.lineage_root(orphan.context_id).unwrap(), bob);
     assert_eq!(r.db.lineage_root(r.console.context_id).unwrap(), r.amy);
 }
 
-/// A kernel with no live root cannot place a live context without a senpai.
+/// A kernel with no live root cannot place a live context without a supervisor.
 #[test]
-fn a_live_context_with_no_senpai_and_no_live_root_refuses() {
+fn a_live_context_with_no_supervisor_and_no_live_root_refuses() {
     let r = rig();
     let scratch = r.context("scratch", None, None, None);
     assert!(r.db.retire_character(r.amy, 1).unwrap());
@@ -255,7 +255,7 @@ fn the_database_is_copied_aside_before_the_fold() {
         let ws = setup_test_db(&db);
         let [amy] = seed_characters(&db, &["amy"])[..] else { unreachable!() };
         db.update_character_root(amy, true).unwrap();
-        senpai_ctx_row(&db, ws, "console", None, Some(amy));
+        supervisor_ctx_row(&db, ws, "console", None, Some(amy));
         into_pre_fold(&db);
     }
     let db = KernelDb::open(&path).unwrap();
@@ -274,9 +274,9 @@ fn the_database_is_copied_aside_before_the_fold() {
 }
 
 /// A database from before context characters, with a performer-less context
-/// that has a senpai, folds with that senpai kept.
+/// that has a supervisor, folds with that supervisor kept.
 #[test]
-fn a_pre_context_character_database_keeps_the_senpai_of_a_performer_less_context() {
+fn a_pre_context_character_database_keeps_the_supervisor_of_a_performer_less_context() {
     let r = rig();
     let lane = r.context("lane", None, Some(&r.console), Some(r.coder));
     let bare = r.context("bare", None, Some(&lane), None);
@@ -292,14 +292,14 @@ fn a_pre_context_character_database_keeps_the_senpai_of_a_performer_less_context
         )
         .unwrap();
     r.db.conn
-        .execute("INSERT OR IGNORE INTO kernel_migrations (name) VALUES (?1)", [KernelDb::SENPAI_MIGRATION])
+        .execute("INSERT OR IGNORE INTO kernel_migrations (name) VALUES (?1)", [KernelDb::SUPERVISOR_MIGRATION])
         .unwrap();
 
     r.fold().unwrap();
 
     assert!(r.migrated());
     let after = r.db.get_context(bare.context_id).unwrap().unwrap();
-    assert_eq!((after.performer, after.senpai_ctx), (None, Some(lane.context_id)), "the senpai survives the whole chain");
+    assert_eq!((after.performer, after.supervisor_ctx), (None, Some(lane.context_id)), "the senpai survives the whole chain");
     assert_eq!(r.notes("senpai_assigned"), vec![], "the fold had nothing to assign");
 }
 
@@ -329,10 +329,10 @@ fn a_dangling_foreign_key_refuses_the_fold_and_changes_nothing() {
     assert!(!r.migrated());
 }
 
-/// Setting a senpai again clears the notes that describe the old one and keeps
+/// Setting a supervisor again clears the notes that describe the old one and keeps
 /// the rest, for that context only.
 #[test]
-fn setting_a_senpai_clears_the_notes_about_it_and_keeps_the_others() {
+fn setting_a_supervisor_clears_the_notes_about_it_and_keeps_the_others() {
     let r = rig();
     let scratch = r.context("scratch", None, None, None);
     let other = r.context("other", None, None, None);
@@ -356,7 +356,7 @@ fn setting_a_senpai_clears_the_notes_about_it_and_keeps_the_others() {
     add("dropped", &other, "senpai_ctx y has no context character");
     assert_eq!(r.notes("senpai_assigned").len(), 3);
 
-    r.db.set_context_senpai(scratch.context_id, Some(r.console.context_id)).unwrap();
+    r.db.set_context_supervisor(scratch.context_id, Some(r.console.context_id)).unwrap();
 
     let left: Vec<(String, Option<ContextId>)> = r
         .db

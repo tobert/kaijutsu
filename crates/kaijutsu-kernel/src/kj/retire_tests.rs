@@ -55,13 +55,13 @@ async fn house() -> House {
                 root_ctx: None, root,
             }).unwrap();
         }
-        for (context, performer, senpai) in [
+        for (context, performer, supervisor) in [
             (amy_root, amy, None), (bob_root, bob, None), (console, banto, Some(amy_root)),
             (shell, amy, Some(amy_root)), (session, mcp, Some(amy_root)), (lane, coder, Some(amy_root)),
         ] {
-            db.write_context_character(context, performer, senpai, None).unwrap();
+            db.write_context_character(context, performer, supervisor, None).unwrap();
         }
-        db.set_context_senpai(hub, Some(amy_root)).unwrap();
+        db.set_context_supervisor(hub, Some(amy_root)).unwrap();
         db.set_character_root_ctx(amy, Some(amy_root)).unwrap();
         db.set_character_root_ctx(bob, Some(bob_root)).unwrap();
         db.set_character_console_ctx(amy, Some(console)).unwrap();

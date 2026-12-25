@@ -1912,7 +1912,7 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let caller = test_caller();
 
-        // All verbs for kohai: only non-empty verbs appear, in canonical RC_VERBS order.
+        // All verbs for actor: only non-empty verbs appear, in canonical RC_VERBS order.
         let all = d.dispatch(&["rc", "plan", "actor"].map(String::from), &caller).await;
         assert!(all.is_ok(), "{}", all.message());
         let KjResult::Ok { data: Some(all_data), .. } = &all else { panic!("expected data") };

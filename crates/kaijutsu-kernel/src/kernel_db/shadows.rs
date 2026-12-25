@@ -1,4 +1,4 @@
-//! Context shadows: the marker that tells a shadow from an ordinary kohai,
+//! Context shadows: the marker that tells a shadow from an ordinary actor,
 //! the rendition links from a shadow's blocks to their source blocks, and the
 //! index that finds a rendition again by what it was made from (`docs/shadows.md`).
 //!
@@ -53,7 +53,7 @@ impl KernelDb {
     /// and still answers to its parent. `None` for any other context.
     pub fn shadow_kind(&self, row: &ContextRow) -> KernelDbResult<Option<String>> {
         let Some(parent) = row.forked_from else { return Ok(None) };
-        if row.senpai_ctx != Some(parent) {
+        if row.supervisor_ctx != Some(parent) {
             return Ok(None);
         }
         Ok(self

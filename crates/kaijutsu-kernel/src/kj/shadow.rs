@@ -467,7 +467,7 @@ impl KjDispatcher {
                         &row,
                         super::context::CharacterPlacement::Shadow {
                             performer,
-                            senpai: source,
+                            supervisor: source,
                             model_role: crate::model_resolution::IMAGE,
                         },
                     )?;
@@ -870,7 +870,7 @@ mod tests {
         assert!(messages[0]["content"].to_string().contains("Describe the attached image"), "{}", messages[0]);
 
         let shadow = shadow_of(&w.d, w.source);
-        assert_eq!((shadow.forked_from, shadow.senpai_ctx, shadow.performer), (Some(w.source), Some(w.source), Some(w.performer)));
+        assert_eq!((shadow.forked_from, shadow.supervisor_ctx, shadow.performer), (Some(w.source), Some(w.source), Some(w.performer)));
         let db = w.d.kernel_db().lock();
         let model = db.context_slot(shadow.context_id, "model").unwrap().unwrap();
         assert_eq!(model.model, "qwen", "the shadow's model slot is the image slot, not the chat model");
@@ -1088,7 +1088,7 @@ mod tests {
                     &row,
                     super::super::context::CharacterPlacement::Shadow {
                         performer: w.performer,
-                        senpai: bad,
+                        supervisor: bad,
                         model_role: crate::model_resolution::IMAGE,
                     },
                 )?;
@@ -1117,7 +1117,7 @@ mod tests {
                     &row,
                     super::super::context::CharacterPlacement::Shadow {
                         performer: w.performer,
-                        senpai: other,
+                        supervisor: other,
                         model_role: crate::model_resolution::IMAGE,
                     },
                 )?;
@@ -1271,7 +1271,7 @@ mod tests {
     /// saying it is archived and naming `kj context promote`.
     ///
     /// Falsified by leaving out the check, which makes a live shadow under an
-    /// archived senpai.
+    /// archived supervisor.
     #[tokio::test]
     async fn an_archived_source_gets_no_shadow() {
         let (base, seen) = serve(vec![]).await;

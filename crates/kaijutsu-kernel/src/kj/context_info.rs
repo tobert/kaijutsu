@@ -391,22 +391,22 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 fn work(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let (db, row) = (view.db, view.row);
     let id = row.context_id;
-    let kohai = db.list_kohai(id).map_err(|e| format!("contexts that answer to this one: {e}"))?;
+    let actor = db.list_actors(id).map_err(|e| format!("contexts that answer to this one: {e}"))?;
     let forked = db.fork_children(id).map_err(|e| format!("fork children: {e}"))?.len();
     let drift = db.edges_from(id).map_err(|e| format!("drift edges: {e}"))?.len()
         + db.edges_to(id).map_err(|e| format!("drift edges: {e}"))?.len();
     let handoff_at = handoff_note_at(view)?;
 
     let mut section = Section::new("Work");
-    if !kohai.is_empty() {
-        let running = kohai.iter().filter(|k| view.kernel.turn_in_flight(k.context_id)).count();
-        section = section.line(format!("Children: {} answer to this context ({running} running)", kohai.len()));
-        for k in kohai.iter().take(LIST_CAP) {
+    if !actor.is_empty() {
+        let running = actor.iter().filter(|k| view.kernel.turn_in_flight(k.context_id)).count();
+        section = section.line(format!("Children: {} answer to this context ({running} running)", actor.len()));
+        for k in actor.iter().take(LIST_CAP) {
             let word = if view.kernel.turn_in_flight(k.context_id) { "running" } else { "idle" };
             section = section.line(format!("  {} {word}", named(db, k.context_id)));
         }
-        if kohai.len() > LIST_CAP {
-            section = section.line(format!("  and {} more", kohai.len() - LIST_CAP));
+        if actor.len() > LIST_CAP {
+            section = section.line(format!("  and {} more", actor.len() - LIST_CAP));
         }
     }
     if forked > 0 {
@@ -418,7 +418,7 @@ fn work(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     if let Some(at) = handoff_at {
         section = section.line(format!("Handoff: last note {}", super::format::format_timestamp(at)));
     }
-    let kohai_json: Vec<_> = kohai
+    let actor_json: Vec<_> = actor
         .iter()
         .take(50)
         .map(|k| serde_json::json!({
@@ -431,7 +431,7 @@ fn work(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         section
             .field("children_count", forked.into())
             .field("drift_count", drift.into())
-            .field("actors", kohai_json.into())
+            .field("actors", actor_json.into())
             .field("handoff_note_at", serde_json::json!(handoff_at)),
     ))
 }
@@ -544,7 +544,7 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         ),
         Err(error) => (None, None, None, Some(error.clone())),
     };
-    let supervisor = match row.senpai_ctx {
+    let supervisor = match row.supervisor_ctx {
         Some(sid) => Some(db.get_context(sid).map_err(|e| format!("supervisor lookup: {e}"))?.ok_or_else(|| format!("supervisor lookup: supervisor {} has no row", sid.short()))?),
         None => None,
     };
@@ -562,7 +562,7 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         Err(reason) => section = section.line(format!("Lineage root: none ({reason})")),
     }
     let note = db
-        .senpai_migration_report()
+        .supervisor_migration_report()
         .map_err(|e| format!("migration notes: {e}"))?
         .into_iter()
         .find(|(c, _, _)| *c == id)
@@ -629,8 +629,8 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
                     "id": address, "current_context": actor.current_context.to_hex(), "generation": actor.generation,
                 }));
         }
-        if let (Some(sid), Some(value)) = (row.senpai_ctx, parent.as_mut())
-            && db.senpai_of(id).map_err(|e| e.to_string())? == Some(sid)
+        if let (Some(sid), Some(value)) = (row.supervisor_ctx, parent.as_mut())
+            && db.supervisor_of(id).map_err(|e| e.to_string())? == Some(sid)
             && let Some(actor) = db.actor_instance(sid).map_err(|e| format!("supervisor actor lookup: {e}"))?
         {
             value["actor_instance_id"] = actor.id.to_hex().into();
@@ -1166,9 +1166,9 @@ mod tests {
         assert!(text.contains("Children: 2 answer to this context (1 running)"), "{text}");
         assert!(text.contains(&format!("  busy-kid ({}) running", busy.short())), "{text}");
         assert!(text.contains(&format!("  calm-kid ({}) idle", calm.short())), "{text}");
-        let kohai = json["actors"].as_array().unwrap();
-        assert_eq!(kohai.len(), 2, "{json}");
-        assert_eq!(kohai.iter().find(|k| k["label"] == "busy-kid").unwrap()["turn_in_flight"], true);
+        let actor = json["actors"].as_array().unwrap();
+        assert_eq!(actor.len(), 2, "{json}");
+        assert_eq!(actor.iter().find(|k| k["label"] == "busy-kid").unwrap()["turn_in_flight"], true);
         assert_eq!(json["children_count"], 2, "the fork count keeps its key");
     }
 
@@ -1194,15 +1194,15 @@ mod tests {
     }
 
     /// A fork says what it was forked from, once, and no empty parentheses;
-    /// the senpai is one name, not the label and the same character.
+    /// the supervisor is one name, not the label and the same character.
     #[tokio::test]
-    async fn lineage_names_the_fork_and_the_senpai_once() {
+    async fn lineage_names_the_fork_and_the_supervisor_once() {
         let d = test_dispatcher().await;
         let amy = crate::kj::test_helpers::register_root_context(&d);
         let kid = register_rooted_context(&d, Some("lineage-kid"), PrincipalId::new());
         let (text, _) = info(&d, kid).await;
-        let senpai = text.lines().find(|l| l.starts_with("Supervisor:")).unwrap();
-        assert_eq!(senpai, format!("Supervisor: amy ({})", amy.short()), "the label is the character, said once: {text}");
+        let supervisor = text.lines().find(|l| l.starts_with("Supervisor:")).unwrap();
+        assert_eq!(supervisor, format!("Supervisor: amy ({})", amy.short()), "the label is the character, said once: {text}");
         assert!(!text.contains("()"), "no empty parentheses: {text}");
         let fork = text.lines().find(|l| l.starts_with("Fork:")).unwrap();
         assert!(fork.starts_with(&format!("Fork:    amy ({})", amy.short())), "{fork}");
