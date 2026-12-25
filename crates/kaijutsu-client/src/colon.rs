@@ -1,5 +1,17 @@
 //! Rules both clients' `:` lines share.
 
+/// The argv of a `kj` command line, split with shell-style quoting (single
+/// quotes, double quotes, backslash escapes) and the quotes removed.
+///
+/// The clients' `:kj` line and shell line used to split on whitespace and
+/// pass the quotes through as literal argument text, so `kj binding allow
+/// 'supervise' 'gemini-neon'` reached the dispatcher with `'supervise'` as
+/// the capability. Kaish applies the same word rule to `:!` and the
+/// console's own shell commands.
+pub fn kj_argv(text: &str) -> Result<Vec<String>, String> {
+    shell_words::split(text).map_err(|e| e.to_string())
+}
+
 /// The shell statement a `:vi <args>` line runs: `vi <args>`, trimmed, the
 /// same as `:!vi <args>`, so the builtin's own argument rules apply. `body` is
 /// the line without its `:` prefix. `None` for any other line, `vim` and `vi!`
@@ -14,6 +26,22 @@ pub fn vi_statement(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quoted argument reaches `executeKj` as its bare value, not with the
+    /// quote characters included; a quoted word keeps its spaces.
+    #[test]
+    fn kj_argv_strips_shell_quotes() {
+        assert_eq!(
+            kj_argv("binding allow 'supervise' 'gemini-neon'").unwrap(),
+            vec!["binding", "allow", "supervise", "gemini-neon"]
+        );
+        assert_eq!(
+            kj_argv("context rename \"two words\" it\\'s").unwrap(),
+            vec!["context", "rename", "two words", "it's"]
+        );
+        assert_eq!(kj_argv("").unwrap(), Vec::<String>::new());
+        assert!(kj_argv("binding allow 'supervise").is_err(), "an unterminated quote is an error");
+    }
 
     /// The rest of the line goes to the shell, so quotes and `$vars` mean what
     /// they mean in the shell.

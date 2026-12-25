@@ -210,6 +210,7 @@ pub(super) async fn handle_colon_line(bridge: &KernelBridge, app: &mut App, ctx:
                 Err(e) => app.note(format!(":kj failed: {e:#}")),
             }
         }
+        ColonVerb::KjInvalid(error) => app.note(format!(":kj: {error}")),
         ColonVerb::Shell(statement) => match bridge.shell_execute(ctx, &statement).await {
             Ok(_) => app.clear_notice(),
             Err(e) => app.note(format!("shell failed: {e}")),

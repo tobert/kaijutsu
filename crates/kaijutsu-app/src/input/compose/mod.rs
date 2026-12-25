@@ -588,14 +588,18 @@ fn press_with_escape(buffer: &mut ComposeBuffer, escape: &mut TapCounter, submit
     action
 }
 
-/// A shell line whose first word is `kj`, as its argv after `kj`, split on
-/// whitespace with no shell quoting: the tui's `:kj` rule
-/// (`kaijutsu-tui`'s `cmdline::parse`). Such a line runs through
-/// `execute_kj`, whose result data names where to go next; any other line
-/// runs in the shell.
+/// A shell line whose first word is `kj`, as its argv after `kj`, split with
+/// shell-style quoting: the tui's `:kj` rule (`kaijutsu_client::kj_argv`).
+/// Such a line runs through `execute_kj`, whose result data names where to
+/// go next; any other line runs in the shell. A malformed quote falls
+/// through to the shell so kaish reports the syntax error.
 pub fn shell_kj_argv(line: &str) -> Option<Vec<String>> {
-    let mut words = line.split_whitespace();
-    (words.next()? == "kj").then(|| words.map(str::to_string).collect())
+    let rest = line.trim_start().strip_prefix("kj")?;
+    // `kjx` is not `kj` with argv `x`; the verb ends at whitespace or nothing.
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    kaijutsu_client::kj_argv(rest).ok()
 }
 
 /// A char offset into `text` as a byte offset, for the parley layout.

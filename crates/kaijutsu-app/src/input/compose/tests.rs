@@ -464,17 +464,33 @@ fn a_surface_change_breaks_the_double_escape() {
 }
 
 /// The tui's routing (`kaijutsu-tui`'s `cmdline::parse`): a line whose
-/// first word is `kj` runs through `execute_kj`, its argv split on
-/// whitespace with no shell quoting; any other line runs in the shell.
+/// first word is `kj` runs through `execute_kj`, its argv split with
+/// shell-style quoting; any other line runs in the shell.
 #[test]
 fn a_kj_line_runs_structured_and_anything_else_runs_in_the_shell() {
     let argv = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
     assert_eq!(shell_kj_argv("kj context rotate "), argv(&["context", "rotate"]));
-    assert_eq!(shell_kj_argv("  kj context rename \"two words\""), argv(&["context", "rename", "\"two", "words\""]));
+    assert_eq!(shell_kj_argv("  kj context rename \"two words\""), argv(&["context", "rename", "two words"]));
     assert_eq!(shell_kj_argv("kj context list | head"), argv(&["context", "list", "|", "head"]));
     assert_eq!(shell_kj_argv("kj"), argv(&[]));
     assert_eq!(shell_kj_argv("kjx"), None);
     assert_eq!(shell_kj_argv("echo kj"), None);
+}
+
+/// A `kj` line on the shell surface splits with shell-style quoting, as
+/// kaish does for any other line: the quotes are syntax, not part of the
+/// argument.
+#[test]
+fn a_kj_line_parses_quoted_arguments() {
+    let argv = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        shell_kj_argv("kj binding allow 'supervise' 'gemini-neon'"),
+        argv(&["binding", "allow", "supervise", "gemini-neon"])
+    );
+    assert_eq!(
+        shell_kj_argv("  kj context rename \"two words\""),
+        argv(&["context", "rename", "two words"])
+    );
 }
 
 #[test]

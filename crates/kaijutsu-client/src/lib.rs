@@ -61,7 +61,7 @@ pub use document_store::{DocumentEntry, DocumentStore, FeedSignal};
 pub use rehydrate::{RehydrateKind, RehydrateRequest, RehydrateTracker};
 pub use draft_outbox::{DraftEdit, DraftOutbox, DraftSink};
 pub use editor_outbox::{EditorOutbox, EditorSink};
-pub use colon::vi_statement;
+pub use colon::{kj_argv, vi_statement};
 pub use follow::follow_target;
 pub use outbox_error::OutboxError;
 pub use ledger::{LedgerPush, LedgerState};

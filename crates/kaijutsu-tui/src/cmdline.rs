@@ -10,9 +10,13 @@
 /// What a submitted `:` line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColonVerb {
-    /// `:kj <argv>` — run `argv` through `execute_kj`. Whitespace-split, no
-    /// shell-style quoting (MVP; `docs/tui.md` names the limitation).
+    /// `:kj <argv>` — run `argv` through `execute_kj`, split with shell-style
+    /// quoting (`kaijutsu_client::kj_argv`): `'supervise'` is the bare word,
+    /// and a quoted phrase is one argument.
     Kj(Vec<String>),
+    /// `:kj <argv>` whose quoting did not parse (an unterminated quote); the
+    /// message says why and nothing runs.
+    KjInvalid(String),
     /// `:!<statement>` — one kaish statement through `shell_execute`, the
     /// gated human path a key press already takes.
     Shell(String),
@@ -54,7 +58,10 @@ pub fn parse(line: &str) -> ColonVerb {
             None if rest.is_empty() => "",
             None => return ColonVerb::Unknown,
         };
-        return ColonVerb::Kj(argv_text.split_whitespace().map(str::to_string).collect());
+        return match kaijutsu_client::kj_argv(argv_text) {
+            Ok(argv) => ColonVerb::Kj(argv),
+            Err(error) => ColonVerb::KjInvalid(error),
+        };
     }
     ColonVerb::Unknown
 }
@@ -64,11 +71,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kj_splits_its_argv_on_whitespace() {
+    fn kj_splits_its_argv_into_words() {
         assert_eq!(
             parse(":kj context list"),
             ColonVerb::Kj(vec!["context".to_string(), "list".to_string()])
         );
+    }
+
+    /// Shell-style quoting groups words and strips the quotes before the
+    /// argv reaches `execute_kj`: a pasted `${...}` or a label in single
+    /// quotes must arrive as the bare label, as kaish would pass it.
+    #[test]
+    fn kj_parses_quoted_arguments() {
+        assert_eq!(
+            parse(":kj binding allow 'supervise' 'gemini-neon'"),
+            ColonVerb::Kj(vec![
+                "binding".to_string(),
+                "allow".to_string(),
+                "supervise".to_string(),
+                "gemini-neon".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse(":kj context rename \"two words\""),
+            ColonVerb::Kj(vec!["context".to_string(), "rename".to_string(), "two words".to_string()])
+        );
+    }
+
+    #[test]
+    fn an_unterminated_kj_quote_is_reported_not_split() {
+        assert!(matches!(parse(":kj binding allow 'supervise"), ColonVerb::KjInvalid(_)));
     }
 
     #[test]
