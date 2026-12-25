@@ -5528,6 +5528,36 @@ esac
         .unwrap();
     }
 
+    /// An unlabeled context without a cwd is named by its `context_id_short`
+    /// (the entropy tail, not the leading timestamp slice) in the message that
+    /// gives the way to set one.
+    #[test]
+    fn unlabeled_context_without_cwd_is_named_by_its_short_id() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            d.kernel().mount("/", crate::vfs::backends::LocalBackend::read_only("/")).await;
+            d.kernel().mount("/work", crate::vfs::backends::MemoryBackend::new()).await;
+            let ctx = register_context(&d, None, None, PrincipalId::new());
+            perform_with_rc_dir(&d, ctx, "actor");
+            let admission = admit(&d, ctx);
+            crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(ctx)).await.unwrap();
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            let note = blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::Notification && b.content.starts_with(NO_CWD_MARKER))
+                .unwrap_or_else(|| panic!("no orientation note: {blocks:#?}"));
+            let text = &note.content;
+            let want = format!("kj context set '{}'", ctx.short());
+            assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+            let full = ctx.to_hex();
+            let front = &full[..8];
+            assert_eq!(&full[24..], ctx.short());
+            assert_ne!(front, &full[24..], "fixture id has equal front and tail: {full}");
+            assert!(!text.contains(front), "leading timestamp slice {front:?} in note:\n{text}");
+        });
+    }
+
     // ── archive verb ────────────────────────────────────────────────────
 
     /// A live context whose performer runs `dir`, with a conversation
@@ -5832,7 +5862,8 @@ esac
             let caller = console_caller(&d);
             let (cards, errors, _) = arrival_card_for(&d, &caller, "supervisor", "successor", &["--env", "ROTATED_FROM=01a20519931b738faa5688b49c1725a0"]).await;
             assert!(errors.is_empty(), "{errors:?}");
-            assert!(cards[0].content.contains("rotated_from: '01a20519'"), "{}", cards[0].content);
+            assert!(cards[0].content.contains("rotated_from: '9c1725a0'"), "the id is shortened to its entropy tail, not the timestamp front: {}", cards[0].content);
+            assert!(!cards[0].content.contains("rotated_from: '01a20519'"), "{}", cards[0].content);
             let (cards, _, _) = arrival_card_for(&d, &caller, "supervisor", "fresh", &[]).await;
             assert!(!cards[0].content.contains("rotated_from:"), "{}", cards[0].content);
         });
@@ -5910,7 +5941,7 @@ esac
             assert!(errors.is_empty(), "{errors:?}");
             let (cards, errors, _) = arrival_card_for(&d, &caller, "supervisor", "lead-b", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
-            let want = format!("Work monitoring: 'banto' (live, {})", &banto.to_hex()[..8]);
+            let want = format!("Work monitoring: 'banto' (live, {})", banto.short());
             assert!(cards[0].content.contains(&want), "missing {want:?} in:\n{}", cards[0].content);
         });
     }
@@ -5942,6 +5973,39 @@ esac
             let text = &cards[0].content;
             eprintln!("{text}");
             assert!(text.contains("supervisor: none (root context)"), "{text}");
+        });
+    }
+
+    /// Without labels, the card names the context and its supervisor by
+    /// `context_id_short` — the last 8 hex chars, not the UUIDv7 timestamp
+    /// prefix that two contexts minted together share.
+    #[test]
+    fn the_arrival_card_names_unlabeled_contexts_by_their_short_id() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let sup = register_context(&d, None, None, PrincipalId::new());
+            perform_with_rc_dir(&d, sup, "supervisor");
+            let ctx = register_context(&d, None, Some(sup), PrincipalId::new());
+            perform_with_rc_dir(&d, ctx, "supervisor");
+            let admission = admit(&d, ctx);
+            crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(ctx)).await.unwrap();
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            assert!(blocks.iter().all(|b| b.kind != BlockKind::Error), "{blocks:#?}");
+            let cards: Vec<_> = blocks.iter().filter(|b| b.content.starts_with(ARRIVAL_MARKER)).collect();
+            assert_eq!(cards.len(), 1, "{blocks:#?}");
+            let text = &cards[0].content;
+            let want_ctx = format!("context: '{}'", ctx.short());
+            let want_sup = format!("supervisor: '{}'", sup.short());
+            assert!(text.contains(&want_ctx), "missing {want_ctx:?} in:\n{text}");
+            assert!(text.contains(&want_sup), "missing {want_sup:?} in:\n{text}");
+            for id in [ctx, sup] {
+                let full = id.to_hex();
+                let (front, tail) = (&full[..8], &full[24..]);
+                assert_eq!(tail, id.short());
+                assert_ne!(front, tail, "fixture id has equal front and tail: {full}");
+                assert!(!text.contains(front), "leading timestamp slice {front:?} in card:\n{text}");
+            }
         });
     }
 

@@ -8,11 +8,11 @@
 //! These are the defaults a fresh kernel bootstraps with:
 //!
 //! - `/config/rc/<dir>/**` — the directories the shipped characters run
-//!   (`person`, `banto`, `coder`, `mcp`, `toolie`, `musician`, `council`, and
-//!   the rest; `docs/character.md`, "rc"). Most ship an `S00-stance` `.kai`
-//!   script that authors instructions, reading `.md` data when needed, so the
-//!   kernel-side contract is self-contained (independent of any per-client
-//!   CLAUDE.md), a binding loadout, and the prompt-cache recipe
+//!   (`person`, `banto`, `collaborator`, `mcp`, `toolie`, `musician`,
+//!   `council`, and the rest; `docs/character.md`, "rc"). Most ship an
+//!   `S00-stance` `.kai` script that authors instructions, reading `.md` data
+//!   when needed, so the kernel-side contract is self-contained (independent of
+//!   any per-client CLAUDE.md), a binding loadout, and the prompt-cache recipe
 //!   (`kj cache --help`).
 //! - `/config/rc/lib/**` — the shared bodies those directories link to, the
 //!   hook bodies, and `lib/recipes/`, scripts a player runs on demand.

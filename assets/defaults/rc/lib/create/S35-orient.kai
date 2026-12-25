@@ -26,7 +26,7 @@
 cap=6000
 
 info="$(kj context info --json)"
-ctx="$(echo "$info" | jq -r '.label // .context_id[0:8] // "<context>"')"
+ctx="$(echo "$info" | jq -r '.label // .context_id_short // "<context>"')"
 # A provider owns this workspace. Never inspect a same-named kernel path.
 provider="$(echo "$info" | jq -r '.execution.provider // empty')"
 if test -n "$provider"; then

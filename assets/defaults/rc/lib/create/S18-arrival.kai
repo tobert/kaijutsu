@@ -33,11 +33,11 @@ Arrival card unavailable: `kj context info` failed. Run `kj context info` yourse
   exit 0
 fi
 
-label="$(jq -n -r --argjson i "$info" '$i | .label // (.context_id[0:8]) // "this context"' || true)"
+label="$(jq -n -r --argjson i "$info" '$i | .label // .context_id_short // "this context"' || true)"
 character="$(jq -n -r --argjson i "$info" '$i | .performer_name // empty' || true)"
 cwd="$(jq -n -r --argjson i "$info" '$i | .cwd // empty' || true)"
 reviewer="$(jq -n -r --argjson i "$info" '$i | .reviewer_name // empty' || true)"
-supervisor_label="$(jq -n -r --argjson i "$info" '$i | .supervisor | if . == null then empty else (.label // (.context[0:8]) // "") end' || true)"
+supervisor_label="$(jq -n -r --argjson i "$info" '$i | .supervisor | if . == null then empty else (.label // (.context[-8:]) // "") end' || true)"
 supervisor_character="$(jq -n -r --argjson i "$info" '$i | .supervisor | if . == null then empty else (.character // "") end' || true)"
 
 out="<arrival>"
@@ -65,7 +65,7 @@ fi
 out="$out
 $line"
 
-prev="$(jq -n -r --argjson i "$info" '$i | (.env.ROTATED_FROM // empty) | if test("^[0-9a-f]{32}$") then .[0:8] else . end' || true)"
+prev="$(jq -n -r --argjson i "$info" '$i | (.env.ROTATED_FROM // empty) | if test("^[0-9a-f]{32}$") then .[-8:] else . end' || true)"
 if test -n "$prev"; then
   out="$out
 rotated_from: '$prev'"
@@ -148,7 +148,7 @@ routes:"
       rc=$?
       set -e
       if test "$rc" -eq 0; then
-        tid="$(jq -n -r --argjson i "$tinfo" '$i | .context_id[0:8] // empty' || true)"
+        tid="$(jq -n -r --argjson i "$tinfo" '$i | .context_id_short // empty' || true)"
       fi
       if test -n "$tid"; then
         out="$out

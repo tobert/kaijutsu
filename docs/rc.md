@@ -51,10 +51,10 @@ A context has no type; it runs the lifecycle scripts in its performer's
 rc.
 
 ### Shipped archetypes and characters (`assets/defaults/rc/`)
-Each top-level directory except `lib/`, `mcp/`, and `person/` ships a
-character of the same name, which `kaijutsu-server bootstrap` creates when it
-is missing (`seed_scripts::shipped_characters`). Adding a directory ships a
-character.
+Each top-level directory except `collaborator/`, `lib/`, `mcp/`, and `person/`
+ships a character of the same name, which `kaijutsu-server bootstrap` creates
+when it is missing (`seed_scripts::shipped_characters`). Adding a directory
+ships a character.
 
 Houses compose and customize shipped archetypes in three ways:
 
