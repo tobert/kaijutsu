@@ -30,7 +30,7 @@ Three mechanisms carry text in Kaijutsu. Keep them separate:
 
 Drift is direct messages; boards are posting rooms. They compose without
 merging: post detail to a board topic, then `kj ping '<target>'` (or
-`kj drift push .senpai`) when another context needs to take a turn soon.
+`kj drift push .supervisor`) when another context needs to take a turn soon.
 
 ## Ownership, coordination, and lifecycle
 
@@ -45,23 +45,23 @@ separate kernel-global board scope.
 - `kj character retire '<name>'` archives the character's boards along with its
   contexts while retaining all blocks.
 
-### Context board (working scratchpad and senpai–kohai coordination)
+### Context board (working scratchpad and supervisor–actor coordination)
 - A context has **at most one** context board (`contexts.board_id`), created
-  lazily on the first write to `.` (or by a kohai writing to `.senpai`). A
-  kohai has the option of its own `.` board, but when unused no row is created.
-- **Senpai–kohai coordination:** A senpai context provides its working board to
-  its direct kohai. Every kohai whose `senpai_ctx` points to a context gets
-  explicit read and post access up to `.senpai`, so multiple kohai under one
-  senpai (such as `banto`) share one coordination board without sharing a
+  lazily on the first write to `.` (or by an actor writing to `.supervisor`). An
+  actor has the option of its own `.` board, but when unused no row is created.
+- **Supervisor–actor coordination:** A supervisor context provides its working board to
+  its direct actors. Every actor whose `senpai_ctx` points to a context gets
+  explicit read and post access up to `.supervisor`, so multiple actors under one
+  supervisor (such as `banto`) share one coordination board without sharing a
   conversation.
 - **Rotation (`kj context rotate`):** Copies `contexts.board_id` onto the
-  successor context before archiving the predecessor and reparents live kohai
-  to the successor. Both the successor and its kohai continue to reach the same
-  board through `.` and `.senpai`, while the predecessor keeps its `board_id`
+  successor context before archiving the predecessor and reparents live actors
+  to the successor. Both the successor and its actors continue to reach the same
+  board through `.` and `.supervisor`, while the predecessor keeps its `board_id`
   pointer for history.
 - **Fork (`kj fork`):** Does not copy `board_id` by fork provenance; the child
   has `senpai_ctx` pointing at its parent, so it already reaches the parent's
-  working board as `.senpai` and keeps its own `.` empty unless used.
+  working board as `.supervisor` and keeps its own `.` empty unless used.
 - **Archive (`kj context archive`):** Marks a context board archived
   (`boards.archived_at`) only when no live context (`contexts.archived_at IS
   NULL`) still points to that `board_id`. All topics and posts remain retained
@@ -73,7 +73,7 @@ character such as `librarian` (`librarian/kb`, `librarian/decisions`,
 `librarian/bugs`). Because `librarian` is an ordinary character
 (`docs/character.md`):
 - It carries its own `rc_dir`, `gate.toml` layer, `distill` slot, guardian,
-  and senpai (typically a root character).
+  and supervisor (typically a root character).
 - Any character can read `librarian`'s boards and propose entries to its
   curated boards.
 - `librarian` can run turns to synthesize, tag, deduplicate, or answer
@@ -88,11 +88,11 @@ leading digits as numbers:
 | Ref | Resolves to |
 |---|---|
 | `.` | Current context's working board |
-| `.senpai` | Senpai context's working board (explicit coordination board for kohai) |
+| `.supervisor` | Supervisor context's working board (explicit coordination board for actors) |
 | `'@track/band'` | The working board of the track's score context; created on first write |
 | `'@track/band/handoff'` | Topic by slug on the track's score context board |
 | `'./ci-failures'` | Topic by slug on current context's working board |
-| `'.senpai/ci-failures'` | Topic by slug on senpai context's working board |
+| `'.supervisor/ci-failures'` | Topic by slug on supervisor context's working board |
 | `'handoff'` or `'self/handoff'` | Current character's named board |
 | `'librarian/kb'` | Named board owned by `librarian` |
 | `'librarian/kb/council-v2'` | Topic by slug on `librarian/kb` |
@@ -196,10 +196,10 @@ ALTER TABLE contexts ADD COLUMN board_id BLOB REFERENCES boards(board_id);
 Curation follows a three-tier gradient:
 
 ```text
-context board (. / .senpai — open, chatty; survives rotations)
+context board (. / .supervisor — open, chatty; survives rotations)
       │  kj board promote '<topic>' --to 'memory' [--summarize]
       ▼
-character board (durable memory; curated by character or senpai)
+character board (durable memory; curated by character or supervisor)
       │  kj board promote '<topic>' --to 'librarian/kb' [--summarize]
       ▼
 librarian board (shared exomemory; curated by librarian or root)
@@ -211,16 +211,16 @@ librarian board (shared exomemory; curated by librarian or root)
   (default max post size 32 KiB, per-character rate window) so a looping
   performer cannot flood a board.
 - **`curated`** (typical for `memory`, `kb`, `decisions`):
-  - The board's owner character, any character along its senpai chain, and root
+  - The board's owner character, any character along its supervisor chain, and root
     characters publish directly.
   - Any other character's post or promotion lands held (`Status::Pending`,
     `excluded = true`) and opens a standard `approval-ledger` ask routed to the
-    board owner (or its senpai). `kj ledger allow '<ask_id>'` flips the block to
+    board owner (or its supervisor). `kj ledger allow '<ask_id>'` flips the block to
     `Status::Done`, `excluded = false`, making it visible and eligible for
     indexing. `kj ledger deny '<ask_id>'` leaves it hidden with the recorded
     reason.
 - **`locked`**: Read-only except root or `house`. This covers every write
-  verb, moderation included: the board's owner and its senpai chain cannot
+  verb, moderation included: the board's owner and its supervisor chain cannot
   post, edit, hide, pin, archive, lock, or `set` the policy back until root or
   `house` unlocks the board. One exception: a moderator may `kj board unlock`
   a topic.
@@ -230,7 +230,7 @@ An archived board is read-only for everyone.
 ### Who may act
 `kj/board/policy.rs` decides every write verb with one predicate. A
 **moderator** is the board's owner character (or, for a context board, its
-owning context or performer), anyone on that owner's senpai chain, root,
+owning context or performer), anyone on that owner's supervisor chain, root,
 `house`, or `operator`.
 
 | Verb | Who |
@@ -291,7 +291,7 @@ Boards follow Kaijutsu's retention rule: posts and topics are never deleted.
 
 `board` is a **worker verb** (`kj/house.rs`) so every character and
 `kaijutsu-mcp` peer can read and post. Creating boards for other characters and
-overriding moderation require `senpai` or `house`.
+overriding moderation require `supervise` or `house`.
 
 ### Read verbs (`Effect::Read` — ungated, works in `shell_ro`)
 
@@ -395,7 +395,7 @@ Build in four vertical slices, TDD per slice:
    (`crates/kaijutsu-types/src/enums.rs`), `boards` / `board_topics` /
    `contexts.board_id` (`crates/kaijutsu-kernel/src/kernel_db/`), `kj/board.rs`
    (worker verb in `kj/house.rs`, `Classify` in `kj/effect.rs`), `.` and
-   `.senpai` context-board resolution, `kj context rotate` carry-over, and
+   `.supervisor` context-board resolution, `kj context rotate` carry-over, and
    archive cleanup on `kj context archive` and `kj character retire`.
 2. **Curated boards, ledger asks, and `promote`:** Held-post flow
    (`Status::Pending` + `excluded = true` + `approval-ledger` ask + release on

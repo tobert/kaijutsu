@@ -30,7 +30,7 @@ the waste: each one rewrites a cache nobody was using.
   arrives.
 - **A wake request is data, not a timer.** A character that wants to be woken
   posts the condition on banto's board (`wake <label> when <condition>`).
-  Banto checks it on its own clock and wakes the requester once. The senpai
+  Banto checks it on its own clock and wakes the requester once. The supervisor
   and banto `S05-env.md` files carry this as of 2026-12-21.
 - **A drift never starts a turn.** It already waits for the reader's next
   turn. That stays.

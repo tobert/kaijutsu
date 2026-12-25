@@ -110,7 +110,7 @@ client's shell:
 # DeepSeek, with the key in an environment variable or a file
 kj backend set deepseek --kind deepseek --api-key-env DEEPSEEK_API_KEY --api-key-file ~/.deepseek-key
 kj backend model set deepseek deepseek-flash --context-window 1000000 --max-tokens 65536 --effort high
-kj character create <character> --rc kohai --model deepseek/deepseek-flash
+kj character create <character> --rc actor --model deepseek/deepseek-flash
 kj context create <character> --name <label>
 
 # Anthropic
@@ -284,7 +284,7 @@ text rendering, theming, and the UI architecture.
 |-----|---------|
 | [AGENTS.md](AGENTS.md) | System architecture, crate map, and working rules |
 | [docs/instrument-design.md](docs/instrument-design.md) | The instrument stance, shared trust, and capabilities/loadouts |
-| [docs/character.md](docs/character.md) | Characters, performers, and senpai–kohai |
+| [docs/character.md](docs/character.md) | Characters, performers, and supervisor–actor |
 | [docs/contexts.md](docs/contexts.md) | Contexts, conversations, forks, drift, rotations, and shadows |
 | [docs/rc.md](docs/rc.md) | `/config`, rc lifecycles, system prompts, and kaish execution |
 | [docs/shell-envelope.md](docs/shell-envelope.md) | Read shell results, check pending operations, and recover cut output |

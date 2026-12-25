@@ -26,14 +26,14 @@ a context at boundary events (create, fork, cold start, or attach).
   takes effect on the next hydration boundary:
   `kj stage exclude '<id>' && kj fork` hydrates a child without those blocks.
 
-## The context graph: forks, senpai, and drift
+## The context graph: forks, supervisors, and drift
 
 Three distinct edges connect contexts:
 
 | Edge | Column / table | Shape | Purpose |
 |---|---|---|---|
 | **Fork** | `contexts.forked_from` | Forest (acyclic) | Provenance: which parent context a child was copied from (`kj fork`). |
-| **Senpai** | `contexts.senpai_ctx` | Tree rooted at `root_ctx` | Accountability: who reviews asks, receives `.senpai` drifts, and holds authority (`docs/character.md`). |
+| **Supervisor** | `contexts.senpai_ctx` | Tree rooted at `root_ctx` | Accountability: who reviews asks, receives `.supervisor` drifts, and holds authority (`docs/character.md`). |
 | **Drift** | `drift_edges` | Directed graph (cyclic) | Content transfer between contexts (`kj drift push\|pull\|merge`). |
 
 ### Forking (`kj fork`)
@@ -53,7 +53,7 @@ Three distinct edges connect contexts:
 ### Drift and dead letters (`kj drift`)
 - **Immediate by default.** `kj drift push '<dst>' '<content...>'` writes a
   `BlockKind::Drift` block directly into the destination context and runs the
-  destination's `drift` rc lifecycle. `.senpai` addresses the caller's
+  destination's `drift` rc lifecycle. `.supervisor` addresses the caller's
   `senpai_ctx`; `.parent` addresses `forked_from`.
 - **Staging.** `kj drift push --stage` queues a `StagedDrift` in the durable
   drift queue context (`ensure_drift_queue_context`) until `kj drift flush` or
@@ -78,7 +78,7 @@ separate batch before using relative paths in that directory.
 ## Rotation, handoffs, and archive
 
 - **Rotation (`kj context rotate [<ctx>]`).** Creates a successor context
-  played by the same character under the same senpai, with fresh `context_slots`
+  played by the same character under the same supervisor, with fresh `context_slots`
   copied from the character, copied environment, working directory, file
   watches, and `context_control_vectors`, and `ROTATED_FROM` set to the
   predecessor's ID. Runs `create` rc (`S16-handoff.kai` injects recent notes
@@ -110,8 +110,8 @@ separate batch before using relative paths in that directory.
   (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,
   and marks `archived_at` while retaining all blocks, lineage, execution
-  receipts, and approval history. From the live senpai context it plays, a
-  character can archive a direct kohai without `operator`. The default shell
+  receipts, and approval history. From the live supervisor context it plays, a
+  character can archive a direct actor without `operator`. The default shell
   policy allows a plain command with one literal target. Neither exception
   applies to consoles or shadows. Fork provenance grants no archive
   authority, and `--children` still selects by fork provenance under the
@@ -148,12 +148,12 @@ blocks:
   the existing assignment. Its user role alone establishes no authority.
   Older prompts without source metadata keep their original text.
   Without `--prompt`, the turn runs against the
-  context's existing block log. A context that holds `drive` without `operator` (a kohai)
-  may drive only itself and its senpai (`.senpai`); with `senpai` it also
-  reaches its direct kohai, and `operator` reaches any context. `kj interrupt`
-  has the same reach. A senpai without `operator` creates only kohai (`kj
-  context create kohai --name <lane>`): any create path refuses a character whose
-  rc directory is not `kohai`, unless a live root character acts. `--if-idle` starts the turn only when the target has none running,
+  context's existing block log. A context that holds `drive` without `operator` (an actor)
+  may drive only itself and its supervisor (`.supervisor`); with `supervise` it also
+  reaches its direct actors, and `operator` reaches any context. `kj interrupt`
+  has the same reach. A supervisor without `operator` creates only actors (`kj
+  context create actor --name <lane>`): any create path refuses a character whose
+  rc directory is not `actor`, unless a live root character acts. `--if-idle` starts the turn only when the target has none running,
   and a busy target is left alone with nothing written. `kj ping '<ctx>'` is an
   opaque worker-level wake signal with no sender-authored message: the kernel
   writes a trusted notice naming the sender and any recent shared board
@@ -199,20 +199,20 @@ the app. The kernel owns the binding: table `agent_sessions` keys
   An archived or concluded one is replaced by a fresh context, which the reply
   names as `previous_context`; a dead context is never brought back. Run from
   a root console, the new context's parent is the person's MCP hub
-  (`mcp/<name>`) and its senpai is the console. The gate needs no ask for
+  (`mcp/<name>`) and its supervisor is the console. The gate needs no ask for
   this top-level attach from the lineage root's console. The kernel picks the
   label: `cc-<cwd basename>-<first 8 of the session id>` with a `--cwd`;
   without one the id is kept whole (`kjc-deploy`), and a session named for
   its agent is just the agent (`kjc`). The label is for reading, not for
   finding the session. `--host` and `--cwd` apply to a new context.
 - **Subagents.** `--subagent <id> [--type <t>]` binds a child context whose
-  parent and senpai are the live session's context.
+  parent and supervisor are the live session's context.
 - **`kj session list|show`** read the bindings. A context is an MCP session
   (`is_mcp_session`) when a binding names it.
 - **Client-driven sessions.** When the performer's rc directory declares
   `[sessions] placement = "client"` in `rc.toml` (`docs/rc.md`, "`rc.toml`:
   what a directory declares"), the new context is client-placed: no `model`
-  or `distill` slot, and no kernel turn ever. `kj drive`, a kohai's `done`
+  or `distill` slot, and no kernel turn ever. `kj drive`, an actor's `done`
   wake, and drift wake scripts refuse with exit 1 and name `kj drift push`.
   `kj ping` starts no turn, writes nothing, and returns `{"client_driven":
   true, "turn": "none"}` with exit 0, whatever the performer's ping setting

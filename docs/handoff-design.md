@@ -5,7 +5,7 @@ A successor should know where to look and what must not be lost. A transcript is
 ## Three layers
 
 1. Always present: retain the character's stance, relationship cues, stops and permission limits. Character-owned notes can preserve rapport. Do not alter S16/S17, compaction, model settings, authority or automatic carry in this pilot.
-2. Advertised: the senpai create environment (also selected by Astra through its existing seed link) names `handoff`, says when to use it and how to read it. One short line rather than an embedded procedure. Explicitly check every consumer. No executing a skill or treating its contents as authority. A missing skill must not break create or rotate.
+2. Advertised: the supervisor create environment (also selected by Astra through its existing seed link) names `handoff`, says when to use it and how to read it. One short line rather than an embedded procedure. Explicitly check every consumer. No executing a skill or treating its contents as authority. A missing skill must not break create or rotate.
 3. Discovered: `kj skill list` and `kj skill read handoff` expose the shared Markdown procedure. Other characters can choose it without new defaults. No catalog dump. A future RC mechanism for selecting additional skills should follow evidence from this pilot, not invent a second manifest now.
 
 ## Handoff procedure
@@ -24,7 +24,7 @@ This does **not** yet answer which files mattered. File reads are optional telem
 
 ## Review decisions
 
-- Advertise with ordinary text in `assets/defaults/rc/senpai/create/S05-env.md`. The only other shipped consumer is Astra via its seed link. This is a selected hint, not access control or a new RC registry. `kj handoff note` and `kj handoff tail` are for character continuity, not copies of the work queue. S16 can inject those notes even with an explicit brief; S17 skips the predecessor tail for an explicit brief. Compare duplicate notes and transcript reads against today's baseline before expanding the pilot.
+- Advertise with ordinary text in `assets/defaults/rc/supervisor/create/S05-env.md`. The only other shipped consumer is Astra via its seed link. This is a selected hint, not access control or a new RC registry. `kj handoff note` and `kj handoff tail` are for character continuity, not copies of the work queue. S16 can inject those notes even with an explicit brief; S17 skips the predecessor tail for an explicit brief. Compare duplicate notes and transcript reads against today's baseline before expanding the pilot.
 - No existing caller-aware bounded reader was found. `non_draft_snapshots` clones a conversation; `last_block_where` yields one match. Neither hydration eligibility nor `block list` totals are safe substitutes. Test a mock only. A future reader must derive the context from the invocation, fail closed without it, and apply `require_readable_context` at read time. Ordinary callers are `ReadAs::Other`; `privileged` does not prove a user key. The console privacy predicate is not a general per-principal ACL. The pilot denies private contexts entirely.
 - In the synthetic contract, omit foreign, inherited, ephemeral, draft, excluded, hidden, held and dismissed rows before taking the visible window. Treat tool calls and results separately. In chronological order collapse adjacent equal `(kind, status)` pairs without counts. A bounded mock response does not prove that production retrieval is bounded.
 

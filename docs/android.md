@@ -145,7 +145,7 @@ Three Material 3 `NavigationBar` destinations (leaning into Android controls—n
 2. **Contexts**
    - Segmented filter: **Active** | **Tree** | **Archived**.
    - **Active** uses `kaijutsu-client::rank` with running/error/ask/unread indicators, performer, context fill %, and latest tail line.
-   - **Tree** shows the `senpai_ctx` hierarchy (`console → astra → banto / project senpai → kohai`).
+   - **Tree** shows the `senpai_ctx` hierarchy (`console → astra → banto / project supervisor → actor`).
    - Action sheet: pin as home, interrupt turn, open working board, or run quick `kj`.
 3. **Ledger**
    - Live badge on the tab icon for asks where `summary.answerable_by(me)`.

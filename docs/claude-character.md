@@ -73,8 +73,8 @@ metadata such as the model lives in `character.toml`.
    turns; send content with kj drift push`. This covers drive, `done`
    notifications, and drift wake scripts.
 4. **Ping states the outcome.** `kj ping` to a client-driven context starts no
-   turn and returns `{"client_driven": true, "turn": "none"}`, exit 0, so a
-   kohai's `done` script stays green. It does not claim delivery: nothing is
+   turn and returns `{"client_driven": true, "turn": "none"}`, exit 0, so an
+   actor's `done` script stays green. It does not claim delivery: nothing is
    written. Content goes by `kj drift push`. There is no automatic socket send.
 5. **Rotation is refused before mutation.** `kj context rotate` on a
    client-driven context exits 1 before any write and names the fix: end the
@@ -212,9 +212,9 @@ Each test fails when the guarantee it names is removed.
 ## Open questions
 
 - Should a native `claude` context drift to a bridged context of the same
-  character directly, or only through its senpai?
+  character directly, or only through its supervisor?
 - **Known door: kernel-placed contexts under a client context.** A judge
-  shadow or a kohai created under a client-driven context gets the kernel
+  shadow or an actor created under a client-driven context gets the kernel
   placement and its performer's model; only subagents attached through the
   session inherit the client placement. Decide whether such children should
   be refused, client-placed, or left as they are.

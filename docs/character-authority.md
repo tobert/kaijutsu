@@ -288,8 +288,8 @@ kernel keeps, so a character holding `operator` is refused, and even a
 person's backup does not land in the kernel's own state.
 
 A refusal names the tree, the character and the file:
-`/config/kernel is read-only for kohai; nothing was written. A person grants
-kohai writes under /config in rc/kohai/config-writes.toml on the host.`
+`/config/kernel is read-only for actor; nothing was written. A person grants
+actor writes under /config in rc/actor/config-writes.toml on the host.`
 
 What this does not close: a context holding `exec` runs host programs as the
 kernel's Unix user, which can write any of these files; `kj rc add` lets a

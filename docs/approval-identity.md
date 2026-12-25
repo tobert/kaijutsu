@@ -1,18 +1,18 @@
 # Approval identity and gate policy
 
-Every context that does work answers to one other context: its **senpai**. The senpai character reviews the work. The character performing an operation cannot approve it, from any context, except self-confirmation at a root console.
+Every context that does work answers to one other context: its **supervisor**. The supervisor character reviews the work. The character performing an operation cannot approve it, from any context, except self-confirmation at a root console.
 
-## The senpai edge and routing
+## The supervisor edge and routing
 
-`contexts.senpai_ctx` names the senpai context. It is null only for a root console. Asks climb `senpai_ctx` to the first live character reviewer:
+`contexts.senpai_ctx` names the supervisor context. It is null only for a root console. Asks climb `senpai_ctx` to the first live character reviewer:
 1. Let S be K's `senpai_ctx`. If S is null (root console): when actor A is K's live root character, it is a self-confirmation; when A is not root and K's performer is live root, that root reviews it; otherwise resolution refuses.
-2. A senpai with no performer is passed over.
+2. A supervisor with no performer is passed over.
 3. The reviewer is S's character when live, not A, and not K's performer.
 4. When S's character is A or K's performer, climb: K becomes S and repeat.
 
 **Self-confirmation:** At a root console the actor is the context's own character. The ask is recorded as a self-confirmation. A model turn refuses when its performer would review itself.
 
-**Escalation and Authority:** The performer of a context's senpai or its lineage root may move it, escalate its asks, rotate it, or archive it.
+**Escalation and Authority:** The performer of a context's supervisor or its lineage root may move it, escalate its asks, rotate it, or archive it.
 
 ## Three identities
 
@@ -60,11 +60,11 @@ A **guardian** is a non-root character whose model (`character_models`) names th
 
 ```sh
 kj character create 'oss-guardian' --rc 'guardian' --model 'chatgpt/gpt-6.2-sol'
-kj character set 'kohai' --guardian 'oss-guardian'        # default for a performer
-kj context set 'senpai-lane' --guardian 'oss-guardian'    # or bind on a senpai context
+kj character set 'actor' --guardian 'oss-guardian'          # default for a performer
+kj context set 'supervisor-lane' --guardian 'oss-guardian'  # or bind on a supervisor context
 ```
 
-- **Binding and inheritance (live).** Most specific wins: `contexts.guardian_id`, then the performer's `characters.guardian_id`, then the nearest `contexts.guardian_id` climbing `contexts.senpai_ctx` (a senpai never overrides a performer's own choice), then `gate.toml` (`[character.<name>.guardian]`, `[root.guardian]`, `[rc.<dir>.guardian]`, `[guardian]` `character = "<name>"`). Binding, `gate.toml` edits, and guardian model changes take effect immediately on live contexts with no rotation. Consoles and root consoles are exempt so a broken judge never locks out an operator.
+- **Binding and inheritance (live).** Most specific wins: `contexts.guardian_id`, then the performer's `characters.guardian_id`, then the nearest `contexts.guardian_id` climbing `contexts.senpai_ctx` (a supervisor never overrides a performer's own choice), then `gate.toml` (`[character.<name>.guardian]`, `[root.guardian]`, `[rc.<dir>.guardian]`, `[guardian]` `character = "<name>"`). Binding, `gate.toml` edits, and guardian model changes take effect immediately on live contexts with no rotation. Consoles and root consoles are exempt so a broken judge never locks out an operator.
 - **Default-on for model judges.** When a bound guardian's model is on a chat or `decisions` backend, judging is on by default with no `gate.toml` edit needed. Use `[rc.<dir>.guardian] enabled = false` or `[character.<name>.guardian] enabled = false` to opt out. When a bound guardian's model is on a `council` backend, Nagaya (/v1/nagaya) runs when `[council]` and the performer's council switch are enabled in `gate.toml`.
 - **Inspect, validate, and replay.** `kj gate status` shows `gate.toml` health, every guardian character, and every live context's resolved guardian, source, and status. `kj gate check ['<path>']` validates `gate.toml` without touching live traffic. `kj gate replay --guardian '<name>' | --model '<backend>/<model>' [--policy '<path>']` re-judges recorded CAS evidence (`council_evidence`) and scores agreement, false allows, and false denies against person ledger decisions.
 
@@ -102,7 +102,7 @@ the first such result with no prior streak is a bump.
 - **Bump streak.** Set `escalate = { bumps = 2, minutes = 30 }` under `[judge]` to ask on the second would-be bump within 30 minutes, including bumps of different submissions. Only refused bumps count (`seat_bump` in the ledger); the ask ends the streak. History survives a restart and the judge keeps judging. Without `[judge]`, these are the model judges' defaults, and the council backend default is gatekeeper. An explicit `[judge]` applies to all judges; omit `escalate` there to disable streak escalation.
 - **Retries.** For chat and Decisions guardians, `[guardian] max_attempts` counts the initial call (default 3, range 1–3; use 1 for a single attempt). All attempts, endpoint cooldowns and waits share one `deadline_ms` budget (default 30000). Only transient provider or transport failures retry, with jittered exponential backoff. Each attempt sends the same evidence to the same model. A verdict, unreadable evidence or malformed answer never triggers another call. Exhaustion is a miss, not permission. The gate records one decision and never retries the shell command. When the judge tried more than once, the approval reason or ask names the attempt count and elapsed time. `kj gate replay` still makes one call per case.
 - **The two-part policy.** The system text is `/config/kernel/council/guardian.md`, plus an optional per-guardian profile at `/config/kernel/council/guardians/<name>.md` when present, followed by the answer format; a missing or empty base policy is a miss, and `kj config reset council/guardian.md` restores it. The user message holds the workspace's `AGENTS.md`, read whole (`house_rules_tokens`, default 30000; a longer file is a miss that names the key), the context's bounded transcript (`transcript_tokens`, default 8000), and the planned action as the council's shell case reads it, with the text of each program it runs. Policy and prompt together stay under 256 KiB, or the call is a miss.
-- **The transcript.** The turn's opening user prompt and the latest user instruction the senpai wrote in this context come before the recent blocks. Neither repeats in the tail. If the two entries cannot fit within the transcript budget, the judge misses. Each block is one JSON line with `kind` (`user`, `assistant`, `tool_call`, `tool_result`, `drift`), `author`, `trusted`, and `text`. The first entries also name their `purpose`. The performer cannot authorize its own work. A user prompt with drive metadata includes `source_context`. It is trusted only when both the sending context and its author match the current senpai and the author differs from the performer. User prompts without that metadata retain the author check. A body cannot forge a line.
+- **The transcript.** The turn's opening user prompt and the latest user instruction the supervisor wrote in this context come before the recent blocks. Neither repeats in the tail. If the two entries cannot fit within the transcript budget, the judge misses. Each block is one JSON line with `kind` (`user`, `assistant`, `tool_call`, `tool_result`, `drift`), `author`, `trusted`, and `text`. The first entries also name their `purpose`. The performer cannot authorize its own work. A user prompt with drive metadata includes `source_context`. It is trusted only when both the sending context and its author match the current supervisor and the author differs from the performer. User prompts without that metadata retain the author check. A body cannot forge a line.
 - **Programs.** Every program the submission runs is shown whole, or no judge is asked: an unread program, a text over 16 KiB, or more than 8 programs is a miss. A file the judge read is pinned by its hash, and a submission whose file changed before it runs is refused.
 - **The answer.** One JSON object, `{outcome, risk_level, user_authorization, rationale}`, parsed strictly. Anything else is a miss. No provider client sends a JSON schema yet, so the format is asked for in the prompt.
 - **Outcomes.** `allow` runs the submission with an auto-decision row naming the guardian's model. `deny` below `critical` risk bumps with the rationale, or asks with the same rationale in gatekeeper mode or after escalation. `deny` at `critical` risk reports. An `allow` the policy's outcome rule forbids asks: at `critical` risk, or at `high` risk with `unknown` or `low` authorization. A timeout, a transport error, or an unparseable answer is a miss.
@@ -111,7 +111,7 @@ the first such result with no prior streak is a bump.
 
 ### Guardian characters: next steps (not yet built)
 
-- **Trunk and review forks.** A guardian's own context, its trunk, holds only trusted material: its policy, its senpai's corrections, and people's past decisions with their reasons. Each review that needs more than one call forks the trunk, adds the evidence, answers, and is archived. Evidence (transcripts, tool output, program text) is untrusted and never returns to the trunk, so text planted in one kohai's work cannot persist into the review of another. Every review shares the trunk's text as its prefix, so a provider's prefix cache serves it.
+- **Trunk and review forks.** A guardian's own context, its trunk, holds only trusted material: its policy, its supervisor's corrections, and people's past decisions with their reasons. Each review that needs more than one call forks the trunk, adds the evidence, answers, and is archived. Evidence (transcripts, tool output, program text) is untrusted and never returns to the trunk, so text planted in one actor's work cannot persist into the review of another. Every review shares the trunk's text as its prefix, so a provider's prefix cache serves it.
 - **Two tiers.** Tier 1 is one call to each of two or three cheap models from different families, with no tools. All allow: allow. Any `critical` deny: report. Disagreement or `high` risk: tier 2. Tier 2 runs in a review fork with a read-only shell loadout, so it can check a path before a delete or read `git remote -v` before a push.
 - **Learning.** Tier 1 reads the few most similar decisions people made, with their reasons. When a guardian allows one command family the same way many times, it proposes a standing rule (`kj ledger allow --remember --family`), and a person accepts or refuses it.
 - **Scope.** MCP tool calls reach the gate as hook asks, which no judge reads today (`council::gate::eligible`). A judged MCP call shows the server, the tool, the arguments, and the server's tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) as the server's claims, not as an allow. Data that leaves the machine through a tool (a post, a comment, an upload) is the main risk the policy must name.

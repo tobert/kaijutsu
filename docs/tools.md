@@ -41,7 +41,7 @@ which the provider runs itself, are a separate mechanism
   to load, where the binding holds tools worth finding. An rc directory loads
   more where a schema earns its place: `done` where turns close with it, and
   hot tools such as file `read` and `edit`, whose structured arguments avoid
-  shell quoting. banto, senpai, kohai, and person load file `read` and `edit`
+  shell quoting. banto, supervisor, actor, and person load file `read` and `edit`
   on one line of their `create/S10-binding.kai`; deleting that line moves
   their edits to the shell.
 - **`shell_check` rides with the writable shell facade.** `facade:shell`
@@ -57,15 +57,15 @@ which the provider runs itself, are a separate mechanism
   authorizes no later run; context tools and gate policy are not checked. No
   rc directory loads it: it costs a schema, and `tool_search` finds it and
   the shell guard's refusals name it.
-- **Who may load into a context follows the senpai rule.** The context's
+- **Who may load into a context follows the supervisor rule.** The context's
   performer and its rc lifecycle may load into it (joining a context with
-  `kj context switch` does not count); so may its senpai's performer
+  `kj context switch` does not count); so may its supervisor's performer
   and its lineage root, the authority that moves, rotates, and archives it
   (`GovernedAct::LoadTools`, `docs/character.md`, "Authority"). The check is
   always against the target's binding, never the loader's. An archived
   context takes no loads.
 - **A context with bound tools and nothing loaded refuses its turn.** The
-  refusal names `kj tool load -c` for its senpai, or rotating or archiving
+  refusal names `kj tool load -c` for its supervisor, or rotating or archiving
   it. So does a context whose loaded tools are all on instances that are not
   running, naming them. Contexts created before this
   design have bindings and no `ToolLoaded` blocks, so they stop here instead of
@@ -103,7 +103,7 @@ which the provider runs itself, are a separate mechanism
     schema without loading it (Read).
   - `kj tool load [-c '<ctx>'] '<name>'…` loads by visible name,
     `instance:tool`, or a bare `instance` for all its bound tools (Write).
-    `-c` names another context, under the senpai-chain rule above. Loading a
+    `-c` names another context, under the supervisor-chain rule above. Loading a
     loaded tool is a no-op that says so. Several names in one call make one
     block per instance. Shipped `gate.toml` policy lets a context load into
     itself without an ask.
@@ -162,13 +162,13 @@ Each slice starts with a test that fails for the intended reason.
 - **S1. The loaded set (built).** `ToolLoaded` blocks, `mcp::loaded`,
   `kj tool list|load`, and request tool lists built from the loaded set.
   Shipped rc directories load their starting sets beside their grants;
-  senpai and kohai gain `builtin.tool_search`. A bound context with nothing
+  supervisor and actor gain `builtin.tool_search`. A bound context with nothing
   loaded refuses its turn. Tests: `kj::tool` and the `llm_stream` turn tests
   `a_request_carries_only_the_loaded_tools` and
   `a_bound_context_with_nothing_loaded_refuses_its_turn`.
-- **S1b. Loading into a kohai (built).** `kj tool load -c` under the senpai
-  rule. Test: a senpai loads into its direct kohai; an unrelated context is
-  refused; a load outside the kohai's binding is refused even when the senpai
+- **S1b. Loading into an actor (built).** `kj tool load -c` under the supervisor
+  rule. Test: a supervisor loads into its direct actor; an unrelated context is
+  refused; a load outside the actor's binding is refused even when the supervisor
   holds that tool.
 - **S2. Rebuild between steps.** The agentic loop rebuilds its tool list after
   a step that loaded something, and the prefix sensor accepts it. Test: a

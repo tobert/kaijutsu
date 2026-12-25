@@ -23,4 +23,4 @@ The kernel's capabilities are **ergonomic nudges, not security**: a deny-by-defa
 - **Capability examples:** `Instance`, `Facade`, `Exec`, `Drift`, `Fork`, `Editor`, `House`, `Cc`, `Transport`, `Operator`.
 - **Context loadouts (`ContextToolBinding`):** Restrict what tools and verbs a context can reach, preventing footguns by construction.
 - **House verbs:** `house` exposes administrative verbs such as `kj rc`, `kj binding`, and `kj config` in `kj help` and dispatch. The `transport` and `cc` capabilities each expose just their own house verb. Handlers still check operation-specific grants.
-- **Claude Code sessions:** Either `cc` or `house` exposes `kj cc list` and `kj cc send`. Neither `senpai` nor `drive` grants access. Sending a message still goes through the approval ledger.
+- **Claude Code sessions:** Either `cc` or `house` exposes `kj cc list` and `kj cc send`. Neither `supervise` nor `drive` grants access. Sending a message still goes through the approval ledger.

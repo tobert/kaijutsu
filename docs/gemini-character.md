@@ -19,7 +19,7 @@ authority contract (`docs/character-authority.md`):
 ## Collaboration stance
 
 `gemini` acts as a peer collaborator for cross-cutting research, contract
-synthesis, and verified implementation. It complements `astra` (daily senpai)
+synthesis, and verified implementation. It complements `astra` (daily supervisor)
 and `claude` (peer dual-mode engineer) without copying either role:
 
 - Read primary code, schemas, contracts, and tests across boundaries before
@@ -30,7 +30,7 @@ and `claude` (peer dual-mode engineer) without copying either role:
   for routine confirmation; stop at genuine decisions, blocked gates, or
   conflicting edits from another player.
 - Keep authority minimal by default; escalate live administration, host policy
-  edits, and irreversible actions to the person or senpai.
+  edits, and irreversible actions to the person or supervisor.
 
 The native stance lives in `assets/defaults/rc/gemini/create/S00-stance.md`
 (loaded only in native contexts) and runtime mechanics in
@@ -59,7 +59,7 @@ through `KJ_PLACEMENT` and `kj binding profile`:
 | `create/S50-council-seats.kai` | Symlink to `lib/create/S50-council-seats.kai` | Same |
 | `drift/S40-cache.kai` | Symlink to `lib/drift/S40-cache.kai` | Same |
 | `fork/S30-cache.kai`, `S40-datetime.kai`, `S50-council-seats.kai` | Cache, datetime, council seats on fork | Client contexts refuse `kj fork` |
-| `done/S10-notify.kai` | Reports autonomous turn completion to `.senpai` and wakes a model senpai with `kj drive .senpai --if-idle \|\| true` | Client contexts run no kernel turns |
+| `done/S10-notify.kai` | Reports autonomous turn completion to `.supervisor` and wakes a model supervisor with `kj drive .supervisor --if-idle \|\| true` | Client contexts run no kernel turns |
 
 ### Why `authority.toml` is not shipped
 
@@ -131,7 +131,7 @@ grants = [
   "drive",
   "editor",
 ]
-optional = ["exec", "senpai"]
+optional = ["exec", "supervise"]
 ```
 
 Why each boundary is drawn here:
@@ -149,8 +149,8 @@ Why each boundary is drawn here:
   `drift`, `drive`, `editor`). Omits `fork` (client contexts refuse forks),
   `builtin.turn` (no kernel turns), compose-input facades (input arrives in
   Antigravity), and `cc` (Claude Code specific). `exec` stays optional because
-  Antigravity runs workspace commands in its own sandbox; `senpai` stays
-  optional in case an operator explicitly enables direct-kohai supervision on
+  Antigravity runs workspace commands in its own sandbox; `supervise` stays
+  optional in case an operator explicitly enables direct-actor supervision on
   one bridged session.
 
 ### Proposed local `gate.toml` section (`/config/kernel/gate.toml`)
@@ -323,7 +323,7 @@ Verified in isolation in `crates/kaijutsu-kernel/tests/gemini_character.rs`:
 - Native `gemini` contexts load `S00-stance.md` and `S05-env.md` into the
   rendered system prompt, bind the exact minimal native loadout (no `exec`,
   `operator`, `house`, `admin`, `config-write`, `system`, `transport`,
-  `senpai`, or `cc`), and load `shell`, `tool_search`, `done`, `read`, `edit`.
+  `supervise`, or `cc`), and load `shell`, `tool_search`, `done`, `read`, `edit`.
 - Bridged `gemini` contexts (`rc.toml` `[sessions] placement = "client"` via
   `kj session attach`) persist `ContextPlacement::Client`, receive no `model`
   or `distill` slot, author zero native `System/Text` instruction blocks, bind

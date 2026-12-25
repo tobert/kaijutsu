@@ -53,7 +53,7 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
   restores. There is no context deletion command.
 - **Identity.** A character persists across contexts. Distinguish the fixed
   performer, requester (`created_by`), SSH principal, `forked_from` (provenance)
-  and senpai (accountability; none for a root console). Placement determines
+  and supervisor (accountability; none for a root console). Placement determines
   who drives inference. Never start a kernel turn for a client-driven context.
 - **Authority.** Bound tools and definitions loaded into a model request differ.
   Check effective permissions, not stored grants alone. Host-only

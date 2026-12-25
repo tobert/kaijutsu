@@ -14,7 +14,7 @@ The entire remote vocabulary is `pwd`, `cat .kaishd-sentinel` and `git rev-parse
 
 ```sh
 # Illustrative only. A person has already enrolled build/linux and exposed this worktree.
-kj context create kohai --name check-linux --execution build/linux --workspace project
+kj context create actor --name check-linux --execution build/linux --workspace project
 kj context info check-linux
 # inference: kernel   execution: build/linux   workspace: project   cwd: /work/project
 ```

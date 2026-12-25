@@ -8,22 +8,22 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 |---|---|
 | Identity and sheet | `PrincipalId`, kernel-owned name, creation/retirement timestamps, optional `handoff_ctx`, a `root` flag, `root_ctx`, `rc_dir` (directory under `/config/rc/`), `accepts_pings` (default `true`), `reads_cas` (default `true`; only a person changes it, see `docs/operating.md`, "Stored objects"), and root pointers `console_ctx` and `mcp_hub_ctx`. `kj character create [--root] [--rc <dir>]|list|show|set --root|--no-root|--rc <dir>|--console <ctx>|--no-console|--pings|--no-pings|--cas|--no-cas|retire`. |
 | Bootstrap | `kaijutsu-server bootstrap` runs `init`, creates missing shipped characters and starts with a human shell. Models belong to the separate chat characters. `kaijutsu-server init --as <name> --key <pubkey-file>` creates the first root character. |
-| Root context | Each live root character has one `root_ctx`: labeled with the character's name, played by it, with no parent and no senpai (root console). |
+| Root context | Each live root character has one `root_ctx`: labeled with the character's name, played by it, with no parent and no supervisor (root console). |
 | Person | A person is a root character. Contexts performed by a person run no model turns, draft as shell, and skip self-review checks. |
 | Legacy model console | Older installations may have a separate `console_ctx` performed by a non-root character. Fresh bootstrap leaves this pointer empty. |
 | Wire facts | `ContextHandleInfo` carries `performer`, `performedByPerson`, `isRootConsole`, `isConsole`, and `isMcpSession`, computed in kernel. |
 | Credentials | `auth.db` binds fingerprints to principals; `add-key --as <character>` binds to an existing character; a root character needs an explicit `--role` (`docs/operating.md`, "Host key administration"). |
 | Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj context create '<character>'`. |
 | Gate layers | `gate.toml` layers: `[global]`, `[rc.<dir>]`, `[root]`, and `[character.<name>]`. Narrowest decides. |
-| Senpai edge | Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console. |
+| Supervisor edge | Every context answers to one supervisor context (`contexts.senpai_ctx`), except a root console. |
 | Model | One model (`character_models`) plus `distill`, `image`, `audio`, `video`, `speech` slots (`character_slots`). Copied to `context_slots` at creation. |
-| Guardian | Optional `guardian_id` on `characters` and `contexts` (`kj character set --guardian`, `kj context set --guardian`), resolved live (`context → performer → senpai`). |
+| Guardian | Optional `guardian_id` on `characters` and `contexts` (`kj character set --guardian`, `kj context set --guardian`), resolved live (`context → performer → supervisor`). |
 | Approval | Asks snapshot performer and reviewer. Reviewer alone decides; performer cannot approve except self-confirmation. |
 | Standing rules | `kj ledger allow '<id>' --remember character [--family]` binds a rule to the performer. |
 | Retirement | `kj character retire '<name>'` concludes and archives live contexts performed by the character in one transaction. |
 | Handoff | Ordinary context referenced by `handoff_ctx`, created on first note. |
 | Rc | Runs `/config/rc/<rc_dir>/<verb>/`. Scripts read `KJ_CHARACTER` and `KJ_RC_DIR`. |
-| Rotation | `kj context rotate [<context>]` creates a successor with the predecessor's character, senpai, slots, env, and cwd. |
+| Rotation | `kj context rotate [<context>]` creates a successor with the predecessor's character, supervisor, slots, env, and cwd. |
 
 ## One human console
 
@@ -189,15 +189,15 @@ A character is one continuous lineage of interactions made of contexts, models, 
 - The sheet is pointers, not content. Prose, policy, and lists belong in contexts or directories the sheet points at.
 - The lineage is the point, not the row. A character outlives any single context; contexts are performances of it.
 
-## Senpai and kohai
+## Supervisor and actor
 
-Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console (`characters.root_ctx`).
+Every context answers to one supervisor context (`contexts.senpai_ctx`), except a root console (`characters.root_ctx`).
 
-- **Setting and moving the senpai edge**: Set at context creation or fork. Moved with `kj context set '<ctx>' --senpai '<target>'`. The kernel refuses cycles and archived targets.
-- **What the senpai edge governs**:
+- **Setting and moving the supervisor edge**: Set at context creation or fork. Moved with `kj context set '<ctx>' --supervisor '<target>'`. The kernel refuses cycles and archived targets.
+- **What the supervisor edge governs**:
   - **Review routing**: Asks climb `senpai_ctx` to the first live character reviewer.
-  - **Drift permissions**: `kj drift push .senpai` is allowed in `gate.toml`.
-  - **Authority**: The context's performer or any character along its senpai chain up to the lineage root may move, conclude, promote/demote, or archive the context.
+  - **Drift permissions**: `kj drift push .supervisor` is allowed in `gate.toml`.
+  - **Authority**: The context's performer or any character along its supervisor chain up to the lineage root may move, conclude, promote/demote, or archive the context.
 - **Model slots**: `model`, `distill`, `image`, `audio`, `video`, and `speech` live on the character (`character_models`, `character_slots`) and are copied into `context_slots` at context creation. There are no fallbacks and no mid-context recasts. Gate judging binds a guardian character (`guardian_id`) and resolves live.
 
 ### The bridge identity: a key per model character
@@ -210,16 +210,16 @@ kaijutsu-server add-key ~/.ssh/kaijutsu-lead.pub --as kaijutsu-lead
 ssh-add ~/.ssh/kaijutsu-lead
 ```
 
-### One senpai per initiative
+### One supervisor per initiative
 
 The daily lead agrees on priorities with the person. An initiative lead
-owns one outcome and coordinates its kohai. An initiative lead uses the
-senpai stance. Astra, the daily lead, has her own stance on the senpai
+owns one outcome and coordinates its actors. An initiative lead uses the
+supervisor stance. Astra, the daily lead, has her own stance on the supervisor
 environment and loadout.
 A peer request can fit the scope and still displace a commitment. Surface
 that conflict before accepting it.
 
-Keep working detail with the kohai. An initiative lead reports decisions
+Keep working detail with the actors. An initiative lead reports decisions
 needed, changes in risk and verified results with references to the work.
 At rotation, pass on open asks and operation receipts so the next lead
 can check outstanding work before repeating it.

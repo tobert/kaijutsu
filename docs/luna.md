@@ -82,7 +82,7 @@ of 0.90. Luna must choose allow and reach that probability to run the
 action. A top-ranked report, including a tie, opens an ask and attempts
 to stop an autonomous turn. Check the turn before assuming it stopped.
 Other uncertain choices open an ask in gatekeeper mode. The reviewer follows the
-[senpai chain](approval-identity.md#the-senpai-edge-and-routing).
+[supervisor chain](approval-identity.md#the-supervisor-edge-and-routing).
 
 ## Bind and verify
 
@@ -114,8 +114,8 @@ To reproduce the rest of the Zorak team, inspect each character first
 and apply only the bindings you want. The spelling in commands is `banto`.
 
 ```sh
-kj character set senpai --guardian luna-guardian
-kj character set kohai --guardian luna-guardian
+kj character set supervisor --guardian luna-guardian
+kj character set actor --guardian luna-guardian
 kj character set banto --guardian luna-guardian
 kj character show luna-guardian
 kj gate status

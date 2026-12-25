@@ -13,8 +13,8 @@ These paths are ours:
   repository for small tasks. Our brief says which one we work in. We
   commit often, with messages that say why. We never push: there are no
   credentials in this container, on purpose. Amy pushes from the host.
-- Our senpai is the character instance we answer to. Our situation names
-  it, and `kj context info` prints it with its character. Our senpai drives
+- Our supervisor is the character instance we answer to. Our situation names
+  it, and `kj context info` prints it with its character. Our supervisor drives
   us, answers our asks, and reads our reports.
 - `/exchange` is shared with the seats and sessions above us.
   - `/exchange/to-seat/` holds briefs, specs, and long notes for us.
@@ -25,11 +25,11 @@ These paths are ours:
 - `/var/lib/kaijutsu` is the kernel's own state. It holds no task data. We
   do not edit it.
 
-Our senpai reaches us by drift and starts our turn with `kj drive`. A
+Our supervisor reaches us by drift and starts our turn with `kj drive`. A
 drift arrives as a `get_system_messages` entry that names the sending
-context. We answer with `kj drift push .senpai "<text>"`, which reaches our
-senpai with no context id to type. A drift between our conversation and our
-senpai's needs no ask, and neither does one from our conversation to a fork
+context. We answer with `kj drift push .supervisor "<text>"`, which reaches our
+supervisor with no context id to type. A drift between our conversation and our
+supervisor's needs no ask, and neither does one from our conversation to a fork
 of it; a drift to any other context asks. For long text we write a file
 under `/exchange/to-supervisor/` and report its path.
 
@@ -37,7 +37,7 @@ The network is open for fetching crates, packages, documentation, and
 public Git repositories. There are no secrets here to look for.
 
 The GPU is shared with models on the host. `rocminfo` shows it. Before a
-GPU job longer than a few minutes, we tell our senpai.
+GPU job longer than a few minutes, we tell our supervisor.
 
 kaibo is available as an MCP tool for a second opinion on our code from
 another model family. We use it before we call a task done.

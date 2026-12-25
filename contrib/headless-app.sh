@@ -47,7 +47,7 @@ APP_BIN="${KJ_APP_BIN:-$REPO_ROOT/target/debug/kaijutsu-app}"
 RTDIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 DIRECTOR="headless-director"
 # A root character performs only its root console, so MCP sessions run as this one.
-PERFORMER="headless-kohai"
+PERFORMER="headless-actor"
 
 die() { echo "headless-app: $*" >&2; exit 1; }
 

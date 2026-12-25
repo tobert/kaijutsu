@@ -3,10 +3,10 @@
 # Usage: contrib/agent-dev/bootstrap.sh <project>
 #
 # The project repository is ~/src/<project>. The kernel gets:
-#   - Amy as root (her ~/.ssh/id_ed25519.pub), and senpai, the supervising Claude session (~/.ssh/kaijutsu-senpai);
+#   - Amy as root (her ~/.ssh/id_ed25519.pub), and supervisor, the supervising Claude session (~/.ssh/kaijutsu-supervisor);
 #   - DeepSeek (deepseek-flash, the default) and Anthropic backends, keys read from their files;
 #   - characters <project>-coder and banto; a banto context on claude-haiku-5-5 in the project, answering to
-#     Amy's root console until senpai's context exists, and a coder context in /workspace that answers to banto's;
+#     Amy's root console until the supervisor's context exists, and a coder context in /workspace that answers to banto's;
 #   - the agent-dev rc overlay, a gate.toml that lets coders run with no asks, and kaibo (crusoe cast) in mcp.toml.
 # It refuses to run over an existing kernel. Build the image first (build.sh), and start the unit after.
 set -euo pipefail
@@ -16,7 +16,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 base="$HOME/kj-dev/$project"
 repo="$HOME/src/$project"
 image="localhost/kaijutsu-agent-dev:latest"
-senpai_key="$HOME/.ssh/kaijutsu-senpai"
+supervisor_key="$HOME/.ssh/kaijutsu-supervisor"
 
 [[ -d "$repo/.git" ]] || { echo "no git repository at $repo" >&2; exit 1; }
 podman image exists "$image" || { echo "no image $image: run contrib/agent-dev/build.sh first" >&2; exit 1; }
@@ -27,9 +27,9 @@ fi
 
 mkdir -p "$base"/{kernel-data,workspace,cargo,cargo-target} "$base"/claude-workspace/exchange/{to-seat,to-supervisor,digest}
 
-# senpai's key: a key of its own, so the kernel can tell senpai from Amy.
-if [[ ! -f "$senpai_key" ]]; then
-  ssh-keygen -q -t ed25519 -N '' -C "kaijutsu-senpai@$(hostname)" -f "$senpai_key"
+# supervisor's key: a key of its own, so the kernel can tell supervisor from Amy.
+if [[ ! -f "$supervisor_key" ]]; then
+  ssh-keygen -q -t ed25519 -N '' -C "kaijutsu-supervisor@$(hostname)" -f "$supervisor_key"
 fi
 
 # The scratch repository for small tasks, with its own house rules.
@@ -69,7 +69,7 @@ run() {
     --volume "$HOME/src:$HOME/src:ro" \
     --volume "$repo:$repo" \
     --volume "$HOME/.ssh/id_ed25519.pub:/keys/amy.pub:ro" \
-    --volume "$senpai_key.pub:/keys/senpai.pub:ro" \
+    --volume "$supervisor_key.pub:/keys/supervisor.pub:ro" \
     --volume "$HOME/.deepseek-key:$HOME/.deepseek-key:ro" \
     --volume "$HOME/.anthropic-key.txt:$HOME/.anthropic-key.txt:ro" \
     --entrypoint /usr/local/bin/kaijutsu-server \
@@ -84,8 +84,8 @@ kj backend model set deepseek deepseek-flash --context-window 1000000 --max-toke
 kj backend set anthropic --kind anthropic --api-key-file "$HOME/.anthropic-key.txt"
 kj backend model set anthropic claude-haiku-5-5 --max-tokens 64000
 
-kj character create senpai --rc mcp
-run add-key /keys/senpai.pub --as senpai
+kj character create supervisor --rc mcp
+run add-key /keys/supervisor.pub --as supervisor
 kj character create banto --rc banto
 kj character create "$project-coder" --rc coder
 
@@ -108,7 +108,7 @@ cat >> "$kernel_cfg/gate.toml" <<'GATE'
 uncovered = "allow"
 allow = ["shell_write"]
 GATE
-# The supervisor's MCP session registers by creating its context under Amy's root; only Amy's and senpai's keys
+# The supervisor's MCP session registers by creating its context under Amy's root; only Amy's and supervisor's keys
 # are bound in this kernel. The default gate.toml already has a [root] allow list, so the key goes into it.
 sed -i '/^\[root\]$/,/^\]$/ s/^allow = \[$/allow = [\n  "kj context create",/' "$kernel_cfg/gate.toml"
 cat >> "$kernel_cfg/mcp.toml" <<MCP
@@ -122,7 +122,7 @@ env = { XDG_CONFIG_HOME = "$HOME/.config" }
 call_timeout_ms = 900000
 MCP
 
-# senpai drives the seats over MCP; an ask to Amy for each kj verb would stall the run. The default gate.toml
+# supervisor drives the seats over MCP; an ask to Amy for each kj verb would stall the run. The default gate.toml
 # already has a [rc.mcp] table, so the key goes into it.
 sed -i 's/^\[rc\.mcp\]$/[rc.mcp]\nuncovered = "allow"/' "$kernel_cfg/gate.toml"
 python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$kernel_cfg/gate.toml"
@@ -130,10 +130,10 @@ python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$kernel
 # The kernel passes only HOME, PATH and context exports to the programs a context runs, so set the locale at create.
 # Without it, /usr/bin/awk counts bytes, and a 120-column check flags a line of multi-byte characters.
 kj context create banto --name "$project-banto" --cwd "$repo" --env LANG=C.UTF-8
-# The coder is a character instance that answers to banto's instance (its senpai), so banto's character reviews its
-# asks, and a drift either way between their conversations, or a `kj drift push .senpai`, needs no ask. Banto starts the
+# The coder is a character instance that answers to banto's instance (its supervisor), so banto's character reviews its
+# asks, and a drift either way between their conversations, or a `kj drift push .supervisor`, needs no ask. Banto starts the
 # coder's turns with `kj drive`.
-kj context create "$project-coder" --senpai "$project-banto" --cwd /workspace --env LANG=C.UTF-8
+kj context create "$project-coder" --supervisor "$project-banto" --cwd /workspace --env LANG=C.UTF-8
 kj context list
 
 echo
@@ -141,5 +141,5 @@ echo "Ready. Install and start the unit:"
 echo "  cp $here/kaijutsu-dev@.container ~/.config/containers/systemd/"
 echo "  systemctl --user daemon-reload && systemctl --user start kaijutsu-dev@$project"
 echo
-echo "banto answers to Amy's root console. Once senpai's MCP session has made its context, Amy moves banto's instance under it:"
-echo "  kj context set $project-banto --senpai <senpai's context>"
+echo "banto answers to Amy's root console. Once supervisor's MCP session has made its context, Amy moves banto's instance under it:"
+echo "  kj context set $project-banto --supervisor <supervisor's context>"

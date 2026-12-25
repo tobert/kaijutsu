@@ -5,13 +5,13 @@ scripts store one instruction and allow and load only `builtin.turn:done`.
 The loader runs during creation; the reader needs no shell to read the
 instruction. Neither example ships a character or changes authority files.
 
-For a shipped example, see [senpai's create directory](../../../assets/defaults/rc/senpai/create/).
+For a shipped example, see [supervisor's create directory](../../../assets/defaults/rc/supervisor/create/).
 `06-coordination.kai` links to a shared Markdown loader. It reads the
 `06-coordination.md` beside the link, after `S05-env` and before `S10-binding`.
 Astra shares the environment and binding but does not select that guide.
 Changing the guide changes instructions on the next create, not permissions.
 
-When upgrading an existing senpai, inspect `kaijutsu-server rc reseed --diff`
+When upgrading an existing supervisor, inspect `kaijutsu-server rc reseed --diff`
 first. A normal reseed adds the guide but leaves an older stance in place.
 Review `S00-stance.md` separately so the coordination instructions appear
 once. Respect local edits and `.keep` files. Both the new and rollback

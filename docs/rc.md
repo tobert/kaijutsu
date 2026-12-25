@@ -55,10 +55,10 @@ character.
 
 - `person/`: root characters (persons). Grants operator and house capabilities
   without `drive`; runs no model turns.
-- `senpai/`, `kohai/`: the core characters — `senpai` coordinates and keeps
-  state, `kohai` executes bounded work. Both split loop stance
+- `supervisor/`, `actor/`: the core characters — `supervisor` coordinates and keeps
+  state, `actor` executes bounded work. Both split loop stance
   (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`).
-- `astra/` shares the senpai environment, loadout, and lifecycle scripts
+- `astra/` shares the supervisor environment, loadout, and lifecycle scripts
   under its own stance. To personalize it, edit the installed
   `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
   neither reseed mode replaces it. `S00-stance.kai` is what loads it: a
@@ -69,7 +69,7 @@ character.
 - `banto/`, `companion/`, `storyteller/`, `musician/`, `toolie/`, `assistant/`,
   `chomosuke/`, `council/`, `guardian/`: other shipped model characters.
   `banto` supervises long-running work and review queues (`S00-stance.md` +
-  `S05-env.md`). It holds senpai, drive and drift for coordination.
+  `S05-env.md`). It holds supervise, drive and drift for coordination.
   It retains a writable kaish shell for gated reports and handoffs.
   Its loadout omits host execution, file edit and write tools, binding
   administration, operator, configuration, transport, system and house.
@@ -111,7 +111,7 @@ Lifecycle events:
 | `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
 | `rotate` | Beat scheduler page-turn | Periodic context rotation. |
 | `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
-| `done` | After an autonomous turn ends | Tell the senpai how it ended and wake it (kohai `S10-notify.kai`). |
+| `done` | After an autonomous turn ends | Tell the supervisor how it ended and wake it (actor `S10-notify.kai`). |
 
 For a worked example of how `create`, `tick` and `rotate` can give two
 players different views of a shared track, see [What can I still change?](musician.md).
@@ -179,10 +179,10 @@ tool (`done`, `blocked`, `gave_up`, `refused`, with its feedback in
 provider refused the request; no feedback, so its words stay out of the
 context that hears of it), or `failed` when the turn stopped without one. A turn that never started because startup
 failed reports `failed`. A canceled turn and a turn a person prompted fire
-nothing. The context stays live, so a senpai that finds the work going well
-drives it again with `kj drive '<kohai>' --prompt '<brief>'`. The kohai seed pushes the
-report to `.senpai` and runs `kj drive .senpai --if-idle`: a senpai in a turn
-reads the drift after its next tool round, and an idle senpai takes a turn.
+nothing. The context stays live, so a supervisor that finds the work going well
+drives it again with `kj drive '<actor>' --prompt '<brief>'`. The actor seed pushes the
+report to `.supervisor` and runs `kj drive .supervisor --if-idle`: a supervisor in a turn
+reads the drift after its next tool round, and an idle supervisor takes a turn.
 
 ## System prompt assembly (`llm/system_prompt.rs`)
 
@@ -198,8 +198,8 @@ reuses it for subsequent requests in that turn.
    <situation>
      <context id="019abc..." label="lead" state="live"/>
      <model provider="deepseek" name="deepseek-chat"/>
-     <performer id="019def..." name="senpai"/>
-     <senpai id="019000..." context="amy" character="amy"/>
+     <performer id="019def..." name="supervisor"/>
+     <supervisor id="019000..." context="amy" character="amy"/>
    </situation>
    ```
 

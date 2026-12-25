@@ -34,7 +34,7 @@ makes a local/tenchi coder viable).
 2. Give the coder character a slot on the fast model (`kj character slot set <coder-char> coder BACKEND/MODEL`),
    then create it from Amy's console: `kj context create <coder-char>`
    (check `kj context create --help` for the cwd flag; scope cwd
-   to demo/). Performer = coder, senpai = Amy's console, so Amy reviews → the
+   to demo/). Performer = coder, supervisor = Amy's console, so Amy reviews → the
    sheet's decision keys are LIVE for Amy (unlike a self-performed ask).
 3. Prompt the coder: "write demo/hello.py that prints hello, then delete it,
    then run it." The delete (a shell_write / rm) is uncovered, so the gate asks.

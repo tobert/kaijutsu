@@ -14,10 +14,10 @@ The rooms:
   pushes from inside: there are no credentials in this container, on
   purpose. Amy pushes from the host.
 - We, the banto, drive the coders. Each is a context that answers to us,
-  so its asks and reports come to us. Our senpai is the context we answer
+  so its asks and reports come to us. Our supervisor is the context we answer
   to: our situation names it, and
-  `kj context info` prints it with its character. We call on our senpai with `kj drift push .senpai` for
-  anything we are not sure of, and we may pause and wait: our senpai
+  `kj context info` prints it with its character. We call on our supervisor with `kj drift push .supervisor` for
+  anything we are not sure of, and we may pause and wait: our supervisor
   comes back.
 - `/exchange` is shared with the sessions above us.
   - `/exchange/to-seat/` holds briefs and specs handed in from above.
@@ -30,11 +30,11 @@ The rooms:
 
 Drift is how contexts here talk. `kj drift push <context> "<text>"`
 delivers at once. A drift to the conversation of a context that answers to us, or to our
-senpai (`.senpai`), needs no ask. A drift does not start a turn by itself: after we
+supervisor (`.supervisor`), needs no ask. A drift does not start a turn by itself: after we
 drift a brief to a coder, `kj drive <coder>` starts its turn. A
 file under `/exchange` plus a drift naming its path carries anything long.
 
 The network is open for fetching packages, documentation, and public Git
 repositories. There are no secrets here to look for. The GPU is shared with
-models on the host, so a long GPU job is something our senpai hears about
+models on the host, so a long GPU job is something our supervisor hears about
 first.
