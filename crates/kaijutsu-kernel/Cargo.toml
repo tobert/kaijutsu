@@ -211,6 +211,10 @@ required-features = ["monty-experiment", "test-util"]
 test = false
 
 [features]
+# Isolated identity projection only. It neither grants authority nor redirects work.
+actor-projection = []
+# Disposable actor rehearsal. The identity-only feature stays read-only.
+actor-delivery = ["actor-projection"]
 monty-experiment = ["dep:monty", "dep:monty-types", "dep:monty-alloc"]
 test-mock = []
 # `KernelDb::temporary()` and other test-only constructors reachable outside

@@ -37,8 +37,8 @@ label="$(jq -n -r --argjson i "$info" '$i | .label // (.context_id[0:8]) // "thi
 character="$(jq -n -r --argjson i "$info" '$i | .performer_name // empty' || true)"
 cwd="$(jq -n -r --argjson i "$info" '$i | .cwd // empty' || true)"
 reviewer="$(jq -n -r --argjson i "$info" '$i | .reviewer_name // empty' || true)"
-senpai_label="$(jq -n -r --argjson i "$info" '$i | .senpai | if . == null then empty else (.label // (.context[0:8]) // "") end' || true)"
-senpai_character="$(jq -n -r --argjson i "$info" '$i | .senpai | if . == null then empty else (.character // "") end' || true)"
+supervisor_label="$(jq -n -r --argjson i "$info" '$i | .supervisor | if . == null then empty else (.label // (.context[0:8]) // "") end' || true)"
+supervisor_character="$(jq -n -r --argjson i "$info" '$i | .supervisor | if . == null then empty else (.character // "") end' || true)"
 
 out="<arrival>"
 if test -n "$character"; then
@@ -49,13 +49,13 @@ else
 context: '$label'"
 fi
 
-if test -n "$senpai_label"; then
-  line="senpai: '$senpai_label'"
-  if test -n "$senpai_character"; then
-    line="$line ($senpai_character)"
+if test -n "$supervisor_label"; then
+  line="supervisor: '$supervisor_label'"
+  if test -n "$supervisor_character"; then
+    line="$line ($supervisor_character)"
   fi
 else
-  line="senpai: none (root context)"
+  line="supervisor: none (root context)"
 fi
 if test -n "$reviewer"; then
   line="$line; reviewer: $reviewer"
@@ -79,8 +79,8 @@ else
 cwd: none (no working directory; shell starts where the kernel runs)"
 fi
 
-# Only contexts with coordination/admin roles (not kohai) need ask & worker counts.
-if test "${KJ_RC_DIR:-}" != "kohai"; then
+# Only contexts with coordination/admin roles (not actor) need ask & worker counts.
+if test "${KJ_RC_DIR:-}" != "actor"; then
   asks="unknown"
   set +e
   raw_asks="$(kj ledger list --json)"
@@ -98,7 +98,7 @@ if test "${KJ_RC_DIR:-}" != "kohai"; then
 
   workers="unknown"
   set +e
-  raw_workers="$(kj context list --senpai . --json)"
+  raw_workers="$(kj context list --supervisor . --json)"
   rc=$?
   set -e
   if test "$rc" -eq 0; then
@@ -107,7 +107,7 @@ if test "${KJ_RC_DIR:-}" != "kohai"; then
   case "$workers" in
     0) workers_text="no workers" ;;
     1) workers_text="1 worker" ;;
-    unknown|"") workers_text="workers unknown (run `kj context list --senpai .`)" ;;
+    unknown|"") workers_text="workers unknown (run `kj context list --supervisor .`)" ;;
     *) workers_text="$workers workers" ;;
   esac
   out="$out

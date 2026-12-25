@@ -14,46 +14,46 @@ pub struct CharacterIdentity {
     pub name: String,
 }
 
-/// The senpai of a context.
+/// The supervisor of a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SenpaiFact {
-    /// The senpai context's short id.
+pub struct SupervisorFact {
+    /// The supervisor context's short id.
     pub id: String,
-    /// The senpai context's label; `None` when it has none.
+    /// The supervisor context's label; `None` when it has none.
     pub context: Option<String>,
-    /// The character the senpai context runs.
+    /// The character the supervisor context runs.
     pub character: String,
 }
 
-/// The senpai fact for `context_id`, read from its row. A context with no
-/// performer or no senpai (a root console) has no senpai fact. A missing row
+/// The supervisor fact for `context_id`, read from its row. A context with no
+/// performer or no supervisor (a root console) has no supervisor fact. A missing row
 /// is an error, never an absent fact.
-pub(crate) fn senpai_fact(
+pub(crate) fn supervisor_fact(
     db: &crate::kernel_db::KernelDb,
     context_id: ContextId,
-) -> Result<Option<SenpaiFact>, String> {
+) -> Result<Option<SupervisorFact>, String> {
     let Some(row) = db.context_character(context_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    let senpai = match row.senpai_ctx {
-        Some(senpai) => {
-            let context = db.get_context(senpai).map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("senpai context {} has no row", senpai.short()))?;
-            // A senpai with no performer is answered for by the performer above it.
+    let supervisor = match row.senpai_ctx {
+        Some(supervisor) => {
+            let context = db.get_context(supervisor).map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("supervisor context {} has no row", supervisor.short()))?;
+            // A supervisor with no performer is answered for by the performer above it.
             let holder = match context.performer {
                 Some(performer) => performer,
-                None => db.senpai_holder(senpai).map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("senpai {} has no performer on its senpai chain", senpai.short()))?.1,
+                None => db.senpai_holder(supervisor).map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("supervisor {} has no performer on its supervisor chain", supervisor.short()))?.1,
             };
-            Some(SenpaiFact {
-                id: senpai.short(),
+            Some(SupervisorFact {
+                id: supervisor.short(),
                 context: context.label,
                 character: db.name_for(holder),
             })
         }
         None => None,
     };
-    Ok(senpai)
+    Ok(supervisor)
 }
 
 /// Read the instruction sections currently stored in a context.
@@ -81,7 +81,7 @@ pub struct SituationalContext {
     pub performer: Option<CharacterIdentity>,
     /// The context this one answers to. Who reviews the performer's asks
     /// follows from it (`kj context info` prints the climb).
-    pub senpai: Option<SenpaiFact>,
+    pub supervisor: Option<SupervisorFact>,
 }
 
 impl SituationalContext {
@@ -93,7 +93,7 @@ impl SituationalContext {
             && self.provider.is_none()
             && self.model.is_none()
             && self.performer.is_none()
-            && self.senpai.is_none()
+            && self.supervisor.is_none()
     }
 }
 
@@ -160,12 +160,12 @@ pub fn build_system_prompt(situational: &SituationalContext, rc_sections: &[Stri
         ));
     }
 
-    if let Some(senpai) = &situational.senpai {
-        out.push_str(&format!("  <senpai id=\"{}\"", xml_escape(&senpai.id)));
-        if let Some(context) = &senpai.context {
+    if let Some(supervisor) = &situational.supervisor {
+        out.push_str(&format!("  <supervisor id=\"{}\"", xml_escape(&supervisor.id)));
+        if let Some(context) = &supervisor.context {
             out.push_str(&format!(" context=\"{}\"", xml_escape(context)));
         }
-        out.push_str(&format!(" character=\"{}\"/>\n", xml_escape(&senpai.character)));
+        out.push_str(&format!(" character=\"{}\"/>\n", xml_escape(&supervisor.character)));
     }
 
     out.push_str("</situation>\n");
@@ -268,7 +268,7 @@ mod tests {
             provider: Some("anthropic".to_string()),
             model: Some("claude-haiku-4-5".to_string()),
             performer: None,
-            senpai: None,
+            supervisor: None,
         };
         let out = build_system_prompt(&situational, &[]);
         assert!(out.contains("<situation>"));
@@ -280,14 +280,14 @@ mod tests {
     }
 
     #[test]
-    fn performer_and_senpai_are_distinct_runtime_facts() {
+    fn performer_and_supervisor_are_distinct_runtime_facts() {
         let performer = CharacterIdentity { principal_id: PrincipalId::new(), name: "coder <one>".into() };
-        let senpai = SenpaiFact { id: "ab12".into(), context: Some("lead \"seat\"".into()), character: "lead & two".into() };
+        let supervisor = SupervisorFact { id: "ab12".into(), context: Some("lead \"seat\"".into()), character: "lead & two".into() };
         let prompt = build_system_prompt(
             &SituationalContext {
                 model: Some("test-model".into()),
                 performer: Some(performer.clone()),
-                senpai: Some(senpai),
+                supervisor: Some(supervisor),
                 ..Default::default()
             },
             &[],
@@ -295,17 +295,17 @@ mod tests {
         assert!(prompt.contains(&format!("<performer id=\"{}\" name=\"coder &lt;one&gt;\"/>", performer.principal_id)));
         assert!(!prompt.contains("<character "), "performer is named once: {prompt}");
         assert!(
-            prompt.contains("<senpai id=\"ab12\" context=\"lead &quot;seat&quot;\" character=\"lead &amp; two\"/>"),
+            prompt.contains("<supervisor id=\"ab12\" context=\"lead &quot;seat&quot;\" character=\"lead &amp; two\"/>"),
             "{prompt}"
         );
         let unlabeled = build_system_prompt(
             &SituationalContext {
-                senpai: Some(SenpaiFact { id: "cd34".into(), context: None, character: "lead".into() }),
+                supervisor: Some(SupervisorFact { id: "cd34".into(), context: None, character: "lead".into() }),
                 ..Default::default()
             },
             &[],
         );
-        assert!(unlabeled.contains("<senpai id=\"cd34\" character=\"lead\"/>"), "{unlabeled}");
+        assert!(unlabeled.contains("<supervisor id=\"cd34\" character=\"lead\"/>"), "{unlabeled}");
         let top = build_system_prompt(
             &SituationalContext {
                 performer: Some(CharacterIdentity { principal_id: PrincipalId::new(), name: "amy".into() }),
@@ -313,7 +313,7 @@ mod tests {
             },
             &[],
         );
-        assert!(top.contains("name=\"amy\"/>") && !top.contains("<senpai"), "{top}");
+        assert!(top.contains("name=\"amy\"/>") && !top.contains("<supervisor"), "{top}");
     }
 
     #[test]

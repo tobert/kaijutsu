@@ -42,7 +42,7 @@ pub async fn submit(
     let depth = crate::mcp::broker::current_hook_depth();
     let read_only = matches!(policy, ShellPolicy::ReadOnly);
     kernel.spawn_context_task(identity.context, move |admission, stop| crate::mcp::broker::inherit_hook_depth(depth, async move {
-        match prepare(&owner, admission, identity, policy, source, user_initiated, &stop).await {
+        match prepare(&owner, &admission, identity, policy, source, user_initiated, &stop).await {
             Err(error) => {
                 if let Err(Err(error)) = reply.send(Err(error)) {
                     tracing::error!("interactive admission failed after its caller departed: {error}");
@@ -82,7 +82,7 @@ type PreparedExecution = (
 );
 
 async fn prepare(
-    kernel: &Arc<Kernel>, admission: super::admission::ContextAdmission,
+    kernel: &Arc<Kernel>, admission: &super::admission::ContextAdmission,
     identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
     stop: &CancellationToken,
 ) -> Result<(ShellSubmission, Option<PreparedExecution>), String> {
@@ -309,7 +309,8 @@ mod tests {
                     "CREATE TRIGGER reject_session_link BEFORE UPDATE OF command_block_id ON approvals BEGIN SELECT RAISE(FAIL, 'injected session link fault'); END;"
                 ).unwrap();
             }
-            let result = prepare(kernel, kernel.admit_context(identity.context).unwrap(), identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, &CancellationToken::new()).await;
+            let admission = kernel.admit_context(identity.context).unwrap();
+            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, &CancellationToken::new()).await;
             let db = kernel.kernel_db().clone();
             let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
             let restored = crate::block_store::BlockStore::with_db(db, workspace, PrincipalId::system());
@@ -360,7 +361,8 @@ mod tests {
                 match_context: Some(context), match_principal: None, priority: 0, kaish_script_id: None,
                 action: HookAction::Ask(crate::mcp::AskSpec { description: Some("ask every shell".into()) }),
             });
-            let (_, execution) = prepare(kernel, kernel.admit_context(context).unwrap(), identity, policy,
+            let admission = kernel.admit_context(context).unwrap();
+            let (_, execution) = prepare(kernel, &admission, identity, policy,
                 ShellSource::Code("echo probe > /probe".into()), true, &CancellationToken::new()).await.unwrap();
             assert!(execution.is_none(), "{tool}: the ask holds the command");
             let row = approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap()

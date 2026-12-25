@@ -60,6 +60,23 @@ impl KjDispatcher {
         desc: &str,
         caller: &KjCaller,
     ) -> KjResult {
+        #[cfg(feature = "actor-delivery")]
+        if slug.starts_with("@actor/") {
+            if for_character.is_some() || policy_str != "open" {
+                return KjResult::Err("kj board create: actor boards accept only their owner's writes; omit --for and --policy".into());
+            }
+            let db = self.kernel_db().lock();
+            let (owner, name) = match self.actor_board_ref(slug, caller, &db, true) {
+                Ok(pair) => pair,
+                Err(e) => return KjResult::Err(format!("kj board create: {e}")),
+            };
+            let board = match db.create_actor_board(&caller.inv, name, desc, false) {
+                Ok(board) => board,
+                Err(e) => return KjResult::Err(format!("kj board create: {e}")),
+            };
+            let handle = format!("@actor/{}/{name}", owner.to_hex());
+            return KjResult::ok_with_data(format!("created board '{handle}' [owner only]"), actor_board_json(&handle, &board, owner));
+        }
         if let Err(e) = validate_board_slug(slug) {
             return KjResult::Err(format!("kj board create: {e}"));
         }
@@ -172,6 +189,10 @@ impl KjDispatcher {
                 .map_err(|e| refuse(format!("kj board set: {e}")))?;
             self.authorize_board(BoardVerb::Set, &board, None, None, None, caller, db)
                 .map_err(&mut refuse)?;
+            #[cfg(feature = "actor-delivery")]
+            if policy.is_some() && db.actor_board_owner(board.board_id)?.is_some() {
+                return Err(refuse("kj board set: actor boards accept only their owner's writes; omit --policy".into()));
+            }
             db.update_board(board.board_id, policy, desc)?;
             Ok(board)
         });
@@ -185,11 +206,14 @@ impl KjDispatcher {
             .flatten()
             .unwrap_or(board);
         let label = format_board_label(&db, updated.board_id);
+        let policy = updated.write_policy.as_str();
+        #[cfg(feature = "actor-delivery")]
+        let policy = if label.starts_with("@actor/") { "owner-only" } else { policy };
         KjResult::ok_with_data(
-            format!("updated board '{label}' [{}]", updated.write_policy),
+            format!("updated board '{label}' [{policy}]"),
             serde_json::json!({
                 "board_id": updated.board_id.to_hex(),
-                "write_policy": updated.write_policy.as_str(),
+                "write_policy": policy,
                 "description": updated.description,
             }),
         )
@@ -394,8 +418,8 @@ impl KjDispatcher {
 
         let now = now_millis() as i64;
         let should_rate_limit = match decision {
-            WriteDecision::PublishDirect => board.write_policy == BoardWritePolicy::Open,
             WriteDecision::HoldForReview { .. } => !is_root,
+            _ => board.write_policy == BoardWritePolicy::Open,
         };
         if should_rate_limit
             && let Err(e) = self
@@ -406,7 +430,15 @@ impl KjDispatcher {
         }
 
         let doc_id = ContextId::new();
+        let topic_row = BoardTopicRow {
+            document_id: doc_id, board_id: board.board_id, slug: slug.clone(), title: title.to_string(),
+            status: TopicStatus::Open, locked: false, tags, promoted_from,
+            created_by: caller.inv.actor_id, created_at: now, last_post_at: now,
+            post_count: if matches!(decision, WriteDecision::HoldForReview { .. }) { 0 } else { 1 },
+        };
         let block_id = match decision {
+            #[cfg(feature = "actor-delivery")]
+            WriteDecision::PublishActor => self.block_store().create_actor_topic(&topic_row, &caller.inv, text),
             WriteDecision::PublishDirect => self.block_store().create_document_with_block(
                 doc_id,
                 caller.inv.actor_id,
@@ -436,24 +468,7 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
         };
 
-        let topic_row = BoardTopicRow {
-            document_id: doc_id,
-            board_id: board.board_id,
-            slug: slug.clone(),
-            title: title.to_string(),
-            status: TopicStatus::Open,
-            locked: false,
-            tags,
-            promoted_from,
-            created_by: caller.inv.actor_id,
-            created_at: now,
-            last_post_at: now,
-            post_count: match decision {
-                WriteDecision::PublishDirect => 1,
-                WriteDecision::HoldForReview { .. } => 0,
-            },
-        };
-        if let Err(e) = self.insert_topic_or_discard_document(&topic_row) {
+        if !decision.records_topic() && let Err(e) = self.insert_topic_or_discard_document(&topic_row) {
             return KjResult::Err(format!("kj board {verb}: {e}"));
         }
 
@@ -631,8 +646,8 @@ impl KjDispatcher {
 
         let now = now_millis() as i64;
         let should_rate_limit = match decision {
-            WriteDecision::PublishDirect => board.write_policy == BoardWritePolicy::Open,
             WriteDecision::HoldForReview { .. } => !is_root,
+            _ => board.write_policy == BoardWritePolicy::Open,
         };
         if should_rate_limit
             && let Err(e) = self
@@ -643,6 +658,8 @@ impl KjDispatcher {
         }
 
         let block_id = match decision {
+            #[cfg(feature = "actor-delivery")]
+            WriteDecision::PublishActor => self.block_store().reply_to_actor_topic(&topic, &caller.inv, parent_id.as_ref(), text),
             WriteDecision::PublishDirect => self.block_store().insert_block_as(
                 topic.document_id,
                 parent_id.as_ref(),
@@ -896,7 +913,7 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<(), String> {
         self.block_store()
-            .replace_text_if_unchanged_as(topic.document_id, &target.id, &target.content, text, Some(caller.inv.actor_id))
+            .replace_text_checked(topic.document_id, &target.id, &target.content, text, None, Some(&caller.inv))
             .map_err(|e| e.to_string())
     }
 
@@ -1033,7 +1050,7 @@ impl KjDispatcher {
                     }
                     Some(b)
                 }
-                Ok(ReadBoard::UncreatedContextBoard) => None,
+                Ok(ReadBoard::Uncreated) => None,
                 Err(e) => return KjResult::Err(format!("kj board post: {e}")),
             };
             board

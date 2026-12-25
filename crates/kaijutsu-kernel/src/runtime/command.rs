@@ -52,6 +52,8 @@ pub enum CommandContextSwitch<'a> {
 /// Tool commands retain their original invocation and broker policy. Direct
 /// interactive commands use the normalized shell_write invocation instead.
 pub struct CommandHooks<'a> {
+    #[cfg(feature = "actor-delivery")]
+    pub tracked_check: bool,
     pub broker: &'a crate::mcp::Broker,
     pub params: &'a crate::mcp::KernelCallParams,
     pub max_result_bytes: usize,
@@ -630,6 +632,19 @@ async fn finish_result_hooks(
     } {
         // Cancellation already settled execution. Do not invent a hook refusal
         // or start result hooks after their owner has stopped.
+        return true;
+    }
+    #[cfg(feature = "actor-delivery")]
+    if let Some(hook) = &invocation && hook.tracked_check {
+        // This check was admitted with no result hooks. Never start a newly
+        // installed hook on a possibly archived lease or expose unchecked
+        // output. Take the settlement decision under the table read lock.
+        let hooks = hook.broker.hooks().read().await;
+        if !hooks.post_call.entries.is_empty() || !hooks.on_error.entries.is_empty() {
+            *outcome = CommandOutcome::new(CommandExecution::Fault(
+                "Check output withheld: result policy changed during execution. The check was not repeated.".into(),
+            ), outcome.elapsed_ms);
+        }
         return true;
     }
     // Active hook execution owns cleanup. Signal it through the shared token

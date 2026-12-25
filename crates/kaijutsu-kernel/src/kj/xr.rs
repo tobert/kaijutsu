@@ -67,7 +67,7 @@ impl ReactToneArg {
 pub(crate) enum XrSubcmd {
     /// Show a short thought-bubble whisper above a buddy.
     Whisper {
-        /// Buddy/character label (e.g. astra, banto, senpai).
+        /// Buddy/character label (e.g. astra, banto, supervisor).
         #[arg(long)]
         target: String,
         /// Short whisper text (kept concise; no prose walls).

@@ -401,7 +401,15 @@ impl KjDispatcher {
     /// `--migrate` (copy conversation without old system prompt) and `--compact`
     /// (summary + last `--keep` turns). Handoff logs have no performer and swap
     /// `characters.handoff_ctx` without a loadout check.
-    pub(super) async fn context_rotate(&self, ctx_ref: Option<&str>, migrate: Option<&[String]>, compact: Option<usize>, handoff: Option<&str>, caller: &KjCaller) -> KjResult {
+    pub(super) async fn context_rotate(
+        &self,
+        ctx_ref: Option<&str>,
+        migrate: Option<&[String]>,
+        compact: Option<usize>,
+        handoff: Option<&str>,
+        continue_work: bool,
+        caller: &KjCaller,
+    ) -> KjResult {
         let (predecessor, character, handoff_owner) = {
             let db = self.kernel_db().lock();
             // Control verb: it reads no content, and an assist context refuses it
@@ -491,8 +499,8 @@ impl KjDispatcher {
                 match predecessor.senpai_ctx {
                     Some(senpai) => CharacterPlacement::Senpai(senpai),
                     None => return KjResult::Err(format!(
-                        "kj context rotate: {name} has no senpai for its successor to answer to; \
-                         `kj context set '<ctx>' --senpai '<ctx>'` gives it one"
+                        "kj context rotate: {name} has no supervisor for its successor to answer to; \
+                         `kj context set '<ctx>' --supervisor '<ctx>'` gives it one"
                     )),
                 }
             }
@@ -502,6 +510,11 @@ impl KjDispatcher {
             )),
         };
         let is_handoff_log = matches!(placement, CharacterPlacement::Senpai(_));
+        if continue_work {
+            if let Err(refusal) = self.validate_rotate_continue(&predecessor, &name, is_handoff_log, caller) {
+                return refusal;
+            }
+        }
         // Claim the context after the authority above and before anything
         // moves. The check and the claim are one atomic act, so a second
         // rotation is refused with no successor created and nothing detached,
@@ -740,7 +753,7 @@ impl KjDispatcher {
         // them inline otherwise — the same reason `run_archive_lifecycle` boxes
         // its lifecycle. A test thread's stack is small.
         Box::pin(self.rotate_after_successor(
-            &predecessor, &name, is_handoff_log, caller, reservation, attempt,
+            &predecessor, &name, is_handoff_log, continue_work, caller, reservation, attempt,
         ))
         .await
     }
@@ -767,6 +780,7 @@ impl KjDispatcher {
         predecessor: &ContextRow,
         name: &str,
         is_handoff_log: bool,
+        continue_work: bool,
         caller: &KjCaller,
         reservation: crate::runtime::turn_state::RotationReservation,
         attempt: RotationAttempt<'_>,
@@ -774,11 +788,11 @@ impl KjDispatcher {
         use crate::runtime::turn_state::SignoffAsk;
         let successor_id = attempt.successor;
         let _reservation = match self.ask_running_turn_to_sign_off(
-            predecessor, successor_id, name, caller, reservation,
+            predecessor, successor_id, name, continue_work, caller, reservation,
         ) {
             SignoffAsk::Taken => {
                 attempt.deferred();
-                return self.rotation_under_way_result(predecessor, successor_id, name, is_handoff_log);
+                return self.rotation_under_way_result(predecessor, successor_id, name, is_handoff_log, continue_work);
             }
             SignoffAsk::Finishing(_reservation) => {
                 let fate = attempt.abandon();
@@ -836,11 +850,147 @@ impl KjDispatcher {
             msg.push('\n');
             msg.push_str(line);
         }
+        let mut continued = false;
+        let mut turn_id: Option<String> = None;
+        let mut continue_error: Option<String> = None;
+        if continue_work {
+            match self.continue_rotated_successor(successor_id, caller) {
+                Ok(id) => {
+                    continued = true;
+                    msg.push_str(&format!("\nSuccessor turn started: {id}."));
+                    turn_id = Some(id);
+                }
+                Err(err) => {
+                    msg.push_str(&format!("\nSuccessor turn did not start: {err}."));
+                    continue_error = Some(err);
+                }
+            }
+        }
         KjResult::ok_with_data(msg, serde_json::json!({
             "context_id": successor_id.to_hex(),
             "rotated_from": predecessor.context_id.to_hex(),
             "no_model": no_model,
+            "continued": continued,
+            "turn_id": turn_id,
+            "continue_error": continue_error,
         }))
+    }
+
+    /// Check `--continue` preconditions before creating a successor or
+    /// detaching the predecessor so refusals leave no side effects.
+    fn validate_rotate_continue(
+        &self,
+        predecessor: &ContextRow,
+        name: &str,
+        is_handoff_log: bool,
+        caller: &KjCaller,
+    ) -> Result<(), KjResult> {
+        if is_handoff_log {
+            return Err(KjResult::Err(
+                "kj context rotate: --continue cannot drive a handoff log".to_string(),
+            ));
+        }
+        self.require_cap(caller, crate::mcp::Capability::Drive, "context rotate --continue")?;
+        self.require_drive_scope(caller, predecessor.context_id, "context rotate")?;
+        let facts = self
+            .kernel_db()
+            .lock()
+            .context_facts(predecessor.context_id)
+            .map_err(|e| KjResult::Err(format!("kj context rotate: {e}")))?;
+        if facts.is_root_console || facts.is_console {
+            return Err(KjResult::Err(format!(
+                "kj context rotate: '{name}' is a console and cannot be driven with --continue"
+            )));
+        }
+        if let Err(refusal) = crate::runtime::turn_identity::refuse_a_persons_context(
+            &self.kernel_db().lock(),
+            predecessor.context_id,
+        ) {
+            return Err(KjResult::Err(format!("kj context rotate: {refusal}")));
+        }
+        if let Err(why) = self.kernel().refusal_hold(predecessor.context_id) {
+            return Err(KjResult::Err(format!("kj context rotate: {why}")));
+        }
+        if let Err(why) = self.kernel().client_placement_hold(predecessor.context_id) {
+            return Err(KjResult::Err(format!("kj context rotate: {why}")));
+        }
+        Ok(())
+    }
+
+    /// Start one autonomous turn on a freshly committed rotation successor.
+    /// Mirrors `kj drive --if-idle --prompt ...` safety checks so a console,
+    /// person's context, client-placed context, or held context is never driven.
+    fn continue_rotated_successor(
+        &self,
+        successor: ContextId,
+        caller: &KjCaller,
+    ) -> Result<String, String> {
+        {
+            let db = self.kernel_db().lock();
+            let facts = db.context_facts(successor).map_err(|e| e.to_string())?;
+            if facts.is_root_console || facts.is_console {
+                return Err("successor is a console and cannot be driven".to_string());
+            }
+            crate::runtime::turn_identity::refuse_a_persons_context(&db, successor)?;
+        }
+        self.kernel().refusal_hold(successor)?;
+        self.kernel().client_placement_hold(successor)?;
+        if self.kernel().turn_in_flight(successor) {
+            return Err("successor already has a turn in flight".to_string());
+        }
+        let slot = self
+            .kernel()
+            .reserve_runtime_slot()
+            .map_err(|e| format!("turn was not admitted: {e}"))?;
+        let admission = {
+            let db = self.kernel_db().lock();
+            let row = db
+                .get_context(successor)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("successor {} not found", successor.short()))?;
+            if row.archived_at.is_some() || row.context_state != ContextState::Live {
+                return Err("successor is not live".to_string());
+            }
+            crate::runtime::admission::ContextAdmission::acquire(&db, successor)
+                .map_err(|e| format!("turn was not admitted: {e}"))?
+        };
+        let tail = self
+            .block_store()
+            .last_block_id(successor)
+            .ok_or_else(|| "successor has no blocks to anchor a turn after".to_string())?;
+        let prompt = "Continue from the rotation handoff.";
+        let after = self
+            .block_store()
+            .insert_block_marked(
+                successor,
+                None,
+                Some(&tail),
+                kaijutsu_types::Role::User,
+                kaijutsu_types::BlockKind::Text,
+                prompt.to_string(),
+                kaijutsu_types::Status::Done,
+                kaijutsu_types::ContentType::Plain,
+                Some(caller.inv.actor_id),
+                caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
+            )
+            .map_err(|e| format!("failed to write continuation seed block: {e}"))?;
+        let request = crate::runtime::turn_request::TurnRequest {
+            score: None,
+            context_id: successor,
+            after_block_id: after,
+            content: prompt.to_string(),
+            principal_id: caller.inv.actor_id,
+            continuation_epoch: None,
+        };
+        match self.kernel().request_turn_if_idle_admitted(request, slot, admission) {
+            Ok(crate::runtime::turn_request::TurnAdmission::Accepted { turn_id, .. }) => {
+                Ok(turn_id.to_string())
+            }
+            Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => {
+                Err("successor already has a turn in flight".to_string())
+            }
+            Err(e) => Err(format!("turn was not admitted: {e}")),
+        }
     }
 
     /// Give up a rotation that stopped before its commit. The successor is
@@ -992,6 +1142,7 @@ impl KjDispatcher {
         predecessor: &crate::ContextRow,
         successor: ContextId,
         name: &str,
+        continue_successor: bool,
         caller: &KjCaller,
         reservation: crate::runtime::turn_state::RotationReservation,
     ) -> crate::runtime::turn_state::SignoffAsk {
@@ -1009,6 +1160,7 @@ impl KjDispatcher {
                 actor: caller.inv.actor_id,
                 reviewer: caller.inv.reviewer_id,
                 session: caller.inv.session_id,
+                continue_successor,
             },
         )
     }
@@ -1022,6 +1174,7 @@ impl KjDispatcher {
         successor: ContextId,
         name: &str,
         is_handoff_log: bool,
+        continue_successor: bool,
     ) -> KjResult {
         let no_model = self.successor_no_model_notice(is_handoff_log, successor);
         let mut msg = format!(
@@ -1031,6 +1184,9 @@ impl KjDispatcher {
             successor.to_hex(),
             predecessor.context_id.to_hex()
         );
+        if continue_successor {
+            msg.push_str("\nOnce it takes over, the successor starts its first turn automatically.");
+        }
         if let Some(line) = &no_model {
             msg.push('\n');
             msg.push_str(line);
@@ -1039,6 +1195,7 @@ impl KjDispatcher {
             "context_id": successor.to_hex(),
             "rotated_from": predecessor.context_id.to_hex(),
             "pending": true,
+            "continue": continue_successor,
             "no_model": no_model,
         }))
     }
@@ -1104,13 +1261,13 @@ impl KjDispatcher {
     ) -> Result<String, String> {
         use crate::runtime::turn_state::PendingRotation;
         let PendingRotation {
-            predecessor, successor, name, principal, actor, reviewer, session,
+            predecessor, successor, name, principal, actor, reviewer, session, continue_successor,
         } = rotation;
         let caller = KjCaller::new(
             crate::invocation::Invocation::new(principal, Some(predecessor), session)
                 .with_actor(actor, reviewer),
         );
-        let settled = self.settle_rotation_steps(&caller, predecessor, successor, &name).await;
+        let settled = self.settle_rotation_steps(&caller, predecessor, successor, &name, continue_successor).await;
         match settled {
             Ok(message) => {
                 self.record_rotation_notice(predecessor, &message);
@@ -1131,6 +1288,7 @@ impl KjDispatcher {
         predecessor: ContextId,
         successor: ContextId,
         name: &str,
+        continue_successor: bool,
     ) -> Result<String, String> {
         // The predecessor left its tracks when the rotation began.
         let mut attempt = RotationAttempt::new(self, predecessor, successor);
@@ -1196,6 +1354,12 @@ impl KjDispatcher {
                         "\nThe live label index did not take the new label ({error}); a kernel restart will converge."
                     ));
                 }
+                if continue_successor {
+                    match self.continue_rotated_successor(successor, caller) {
+                        Ok(turn_id) => message.push_str(&format!("\nSuccessor turn started: {turn_id}.")),
+                        Err(err) => message.push_str(&format!("\nSuccessor turn did not start: {err}.")),
+                    }
+                }
                 Ok(message)
             }
             Err(e) => {
@@ -1225,7 +1389,7 @@ impl KjDispatcher {
     /// successor's rows were written, so no document is left that no
     /// context owns. Returns text for the caller's message, ending in "; ",
     /// when there was a copy.
-    fn discard_unowned_document(&self, successor: ContextId) -> String {
+    pub(super) fn discard_unowned_document(&self, successor: ContextId) -> String {
         if !self.block_store().contains(successor) {
             return String::new();
         }

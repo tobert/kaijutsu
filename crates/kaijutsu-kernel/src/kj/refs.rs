@@ -1,6 +1,6 @@
 //! Context reference parsing for kj commands.
 //!
-//! Supports `.` (current), `.parent` / `.senpai` chains, labels, and hex prefixes.
+//! Supports `.` (current), `.parent` / `.supervisor` chains, labels, and hex prefixes.
 
 use kaijutsu_types::ContextId;
 
@@ -14,7 +14,7 @@ use super::KjCaller;
 pub enum ContextRef {
     /// `.` — the caller's current context.
     Current,
-    /// `.parent`, `.senpai`, `.parent.senpai`, etc. — one step per segment,
+    /// `.parent`, `.supervisor`, `.parent.supervisor`, etc. — one step per segment,
     /// in any order, from the current context.
     Chain(Vec<RefStep>),
     /// A label or hex prefix — resolved via KernelDb.
@@ -26,15 +26,15 @@ pub enum ContextRef {
 pub enum RefStep {
     /// `.parent` — the context this one was forked from (`forked_from`).
     Parent,
-    /// `.senpai` — the context this one answers to (`senpai_ctx`).
-    Senpai,
+    /// `.supervisor` — the context this one answers to (`senpai_ctx`).
+    Supervisor,
 }
 
 impl RefStep {
     fn word(self) -> &'static str {
         match self {
             Self::Parent => "parent",
-            Self::Senpai => "senpai",
+            Self::Supervisor => "supervisor",
         }
     }
 }
@@ -45,13 +45,13 @@ pub fn parse_context_ref(s: &str) -> ContextRef {
         return ContextRef::Current;
     }
 
-    // Exactly a chain of `.parent` and `.senpai` segments; anything else is a query.
+    // Exactly a chain of `.parent` and `.supervisor` segments; anything else is a query.
     if let Some(rest) = s.strip_prefix('.') {
         let steps: Option<Vec<RefStep>> = rest
             .split('.')
             .map(|segment| match segment {
                 "parent" => Some(RefStep::Parent),
-                "senpai" => Some(RefStep::Senpai),
+                "supervisor" => Some(RefStep::Supervisor),
                 _ => None,
             })
             .collect();
@@ -131,7 +131,7 @@ pub fn resolve_context_ref_from(
                     })?;
                 let next = match step {
                     RefStep::Parent => row.forked_from,
-                    RefStep::Senpai => row.senpai_ctx,
+                    RefStep::Supervisor => row.senpai_ctx,
                 };
                 current = next.ok_or_else(|| {
                     let short = current.short();
@@ -211,17 +211,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_senpai_and_mixed_chains() {
+    fn parse_supervisor_and_mixed_chains() {
         use RefStep::*;
-        assert_eq!(parse_context_ref(".senpai"), ContextRef::Chain(vec![Senpai]));
-        assert_eq!(parse_context_ref(".senpai.senpai"), ContextRef::Chain(vec![Senpai, Senpai]));
-        assert_eq!(parse_context_ref(".parent.senpai"), ContextRef::Chain(vec![Parent, Senpai]));
-        assert_eq!(parse_context_ref(".senpai.parent.senpai"), ContextRef::Chain(vec![Senpai, Parent, Senpai]));
+        assert_eq!(parse_context_ref(".supervisor"), ContextRef::Chain(vec![Supervisor]));
+        assert_eq!(parse_context_ref(".supervisor.supervisor"), ContextRef::Chain(vec![Supervisor, Supervisor]));
+        assert_eq!(parse_context_ref(".parent.supervisor"), ContextRef::Chain(vec![Parent, Supervisor]));
+        assert_eq!(parse_context_ref(".supervisor.parent.supervisor"), ContextRef::Chain(vec![Supervisor, Parent, Supervisor]));
     }
 
     #[test]
     fn parse_not_exactly_a_chain_is_a_query() {
-        for s in [".senpaifoo", ".senpai.", ".senpai..parent", ".parent.foo", "senpai", ".senpai.parentx", "..parent"] {
+        for s in [".supervisorfoo", ".supervisor.", ".supervisor..parent", ".parent.foo", "supervisor", ".supervisor.parentx", "..parent", ".senpai"] {
             assert_eq!(parse_context_ref(s), ContextRef::Query(s.to_string()), "{s}");
         }
     }

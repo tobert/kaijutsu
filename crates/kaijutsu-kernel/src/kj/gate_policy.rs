@@ -49,8 +49,8 @@ pub(crate) enum Layer {
     UncoveredAllow(Section),
     /// Allowed by a judge/council when no other layer covered the statement.
     Judge { spec: String, council: bool },
-    /// Allowed along the caller's senpai edge (`docs/contexts.md`).
-    SenpaiEdge,
+    /// Allowed along the caller's supervisor edge (`docs/contexts.md`).
+    SupervisorEdge,
 }
 
 impl std::fmt::Display for Layer {
@@ -63,7 +63,7 @@ impl std::fmt::Display for Layer {
             Self::UncoveredAllow(section) => write!(f, "{section} uncovered tier"),
             Self::Judge { spec, council: true } => write!(f, "council ({spec})"),
             Self::Judge { spec, council: false } => write!(f, "judge ({spec})"),
-            Self::SenpaiEdge => f.write_str("senpai edge"),
+            Self::SupervisorEdge => f.write_str("supervisor edge"),
         }
     }
 }
@@ -1736,6 +1736,18 @@ pub(crate) fn evaluate(
     caller: RuleCaller,
     layers: Layers<'_>,
 ) -> approval_ledger::Result<PolicyEvaluation> {
+    evaluate_with_reply(db, spec, caller, layers, None)
+}
+
+// Once a result has been reserved, selecting an open assignment again could
+// select a different one. Only an original, kernel-bound plan supplies a pin.
+pub(super) fn evaluate_with_reply(
+    db: &KernelDb,
+    spec: &GateSpec,
+    caller: RuleCaller,
+    layers: Layers<'_>,
+    reply: Option<ContextId>,
+) -> approval_ledger::Result<PolicyEvaluation> {
     let conn = db.conn_for_ledger();
     let context = caller.context_id.map(|c| c.as_bytes().to_vec()).unwrap_or_default();
     let groups = planned_groups(spec);
@@ -1757,7 +1769,7 @@ pub(crate) fn evaluate(
     let family = family_layer_per_gated_statement(db, spec, &caller, &context)?;
     let ignore_inert = layers.config.ignore_inert_redirects;
     let edge = |cmd: &PlannedCommand| {
-        senpai_edge_drift(db, cmd, &caller, ignore_inert)
+        senpai_edge_drift(db, cmd, &caller, ignore_inert, reply)
             .or_else(|| senpai_edge_archive(db, cmd, &caller, ignore_inert))
             .or_else(|| mcp_session_attach(db, cmd, &caller, ignore_inert))
     };
@@ -1985,7 +1997,7 @@ fn character_target(args: &[String]) -> CharacterTarget {
                 Ok(true) => Ok(Unread),
                 Err(e) => Err(e),
             },
-            Some(("create", m)) => value(m, "senpai").map(|p| p.map_or(NewChild, NewUnder)),
+            Some(("create", m)) => value(m, "supervisor").map(|p| p.map_or(NewChild, NewUnder)),
             _ => Ok(Unread),
         },
         _ => Ok(Unread),
@@ -2059,7 +2071,9 @@ fn redirects_ok(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> bool {
 }
 
 /// Allow `kj drift push` along the caller's senpai edge (except forks made by another character).
-fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
+fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool, reply: Option<ContextId>) -> Option<Decision> {
+    #[cfg(not(feature = "actor-delivery"))]
+    let _ = reply;
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
     }
@@ -2080,12 +2094,32 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
             .and_then(|row| row.label)
             .unwrap_or_else(|| id.short())
     };
-    let edge = |layer_key: String| Some(Decision { layer: Layer::SenpaiEdge, key: layer_key });
+    let edge = |layer_key: String| Some(Decision { layer: Layer::SupervisorEdge, key: layer_key });
     match matches.subcommand()? {
         ("drift", m) => match m.subcommand()? {
             ("push", m) => {
                 let dst = m.try_get_one::<String>("dst").ok()??;
-                let target = super::refs::resolve_context_arg_from(Some(dst.as_str()), Some(here), db).ok()?;
+                #[cfg(feature = "actor-delivery")]
+                if m.get_flag("assign")
+                    && crate::kernel_db::actor_instance::ActorInstanceId::parse_hex(dst).is_some()
+                {
+                    // A 32-hex actor ID may address a dormant worker; require
+                    // an explicit standing rule rather than a senpai-edge shortcut.
+                    return None;
+                }
+                let target = match dst.as_str() {
+                    // The assignment, never a label with this spelling, owns the reply route.
+                    #[cfg(feature = "actor-delivery")]
+                    ".reply-to" => match reply {
+                        Some(target) => target,
+                        None => {
+                            let requested = m.try_get_one::<String>("assignment").ok()?
+                                .map(|id| crate::kernel_db::actor_instance::ActorRequestId::parse(id)).transpose().ok()?;
+                            db.open_actor_reply_route(here, requested).ok()?.1
+                        }
+                    },
+                    _ => super::refs::resolve_context_arg_from(Some(dst.as_str()), Some(here), db).ok()?,
+                };
                 if target == here {
                     return None;
                 }
@@ -2097,7 +2131,7 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
                     if fork && !own {
                         return None;
                     }
-                    edge(format!("kj drift push to {}, its senpai", label(target)))
+                    edge(format!("kj drift push to {}, its supervisor", label(target)))
                 } else if target_row.senpai_ctx == Some(here) {
                     edge(format!("kj drift push to {}, which answers to it", label(target)))
                 } else {
@@ -2141,7 +2175,7 @@ fn senpai_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller,
         .flatten()
         .and_then(|row| row.label)
         .unwrap_or_else(|| target.short());
-    Some(Decision { layer: Layer::SenpaiEdge, key: format!("kj context archive of {label}, its direct kohai") })
+    Some(Decision { layer: Layer::SupervisorEdge, key: format!("kj context archive of {label}, its direct actor") })
 }
 
 /// Every argument's word, when each is known before the command runs.
@@ -2171,7 +2205,7 @@ pub(crate) fn character_rule_refusal(statements: &[PlannedStatement]) -> Option<
     })?;
     Some(format!(
         "`{}` is not a kj call a character rule can cover; a character allow covers kj drive, \
-         kj interrupt and kj context archive (without --children) on contexts whose senpai the \
+         kj interrupt and kj context archive (without --children) on contexts whose supervisor the \
          character holds, and kj context create under a context it holds, with literal arguments, \
          and commands other than kj",
         command_clause(unread)
@@ -2762,7 +2796,7 @@ mod tests {
         assert_eq!(target("context archive --children lane"), Unread);
         assert_eq!(target("context create coder --name child"), NewChild);
         assert_eq!(target("context create coder --name child --parent lane"), NewChild, "--parent is provenance only");
-        assert_eq!(target("context create coder --name child --senpai lane"), NewUnder("lane".into()));
+        assert_eq!(target("context create coder --name child --supervisor lane"), NewUnder("lane".into()));
         assert_eq!(target("context create"), Unread, "the character is required, so a bare create does not parse");
         assert_eq!(target("context create coder"), NewChild, "the character alone parses");
         assert_eq!(target("context set lane --model m"), Unread);
@@ -2913,13 +2947,13 @@ mod tests {
             let db = d.kernel_db().lock();
             evaluate(&db, &spec, caller, Layers { config: cfg, performer: None }).unwrap().per_statement.remove(0)
         };
-        let no_edge = |v: &PolicyVerdict| !matches!(v, PolicyVerdict::Allow(ds) if ds.iter().any(|d| d.layer == Layer::SenpaiEdge));
+        let no_edge = |v: &PolicyVerdict| !matches!(v, PolicyVerdict::Allow(ds) if ds.iter().any(|d| d.layer == Layer::SupervisorEdge));
         let none = GateConfig::default();
 
         let allowed = verdict("kj context archive lane", &none);
         assert_eq!(
             allow_keys(&allowed),
-            vec![(Layer::SenpaiEdge, "kj context archive of lane, its direct kohai".to_string())],
+            vec![(Layer::SupervisorEdge, "kj context archive of lane, its direct actor".to_string())],
             "the seat's direct kohai allows along the edge"
         );
         assert!(
@@ -3627,16 +3661,16 @@ uncovered = "allow"
         let seat = |name: &str| -> Option<GatePerformer> { Some(if name == "root" { person.clone() } else { dir(name) }) };
         // (statement, seats that may run it, seats that ask)
         let table: &[(&str, &[&str], &[&str])] = &[
-            ("kj board post alice/notes --title Hi body", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj board reply alice/notes/hi text", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj board edit alice/notes/hi#1 text", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj board resolve alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj board reopen alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj ping lane", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj context rotate", &["senpai", "astra", "banto"], &["kohai", "coder", "root"]),
-            ("kj board archive alice/notes/hi", &["senpai", "root"], &["banto", "kohai", "coder"]),
-            ("kj board set alice/notes --policy locked", &["root"], &["banto", "senpai", "astra", "kohai", "coder"]),
-            ("kj context archive lane", &["mcp"], &["senpai", "banto", "kohai", "coder", "root"]),
+            ("kj board post alice/notes --title Hi body", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj board reply alice/notes/hi text", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj board edit alice/notes/hi#1 text", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj board resolve alice/notes/hi", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj board reopen alice/notes/hi", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj ping lane", &["actor", "supervisor", "banto", "coder", "root"], &[]),
+            ("kj context rotate", &["supervisor", "astra", "banto"], &["actor", "coder", "root"]),
+            ("kj board archive alice/notes/hi", &["supervisor", "root"], &["banto", "actor", "coder"]),
+            ("kj board set alice/notes --policy locked", &["root"], &["banto", "supervisor", "astra", "actor", "coder"]),
+            ("kj context archive lane", &["mcp"], &["supervisor", "banto", "actor", "coder", "root"]),
         ];
         for (source, may, may_not) in table {
             for name in *may {
@@ -3659,19 +3693,19 @@ uncovered = "allow"
     /// example: loosening is the operator's choice, per seat (F16).
     #[test]
     fn the_shipped_default_comments_out_the_shell_write_allow() {
-        const EXAMPLE_LINES: [&str; 2] = ["#   [rc.kohai]", "#   allow = [\"shell\"]"];
+        const EXAMPLE_LINES: [&str; 2] = ["#   [rc.actor]", "#   allow = [\"shell\"]"];
         let shipped = crate::config_seed::DEFAULT_GATE_CONFIG;
         assert!(
             shipped.contains(&EXAMPLE_LINES.join("\n")),
             "the shipped gate.toml must carry the shell example verbatim"
         );
         let source = "shell 'git commit -m \"a message\"'";
-        assert_eq!(first_verdict(source, &config(shipped), Some("kohai")), PolicyVerdict::Uncovered);
+        assert_eq!(first_verdict(source, &config(shipped), Some("actor")), PolicyVerdict::Uncovered);
         let uncommented: String = EXAMPLE_LINES.iter().map(|l| format!("{}\n", &l[4..])).collect();
-        let v = first_verdict(source, &config(&uncommented), Some("kohai"));
+        let v = first_verdict(source, &config(&uncommented), Some("actor"));
         assert_eq!(
             allow_keys(&v),
-            vec![(Layer::Config(Section::Rc("kohai".into())), "shell".to_string())],
+            vec![(Layer::Config(Section::Rc("actor".into())), "shell".to_string())],
             "got {v:?}"
         );
     }

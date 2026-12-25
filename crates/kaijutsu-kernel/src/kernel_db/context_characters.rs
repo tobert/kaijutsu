@@ -390,7 +390,7 @@ impl KernelDb {
             };
             if !root {
                 return Err(KernelDbError::Validation(format!(
-                    "context {} needs a senpai: only a live root character's console has none, \
+                    "context {} needs a supervisor: only a live root character's console has none, \
                      and `kj character create --root` makes it",
                     self.context_name(context)
                 )));
@@ -399,12 +399,12 @@ impl KernelDb {
         };
         if senpai == context {
             return Err(KernelDbError::Validation(format!(
-                "context {} cannot be its own senpai",
+                "context {} cannot be its own supervisor",
                 self.context_name(context)
             )));
         }
         if self.get_context(senpai)?.is_none() {
-            return Err(KernelDbError::NotFound(format!("senpai context {}", senpai.short())));
+            return Err(KernelDbError::NotFound(format!("supervisor context {}", senpai.short())));
         }
         Ok(())
     }
@@ -979,6 +979,11 @@ impl KernelDb {
                     self.context_name(context_id)
                 ))
             })?;
+            #[cfg(feature = "actor-delivery")]
+            if row.is_archived() && let Some(id) = self.dormant_supervisor(current)? {
+                current = self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?;
+                continue;
+            }
             match row.senpai_ctx {
                 Some(senpai) => current = senpai,
                 None => return Ok((current, row.performer)),

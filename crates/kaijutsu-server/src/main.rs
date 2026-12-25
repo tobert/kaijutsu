@@ -30,7 +30,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server --port 2222                                  run on port 2222\n    \
         kaijutsu-server bootstrap                                    before the first start\n    \
         kaijutsu-server init --as amy --key ~/.ssh/id_ed25519.pub    the root alone, no model\n    \
-        kaijutsu-server add-key ~/.ssh/kohai.pub --as kohai          bind a key to a non-root character\n    \
+        kaijutsu-server add-key ~/.ssh/actor.pub --as actor          bind a key to a non-root character\n    \
         kaijutsu-server list-keys                                    keys, their principals and effective rights\n    \
         kaijutsu-server list-characters\n    \
         kaijutsu-server pair-qr --host 100.64.0.10 --as console\n    \

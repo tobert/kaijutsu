@@ -18,10 +18,10 @@
             .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
             .await;
         let context = register_context(&d, Some("no-host-exec"), None, PrincipalId::new());
-        perform_with_rc_dir(&d, context, "kohai");
+        perform_with_rc_dir(&d, context, "actor");
         install_rc_script_file(
             &d,
-            "/config/rc/kohai/create/S99-host-exec.kai",
+            "/config/rc/actor/create/S99-host-exec.kai",
             "/usr/bin/printf unexpected",
         )
         .await;
@@ -47,10 +47,10 @@
             .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
             .await;
         let context = register_context(&d, Some("host-exec"), None, PrincipalId::new());
-        perform_with_rc_dir(&d, context, "kohai");
+        perform_with_rc_dir(&d, context, "actor");
         install_rc_script_file(
             &d,
-            "/config/rc/kohai/create/S99-host-exec.kai",
+            "/config/rc/actor/create/S99-host-exec.kai",
             "/usr/bin/printf expected",
         )
         .await;
@@ -113,7 +113,7 @@
 
     async fn shipped_instruction_scripts_preserve_order_and_rendered_prompt_body() {
         use crate::vfs::VfsOps;
-        for dir in ["astra", "banto", "toolie", "musician", "council", "senpai", "kohai", "companion"] {
+        for dir in ["astra", "banto", "toolie", "musician", "council", "supervisor", "actor", "companion"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let prefix = format!("/config/rc/{dir}/create/");
@@ -2709,7 +2709,7 @@ esac
         let caller = console_caller(&d);
         let r = d
             .dispatch(
-                &argv(&["context", "create", rc_performer(&d, "kohai").as_str(), "--name", "c1"]),
+                &argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "c1"]),
                 &caller,
             )
             .await;
@@ -2788,7 +2788,7 @@ esac
     }
 
     async fn create_seeds_datetime_notification_for_time_aware_types_body() {
-        for dir in ["kohai", "banto", "mcp"] {
+        for dir in ["actor", "banto", "mcp"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
@@ -3299,7 +3299,7 @@ esac
             .expect("register builtin mcp servers");
         let console = console_caller(&d);
 
-        let r = d.dispatch(&argv(&["context", "create", rc_performer(&d, "kohai").as_str(), "--name", "mid"]), &console).await;
+        let r = d.dispatch(&argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "mid"]), &console).await;
         assert!(r.is_ok(), "create the senpai: {}", r.message());
         let mid = lookup_context_id(&d, "mid");
 
@@ -3311,11 +3311,11 @@ esac
             "/config/rc/mcp/archive/S00-mark.kai",
             "kj block create --role system --kind text --content 'archive-hook-ran'",
         ).await;
-        let done = crate::seed_scripts::seed_body("/config/rc/kohai/done/S10-notify.kai").expect("kohai done lifecycle");
+        let done = crate::seed_scripts::seed_body("/config/rc/actor/done/S10-notify.kai").expect("actor done lifecycle");
         install_rc_script_file(&d, "/config/rc/mcp/done/S10-notify.kai", done).await;
 
         let r = d.dispatch(
-            &argv(&["context", "create", performer.as_str(), "--name", "rot", "--senpai", "mid"]),
+            &argv(&["context", "create", performer.as_str(), "--name", "rot", "--supervisor", "mid"]),
             &console,
         ).await;
         assert!(r.is_ok(), "create the rotating seat: {}", r.message());
@@ -3474,7 +3474,7 @@ esac
         }).await;
         wait_for("the senpai to hear the done report", || {
             d.block_store().block_snapshots(mid).unwrap().iter()
-                .any(|block| block.kind == BlockKind::Drift && block.content.contains("kohai 'rot' finished"))
+                .any(|block| block.kind == BlockKind::Drift && block.content.contains("actor 'rot' finished"))
         }).await;
         wait_for("the done lifecycle to finish", || {
             run_rows_for_verb(&d, VERB_DONE).iter()
@@ -3507,7 +3507,7 @@ esac
         assert_eq!(done.len(), 1, "one done lifecycle run on the predecessor: {done:?}");
         assert!(done[0].finished_at.is_some(), "the done lifecycle finished: {:?}", done[0]);
         let drift = d.block_store().block_snapshots(mid).unwrap().into_iter()
-            .find(|block| block.kind == BlockKind::Drift && block.content.contains("kohai 'rot' finished"))
+            .find(|block| block.kind == BlockKind::Drift && block.content.contains("actor 'rot' finished"))
             .unwrap_or_else(|| panic!("the senpai heard how the turn ended: {:?}", block_contents_in(&d, mid)));
         assert!(drift.content.contains("handed off"), "the done report carried the model's words: {}", drift.content);
         assert!(block_contents_in(&d, successor).iter().any(|content| content.contains("the next seat has the plan")),
@@ -3572,7 +3572,7 @@ esac
             .unwrap_or_else(|| panic!("the final inference left its text: {contents:?}"));
         assert!(marker > final_text, "the archive lifecycle runs after the final inference: {contents:?}");
         let drift = d.block_store().block_snapshots(mid).unwrap().into_iter()
-            .find(|block| block.kind == BlockKind::Drift && block.content.contains("kohai 'rot'"))
+            .find(|block| block.kind == BlockKind::Drift && block.content.contains("actor 'rot'"))
             .unwrap_or_else(|| panic!("the senpai heard how the turn ended: {:?}", block_contents_in(&d, mid)));
         assert!(drift.content.contains("ended its turn without calling done"),
             "the done lifecycle saw the text-only ending: {}", drift.content);
@@ -3615,7 +3615,7 @@ esac
         assert!(!block_contents_in(&d, rot).iter().any(|content| content.contains("the model must not run")),
             "no model text reached the predecessor");
         assert!(run_rows_for_verb(&d, VERB_DONE).is_empty(), "an idle rotation runs no done lifecycle");
-        assert!(!block_contents_in(&d, mid).iter().any(|content| content.contains("kohai 'rot'")),
+        assert!(!block_contents_in(&d, mid).iter().any(|content| content.contains("actor 'rot'")),
             "the senpai hears nothing from a rotation with no turn");
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
@@ -3670,12 +3670,12 @@ esac
         }
         wait_for("the done call to report", || {
             d.block_store().block_snapshots(mid).unwrap().iter()
-                .any(|block| block.kind == BlockKind::Drift && block.content.contains("kohai 'rot' finished"))
+                .any(|block| block.kind == BlockKind::Drift && block.content.contains("actor 'rot' finished"))
         }).await;
         let predecessor = d.kernel_db().lock().get_context(rot).unwrap().unwrap();
         assert!(predecessor.archived_at.is_some(), "the predecessor archived");
         let drift = d.block_store().block_snapshots(mid).unwrap().into_iter()
-            .find(|block| block.kind == BlockKind::Drift && block.content.contains("kohai 'rot' finished"))
+            .find(|block| block.kind == BlockKind::Drift && block.content.contains("actor 'rot' finished"))
             .unwrap_or_else(|| panic!("the done call reached the shipped lifecycle: {:?}", block_contents_in(&d, mid)));
         assert!(drift.content.contains("signoff only"), "the done report carried the model's words: {}", drift.content);
         let contents = block_contents_in(&d, rot);
@@ -3979,7 +3979,7 @@ esac
         let caller = console_caller(&d);
         let r = d
             .dispatch(
-                &argv(&["context", "create", rc_performer(&d, "kohai").as_str(), "--name", "parent"]),
+                &argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "parent"]),
                 &caller,
             )
             .await;
@@ -5056,14 +5056,14 @@ esac
         let created = |label: &str, dir: &str| -> Vec<String> {
             ["context", "create", rc_performer(d, dir).as_str(), "--name", label].map(String::from).to_vec()
         };
-        let r = d.dispatch(&created("mid", "kohai"), &console).await;
+        let r = d.dispatch(&created("mid", "actor"), &console).await;
         assert!(r.is_ok(), "create the senpai: {}", r.message());
         let mid = lookup_context_id(d, "mid");
-        let kohai_character = rc_performer(d, "kohai");
+        let kohai_character = rc_performer(d, "actor");
         let principal = d.kernel_db().lock().get_character_by_name(&kohai_character).unwrap().unwrap().principal_id;
         d.kernel_db().lock().seed_test_slots(principal, "mock", "mock-model", &["model"]).unwrap();
-        let mut args = created("kh", "kohai");
-        args.extend(["--senpai".to_string(), "mid".to_string()]);
+        let mut args = created("kh", "actor");
+        args.extend(["--supervisor".to_string(), "mid".to_string()]);
         let r = d.dispatch(&args, &console).await;
         assert!(r.is_ok(), "create the kohai: {}", r.message());
         let mock = MockClient::new("").with_scripted_stream(script);
@@ -5081,7 +5081,7 @@ esac
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let heard = d.block_store().block_snapshots(mid).unwrap().into_iter()
-                .find(|b| b.kind == kaijutsu_types::BlockKind::Drift && b.content.contains("kohai 'kh' "));
+                .find(|b| b.kind == kaijutsu_types::BlockKind::Drift && b.content.contains("actor 'kh' "));
             if let Some(block) = heard { return Some(block.content); }
             if std::time::Instant::now() > deadline { return None; }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -5097,7 +5097,7 @@ esac
             let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
             let (mid, label) = kohai_that_calls_done(&d, "done").await;
             let note = senpai_hears(&d, mid).await.expect("the senpai's log never heard the kohai finish");
-            assert!(note.starts_with("kohai 'kh' finished."), "{note}");
+            assert!(note.starts_with("actor 'kh' finished."), "{note}");
             assert!(note.contains("fixed the build") && note.contains(&format!("kj drive '{label}'")), "{note}");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             let woken = loop {
@@ -5122,7 +5122,7 @@ esac
             let (mid, _) = kohai_that_calls_done(&d, "blocked").await;
             let note = senpai_hears(&d, mid).await;
             let note = note.expect("the senpai's log never heard the kohai");
-            assert!(note.starts_with("kohai 'kh' is blocked."), "{note}");
+            assert!(note.starts_with("actor 'kh' is blocked."), "{note}");
             d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }
@@ -5138,7 +5138,7 @@ esac
                 crate::llm::StreamErrorKind::Unknown("cyber_policy".into()), "This content was flagged for possible risk."));
             let (mid, _) = kohai_with_script(&d, vec![vec![refusal]]).await;
             let note = senpai_hears(&d, mid).await.expect("the senpai's log never heard the kohai");
-            assert!(note.starts_with("kohai 'kh' was declined by the provider."), "{note}");
+            assert!(note.starts_with("actor 'kh' was declined by the provider."), "{note}");
             assert!(!note.contains("flagged") && !note.contains("cyber_policy"), "{note}");
             assert!(!note.contains("To keep it going"), "no invitation to repeat the work: {note}");
             d.kernel().shutdown_runtime_worker().await.unwrap();
@@ -5204,7 +5204,7 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let args: Vec<String> = ["context", "create", rc_performer(&d, "kohai").as_str(), "--name", "loadout"].map(String::from).to_vec();
+            let args: Vec<String> = ["context", "create", rc_performer(&d, "actor").as_str(), "--name", "loadout"].map(String::from).to_vec();
             let r = d.dispatch(&args, &caller).await;
             assert!(r.is_ok(), "create failed: {}", r.message());
             let ctx = lookup_context_id(&d, "loadout");
@@ -5253,7 +5253,7 @@ esac
     fn coder_create_runs_no_recall_script() {
         let dir = tempfile::tempdir().unwrap();
         crate::seed_scripts::ensure_rc_seed_files(dir.path()).unwrap();
-        let create = dir.path().join("kohai/create");
+        let create = dir.path().join("actor/create");
         let scripts: Vec<String> = std::fs::read_dir(&create).unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -5287,7 +5287,7 @@ esac
             .await;
         d.kernel().mount("/work", crate::vfs::backends::MemoryBackend::new()).await;
         let caller = console_caller(&d);
-        let mut args = vec!["context".to_string(), "create".into(), rc_performer(&d, "kohai"), "--name".into(), "orient".into()];
+        let mut args = vec!["context".to_string(), "create".into(), rc_performer(&d, "actor"), "--name".into(), "orient".into()];
         if let Some(cwd) = cwd {
             args.push("--cwd".into());
             args.push(cwd.display().to_string());
@@ -5707,7 +5707,7 @@ esac
         assert!(db.get_context(stranger).unwrap().unwrap().archived_at.is_none(), "the seat does not hold stranger's senpai");
         drop(db);
         let contents = block_contents_in(&d, seat).join("\n");
-        assert!(contents.contains("only its own kohai") && contents.contains("stranger is not one"), "the refusal is recorded in the seat: {contents}");
+        assert!(contents.contains("only its own actors") && contents.contains("stranger is not one"), "the refusal is recorded in the seat: {contents}");
     }
 
     /// A nested archive passes only for a kohai of the seat itself. The
@@ -5734,7 +5734,7 @@ esac
         assert!(db.get_context(cousin).unwrap().unwrap().archived_at.is_none(), "seat is not cousin's senpai");
         drop(db);
         let contents = block_contents_in(&d, seat).join("\n");
-        assert!(contents.contains("only its own kohai"), "the refusal is recorded in the seat: {contents}");
+        assert!(contents.contains("only its own actors"), "the refusal is recorded in the seat: {contents}");
     }
 
     /// Retiring a character runs the archive lifecycle of each context it
@@ -5744,7 +5744,7 @@ esac
         let d = archive_dispatcher().await;
         install_rc_script_file(&d, "/config/rc/test/archive/S00-noop.kai", "true").await;
         let caller = KjCaller { confirmed: true, ..console_caller(&d) };
-        assert!(d.dispatch(&argv(&["character", "create", "retiree", "--rc", "kohai"]), &caller).await.is_ok());
+        assert!(d.dispatch(&argv(&["character", "create", "retiree", "--rc", "actor"]), &caller).await.is_ok());
         let retiree = d.kernel_db().lock().get_character_by_name("retiree").unwrap().unwrap().principal_id;
         let ctx = archivable_by(&d, "retiree-seat", None, "test", retiree);
         let r = d.dispatch(&argv(&["character", "retire", "retiree"]), &caller).await;
@@ -5781,9 +5781,9 @@ esac
             .unwrap_or_else(|| panic!("missing {dir} env"))
             .trim();
         let mut expected = vec![stance, env];
-        if dir == "senpai" {
-            let guide = crate::seed_scripts::seed_body("/config/rc/senpai/create/06-coordination.md")
-                .expect("senpai selects a separate coordination guide").trim();
+        if dir == "supervisor" {
+            let guide = crate::seed_scripts::seed_body("/config/rc/supervisor/create/06-coordination.md")
+                .expect("supervisor selects a separate coordination guide").trim();
             assert!(guide.contains("kj wait"), "the coordination guide owns the wait procedure");
             assert!(!stance.contains("kj wait"), "keep command syntax out of the stance");
             expected.push(guide);
@@ -5793,12 +5793,12 @@ esac
 
     #[test]
     fn senpai_create_loads_stance_and_env() {
-        crate::on_rc_thread(|| assert_create_loads_stance_and_env("senpai"));
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("supervisor"));
     }
 
     #[test]
     fn kohai_create_loads_stance_and_env() {
-        crate::on_rc_thread(|| assert_create_loads_stance_and_env("kohai"));
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("actor"));
     }
 
     // ── Arrival card (lib/create/S18-arrival.kai) ─────────────────────────
@@ -5830,10 +5830,10 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let (cards, errors, _) = arrival_card_for(&d, &caller, "senpai", "successor", &["--env", "ROTATED_FROM=01a20519931b738faa5688b49c1725a0"]).await;
+            let (cards, errors, _) = arrival_card_for(&d, &caller, "supervisor", "successor", &["--env", "ROTATED_FROM=01a20519931b738faa5688b49c1725a0"]).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert!(cards[0].content.contains("rotated_from: '01a20519'"), "{}", cards[0].content);
-            let (cards, _, _) = arrival_card_for(&d, &caller, "senpai", "fresh", &[]).await;
+            let (cards, _, _) = arrival_card_for(&d, &caller, "supervisor", "fresh", &[]).await;
             assert!(!cards[0].content.contains("rotated_from:"), "{}", cards[0].content);
         });
     }
@@ -5845,7 +5845,7 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let (cards, errors, _) = arrival_card_for(&d, &caller, "senpai", "successor", &["--env", "ROTATED_FROM=senpai-main"]).await;
+            let (cards, errors, _) = arrival_card_for(&d, &caller, "supervisor", "successor", &["--env", "ROTATED_FROM=senpai-main"]).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert!(cards[0].content.contains("rotated_from: 'senpai-main'"), "{}", cards[0].content);
         });
@@ -5861,12 +5861,12 @@ esac
             d.set_self_arc();
             d.kernel().mount("/work", crate::vfs::backends::MemoryBackend::new()).await;
             let caller = console_caller(&d);
-            let (cards, errors, ctx) = arrival_card_for(&d, &caller, "senpai", "lead", &["--cwd", "/work"]).await;
+            let (cards, errors, ctx) = arrival_card_for(&d, &caller, "supervisor", "lead", &["--cwd", "/work"]).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(cards.len(), 1, "{cards:#?}");
             let text = &cards[0].content;
             assert_eq!(cards[0].role, Role::System);
-            for needle in ["'lead'", "senpai:", "reviewer:", "/work", "pending_asks: no asks; workers: no workers"] {
+            for needle in ["'lead'", "supervisor:", "reviewer:", "/work", "pending_asks: no asks; workers: no workers"] {
                 assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
             }
             assert!(text.lines().count() <= 10, "{text}");
@@ -5875,11 +5875,11 @@ esac
             let run = find_run_for_context(&d, ctx, "create").expect("run row");
             assert_eq!(run.outcome, Some(RcOutcome::Ok));
 
-            let (cards, errors, _) = arrival_card_for(&d, &caller, "kohai", "worker", &["--senpai", "lead", "--cwd", "/work"]).await;
+            let (cards, errors, _) = arrival_card_for(&d, &caller, "actor", "worker", &["--supervisor", "lead", "--cwd", "/work"]).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(cards.len(), 1, "{cards:#?}");
             let text = &cards[0].content;
-            for needle in ["'worker'", "senpai: 'lead'", "cwd: /work"] {
+            for needle in ["'worker'", "supervisor: 'lead'", "cwd: /work"] {
                 assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
             }
             assert!(!text.contains("pending_asks:"), "a kohai gets no kernel ask count:\n{text}");
@@ -5895,7 +5895,7 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let (cards, errors, lead_a) = arrival_card_for(&d, &caller, "senpai", "lead-a", &[]).await;
+            let (cards, errors, lead_a) = arrival_card_for(&d, &caller, "supervisor", "lead-a", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
             let text = &cards[0].content;
             assert!(text.contains("Work monitoring: banto is not running; ask the person"), "{text}");
@@ -5908,7 +5908,7 @@ esac
 
             let (_, errors, banto) = arrival_card_for(&d, &caller, "banto", "banto", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
-            let (cards, errors, _) = arrival_card_for(&d, &caller, "senpai", "lead-b", &[]).await;
+            let (cards, errors, _) = arrival_card_for(&d, &caller, "supervisor", "lead-b", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
             let want = format!("Work monitoring: 'banto' (live, {})", &banto.to_hex()[..8]);
             assert!(cards[0].content.contains(&want), "missing {want:?} in:\n{}", cards[0].content);
@@ -5923,7 +5923,7 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let (cards, errors, ctx) = arrival_card_for(&d, &caller, "senpai", "no-cwd", &[]).await;
+            let (cards, errors, ctx) = arrival_card_for(&d, &caller, "supervisor", "no-cwd", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(cards.len(), 1);
             assert!(cards[0].content.contains("no working directory"), "{}", cards[0].content);
@@ -5932,7 +5932,7 @@ esac
 
             // A root context: no senpai, no performer-set reviewer.
             let root = register_context(&d, Some("root-console"), None, PrincipalId::new());
-            perform_with_rc_dir(&d, root, "senpai");
+            perform_with_rc_dir(&d, root, "supervisor");
             let admission = admit(&d, root);
             crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(root)).await.unwrap();
             let blocks = d.block_store().block_snapshots(root).unwrap();
@@ -5941,7 +5941,7 @@ esac
             assert_eq!(cards.len(), 1, "{blocks:#?}");
             let text = &cards[0].content;
             eprintln!("{text}");
-            assert!(text.contains("senpai: none (root context)"), "{text}");
+            assert!(text.contains("supervisor: none (root context)"), "{text}");
         });
     }
 
@@ -5949,12 +5949,12 @@ esac
     /// shared card, and only the senpai ships a route.
     #[test]
     fn the_arrival_card_ships_to_senpai_kohai_and_banto() {
-        for dir in ["senpai", "kohai", "banto"] {
+        for dir in ["supervisor", "actor", "banto"] {
             let link = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S18-arrival.kai")).expect(dir);
             assert_eq!(link.trim(), "/config/rc/lib/create/S18-arrival.kai");
         }
-        assert_eq!(crate::seed_scripts::seed_body("/config/rc/senpai/create/S18-arrival.md").unwrap().trim(), "Work monitoring: banto");
-        assert!(crate::seed_scripts::seed_body("/config/rc/kohai/create/S18-arrival.md").is_none());
+        assert_eq!(crate::seed_scripts::seed_body("/config/rc/supervisor/create/S18-arrival.md").unwrap().trim(), "Work monitoring: banto");
+        assert!(crate::seed_scripts::seed_body("/config/rc/actor/create/S18-arrival.md").is_none());
         assert!(crate::seed_scripts::seed_body("/config/rc/banto/create/S18-arrival.md").is_none());
     }
 

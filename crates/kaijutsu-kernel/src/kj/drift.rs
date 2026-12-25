@@ -17,6 +17,11 @@ use super::format::format_drift_queue;
 use super::refs;
 use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
 
+#[cfg(feature = "actor-delivery")]
+mod actor;
+#[cfg(feature = "actor-delivery")]
+pub(crate) use actor::ActorPlan;
+
 enum DriftDeliveryOutcome {
     /// Delivered. `Some` names the ask that holds it for review.
     Complete(Option<String>),
@@ -151,7 +156,7 @@ enum DriftCommand {
     /// flush instead of delivering now. Refuses an archived or concluded
     /// target.
     Push {
-        /// Destination context reference (`.senpai` names the context this one answers to).
+        /// Destination context reference (`.supervisor` names the context this one answers to).
         dst: String,
         /// Distill the caller's context instead of using literal content.
         #[arg(long, short = 's')]
@@ -159,18 +164,40 @@ enum DriftCommand {
         /// Queue for a later kj drift flush instead of delivering now.
         #[arg(long)]
         stage: bool,
+        /// Open an assignment. Use one literal foreground model shell command.
+        /// Put the options before the message. Cannot stage or summarize.
+        #[cfg(feature = "actor-delivery")]
+        #[arg(long)]
+        assign: bool,
+        /// Reply address for --assign. Only `.` (the sending actor, the default) is accepted.
+        #[cfg(feature = "actor-delivery")]
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// With destination `.reply-to`, return one result to this assignment's sender.
+        /// Use the full ID from `kj drift assignments` when several are open.
+        #[cfg(feature = "actor-delivery")]
+        #[arg(long)]
+        assignment: Option<String>,
+        /// Retry to the same recipient under current policy. Give a full message ID
+        /// from `kj drift assignments` instead of content or other options.
+        #[cfg(feature = "actor-delivery")]
+        #[arg(long)]
+        retry_message: Option<String>,
         /// Content to send (joined with spaces). Omit when using --summarize.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         content: Vec<String>,
     },
+    /// List this actor's assignments, reply addresses, message IDs and completion records.
+    #[cfg(feature = "actor-delivery")]
+    Assignments,
     /// Send an intentional notification drift to a target context (typically
-    /// `.senpai` or a person's console). Writes a durable notification drift
+    /// `.supervisor` or a person's console). Writes a durable notification drift
     /// block directly into the target's log so a subscribed notifier can page
     /// the person. A notification into a console is held for its person like
     /// any other drift, with no prompt visibility, offer or drift rc before
     /// an allow. Refuses an archived or concluded target.
     Notify {
-        /// Destination context reference (`.senpai` names the context this one answers to).
+        /// Destination context reference (`.supervisor` names the context this one answers to).
         dst: String,
         /// Notification priority: low, default, high, or urgent.
         #[arg(long, default_value = "default")]
@@ -267,12 +294,19 @@ impl KjDispatcher {
             return denied;
         }
 
+        #[cfg(feature = "actor-delivery")]
+        if parsed.command.addressed() {
+            return self.actor_drift(argv, caller).await;
+        }
         match parsed.command {
+            #[cfg(feature = "actor-delivery")]
+            DriftCommand::Assignments => self.drift_assignments(caller),
             DriftCommand::Push {
                 dst,
                 summarize,
                 stage,
                 content,
+                ..
             } => {
                 self.drift_push(&dst, summarize, stage, &content, caller)
                     .await
@@ -395,6 +429,21 @@ impl KjDispatcher {
             None
         };
 
+        let drift = crate::rc::DriftInfo { kind: drift_kind, source_ctx, target_ctx, source_model };
+        self.publish_drift(admission, drift, block, edge_metadata, held_by, caller).await
+    }
+
+    async fn publish_drift(
+        &self,
+        admission: crate::runtime::admission::ContextAdmission,
+        drift: crate::rc::DriftInfo,
+        block: kaijutsu_types::BlockId,
+        edge_metadata: String,
+        held_by: Option<String>,
+        caller: &KjCaller,
+    ) -> Result<DriftDeliveryOutcome, String> {
+        let source_ctx = drift.source_ctx;
+        let target_ctx = drift.target_ctx;
         {
             let db = self.kernel_db().lock();
             let edge = crate::kernel_db::ContextEdgeRow {
@@ -423,12 +472,7 @@ impl KjDispatcher {
         let lifecycle = crate::rc::run(
             self,
             crate::rc::RcInvocation {
-                drift: Some(crate::rc::DriftInfo {
-                    kind: drift_kind,
-                    source_ctx,
-                    target_ctx,
-                    source_model,
-                }),
+                drift: Some(drift),
                 ..crate::rc::RcInvocation::new(crate::rc::VERB_DRIFT, &admission, &caller.cancel)
             },
             caller,
@@ -495,7 +539,7 @@ impl KjDispatcher {
         if !human {
             return Err(format!(
                 "The console's reviewer resolves to {}, which is not a live root character, and only a human \
-                 releases a drift into the console; set one with `kj context set 'console' --senpai '<root-context>'`",
+                 releases a drift into the console; set one with `kj context set 'console' --supervisor '<root-context>'`",
                 db.name_for(reviewer)
             ));
         }
@@ -596,7 +640,7 @@ impl KjDispatcher {
         let archived_senpai = db.get_context(from).ok().flatten().is_some_and(|row| row.senpai_ctx == Some(target))
             && db.get_context(target).ok().flatten().is_some_and(|row| row.is_archived());
         if archived_senpai {
-            "; `kj context promote` it to reach it again, or move this context under a live senpai with `kj context set '<ctx>' --senpai '<ctx>'`"
+            "; `kj context promote` it to reach it again, or move this context under a live supervisor with `kj context set '<ctx>' --supervisor '<ctx>'`"
         } else {
             ""
         }
@@ -1442,6 +1486,8 @@ impl Classify for DriftArgs {
 impl Classify for DriftCommand {
     fn effect(&self) -> Effect {
         match self {
+            #[cfg(feature = "actor-delivery")]
+            DriftCommand::Assignments => Effect::Read,
             DriftCommand::Queue | DriftCommand::History { .. } => Effect::Read,
             DriftCommand::Push { .. }
             | DriftCommand::Notify { .. }

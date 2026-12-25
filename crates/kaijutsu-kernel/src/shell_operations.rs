@@ -706,6 +706,25 @@ impl ShellOperationRegistry {
             .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
     }
 
+    // Job numbers are local to a manager. A completed receipt or a job
+    // number reused after restart must never cover another running job.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) async fn require_drained_jobs(&self, context: ContextId, checks: &[String]) -> OperationResult<()> {
+        use kaish_kernel::scheduler::JobStatus;
+        let manager = self.context_job_manager(context);
+        let local = manager.list().await;
+        let attached = self.jobs.lock();
+        for job in local {
+            if matches!(job.status, JobStatus::Done | JobStatus::Failed | JobStatus::Killed) { continue; }
+            if !checks.iter().any(|id| attached.get(id).is_some_and(|(number, owner)| {
+                *number == job.id && Arc::ptr_eq(owner, &manager)
+            })) {
+                return Err(format!("finish context-local job {} before suspension", job.id));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn cancel(&self, id: &str, context: ContextId) -> OperationResult<bool> {
         let state = self.get(id, context)?.ok_or_else(|| format!("no shell operation {id} in this context"))?;
         if state.completed_at.is_some() { return Ok(false); }

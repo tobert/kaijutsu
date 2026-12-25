@@ -405,7 +405,10 @@ fn legacy_db_without_contexts_board_id_migrates_cleanly_on_open() {
         // Simulate a pre-boards kernel.db: no idx_contexts_board and no contexts.board_id column.
         db.conn
             .execute_batch(
-                "DROP INDEX IF EXISTS idx_contexts_board;
+                "DROP TRIGGER IF EXISTS actor_board_owner_not_context;
+                 DROP TRIGGER IF EXISTS actor_board_owner_no_context_insert;
+                 DROP TRIGGER IF EXISTS actor_board_owner_no_context_update;
+                 DROP INDEX IF EXISTS idx_contexts_board;
                  ALTER TABLE contexts DROP COLUMN board_id;",
             )
             .unwrap();

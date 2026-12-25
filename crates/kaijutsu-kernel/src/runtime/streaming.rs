@@ -39,7 +39,7 @@ pub async fn execute(
     let span = tracing::Span::current();
     kernel.spawn_context_task(identity.context, move |admission, shutdown| crate::mcp::broker::inherit_hook_depth(depth, async move {
         let run = async {
-            let (kaish, call, replacement, judged) = match prepare(&owner, admission, identity, policy, &code, &cancel).await {
+            let (kaish, call, replacement, judged) = match prepare(&owner, &admission, identity, policy, &code, &cancel).await {
                 Ok(Ok(prepared)) => prepared,
                 Ok(Err(refusal)) => { let _ = ready.send(Ok(Err(refusal))); return; }
                 Err(error) => { let _ = ready.send(Err(error)); return; }
@@ -80,7 +80,7 @@ pub async fn execute(
 type Prepared = (EmbeddedKaish, crate::mcp::CallContext, Option<CommandOutcome>, Vec<crate::council::programs::JudgedFile>);
 
 async fn prepare(
-    kernel: &Arc<Kernel>, admission: super::admission::ContextAdmission, identity: ShellIdentity, policy: ShellPolicy,
+    kernel: &Arc<Kernel>, admission: &super::admission::ContextAdmission, identity: ShellIdentity, policy: ShellPolicy,
     code: &str, cancel: &CancellationToken,
 ) -> Result<Result<Prepared, Refusal>, String> {
     debug_assert_eq!(admission.context(), identity.context);
@@ -195,7 +195,8 @@ mod tests {
                 match_context: Some(context), match_principal: None, priority: 0, kaish_script_id: None,
                 action: HookAction::Ask(crate::mcp::AskSpec { description: Some("ask every shell".into()) }),
             });
-            let prepared = prepare(kernel, kernel.admit_context(context).unwrap(), identity, policy,
+            let admission = kernel.admit_context(context).unwrap();
+            let prepared = prepare(kernel, &admission, identity, policy,
                 "echo probe > /probe", &CancellationToken::new()).await.unwrap();
             assert!(!matches!(prepared, Ok((_, _, None, _))), "{tool}: the ask holds the command");
             let row = approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap()

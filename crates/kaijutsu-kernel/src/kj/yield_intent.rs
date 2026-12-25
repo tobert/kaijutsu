@@ -54,6 +54,12 @@ pub(crate) fn allow_may_cover(cmd: &PlannedCommand) -> bool {
 /// A plan alone can flatten compound syntax. Require the original command
 /// node too, and never interpret expansion or the output of another call.
 pub(crate) fn standalone_yield(source: &str) -> Option<Vec<String>> {
+    let argv = standalone_kj(source)?;
+    let (verb, tail) = argv.split_first()?;
+    (verb == "yield").then(|| tail.to_vec())
+}
+
+pub(crate) fn standalone_kj(source: &str) -> Option<Vec<String>> {
     let program = kaish_kernel::parser::parse(source).ok()?;
     let [kaish_kernel::ast::Stmt::Command(command)] = program.statements.as_slice() else { return None };
     if command.name != "kj" { return None; }
@@ -61,7 +67,8 @@ pub(crate) fn standalone_yield(source: &str) -> Option<Vec<String>> {
     let [statement] = plans.as_slice() else { return None };
     if !statement.plan.free_variables.is_empty() || !statement.plan.bound_variables.is_empty() { return None; }
     let [cmd] = statement.plan.commands.as_slice() else { return None };
-    literal_args(cmd)
+    if !cmd.args.iter().all(|arg| arg.literal_value().is_some()) { return None; }
+    super::readonly::resolved_kj_args(cmd)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

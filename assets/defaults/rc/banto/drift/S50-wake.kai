@@ -1,4 +1,4 @@
-# banto: wake immediately when a drift arrives (e.g. a request from senpai).
+# banto: wake immediately when a drift arrives (e.g. a request from a supervisor).
 # Resets the idle backoff counter so follow-up ticks stay responsive while work
 # is active, then drives banto if idle (a busy banto reads the drift after its
 # next tool round).

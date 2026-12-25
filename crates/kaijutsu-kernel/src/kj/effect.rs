@@ -115,6 +115,8 @@ pub(crate) enum KjCommand {
     Watch(super::watch::WatchArgs),
     Block(super::block::BlockArgs),
     Board(super::board::BoardArgs),
+    #[cfg(feature = "actor-delivery")]
+    Actor(super::actor::ActorArgs),
     Binding(super::binding::BindingArgs),
     Tool(super::tool::ToolArgs),
     Policy(super::policy::PolicyArgs),
@@ -185,6 +187,8 @@ impl Classify for KjCommand {
             KjCommand::Watch(a) => a.effect(),
             KjCommand::Block(a) => a.effect(),
             KjCommand::Board(a) => a.effect(),
+            #[cfg(feature = "actor-delivery")]
+            KjCommand::Actor(a) => a.effect(),
             KjCommand::Binding(a) => a.effect(),
             KjCommand::Tool(a) => a.effect(),
             KjCommand::Policy(a) => a.effect(),

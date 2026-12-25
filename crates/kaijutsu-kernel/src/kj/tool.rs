@@ -51,7 +51,7 @@ enum ToolCommand {
     /// definitions. Takes effect at the next model call.
     Load {
         /// Target context: . (default) | .parent | <label> | <hex prefix>.
-        /// Another context needs its senpai's performer or its lineage root.
+        /// Another context needs its supervisor's performer or its lineage root.
         #[arg(long, short = 'c')]
         context: Option<String>,
         /// A tool's visible name, <instance>:<tool>, or an instance for all
@@ -214,7 +214,7 @@ impl KjDispatcher {
 
     /// Write one `ToolLoaded` block per instance into `target`. Each block is
     /// its own write, so a fault part way leaves the earlier ones recorded.
-    fn write_loads(
+    pub(super) fn write_loads(
         &self,
         target: ContextId,
         groups: &[(InstanceId, Vec<String>)],
@@ -328,7 +328,7 @@ fn group_by_instance(tools: &[LoadedTool]) -> Vec<(InstanceId, Vec<String>)> {
 /// What a fork child must load to match its source: the source's counted
 /// loads, less any the fork drops by id and any the child already counts,
 /// grouped by instance in source log order.
-fn carried_loads(
+pub(super) fn carried_loads(
     source: &[kaijutsu_types::BlockSnapshot],
     child: &[kaijutsu_types::BlockSnapshot],
     dropped: impl Fn(&kaijutsu_types::BlockSnapshot) -> bool,

@@ -1015,7 +1015,11 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- context is untouched: it's the durable recovery payload. Recovery is
     -- sqlite-only by decision: `UPDATE tracks SET track_id = '<original>',
     -- deleted_at = NULL WHERE track_id = '<original>~tombstone-<deleted_at>'`.
-    deleted_at        INTEGER
+    deleted_at        INTEGER,
+    -- Opt-in restart recovery (`kj transport autostart on`): when 1 and
+    -- `playing = 1`, the beat scheduler re-attaches live contexts and resumes
+    -- the clock on boot. Default 0 keeps ordinary and musician tracks dormant.
+    autostart         INTEGER NOT NULL DEFAULT 0
 );
 
 -- ── Attachments (context → track binding — docs/tracks.md §2+3) ─

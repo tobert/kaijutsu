@@ -57,7 +57,7 @@ async fn start(skills: &[(&str, &str)]) -> TestServer {
         .principal_id;
     let outsider = PrincipalId::new();
     db.insert_character(&CharacterRow {
-        rc_dir: Some("kohai".into()),
+        rc_dir: Some("actor".into()),
         console_ctx: None,
         mcp_hub_ctx: None,
         principal_id: outsider,

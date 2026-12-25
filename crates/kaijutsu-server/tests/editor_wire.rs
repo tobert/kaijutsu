@@ -15,7 +15,7 @@ use kaijutsu_client::{EditorState, EditorYank, ServerEvent, editor_events_channe
 
 /// A script the server seeds into rc on a fresh kernel — guaranteed to
 /// exist, so `editorOpen` binds to a real block backing an rc host file.
-const RC_PATH: &str = "/config/rc/kohai/create/S00-stance.kai";
+const RC_PATH: &str = "/config/rc/actor/create/S00-stance.kai";
 
 #[test]
 fn editor_input_and_rollback_use_the_authenticated_player() {
@@ -124,7 +124,7 @@ fn a_headless_wire_session_refuses_another_principals_keys() {
 #[test]
 fn an_argument_list_moves_over_the_wire_and_a_second_open_joins_it() {
     run_local(|| async {
-        const SECOND: &str = "/config/rc/kohai/create/S10-binding.kai";
+        const SECOND: &str = "/config/rc/actor/create/S10-binding.kai";
         let (addr, owner) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();

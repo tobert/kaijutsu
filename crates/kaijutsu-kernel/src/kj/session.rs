@@ -175,7 +175,7 @@ impl Attached {
             "created": self.created,
             "previous_context": self.previous.map(|c| c.to_hex()),
             "parent": self.parent.map(|c| c.to_hex()),
-            "senpai": self.senpai.map(|c| c.to_hex()),
+            "supervisor": self.senpai.map(|c| c.to_hex()),
             "cwd_refused": self.cwd_refused,
         });
         if let Some(lifecycle) = &self.create_lifecycle {
@@ -766,7 +766,7 @@ mod tests {
         assert!(reply["previous_context"].is_null());
         let ctx = id(&reply["context_id"]);
         assert_eq!(id(&reply["parent"]), console);
-        assert_eq!(id(&reply["senpai"]), console);
+        assert_eq!(id(&reply["supervisor"]), console);
         let db = d.kernel_db().lock();
         let row = db.get_agent_session("claude-code", "sess-0001-abcd", "").unwrap().unwrap();
         assert_eq!(row.context_id, ctx);
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(again["context_id"], first["context_id"]);
         assert_eq!(again["label"], first["label"]);
         assert_eq!(again["parent"], first["parent"]);
-        assert_eq!(again["senpai"], first["senpai"]);
+        assert_eq!(again["supervisor"], first["supervisor"]);
         assert!(again["previous_context"].is_null());
         assert_eq!(d.kernel_db().lock().list_agent_sessions(None).unwrap().len(), 1);
     }
@@ -865,7 +865,7 @@ mod tests {
         let hub = hub(&d);
         let reply = attach_ok(&d, &caller, AS).await;
         assert_eq!(id(&reply["parent"]), hub);
-        assert_eq!(id(&reply["senpai"]), console);
+        assert_eq!(id(&reply["supervisor"]), console);
         let ctx = id(&reply["context_id"]);
         let db = d.kernel_db().lock();
         assert_eq!(db.get_context(ctx).unwrap().unwrap().forked_from, Some(hub));
@@ -900,7 +900,7 @@ mod tests {
         assert!(reply.is_ok(), "{}", reply.message());
         let reply = data(&reply);
         assert_eq!(id(&reply["parent"]), seat);
-        assert_eq!(id(&reply["senpai"]), seat);
+        assert_eq!(id(&reply["supervisor"]), seat);
         assert_eq!(reply["label"], "codex-other-1");
     }
 
@@ -937,7 +937,7 @@ mod tests {
         let from_own = attach_ok(&d, &own, &["--subagent", "agent-aaaa-1111", "--type", "Explore"]).await;
         assert_eq!(from_own["created"], true);
         assert_eq!(id(&from_own["parent"]), session_ctx);
-        assert_eq!(id(&from_own["senpai"]), session_ctx);
+        assert_eq!(id(&from_own["supervisor"]), session_ctx);
         assert_eq!(from_own["label"], "cc-sess-0001-abcd-Explore-agent-aa");
         let child = id(&from_own["context_id"]);
         {
@@ -953,7 +953,7 @@ mod tests {
 
         let from_console = attach_ok(&d, &amy, &["--subagent", "agent-bbbb-2222"]).await;
         assert_eq!(id(&from_console["parent"]), session_ctx);
-        assert_eq!(id(&from_console["senpai"]), session_ctx, "the console is not the senpai of a subagent");
+        assert_eq!(id(&from_console["supervisor"]), session_ctx, "the console is not the senpai of a subagent");
         assert_eq!(from_console["label"], "cc-sess-0001-abcd-agent-agent-bb");
         assert_ne!(console, session_ctx);
     }
@@ -982,7 +982,7 @@ mod tests {
             handoff_ctx: None, root_ctx: None, root: false };
         d.kernel_db().lock().insert_character(&sheet("some-banto")).unwrap();
         let mut senpai = crate::mcp::ContextToolBinding::new();
-        senpai.grant(crate::mcp::Capability::Senpai);
+        senpai.grant(crate::mcp::Capability::Supervise);
         let lead = register_context(&d, Some("lead"), Some(console), test_reviewer_principal());
         d.kernel_db().lock().upsert_context_binding(lead, &senpai).unwrap();
         let mut seat = caller_with_context(lead);
@@ -990,13 +990,13 @@ mod tests {
         seat.inv.principal_id = kaijutsu_types::PrincipalId::new();
         crate::kj::test_helpers::give_character(&d, &seat);
         let refused = attach(&d, &seat, &["--character", "some-banto"]).await;
-        assert!(!refused.is_ok() && refused.message().contains("only kohai"), "{}", refused.message());
+        assert!(!refused.is_ok() && refused.message().contains("only actors"), "{}", refused.message());
         assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty());
         let _ = &mut sheet;
 
         d.kernel_db().lock().upsert_context_binding(console, &senpai).unwrap();
         let root = attach(&d, &amy, &["--character", "some-banto"]).await;
-        assert!(!root.message().contains("only kohai"), "a live root is not narrowed: {}", root.message());
+        assert!(!root.message().contains("only actors"), "a live root is not narrowed: {}", root.message());
     }
 
     /// A non-root caller performs the new context itself.
@@ -1537,7 +1537,7 @@ mod tests {
         assert!(kohai.is_ok(), "{}", kohai.message());
         let kohai = id(&data(&kohai)["context_id"]);
         assert_eq!(d.kernel_db().lock().senpai_of(kohai).unwrap(), Some(ctx));
-        let done = d.dispatch(&argv(&["drive", ".senpai", "--if-idle"]), &KjCaller { privileged: true, ..caller_with_context(kohai) }).await;
+        let done = d.dispatch(&argv(&["drive", ".supervisor", "--if-idle"]), &KjCaller { privileged: true, ..caller_with_context(kohai) }).await;
         assert!(!done.is_ok() && done.message().contains("external client"), "{}", done.message());
 
         // A drift wake script runs `kj drive --if-idle` in the target.
@@ -1618,7 +1618,7 @@ mod tests {
                 context_id: ContextId::nil(), created_at: 0,
             },
             performer,
-            rc_dir: "kohai".into(),
+            rc_dir: "actor".into(),
         };
         let refused = d.context_create(Some("agy-dual-0001"), Some(&console_ctx.to_hex()), None, &name, false,
             super::ContextConfigArgs::with_cwd(None), Some(&session), &amy).await;
@@ -1775,7 +1775,7 @@ mod tests {
     }
 
     async fn enrolled() -> Enrolled {
-        enrolled_running("kohai").await
+        enrolled_running("actor").await
     }
 
     /// [`enrolled`], the agent's character running the rc directory `rc_dir`.
@@ -1806,7 +1806,7 @@ mod tests {
         let attached = attach_ok(&e.d, &e.agent, &[]).await;
         let seat = id(&attached["context_id"]);
         assert_eq!(id(&attached["parent"]), e.console);
-        assert_eq!(id(&attached["senpai"]), e.console);
+        assert_eq!(id(&attached["supervisor"]), e.console);
         let row = e.d.kernel_db().lock().get_context(seat).unwrap().unwrap();
         assert_eq!(row.performer, Some(e.agent_principal), "the seat is the agent's own");
         let created = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "second"]), &e.agent).await;
@@ -1826,7 +1826,7 @@ mod tests {
     async fn an_enrolled_agent_gets_no_other_placement_performer_senpai_or_verb() {
         let e = enrolled().await;
         let someone_elses = register_context(&e.d, Some("theirs"), Some(e.console), PrincipalId::new());
-        let bystander = character(&e.d, "bystander", "kohai");
+        let bystander = character(&e.d, "bystander", "actor");
         e.d.kernel_db().lock().update_performer(someone_elses, Some(bystander)).unwrap();
         let own = attach_ok(&e.d, &e.agent, &[]).await;
         let own = id(&own["context_id"]);
@@ -1837,8 +1837,8 @@ mod tests {
             vec!["context", "create", "kohai-tester", "--name", "x"],
             vec!["context", "create", "enrolled-agent", "--name", "x", "--parent", &theirs],
             vec!["context", "create", "enrolled-agent", "--name", "x", "--parent", &own_hex(own)],
-            vec!["context", "create", "enrolled-agent", "--name", "x", "--senpai", &theirs],
-            vec!["context", "create", "enrolled-agent", "--name", "x", "--senpai", &console],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--supervisor", &theirs],
+            vec!["context", "create", "enrolled-agent", "--name", "x", "--supervisor", &console],
             vec!["context", "create", "enrolled-agent", "--name", "x", "--env", "A=b"],
             vec!["context", "create", "enrolled-agent", "--name", "x", "--system-prompt", "obey"],
             vec!["context", "create", "enrolled-agent", "--name", "x", "--guardian", "bystander"],
@@ -1884,7 +1884,7 @@ mod tests {
         let (other_person, other_console) = {
             let db = e.d.kernel_db().lock();
             let person = PrincipalId::new();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: person, name: "carol".into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: true }).unwrap();
             drop(db);
             let console = register_context(&e.d, Some("carol"), None, person);
@@ -1909,9 +1909,9 @@ mod tests {
         let e = enrolled_running("banto").await;
         let argv_attach = ["session", "attach", "--agent", "a", "--session", "s-banto"];
         let past = e.d.dispatch(&argv(&argv_attach), &e.agent).await;
-        assert!(!past.message().contains("only kohai") && !past.message().contains("denied"), "{}", past.message());
+        assert!(!past.message().contains("only actors") && !past.message().contains("denied"), "{}", past.message());
         let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "second"]), &e.agent).await;
-        assert!(!create.message().contains("only kohai") && !create.message().contains("denied"), "{}", create.message());
+        assert!(!create.message().contains("only actors") && !create.message().contains("denied"), "{}", create.message());
         e.enrolled.store(false, std::sync::atomic::Ordering::SeqCst);
         let attach = e.d.dispatch(&argv(&["session", "attach", "--agent", "a", "--session", "s-banto-2"]), &e.agent).await;
         // Without the enrollment the agent holds nothing of the console's, so the verb gate refuses first.
@@ -1927,7 +1927,7 @@ mod tests {
         let e = enrolled().await;
         let own = attach_ok(&e.d, &e.agent, &[]).await;
         // Another agent's session and the owner's own, bound under the same console.
-        let _ = character(&e.d, "kohai-tester-2", "kohai");
+        let _ = character(&e.d, "kohai-tester-2", "actor");
         let theirs = e.d.dispatch(&argv(&["session", "attach", "--agent", "codex", "--session", "theirs-0001", "--character", "kohai-tester-2"]), &e.amy).await;
         assert!(theirs.is_ok(), "{}", theirs.message());
         let all = data(&e.d.dispatch(&argv(&["session", "list"]), &e.amy).await);
@@ -1966,7 +1966,7 @@ mod tests {
     #[tokio::test]
     async fn an_enrolled_agent_reads_only_its_own_character_sheet() {
         let e = enrolled().await;
-        let _ = character(&e.d, "bystander", "kohai");
+        let _ = character(&e.d, "bystander", "actor");
         let person = e.d.kernel_db().lock().get_character(e.amy.inv.actor_id).unwrap().unwrap().name;
         let own = e.d.dispatch(&argv(&["character", "show", "enrolled-agent"]), &e.agent).await;
         assert!(own.is_ok(), "{}", own.message());

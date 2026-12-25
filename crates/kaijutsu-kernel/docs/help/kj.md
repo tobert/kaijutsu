@@ -1,11 +1,11 @@
 # kj — kernel command interface
 
-Start with `kj whoami` and `kj context list --senpai .` (who answers to you).
+Start with `kj whoami` and `kj context list --supervisor .` (who answers to you).
 Use `kj <verb> --help` for subcommands and `kj <verb> <subcommand> --help` for flags.
 
-For `<ctx>` use `.` (default), `.parent`, `.senpai`, a chain like `.parent.senpai`,
+For `<ctx>` use `.` (default), `.parent`, `.supervisor`, a chain like `.parent.supervisor`,
 a label, or a hex id prefix. Single-quote ids, labels, and placeholders.
-A root console has no senpai.
+A root console has no supervisor.
 
 ## Commands
 
@@ -13,7 +13,7 @@ A root console has no senpai.
 
 ```
 whoami          who you are, where, and whom you answer to
-context (ctx)   make, list, inspect, switch, rotate, archive contexts; set senpai
+context (ctx)   make, list, inspect, switch, rotate, archive contexts; set supervisor
 fork            fork this context into a child; stays on the parent
 stage           exclude blocks from model hydration; commit a staged fork
 attach          attach to a context and run its rc attach lifecycle
@@ -82,6 +82,7 @@ xr              headset cues
 ### Kernel administration
 
 ```
+actor           suspend, wake, and retire managed workers
 ledger          answer asks; list standing rules and rc lifecycle runs
 binding         a context's loadout: the capabilities it holds
 rc              lifecycle scripts under /config/rc

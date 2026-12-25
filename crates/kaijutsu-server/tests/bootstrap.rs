@@ -82,7 +82,7 @@ fn an_unknown_model_is_named_in_the_report() {
 fn shipped() -> Vec<&'static str> {
     let names: Vec<_> =
         kaijutsu_kernel::seed_scripts::shipped_characters().into_iter().filter(|name| *name != "judge").collect();
-    assert!(names.contains(&"senpai") && names.contains(&"kohai") && names.contains(&"banto"), "{names:?}");
+    assert!(names.contains(&"supervisor") && names.contains(&"actor") && names.contains(&"banto"), "{names:?}");
     names
 }
 
@@ -129,15 +129,15 @@ fn without_a_model_the_report_names_each_model_set() {
     run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "console");
         let report = bootstrap(&config, &options(&config, None)).await.expect("bootstrap");
-        assert!(report.ran.iter().any(|l| l == "kj character create kohai --rc kohai"), "{report:?}");
+        assert!(report.ran.iter().any(|l| l == "kj character create actor --rc actor"), "{report:?}");
         for name in shipped() {
             let verb = format!("kj character model set {name} <backend>/<model>");
             assert!(report.notes.iter().any(|n| n.contains(&verb)), "missing {verb:?}: {report:?}");
         }
         assert!(!report.notes.iter().any(|n| n.contains("kj character model set judge <backend>")), "{report:?}");
         let db = kernel_db(&config);
-        let kohai = db.get_character_by_name("kohai").unwrap().unwrap();
-        assert!(db.get_character_model(kohai.principal_id).unwrap().is_none());
+        let actor = db.get_character_by_name("actor").unwrap().unwrap();
+        assert!(db.get_character_model(actor.principal_id).unwrap().is_none());
     });
 }
 
@@ -150,7 +150,7 @@ fn an_existing_kernel_gets_only_the_missing_characters() {
         let config = SshServerConfig::ephemeral_with_root(0, "console");
         {
             let db = kernel_db(&config);
-            for (name, dir) in [("kohai", "toolie"), ("toolie", "toolie")] {
+            for (name, dir) in [("actor", "toolie"), ("toolie", "toolie")] {
                 db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
                     principal_id: kaijutsu_types::PrincipalId::new(), name: name.into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root: false, root_ctx: None, rc_dir: Some(dir.into()),
@@ -159,13 +159,13 @@ fn an_existing_kernel_gets_only_the_missing_characters() {
             }
         }
         let report = bootstrap(&config, &options(&config, Some(BackendChoice::mock("mock-model")))).await.expect("bootstrap");
-        assert!(!report.ran.iter().any(|l| l.starts_with("kj character create kohai") || l.starts_with("kj character create toolie")), "{report:?}");
+        assert!(!report.ran.iter().any(|l| l.starts_with("kj character create actor") || l.starts_with("kj character create toolie")), "{report:?}");
         assert!(report.ran.iter().any(|l| l.starts_with("kj character create companion --rc companion")), "{report:?}");
         let note = report.notes.iter().find(|n| n.contains("already exist")).unwrap_or_else(|| panic!("{report:?}"));
-        assert!(note.contains("kohai") && note.contains("toolie") && !note.contains("companion"), "{note}");
+        assert!(note.contains("actor") && note.contains("toolie") && !note.contains("companion"), "{note}");
         let db = kernel_db(&config);
-        let kohai = db.get_character_by_name("kohai").unwrap().unwrap();
-        assert_eq!(kohai.rc_dir.as_deref(), Some("toolie"), "an existing character keeps its directory");
-        assert!(db.get_character_model(kohai.principal_id).unwrap().is_none(), "and gets no model it did not have");
+        let actor = db.get_character_by_name("actor").unwrap().unwrap();
+        assert_eq!(actor.rc_dir.as_deref(), Some("toolie"), "an existing character keeps its directory");
+        assert!(db.get_character_model(actor.principal_id).unwrap().is_none(), "and gets no model it did not have");
     });
 }

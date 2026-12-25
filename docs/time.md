@@ -61,6 +61,13 @@ clock stopped. Run `kj transport play --track '<track>'` to resume, then
 check `kj transport list` for `playing`. A `dormant` track can still show a
 nonzero attachment count because the table counts stored attachments.
 
+To have a watch track (such as `banto-watch`) re-attach its live contexts and
+resume automatically on server restart whenever it was playing before shutdown,
+enable opt-in restart recovery with
+`kj transport autostart on --track '<track>'` (or `off` to keep it dormant on
+restart). A stopped watch stays stopped across restarts even when `autostart`
+is `on`, and ordinary or musician tracks default to `off`.
+
 Rotation detaches the predecessor before attaching its successor. It keeps
 the wake and rotation cadences and the OODA armed state. It requests play
 only if the stored track was playing. A stopped watch stays stopped.

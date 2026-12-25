@@ -41,6 +41,9 @@ pub(crate) struct PendingRotation {
     pub actor: PrincipalId,
     pub reviewer: Option<PrincipalId>,
     pub session: SessionId,
+    /// When true, start one autonomous turn on the successor right after
+    /// the rotation commits (`kj context rotate --continue`).
+    pub continue_successor: bool,
 }
 
 /// A rotation's claim on its predecessor before anything is created or
@@ -1020,6 +1023,7 @@ mod rotation_tests {
             actor: PrincipalId::new(),
             reviewer: None,
             session: SessionId::new(),
+            continue_successor: false,
         }
     }
 

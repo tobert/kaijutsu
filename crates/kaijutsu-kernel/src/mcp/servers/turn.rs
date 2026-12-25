@@ -87,9 +87,9 @@ pub struct BuiltinTurnServer {
 enum Reader {
     /// The context has no senpai on record, or the senpai has no performer.
     Unknown,
-    /// A model plays the senpai, which may have more for this context.
-    Senpai,
-    /// A person plays the senpai (a root console).
+    /// A model plays the supervisor, which may have more for this context.
+    Supervisor,
+    /// A person plays the supervisor (a root console).
     Person,
 }
 
@@ -114,7 +114,7 @@ impl BuiltinTurnServer {
         let performer = db.get_context(senpai).ok().flatten().and_then(|row| row.performer);
         match performer.and_then(|p| db.get_character(p).ok().flatten()) {
             Some(sheet) if sheet.root => Reader::Person,
-            Some(_) => Reader::Senpai,
+            Some(_) => Reader::Supervisor,
             None => Reader::Unknown,
         }
     }
@@ -125,7 +125,7 @@ impl BuiltinTurnServer {
                     that is unsafe or too ambiguous to do safely. The turn ends after this call.";
         match reader {
             Reader::Unknown => core.to_string(),
-            Reader::Senpai => format!("{core} Your report goes to your senpai, who may have more for you."),
+            Reader::Supervisor => format!("{core} Your report goes to your supervisor, who may have more for you."),
             Reader::Person => format!(
                 "{core} A person reads your report, and a `done` is likely to get their attention. \
                  Stopping to wait for a person is fine: call `done` with `blocked` and say what you need."
@@ -281,13 +281,13 @@ mod tests {
         };
 
         let to_senpai = described(kohai).await;
-        assert!(to_senpai.contains("senpai") && !to_senpai.contains("person"), "{to_senpai}");
+        assert!(to_senpai.contains("supervisor") && !to_senpai.contains("person"), "{to_senpai}");
         let to_person = described(senpai).await;
         assert!(to_person.contains("person") && to_person.contains("blocked"), "{to_person}");
         assert!(!to_person.contains("your senpai"), "{to_person}");
         // A context with no senpai on record gets the shared text.
         let neutral = described(alone).await;
-        assert!(!neutral.contains("senpai") && !neutral.contains("person"), "{neutral}");
+        assert!(!neutral.contains("supervisor") && !neutral.contains("person"), "{neutral}");
     }
 
     /// In the `SystemMessagesTool` form every context offered `done` is also

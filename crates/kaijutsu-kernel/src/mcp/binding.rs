@@ -77,7 +77,7 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "editor",
     "system",
     "house",
-    "senpai",
+    "supervise",
     "context-servers",
 ];
 
@@ -263,11 +263,11 @@ pub enum Capability {
     /// boundary"). It is additional to a verb's own capability (`operator`,
     /// `drive`, ...), never a replacement, and `*` does not imply it.
     House,
-    /// Direct-kohai orchestration authority: lets a senpai seat create and
-    /// rotate its own context, drive and interrupt direct kohai, inspect the
+    /// Direct-actor orchestration authority: lets a supervisor seat create and
+    /// rotate its own context, drive and interrupt direct actors, inspect the
     /// ledger and character list, and see those verbs in `kj help` without
     /// holding `house` or `operator`.
-    Senpai,
+    Supervise,
     /// Hold the MCP servers a client declared for *this* context
     /// (`context.<this context's hex>.<name>`, [`CONTEXT_SCOPED_PREFIX`]),
     /// and nothing scoped to another context. An authority file cannot name
@@ -348,7 +348,7 @@ impl Capability {
             Capability::Editor => "editor",
             Capability::System => "system",
             Capability::House => "house",
-            Capability::Senpai => "senpai",
+            Capability::Supervise => "supervise",
             Capability::ContextServers => "context-servers",
             _ => return None,
         })
@@ -371,7 +371,7 @@ impl Capability {
             "editor" => Capability::Editor,
             "system" => Capability::System,
             "house" => Capability::House,
-            "senpai" => Capability::Senpai,
+            "supervise" => Capability::Supervise,
             "context-servers" => Capability::ContextServers,
             _ => return None,
         })
@@ -640,7 +640,7 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai
+            | Capability::Supervise
             | Capability::ContextServers => {
                 cap.authority_name().is_some_and(|n| self.authorities.contains(n))
             }
@@ -688,7 +688,7 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai
+            | Capability::Supervise
             | Capability::ContextServers) => {
                 if let Some(n) = c.authority_name() {
                     self.authorities.insert(n.to_string());
@@ -767,7 +767,7 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai
+            | Capability::Supervise
             | Capability::ContextServers => {
                 if let Some(n) = cap.authority_name() {
                     self.authorities.remove(n);
@@ -1095,7 +1095,7 @@ mod tests {
             Capability::Editor,
             Capability::System,
             Capability::House,
-            Capability::Senpai,
+            Capability::Supervise,
             Capability::ContextServers,
         ] {
             assert!(
@@ -1122,7 +1122,7 @@ mod tests {
             Capability::Editor,
             Capability::System,
             Capability::House,
-            Capability::Senpai,
+            Capability::Supervise,
             Capability::ContextServers,
         ] {
             let mut b = ContextToolBinding::new();

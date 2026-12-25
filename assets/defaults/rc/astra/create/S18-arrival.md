@@ -1,1 +1,1 @@
-/config/rc/senpai/create/S18-arrival.md
+/config/rc/supervisor/create/S18-arrival.md

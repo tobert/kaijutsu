@@ -53,8 +53,8 @@ impl Rig {
         // template is the shipped one, so the tree gets the shipped body back.
         // Host execution itself stays off in this kernel.
         crate::kj::test_helpers::install_rc_script_file(
-            &d, "/config/rc/kohai/create/S10-binding.kai",
-            crate::seed_scripts::seed_body("/config/rc/kohai/create/S10-binding.kai").unwrap(),
+            &d, "/config/rc/actor/create/S10-binding.kai",
+            crate::seed_scripts::seed_body("/config/rc/actor/create/S10-binding.kai").unwrap(),
         ).await;
         Self { d, owner, console }
     }
@@ -71,7 +71,7 @@ impl Rig {
     fn model(&self) -> CharacterModelRow {
         let db = self.d.kernel_db().lock();
         let scratch = PrincipalId::new();
-        db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: scratch, name: format!("scratch-{}", scratch.short()), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false }).unwrap();
         db.seed_test_slot_entries(scratch, &[("model", "mock", "mock-model")]).unwrap();
@@ -263,9 +263,9 @@ async fn an_rc_tick_or_done_runs_no_script_for_an_assist_child() {
     let child = rig.child();
     // Even a character row that names an rc directory runs nothing here.
     let actor = rig.actor();
-    rig.d.kernel_db().lock().set_character_rc_dir(actor, Some("kohai")).unwrap();
+    rig.d.kernel_db().lock().set_character_rc_dir(actor, Some("actor")).unwrap();
     for verb in ["tick", "done"] {
-        crate::kj::test_helpers::install_rc_script_file(&rig.d, &format!("/config/rc/kohai/{verb}/S10-note.kai"),
+        crate::kj::test_helpers::install_rc_script_file(&rig.d, &format!("/config/rc/actor/{verb}/S10-note.kai"),
             &format!("kj block create --role system --kind text --content \"ran-{verb}\"")).await;
     }
     let before = rig.mark(child);
@@ -564,9 +564,9 @@ async fn propose_leaves_a_pending_ask_and_ends_the_turn() {
     assert_eq!((proposal.op.as_str(), proposal.epoch), (OP_CREATE_COLLABORATOR, 2));
     let pinned: CollaboratorPayload = serde_json::from_str(&proposal.payload).unwrap();
     let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
-    assert_eq!((pinned.label.as_str(), pinned.template.as_str(), pinned.rc_dir.as_str()), ("scribe", "kohai-tester", "kohai"));
+    assert_eq!((pinned.label.as_str(), pinned.template.as_str(), pinned.rc_dir.as_str()), ("scribe", "kohai-tester", "actor"));
     assert_eq!(pinned.principal_id, template.principal_id, "the kernel pinned the principal the name resolved to");
-    assert_eq!(pinned.scripts, shipped_create_pin("kohai"), "the kernel pinned the create scripts that would run");
+    assert_eq!(pinned.scripts, shipped_create_pin("actor"), "the kernel pinned the create scripts that would run");
     assert_eq!(pinned.scripts.len(), TEST_REVIEWED_RC_DIRS[0].create_scripts.len());
     assert_eq!(proposal.digest, crate::kernel_db::payload_digest(&proposal.payload));
     assert_eq!(proposal.run_state, crate::kernel_db::ProposalRunState::Waiting);
@@ -652,7 +652,7 @@ async fn rehearsal_deny_then_allow_makes_one_inert_collaborator() {
     }
     assert!(receipt.lifecycle.is_none(), "the create lifecycle was healthy: {receipt:?}");
     eprintln!("create scripts: {:?}", receipt.create_scripts);
-    assert!(receipt.create_scripts.iter().any(|path| path.contains("/kohai/create/")), "the kohai create scripts ran: {:?}", receipt.create_scripts);
+    assert!(receipt.create_scripts.iter().any(|path| path.contains("/actor/create/")), "the actor create scripts ran: {:?}", receipt.create_scripts);
     assert!(!rig.texts(created).iter().any(|b| b.0 == Role::Model || b.0 == Role::User), "no prompt, no model output: {:?}", rig.texts(created));
     assert_eq!(rig.turns(child), 2, "the allow started no turn in the assist");
     assert_eq!(rig.kernel().turns_in_flight().len(), 0);
@@ -700,7 +700,7 @@ async fn propose_refuses_what_it_should_and_creates_no_ask() {
         name: s("band-template"), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
     }).unwrap();
     rig.d.kernel_db().lock().insert_character(&CharacterRow {
-        rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: PrincipalId::new(),
+        rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: PrincipalId::new(),
         name: s("old-template"), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false,
     }).unwrap();
     let actor = rig.actor_after_child();
@@ -945,12 +945,12 @@ async fn stop_and_decide_have_one_winner() {
     let child = rig.child();
     let (mut decide_won, mut stop_won) = (0, 0);
     let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
-    let scripts = reviewed_create_pin(rig.kernel().vfs(), "kohai").await.unwrap();
+    let scripts = reviewed_create_pin(rig.kernel().vfs(), "actor").await.unwrap();
     for round in 0..50 {
         let label = format!("racer-{round}");
         let payload = CollaboratorPayload {
             label: label.clone(), template: s("kohai-tester"), principal_id: template.principal_id,
-            rc_dir: s("kohai"), scripts: scripts.clone(),
+            rc_dir: s("actor"), scripts: scripts.clone(),
         };
         let request = {
             let db = rig.d.kernel_db().lock();
@@ -1152,7 +1152,7 @@ async fn propose_refuses_a_template_that_is_not_on_the_reviewed_list() {
 async fn an_edited_create_script_after_the_proposal_is_refused_as_stale() {
     let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
     let proposal = rig.propose_scribe().await;
-    rig.append_rc("/config/rc/kohai/create/S00-stance.kai", MARKER_LINE).await;
+    rig.append_rc("/config/rc/actor/create/S00-stance.kai", MARKER_LINE).await;
     rig.assert_stale(&proposal, "S00-stance.kai").await;
 }
 
@@ -1160,7 +1160,7 @@ async fn an_edited_create_script_after_the_proposal_is_refused_as_stale() {
 async fn an_added_create_script_after_the_proposal_is_refused_as_stale() {
     let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
     let proposal = rig.propose_scribe().await;
-    rig.write_rc("/config/rc/kohai/create/S99-marker.kai", &format!("set -e\n{MARKER_LINE}")).await;
+    rig.write_rc("/config/rc/actor/create/S99-marker.kai", &format!("set -e\n{MARKER_LINE}")).await;
     rig.assert_stale(&proposal, "not the reviewed shipped ones").await;
 }
 
@@ -1169,7 +1169,7 @@ async fn a_removed_create_script_after_the_proposal_is_refused_as_stale() {
     use crate::vfs::VfsOps;
     let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester")]).await;
     let proposal = rig.propose_scribe().await;
-    rig.kernel().vfs().unlink(std::path::Path::new("/config/rc/kohai/create/S45-shell-guard.kai")).await.unwrap();
+    rig.kernel().vfs().unlink(std::path::Path::new("/config/rc/actor/create/S45-shell-guard.kai")).await.unwrap();
     rig.assert_stale(&proposal, "S45-shell-guard.kai").await;
 }
 
@@ -1206,8 +1206,8 @@ async fn a_retired_template_and_a_moved_rc_directory_are_refused_as_stale() {
 async fn a_host_local_create_script_present_at_proposal_time_is_refused_at_propose() {
     // An added script, then a local edit under a reviewed name.
     for (path, body) in [
-        ("/config/rc/kohai/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}")),
-        ("/config/rc/kohai/create/S00-stance.kai", format!("set -e\n{MARKER_LINE}")),
+        ("/config/rc/actor/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}")),
+        ("/config/rc/actor/create/S00-stance.kai", format!("set -e\n{MARKER_LINE}")),
     ] {
         let rig = Rig::new(vec![propose_reply("scribe", "kohai-tester"), text_reply("NEVER-CONSUMED")]).await;
         rig.write_rc(path, &body).await;
@@ -1230,8 +1230,8 @@ async fn the_create_lifecycle_runs_no_script_that_differs_from_the_reviewed_pin(
     let vfs = rig.kernel().vfs();
     let template = rig.d.kernel_db().lock().get_character_by_name("kohai-tester").unwrap().unwrap();
     let pin = crate::rc::create_script_pin(vfs, "kohai").await.unwrap();
-    let expected = crate::rc::ExpectedCreate { performer: template.principal_id, rc_dir: s("kohai"), scripts: pin };
-    rig.append_rc("/config/rc/kohai/create/S00-stance.kai", MARKER_LINE).await;
+    let expected = crate::rc::ExpectedCreate { performer: template.principal_id, rc_dir: s("actor"), scripts: pin };
+    rig.append_rc("/config/rc/actor/create/S00-stance.kai", MARKER_LINE).await;
     let caller = KjCaller::new(crate::invocation::Invocation::new(rig.owner, Some(rig.console), SessionId::new()));
     let result = rig.d.context_create_expecting(
         Some("scribe"), None, None, "kohai-tester", false, crate::kj::context::ContextConfigArgs::default(), None, &caller, Some(&expected),
@@ -1249,7 +1249,7 @@ async fn the_create_lifecycle_runs_no_script_that_differs_from_the_reviewed_pin(
 async fn context_create_with_a_stale_performer_writes_nothing() {
     let rig = Rig::new(vec![]).await;
     let pin = crate::rc::create_script_pin(rig.kernel().vfs(), "kohai").await.unwrap();
-    let expected = crate::rc::ExpectedCreate { performer: PrincipalId::new(), rc_dir: s("kohai"), scripts: pin };
+    let expected = crate::rc::ExpectedCreate { performer: PrincipalId::new(), rc_dir: s("actor"), scripts: pin };
     let before = rig.d.kernel_db().lock().list_all_contexts().unwrap().len();
     let caller = KjCaller::new(crate::invocation::Invocation::new(rig.owner, Some(rig.console), SessionId::new()));
     let result = rig.d.context_create_expecting(
@@ -1658,7 +1658,7 @@ mod read_gate {
         let legacy = register_context(&rig.d, Some("legacy-console"), None, model);
         {
             let db = rig.d.kernel_db().lock();
-            db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             db.assign_test_review(legacy, Some(model), None).unwrap();
@@ -1908,7 +1908,7 @@ mod held_privacy {
         let model = PrincipalId::new();
         {
             let db = rig.d.kernel_db().lock();
-            db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: Some(legacy), mcp_hub_ctx: None,
+            db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: Some(legacy), mcp_hub_ctx: None,
                 principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false }).unwrap();
         }

@@ -49,7 +49,7 @@ pub(crate) fn resolve(
 ) -> Result<TurnIdentity, String> {
     let actor = require_performer(actor)?;
     if actor == reviewer {
-        return Err("The performer cannot review its own work. Ask the holder of this context's senpai, or its lineage root, to move it under a senpai another character holds with `kj context set . --senpai '<senpai-context>'`.".to_string());
+        return Err("The performer cannot review its own work. Ask the holder of this context's supervisor, or its lineage root, to move it under a supervisor another character holds with `kj context set . --supervisor '<supervisor-context>'`.".to_string());
     }
     let character = db.get_character(actor)
         .map_err(|e| format!("Could not resolve performer: {e}"))?

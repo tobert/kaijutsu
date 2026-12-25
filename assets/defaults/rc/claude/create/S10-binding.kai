@@ -5,7 +5,7 @@
 # bridge session has had, without `house` or `operator`.
 #
 # Neither placement takes `house`, `operator`, `config-write`, `system`,
-# `admin` or `senpai`; native also leaves out `exec` and `cc`. With a host
+# `admin` or `supervise`; native also leaves out `exec` and `cc`. With a host
 # authority file (`<config-root>/rc/claude/authority.toml`,
 # docs/character-authority.md) the kernel writes the placement's grants and
 # enforces its ceiling; each allow below then repeats a grant, and one the

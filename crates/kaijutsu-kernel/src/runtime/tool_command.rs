@@ -14,6 +14,9 @@ use super::command_result::shell_envelope_to_tool_result;
 use super::embedded_kaish::EmbeddedKaish;
 use super::completion_notice::{wake_on_completion_from_arguments, WakeOnCompletion};
 
+#[cfg(feature = "actor-delivery")]
+mod actor_check;
+
 pub(crate) fn create_operation(
     kernel: &crate::Kernel, call: &CallContext, source: &str, ask: Option<&str>,
 ) -> Result<ShellOperationReceipt, String> {
@@ -109,7 +112,17 @@ impl ToolCommand {
         let completion_receipt = receipt.clone();
         let failure_kernel = self.kernel.clone();
         let background = self.background;
-        let read_only = self.read_only;
+        #[cfg(feature = "actor-delivery")]
+        let tracked = match &receipt {
+            Some(receipt) if wake == WakeOnCompletion::False => self.track_check(receipt).await,
+            _ => false,
+        };
+        #[cfg(not(feature = "actor-delivery"))]
+        let tracked = false;
+        // A detached check settles its own receipt, never the successor's
+        // shell state. Until the job attaches, the durable row blocks sleep.
+        let admission = (!tracked).then_some(self.admission);
+        let read_only = self.read_only || tracked;
         let task_cancel = if background { CancellationToken::new() } else { cancel.child_token() };
         let cancel_guard = task_cancel.clone().drop_guard();
         // A waiting command is killed at its limit, and the model reads what
@@ -129,13 +142,17 @@ impl ToolCommand {
         let hook_depth = crate::mcp::broker::current_hook_depth();
         let slot = self.slot;
         let started = slot.spawn(move |shutdown| crate::mcp::broker::inherit_hook_depth(hook_depth, async move {
-                let _admission = self.admission;
+                let _admission = admission;
                 let stop_command = task_cancel.clone();
                 let run = CommandRunOptions { stdin: self.stdin,
                     context_switch: CommandContextSwitch::Pinned,
-                    hooks: Some(CommandHooks { broker: &self.broker, params: &self.params, max_result_bytes: policy.max_result_bytes }),
-                    state_writeback: if self.read_only { ShellStateWriteBack::Discard } else { ShellStateWriteBack::Persist },
-                    job_output: if background { CommandJobOutput::LiveExecution } else { CommandJobOutput::Settled },
+                    hooks: Some(CommandHooks {
+                        #[cfg(feature = "actor-delivery")]
+                        tracked_check: tracked,
+                        broker: &self.broker, params: &self.params, max_result_bytes: policy.max_result_bytes,
+                    }),
+                    state_writeback: if read_only { ShellStateWriteBack::Discard } else { ShellStateWriteBack::Persist },
+                    job_output: if background && !tracked { CommandJobOutput::LiveExecution } else { CommandJobOutput::Settled },
                     cancel: Some(task_cancel), job_ready: Some(ready_tx), review_notices: Some(notices),
                     judged: self.judged,
                 };

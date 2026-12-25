@@ -298,7 +298,7 @@ async fn banto_role_seeds_block_tooling_but_not_file_writes_body() {
                 Capability::Fork, Capability::Instance(InstanceId::new("builtin.bindings"))] {
         assert!(!binding.allows(&cap), "banto must not allow {cap:?}");
     }
-    for cap in [Capability::Senpai, Capability::Drive, Capability::Drift] {
+    for cap in [Capability::Supervise, Capability::Drive, Capability::Drift] {
         assert!(binding.allows(&cap), "banto needs {cap:?}");
     }
     let call_ctx = CallContext::new(h.creator, ctx, SessionId::new(), KernelId::new())
@@ -542,7 +542,7 @@ async fn only_house_seats_hold_the_house_capability_body() {
     let h = harness().await;
     let root = ensure_root(&h, "amy").await;
     let mut seats = vec![("root", root)];
-    for ty in ["mcp", "banto", "senpai", "kohai", "toolie", "musician"] {
+    for ty in ["mcp", "banto", "supervisor", "actor", "toolie", "musician"] {
         let ctx = create_typed(&h, &format!("seat-{ty}"), ty).await;
         seats.push((ty, ctx));
     }
@@ -570,7 +570,7 @@ fn kohai_loadout_is_a_worker_loadout() {
 
 async fn kohai_loadout_is_a_worker_loadout_body() {
     let h = harness().await;
-    let ctx = create_typed(&h, "kohai-seat", "kohai").await;
+    let ctx = create_typed(&h, "kohai-seat", "actor").await;
     let binding = h.kernel.broker().binding(&ctx).await
         .expect("kohai rc must seed a binding");
     for cap in [Capability::Drift, Capability::Fork, Capability::Exec, Capability::Editor,
@@ -599,9 +599,9 @@ fn senpai_loadout_is_a_narrow_orchestration_loadout() {
 
 async fn senpai_loadout_is_a_narrow_orchestration_loadout_body() {
     let h = harness().await;
-    let ctx = create_typed(&h, "senpai-seat", "senpai").await;
+    let ctx = create_typed(&h, "senpai-seat", "supervisor").await;
     let binding = h.kernel.broker().binding(&ctx).await.expect("senpai rc must seed a binding");
-    for cap in [Capability::Senpai, Capability::Drive, Capability::Drift, Capability::Fork,
+    for cap in [Capability::Supervise, Capability::Drive, Capability::Drift, Capability::Fork,
                 Capability::Exec, Capability::Editor, Capability::Facade("shell".into()),
                 Capability::Instance(InstanceId::new("builtin.file")),
                 Capability::Instance(InstanceId::new("builtin.tasks"))] {
@@ -623,7 +623,7 @@ fn astra_uses_the_senpai_loadout_with_her_own_stance() {
             let h = harness().await;
             let ctx = create_typed(&h, "astra-seat", "astra").await;
             let binding = h.kernel.broker().binding(&ctx).await.expect("Astra binding");
-            assert!(binding.allows(&Capability::Senpai));
+            assert!(binding.allows(&Capability::Supervise));
             assert!(binding.allows(&Capability::Drive));
             assert!(!binding.allows(&Capability::Operator));
             assert!(!binding.is_admin());
@@ -631,7 +631,7 @@ fn astra_uses_the_senpai_loadout_with_her_own_stance() {
             let instructions = blocks.iter()
                 .filter(|block| block.role == kaijutsu_types::Role::System && block.kind == kaijutsu_types::BlockKind::Text)
                 .map(|block| block.content.as_str()).collect::<Vec<_>>();
-            for phrase in ["You are Astra", "plays by ear", "kj wait", "kj drift push .senpai"] {
+            for phrase in ["You are Astra", "plays by ear", "kj wait", "kj drift push .supervisor"] {
                 assert_eq!(instructions.iter().filter(|s| s.contains(phrase)).count(), 1, "{phrase}: {instructions:?}");
             }
             for phrase in ["You are the senpai", "Steering comes from the person"] {

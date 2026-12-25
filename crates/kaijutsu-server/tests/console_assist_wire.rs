@@ -123,17 +123,17 @@ impl Rig {
         let console = {
             let db = kernel.kernel_db.lock();
             db.insert_character(&CharacterRow {
-                rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: bob, name: "bob".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.insert_character(&CharacterRow {
-                rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: scout, name: "scout".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.insert_character(&CharacterRow {
-                rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: PrincipalId::new(), name: TEMPLATE.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -1711,7 +1711,7 @@ mod input_authority {
     fn other_character(rig: &Rig) -> PrincipalId {
         let other = PrincipalId::new();
         rig.kernel.kernel_db.lock().insert_character(&CharacterRow {
-            rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: other, name: format!("other-{}", other.short()), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -2303,7 +2303,7 @@ mod input_authority {
                 let db = self.kernel.kernel_db.lock();
                 let person = PrincipalId::new();
                 db.insert_character(&CharacterRow {
-                    rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                    rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: person, name: name.into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: true,
                 }).unwrap();
@@ -2390,7 +2390,7 @@ mod input_authority {
                 for words in [
                     // Another character's seat, another parent, another loadout.
                     kaijutsu_client::context_create_argv("theirs", &format!("other-{}", other.short()), None),
-                    argv(&["context", "create", common::PERFORMER, "--name", "x", "--senpai", &someone_elses.to_hex()]),
+                    argv(&["context", "create", common::PERFORMER, "--name", "x", "--supervisor", &someone_elses.to_hex()]),
                     argv(&["context", "create", common::PERFORMER, "--name", "x", "--parent", &someone_elses.to_hex()]),
                     argv(&["context", "create", common::PERFORMER, "--name=x"]),
                     argv(&["session", "attach", "--agent", "a", "--session", "s", "--character", "amy"]),

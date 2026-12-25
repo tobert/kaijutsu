@@ -424,6 +424,56 @@ impl KernelDb {
         }
         Ok(())
     }
+
+    pub(super) const RC_DIR_ACTOR_CUTOVER_MIGRATION: &'static str = "rc-dir-actor-cutover-v1";
+
+    /// Move characters still pointing at the retired `senpai` and `kohai` rc
+    /// directories to `supervisor` and `actor` (`docs/actors.md`, "Migration
+    /// and first rehearsal"). Idempotent via `kernel_migrations`.
+    pub(super) fn migrate_rc_dir_actor_cutover(conn: &Connection) -> KernelDbResult<()> {
+        let done: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
+            [Self::RC_DIR_ACTOR_CUTOVER_MIGRATION],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        let recorded_at = now_millis();
+        let mut moved = 0usize;
+        for (from, to) in [("senpai", "supervisor"), ("kohai", "actor")] {
+            let characters: Vec<(PrincipalId, String)> = {
+                let mut stmt = tx.prepare("SELECT principal_id, name FROM characters WHERE rc_dir = ?1 ORDER BY name")?;
+                stmt.query_map([from], |r| Ok((read_principal_id(r, 0)?, r.get(1)?)))?
+                    .collect::<SqliteResult<_>>()?
+            };
+            for (id, name) in characters {
+                tx.execute(
+                    "UPDATE characters SET rc_dir = ?1 WHERE principal_id = ?2",
+                    params![to, blob_param(id.as_bytes())],
+                )?;
+                let note = format!(
+                    "{name}'s rc directory moved from '{from}' to '{to}'; \
+                     `kj binding show` in any context {name} plays checks its bindings, \
+                     and `kj character set '{name}' --rc '<dir>'` names another directory"
+                );
+                info!(character = %name, from, to, "migrated character rc directory to actor vocabulary");
+                tx.execute(
+                    "INSERT INTO context_character_migration_report (kind, context_id, principal_id, note, recorded_at)
+                     VALUES ('rc_dir_renamed', NULL, ?1, ?2, ?3)",
+                    params![blob_param(id.as_bytes()), note, recorded_at],
+                )?;
+                moved += 1;
+            }
+        }
+        tx.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [Self::RC_DIR_ACTOR_CUTOVER_MIGRATION])?;
+        tx.commit()?;
+        if moved > 0 {
+            info!(moved, "migrated characters from senpai/kohai rc directories to supervisor/actor");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

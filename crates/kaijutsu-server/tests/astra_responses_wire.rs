@@ -22,6 +22,16 @@ async fn command(kj: &KernelHandle, root: ContextId, args: &[&str]) -> Option<Va
     result.data
 }
 
+#[cfg(feature = "actor-projection")]
+fn instance(info: &Value, generation: u64) -> &str {
+    let actor = &info["actor_instance"];
+    let id = actor["id"].as_str().expect("actor_instance.id for a kernel worker");
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(actor["current_context"], info["context_id"]);
+    assert_eq!(actor["generation"], generation);
+    id
+}
+
 #[test]
 fn astra_keeps_encrypted_reasoning_across_a_drift_and_into_the_next_turn() {
     run_local(|| async {
@@ -274,7 +284,7 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
             command(&kj, root, &["character", "model", "set", name, model, "--max-tokens", "2048"]).await;
         }
         let ctx = create_context_as(&kj, "lead", &actor).await.unwrap();
-        command(&kj, root, &["context", "create", PERFORMER, "--name", "house", "--senpai", "lead"]).await;
+        command(&kj, root, &["context", "create", PERFORMER, "--name", "house", "--supervisor", "lead"]).await;
         kj.join_context(ctx, "lead").await.unwrap();
         kj.prompt("delegate the check", ctx).await.unwrap();
         for label in ["lead", "house"] {
@@ -285,6 +295,24 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
         assert_eq!(child["reviewer_name"], actor);
         assert_eq!(child["turns"]["llm_calls"], 1);
         assert_eq!(child["last_stop_reason"], "end_turn");
+        #[cfg(feature = "actor-projection")]
+        let projection = {
+            create_context_as(&kj, "peer", &actor).await.unwrap();
+            let lead = command(&kj, root, &["context", "info", "lead"]).await.unwrap();
+            let peer = command(&kj, root, &["context", "info", "peer"]).await.unwrap();
+            assert_eq!(peer["performer"], lead["performer"]);
+            assert_ne!(instance(&peer, 1), instance(&lead, 1));
+            assert_ne!(instance(&child, 1), instance(&lead, 1));
+            assert_eq!(child["supervisor"]["actor_instance_id"], instance(&lead, 1));
+            assert_eq!(child["supervisor"]["context"], ctx.to_hex());
+            // The root created the worker, but the lead reviews its work.
+            let creator = command(&kj, root, &["context", "info", &root.to_hex()]).await.unwrap();
+            assert_eq!(child["created_by"], creator["performer"]);
+            assert_eq!(child["reviewer_id"], lead["performer"]);
+            assert_ne!(child["created_by"], child["reviewer_id"]);
+            assert!(creator["actor_instance"].is_null());
+            (lead, peer)
+        };
         command(&kj, root, &["context", "rotate", "lead", "--migrate", "--drop", "none"]).await;
 
         let next = connect_client(addr).await;
@@ -294,9 +322,27 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
         assert_eq!(lead["predecessor"]["id"], ctx.to_hex());
         assert_eq!(lead["reviewer_name"], kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT);
         assert_eq!(lead["resolved_model"], "lead");
-        assert_eq!(after["senpai"]["context"], lead["context_id"]);
+        assert_eq!(after["supervisor"]["context"], lead["context_id"]);
         assert_eq!(after["reviewer_name"], actor);
         assert_eq!(after["context_id"], child["context_id"]);
+        #[cfg(feature = "actor-projection")]
+        {
+            let (lead_before, peer_before) = projection;
+            assert_eq!(instance(&lead, 2), instance(&lead_before, 1));
+            assert_ne!(lead["context_id"], ctx.to_hex());
+            assert_eq!(after["actor_instance"], child["actor_instance"]);
+            assert_eq!(after["supervisor"]["actor_instance_id"], instance(&lead, 2));
+            assert_eq!(after["created_by"], child["created_by"]);
+            assert_eq!(after["reviewer_id"], child["reviewer_id"]);
+            let other = command(&rejoined, root, &["context", "info", "peer"]).await.unwrap();
+            assert_eq!(other["actor_instance"], peer_before["actor_instance"]);
+            command(&rejoined, root, &["context", "set", "house", "--supervisor", "peer"]).await;
+            let moved = command(&rejoined, root, &["context", "info", "house"]).await.unwrap();
+            assert_eq!(moved["supervisor"]["context"], other["context_id"]);
+            assert_eq!(moved["supervisor"]["actor_instance_id"], instance(&other, 1));
+            assert_eq!(moved["actor_instance"], child["actor_instance"]);
+            assert_eq!(moved["reviewer_id"], child["reviewer_id"]);
+        }
         let house = kaijutsu_types::ContextId::parse(child["context_id"].as_str().unwrap()).unwrap();
         rejoined.join_context(house, "house").await.unwrap();
         rejoined.prompt("human follow-up", house).await.unwrap();

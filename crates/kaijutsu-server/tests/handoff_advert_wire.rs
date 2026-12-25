@@ -65,11 +65,11 @@ fn handoff_advert_uses_the_bound_shell_and_survives_a_missing_skill() {
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &kernel.list_contexts().await.unwrap()).unwrap().context_id;
-        for character in ["senpai", "astra"] {
+        for character in ["supervisor", "astra"] {
             let result = kernel.execute_kj_quiet(root, &["character", "create", character, "--rc", character].map(String::from)).await.unwrap();
             assert_eq!(result.exit_code, 0, "{character}: {}", result.stderr);
         }
-        let senpai = create(&kernel, root, "handoff-senpai", "senpai").await;
+        let senpai = create(&kernel, root, "handoff-senpai", "supervisor").await;
         let astra = create(&kernel, root, "handoff-astra", "astra").await;
         let control = create(&kernel, root, "handoff-control", PERFORMER).await;
         for (context, advertised) in [(senpai, true), (astra, true), (control, false)] {
@@ -88,7 +88,7 @@ fn handoff_advert_uses_the_bound_shell_and_survives_a_missing_skill() {
 
         // Hide the entire entry so the rest of the catalog remains valid.
         server.kernel.vfs().rename(Path::new("/config/skills/handoff"), Path::new("/config/skills/.missing-handoff")).await.unwrap();
-        for character in ["senpai", "astra"] {
+        for character in ["supervisor", "astra"] {
             let context = create(&kernel, root, &format!("{character}-without-skill"), character).await;
             check_create_output(&kernel, context, true).await;
             let (error, read) = bound_shell(&server, context, READ).await;

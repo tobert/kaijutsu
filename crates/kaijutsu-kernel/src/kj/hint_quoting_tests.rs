@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// rest is prose naming `kj` itself.
 const ALLOWED: &[&str] = &[
     "which always asks",
-    "its direct kohai",
+    "its direct actor",
     "a kj key is at most",
     "create only under a context",
     "Bare `kj play <path|--cas>`",
@@ -144,9 +144,9 @@ fn kernel_hints_quote_their_placeholders() {
 fn scanner_flags_unquoted_and_passes_quoted() {
     assert_eq!(unquoted_placeholders("format!(\"run `kj ledger allow {id}`\")"), vec!["{id}"]);
     assert_eq!(unquoted_placeholders("\"kj context switch {}\""), vec!["{}"]);
-    assert_eq!(unquoted_placeholders("`kj context set <ctx> --senpai <ctx>`"), vec!["<ctx>", "<ctx>"]);
+    assert_eq!(unquoted_placeholders("`kj context set <ctx> --supervisor <ctx>`"), vec!["<ctx>", "<ctx>"]);
     assert_eq!(unquoted_placeholders("`kj ledger allow '{id}'`"), Vec::<String>::new());
-    assert_eq!(unquoted_placeholders("`kj context set . --senpai .parent`"), Vec::<String>::new());
+    assert_eq!(unquoted_placeholders("`kj context set . --supervisor .parent`"), Vec::<String>::new());
     assert_eq!(unquoted_placeholders("\"kj board {verb}: principal\""), Vec::<String>::new());
     assert_eq!(unquoted_placeholders("\"kj cache list: {e}\""), Vec::<String>::new());
     assert_eq!(unquoted_placeholders("\"kj cache add --max-tokens <n>,\""), vec!["<n>"]);

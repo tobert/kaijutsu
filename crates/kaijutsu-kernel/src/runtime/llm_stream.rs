@@ -29,6 +29,8 @@ use crate::runtime::interrupt::ContextInterruptState;
 use super::turn_state::{ConversationCache, Disposition, TurnLease};
 use crate::kj::yield_intent::YieldIntent;
 
+#[cfg(feature = "actor-delivery")]
+mod actor_reminders;
 mod instructions;
 mod lifetime;
 mod write_point;
@@ -824,10 +826,10 @@ pub(super) async fn spawn_admitted_turn(
     // rc sections come from `(Role::System, BlockKind::Text)` blocks in the
     // conversation — typically dropped in by rc-on-create/-on-fork. They
     // land before the `<situation>` addendum.
-    let senpai = match crate::llm::system_prompt::senpai_fact(&kernel_db.lock(), context_id) {
+    let supervisor = match crate::llm::system_prompt::supervisor_fact(&kernel_db.lock(), context_id) {
         Ok(fact) => fact,
         Err(e) => {
-            tracing::error!("senpai fact read failed for context {context_id}: {e}");
+            tracing::error!("supervisor fact read failed for context {context_id}: {e}");
             return Err(format!("Could not read this context's performer: {e}. The turn was stopped."));
         }
     };
@@ -838,7 +840,7 @@ pub(super) async fn spawn_admitted_turn(
         provider: Some(backend_name.clone()),
         model: Some(model_name.clone()),
         performer: Some(performer.clone()),
-        senpai,
+        supervisor,
     };
     let rc_sections = match crate::read_system_prompt_sections(&documents, context_id) {
         Ok(sections) => sections,
@@ -2453,6 +2455,21 @@ async fn run_llm_stream(
         );
     }
 
+    // Deliver the notice through the same mailbox as other kernel instructions.
+    // It can join an existing system-message tool result; never inject a second
+    // text copy or spend a separate turn to display it.
+    let mut carried_input: Vec<kaijutsu_types::BlockId> = Vec::new();
+    #[cfg(feature = "actor-delivery")]
+    match actor_reminders::emit(&documents, context_id, &messages, context_window) {
+        Ok(true) => {
+            deliver_live_input(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id,
+                mailbox, conversation_cache.media_cache(), &mut messages, &mut after_block_id,
+                &mut carried_input, Delivery::Instruction).await?;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(%context_id, "could not record the context reminder: {e}"),
+    }
+
     // Name what this turn costs when it does not extend the last request: a
     // hydration that applied an exclusion or an edit, or a sliding window.
     let sent_prefix = crate::llm::prefix::SentPrefix::of(Some(&system_prompt), &tools, &messages);
@@ -2503,8 +2520,6 @@ async fn run_llm_stream(
     let mut output_block_id: Option<kaijutsu_types::BlockId> = None;
     // Structured stop reason for `TurnFlow::Completed`; every loop `break` sets this.
     let mut stop_reason_out = TurnStopReason::EndTurn;
-    // Input blocks carried into the next request, settled after that inference completes.
-    let mut carried_input: Vec<kaijutsu_types::BlockId> = Vec::new();
     // A retry still needs the same wake. A completed inference ends that
     // obligation, even when its tools require another ordinary request.
     let mut completion_wake: Option<super::completion_notice::LiveCompletion> = None;
@@ -3758,6 +3773,7 @@ mod closing_completion_tests {
                         let rotation = PendingRotation {
                             predecessor: context, successor: ContextId::new(), name: "player".into(),
                             principal: actor, actor, reviewer: None, session: kaijutsu_types::SessionId::new(),
+                            continue_successor: false,
                         };
                         assert!(matches!(kernel.turns().begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
                         assert!(!kernel.turns().commit_yield(&lease, YieldIntent::Inert { reason: "discard".into() }));
@@ -3840,7 +3856,8 @@ mod closing_completion_tests {
             let lease = kernel.turns().begin(context);
             kernel.turns().open_ingress(context, lease.id(), lease.interrupt());
             let rotation = PendingRotation { predecessor: context, successor: ContextId::new(), name: "leaving".into(),
-                principal: actor, actor, reviewer: None, session: kaijutsu_types::SessionId::new() };
+                principal: actor, actor, reviewer: None, session: kaijutsu_types::SessionId::new(),
+                continue_successor: false };
             let reservation = kernel.turns().try_reserve_rotation(context).unwrap();
             assert!(matches!(kernel.turns().begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
             if terminal { lease.record_done(crate::rc::DoneReport { status: "done".into(), feedback: "checked".into() }); }

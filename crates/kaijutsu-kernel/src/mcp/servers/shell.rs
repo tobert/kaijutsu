@@ -333,6 +333,20 @@ impl ShellServer {
         })
     }
 
+    /// Whether this shell call may carry a kernel-bound model request origin.
+    /// Only the real writable foreground model shell qualifies: read-only,
+    /// background, replay, hook, rc and joined shells never claim an origin.
+    #[cfg(feature = "actor-delivery")]
+    fn model_shell_origin(
+        &self,
+        params: &ShellParams,
+        inv: &crate::invocation::Invocation,
+    ) -> Option<crate::invocation::ShellOrigin> {
+        if self.read_only || params.run_in_background || params.stdin.is_some() { return None; }
+        yield_intent::standalone_kj(&params.command)?;
+        inv.bound_shell_origin()
+    }
+
 }
 
 #[async_trait]
@@ -426,6 +440,8 @@ impl McpServerLike for ShellServer {
         // An approved writable submission carries the directory it authorized.
         let mut cwd_source = ShellCwd::Context;
         let mut judged = Vec::new();
+        #[cfg(feature = "actor-delivery")]
+        let mut shell_origin = self.model_shell_origin(&parsed, &ctx.inv);
         if !self.read_only {
             // A submission that does not parse is refused here, before the
             // gate — a human is never asked to approve text that cannot be
@@ -449,11 +465,25 @@ impl McpServerLike for ShellServer {
                     ctx.inv.clone(),
                 )
             };
+            #[cfg(feature = "actor-delivery")]
+            if let Some(origin) = shell_origin.as_mut() {
+                origin.delivery = match crate::kj::drift::ActorPlan::capture(&dispatcher.kernel_db().lock(), &caller, &parsed.command) {
+                    Ok(plan) => plan.map(Arc::new),
+                    Err(why) => return Ok(rejected(&format!("kj drift: {why}; nothing was sent"))),
+                };
+            }
             // The gate records a durable ask without waiting. The ask carries
             // the command, so the approval worker runs it once when it is
             // allowed; a retry of the same call does not.
             let gate_config =
                 crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
+            #[cfg(feature = "actor-delivery")]
+            if let Some(plan) = shell_origin.as_ref().and_then(|origin| origin.delivery.as_ref())
+                && let Ok(config) = &gate_config
+                && let Err(why) = plan.authorize(&dispatcher.kernel_db().lock(), &caller, config)
+            {
+                return Ok(rejected(&format!("kj drift: {why}; assignments need a standing allow, not approval replay. Nothing was sent.")));
+            }
             let outcome = crate::kj::gate::run_gate(
                 dispatcher.kernel(),
                 &caller,
@@ -537,19 +567,23 @@ impl McpServerLike for ShellServer {
 
         let semantic_index = dispatcher.semantic_index();
         let block_source = dispatcher.block_source();
-        let kaish = EmbeddedKaish::for_context(
-            &dispatcher,
-            if self.read_only { "model-shell-ro" } else { "model-shell" },
-            ShellIdentity {
-                requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
-                context: context, session: ctx.inv.session_id,
-            },
-            if self.read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent }, cwd_source,
-            semantic_index,
-            block_source,
+        let identity = ShellIdentity {
+            requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
+            context: context, session: ctx.inv.session_id,
+        };
+        let shell_name = if self.read_only { "model-shell-ro" } else { "model-shell" };
+        let shell_policy = if self.read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent };
+        #[cfg(feature = "actor-delivery")]
+        let built = EmbeddedKaish::for_context_with_origin(
+            &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source, shell_origin,
         )
-        .await
-        .map_err(|e| McpError::Protocol(format!("materialize context shell: {e}")))?;
+        .await;
+        #[cfg(not(feature = "actor-delivery"))]
+        let built = EmbeddedKaish::for_context(
+            &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source,
+        )
+        .await;
+        let kaish = built.map_err(|e| McpError::Protocol(format!("materialize context shell: {e}")))?;
 
         let timeout = resolve_command_timeout(parsed.timeout_ms, dispatcher.kernel().timeouts())
             .map_err(|message| McpError::InvalidParams(serde::de::Error::custom(message)))?;
@@ -858,6 +892,192 @@ mod tests {
         assert!(!result.is_error, "echo should not be an error");
         let out = body_of(&result)["stdout"].as_str().unwrap_or_default().to_string();
         assert!(out.contains("hello-shell"), "stdout missing, got: {out:?}");
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    #[tokio::test]
+    async fn actor_delivery_crosses_the_gated_shell_as_one_literal_call() {
+        use crate::kj::test_helpers::register_rooted_context;
+        use crate::vfs::VfsOps;
+        use kaijutsu_types::BlockKind;
+        let (broker, d) = wired().await;
+        d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nallow = [\"kj drift push\"]\n").await.unwrap();
+        let sender = register_rooted_context(&d, Some("sender"), PrincipalId::new());
+        let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
+        let mut cc = actor_caller(&broker, &d, sender).await;
+        d.kernel_db().lock().in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
+        d.block_store().load_one_from_db(worker).unwrap();
+        let command = "kj drift push 'worker' --assign --reply-to . 'review this'";
+        let drifts = || d.block_store().block_snapshots(worker).unwrap().into_iter()
+            .filter(|b| b.kind == BlockKind::Drift).collect::<Vec<_>>();
+        let result = broker.call_tool(call_write(command), &cc, CancellationToken::new()).await.unwrap();
+        let response = body_of(&result);
+        let received = drifts();
+        assert_eq!(received.len(), 1, "{response}");
+        assert!(received[0].content.starts_with("[assignment "), "{response}: {:?}", received[0].content);
+        assert!(received[0].content.ends_with("]\nreview this"));
+        assert!(response["stdout"].as_str().unwrap().contains("delivered"), "{response}");
+        for source in [
+            "kj drift push worker --assign --reply-to worker 'wrong route'",
+            "kj drift push worker --assign --stage 'no staging'",
+            "kj drift push worker --assignment nope 'not a reply'",
+            "kj drift push worker --assign 'before'; kj drift push worker --assign 'after'",
+        ] {
+            let result = broker.call_tool(call_write(source), &cc, CancellationToken::new()).await.unwrap();
+            assert!(result.is_error, "{source}: {}", body_of(&result));
+            assert_eq!(drifts().len(), 1, "{source}");
+        }
+        cc.inv.continuation = None;
+        let result = broker.call_tool(call_write(command), &cc, CancellationToken::new()).await.unwrap();
+        assert!(result.is_error, "a turn variable is not a bound origin: {}", body_of(&result));
+        assert_eq!(drifts().len(), 1);
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    async fn actor_caller(broker: &Arc<Broker>, d: &crate::kj::KjDispatcher, context: ContextId) -> CallContext {
+        use crate::kj::test_helpers::test_reviewer_principal;
+        use kaijutsu_types::{BlockId, TurnId};
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Drift);
+        broker.set_binding(context, binding.clone()).await.unwrap();
+        let mut db = d.kernel_db().lock();
+        db.upsert_context_binding(context, &binding).unwrap();
+        db.in_transaction(|tx| tx.start_actor_instance(context)).unwrap();
+        let who = db.context_holder(context).unwrap().unwrap();
+        let mut caller = CallContext::new(test_reviewer_principal(), context, SessionId::new(), d.kernel_id())
+            .with_actor(who, Some(test_reviewer_principal()));
+        let turn = TurnId::new();
+        let epoch = db.begin_continuation(context, 1).unwrap().epoch;
+        db.begin_turn(&crate::TurnStart {
+            turn_id: turn, context_id: context, performer: who, role: crate::model_resolution::MODEL.into(),
+            provider: "mock".into(), model: "fixture".into(), started_at: 1,
+        }).unwrap();
+        caller.inv.bind_turn(turn, Some(epoch));
+        caller.inv.tool_call = Some(BlockId::new(context, who, 1));
+        caller
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    #[tokio::test]
+    async fn actor_delivery_retry_uses_the_original_push_policy_and_exact_message() {
+        use crate::kj::test_helpers::register_rooted_context;
+        use crate::vfs::VfsOps;
+        let (broker, d) = wired().await;
+        d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nallow = [\"kj drift push\"]\n").await.unwrap();
+        let sender = register_rooted_context(&d, Some("sender"), PrincipalId::new());
+        let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
+        let mut cc = actor_caller(&broker, &d, sender).await;
+        d.kernel_db().lock().in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
+        // Reserve before the worker's document is resident. No drift can land yet.
+        assert!(!d.block_store().contains(worker));
+        let first = broker.call_tool(call_write("kj drift push worker --assign 'one'"), &cc, CancellationToken::new()).await.unwrap();
+        assert!(first.is_error, "{}", body_of(&first));
+        let pending = d.kernel_db().lock().actor_assignments(&cc.inv).unwrap().remove(0);
+        assert_eq!(pending.state, "queued");
+        let id = pending.goal_id.to_hex();
+        d.block_store().load_one_from_db(worker).unwrap();
+        let wrong = format!("kj drift push 'sender' --retry-message '{id}'");
+        cc.inv.tool_call.as_mut().unwrap().seq += 1;
+        let refused = broker.call_tool(call_write(&wrong), &cc, CancellationToken::new()).await.unwrap();
+        assert!(refused.is_error && body_of(&refused).to_string().contains("original recipient"));
+        let retry = format!("kj drift push 'worker' --retry-message '{id}'");
+        cc.inv.tool_call.as_mut().unwrap().seq += 1;
+        let recovered = broker.call_tool(call_write(&retry), &cc, CancellationToken::new()).await.unwrap();
+        let receipt = body_of(&recovered);
+        assert_eq!(receipt["data"]["message"], id, "{receipt}");
+        cc.inv.tool_call.as_mut().unwrap().seq += 1;
+        let duplicate = broker.call_tool(call_write(&retry), &cc, CancellationToken::new()).await.unwrap();
+        assert!(body_of(&duplicate).to_string().contains("already delivered"));
+        let blocks = d.block_store().block_snapshots(worker).unwrap();
+        let received: Vec<_> = blocks.iter().filter(|b| b.kind == kaijutsu_types::BlockKind::Drift).collect();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].content.ends_with("]\none"));
+        assert_eq!(d.kernel_db().lock().actor_assignments(&cc.inv).unwrap()[0].state, "open");
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    #[tokio::test]
+    async fn actor_delivery_reply_can_use_an_actual_direct_edge_but_not_a_label() {
+        use crate::kj::test_helpers::register_rooted_context;
+        use crate::vfs::VfsOps;
+        let (broker, d) = wired().await;
+        d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\n").await.unwrap();
+        let parent = register_rooted_context(&d, Some("parent"), PrincipalId::new());
+        let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
+        d.kernel_db().lock().set_context_senpai(worker, Some(parent)).unwrap();
+        let sender = actor_caller(&broker, &d, parent).await;
+        let reviewer = actor_caller(&broker, &d, worker).await;
+        for ctx in [parent, worker] { d.block_store().load_one_from_db(ctx).unwrap(); }
+        let sent = broker.call_tool(call_write("kj drift push worker --assign 'review'"), &sender, CancellationToken::new()).await.unwrap();
+        assert!(!sent.is_error, "{}", body_of(&sent));
+        let decoy = register_rooted_context(&d, Some(".reply-to"), PrincipalId::new());
+        d.kernel_db().lock().set_context_senpai(worker, Some(decoy)).unwrap();
+        let blocked = broker.call_tool(call_write("kj drift push .reply-to 'no grant'"), &reviewer, CancellationToken::new()).await.unwrap();
+        assert!(blocked.is_error && body_of(&blocked).to_string().contains("standing allow"), "{}", body_of(&blocked));
+        assert_eq!(d.kernel_db().lock().actor_assignments(&sender.inv).unwrap()[0].state, "open");
+        assert!(approval_ledger::ask::list_pending(d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+        d.kernel_db().lock().set_context_senpai(worker, Some(parent)).unwrap();
+        let reply = broker.call_tool(call_write("kj drift push .reply-to 'accepted'"), &reviewer, CancellationToken::new()).await.unwrap();
+        assert!(!reply.is_error, "{}", body_of(&reply));
+        let rows = d.kernel_db().lock().actor_assignments(&sender.inv).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "complete");
+        assert_eq!(rows[0].supervisor, Some(parent));
+        assert_eq!(d.block_store().block_snapshots(parent).unwrap().iter().filter(|b| b.kind == kaijutsu_types::BlockKind::Drift).count(), 1);
+    }
+
+    /// Only the real writable foreground model shell can hand the bound
+    /// request origin to its `kj` builtin. Read-only and background calls,
+    /// unbound invocations, and shells rebuilt from variables carry nothing.
+    #[cfg(feature = "actor-delivery")]
+    #[test]
+    fn only_a_writable_foreground_model_shell_carries_request_origin() {
+        use crate::invocation::Invocation;
+        use kaijutsu_types::{BlockId, TurnId};
+        let principal = PrincipalId::new();
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = ContextId::new();
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        let call = BlockId::new(context, actor, 1);
+        let mut inv = Invocation::new(principal, Some(context), session).with_actor(actor, Some(reviewer));
+        inv.tool_call = Some(call);
+        inv.bind_turn(turn, Some(7));
+        let identity = ShellIdentity {
+            requester: principal, performer: actor, reviewer: Some(reviewer), context, session,
+        };
+        let params = |run_in_background| ShellParams {
+            command: "kj context info .".into(),
+            stdin: None,
+            run_in_background,
+            wake_on_completion: false,
+            timeout_ms: None,
+        };
+        let foreground = params(false);
+        let background = params(true);
+        let writable = ShellServer::new(Weak::new());
+        let read_only = ShellServer::new_read_only(Weak::new());
+        assert!(writable.model_shell_origin(&foreground, &inv).is_some());
+        for source in ["kj drift push worker --assign 'x' &", "kj context info .; kj drift push worker --assign 'x'",
+            "kj drift push $worker --assign 'x'", "echo $(kj drift push worker --assign 'x')", "kj drift push worker --assign 'x' > file"] {
+            let mut other = params(false);
+            other.command = source.to_string();
+            assert!(writable.model_shell_origin(&other, &inv).is_none(), "{source}");
+        }
+        assert!(writable.model_shell_origin(&background, &inv).is_none(), "background cannot claim");
+        assert!(read_only.model_shell_origin(&foreground, &inv).is_none(), "read-only cannot claim");
+        let unbound = Invocation::new(principal, Some(context), session);
+        assert!(writable.model_shell_origin(&foreground, &unbound).is_none());
+        let vars = inv.shell_vars();
+        let vars_only = Invocation::from_shell(&identity, Some(context), |name| vars.get(name).cloned()).unwrap();
+        assert!(writable.model_shell_origin(&foreground, &vars_only).is_none(), "KJ_TURN alone cannot claim");
+        let delivered = vars_only.with_shell_origin(writable.model_shell_origin(&foreground, &inv));
+        assert_eq!(delivered.request_origin(), Some((context, turn, 7)));
+        assert_eq!(delivered.request_origin_tool_call(), Some(call));
     }
 
     /// A model's shell command sees the turn it runs in as `KJ_TURN`, and
@@ -1179,7 +1399,7 @@ mod tests {
         let principal = PrincipalId::new();
         let reviewer = PrincipalId::new();
         let ctx_id = register_context(&d, Some("ledger-shw"), None, principal);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: reviewer, name: "reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().assign_test_review(ctx_id, Some(principal), Some(reviewer)).unwrap();
@@ -1501,9 +1721,9 @@ mod tests {
         d.reload_llm_registry().await.unwrap();
         let caller = test_caller();
         for argv in [
-            &["character", "create", "terse", "--rc", "kohai"][..],
+            &["character", "create", "terse", "--rc", "actor"][..],
             &["character", "model", "set", "terse", "deepseek/deepseek-flash", "--preview-kib", "4"],
-            &["character", "create", "roomy", "--rc", "kohai"],
+            &["character", "create", "roomy", "--rc", "actor"],
             &["character", "model", "set", "roomy", "deepseek/deepseek-flash"],
         ] {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2563,7 +2783,7 @@ mod tests {
                 let reviewer = PrincipalId::new();
                 let context = crate::kj::test_helpers::register_rooted_context(&d, Some("tool-review"), principal);
                 d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
-                d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: reviewer, name: "tool-reviewer".into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -2910,7 +3130,7 @@ mod tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&d, Some("async-pending"), None, principal);
         d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: reviewer, name: "reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().assign_test_review(context, Some(principal), Some(reviewer)).unwrap();

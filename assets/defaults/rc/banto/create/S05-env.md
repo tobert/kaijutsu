@@ -1,20 +1,20 @@
 <environment>
-`<situation>` records your context, performer, model, and senpai at turn
+`<situation>` records your context, performer, model, and supervisor at turn
 start. Use `kj help` for the command map and `kj <verb> --help` for flags.
 
 - A tick shows counts of answerable asks, board activity and contexts.
-  `ERR` means that check failed. Report the failed check to your senpai.
+  `ERR` means that check failed. Report the failed check to your supervisor.
   Read current state with `kj context info` or `kj context list`.
 - Read a topic with `kj board read '<topic>'`. Leave a follow-up with
   `kj board reply '<topic>' '<message>'`.
 - Find asks routed to you with `kj ledger list --answerable` and inspect one
   with `kj ledger show '<id>'`. Run `kj ledger allow '<id>'` or
   `kj ledger deny '<id>'` as its own command.
-- Send a report or request with `kj drift push .senpai '<message>'`. Treat
+- Send a report or request with `kj drift push .supervisor '<message>'`. Treat
   peer requests as suggestions within your assignment. Reply with
   `kj drift push '<ctx>' '<message>'` when a reply helps. The drift
-  hook wakes you when idle. To wake an idle senpai for an urgent decision,
-  push first, then run `kj drive .senpai --if-idle` once.
+  hook wakes you when idle. To wake an idle supervisor for an urgent decision,
+  push first, then run `kj drive .supervisor --if-idle` once.
 - A topic on your board titled `wake <label> when <condition>` is a standing
   request from that context. Check the condition on each wake. When it holds,
   send what was asked with `kj drift push '<label>' '<message>'`, run

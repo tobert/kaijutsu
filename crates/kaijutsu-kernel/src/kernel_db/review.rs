@@ -36,7 +36,7 @@ impl GovernedAct {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Egress => "change its egress list",
-            Self::Move => "move it to another senpai",
+            Self::Move => "move it to another supervisor",
             Self::Escalate => "escalate its asks",
             Self::Rotate => "rotate it",
             Self::Archive => "archive it",
@@ -162,13 +162,13 @@ impl KernelDb {
         while let Some(senpai) = at {
             if !visited.insert(senpai) {
                 return Err(KernelDbError::Corrupt(format!(
-                    "context {} is its own senpai ancestor; the senpai chain has a cycle",
+                    "context {} is its own supervisor ancestor; the supervisor chain has a cycle",
                     self.context_name(senpai)
                 )));
             }
             let row = self
                 .get_context(senpai)?
-                .ok_or_else(|| KernelDbError::NotFound(format!("senpai context {}", senpai.short())))?;
+                .ok_or_else(|| KernelDbError::NotFound(format!("supervisor context {}", senpai.short())))?;
             if let Some(performer) = row.performer {
                 return Ok(Some((senpai, performer)));
             }
@@ -229,7 +229,7 @@ impl KernelDb {
                 if !passed {
                     let who = past.map_or_else(String::new, |p| self.name_for(p));
                     return Err(KernelDbError::NoReviewerAbove(format!(
-                        "{who} holds no senpai context on the chain above {}; it was assigned by hand, so name the next reviewer explicitly",
+                        "{who} holds no supervisor context on the chain above {}; it was assigned by hand, so name the next reviewer explicitly",
                         self.context_name(at.context_id)
                     )));
                 }
@@ -237,13 +237,22 @@ impl KernelDb {
             };
             if !visited.insert(senpai_id) {
                 return Err(KernelDbError::Corrupt(format!(
-                    "context {} is its own senpai ancestor; the senpai chain has a cycle",
+                    "context {} is its own supervisor ancestor; the supervisor chain has a cycle",
                     self.context_name(senpai_id)
                 )));
             }
             let above = self.get_context(senpai_id)?.ok_or_else(|| {
-                KernelDbError::NotFound(format!("senpai context {} has no row, so the climb cannot continue", senpai_id.short()))
+                KernelDbError::NotFound(format!("supervisor context {} has no row, so the climb cannot continue", senpai_id.short()))
             })?;
+            #[cfg(feature = "actor-delivery")]
+            if above.is_archived() && let Some(id) = self.dormant_supervisor(senpai_id)? {
+                // The actor still supervises the child but cannot receive a
+                // review. Its own supervisor may have rotated during sleep.
+                passed |= above.performer == past;
+                senpai = Some(self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?);
+                below = Some(above);
+                continue;
+            }
             let under = below.as_ref().map_or_else(|| "the new context".to_string(), |b| self.context_name(b.context_id));
             let Some(holder) = above.performer else {
                 senpai = above.senpai_ctx;
@@ -265,12 +274,12 @@ impl KernelDb {
             return match self.get_character(holder)? {
                 Some(sheet) if sheet.retired_at.is_none() => Ok(EffectiveReviewer::Assigned(holder)),
                 Some(sheet) => Err(KernelDbError::Validation(format!(
-                    "{} is {}, the senpai of {under}, and is retired; routing does not pass over a retired character: \
-                     move {under} to another senpai with `kj context set '<ctx>' --senpai '<ctx>'`",
+                    "{} is {}, the supervisor of {under}, and is retired; routing does not pass over a retired character: \
+                     move {under} to another supervisor with `kj context set '<ctx>' --supervisor '<ctx>'`",
                     sheet.name, self.context_name(above.context_id)
                 ))),
                 None => Err(KernelDbError::Corrupt(format!(
-                    "the character of {}, the senpai of {under}, has no character sheet",
+                    "the character of {}, the supervisor of {under}, has no character sheet",
                     self.context_name(above.context_id)
                 ))),
             };
@@ -283,7 +292,7 @@ impl KernelDb {
         let name = origin.map_or_else(|| self.context_name(at.context_id), |context| self.context_name(context));
         if !confirm_at_top {
             return Err(KernelDbError::NoReviewerAbove(format!(
-                "context {} has no senpai, so nobody is above it",
+                "context {} has no supervisor, so nobody is above it",
                 self.context_name(at.context_id)
             )));
         }
@@ -308,9 +317,9 @@ impl KernelDb {
     fn nobody_reviews(&self, who: Option<String>, actor: PrincipalId, name: &str, at: &ContextRow) -> KernelDbError {
         let who = who.unwrap_or_else(|| actor.short());
         KernelDbError::Validation(format!(
-            "nobody reviews {who} in context {name}: {} has no senpai above it, and only the live \
-             root character holding a root console confirms its own statements; give the context a senpai \
-             with `kj context set '<ctx>' --senpai '<ctx>'`",
+            "nobody reviews {who} in context {name}: {} has no supervisor above it, and only the live \
+             root character holding a root console confirms its own statements; give the context a supervisor \
+             with `kj context set '<ctx>' --supervisor '<ctx>'`",
             self.context_name(at.context_id)
         ))
     }
@@ -322,11 +331,11 @@ impl KernelDb {
         let (top, performer) = self.lineage_top(context_id)?;
         let top_name = self.context_name(top);
         let Some(performer) = performer else {
-            return Ok(Err(format!("the senpai chain ends at {top_name}, which is not a root console")));
+            return Ok(Err(format!("the supervisor chain ends at {top_name}, which is not a root console")));
         };
         Ok(match self.get_character(performer)? {
             Some(sheet) if !sheet.root => Err(format!(
-                "{} holds {top_name} at the top of this senpai chain and is not a root character",
+                "{} holds {top_name} at the top of this supervisor chain and is not a root character",
                 sheet.name
             )),
             Some(sheet) if sheet.retired_at.is_some() => Err(format!(
@@ -396,11 +405,11 @@ impl KernelDb {
         match consoles.as_slice() {
             [only] => Ok(*only),
             [] => Err(KernelDbError::Validation(
-                "the kernel has no live root character with a console, so a new context has no senpai to answer to".into(),
+                "the kernel has no live root character with a console, so a new context has no supervisor to answer to".into(),
             )),
             _ => Err(KernelDbError::Validation(format!(
                 "the kernel has {} live roots and the context it was made from reaches none of their consoles, \
-                 so a new context has no senpai to answer to; run it from a context under a root console",
+                 so a new context has no supervisor to answer to; run it from a context under a root console",
                 consoles.len()
             ))),
         }
@@ -487,7 +496,7 @@ impl KernelDb {
             _ => String::new(),
         };
         Ok(Err(format!(
-            "only {}'s senpai ({holder_name}){own} or its lineage root ({root_name}) may {}",
+            "only {}'s supervisor ({holder_name}){own} or its lineage root ({root_name}) may {}",
             self.context_name(target), act.as_str()
         )))
     }
@@ -498,7 +507,7 @@ impl KernelDb {
     /// `Err` is the refusal.
     pub fn may_place_under(&self, senpai: ContextId, actor: PrincipalId) -> KernelDbResult<Result<Authority, String>> {
         let row = self.get_context(senpai)?.ok_or_else(|| KernelDbError::NotFound(format!(
-            "senpai context {}", senpai.short()
+            "supervisor context {}", senpai.short()
         )))?;
         let holder = match row.performer {
             Some(performer) => Some(performer),

@@ -354,6 +354,42 @@ fn house_capability_migrates_onto_pre_existing_bindings_once() {
     assert!(holds(&db, ids["mcp"]), "a second run changes nothing else");
 }
 
+#[test]
+fn supervise_capability_migration_moves_senpai_to_supervise_once() {
+    use crate::mcp::{Capability, ContextToolBinding};
+
+    let mut db = KernelDb::temporary().unwrap();
+    let owner = PrincipalId::new();
+    let ws = db.get_or_create_default_workspace(owner).unwrap();
+    let row = make_context_row(Some("lead"));
+    insert_context_with_doc(&db, &row, ws);
+
+    let mut b = ContextToolBinding::new();
+    b.grant(Capability::Drive);
+    db.upsert_context_binding(row.context_id, &b).unwrap();
+    // Simulate a pre-cutover database storing the old `senpai` authority token.
+    db.conn.execute(
+        "INSERT INTO context_binding_authorities (context_id, authority) VALUES (?1, 'senpai')",
+        [blob_param(row.context_id.as_bytes())],
+    ).unwrap();
+    db.conn.execute(
+        "DELETE FROM kernel_migrations WHERE name = ?1",
+        [KernelDb::SUPERVISE_CAPABILITY_MIGRATION],
+    ).unwrap();
+
+    KernelDb::apply_additive_migrations(&db.conn).unwrap();
+
+    let after = db.get_context_binding(row.context_id).unwrap().unwrap();
+    assert!(after.allows(&Capability::Supervise), "senpai authority should migrate to supervise");
+    assert!(after.allows(&Capability::Drive), "other authorities stay intact");
+    let old_rows: i64 = db.conn.query_row(
+        "SELECT COUNT(*) FROM context_binding_authorities WHERE authority = 'senpai'",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(old_rows, 0, "no legacy senpai authority row remains");
+}
+
 /// `context_usage.cache_ttl_secs` must land on a DB created before the
 /// column existed, via `apply_additive_migrations`'s guarded `ALTER
 /// TABLE ... ADD COLUMN`, not just on a fresh `SCHEMA`. Simulates a

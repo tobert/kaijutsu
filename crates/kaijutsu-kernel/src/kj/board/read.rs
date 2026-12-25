@@ -93,6 +93,25 @@ impl KjDispatcher {
             handles.push(board_json(".", &board, None));
         }
 
+        #[cfg(feature = "actor-delivery")]
+        if character.is_none() {
+            let current = if all { None } else {
+                caller.inv.context_id.and_then(|ctx| db.actor_instance(ctx).ok().flatten()).map(|actor| actor.id)
+            };
+            if all || current.is_some() {
+                let boards = match db.actor_boards(current) {
+                    Ok(rows) => rows,
+                    Err(e) => return KjResult::Err(format!("kj board list: {e}")),
+                };
+                for (owner, slug, board) in boards {
+                    if board.archived_at.is_some() { continue; }
+                    let handle = format!("@actor/{}/{slug}", owner.to_hex());
+                    lines.push(format!("{handle}  [owner only]  {}", board.description));
+                    handles.push(actor_board_json(&handle, &board, owner));
+                }
+            }
+        }
+
         if all {
             let boards = match db.list_all_character_boards(false) {
                 Ok(rows) => rows,
@@ -178,7 +197,7 @@ impl KjDispatcher {
             let db = self.kernel_db().lock();
             let board = match self.resolve_board_read(board_ref, caller, &db) {
                 Ok(ReadBoard::Found(b)) => b,
-                Ok(ReadBoard::UncreatedContextBoard) => {
+                Ok(ReadBoard::Uncreated) => {
                     return KjResult::ok_with_data("(no topics)", serde_json::Value::Array(Vec::new()));
                 }
                 Err(e) => return KjResult::Err(format!("kj board topics: {e}")),
@@ -347,6 +366,12 @@ impl KjDispatcher {
                     "parent_number": parent_number,
                     "text": post.snap.content,
                 }));
+                #[cfg(feature = "actor-delivery")]
+                match db.actor_post_author(post.snap.id) {
+                    Ok(Some(id)) => posts_json.last_mut().unwrap()["author_actor_id"] = id.to_hex().into(),
+                    Ok(None) => {}
+                    Err(e) => return KjResult::Err(format!("kj board read: {e}")),
+                }
             }
         }
 
@@ -385,7 +410,7 @@ impl KjDispatcher {
             let board_filter = match board_ref {
                 Some(r) => match self.resolve_board_read(r, caller, &db) {
                     Ok(ReadBoard::Found(b)) => Some(b.board_id),
-                    Ok(ReadBoard::UncreatedContextBoard) => {
+                    Ok(ReadBoard::Uncreated) => {
                         return KjResult::ok_with_data("(no recent topics)", serde_json::Value::Array(Vec::new()));
                     }
                     Err(e) => return KjResult::Err(format!("kj board recent: {e}")),
@@ -452,7 +477,7 @@ impl KjDispatcher {
             match board_ref {
                 Some(r) => match self.resolve_board_read(r, caller, &db) {
                     Ok(ReadBoard::Found(b)) => Some(b.board_id),
-                    Ok(ReadBoard::UncreatedContextBoard) => {
+                    Ok(ReadBoard::Uncreated) => {
                         return KjResult::ok_with_data("(no matches)", serde_json::Value::Array(Vec::new()));
                     }
                     Err(e) => return KjResult::Err(format!("kj board search: {e}")),

@@ -6,7 +6,7 @@ use super::effect::{Classify, Effect};
 use super::{KjCaller, KjDispatcher, KjResult};
 
 /// Show who you are: your character, the person you act for, your context,
-/// its senpai and lineage root, and the agent session it mirrors.
+/// its supervisor and lineage root, and the agent session it mirrors.
 #[derive(Debug, Parser)]
 #[command(name = "whoami", no_binary_name = true)]
 pub struct WhoamiArgs {}
@@ -32,7 +32,7 @@ impl KjDispatcher {
         let mut data = serde_json::json!({
             "character": {"name": actor, "principal_id": caller.inv.actor_id.to_hex()},
             "requested_by": {"name": principal, "principal_id": caller.inv.principal_id.to_hex()},
-            "context": null, "senpai": null, "lineage_root": null, "agent_session": null,
+            "context": null, "supervisor": null, "lineage_root": null, "agent_session": null,
         });
 
         let Some(context) = caller.inv.context_id else {
@@ -58,10 +58,10 @@ impl KjDispatcher {
         if let Some(performer) = row.performer.filter(|p| *p != caller.inv.actor_id) {
             lines.push(format!("performed by {}", db.name_for(performer)));
         }
-        if let Some(senpai) = row.senpai_ctx {
-            let name = db.context_name(senpai);
-            lines.push(format!("senpai: {name}"));
-            data["senpai"] = serde_json::json!({"context_id": senpai.to_hex(), "name": name});
+        if let Some(supervisor) = row.senpai_ctx {
+            let name = db.context_name(supervisor);
+            lines.push(format!("supervisor: {name}"));
+            data["supervisor"] = serde_json::json!({"context_id": supervisor.to_hex(), "name": name});
         }
         match db.lineage_root(context) {
             Ok(root) => {
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(who["character"]["name"], "kohai-tester");
         assert_eq!(who["requested_by"]["principal_id"], amy.to_hex());
         assert_eq!(who["context"]["label"], attached["label"]);
-        assert_eq!(who["senpai"]["context_id"], console.to_hex());
+        assert_eq!(who["supervisor"]["context_id"], console.to_hex());
         assert_eq!(who["agent_session"]["key"], "claude-code/sess-0001-abcd");
         let text = result.message();
         let first = text.lines().next().unwrap();

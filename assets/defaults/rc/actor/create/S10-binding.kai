@@ -1,4 +1,4 @@
-# kohai: what a worker seat uses, and nothing else. The binding is what it
+# actor: what a worker seat uses, and nothing else. The binding is what it
 # may call; the loads at the end are what each request carries.
 set -e
 # One shell: the writable one. Its facade also projects the shell-operation
@@ -12,10 +12,10 @@ kj binding allow "builtin.tool_search"
 # `*` does not cover builtin.turn; this grant is the opt-in. See
 # docs/conversation-session.md, "Ending a task with done".
 kj binding allow "builtin.turn"
-# kj verb authorities a kohai works with: fork a context, push and merge
-# drift, drive its senpai, run host commands, and save through the editor.
-# `drive` without `operator` reaches only this context and its senpai (and
-# `kj interrupt` likewise), so a kohai can wake the context it answers to and
+# kj verb authorities an actor works with: fork a context, push and merge
+# drift, drive its supervisor, run host commands, and save through the editor.
+# `drive` without `operator` reaches only this context and its supervisor (and
+# `kj interrupt` likewise), so an actor can wake the context it answers to and
 # no other.
 kj binding allow "fork"
 kj binding allow "drift"
@@ -24,7 +24,7 @@ kj binding allow "exec"
 kj binding allow "editor"
 # Deliberately NOT granted: house (the kj administration verbs: ledger, rc,
 # binding, config, and the rest), operator, transport, system.
-# A kohai works on the task; the kernel's own running is not its work, and
+# An actor works on the task; the kernel's own running is not its work, and
 # every verb it can see costs a turn it may spend studying instead.
 # Loaded tools: the definitions each request carries (docs/tools.md). Every
 # other bound tool stays callable through `shell` and findable with `tool_search`.

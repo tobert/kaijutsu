@@ -179,7 +179,7 @@ pub(super) async fn drive_turn_seeded(
                 principal_id: reviewer,
                 name: "Lead".to_string(),
             },
-            review_source: crate::approval_identity::ReviewSource::Senpai,
+            review_source: crate::approval_identity::ReviewSource::Supervisor,
         }),
         tool_ctx,
         interrupt,
@@ -706,7 +706,7 @@ async fn turn_span_records_usage_once_with_the_final_call() {
     assert_ne!(seen["actor.id"].text, seen["reviewer.id"].text);
     assert_eq!(seen["actor.name"].text.as_deref(), Some("Coder"));
     assert_eq!(seen["reviewer.name"].text.as_deref(), Some("Lead"));
-    assert_eq!(seen["review.source"].text.as_deref(), Some("senpai"));
+    assert_eq!(seen["review.source"].text.as_deref(), Some("supervisor"));
     for field in [
         "llm.usage.input_tokens",
         "llm.usage.output_tokens",

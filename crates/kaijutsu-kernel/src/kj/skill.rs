@@ -59,7 +59,7 @@ mod tests {
     use crate::vfs::backends::LocalBackend;
 
     #[tokio::test]
-    async fn handoff_is_discovered_on_fresh_seed_and_local_edits_survive_reseed() {
+    async fn shipped_skills_are_discovered_on_fresh_seed_and_local_edits_survive_reseed() {
         use crate::seed_skills::{ensure_skills_seed_files, reseed_skills_files, seed_files};
         let root = tempfile::tempdir().unwrap();
         let d = test_dispatcher().await;
@@ -71,14 +71,18 @@ mod tests {
         let list = d.dispatch(&["skill", "list"].map(String::from), &caller).await;
         assert!(list.is_ok(), "{}", list.message());
         let catalog = list.message();
-        assert!(catalog.lines().any(|line| line.starts_with("handoff\t") && line.ends_with("kj://skills/handoff/SKILL.md")), "{catalog}");
-        assert!(catalog.contains("review-by-counterexample\t"));
         assert!(!catalog.contains("# Handoff"));
-        let expected = include_str!("../../../../assets/defaults/skills/handoff/SKILL.md");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
-        for key in ["handoff", "kj://skills/handoff/SKILL.md"] {
-            let read = d.dispatch(&["skill", "read", key].map(String::from), &caller).await;
-            assert_eq!(read.message(), expected);
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/defaults/skills");
+        for name in ["handoff", "review-by-counterexample", "tmux-wake", "supervise", "reconcile-reports", "wait-or-yield"] {
+            let uri = format!("kj://skills/{name}/SKILL.md");
+            assert!(catalog.lines().any(|line| line.starts_with(&format!("{name}\t")) && line.ends_with(&uri)), "missing {name}: {catalog}");
+            let expected = std::fs::read_to_string(assets.join(name).join("SKILL.md")).unwrap();
+            assert_eq!(std::fs::read_to_string(root.path().join(name).join("SKILL.md")).unwrap(), expected);
+            for key in [name, uri.as_str()] {
+                let read = d.dispatch(&["skill", "read", key].map(String::from), &caller).await;
+                assert!(read.is_ok(), "{key}: {}", read.message());
+                assert_eq!(read.message(), expected, "{key}");
+            }
         }
         let local = "---\nname: handoff\ndescription: Local procedure.\n---\n# Local notes\n";
         std::fs::write(&file, local).unwrap();

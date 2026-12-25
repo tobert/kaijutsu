@@ -59,7 +59,7 @@ impl Fixture {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("authority.toml"), r#"version = 1
 [native]
-grants = ["facade:shell", "exec", "builtin.block:block_read", "builtin.file:read", "builtin.resources", "builtin.tool_search", "builtin.kernel_info", "senpai", "drive", "drift"]
+grants = ["facade:shell", "exec", "builtin.block:block_read", "builtin.file:read", "builtin.resources", "builtin.tool_search", "builtin.kernel_info", "supervise", "drive", "drift"]
 "#).unwrap();
         let root = config.root_key();
         // The same principal has both keys: only the authenticated key's role distinguishes them.

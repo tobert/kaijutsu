@@ -46,6 +46,11 @@ pub struct KjBuiltin {
     /// because the approval confirmed it; any other `kj` there runs
     /// unconfirmed, and runs as confirmed only when it spells `--confirm`.
     approved: Option<ApprovedKj>,
+    /// Kernel-owned origin of the model turn that built this shell. Set only
+    /// by `EmbeddedKaish::for_context_with_origin` for the real writable
+    /// foreground model shell; absent everywhere else.
+    #[cfg(feature = "actor-delivery")]
+    shell_origin: Option<crate::invocation::ShellOrigin>,
 }
 
 /// The `kj` statements an approval confirms: each planned `kj` command of the
@@ -106,7 +111,19 @@ impl KjBuiltin {
         block_source: Arc<dyn kaijutsu_index::BlockSource>, privileged: bool, read_only: bool,
         approved: Option<ApprovedKj>,
     ) -> Self {
-        Self { dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved }
+        Self {
+            dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved,
+            #[cfg(feature = "actor-delivery")]
+            shell_origin: None,
+        }
+    }
+
+    /// Attach the kernel-owned origin captured by the model shell builder.
+    /// Only that builder calls this, and only for a foreground `Agent` shell.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn with_origin(mut self, origin: Option<crate::invocation::ShellOrigin>) -> Self {
+        self.shell_origin = origin;
+        self
     }
 
     fn current_context_id(&self) -> Option<ContextId> {
@@ -375,7 +392,7 @@ impl Tool for KjBuiltin {
                 ("Merge fork back to parent", "kj drift merge"),
                 (
                     "Move the current context under another senpai",
-                    "kj context set . --senpai 'banto'",
+                    "kj context set . --supervisor 'banto'",
                 ),
                 ("Bulk synthesize keywords", "kj synth all"),
             ],
@@ -507,6 +524,8 @@ impl Tool for KjBuiltin {
             Ok(inv) => inv,
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
+        #[cfg(feature = "actor-delivery")]
+        let inv = inv.with_shell_origin(self.shell_origin.clone());
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;
@@ -1311,7 +1330,7 @@ mod tests {
         let alpha = register_context(&dispatcher, Some("alpha"), None, principal);
         let made = dispatcher
             .dispatch(
-                &["character", "create", "hajime", "--rc", "kohai"].map(String::from),
+                &["character", "create", "hajime", "--rc", "actor"].map(String::from),
                 &crate::kj::test_helpers::test_caller(),
             )
             .await;
@@ -1448,15 +1467,15 @@ mod tests {
         let kaish = embedded_with_kj(dispatcher.clone(), ctx).await;
 
         let res = kaish
-            .execute_with_options("kj rc list --dir kohai", ExecuteOptions::default())
+            .execute_with_options("kj rc list --dir actor", ExecuteOptions::default())
             .await
             .expect("kaish exec");
         assert!(res.ok(), "kj rc list exit != 0: {res:?}");
         let stdout = res.text_out();
 
         assert!(
-            stdout.contains("/config/rc/kohai/"),
-            "filtered list should include kohai paths: {stdout}"
+            stdout.contains("/config/rc/actor/"),
+            "filtered list should include actor paths: {stdout}"
         );
         // The filter must EXCLUDE other directories — the whole point of --dir.
         for other in [

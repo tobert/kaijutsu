@@ -239,7 +239,7 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
             .unwrap();
         let data = again.data.expect("attach data");
         assert_eq!(data["created"], false, "{data}");
-        assert_eq!(data["senpai"], parent.context_id.to_hex(), "the session's context is the child's senpai: {data}");
+        assert_eq!(data["supervisor"], parent.context_id.to_hex(), "the session's context is the child's supervisor: {data}");
         assert_mirrored(&listener.handle_event(agent_tool_after(SID, "list the call sites", "agent-7f2654d6")).await);
 
         let author = PrincipalId::for_agent_session(SID);

@@ -167,7 +167,7 @@ const ZORAK: Extra = Extra { name: "zorak", character: Some("audio/zorak"), reti
 const MOLTAR: Extra = Extra { name: "moltar", character: Some("audio/moltar"), retired: false };
 
 /// A script the server seeds into rc on a fresh kernel.
-const RC_PATH: &str = "/config/rc/kohai/create/S00-stance.kai";
+const RC_PATH: &str = "/config/rc/actor/create/S00-stance.kai";
 
 async fn roster(handle: &KernelHandle) -> Vec<String> {
     let mut nicks: Vec<String> = handle.list_peers().await.unwrap().into_iter().map(|p| p.nick).collect();

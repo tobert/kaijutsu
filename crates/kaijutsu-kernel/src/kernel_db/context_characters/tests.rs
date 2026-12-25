@@ -1766,7 +1766,7 @@ fn only_a_live_root_performs_a_context_with_no_senpai() {
 
     w.db.retire_character(amy, 2).unwrap();
     let error = w.db.check_senpai_edge(top.context_id, Some(amy), None).unwrap_err().to_string();
-    assert!(error.contains("needs a senpai") && error.contains("live root"), "{error}");
+    assert!(error.contains("needs a supervisor") && error.contains("live root"), "{error}");
     assert!(w.db.is_person(amy).unwrap(), "a retired root is still a person for the facts");
     assert!(!w.db.is_live_person(amy).unwrap());
 }

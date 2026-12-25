@@ -41,7 +41,7 @@ pub(crate) struct ContextConfigArgs {
     #[arg(long)]
     env: Vec<String>,
     /// Bind a guardian character directly to this context. Takes effect
-    /// immediately on live contexts and overrides performer/senpai defaults.
+    /// immediately on live contexts and overrides performer/supervisor defaults.
     #[arg(long, value_name = "CHARACTER")]
     guardian: Option<String>,
 }
@@ -72,14 +72,14 @@ impl From<ContextConfigArgs> for ContextConfig {
 
 #[derive(Subcommand, Debug)]
 enum ContextCommand {
-    /// Create a context performed by a character: `kj context create coder`.
+    /// Create a context performed by a character: `kj context create actor`.
     /// Uses `--name` or `<name>` (`-2`, `-3`, ... if taken), runs the
     /// character's rc directory, and copies its `model`. Requires a live character
-    /// caller and operator; a senpai without operator creates only kohai (a
-    /// character whose rc directory is `kohai`).
+    /// caller and operator; a supervisor without operator creates only actors (a
+    /// character whose rc directory is `actor`).
     #[command(alias = "new")]
     Create {
-        /// The live character that performs the new context. Its senpai's
+        /// The live character that performs the new context. Its supervisor's
         /// character reviews its asks. Names come from `kj character list`
         character: String,
         /// Label of the new context. Default: the character's name, or the
@@ -95,7 +95,7 @@ enum ContextCommand {
         /// context; another context needs the caller to be its character or
         /// its lineage root
         #[arg(long)]
-        senpai: Option<String>,
+        supervisor: Option<String>,
         /// Bind execution to a connected provider's SSH fingerprint. Requires operator
         #[arg(long, requires = "workspace", conflicts_with = "cwd", value_name = "FINGERPRINT")]
         execution: Option<String>,
@@ -110,7 +110,7 @@ enum ContextCommand {
         #[command(flatten)]
         config: Box<ContextConfigArgs>,
     },
-    /// List active contexts, the fork DAG with --tree, or with --senpai the
+    /// List active contexts, the fork DAG with --tree, or with --supervisor the
     /// live contexts that answer to one context.
     #[command(alias = "ls")]
     List {
@@ -119,19 +119,29 @@ enum ContextCommand {
         tree: bool,
         /// List the live contexts that answer to this context, including when
         /// it is archived (the way to find contexts stranded under an
-        /// archived senpai). `.` names the current context; ids and labels
+        /// archived supervisor). `.` names the current context; ids and labels
         /// come from `kj context list`
         #[arg(long, value_name = "CONTEXT", conflicts_with = "tree")]
-        senpai: Option<String>,
+        supervisor: Option<String>,
     },
     /// Show a context's metadata (default: current; alias: `show`).
-    /// Includes identity, slots, turn/gate state, kohai, lineage, loadout, rc
+    /// Includes identity, slots, turn/gate state, actors, lineage, loadout, rc
     /// run/track, environment, and token usage.
     #[command(visible_alias = "show")]
     Info {
         /// Context to show. Defaults to the current context. Accepts `.`,
-        /// `.senpai`, a label, or an id as `kj context list` prints it.
+        /// `.supervisor`, a label, or an id as `kj context list` prints it.
         context: Option<String>,
+    },
+    /// Compact status for one or more contexts: placement, turn state, holds,
+    /// pending and answerable asks, context fill, and latest shell receipt.
+    /// Defaults to the current context when no targets or `--supervisor` are given.
+    Status {
+        /// Contexts to inspect: `.`, `.supervisor`, `<label>`, or `<hex prefix>`.
+        contexts: Vec<String>,
+        /// Inspect every live context answering to this supervisor.
+        #[arg(long, value_name = "CONTEXT")]
+        supervisor: Option<String>,
     },
     /// List a context's model turns, newest first: who performed each, which
     /// model answered, how it ended, and the provider's token counts
@@ -171,7 +181,7 @@ enum ContextCommand {
         context: Option<String>,
     },
     /// Apply settable config to an existing context (default: current), or
-    /// move it under another senpai with --senpai.
+    /// move it under another supervisor with --supervisor.
     Set {
         /// Context to update. Defaults to the current context. Ids and
         /// labels come from `kj context list`.
@@ -185,12 +195,12 @@ enum ContextCommand {
         /// for more than one
         #[arg(long, value_name = "HOST")]
         egress_deny: Vec<String>,
-        /// Move this context under another senpai: the context it answers to
-        /// from now on. The character of its senpai, or its lineage root, may
-        /// move it; the caller must also be the new senpai's character or its
+        /// Move this context under another supervisor: the context it answers to
+        /// from now on. The character of its supervisor, or its lineage root, may
+        /// move it; the caller must also be the new supervisor's character or its
         /// lineage root. Refuses while the context or a context below it has
         /// pending asks, a move that would close a cycle, a root console, a
-        /// judge shadow, an archived senpai, and a senpai whose character is
+        /// judge shadow, an archived supervisor, and a supervisor whose character is
         /// retired. Needs the operator capability. One act per call: it
         /// conflicts with every other `set` option
         #[arg(
@@ -198,9 +208,9 @@ enum ContextCommand {
             value_name = "CONTEXT",
             conflicts_with_all = ["egress_allow", "egress_deny", "system_prompt", "cwd", "env", "guardian", "no_guardian"]
         )]
-        senpai: Option<String>,
+        supervisor: Option<String>,
         /// Clear this context's explicit guardian character (falls back to
-        /// performer or senpai default).
+        /// performer or supervisor default).
         #[arg(long = "no-guardian", conflicts_with = "guardian")]
         no_guardian: bool,
         #[command(flatten)]
@@ -234,16 +244,16 @@ enum ContextCommand {
     /// Replace a context with a fresh successor (default: the current
     /// context). The successor is created from the same parent for the same
     /// character, with the character's model and slots read fresh and the
-    /// predecessor's senpai, and copies the system prompt, workspace,
+    /// predecessor's supervisor, and copies the system prompt, workspace,
     /// env, and cwd, then runs the `create` rc lifecycle. `ROTATED_FROM`
     /// names the predecessor by id. When the successor has a loadout, it takes
     /// the label and the ring seat, and the predecessor is archived after its
     /// `archive` rc lifecycle runs, with its judge shadows. A rotation asked
     /// for from the context's own running turn finishes when that turn ends:
     /// the turn gets one more call offering only `done`, then the archive
-    /// lifecycle runs and the same commit lands. The predecessor's live kohai
-    /// then answer to the successor, and its archived kohai keep the
-    /// predecessor as their senpai. The senpai's
+    /// lifecycle runs and the same commit lands. The predecessor's live actors
+    /// then answer to the successor, and its archived actors keep the
+    /// predecessor as their supervisor. The supervisor's
     /// character, the lineage root, or the context's own character may
     /// rotate. Rotating a character's handoff log points the character at the
     /// successor. The output ends with both contexts' full ids on one line.
@@ -286,9 +296,15 @@ enum ContextCommand {
         /// a focused brief for the next stretch instead of carrying history.
         #[arg(long, conflicts_with_all = ["migrate", "drop", "compact", "keep"])]
         handoff: Option<String>,
+        /// Start one autonomous turn on the successor as soon as the rotation
+        /// commits (immediately, or when the rotating turn ends). Requires the
+        /// `drive` capability and refuses consoles, handoff logs, and
+        /// client-placed contexts.
+        #[arg(long = "continue")]
+        continue_work: bool,
     },
     /// Archive a context, retaining its history. Requires --confirm. From
-    /// the live senpai context you play, you may archive a direct kohai
+    /// the live supervisor context you play, you may archive a direct actor
     /// without the operator capability, except a console or a shadow.
     /// Other targets and --children require operator or a live root
     /// character, plus authority over the target. Judge shadows are archived
@@ -320,9 +336,9 @@ enum ContextCommand {
     /// Restore an archived or recent context to active.
     Promote {
         /// Context to promote. An archived context (reachable by full id)
-        /// is resurrected, unless its senpai is archived: promote the senpai
-        /// first, or move the context under a live senpai with `kj context
-        /// set <ctx> --senpai <ctx>`. Ids and labels come from `kj context
+        /// is resurrected, unless its supervisor is archived: promote the supervisor
+        /// first, or move the context under a live supervisor with `kj context
+        /// set '<ctx>' --supervisor '<ctx>'`. Ids and labels come from `kj context
         /// list`.
         context: String,
     },
@@ -446,7 +462,14 @@ pub(crate) fn client_rotation_refusal(name: &str) -> String {
 /// The check follows insertion within one database transaction so a retirement
 /// or a senpai move cannot leave a visible self-reviewed model context.
 fn insert_new_context_checked(db: &KernelDb, row: &ContextRow, placement: CharacterPlacement) -> KernelDbResult<()> {
-    db.in_transaction(|db| insert_new_context_rows(db, row, placement))
+    db.in_transaction(|db| {
+        insert_new_context_rows(db, row, placement)?;
+        #[cfg(feature = "actor-projection")]
+        if matches!(placement, CharacterPlacement::Start { .. }) {
+            db.start_actor_instance(row.context_id)?;
+        }
+        Ok(())
+    })
 }
 
 /// `name` when no live context holds it, else `<name>-2`, `-3`, … the first
@@ -484,7 +507,7 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             live_character(performer)?;
             if senpai.is_none() {
                 return Err(KernelDbError::Validation(
-                    "a new context answers to a senpai: only a root console has none, and `kj character create` makes it".into(),
+                    "a new context answers to a supervisor: only a root console has none, and `kj character create` makes it".into(),
                 ));
             }
             Some(performer)
@@ -756,11 +779,11 @@ impl KjDispatcher {
         )) && let Err(denied) =
             self.require_cap(caller, crate::mcp::Capability::Operator, "context")
         {
-            let senpai_seat = self.require_cap(caller, crate::mcp::Capability::Senpai, "context").is_ok();
-            let senpai_allowed = matches!(
+            let supervisor_seat = self.require_cap(caller, crate::mcp::Capability::Supervise, "context").is_ok();
+            let supervisor_allowed = matches!(
                 parsed.command,
                 ContextCommand::Create { .. } | ContextCommand::Rotate { .. }
-            ) && senpai_seat;
+            ) && supervisor_seat;
             let human = matches!(parsed.command, ContextCommand::Archive { .. } | ContextCommand::Rotate { .. })
                 && match self.caller_is_live_root(caller) {
                     Ok(human) => human,
@@ -771,15 +794,18 @@ impl KjDispatcher {
             // holds the create to that key's own seat.
             let own_seat = matches!(&parsed.command, ContextCommand::Create { character, .. }
                 if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
-            if !senpai_allowed && !human && !own_seat {
+            if !supervisor_allowed && !human && !own_seat {
                 return denied;
             }
         }
 
         match parsed.command {
-            ContextCommand::List { tree, senpai } => boxed(|| self.context_list(tree, senpai.as_deref(), caller)).await,
+            ContextCommand::List { tree, supervisor } => boxed(|| self.context_list(tree, supervisor.as_deref(), caller)).await,
             ContextCommand::Info { context } => {
                 boxed(|| self.context_info(context.as_deref(), caller)).await
+            }
+            ContextCommand::Status { contexts, supervisor } => {
+                self.context_status(&contexts, supervisor.as_deref(), caller)
             }
             ContextCommand::Turns { context, limit } => {
                 self.context_turns(context.as_deref(), limit, caller)
@@ -793,10 +819,10 @@ impl KjDispatcher {
             ContextCommand::Rebind { context } => {
                 boxed(|| self.context_rebind(context.as_deref(), caller)).await
             }
-            ContextCommand::Set { context, senpai: Some(senpai), .. } => {
-                boxed(|| self.context_set_senpai(context.as_deref(), &senpai, caller)).await
+            ContextCommand::Set { context, supervisor: Some(supervisor), .. } => {
+                boxed(|| self.context_set_supervisor(context.as_deref(), &supervisor, caller)).await
             }
-            ContextCommand::Set { context, egress_allow, egress_deny, senpai: None, no_guardian, config } => {
+            ContextCommand::Set { context, egress_allow, egress_deny, supervisor: None, no_guardian, config } => {
                 let mut cfg: ContextConfig = config.into();
                 if no_guardian {
                     cfg.guardian_spec = Some(None);
@@ -816,7 +842,7 @@ impl KjDispatcher {
             ContextCommand::Archive { context, children: true, performer } => {
                 boxed(|| self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
             }
-            ContextCommand::Create { character, name, parent, senpai, execution, workspace, cwd_optional, mut config } => {
+            ContextCommand::Create { character, name, parent, supervisor, execution, workspace, cwd_optional, mut config } => {
                 if let (Some(provider), Some(workspace)) = (execution, workspace) {
                     if let Err(e) = self.require_cap(caller, crate::mcp::Capability::Operator, "context create --execution") {
                         return e;
@@ -829,7 +855,7 @@ impl KjDispatcher {
                 boxed(|| self.context_create(
                     name.as_deref(),
                     parent.as_deref(),
-                    senpai.as_deref(),
+                    supervisor.as_deref(),
                     &character,
                     cwd_optional,
                     *config,
@@ -838,7 +864,7 @@ impl KjDispatcher {
                 ))
                 .await
             }
-            ContextCommand::Rotate { context, migrate, drop, compact, keep, handoff } => {
+            ContextCommand::Rotate { context, migrate, drop, compact, keep, handoff, continue_work } => {
                 let compact = compact.then(|| keep.map_or(DEFAULT_ROTATE_KEEP, |keep| keep as usize));
                 // Boxed, as create and archive are: the rotation carries the
                 // successor's create lifecycle and its own archive lifecycle,
@@ -848,6 +874,7 @@ impl KjDispatcher {
                     migrate.then_some(drop.as_slice()),
                     compact,
                     handoff.as_deref(),
+                    continue_work,
                     caller,
                 ))
                 .await
@@ -1072,9 +1099,9 @@ impl KjDispatcher {
             };
             (target_id, row, bound_model, performer, ())
         };
-        // The senpai this context answers to, the same fact the turn path
+        // The supervisor this context answers to, the same fact the turn path
         // reads (llm_stream.rs).
-        let senpai = match crate::llm::system_prompt::senpai_fact(&self.kernel_db().lock(), target_id) {
+        let supervisor = match crate::llm::system_prompt::supervisor_fact(&self.kernel_db().lock(), target_id) {
             Ok(fact) => fact,
             Err(error) => return KjResult::Err(format!("kj context prompt: performer: {error}")),
         };
@@ -1129,7 +1156,7 @@ impl KjDispatcher {
             provider: resolved_backend.clone(),
             model: resolved_model.clone(),
             performer,
-            senpai,
+            supervisor,
         };
         let prompt = crate::llm::build_system_prompt(&situational, &rc_sections);
 
@@ -1325,10 +1352,10 @@ impl KjDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     own_seat_only = self.enrolled_bootstrap(caller);
-                    if own_seat_only.is_none() && rc_dir != "kohai" {
+                    if own_seat_only.is_none() && rc_dir != "actor" {
                         return KjResult::Err(format!(
-                            "kj context create: a seat without `operator` creates only kohai (a character whose rc \
-                             directory is `kohai`); '{character}' runs `{rc_dir}`"
+                            "kj context create: a seat without `operator` creates only actors (a character whose rc \
+                             directory is `actor`); '{character}' runs `{rc_dir}`"
                         ));
                     }
                 }
@@ -1367,14 +1394,14 @@ impl KjDispatcher {
             let (context, via_flag) = match senpai {
                 Some(senpai) => match resolve_senpai_arg(senpai, caller, &db, false) {
                     Ok(id) => (id, true),
-                    Err(e) => return KjResult::Err(format!("kj context create: --senpai: {e}")),
+                    Err(e) => return KjResult::Err(format!("kj context create: --supervisor: {e}")),
                 },
                 None => match caller.inv.context_id {
                     Some(id) => (id, false),
                     None => return KjResult::Err(
-                        "kj context create: the new context's senpai is the context it is created from, \
+                        "kj context create: the new context's supervisor is the context it is created from, \
                          and the caller has no current context; run this from the context that should \
-                         supervise it, or name one with --senpai"
+                         supervise it, or name one with --supervisor"
                             .to_string(),
                     ),
                 },
@@ -1974,7 +2001,7 @@ impl KjDispatcher {
             let seat_label = db.get_context(seat)?.and_then(|r| r.label).unwrap_or_else(|| seat.short());
             let target_label = row.label.unwrap_or_else(|| target.short());
             Ok(Err(format!(
-                "{seat_label}'s rc lifecycle may {} only its own kohai, and {target_label} is not one",
+                "{seat_label}'s rc lifecycle may {} only its own actors, and {target_label} is not one",
                 act.as_str()
             )))
         })();
@@ -2236,7 +2263,7 @@ impl KjDispatcher {
                 Ok(true) => {}
                 Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
                 Ok(false) => return denied,
-                Err(e) => return KjResult::Err(format!("kj context archive: could not check the senpai edge: {e}")),
+                Err(e) => return KjResult::Err(format!("kj context archive: could not check the supervisor edge: {e}")),
             }
         }
         if let Err(why) = self.archive_refusal(target_id) {
@@ -2427,7 +2454,7 @@ impl KjDispatcher {
         let root = db.lineage_root(here).ok();
         let mut names = Vec::new();
         if let Some(holder) = holder {
-            names.push(format!("{}, who performs this context's senpai", db.name_for(holder)));
+            names.push(format!("{}, who performs this context's supervisor", db.name_for(holder)));
         }
         if let Some(root) = root.filter(|root| Some(*root) != holder) {
             names.push(format!("{}, this context's lineage root", db.name_for(root)));
@@ -2875,7 +2902,7 @@ fn resolve_senpai_arg(
     include_archived: bool,
 ) -> Result<ContextId, String> {
     if arg.is_empty() {
-        return Err("--senpai needs a context".to_string());
+        return Err("--supervisor needs a context".to_string());
     }
     let reference = super::refs::parse_context_ref(arg);
     if include_archived {
@@ -2900,24 +2927,22 @@ pub(super) fn context_json(db: &KernelDb, row: &ContextRow) -> serde_json::Value
 }
 
 impl KjDispatcher {
-    /// `kj context set [<ctx>] --senpai <senpai-ctx>`: every check and the
-    /// write run under one lock and one transaction. The judge characters
-    /// the council blocks name are read from gate.toml first, to tell a
-    /// judge shadow.
-    async fn context_set_senpai(&self, context: Option<&str>, senpai: &str, caller: &KjCaller) -> KjResult {
+    /// `kj context set [<ctx>] --supervisor <supervisor-ctx>`: every check and the
+    /// write run under one lock and one transaction.
+    async fn context_set_supervisor(&self, context: Option<&str>, supervisor: &str, caller: &KjCaller) -> KjResult {
         let db = self.kernel_db().lock();
         let moved = (|| -> Result<(ContextRow, ContextRow), String> {
             let (target, _) = resolve_character_arg(context, caller, &db)?;
-            let senpai = resolve_senpai_arg(senpai, caller, &db, false)?;
-            db.in_transaction(|db| Ok(set_senpai(db, target, senpai, caller)))
+            let supervisor = resolve_senpai_arg(supervisor, caller, &db, false)?;
+            db.in_transaction(|db| Ok(set_senpai(db, target, supervisor, caller)))
                 .map_err(|e| e.to_string())?
         })();
         match moved {
-            Ok((row, senpai)) => KjResult::ok_with_data(
-                format!("{} now answers to {}", context_line(&db, &row), context_line(&db, &senpai)),
-                serde_json::json!({ "context": context_json(&db, &row), "senpai": context_json(&db, &senpai) }),
+            Ok((row, supervisor)) => KjResult::ok_with_data(
+                format!("{} now answers to {}", context_line(&db, &row), context_line(&db, &supervisor)),
+                serde_json::json!({ "context": context_json(&db, &row), "supervisor": context_json(&db, &supervisor) }),
             ),
-            Err(e) => KjResult::Err(format!("kj context set --senpai: {e}")),
+            Err(e) => KjResult::Err(format!("kj context set --supervisor: {e}")),
         }
     }
 }
@@ -2984,7 +3009,7 @@ fn set_senpai(
         .ok_or_else(|| format!("context {} has no row", target.short()))?;
     if db.is_root_console(target).map_err(|e| e.to_string())? {
         return Err(format!(
-            "{} is a root console, the top of its lineage, and has no senpai to move to; `kj context rotate` replaces it",
+            "{} is a root console, the top of its lineage, and has no supervisor to move to; `kj context rotate` replaces it",
             db.context_name(target)
         ));
     }
@@ -2995,12 +3020,12 @@ fn set_senpai(
         ));
     }
     let senpai_row = db.get_context(senpai).map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("senpai {} has no row", senpai.short()))?;
+        .ok_or_else(|| format!("supervisor {} has no row", senpai.short()))?;
     db.context_authority(target, caller.inv.actor_id, GovernedAct::Move).map_err(|e| e.to_string())??;
     db.may_place_under(senpai, caller.inv.actor_id).map_err(|e| e.to_string())??;
     if senpai_row.is_archived() {
         return Err(format!(
-            "{} is archived; a context answers to a live senpai, or `kj context promote` it first",
+            "{} is archived; a context answers to a live supervisor, or `kj context promote` it first",
             db.context_name(senpai)
         ));
     }
@@ -3061,6 +3086,7 @@ impl Classify for ContextCommand {
         match self {
             Self::List { .. }
             | Self::Info { .. }
+            | Self::Status { .. }
             | Self::Turns { .. }
             | Self::Prompt { .. }
             | Self::Current
@@ -3327,7 +3353,7 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id,
                     name: name.into(),
                     created_at: 0,
@@ -3385,7 +3411,7 @@ pub(crate) mod tests {
 
         assert!(result.is_ok(), "{}", result.message());
         assert!(!result.message().contains("Reviewer error"), "{}", result.message());
-        assert!(result.message().contains("Reviewer: amy (senpai)"), "{}", result.message());
+        assert!(result.message().contains("Reviewer: amy (supervisor)"), "{}", result.message());
         let KjResult::Ok { data: Some(data), .. } = result else { panic!("context info has data") };
         assert_eq!(data["reviewer_name"], "amy");
         assert_eq!(data["reviewer_error"], serde_json::Value::Null);
@@ -3399,7 +3425,7 @@ pub(crate) mod tests {
         let context = register_context(&d, Some("broken-review"), None, owner);
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             db.assign_test_review(context, Some(owner), Some(retired)).unwrap();
         }
         let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(owner, Some(context), kaijutsu_types::SessionId::new()));
@@ -3425,7 +3451,7 @@ pub(crate) mod tests {
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
         for (principal_id, name) in [(coder, "coder"), (lead, "lead")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -3490,7 +3516,7 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             }
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
@@ -3632,7 +3658,7 @@ pub(crate) mod tests {
         let amy = test_reviewer_principal();
         let [banto, coder, sibling] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (PrincipalId::new(), "judge")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -3666,7 +3692,7 @@ pub(crate) mod tests {
                 let result = d.dispatch(&argv, &caller(refused)).await;
                 assert!(!result.is_ok(), "{argv:?}");
                 assert_eq!(result.message(), format!(
-                    "kj context set: only lane ({})'s senpai (banto) or its lineage root (amy) may {act}", lane.short()
+                    "kj context set: only lane ({})'s supervisor (banto) or its lineage root (amy) may {act}", lane.short()
                 ));
             }
         }
@@ -3689,7 +3715,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let (lane, [_amy, banto, coder, sibling], caller) = authority_fixture(&d);
         let confirmed = |actor| crate::kj::KjCaller { confirmed: true, ..caller(actor) };
-        let rule = |act: &str| format!("only lane ({})'s senpai (banto) or its lineage root (amy) may {act}", lane.short());
+        let rule = |act: &str| format!("only lane ({})'s supervisor (banto) or its lineage root (amy) may {act}", lane.short());
         let rotate = d.dispatch(&[s("context"), s("rotate"), lane.to_hex()], &caller(sibling)).await;
         assert!(!rotate.is_ok());
         assert_eq!(rotate.message(), format!("kj context rotate: {}; its performer may also rotate it", rule("rotate it")));
@@ -3697,7 +3723,7 @@ pub(crate) mod tests {
         let archive = d.dispatch(&[s("context"), s("archive"), lane.to_hex()], &confirmed(sibling)).await;
         assert!(!archive.is_ok());
         assert_eq!(archive.message(), format!(
-            "kj context archive: only lane ({})'s senpai (banto), its own performer (coder), or its lineage root (amy) may archive it",
+            "kj context archive: only lane ({})'s supervisor (banto), its own performer (coder), or its lineage root (amy) may archive it",
             lane.short()
         ));
         assert!(!d.kernel_db().lock().get_context(lane).unwrap().unwrap().is_archived());
@@ -3830,7 +3856,7 @@ pub(crate) mod tests {
         crate::kj::test_helpers::give_character(&d, &caller);
         let result = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("stray"), s("--parent"), s("only-parent")], &caller).await;
         assert!(!result.is_ok(), "{}", result.message());
-        assert!(result.message().contains("senpai"), "{}", result.message());
+        assert!(result.message().contains("supervisor"), "{}", result.message());
         assert!(d.kernel_db().lock().find_context_by_label("stray").unwrap().is_none());
     }
 
@@ -3938,7 +3964,7 @@ pub(crate) mod tests {
     async fn context_set_has_no_as_flag() {
         let d = test_dispatcher().await;
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("review-work"), coder);
@@ -3983,7 +4009,7 @@ pub(crate) mod tests {
         let banto = PrincipalId::new();
         let sovereign = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (sovereign, "sovereign")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -4010,7 +4036,7 @@ pub(crate) mod tests {
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
         let amy = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: amy, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().update_character_root(amy, true).unwrap();
@@ -4145,7 +4171,7 @@ pub(crate) mod tests {
             retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: caller.inv.principal_id, name: s("amy"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -4279,7 +4305,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
@@ -4315,7 +4341,7 @@ pub(crate) mod tests {
         let amy = test_reviewer_principal();
         let coder = PrincipalId::new();
         let ghost = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
@@ -4327,7 +4353,7 @@ pub(crate) mod tests {
         assert!(!characterless.is_ok(), "{}", characterless.message());
         assert!(characterless.message().contains("character sheet"), "{}", characterless.message());
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: ghost, name: s("ghost"), created_at: 1, retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let retired = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ghost-lane")], &caller.clone().with_actor(ghost, None)).await;
@@ -4345,7 +4371,7 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("as-refuses-parent"), None, principal);
         let caller = caller_with_context(parent);
         crate::kj::test_helpers::give_character(&d, &caller);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: PrincipalId::new(), name: s("retired"), created_at: 1,
             retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -4368,7 +4394,7 @@ pub(crate) mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: performer,
                 name: s("retired-between-checks"),
                 created_at: 1,
@@ -4411,7 +4437,7 @@ pub(crate) mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: performer,
                 name: s("reviewer-changed-after-validation"),
                 created_at: 1,
@@ -4470,7 +4496,7 @@ pub(crate) mod tests {
     async fn only_a_root_console_has_no_senpai() {
         let d = test_dispatcher().await;
         let performer = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: performer, name: s("topless"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let root = register_root_context(&d);
@@ -4522,7 +4548,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let [owner, visitor, performer] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(owner, "owner-x"), (visitor, "visitor-x"), (performer, "performer-x")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -4548,7 +4574,7 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for name in ["typed", "untyped"] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: PrincipalId::new(), name: s(name), created_at: 1, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -4605,7 +4631,7 @@ pub(crate) mod tests {
         let holder = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
         let archived = d.dispatch(&[s("context"), s("archive"), s("typed")], &holder).await;
         assert!(archived.is_ok(), "archive failed: {}", archived.message());
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: PrincipalId::new(), name: s("typed"), created_at: 1, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -5339,7 +5365,7 @@ pub(crate) mod tests {
             (amy, "placement-amy", true), (rootbot, "placement-rootbot", false), (banto, "placement-banto", false),
             (coder, "placement-coder", false), (bob, "placement-bob", true), (other, "placement-other", false),
         ] {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
             }).unwrap();
         }
@@ -5472,7 +5498,7 @@ pub(crate) mod tests {
             let other = f.d.dispatch(&[s("context"), s(verb), s("elsewhere")], &coder).await;
             assert!(!other.is_ok(), "coder may not {verb} elsewhere: {}", other.message());
             assert!(other.message().contains("'operator'"), "the refusal names the capability: {}", other.message());
-            assert!(other.message().contains("placement-banto, who performs this context's senpai, or placement-amy, this context's lineage root, \
+            assert!(other.message().contains("placement-banto, who performs this context's supervisor, or placement-amy, this context's lineage root, \
                 or the console"), "the refusal names who answers for the lane: {}", other.message());
             assert!(!other.message().contains("director"), "{}", other.message());
 
@@ -5599,13 +5625,13 @@ pub(crate) mod tests {
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             let mut binding = crate::mcp::ContextToolBinding::new();
-            binding.grant(crate::mcp::Capability::Senpai);
+            binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
         let senpai = placement_caller(f.lane, f.coder);
         let refused = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &senpai).await;
         assert!(!refused.is_ok(), "a senpai must not create a banto: {refused:?}");
-        assert!(refused.message().contains("kohai"), "{}", refused.message());
+        assert!(refused.message().contains("actor"), "{}", refused.message());
         assert!(f.d.kernel_db().lock().find_context_by_label("boss").unwrap().is_none());
 
         let remote = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--execution"), s("key"), s("--workspace"), s("repo")], &senpai).await;
@@ -5627,7 +5653,7 @@ pub(crate) mod tests {
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             let mut binding = crate::mcp::ContextToolBinding::new();
-            binding.grant(crate::mcp::Capability::Senpai);
+            binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
         let senpai = placement_caller(f.lane, f.coder);
@@ -5648,12 +5674,12 @@ pub(crate) mod tests {
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             let mut binding = crate::mcp::ContextToolBinding::new();
-            binding.grant(crate::mcp::Capability::Senpai);
+            binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
         let amy = placement_caller(f.lane, f.amy);
         let result = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &amy).await;
-        assert!(!result.message().contains("only kohai"), "{}", result.message());
+        assert!(!result.message().contains("only actors"), "{}", result.message());
     }
 
     /// root privilege follows the human for rotate as for archive: a live
@@ -7089,7 +7115,7 @@ pub(crate) mod tests {
             let character = PrincipalId::new();
             {
                 let db = d.kernel_db().lock();
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: character, name: format!("windowed-{label}"), created_at: 0,
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -7539,7 +7565,7 @@ pub(crate) mod tests {
         d.set_self_arc();
         let solo = PrincipalId::new();
         let coder = PrincipalId::new();
-        for (principal_id, name, root) in [(solo, "solo", true), (coder, "kohai", false)] {
+        for (principal_id, name, root) in [(solo, "solo", true), (coder, "actor", false)] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { name }.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root,
             }).unwrap();
@@ -7548,14 +7574,14 @@ pub(crate) mod tests {
         d.kernel_db().lock().assign_test_review(root, Some(solo), None).unwrap();
         install_rc_script_file(
             &d,
-            "/config/rc/kohai/create/S50-egress.kai",
+            "/config/rc/actor/create/S50-egress.kai",
             "set -e\nkj context set . --egress-allow '*'\n",
         )
         .await;
 
         let solo_call = crate::kj::KjCaller::new(crate::invocation::Invocation::new(solo, Some(root), kaijutsu_types::SessionId::new()));
         let created = d
-            .dispatch(&[s("context"), s("create"), s("kohai"), s("--name"), s("bench")], &solo_call)
+            .dispatch(&[s("context"), s("create"), s("actor"), s("--name"), s("bench")], &solo_call)
             .await;
         assert!(created.is_ok(), "{}", created.message());
         let kid = d.kernel_db().lock().resolve_context("bench").expect("the coder context exists");
@@ -7745,7 +7771,7 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("senpai-seat"), None, principal);
         let create_caller = caller_with_context(parent);
         let banto = PrincipalId::new();
-        for (principal_id, name, dir) in [(create_caller.inv.actor_id, "sensei", "kohai"), (banto, "banto", "banto")] {
+        for (principal_id, name, dir) in [(create_caller.inv.actor_id, "sensei", "actor"), (banto, "banto", "banto")] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
@@ -7766,8 +7792,8 @@ pub(crate) mod tests {
             "You are banto.",
             "plain text reply and no tool call",
             "`ERR` means that check failed",
-            "`<situation>` records your context, performer, model, and senpai at turn start.",
-            "kj drift push .senpai",
+            "`<situation>` records your context, performer, model, and supervisor at turn start.",
+            "kj drift push .supervisor",
         ] {
             assert!(flat.contains(said), "banto stance is missing {said:?}: {flat}");
         }
@@ -7808,7 +7834,7 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("parent"), None, principal);
         let create_caller = caller_with_context(parent);
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: create_caller.inv.actor_id, name: s("amy"), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -7816,7 +7842,7 @@ pub(crate) mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("c1")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "actor")), s("--name"), s("c1")],
                 &create_caller,
             )
             .await;
@@ -7831,7 +7857,7 @@ pub(crate) mod tests {
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let msg = result.message();
 
-        let coder_stance = crate::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+        let coder_stance = crate::seed_scripts::seed_body("/config/rc/actor/create/S00-stance.md")
             .expect("coder stance seed")
             .trim();
         assert_eq!(
@@ -7903,7 +7929,7 @@ pub(crate) mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("before")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "actor")), s("--name"), s("before")],
                 &caller,
             )
             .await;
@@ -7917,7 +7943,7 @@ pub(crate) mod tests {
             .block_snapshots(before)
             .map(|blocks| crate::llm::extract_system_prompt_sections(&blocks))
             .expect("before snapshots");
-        let coder_stance = crate::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+        let coder_stance = crate::seed_scripts::seed_body("/config/rc/actor/create/S00-stance.md")
             .expect("coder stance seed")
             .trim();
         assert!(
@@ -7930,7 +7956,7 @@ pub(crate) mod tests {
         d.kernel()
             .vfs()
             .write_all(
-                std::path::Path::new("/config/rc/kohai/create/S00-stance.md"),
+                std::path::Path::new("/config/rc/actor/create/S00-stance.md"),
                 b"CHANGED-STANCE-FOR-LATER-CREATE",
             )
             .await
@@ -7948,7 +7974,7 @@ pub(crate) mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("after")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "actor")), s("--name"), s("after")],
                 &caller,
             )
             .await;
@@ -7980,7 +8006,7 @@ pub(crate) mod tests {
         let banto = PrincipalId::new();
         let coder = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (coder, "coder")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -8008,25 +8034,25 @@ pub(crate) mod tests {
         assert!(lane_situation.contains(&format!("<performer id=\"{coder}\" name=\"coder\"/>")), "{lane_situation}");
         assert!(!lane_situation.contains("<character "), "{lane_situation}");
         assert!(
-            lane_situation.contains(&format!("<senpai id=\"{}\" context=\"banto-seat\" character=\"banto\"/>", seat.short())),
+            lane_situation.contains(&format!("<supervisor id=\"{}\" context=\"banto-seat\" character=\"banto\"/>", seat.short())),
             "{lane_situation}"
         );
         assert!(lane_situation.contains("name=\"coder\""), "the performer stays beside it: {lane_situation}");
         assert!(!lane_situation.contains("<reviewer"), "{lane_situation}");
         let seat_situation = situation(seat).await;
         assert!(
-            seat_situation.contains(&format!("<senpai id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
+            seat_situation.contains(&format!("<supervisor id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
             "{seat_situation}"
         );
         let root_situation = situation(root).await;
-        assert!(!root_situation.contains("<senpai"), "a root console has no senpai: {root_situation}");
+        assert!(!root_situation.contains("<supervisor"), "a root console has no supervisor: {root_situation}");
         assert!(root_situation.contains(&format!("<performer id=\"{amy}\" name=\"amy\"/>")), "{root_situation}");
 
         // The edge is the context character's: moving it changes the fact.
         d.kernel_db().lock().set_context_senpai(lane, Some(root)).unwrap();
         let moved = situation(lane).await;
         assert!(
-            moved.contains(&format!("<senpai id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
+            moved.contains(&format!("<supervisor id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
             "{moved}"
         );
     }
@@ -8039,7 +8065,7 @@ pub(crate) mod tests {
         let amy = test_reviewer_principal();
         let root = register_root_context(&d);
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -8053,19 +8079,19 @@ pub(crate) mod tests {
         }
         let info = d.dispatch(&[s("context"), s("info"), s("lane-fork")], &caller_with_context(lane)).await;
         assert!(info.is_ok(), "{}", info.message());
-        assert!(info.message().contains(&format!("Senpai: lane ({}), played by coder", lane.short())), "{}", info.message());
+        assert!(info.message().contains(&format!("Supervisor: lane ({}), played by coder", lane.short())), "{}", info.message());
         let KjResult::Ok { data: Some(data), .. } = &info else { panic!("expected data") };
         assert_eq!(data["performer_name"], "coder");
-        assert_eq!(data["senpai"]["character"], "coder");
-        assert_eq!(data["senpai"]["context"], lane.to_hex());
+        assert_eq!(data["supervisor"]["character"], "coder");
+        assert_eq!(data["supervisor"]["context"], lane.to_hex());
         let lane_info = d.dispatch(&[s("context"), s("info"), s("lane")], &caller_with_context(lane)).await;
         let KjResult::Ok { data: Some(lane_data), .. } = &lane_info else { panic!("expected data") };
-        assert_eq!(lane_data["senpai"]["character"], "amy");
+        assert_eq!(lane_data["supervisor"]["character"], "amy");
 
         let bare_info = d.dispatch(&[s("context"), s("info"), s("bare")], &caller_with_context(lane)).await;
-        assert!(!bare_info.message().contains("Senpai:"), "{}", bare_info.message());
+        assert!(!bare_info.message().contains("Supervisor:"), "{}", bare_info.message());
         let KjResult::Ok { data: Some(bare_data), .. } = &bare_info else { panic!("expected data") };
-        assert!(bare_data["senpai"].is_null());
+        assert!(bare_data["supervisor"].is_null());
         assert!(bare_info.message().contains("Performer: none"), "{}", bare_info.message());
     }
 

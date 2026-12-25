@@ -74,7 +74,7 @@ enum BindingCommand {
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
         /// facade:* | admin | drive | fork | drift | transport | cc | listen |
-        /// render | senpai | operator | config-write | exec | editor | system |
+        /// render | supervise | operator | config-write | exec | editor | system |
         /// house | context-servers
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
@@ -787,7 +787,7 @@ pub(crate) fn cap_label(cap: &Capability) -> String {
         | Capability::ConfigWrite
         | Capability::System
         | Capability::House
-        | Capability::Senpai
+        | Capability::Supervise
         | Capability::Exec
         | Capability::Editor
         | Capability::ContextServers => cap

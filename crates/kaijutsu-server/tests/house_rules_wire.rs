@@ -20,7 +20,7 @@ fn decide_wire_checks_house_for_work_and_dispatched_help() {
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let console = choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
-        let worker = common::create_context_with_rc_dir(&kj, "decide-worker", "kohai").await.unwrap();
+        let worker = common::create_context_with_rc_dir(&kj, "decide-worker", "actor").await.unwrap();
         let ask = ["decide", "ask", "--dry-run", "--model", "mock/a", "--question", "Lit?",
             "--state", "Lamp lit", "--option", "on=lit", "--option", "off=dark"].map(String::from);
         let help = ["decide", "ask", "--help"].map(String::from);
@@ -120,7 +120,7 @@ async fn house_rules_block(label: &str, cwd: &Path) -> Option<BlockSnapshot> {
     let client = connect_client(addr).await;
     let (kj, _) = client.bind_kernel().await.unwrap();
     let parent = choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
-    let performer = common::rc_performer(&kj, "kohai").await.unwrap();
+    let performer = common::rc_performer(&kj, "actor").await.unwrap();
     let argv = context_create_argv(label, &performer, Some(cwd.to_str().unwrap()));
     let result = kj.execute_kj_quiet(parent.context_id, &argv).await.unwrap();
     let kohai = context_id_from_create_result(&result).expect("kj context create succeeds");

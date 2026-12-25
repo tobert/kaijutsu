@@ -134,6 +134,20 @@ enum TransportCommand {
         #[arg(long)]
         track: Option<String>,
     },
+    /// Enable or disable automatic restart recovery for a watch track. When
+    /// `on` and the track was playing before shutdown, the beat scheduler
+    /// re-attaches its live contexts and resumes the clock at boot. Default is
+    /// `off` so ordinary and musician tracks stay dormant after restart.
+    Autostart {
+        /// `on` to resume on restart when playing, `off` to stay dormant
+        state: Option<String>,
+        /// Target context (used for track lookup when --track is absent).
+        #[arg(long)]
+        context: Option<String>,
+        /// Track to update. Omit to resolve from the context's attachment.
+        #[arg(long)]
+        track: Option<String>,
+    },
     /// Switch the track's beat driver: `system` (local fixed-tempo timer) or
     /// `modeled` (phase-locked to an observed external MIDI clock). The current
     /// period carries over; a modeled clock free-runs at it until the first
@@ -226,6 +240,7 @@ impl TransportCommand {
             | TransportCommand::Stop { context, .. }
             | TransportCommand::Tempo { context, .. }
             | TransportCommand::Ooda { context, .. }
+            | TransportCommand::Autostart { context, .. }
             | TransportCommand::Clock { context, .. }
             | TransportCommand::Rotate { context, .. } => context.as_deref(),
             TransportCommand::Delete { .. }
@@ -246,6 +261,7 @@ impl TransportCommand {
             | TransportCommand::Stop { track, .. }
             | TransportCommand::Tempo { track, .. }
             | TransportCommand::Ooda { track, .. }
+            | TransportCommand::Autostart { track, .. }
             | TransportCommand::Clock { track, .. }
             | TransportCommand::Rotate { track, .. }
             | TransportCommand::Repeat { track, .. } => track.as_deref(),
@@ -264,6 +280,7 @@ impl TransportCommand {
             TransportCommand::Stop { .. } => "stop",
             TransportCommand::Tempo { .. } => "tempo",
             TransportCommand::Ooda { .. } => "ooda",
+            TransportCommand::Autostart { .. } => "autostart",
             TransportCommand::Clock { .. } => "clock",
             TransportCommand::Rotate { .. } => "rotate",
             TransportCommand::Delete { .. } => "delete",
@@ -342,6 +359,42 @@ impl KjDispatcher {
 
         let action = command.action();
         let track_name = command.track_name();
+
+        if let TransportCommand::Autostart { state, .. } = &command {
+            let enabled = match state.as_deref() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => {
+                    return KjResult::Err(
+                        "kj transport autostart: expected `on` or `off`".to_string(),
+                    );
+                }
+            };
+            let track = match self.resolve_track_for_ctx(track_name, ctx) {
+                Ok(t) => t,
+                Err(e) => return KjResult::Err(e),
+            };
+            let updated = match self.kernel_db().lock().set_track_autostart(track.as_str(), enabled) {
+                Ok(updated) => updated,
+                Err(e) => return KjResult::Err(format!("kj transport autostart: {e}")),
+            };
+            if !updated {
+                return KjResult::Err(format!(
+                    "kj transport autostart: track '{}' does not exist (attach a context first)",
+                    track.as_str()
+                ));
+            }
+            let word = if enabled { "on" } else { "off" };
+            return KjResult::ok_with_data(
+                format!("transport: autostart {word} (track '{}')", track.as_str()),
+                serde_json::json!({
+                    "context": ctx.to_hex(),
+                    "action": action,
+                    "track": track.as_str(),
+                    "autostart": enabled,
+                }),
+            );
+        }
 
         let (cmd, verb, track_id_for_data): (BeatCommand, String, Option<String>) =
             match &command {
@@ -517,8 +570,11 @@ impl KjDispatcher {
 
                 // Dispatched (and returned) above, before this match ever runs.
                 // Kept only so the match stays exhaustive.
-                TransportCommand::List { .. } | TransportCommand::Work { .. } | TransportCommand::Repeat { .. } => {
-                    unreachable!("transport list, work and repeat are handled before the command match")
+                TransportCommand::List { .. }
+                | TransportCommand::Work { .. }
+                | TransportCommand::Repeat { .. }
+                | TransportCommand::Autostart { .. } => {
+                    unreachable!("transport list, work, repeat, and autostart are handled before the command match")
                 }
             };
 
@@ -969,6 +1025,7 @@ impl Classify for TransportCommand {
             | TransportCommand::Stop { .. }
             | TransportCommand::Tempo { .. }
             | TransportCommand::Ooda { .. }
+            | TransportCommand::Autostart { .. }
             | TransportCommand::Clock { .. }
             | TransportCommand::Rotate { .. }
             | TransportCommand::Repeat { .. }
@@ -2225,5 +2282,44 @@ mod tests {
             )
             .await;
         assert!(!result.is_ok(), "0 BPM must be rejected");
+    }
+
+    #[tokio::test]
+    async fn transport_autostart_persists_flag_and_rejects_unknown_tracks() {
+        let d = test_dispatcher_persistent().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("banto"), None, principal);
+        let c = performer_caller(&d, ctx);
+
+        // Missing track is refused loudly.
+        let missing = d
+            .dispatch(&[s("transport"), s("autostart"), s("on"), s("--track"), s("banto-watch")], &c)
+            .await;
+        assert!(!missing.is_ok(), "unknown track must be refused: {}", missing.message());
+
+        d.kernel_db().lock().upsert_track(&crate::kernel_db::PersistedTrack {
+            track_id: "banto-watch".into(),
+            period_ms: 1000,
+            beats_per_phrase: 60,
+            playhead_tick: None,
+            playing: true,
+            score_context_id: None,
+            clock_kind: "system".into(),
+        }).unwrap();
+        assert_eq!(d.kernel_db().lock().track_autostart("banto-watch").unwrap(), Some(false));
+
+        let on = d
+            .dispatch(&[s("transport"), s("autostart"), s("on"), s("--track"), s("banto-watch")], &c)
+            .await;
+        assert!(on.is_ok(), "{}", on.message());
+        assert_eq!(d.kernel_db().lock().track_autostart("banto-watch").unwrap(), Some(true));
+        assert_eq!(d.kernel_db().lock().list_autostart_tracks().unwrap().len(), 1);
+
+        let off = d
+            .dispatch(&[s("transport"), s("autostart"), s("off"), s("--track"), s("banto-watch")], &c)
+            .await;
+        assert!(off.is_ok(), "{}", off.message());
+        assert_eq!(d.kernel_db().lock().track_autostart("banto-watch").unwrap(), Some(false));
+        assert!(d.kernel_db().lock().list_autostart_tracks().unwrap().is_empty());
     }
 }

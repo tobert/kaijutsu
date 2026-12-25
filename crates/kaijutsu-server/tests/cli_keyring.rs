@@ -34,7 +34,7 @@ impl Fixture {
             .join(".local/share/kaijutsu/kernel/kernel.db");
         let db = KernelDb::open(&kernel_db_path).unwrap();
         let character = PrincipalId::new();
-        db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: character,
             name: character_name.to_string(),
             created_at: 1,
@@ -121,7 +121,7 @@ fn re_adding_a_bound_key_refuses_and_names_the_binding_then_rebind_moves_it() {
     let kernel_db_path = fx.home_path().join(".local/share/kaijutsu/kernel/kernel.db");
     let db = KernelDb::open(&kernel_db_path).unwrap();
     let amy = PrincipalId::new();
-    db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+    db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: amy,
         name: "amy".to_string(),
         created_at: 2,
@@ -239,7 +239,7 @@ fn add_key_role_and_set_key_role_classify_a_key_offline() {
 fn add_key_rebind_with_role_moves_and_classifies_in_one_step() {
     let fx = Fixture::new("hajime");
     let db = KernelDb::open(fx.home_path().join(".local/share/kaijutsu/kernel/kernel.db")).unwrap();
-    db.insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+    db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: PrincipalId::new(), name: "amy".into(), created_at: 1, retired_at: None,
         handoff_ctx: None, root_ctx: None, root: false,
     }).unwrap();

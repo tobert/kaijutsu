@@ -322,14 +322,22 @@ pub(crate) fn ask_holding_submission(
     spec: &GateSpec,
     caller: &KjCaller,
 ) -> KernelDbResult<Option<String>> {
-    let Some(context_id) = caller.inv.context_id else { return Ok(None) };
+    ask_holding_rule_caller(db, spec, &super::gate_policy::RuleCaller::of(caller))
+}
+
+pub(crate) fn ask_holding_rule_caller(
+    db: &KernelDb,
+    spec: &GateSpec,
+    caller: &super::gate_policy::RuleCaller,
+) -> KernelDbResult<Option<String>> {
+    let Some(context_id) = caller.context_id else { return Ok(None) };
     let conn = db.conn_for_ledger();
     let context = context_id.as_bytes().to_vec();
-    let principal = caller.inv.principal_id.as_bytes().to_vec();
+    let principal = caller.principal_id.as_bytes().to_vec();
     let digests = submission_digests(spec);
     let digest_refs: Vec<&str> = digests.iter().map(String::as_str).collect();
     if let Some((request_id, _)) = approval_ledger::ask::find_redeemable(
-        conn, &digest_refs, &spec.authorized_label, Some(&context), Some(&principal), caller.inv.actor_id.as_bytes(),
+        conn, &digest_refs, &spec.authorized_label, Some(&context), Some(&principal), caller.actor_id.as_bytes(),
     )? {
         return Ok(Some(request_id));
     }
@@ -1238,7 +1246,7 @@ mod tests {
         let context = register_context(&d, Some("trace-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer, name: "trace-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
@@ -1493,7 +1501,7 @@ mod tests {
         let context = register_context(&d, Some("lead-coder-gate"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: lead, name: "lead".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
@@ -2972,7 +2980,7 @@ mod tests {
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
         let (amy, _con) = always_ask_fixture(&d);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()),
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()),
             console_ctx: None, mcp_hub_ctx: None, principal_id: kaijutsu_types::PrincipalId::new(),
             name: "plain".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -3028,7 +3036,7 @@ mod tests {
         let allow = "[global]\nallow = [\"kj character set\", \"kj character retire\", \"kj context archive\", \
                      \"kj context demote\"]\n";
         for (source, refusal) in [
-            ("kj character set amy --no-root --rc kohai", "only a live person"),
+            ("kj character set amy --no-root --rc actor", "only a live person"),
             ("kj character retire amy", "only a live person"),
             ("kj context archive con", "only amy may"),
             ("kj context demote con", "only amy may"),

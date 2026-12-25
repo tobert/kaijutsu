@@ -144,7 +144,7 @@ impl fmt::Display for Refusal {
     }
 }
 
-const MODERATOR: &str = "board owner, senpai, root, house, or operator";
+const MODERATOR: &str = "board owner, supervisor, root, house, or operator";
 
 fn refuse<T>(msg: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(msg.into()))
@@ -161,7 +161,7 @@ pub(super) fn allows(
         return match verb {
             BoardVerb::Create if actor.moderator => Ok(Admit::Direct),
             BoardVerb::Create => {
-                refuse("creating a board for another character requires senpai, house, or operator authority")
+                refuse("creating a board for another character requires supervisor, house, or operator authority")
             }
             _ => refuse(format!("{verb_str} needs a board")),
         };
@@ -439,6 +439,14 @@ impl KjDispatcher {
             }
             None => None,
         };
+        #[cfg(feature = "actor-delivery")]
+        if db.require_actor_board_writer(board.board_id, &caller.inv).map_err(|e| e.to_string())?.is_some() {
+            // A character-level review cannot stand in for the writing actor.
+            if matches!(gate, Some(ConfigTierOverride::Deny | ConfigTierOverride::Ask)) {
+                return Err("the gate does not allow this actor board write without review".into());
+            }
+            return Ok(BoardActor { moderator: true, gate, ..Default::default() });
+        }
         Ok(BoardActor {
             root_or_house: self.caller_is_root_or_house(caller, db)?,
             moderator: self.can_moderate_board(board, caller, db)?,

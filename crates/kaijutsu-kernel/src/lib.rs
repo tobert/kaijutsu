@@ -178,7 +178,7 @@ pub use llm::{
     resolve_media_blocks_from_cas,
     // System prompt assembly
     SituationalContext,
-    SenpaiFact,
+    SupervisorFact,
     CharacterIdentity,
     build_system_prompt,
     extract_system_prompt_sections,

@@ -31,7 +31,7 @@ async fn connect(addr: std::net::SocketAddr, key: PrivateKey, name: &str) -> Rpc
 }
 
 fn add_character(kernel: &SharedKernel, id: PrincipalId, name: &str) {
-    kernel.kernel_db.lock().insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+    kernel.kernel_db.lock().insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: id, name: name.to_string(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
     }).expect("insert character");
 }
@@ -261,7 +261,7 @@ fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
         rig.kernel.kernel_db.lock().assign_test_review_recasting(console, Some(rootbot), None).unwrap();
         // The console is the context amy's sheet points at.
         rig.kernel.kernel_db.lock().set_character_console_ctx(rig.amy, Some(console)).unwrap();
-        let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "kohai").await.unwrap();
+        let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "actor").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(source, Some(rig.coder), None).unwrap();
 
         let argv: Vec<String> = ["drift", "push", "console", "please read this first"].map(String::from).to_vec();
@@ -312,7 +312,7 @@ fn naming_the_reviewer_of_a_held_drift_needs_the_user_key() {
         let console = common::create_context_with_rc_dir(&rig.amy_kj, "console", "banto").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(console, Some(rootbot), None).unwrap();
         rig.kernel.kernel_db.lock().set_character_console_ctx(rig.amy, Some(console)).unwrap();
-        let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "kohai").await.unwrap();
+        let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "actor").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(source, Some(rig.coder), None).unwrap();
         let argv: Vec<String> = ["drift", "push", "console", "held text"].map(String::from).to_vec();
         let pushed = rig.coder_kj.execute_kj_quiet(source, &argv).await.unwrap();

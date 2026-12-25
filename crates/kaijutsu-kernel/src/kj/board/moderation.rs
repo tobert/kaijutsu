@@ -136,7 +136,7 @@ impl KjDispatcher {
             }
         }
 
-        if let Err(e) = self.block_store().set_excluded(topic.document_id, &target.id, hidden) {
+        if let Err(e) = self.block_store().set_excluded_checked(topic.document_id, &target.id, hidden, Some(&caller.inv)) {
             return KjResult::Err(format!("kj board {verb_str}: {e}"));
         }
         if let Err(e) = refresh_topic_post_count(self.kernel(), topic.document_id, None) {

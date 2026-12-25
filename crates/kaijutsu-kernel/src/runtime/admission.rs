@@ -7,6 +7,81 @@
 use kaijutsu_types::ContextId;
 use crate::{Kernel, kernel_db::{ContextRow, KernelDb}};
 
+/// In-memory admission and fence state for one context. Admissions do not
+/// survive restart, so one kernel sequencer owns this order; `ContextId` is
+/// globally unique, keeping independent kernels and tests disjoint.
+#[cfg(feature = "actor-delivery")]
+#[derive(Default)]
+struct ContextGate {
+    admissions: usize,
+    fenced: bool,
+}
+
+#[cfg(feature = "actor-delivery")]
+fn gates() -> &'static parking_lot::Mutex<std::collections::HashMap<ContextId, ContextGate>> {
+    static GATES: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<ContextId, ContextGate>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(feature = "actor-delivery")]
+fn enroll_admission(context: ContextId) -> Result<(), String> {
+    let mut gates = gates().lock();
+    if gates.get(&context).is_some_and(|gate| gate.fenced) {
+        return Err(format!("context {context} is fenced for actor suspension; no new work was admitted"));
+    }
+    gates.entry(context).or_default().admissions += 1;
+    Ok(())
+}
+
+#[cfg(feature = "actor-delivery")]
+fn release_admission(context: ContextId) {
+    let mut gates = gates().lock();
+    let Some(gate) = gates.get_mut(&context) else { return; };
+    debug_assert!(gate.admissions > 0, "admission released more times than enrolled");
+    gate.admissions = gate.admissions.saturating_sub(1);
+    if gate.admissions == 0 && !gate.fenced {
+        gates.remove(&context);
+    }
+}
+
+#[cfg(feature = "actor-delivery")]
+fn release_fence(context: ContextId) {
+    let mut gates = gates().lock();
+    let Some(gate) = gates.get_mut(&context) else { return; };
+    debug_assert!(gate.fenced, "actor fence released without an active fence");
+    gate.fenced = false;
+    if gate.admissions == 0 {
+        gates.remove(&context);
+    }
+}
+
+/// Held actor-suspension fence for one context. Dropping it releases the fence;
+/// the caller keeps it while checking jobs and turns outside the database lock.
+#[cfg(feature = "actor-delivery")]
+struct ActorFence(ContextId);
+
+#[cfg(feature = "actor-delivery")]
+impl Drop for ActorFence {
+    fn drop(&mut self) { release_fence(self.0); }
+}
+
+/// Fence `context` against new admissions and report refusal when an accepted
+/// admission is still in flight. Callers hold the database guard while taking
+/// the fence so acquisition and admission enrollment cannot interleave.
+#[cfg(feature = "actor-delivery")]
+pub(crate) fn fence_actor(context: ContextId) -> Result<impl Drop, String> {
+    let mut gates = gates().lock();
+    let gate = gates.entry(context).or_default();
+    if gate.fenced { return Err(format!("context {context} is already suspending")); }
+    if gate.admissions != 0 {
+        return Err(format!("context {context} still has work in flight; finish it before suspension"));
+    }
+    gate.fenced = true;
+    Ok(ActorFence(context))
+}
+
 /// One accepted request in a context. Keep this proof through preparation instead
 /// of checking archive again after the request has already been accepted.
 #[derive(Debug)]
@@ -22,6 +97,8 @@ impl ContextAdmission {
     /// retaining the guard keeps archive ordered after this acceptance point.
     pub(crate) fn for_inserted(row: &ContextRow) -> Self {
         assert!(!row.is_archived(), "an inserted archived context cannot admit work");
+        #[cfg(feature = "actor-delivery")]
+        enroll_admission(row.context_id).expect("a newly inserted context cannot be fenced before admission");
         Self { context: row.context_id }
     }
 
@@ -31,7 +108,16 @@ impl ContextAdmission {
         if row.is_archived() {
             return Err(format!("context {context} is archived; restore it with `kj context promote '{context}'` before starting new work"));
         }
+        #[cfg(feature = "actor-delivery")]
+        enroll_admission(context)?;
         Ok(Self { context })
+    }
+}
+
+#[cfg(feature = "actor-delivery")]
+impl Drop for ContextAdmission {
+    fn drop(&mut self) {
+        release_admission(self.context);
     }
 }
 
@@ -110,12 +196,51 @@ mod tests {
             tokio::pin!(request);
             assert!(futures::poll!(&mut request).is_pending(), "admitted preparation waits for the worker");
             assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty(), "no receipt exists before preparation");
+            #[cfg(feature = "actor-delivery")]
+            {
+                let fenced = {
+                    let _db = kernel.kernel_db().lock();
+                    super::fence_actor(context)
+                };
+                assert!(fenced.is_err(), "{path}: an accepted queued preparation must block the actor fence");
+                drop(fenced);
+            }
             kernel.kernel_db().lock().archive_context(context).unwrap();
             drop(releases);
             let output = request.await;
             assert!(output.contains("admitted-before-archive"), "{path}: {output}");
             kernel.shutdown_runtime_worker().await.unwrap();
         }
+    }
+
+    /// A fence rejects new admissions until it drops; an in-flight admission
+    /// blocks a fence until it drops, and a refused fence leaves none behind.
+    #[cfg(feature = "actor-delivery")]
+    #[tokio::test]
+    async fn actor_fence_orders_admission_drop_and_new_admission() {
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let context = register_context(&dispatcher, Some("fenced-lifecycle"), None, PrincipalId::new());
+        let admission = kernel.admit_context(context).unwrap();
+        let refused = {
+            let _db = kernel.kernel_db().lock();
+            super::fence_actor(context)
+        };
+        assert!(refused.is_err(), "an in-flight admission blocks the fence");
+        drop(admission);
+        let fenced = {
+            let _db = kernel.kernel_db().lock();
+            super::fence_actor(context)
+        }.expect("no admission remains, so the fence is taken");
+        let next = {
+            let db = kernel.kernel_db().lock();
+            super::ContextAdmission::acquire(&db, context)
+        };
+        assert!(next.is_err(), "a fenced context admits no new work");
+        drop(fenced);
+        let reopened = kernel.admit_context(context).expect("dropping the fence admits work again");
+        drop(reopened);
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 
     #[tokio::test]

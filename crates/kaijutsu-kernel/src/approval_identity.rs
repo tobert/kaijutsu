@@ -8,10 +8,10 @@ use crate::llm::CharacterIdentity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewSource {
-    /// The holder of the nearest senpai context that is not the actor
-    /// (`docs/senpai-kohai.md`, "Routing").
-    Senpai,
-    /// The climb reached a context with no senpai and the actor is a live
+    /// The holder of the nearest supervisor context that is not the actor
+    /// (`docs/contexts.md`, "Routing").
+    Supervisor,
+    /// The climb reached a context with no supervisor and the actor is a live
     /// root character: it confirms its own statement.
     SelfConfirmation,
     /// A non-root actor acts in a root context, and the live root that holds
@@ -22,7 +22,7 @@ pub enum ReviewSource {
 impl ReviewSource {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Senpai => "senpai",
+            Self::Supervisor => "supervisor",
             Self::SelfConfirmation => "self_confirmation",
             Self::TopHolder => "top_holder",
         }
@@ -94,7 +94,7 @@ impl Kernel {
     /// the answer came from.
     pub(crate) fn review_from_routed(&self, routed: crate::kernel_db::EffectiveReviewer) -> Result<ResolvedContextReview, String> {
         let source = match routed {
-            crate::kernel_db::EffectiveReviewer::Assigned(_) => ReviewSource::Senpai,
+            crate::kernel_db::EffectiveReviewer::Assigned(_) => ReviewSource::Supervisor,
             crate::kernel_db::EffectiveReviewer::SelfConfirmation(_) => ReviewSource::SelfConfirmation,
             crate::kernel_db::EffectiveReviewer::TopHolder(_) => ReviewSource::TopHolder,
         };
@@ -171,7 +171,7 @@ mod tests {
         let error = kernel.resolve_context_review(bare).await.unwrap_err();
         assert!(error.contains("no performer"), "a context nobody plays has no actor to route for: {error}");
         let error = kernel.resolve_context_review_for(bare, ids[0]).await.unwrap_err();
-        assert!(error.contains("bare") && error.contains("no senpai"), "a top that is no root console has nobody above it, even for a root: {error}");
+        assert!(error.contains("bare") && error.contains("no supervisor"), "a top that is no root console has nobody above it, even for a root: {error}");
     }
 
     #[tokio::test]
@@ -183,9 +183,9 @@ mod tests {
         let seat = context(&kernel, "lead-seat", Some(root), Some(*lead));
         let lane = context(&kernel, "coder-lane", Some(seat), Some(*coder));
         let review = kernel.resolve_context_review(lane).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*lead, ReviewSource::Senpai));
+        assert_eq!((review.reviewer.principal_id, review.source), (*lead, ReviewSource::Supervisor));
         let review = kernel.resolve_context_review_for(seat, *lead).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Senpai));
+        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Supervisor));
 
         kernel.kernel_db().lock().conn_for_ledger().execute(
             "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [lead.as_bytes().as_slice()],
@@ -198,7 +198,7 @@ mod tests {
         let unheld = context(&kernel, "unheld", Some(root), None);
         let child = context(&kernel, "child-of-unheld", Some(unheld), Some(*coder));
         let review = kernel.resolve_context_review(child).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Senpai));
+        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Supervisor));
     }
 
     #[tokio::test]

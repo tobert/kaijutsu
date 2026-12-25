@@ -407,6 +407,42 @@ fn migrations_that_read_context_type_record_themselves_when_the_column_is_gone()
     }
 }
 
+#[test]
+fn rc_dir_actor_cutover_moves_senpai_and_kohai_once() {
+    let db = KernelDb::temporary().unwrap();
+    let lead = PrincipalId::new();
+    let worker = PrincipalId::new();
+    let banto = PrincipalId::new();
+    for (id, name, rc_dir) in [
+        (lead, "senpai", "senpai"),
+        (worker, "kohai", "kohai"),
+        (banto, "banto", "banto"),
+    ] {
+        db.insert_character(&CharacterRow {
+            principal_id: id,
+            name: name.into(),
+            root: false,
+            rc_dir: Some(rc_dir.into()),
+            console_ctx: None,
+            root_ctx: None,
+            handoff_ctx: None,
+            mcp_hub_ctx: None,
+            created_at: 0,
+            retired_at: None,
+        }).unwrap();
+    }
+    db.conn.execute(
+        "DELETE FROM kernel_migrations WHERE name = ?1",
+        [KernelDb::RC_DIR_ACTOR_CUTOVER_MIGRATION],
+    ).unwrap();
+
+    KernelDb::apply_additive_migrations(&db.conn).unwrap();
+
+    assert_eq!(db.get_character(lead).unwrap().unwrap().rc_dir.as_deref(), Some("supervisor"));
+    assert_eq!(db.get_character(worker).unwrap().unwrap().rc_dir.as_deref(), Some("actor"));
+    assert_eq!(db.get_character(banto).unwrap().unwrap().rc_dir.as_deref(), Some("banto"));
+}
+
 // ── rc-dir-rename-v1 ──
 
 impl Rig {

@@ -1778,10 +1778,89 @@ impl BeatScheduler {
         }
     }
 
+    /// Re-attach live contexts and resume any watch tracks opted into
+    /// `autostart` that were playing before shutdown. Ordinary and musician
+    /// tracks (`autostart = false`) remain dormant on cold start.
+    pub fn restore_autostart_tracks(&mut self, now: Instant) -> Vec<TrackId> {
+        let Some(db) = self.documents.db().cloned() else {
+            return Vec::new();
+        };
+        let tracks = match db.lock().list_autostart_tracks() {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                log::error!("beat: failed to read autostart tracks at boot: {e}");
+                return Vec::new();
+            }
+        };
+        let mut resumed = Vec::new();
+        for row in tracks {
+            let track_id = match TrackId::new(&row.track_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    log::error!("beat: persisted autostart track '{}' has an invalid id: {e}", row.track_id);
+                    continue;
+                }
+            };
+            let live_attachments = {
+                let db = db.lock();
+                let attachments = match db.list_attachments_for_track(&row.track_id) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        log::error!("beat: failed to read attachments for autostart track '{}': {e}", row.track_id);
+                        continue;
+                    }
+                };
+                attachments
+                    .into_iter()
+                    .filter(|att| {
+                        db.get_context(att.context_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ctx| !ctx.is_archived())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if live_attachments.is_empty() {
+                continue;
+            }
+            let policy = BeatPolicy {
+                period: Duration::from_millis(row.period_ms),
+                beats_per_phrase: row.beats_per_phrase,
+            };
+            let mut attached_count = 0usize;
+            for att in live_attachments {
+                let attachment = Attachment {
+                    wakeup: Cadence::new(att.wakeup_every),
+                    rotate: att.rotate_every_phrases.map(Cadence::new),
+                    ooda_armed: att.ooda_armed,
+                    pulse: 0,
+                };
+                match self.attach(track_id.clone(), att.context_id, attachment, policy) {
+                    Ok(()) => attached_count += 1,
+                    Err(e) => log::warn!(
+                        "beat: autostart track '{}' skipped attachment {}: {e}",
+                        row.track_id,
+                        att.context_id.short()
+                    ),
+                }
+            }
+            if attached_count > 0 {
+                self.play(&track_id, now);
+                log::info!(
+                    "beat: restored autostart track '{}' ({attached_count} live attachment(s))",
+                    row.track_id
+                );
+                resumed.push(track_id);
+            }
+        }
+        resumed
+    }
+
     /// Run the scheduler/transport loop until the ingress sender is dropped. One
     /// `select!` over the heap's nearest deadline and the command ingress.
     pub async fn run(mut self, mut ingress: mpsc::UnboundedReceiver<BeatRequest>) {
         log::info!("Beat scheduler online");
+        self.restore_autostart_tracks(Instant::now());
         loop {
             let next = self.next_wake();
             tokio::select! {
@@ -5403,5 +5482,55 @@ mod tests {
         // naming both absences.
         let err = sched.delete(&TrackId::new("ghost").unwrap()).unwrap_err();
         assert!(err.contains("no persisted row"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn restore_autostart_tracks_resumes_only_opted_in_playing_watches() {
+        let (kernel, documents, db, ctx_watch) = db_backed_kernel_and_docs().await;
+        let ctx_stopped = ContextId::new();
+        let ctx_music = ContextId::new();
+        for ctx in [ctx_stopped, ctx_music] {
+            let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+            db.lock().insert_context_with_document(&kaijutsu_kernel::ContextRow {
+                context_id: ctx, label: None, system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0, created_by: PrincipalId::system(),
+                forked_from: None, fork_kind: None, archived_at: None,
+                concluded_at: None, last_activity_at: None, promoted_at: None,
+                demoted_at: None, paused_at: None, workspace_id: None,
+                preset_id: None, origin_host: None, performer: None,
+                senpai_ctx: None, persona: None, board_id: None,
+            }, ws).unwrap();
+            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        }
+        let watch = TrackId::new("banto-watch").unwrap();
+        let stopped_watch = TrackId::new("paused-watch").unwrap();
+        let music = TrackId::new("bass").unwrap();
+        {
+            let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+            let base = Instant::now();
+            sched.attach(watch.clone(), ctx_watch, slow_attachment(), slow_policy()).unwrap();
+            sched.play(&watch, base);
+            sched.attach(stopped_watch.clone(), ctx_stopped, slow_attachment(), slow_policy()).unwrap();
+            sched.play(&stopped_watch, base);
+            sched.stop(&stopped_watch);
+            sched.attach(music.clone(), ctx_music, slow_attachment(), slow_policy()).unwrap();
+            sched.play(&music, base);
+        }
+        assert!(db.lock().set_track_autostart("banto-watch", true).unwrap());
+        assert!(db.lock().set_track_autostart("paused-watch", true).unwrap());
+        // `bass` keeps the default autostart = false.
+
+        // Simulate cold restart: fresh scheduler restores only `banto-watch`.
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let now = Instant::now();
+        let resumed = sched.restore_autostart_tracks(now);
+        assert_eq!(resumed, vec![watch.clone()]);
+        let snap = sched.snapshot_tracks();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, watch);
+        assert!(snap[0].playing);
+        assert_eq!(snap[0].attached, vec![ctx_watch]);
+        assert!(sched.next_wake().is_some(), "resumed watch is scheduled to beat");
     }
 }

@@ -228,6 +228,65 @@ impl KernelDb {
         Ok(tracks)
     }
 
+    /// Set or clear a track's opt-in restart recovery flag (`autostart`).
+    /// Returns `Ok(true)` if a live track row was updated, `Ok(false)` if no
+    /// live track exists with that ID.
+    pub fn set_track_autostart(&self, track_id: &str, autostart: bool) -> KernelDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE tracks SET autostart = ?2 WHERE track_id = ?1 AND deleted_at IS NULL",
+            params![track_id, autostart as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Read a live track's `autostart` flag, or `None` when absent/tombstoned.
+    pub fn track_autostart(&self, track_id: &str) -> KernelDbResult<Option<bool>> {
+        let flag: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT autostart FROM tracks WHERE track_id = ?1 AND deleted_at IS NULL",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(flag.map(|v| v != 0))
+    }
+
+    /// List live tracks opted into restart recovery that were playing before
+    /// shutdown (`deleted_at IS NULL AND autostart != 0 AND playing != 0`).
+    pub fn list_autostart_tracks(&self) -> KernelDbResult<Vec<PersistedTrack>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, period_ms, beats_per_phrase, playhead_tick, playing, score_context_id, clock_kind
+             FROM tracks WHERE deleted_at IS NULL AND autostart != 0 AND playing != 0",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            let (track_id, period_ms, beats_per_phrase, playhead_tick, playing, score_blob, clock_kind) =
+                row?;
+            tracks.push(validated_track(
+                track_id,
+                period_ms,
+                beats_per_phrase,
+                playhead_tick,
+                playing,
+                score_blob,
+                clock_kind,
+            )?);
+        }
+        Ok(tracks)
+    }
+
     /// Tombstone a track: **rename it aside** to `{track_id}~tombstone-{deleted_at}`
     /// and stamp `deleted_at`, atomically, in one transaction. `kj transport
     /// delete`'s DB half — the scheduler half (stop the clock, detach every

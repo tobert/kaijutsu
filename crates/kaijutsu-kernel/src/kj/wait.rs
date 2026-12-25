@@ -330,6 +330,16 @@ impl KjDispatcher {
             }
         };
 
+        #[cfg(feature = "actor-delivery")]
+        if let Some(operation) = parsed.operation.as_deref() {
+            let home = self.kernel_db().lock().actor_check_home(&caller.inv, operation);
+            match home {
+                Ok(Some(home)) if Some(target) == caller.inv.context_id => return self.wait_for_work(home, &parsed).await,
+                Ok(Some(_)) => return KjResult::Err("kj wait: read actor checks from the current context, without a target".into()),
+                Err(e) => return KjResult::Err(format!("kj wait: {e}")),
+                Ok(None) => {}
+            }
+        }
         if parsed.operation.is_some() || parsed.ask.is_some() || parsed.job.is_some() {
             return self.wait_for_work(target, &parsed).await;
         }
@@ -1442,6 +1452,7 @@ mod tests {
         let rotation = PendingRotation {
             predecessor: context, successor: ContextId::new(), name: "rotating".into(),
             principal, actor: principal, reviewer: None, session: kaijutsu_types::SessionId::new(),
+            continue_successor: false,
         };
         assert!(matches!(turns.begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
         let (_taken, settlement) = lease.take_rotation().expect("the turn takes its rotation");

@@ -59,7 +59,7 @@ fn worker_binding() -> ContextToolBinding {
 
 fn senpai_binding() -> ContextToolBinding {
     let mut b = worker_binding();
-    b.grant(Capability::Senpai);
+    b.grant(Capability::Supervise);
     b.grant(Capability::Drive);
     b
 }

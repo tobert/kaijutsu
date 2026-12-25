@@ -79,6 +79,8 @@ impl KernelDb {
         Self::copy_controls_for_fork(&tx, source, row.context_id)?;
         // The child is the same character as its source, answering to it.
         super::context_characters::copy_character_into(&tx, source, row.context_id)?;
+        #[cfg(feature = "actor-projection")]
+        Self::start_actor_on(&tx, row.context_id)?;
         tx.commit()?;
         Ok(())
     }

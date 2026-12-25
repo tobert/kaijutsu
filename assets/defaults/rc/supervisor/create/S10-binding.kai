@@ -1,15 +1,15 @@
-# senpai: orchestration and execution loadout, narrowed from house admin.
-# Carries worker tools plus the `senpai` capability for direct-kohai
+# supervisor: orchestration and execution loadout, narrowed from house admin.
+# Carries worker tools plus the `supervise` capability for direct-actor
 # lifecycle, asks, and driving; leaves kernel administration to the human console.
 set -e
 kj binding allow "facade:shell"
 kj binding allow "builtin.file"
 kj binding allow "builtin.tasks"
 kj binding allow "builtin.tool_search"
-# Direct-kohai orchestration (`kj context create/rotate/archive`, `kj drive`,
+# Direct-actor orchestration (`kj context create/rotate/archive`, `kj drive`,
 # `kj interrupt`, `kj ledger`, `kj character list/show`) without `house` or
 # `operator`.
-kj binding allow "senpai"
+kj binding allow "supervise"
 kj binding allow "drive"
 kj binding allow "fork"
 kj binding allow "drift"

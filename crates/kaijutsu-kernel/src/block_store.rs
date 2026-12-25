@@ -669,6 +669,8 @@ impl BlockStore {
             status,
             content_type,
             false,
+            #[cfg(feature = "actor-delivery")]
+            None,
         )
     }
 
@@ -698,7 +700,18 @@ impl BlockStore {
             Status::Pending,
             content_type,
             true,
+            #[cfg(feature = "actor-delivery")]
+            None,
         )
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn create_actor_topic(
+        &self, topic: &crate::kernel_db::BoardTopicRow, inv: &crate::invocation::Invocation, text: &str,
+    ) -> BlockStoreResult<BlockId> {
+        if self.journaling_db()?.is_none() { return Err(BlockStoreError::NoDatabaseConfigured); }
+        self.create_document_with_block_inner(topic.document_id, inv.actor_id, DocKind::Topic, None,
+            Role::User, BlockKind::Text, text.into(), Status::Done, ContentType::Markdown, false, Some((topic, inv)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -714,6 +727,8 @@ impl BlockStore {
         status: Status,
         content_type: ContentType,
         excluded: bool,
+        #[cfg(feature = "actor-delivery")]
+        actor_post: Option<(&crate::kernel_db::BoardTopicRow, &crate::invocation::Invocation)>,
     ) -> BlockStoreResult<BlockId> {
         use dashmap::mapref::entry::Entry;
 
@@ -768,7 +783,13 @@ impl BlockStore {
                     let mut db_guard = db.lock();
                     let rows_wanted = kind != DocKind::File && self.block_rows_wanted();
                     match db_guard.insert_document_with_op_then(&row, FIRST_SEQ, &payload_bytes, |db| {
-                        if rows_wanted { db.apply_block_rows(context_id, &payload, &entry.doc, version) } else { Ok(()) }
+                        if rows_wanted { db.apply_block_rows(context_id, &payload, &entry.doc, version)?; }
+                        #[cfg(feature = "actor-delivery")]
+                        if let Some((topic, inv)) = actor_post {
+                            db.insert_topic(topic)?;
+                            db.record_actor_post(topic.board_id, inv, block_id)?;
+                        }
+                        Ok(())
                     }) {
                         Ok(()) => {
                             db_guard
@@ -786,6 +807,12 @@ impl BlockStore {
                                 .store(payload_bytes.len() as u64, Ordering::SeqCst);
                         }
                         Err(KernelDbError::DuplicateDocument(id)) => {
+                            #[cfg(feature = "actor-delivery")]
+                            if actor_post.is_some() || db_guard.actor_topic_board(id)
+                                .map_err(|e| BlockStoreError::Db(e.to_string()))?.is_some()
+                            {
+                                return Err(BlockStoreError::DocumentAlreadyExists(id));
+                            }
                             // The row is already there, so there is nothing
                             // left to make atomic — but it has to be the SAME
                             // document, not a different one squatting this id.
@@ -1165,6 +1192,28 @@ impl BlockStore {
         mutate: impl FnOnce(&mut DocumentEntry) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, T)>,
         record: impl FnOnce(&KernelDb, &T) -> crate::kernel_db::KernelDbResult<()>,
     ) -> BlockStoreResult<T> {
+        // Topic ownership is immutable. Refuse generic writers before they
+        // change the resident document, including writers outside `kj`.
+        #[cfg(feature = "actor-delivery")]
+        if entry.kind == DocKind::Topic && let Some(handle) = self.journaling_db()? {
+            let guard;
+            let db = match db_guard.as_deref() {
+                Some(db) => db,
+                None => { guard = handle.lock(); &guard }
+            };
+            if db.actor_topic_board(context_id).map_err(|e| BlockStoreError::Db(e.to_string()))?.is_some() {
+                return Err(BlockStoreError::Validation("use `kj board` to change an actor board post".into()));
+            }
+        }
+        self.accept_permitted(context_id, entry, db_guard, mutate, record)
+    }
+
+    fn accept_permitted<T>(
+        &self, context_id: ContextId, entry: &mut DocumentEntry,
+        db_guard: Option<parking_lot::MutexGuard<'_, KernelDb>>,
+        mutate: impl FnOnce(&mut DocumentEntry) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, T)>,
+        record: impl FnOnce(&KernelDb, &T) -> crate::kernel_db::KernelDbResult<()>,
+    ) -> BlockStoreResult<T> {
         #[cfg(test)]
         if self.fail_accept_countdown.try_update(
             std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
@@ -1473,43 +1522,73 @@ impl BlockStore {
         principal_id: Option<PrincipalId>,
         mark: Option<crate::blocks::InsertMark>,
     ) -> BlockStoreResult<BlockId> {
-        self.accept(context_id, |entry| {
-            let mut events = Vec::new();
-            let after_id = after.cloned();
-            let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
+        self.accept(context_id, |entry| Self::prepare_insert(entry, context_id, parent_id, after,
+            role, kind, content, status, content_type, principal_id.unwrap_or_else(|| self.principal_id()), mark))
+    }
 
-            // Set the agent for this operation so BlockId gets the right author
-            entry.doc.set_principal_id(effective_agent);
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_insert(
+        entry: &mut DocumentEntry, context_id: ContextId, parent_id: Option<&BlockId>, after: Option<&BlockId>,
+        role: Role, kind: BlockKind, content: impl Into<String>, status: Status, content_type: ContentType,
+        author: PrincipalId, mark: Option<crate::blocks::InsertMark>,
+    ) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, BlockId)> {
+        entry.doc.set_principal_id(author);
+        let id = entry.doc.insert_block(parent_id, after, role, kind, content, status, content_type)?;
+        if let Some(mark) = mark { entry.doc.mark_insert(&id, mark)?; }
+        let snapshot = entry.doc.get_block_snapshot(&id).ok_or(BlockStoreError::BlockNotFoundAfterInsert)?;
+        let ops = SyncPayload::from_new_block(snapshot.clone());
+        entry.touch(author);
+        let event = BlockFlow::Inserted {
+            context_id, block: Arc::new(snapshot), after_id: after.copied(),
+            version: entry.version(), source: OpSource::Local,
+        };
+        Ok((ops, vec![event], id))
+    }
 
-            let block_id = entry
-                .doc
-                .insert_block(parent_id, after, role, kind, content, status, content_type)?;
-            if let Some(mark) = mark {
-                entry.doc.mark_insert(&block_id, mark)?;
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn reply_to_actor_topic(
+        &self, topic: &crate::kernel_db::BoardTopicRow, inv: &crate::invocation::Invocation,
+        parent: Option<&BlockId>, text: &str,
+    ) -> BlockStoreResult<BlockId> {
+        let doc = topic.document_id;
+        let mut entry = self.get_mut(doc).ok_or(BlockStoreError::DocumentNotFound(doc))?;
+        let db = self.journaling_db()?.ok_or(BlockStoreError::NoDatabaseConfigured)?.lock();
+        if db.actor_topic_board(doc).map_err(|e| BlockStoreError::Db(e.to_string()))? != Some(topic.board_id) {
+            return Err(BlockStoreError::Validation("the topic has no matching actor board".into()));
+        }
+        db.require_actor_board_writer(topic.board_id, inv).map_err(|e| BlockStoreError::Validation(e.to_string()))?;
+        self.accept_permitted(doc, &mut entry, Some(db), |entry| {
+            Self::prepare_insert(entry, doc, parent, None, Role::User, BlockKind::Text, text,
+                Status::Done, ContentType::Markdown, inv.actor_id, None)
+        }, |db, block| db.record_actor_post(topic.board_id, inv, *block))
+    }
+
+    /// Only board operations supply the original invocation. Check it again
+    /// under both guards so a stale turn can't edit or moderate a successor's
+    /// posts after the dispatcher has released its read lock.
+    fn accept_post_change(
+        &self, context_id: ContextId, _block: &BlockId, _inv: Option<&crate::invocation::Invocation>,
+        mutate: impl FnOnce(&mut DocumentEntry) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, ())>,
+    ) -> BlockStoreResult<()> {
+        #[cfg(feature = "actor-delivery")]
+        if let Some(inv) = _inv && let Some(handle) = self.journaling_db()? {
+            let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+            let db = handle.lock();
+            if let Some(board) = db.actor_topic_board(context_id).map_err(|e| BlockStoreError::Db(e.to_string()))? {
+                let check = |db: &KernelDb| {
+                    let owner = db.require_actor_board_writer(board, inv)?;
+                    if owner.is_none() || _block.context_id != context_id || _block.principal_id != inv.actor_id
+                        || db.actor_post_author(*_block)? != owner
+                    {
+                        return Err(KernelDbError::Validation("the post does not belong to this actor".into()));
+                    }
+                    Ok(())
+                };
+                check(&db).map_err(|e| BlockStoreError::Validation(e.to_string()))?;
+                return self.accept_permitted(context_id, &mut entry, Some(db), mutate, |db, _| check(db));
             }
-            let snapshot = entry
-                .doc
-                .get_block_snapshot(&block_id)
-                .ok_or(BlockStoreError::BlockNotFoundAfterInsert)?;
-
-            // The journaled payload for a fresh block is just its own
-            // snapshot — nothing to diff against, since nobody knew about
-            // this block a moment ago.
-            let ops = SyncPayload::from_new_block(snapshot.clone());
-            entry.touch(effective_agent);
-            let version = entry.version();
-
-            // Emit flow event with creation ops
-            events.push(BlockFlow::Inserted {
-                context_id,
-                block: Arc::new(snapshot),
-                after_id,
-                version,
-                source: OpSource::Local,
-            });
-
-            Ok((ops, events, block_id))
-        })
+        }
+        self.accept(context_id, mutate)
     }
 
     /// Append a complete block projection and its related kernel record in one
@@ -2211,7 +2290,15 @@ impl BlockStore {
         text: &str,
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<()> {
-        self.accept(context_id, |entry| {
+        self.replace_text_checked(context_id, block_id, expected, text, principal_id, None)
+    }
+
+    pub(crate) fn replace_text_checked(
+        &self, context_id: ContextId, block_id: &BlockId, expected: &str, text: &str,
+        principal_id: Option<PrincipalId>, board_writer: Option<&crate::invocation::Invocation>,
+    ) -> BlockStoreResult<()> {
+        let principal_id = board_writer.map(|inv| inv.actor_id).or(principal_id);
+        self.accept_post_change(context_id, block_id, board_writer, |entry| {
             let current = entry.doc.get_block_snapshot(block_id)
                 .ok_or_else(|| BlockStoreError::Validation(format!("block not found: {block_id}")))?
                 .content;
@@ -2378,7 +2465,14 @@ impl BlockStore {
         block_id: &BlockId,
         excluded: bool,
     ) -> BlockStoreResult<()> {
-        self.accept(context_id, |entry| {
+        self.set_excluded_checked(context_id, block_id, excluded, None)
+    }
+
+    pub(crate) fn set_excluded_checked(
+        &self, context_id: ContextId, block_id: &BlockId, excluded: bool,
+        board_writer: Option<&crate::invocation::Invocation>,
+    ) -> BlockStoreResult<()> {
+        self.accept_post_change(context_id, block_id, board_writer, |entry| {
             let mut events = Vec::new();
             // A held drift is included only by its ask's allow
             // (`settle_held_drift`); including it here would let a model
@@ -2394,7 +2488,7 @@ impl BlockStore {
             // would be a release no `user` key answered.
             if !excluded
                 && let Some(block) = entry.doc.get_block_snapshot(block_id)
-                && block.status == Status::Done
+                && block.kind == BlockKind::Drift && block.status == Status::Done
                 && crate::runtime::console_assist::is_held_private(self.db.as_ref().map(|db| db.lock()).as_deref(), context_id, &block)
             {
                 return Err(BlockStoreError::Validation(format!(
@@ -4007,45 +4101,68 @@ impl BlockStore {
     ) -> BlockStoreResult<BlockId> {
         let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
-            let mut events = Vec::new();
-            let after_id = after.cloned();
-            let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
-            entry.doc.set_principal_id(effective_agent);
-
-            let block_id = entry.doc.insert_drift_block(
-                parent_id,
-                after,
-                content,
-                source_context,
-                source_model,
-                drift_kind,
-            )?;
-            if held {
-                entry.doc.set_status(&block_id, Status::Pending)?;
-                entry.doc.set_excluded(&block_id, true)?;
-            }
-            let snapshot = entry
-                .doc
-                .get_block_snapshot(&block_id)
-                .ok_or(BlockStoreError::BlockNotFoundAfterInsert)?;
-
-            let ops = SyncPayload::from_new_block(snapshot.clone());
-            entry.touch(effective_agent);
-            let version = entry.version();
-
-            events.push(BlockFlow::Inserted {
-                context_id,
-                block: Arc::new(snapshot),
-                after_id,
-                version,
-                source: OpSource::Local,
-            });
-
-            Ok((ops, events, (block_id, entry.next_accepted_seq())))
+            self.prepare_drift_insert(
+                entry, context_id, parent_id, after, content, source_context, source_model,
+                drift_kind, principal_id, held,
+            )
         }, |db, &(block, delivery_seq)| {
             if record_delivery { db.record_drift_delivery(block, delivery_seq)?; }
             Ok(())
         }).map(|(block, _)| block)
+    }
+
+    /// Build one drift insert from the current document state without touching
+    /// persistence or publication; callers supply the acceptance and any
+    /// related records.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_drift_insert(
+        &self,
+        entry: &mut DocumentEntry,
+        context_id: ContextId,
+        parent_id: Option<&BlockId>,
+        after: Option<&BlockId>,
+        content: String,
+        source_context: ContextId,
+        source_model: Option<String>,
+        drift_kind: kaijutsu_types::DriftKind,
+        principal_id: Option<PrincipalId>,
+        held: bool,
+    ) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, (BlockId, u64))> {
+        let mut events = Vec::new();
+        let after_id = after.cloned();
+        let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
+        entry.doc.set_principal_id(effective_agent);
+
+        let block_id = entry.doc.insert_drift_block(
+            parent_id,
+            after,
+            content,
+            source_context,
+            source_model,
+            drift_kind,
+        )?;
+        if held {
+            entry.doc.set_status(&block_id, Status::Pending)?;
+            entry.doc.set_excluded(&block_id, true)?;
+        }
+        let snapshot = entry
+            .doc
+            .get_block_snapshot(&block_id)
+            .ok_or(BlockStoreError::BlockNotFoundAfterInsert)?;
+
+        let ops = SyncPayload::from_new_block(snapshot.clone());
+        entry.touch(effective_agent);
+        let version = entry.version();
+
+        events.push(BlockFlow::Inserted {
+            context_id,
+            block: Arc::new(snapshot),
+            after_id,
+            version,
+            source: OpSource::Local,
+        });
+
+        Ok((ops, events, (block_id, entry.next_accepted_seq())))
     }
 
     /// Answer a held drift in one accepted change: a release makes it
@@ -4640,6 +4757,11 @@ pub fn shared_block_store_with_db(
         principal_id,
     ))
 }
+
+#[cfg(feature = "actor-delivery")]
+mod actor_delivery;
+#[cfg(feature = "actor-delivery")]
+mod actor_reminders;
 
 #[cfg(test)]
 mod tests {

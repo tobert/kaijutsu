@@ -225,8 +225,6 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
     "mcp/create/S05-kaish.kai",
     "toolie/create/S05-kaish.kai",
     "lib/create/S08-model-tuning.kai",
-    "kohai/create/S08-model-tuning.kai",
-    "senpai/create/S08-model-tuning.kai",
     "banto/create/S06-kj-help.kai",
     "banto/create/S06-kj-help.md",
     "lib/create/S50-lfm2d.kai",
@@ -241,10 +239,11 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
 
 /// Directories, relative to the rc root, that earlier seeds installed and the
 /// embedded set no longer carries: `person/` took `root/` and `shell/`,
-/// `banto/` took `director/` and `console/`, and `kohai/` took `coder/` and
-/// `default/`. [`reseed_rc_files`] names each one still present, with a
-/// trailing `/`, and moves it aside under `force`. Sorted.
-pub const RETIRED_RC_DIRS: &[&str] = &["coder", "console", "default", "director", "root", "shell", "sol"];
+/// `banto/` took `director/` and `console/`, `actor/` took `kohai/`, `coder/`,
+/// and `default/`, and `supervisor/` took `senpai/`. [`reseed_rc_files`] names
+/// each one still present, with a trailing `/`, and moves it aside under
+/// `force`. Sorted.
+pub const RETIRED_RC_DIRS: &[&str] = &["coder", "console", "default", "director", "kohai", "root", "senpai", "shell", "sol"];
 
 /// Write the embedded seed tree into `root` (the host directory mounted at
 /// `/config/rc`).
@@ -1046,13 +1045,13 @@ mod tests {
     fn senpai_reseed_adds_the_guide_but_preserves_an_installed_stance() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let stance = "senpai/create/S00-stance.md";
-        std::fs::create_dir_all(root.join("senpai/create")).unwrap();
+        let stance = "supervisor/create/S00-stance.md";
+        std::fs::create_dir_all(root.join("supervisor/create")).unwrap();
         std::fs::write(root.join(stance), "local instructions").unwrap();
         let report = reseed_rc_files(root, false).unwrap();
         assert!(report.diverged.iter().any(|p| p == stance));
         assert_eq!(read(root, stance).as_deref(), Some("local instructions"));
-        let entry = root.join("senpai/create/06-coordination.kai");
+        let entry = root.join("supervisor/create/06-coordination.kai");
         assert_eq!(std::fs::read_link(&entry).unwrap(), std::path::Path::new("../../lib/create/06-markdown.kai"));
         assert!(entry.is_file());
         assert!(entry.with_extension("md").is_file());
@@ -1093,7 +1092,7 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["astra", "senpai", "kohai", "banto", "judge", "toolie"] {
+        for name in ["astra", "supervisor", "actor", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
         assert!(!shipped.contains(&"coder"), "coder is retired: {shipped:?}");
@@ -1165,16 +1164,16 @@ mod tests {
     #[test]
     fn reseed_adds_instruction_scripts_without_overwriting_custom_data() {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("kohai/create/S00-stance.md");
+        let data = dir.path().join("actor/create/S00-stance.md");
         std::fs::create_dir_all(data.parent().unwrap()).unwrap();
         std::fs::write(&data, "custom instructions\n").unwrap();
         let report = reseed_rc_files(dir.path(), false).unwrap();
-        assert!(report.diverged.contains(&"kohai/create/S00-stance.md".to_string()));
+        assert!(report.diverged.contains(&"actor/create/S00-stance.md".to_string()));
         assert_eq!(std::fs::read_to_string(&data).unwrap(), "custom instructions\n");
-        assert!(read(dir.path(), "kohai/create/S00-stance.kai").unwrap().contains("kj block create"));
-        assert!(dir.path().join("kohai/create/S20-cache.kai").is_symlink());
+        assert!(read(dir.path(), "actor/create/S00-stance.kai").unwrap().contains("kj block create"));
+        assert!(dir.path().join("actor/create/S20-cache.kai").is_symlink());
         reseed_rc_files(dir.path(), true).unwrap();
-        assert_eq!(std::fs::read_to_string(data).unwrap(), seed_body("/config/rc/kohai/create/S00-stance.md").unwrap());
+        assert_eq!(std::fs::read_to_string(data).unwrap(), seed_body("/config/rc/actor/create/S00-stance.md").unwrap());
     }
 
     #[test]
@@ -1184,10 +1183,10 @@ mod tests {
         assert_eq!(n, seed_files().len(), "every seed file should be written");
 
         for rel in [
-            "kohai/create/S20-cache.kai",
-            "kohai/fork/S30-cache.kai",
-            "kohai/drift/S40-cache.kai",
-            "kohai/create/S00-stance.kai",
+            "actor/create/S20-cache.kai",
+            "actor/fork/S30-cache.kai",
+            "actor/drift/S40-cache.kai",
+            "actor/create/S00-stance.kai",
             "banto/create/S20-cache.kai",
             // The init.d-style canonical bodies the per-type scripts link to.
             "lib/create/S20-cache.kai",
@@ -1203,7 +1202,7 @@ mod tests {
         // reaches the same body. `composed_seeds_become_real_symlinks` pins
         // the link-ness; this pins that the composition resolves.
         assert_eq!(
-            read(dir.path(), "kohai/create/S20-cache.kai"),
+            read(dir.path(), "actor/create/S20-cache.kai"),
             read(dir.path(), "lib/create/S20-cache.kai"),
             "composed seed must read as its canonical body"
         );
@@ -1241,7 +1240,7 @@ mod tests {
     /// contexts created for it have a loadout.
     #[test]
     fn every_shipped_character_directory_binds_a_loadout_except_judge() {
-        for dir in ["astra", "banto", "companion", "kohai", "musician", "senpai", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
+        for dir in ["astra", "banto", "companion", "actor", "musician", "supervisor", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
             let path = format!("/config/rc/{dir}/create/S10-binding.kai");
             assert!(
                 seed_body(&path).is_some(),
@@ -1260,7 +1259,7 @@ mod tests {
         // Diverge a real script, and replace a composed link with a file.
         let script = root.join("lib/create/S20-cache.kai");
         std::fs::write(&script, "# diverged\n").expect("diverge");
-        let link = root.join("kohai/create/S20-cache.kai");
+        let link = root.join("actor/create/S20-cache.kai");
         std::fs::remove_file(&link).expect("remove link");
         std::fs::write(&link, "# not a link any more\n").expect("clobber");
 
@@ -1365,17 +1364,17 @@ mod tests {
         std::fs::write(&script, "# mine\n").expect("diverge");
         std::fs::write(root.join("lib/create/S20-cache.kai.keep"), "").expect("keep");
         // A composed link replaced by a local file is kept the same way.
-        let link = root.join("kohai/create/S20-cache.kai");
+        let link = root.join("actor/create/S20-cache.kai");
         std::fs::remove_file(&link).expect("remove link");
         std::fs::write(&link, "# local, not a link\n").expect("clobber");
-        std::fs::write(root.join("kohai/create/S20-cache.kai.keep"), "").expect("keep");
+        std::fs::write(root.join("actor/create/S20-cache.kai.keep"), "").expect("keep");
 
         for force in [false, true] {
             let report = reseed_rc_files(root, force).expect("reseed");
             assert_eq!(
                 report.kept,
                 vec![
-                    "kohai/create/S20-cache.kai".to_string(),
+                    "actor/create/S20-cache.kai".to_string(),
                     "lib/create/S20-cache.kai".to_string()
                 ],
                 "force={force}: {report:?}"
@@ -1450,7 +1449,7 @@ mod tests {
 
         // The per-type copy is a composed link, not a file whose body is a
         // path. Reading through it reaches the canonical body in lib/.
-        let link = root.join("kohai/create/S20-cache.kai");
+        let link = root.join("actor/create/S20-cache.kai");
         let md = std::fs::symlink_metadata(&link).expect("stat link");
         assert!(
             md.file_type().is_symlink(),
@@ -1548,7 +1547,7 @@ mod tests {
             "the shared body is what a write through the link reaches"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("kohai/create/S20-cache.kai")).unwrap(),
+            std::fs::read_to_string(root.join("actor/create/S20-cache.kai")).unwrap(),
             "# edited\n",
             "and every other linking type sees it"
         );
@@ -1566,8 +1565,8 @@ mod tests {
         let paths: Vec<String> = seed_files().into_iter().map(|(p, _)| p).collect();
         // Spot-check the roles the embedded tree ships.
         for expected in [
-            "/config/rc/kohai/create/S20-cache.kai",
-            "/config/rc/kohai/create/S00-stance.kai",
+            "/config/rc/actor/create/S20-cache.kai",
+            "/config/rc/actor/create/S00-stance.kai",
             "/config/rc/musician/tick/S10-drive.kai",
             "/config/rc/musician/create/S00-stance.md",
         ] {
@@ -1590,7 +1589,7 @@ mod tests {
         // …and a per-type path's seed body is just the link target (a seed
         // symlink — reconstructed into an actual link by `reseed_rc_files`).
         assert_eq!(
-            seed_body("/config/rc/kohai/create/S20-cache.kai").unwrap().trim(),
+            seed_body("/config/rc/actor/create/S20-cache.kai").unwrap().trim(),
             "/config/rc/lib/create/S20-cache.kai"
         );
         // …and a path with no embedded seed is None, which is what marks it
@@ -1824,7 +1823,7 @@ mod tests {
             "a type that selects",
             "seat",
         ];
-        for dir in ["banto", "senpai", "kohai"] {
+        for dir in ["banto", "supervisor", "actor"] {
             let script_path = format!("/config/rc/{dir}/create/S00-stance.kai");
             let script = seed_body(&script_path).unwrap_or_else(|| panic!("missing {script_path}"));
             assert!(
@@ -1849,7 +1848,7 @@ mod tests {
     /// that absorbed earlier roles carry their bindings.
     #[test]
     fn the_retired_directories_ship_nothing_and_their_successors_bind() {
-        assert_eq!(RETIRED_RC_DIRS, ["coder", "console", "default", "director", "root", "shell", "sol"]);
+        assert_eq!(RETIRED_RC_DIRS, ["coder", "console", "default", "director", "kohai", "root", "senpai", "shell", "sol"]);
         for (path, _) in seed_files() {
             let rel = rc_relpath(&path).unwrap();
             let dir = rel.split('/').next().unwrap();
@@ -1864,7 +1863,7 @@ mod tests {
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));
-        for dir in ["assistant", "astra", "banto", "companion", "council", "kohai", "person", "senpai", "storyteller", "toolie"] {
+        for dir in ["assistant", "astra", "banto", "companion", "council", "actor", "person", "supervisor", "storyteller", "toolie"] {
             let link = seed_body(&format!("/config/rc/{dir}/create/S11-person-input.kai"))
                 .unwrap_or_else(|| panic!("{dir}/create/S11-person-input.kai missing"));
             if dir == "toolie" {
@@ -2127,7 +2126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
         plant_retired(dir.path());
-        let mine = dir.path().join("kohai/create/S60-mine.kai");
+        let mine = dir.path().join("actor/create/S60-mine.kai");
         std::fs::write(&mine, "kj context set . --env MINE=1\n").unwrap();
         let report = reseed_rc_files(dir.path(), true).unwrap();
         assert_eq!(report.removed.len(), RETIRED_RC_SEEDS.len(), "{report:?}");
@@ -2204,11 +2203,11 @@ mod tests {
     fn diff_does_not_create_a_missing_subdirectory() {
         let dir = tempfile::tempdir().unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
-        std::fs::remove_dir_all(dir.path().join("kohai")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("actor")).unwrap();
         let before = snapshot(dir.path());
         let r = diff_rc_tree(dir.path()).unwrap();
-        assert!(r.missing.iter().any(|m| m.path.starts_with("kohai/")));
-        assert!(!dir.path().join("kohai").exists());
+        assert!(r.missing.iter().any(|m| m.path.starts_with("actor/")));
+        assert!(!dir.path().join("actor").exists());
         assert_eq!(before, snapshot(dir.path()));
     }
 
@@ -2251,7 +2250,7 @@ mod tests {
     fn composed_link() -> String {
         let dir = tempfile::tempdir().unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
-        "kohai/create/S20-cache.kai".to_string()
+        "actor/create/S20-cache.kai".to_string()
     }
 
     #[test]
@@ -2300,13 +2299,13 @@ mod tests {
         std::fs::create_dir(outside.path().join("create")).unwrap();
         std::fs::write(outside.path().join("create/S00-stance.kai.keep"), "").unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
-        std::fs::remove_dir_all(dir.path().join("kohai")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("kohai")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("actor")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("actor")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("mine")).unwrap();
         let r = diff_rc_tree(dir.path()).unwrap();
-        let t = r.type_changes.iter().find(|t| t.path.starts_with("kohai/")).expect("blocked by symlinked parent");
+        let t = r.type_changes.iter().find(|t| t.path.starts_with("actor/")).expect("blocked by symlinked parent");
         assert!(t.installed.contains("is a symlink") && t.installed.contains("not followed"));
-        assert!(r.type_changes.iter().any(|t| t.path == "kohai/create/S00-stance.kai" && !t.kept),
+        assert!(r.type_changes.iter().any(|t| t.path == "actor/create/S00-stance.kai" && !t.kept),
             "a marker behind a blocked parent must not be probed");
         assert!(r.local_only.iter().any(|p| p.starts_with("mine -> ") && p.contains("escapes")), "{:?}", r.local_only);
         assert!(!r.local_only.iter().any(|p| p.contains("secret")));
@@ -2318,11 +2317,11 @@ mod tests {
         ensure_rc_seed_files(dir.path()).unwrap();
         plant_retired(dir.path());
         plant_retired_dir(dir.path());
-        std::fs::write(dir.path().join("kohai/create/S99-mine.kai"), "echo hi\n").unwrap();
+        std::fs::write(dir.path().join("actor/create/S99-mine.kai"), "echo hi\n").unwrap();
         let r = diff_rc_tree(dir.path()).unwrap();
         assert!(r.retired.iter().any(|p| p == "director/"), "{:?}", r.retired);
         assert!(r.retired.iter().any(|p| p == RETIRED_RC_SEEDS[0]), "{:?}", r.retired);
-        assert_eq!(r.local_only, vec!["kohai/create/S99-mine.kai".to_string()]);
+        assert_eq!(r.local_only, vec!["actor/create/S99-mine.kai".to_string()]);
     }
 
     #[test]
@@ -2331,13 +2330,13 @@ mod tests {
         ensure_rc_seed_files(dir.path()).unwrap();
         std::fs::create_dir_all(dir.path().join("claude")).unwrap();
         std::fs::write(dir.path().join("claude/authority.toml"), "exec = 'GRANT-MARKER'\n").unwrap();
-        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("kohai/authority.toml")).unwrap();
-        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("kohai/create/S98-peek")).unwrap();
+        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("actor/authority.toml")).unwrap();
+        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("actor/create/S98-peek")).unwrap();
         let before = snapshot(dir.path());
         let r = diff_rc_tree(dir.path()).unwrap();
         assert_eq!(
             r.protected,
-            vec!["claude/authority.toml (present)".to_string(), "kohai/authority.toml (symlink; not followed)".to_string()]
+            vec!["actor/authority.toml (symlink; not followed)".to_string(), "claude/authority.toml (present)".to_string()]
         );
         assert!(!r.local_only.iter().any(|p| p.contains("authority.toml (") || p.starts_with("claude/")), "{:?}", r.local_only);
         assert!(!format!("{r:?}").contains("GRANT-MARKER"), "authority contents leaked: {r:?}");

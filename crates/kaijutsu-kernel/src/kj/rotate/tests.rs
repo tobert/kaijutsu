@@ -35,7 +35,7 @@ async fn rotation_fixture_slotted(persist_bindings: bool, roles: &[&str]) -> Rot
     let [amy, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
     let db = d.kernel_db().lock();
     for (principal_id, name, root) in [(amy, "amy", true), (banto, "banto", false), (coder, "coder", false), (judge, "judge", false)] {
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
         }).unwrap();
     }
@@ -549,7 +549,7 @@ async fn rotate_compact_reads_the_rc_directorys_rotation_instruction_body() {
     let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
     seed_story(&f, 4);
     let (_, systems) = recording_mock_with_systems(&f).await;
-    let own = "/config/rc/kohai/rotation.md";
+    let own = "/config/rc/actor/rotation.md";
     crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new(own), b"Keep the plot.").await.unwrap();
     let rotated = f.d.dispatch(
         &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
@@ -599,7 +599,7 @@ async fn rotate_compact_refuses_an_empty_rotation_instruction_body() {
     let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
     seed_story(&f, 4);
     recording_mock(&f).await;
-    crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new("/config/rc/kohai/rotation.md"), b"  \n").await.unwrap();
+    crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new("/config/rc/actor/rotation.md"), b"  \n").await.unwrap();
     let rotated = f.d.dispatch(
         &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
         &rotation_caller(f.seat, f.banto),
@@ -805,7 +805,7 @@ async fn rotation_fixture_with_builtins() -> RotationFixture {
 /// rotation does not take over: the predecessor stays live.
 async fn rotate_refuses_a_successor_bound_with_nothing_loaded_body() {
     let f = rotation_fixture_with_builtins().await;
-    install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+    install_rc_script_file(&f.d, "/config/rc/actor/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
     let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
     assert!(!refused.is_ok(), "{}", refused.message());
     assert!(refused.message().contains("none loaded") && refused.message().contains("stays live"), "{}", refused.message());
@@ -822,7 +822,7 @@ fn rotate_refuses_a_successor_bound_with_nothing_loaded() {
 /// loaded, and how to load them.
 async fn create_warns_when_the_binding_loaded_nothing_body() {
     let f = rotation_fixture_with_builtins().await;
-    install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+    install_rc_script_file(&f.d, "/config/rc/actor/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
     let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
     assert!(result.is_ok(), "create still succeeds: {}", result.message());
     let msg = result.message();
@@ -1325,7 +1325,7 @@ async fn rotate_help_says_live_kohai_follow_the_successor_body() {
     let help = f.d.dispatch(&[s("context"), s("rotate"), s("--help")], &rotation_caller(f.seat, f.banto)).await;
     assert!(help.is_ok(), "{}", help.message());
     let text = help.message().split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(text.contains("live kohai then answer to the successor"), "{text}");
+    assert!(text.contains("live actors then answer to the successor"), "{text}");
     assert!(!text.contains("moves no context"), "{text}");
 }
 
@@ -2176,4 +2176,97 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
 #[test]
 fn held_drifts_stay_out_of_a_migration_and_a_compact_fork() {
     crate::on_rc_thread(held_drifts_stay_out_of_a_migration_and_a_compact_fork_body);
+}
+
+async fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff_body() {
+    let f = rotation_fixture().await;
+    // Revoke `drive` on the seat: an unprivileged caller holding `senpai` but
+    // lacking `drive` must be refused before creating any successor.
+    let revoked = f.d.dispatch(
+        &[s("binding"), s("revoke"), s("drive")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(revoked.is_ok(), "{}", revoked.message());
+    let unprivileged = crate::kj::KjCaller::new(crate::invocation::Invocation::new(
+        f.banto, Some(f.seat), kaijutsu_types::SessionId::new(),
+    ));
+    let before_count = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let denied = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--handoff"), s("carry on"), s("--continue")],
+        &unprivileged,
+    ).await;
+    assert!(!denied.is_ok(), "missing drive capability must refuse --continue: {}", denied.message());
+    assert_eq!(f.d.kernel_db().lock().list_all_contexts().unwrap().len(), before_count);
+
+    // Grant `drive` through the real binding command so self-rotation with `--continue` is permitted.
+    let allow = f.d.dispatch(
+        &[s("binding"), s("allow"), s("drive"), f.seat.to_hex()],
+        &rotation_caller(f.root, f.amy),
+    ).await;
+    assert!(allow.is_ok(), "{}", allow.message());
+    let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
+
+    // 1. Immediate rotation with --continue starts a turn on the successor right away.
+    let res = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--handoff"), s("carry on"), s("--continue")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(res.is_ok(), "{}", res.message());
+    let first = successor_of(&res);
+    let KjResult::Ok { data: Some(ref res_data), .. } = res else { panic!("expected data: {res:?}") };
+    assert_eq!(res_data["continued"], true, "{}", res.message());
+    assert!(res_data["turn_id"].as_str().is_some(), "{}", res.message());
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), requested.recv())
+        .await
+        .expect("turn.requested arrives")
+        .expect("event");
+    match ev.payload {
+        crate::flows::TurnFlow::Requested { context_id, .. } => assert_eq!(context_id, first),
+        other => panic!("expected TurnFlow::Requested, got {other:?}"),
+    }
+
+    // 2. Deferred self-rotation with --continue waits until settle_rotation, then drives the successor.
+    let lease = f.d.kernel().turns().begin(first);
+    f.d.kernel().turns().open_ingress(first, lease.id(), lease.interrupt());
+    let deferred = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--handoff"), s("next stretch"), s("--continue")],
+        &rotation_caller(first, f.banto),
+    ).await;
+    assert!(deferred.is_ok(), "{}", deferred.message());
+    let second = successor_of(&deferred);
+    let KjResult::Ok { data: Some(ref def_data), .. } = deferred else { panic!("expected data: {deferred:?}") };
+    assert_eq!(def_data["pending"], true);
+    assert_eq!(def_data["continue"], true);
+    // Nothing starts on `second` while the predecessor turn is still open.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), requested.recv()).await.is_err(),
+        "successor must not start before the rotating turn settles"
+    );
+    let (pending, _settlement) = lease.take_rotation().expect("deferred rotation recorded");
+    assert!(pending.continue_successor);
+    drop(lease);
+    let settled = f.d.settle_rotation(pending).await.expect("settle deferred rotation");
+    assert!(settled.contains("Successor turn started:"), "{settled}");
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), requested.recv())
+        .await
+        .expect("turn.requested after settlement")
+        .expect("event");
+    match ev.payload {
+        crate::flows::TurnFlow::Requested { context_id, .. } => assert_eq!(context_id, second),
+        other => panic!("expected TurnFlow::Requested for second, got {other:?}"),
+    }
+
+    // 3. Refuses a root console with --continue without creating a successor.
+    let before = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let refused = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--continue")],
+        &rotation_caller(f.root, f.amy),
+    ).await;
+    assert!(!refused.is_ok(), "console must refuse --continue: {}", refused.message());
+    assert_eq!(f.d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
+}
+
+#[test]
+fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff() {
+    crate::on_rc_thread(rotate_continue_drives_successor_immediately_and_after_deferred_signoff_body);
 }

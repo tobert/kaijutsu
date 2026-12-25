@@ -40,7 +40,7 @@ enum RememberScopeArg {
     Always,
     /// The character that performed the ask, in any context it performs
     /// in. An allow covers kj drive, kj interrupt and kj context archive
-    /// only on contexts whose senpai that character holds, and kj context
+    /// only on contexts whose supervisor that character holds, and kj context
     /// create only under a context it holds.
     Character,
 }
@@ -480,9 +480,9 @@ enum LedgerCommand {
         /// The ask to withdraw.
         request_id: String,
     },
-    /// Pass a pending ask up the senpai chain to the next holder above its
+    /// Pass a pending ask up the supervisor chain to the next holder above its
     /// reviewer. The assigned reviewer, the holder of the ask context's
-    /// senpai, or its lineage root may escalate.
+    /// supervisor, or its lineage root may escalate.
     Escalate {
         /// The ask to reassign.
         request_id: String,
@@ -529,7 +529,7 @@ enum LedgerCommand {
         #[arg(long)]
         since: Option<String>,
         /// Only runs for this context, archived or not. Accepts `.`
-        /// (current), `.senpai`, a label, or an id as `kj context list`
+        /// (current), `.supervisor`, a label, or an id as `kj context list`
         /// prints it.
         #[arg(long)]
         context: Option<String>,
@@ -2738,7 +2738,7 @@ mod tests {
         let context = register_context(&d, Some("decision-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer, name: "decision-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
@@ -4104,7 +4104,7 @@ mod tests {
         let root = register_root_context(d);
         let character = |name: &str| {
             let id = PrincipalId::new();
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: id, name: name.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -4228,10 +4228,10 @@ mod tests {
 
         for (source, expected) in [
             ("kj context create coder --name c2", Allowed),
-            ("kj context create coder --name c3 --senpai banto-seat", Allowed),
+            ("kj context create coder --name c3 --supervisor banto-seat", Allowed),
             ("kj context create coder --name c4 --parent amy-lane", Allowed),
-            ("kj context create coder --name c5 --senpai amy-lane", Pending),
-            ("kj context create coder --name c6 --senpai lane-b", Pending),
+            ("kj context create coder --name c5 --supervisor amy-lane", Pending),
+            ("kj context create coder --name c6 --supervisor lane-b", Pending),
         ] {
             let outcome = gate_once(&d, &house.banto, planned_shell_spec(source)).await;
             assert_eq!(outcome.verdict, expected, "{source}: {}", outcome.reason);
@@ -4259,16 +4259,16 @@ mod tests {
             (&house.kei, "kj drift push lane-a 'not my kohai'", Pending),
             (&house.banto, "kj drift push $LANE 'which one?'", Pending),
             (&house.banto, "kj drift push lane-a 'x' > /tmp/out", Pending),
-            (&lane, "kj drift push .senpai 'the first part is done'", Allowed),
-            (&lane, "kj drift push .senpai.senpai 'two hops up'", Pending),
-            (&house.banto, "kj drift push .senpai 'up from the seat'", Allowed),
-            (&root, "kj drift push .senpai 'nobody above me'", Pending),
+            (&lane, "kj drift push .supervisor 'the first part is done'", Allowed),
+            (&lane, "kj drift push .supervisor.supervisor 'two hops up'", Pending),
+            (&house.banto, "kj drift push .supervisor 'up from the seat'", Allowed),
+            (&root, "kj drift push .supervisor 'nobody above me'", Pending),
         ];
         for (caller, source, expected) in cases {
             let outcome = gate_once(&d, caller, planned_shell_spec(source)).await;
             assert_eq!(outcome.verdict, *expected, "{source}: {}", outcome.reason);
             if *expected == Allowed {
-                assert!(outcome.reason.contains("senpai edge"), "{source}: {}", outcome.reason);
+                assert!(outcome.reason.contains("supervisor edge"), "{source}: {}", outcome.reason);
             }
         }
 
@@ -4316,15 +4316,15 @@ mod tests {
             (own, "kj drift push person-fork 'sideways'", Pending),
             (seat, "kj drift push lane-fork 'a fork of a kohai'", Pending),
             (seat, "kj drift push lane-a 'the kohai'", Allowed),
-            (own, "kj drift push .senpai 'branch done'", Allowed),
-            (person, "kj drift push .senpai 'a person made me'", Pending),
-            (grandchild, "kj drift push .senpai.senpai 'two hops up'", Pending),
+            (own, "kj drift push .supervisor 'branch done'", Allowed),
+            (person, "kj drift push .supervisor 'a person made me'", Pending),
+            (grandchild, "kj drift push .supervisor.supervisor 'two hops up'", Pending),
         ];
         for (context, source, expected) in cases {
             let outcome = gate_once(&d, &from(*context), planned_shell_spec(source)).await;
             assert_eq!(outcome.verdict, *expected, "{source}: {}", outcome.reason);
             if *expected == Allowed {
-                assert!(outcome.reason.contains("senpai edge"), "{source}: {}", outcome.reason);
+                assert!(outcome.reason.contains("supervisor edge"), "{source}: {}", outcome.reason);
             }
         }
 
@@ -4664,7 +4664,7 @@ mod tests {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
         let ctx = c.inv.context_id.unwrap();
-        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "actor");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
         let shell = KjCaller { inv: crate::invocation::Invocation { actor_id: kaijutsu_types::PrincipalId::system(), principal_id: kaijutsu_types::PrincipalId::system(), ..c.inv.clone() }, ..c.clone() };
         assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), performer);
@@ -4686,12 +4686,12 @@ mod tests {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
         let ctx = c.inv.context_id.unwrap();
-        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "actor");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
         let name = d.kernel_db.lock().get_character(performer).unwrap().unwrap().name;
         let path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
         let text = format!(
-            "[global]\nask = [\"git push\"]\n[rc.kohai]\nallow = [\"rg\"]\n[character.{name}]\ndeny = [\"dd\"]\n\
+            "[global]\nask = [\"git push\"]\n[rc.actor]\nallow = [\"rg\"]\n[character.{name}]\ndeny = [\"dd\"]\n\
              [root]\nallow = [\"kj price set\"]\n[rc.codr]\nallow = [\"wc\"]\n[character.nobody-here]\nallow = [\"wc\"]\n"
         );
         d.kernel().vfs().write_all(std::path::Path::new(&path), text.as_bytes()).await.expect("write gate.toml");
@@ -4701,13 +4701,13 @@ mod tests {
         let out = rules.message();
         assert!(
             out.contains(&format!(
-                "gate.toml layers for {name} (rc directory kohai), earliest first: [global], [rc.kohai], [character.{name}]\n"
+                "gate.toml layers for {name} (rc directory actor), earliest first: [global], [rc.actor], [character.{name}]\n"
             )),
             "{out}"
         );
         let row = |key: &str| out.lines().position(|l| l.trim_start().starts_with(key)).unwrap_or_else(|| panic!("{key}: {out}"));
         assert!(out.lines().nth(row("dd")).unwrap().ends_with(&format!("character config ({name})")), "{out}");
-        assert!(out.lines().nth(row("rg")).unwrap().ends_with("rc config (kohai)"), "{out}");
+        assert!(out.lines().nth(row("rg")).unwrap().ends_with("rc config (actor)"), "{out}");
         assert!(out.lines().nth(row("git push")).unwrap().ends_with("global config"), "{out}");
         assert!(row("dd") < row("rg") && row("rg") < row("git push"), "the latest section first: {out}");
         assert!(!out.contains("kj price set"), "[root] is for a root performer: {out}");
@@ -5887,7 +5887,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             }
             db.update_performer(seat, Some(banto)).unwrap();
             db.update_performer(lane, Some(coder)).unwrap();
@@ -5904,7 +5904,7 @@ mod tests {
         let refused = d.dispatch(&climb, &caller.clone().with_actor(sibling, None)).await;
         assert!(!refused.is_ok());
         assert!(refused.message().contains(&format!(
-            "only lane ({})'s senpai (banto) or its lineage root (amy) may escalate its asks", lane.short()
+            "only lane ({})'s supervisor (banto) or its lineage root (amy) may escalate its asks", lane.short()
         )), "{}", refused.message());
         let refused = d.dispatch(&to_judge, &caller.clone().with_actor(banto, None)).await;
         assert!(!refused.is_ok());
@@ -5931,7 +5931,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name, root) in [(lead, "lead", false), (bob, "bob", true)] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
             }
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
@@ -5958,7 +5958,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
@@ -5994,7 +5994,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }

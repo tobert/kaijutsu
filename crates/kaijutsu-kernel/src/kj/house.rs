@@ -12,15 +12,17 @@ use crate::mcp::{Capability, ContextToolBinding};
 
 /// House verbs. Dedicated grants can expose `kj transport` or `kj cc`.
 pub(crate) const HOUSE_VERBS: &[&str] = &[
+    #[cfg(feature = "actor-delivery")]
+    "actor",
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
     "db", "decide", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
     "preset", "price", "rc", "roster", "swap", "system", "transport",
 ];
 
-/// Top-level verbs for direct-kohai orchestration: accessible to `senpai` and
+/// Top-level verbs for direct-actor orchestration: accessible to `supervise` and
 /// `house` seats (and `drive` is also reachable by a worker holding `drive`,
-/// such as a kohai waking `.senpai`).
-pub(crate) const SENPAI_VERBS: &[&str] = &[
+/// such as an actor waking `.supervisor`).
+pub(crate) const SUPERVISOR_VERBS: &[&str] = &[
     "character", "drive", "interrupt", "ledger", "session",
 ];
 
@@ -49,15 +51,19 @@ pub(crate) fn is_house_verb(word: &str) -> bool {
     HOUSE_VERBS.contains(&canonical(word))
 }
 
-/// True if `word` names a senpai orchestration verb.
-pub(crate) fn is_senpai_verb(word: &str) -> bool {
-    SENPAI_VERBS.contains(&canonical(word))
+/// True if `word` names a supervisor orchestration verb.
+pub(crate) fn is_supervisor_verb(word: &str) -> bool {
+    SUPERVISOR_VERBS.contains(&canonical(word))
 }
 
 /// Top-level visibility and dispatch share this check. Handlers still enforce
 /// their own capability and target constraints.
 pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
     let verb = canonical(word);
+    #[cfg(not(feature = "actor-delivery"))]
+    if verb == "actor" {
+        return false;
+    }
     if binding.allows(&Capability::House) {
         return true;
     }
@@ -71,7 +77,7 @@ pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
             _ => false,
         };
     }
-    !is_senpai_verb(verb) || binding.allows(&Capability::Senpai)
+    !is_supervisor_verb(verb) || binding.allows(&Capability::Supervise)
         || (matches!(verb, "drive" | "interrupt") && binding.allows(&Capability::Drive))
 }
 
@@ -171,7 +177,7 @@ mod tests {
     #[test]
     fn aliases_follow_their_verb() {
         assert!(!is_house_verb("ctx") && !is_house_verb("ws"));
-        assert!(is_senpai_verb("ledger"));
+        assert!(is_supervisor_verb("ledger"));
         assert!(is_house_verb("rc"));
     }
 }

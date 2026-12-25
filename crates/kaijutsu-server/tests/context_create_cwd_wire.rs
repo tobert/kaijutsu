@@ -106,7 +106,7 @@ impl Held {
             kaijutsu_server::SshServer::new(config).run_on_listener_with_kernel_sink(listener, kernel_tx).await.unwrap();
         });
         let kernel = kernel_rx.await.unwrap();
-        kernel.kernel_db.lock().insert_character(&kaijutsu_kernel::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        kernel.kernel_db.lock().insert_character(&kaijutsu_kernel::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: claude, name: "claude".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();

@@ -57,7 +57,7 @@ grants = [
   "drive",
   "editor",
 ]
-optional = ["exec", "senpai"]
+optional = ["exec", "supervise"]
 "#;
 
 struct Harness {
@@ -320,7 +320,7 @@ fn gemini_native_context_loads_stance_env_and_minimal_loadout() {
                 Capability::ConfigWrite,
                 Capability::System,
                 Capability::Transport,
-                Capability::Senpai,
+                Capability::Supervise,
                 Capability::Cc,
                 Capability::Instance(InstanceId::new("builtin.block")),
                 Capability::Instance(InstanceId::new("builtin.bindings")),
@@ -416,7 +416,7 @@ fn gemini_client_placement_is_distinct_from_native_and_skips_native_instructions
                 Capability::ConfigWrite,
                 Capability::System,
                 Capability::Transport,
-                Capability::Senpai,
+                Capability::Supervise,
                 Capability::Cc,
             ] {
                 assert!(!binding.allows(&cap), "client gemini must not allow {cap:?}");
@@ -546,8 +546,8 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
             assert_narrow_failure(&h, &root_caller, &narrow_res, "gemini-narrow", "fork", "native").await;
 
             let narrow_client = HOST_AUTHORITY_TOML.replace(
-                "  \"drive\",\n  \"editor\",\n]\noptional = [\"exec\", \"senpai\"]",
-                "  \"drive\",\n]\noptional = [\"exec\", \"senpai\"]",
+                "  \"drive\",\n  \"editor\",\n]\noptional = [\"exec\", \"supervise\"]",
+                "  \"drive\",\n]\noptional = [\"exec\", \"supervise\"]",
             );
             assert_ne!(narrow_client, HOST_AUTHORITY_TOML, "fixture edit must drop client editor");
             std::fs::write(h.rc_dir.join("gemini/authority.toml"), narrow_client).unwrap();

@@ -49,6 +49,54 @@ impl TraceContext {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundTurn {
+    context: ContextId,
+    actor: PrincipalId,
+    turn: TurnId,
+    epoch: i64,
+    #[cfg(feature = "actor-projection")]
+    caller: (PrincipalId, SessionId),
+}
+
+/// Kernel-owned proof that a command came from a real, bound foreground model
+/// shell. It captures the complete tuple at handoff; no shell variable, copied
+/// invocation, or other context can construct or widen it. Under
+/// `actor-delivery` it is stored on `Invocation`; the placeholder otherwise
+/// keeps the context-shell signature stable.
+#[cfg(feature = "actor-delivery")]
+#[derive(Clone, Debug)]
+pub(crate) struct ShellOrigin {
+    pub(crate) delivery: Option<std::sync::Arc<crate::kj::drift::ActorPlan>>,
+    context: ContextId,
+    actor: PrincipalId,
+    reviewer: Option<PrincipalId>,
+    principal: PrincipalId,
+    session: SessionId,
+    turn: TurnId,
+    epoch: i64,
+    tool_call: Option<BlockId>,
+}
+
+#[cfg(not(feature = "actor-delivery"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShellOrigin;
+
+#[cfg(feature = "actor-delivery")]
+impl ShellOrigin {
+    /// Every field the kernel bound at handoff must still match. A script can
+    /// clear or change `KJ_TURN` and switch contexts, but cannot forge this.
+    fn matches(&self, inv: &Invocation) -> bool {
+        inv.context_id == Some(self.context)
+            && inv.actor_id == self.actor
+            && inv.reviewer_id == self.reviewer
+            && inv.principal_id == self.principal
+            && inv.session_id == self.session
+            && inv.turn == Some(self.turn)
+            && inv.tool_call.is_none_or(|call| self.tool_call == Some(call))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Invocation {
     /// Authenticated requester: attribution and the redemption identity,
@@ -71,7 +119,12 @@ pub struct Invocation {
     pub turn: Option<TurnId>,
     /// Pinned by the model stream, never reconstructed from shell variables.
     /// A copied invocation for another context or performer cannot use it.
-    pub(crate) continuation: Option<(ContextId, PrincipalId, TurnId, i64)>,
+    pub(crate) continuation: Option<BoundTurn>,
+    /// Kernel-only proof that this invocation is a command run inside a real
+    /// model shell. Separate from `continuation`: it never grants
+    /// `issuing_epoch()`, approval resume, or wake authority.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) shell_origin: Option<ShellOrigin>,
     pub trace: TraceContext,
     /// Recursion depth from rc lifecycle dispatch (capped at `MAX_RC_DEPTH`
     /// in `rc/mod.rs`).
@@ -90,6 +143,8 @@ impl Invocation {
             tool_call: None,
             turn: None,
             continuation: None,
+            #[cfg(feature = "actor-delivery")]
+            shell_origin: None,
             trace: TraceContext::empty(),
             rc_depth: 0,
         }
@@ -97,12 +152,74 @@ impl Invocation {
 
     pub(crate) fn bind_turn(&mut self, turn: TurnId, epoch: Option<i64>) {
         self.turn = Some(turn);
-        self.continuation = self.context_id.zip(epoch).map(|(context, epoch)| (context, self.actor_id, turn, epoch));
+        self.continuation = self.context_id.zip(epoch).map(|(context, epoch)| BoundTurn {
+            context, actor: self.actor_id, turn, epoch,
+            #[cfg(feature = "actor-projection")]
+            caller: (self.principal_id, self.session_id),
+        });
     }
 
     pub(crate) fn issuing_epoch(&self) -> Option<i64> {
-        let (context, actor, turn, epoch) = self.continuation?;
+        let BoundTurn { context, actor, turn, epoch, .. } = self.continuation?;
         (self.context_id == Some(context) && self.actor_id == actor && self.turn == Some(turn)).then_some(epoch)
+    }
+
+    // Caller attribution is stricter than continuation matching. These extra
+    // checks belong only to the preview, never to approval or wake policy.
+    #[cfg(feature = "actor-projection")]
+    pub(crate) fn request_origin(&self) -> Option<(ContextId, TurnId, i64)> {
+        if let Some(bound) = self.continuation {
+            let epoch = self.issuing_epoch()?;
+            return (bound.caller == (self.principal_id, self.session_id))
+                .then_some((bound.context, bound.turn, epoch));
+        }
+        #[cfg(feature = "actor-delivery")]
+        {
+            if let Some(origin) = &self.shell_origin {
+                return origin.matches(self).then_some((origin.context, origin.turn, origin.epoch));
+            }
+        }
+        None
+    }
+
+    /// Capture the kernel-owned origin of a real model tool call for handoff
+    /// to the model shell. `None` outside a bound model request; never derived
+    /// from shell variables.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn bound_shell_origin(&self) -> Option<ShellOrigin> {
+        self.continuation?;
+        let (context, turn, epoch) = self.request_origin()?;
+        let call = self.tool_call?;
+        if call.context_id != context { return None; }
+        Some(ShellOrigin {
+            delivery: None,
+            context,
+            actor: self.actor_id,
+            reviewer: self.reviewer_id,
+            principal: self.principal_id,
+            session: self.session_id,
+            turn,
+            epoch,
+            tool_call: self.tool_call,
+        })
+    }
+
+    /// Attach a shell origin received from the kernel shell builder. A tuple
+    /// that does not match this rebuilt invocation is dropped, not repaired.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn with_shell_origin(mut self, origin: Option<ShellOrigin>) -> Self {
+        self.shell_origin = origin.filter(|origin| origin.matches(&self));
+        self
+    }
+
+    /// The ToolCall block pinned on the original model request, if any.
+    #[cfg(feature = "actor-delivery")]
+    pub(crate) fn request_origin_tool_call(&self) -> Option<BlockId> {
+        self.request_origin()?;
+        match &self.shell_origin {
+            Some(origin) => origin.tool_call,
+            None => self.tool_call,
+        }
     }
 
     pub fn with_actor(mut self, actor_id: PrincipalId, reviewer_id: Option<PrincipalId>) -> Self {
@@ -173,6 +290,77 @@ mod tests {
             context: ContextId::new(),
             session: SessionId::new(),
         }
+    }
+
+    #[cfg(feature = "actor-delivery")]
+    #[test]
+    fn a_shell_origin_matches_only_the_complete_kernel_bound_tuple() {
+        let who = identity();
+        let turn = TurnId::new();
+        let call = BlockId::new(who.context, who.performer, 1);
+        let mut original = Invocation::new(who.requester, Some(who.context), who.session)
+            .with_actor(who.performer, who.reviewer);
+        original.tool_call = Some(call);
+        original.bind_turn(turn, Some(7));
+        let origin = original.bound_shell_origin().expect("a bound model call has a shell origin");
+        let vars = original.shell_vars();
+        let shell = Invocation::from_shell(&who, Some(who.context), |name| vars.get(name).cloned()).unwrap()
+            .with_shell_origin(Some(origin.clone()));
+        assert_eq!(shell.request_origin(), Some((who.context, turn, 7)));
+        assert_eq!(shell.request_origin_tool_call(), Some(call));
+        assert_eq!(shell.issuing_epoch(), None, "a shell origin is not continuation authority");
+        let vars_only = Invocation::from_shell(&who, Some(who.context), |name| vars.get(name).cloned()).unwrap();
+        assert_eq!(vars_only.request_origin(), None, "variables alone never carry an origin");
+        for changed in [
+            Invocation { principal_id: PrincipalId::new(), ..shell.clone() },
+            Invocation { session_id: SessionId::new(), ..shell.clone() },
+            Invocation { context_id: Some(ContextId::new()), ..shell.clone() },
+            Invocation { actor_id: PrincipalId::new(), ..shell.clone() },
+            Invocation { reviewer_id: None, ..shell.clone() },
+            Invocation { turn: Some(TurnId::new()), ..shell.clone() },
+            Invocation { tool_call: Some(BlockId::new(who.context, who.performer, 2)), ..shell.clone() },
+        ] {
+            assert_eq!(changed.request_origin(), None);
+            assert_eq!(changed.request_origin_tool_call(), None);
+        }
+        let mut other_vars = vars.clone();
+        other_vars.insert(TURN_VAR.to_string(), Value::String(TurnId::new().to_string()));
+        let wrong_turn = Invocation::from_shell(&who, Some(who.context), |name| other_vars.get(name).cloned()).unwrap()
+            .with_shell_origin(Some(origin.clone()));
+        assert_eq!(wrong_turn.request_origin(), None);
+        let switched = Invocation::from_shell(&who, Some(ContextId::new()), |name| vars.get(name).cloned()).unwrap()
+            .with_shell_origin(Some(origin.clone()));
+        assert_eq!(switched.request_origin(), None);
+        let unbound = Invocation::new(who.requester, Some(who.context), who.session);
+        assert!(unbound.bound_shell_origin().is_none());
+        let mut direct = Invocation::new(who.requester, Some(who.context), who.session)
+            .with_actor(who.performer, who.reviewer);
+        direct.bind_turn(turn, Some(7));
+        assert_eq!(direct.request_origin(), Some((who.context, turn, 7)));
+    }
+
+    #[cfg(feature = "actor-projection")]
+    #[test]
+    fn request_origin_requires_the_original_requester_and_session() {
+        let who = identity();
+        let turn = TurnId::new();
+        let mut original = Invocation::new(who.requester, Some(who.context), who.session)
+            .with_actor(who.performer, who.reviewer);
+        original.bind_turn(turn, Some(7));
+        assert_eq!(original.request_origin(), Some((who.context, turn, 7)));
+        let vars = original.shell_vars();
+        let shell = Invocation::from_shell(&who, Some(who.context), |name| vars.get(name).cloned()).unwrap();
+        assert_eq!(shell.request_origin(), None, "a shell cannot reconstruct a model request from KJ_TURN");
+        for changed in [
+            Invocation { principal_id: PrincipalId::new(), ..original.clone() },
+            Invocation { session_id: SessionId::new(), ..original.clone() },
+        ] {
+            assert_eq!(changed.issuing_epoch(), Some(7), "continuation matching has its own contract");
+            assert_eq!(changed.request_origin(), None, "a copied turn cannot speak for a different caller");
+        }
+        assert_eq!(Invocation { turn: Some(TurnId::new()), ..original.clone() }.request_origin(), None);
+        assert_eq!(Invocation { context_id: Some(ContextId::new()), ..original.clone() }.request_origin(), None);
+        assert_eq!(original.with_actor(PrincipalId::new(), None).request_origin(), None);
     }
 
     #[test]

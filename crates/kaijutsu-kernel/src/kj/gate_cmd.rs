@@ -25,7 +25,7 @@ Setup:
      or in /config/kernel/gate.toml:
        [guardian]
        character = \"oss-guardian\"
-       [rc.kohai.guardian]
+       [rc.actor.guardian]
        character = \"oss-guardian\"
   3. Policy files:
      Base policy: /config/kernel/council/guardian.md (`kj config show council/guardian.md`)
@@ -849,9 +849,9 @@ mod tests {
         }
 
         // Create senpai and kohai characters + contexts.
-        let r = d.dispatch(&argv(&["character", "create", "senpai", "--rc", "senpai"]), &caller).await;
+        let r = d.dispatch(&argv(&["character", "create", "senpai", "--rc", "supervisor"]), &caller).await;
         assert!(r.is_ok(), "{}", r.message());
-        let r = d.dispatch(&argv(&["character", "create", "kohai", "--rc", "kohai"]), &caller).await;
+        let r = d.dispatch(&argv(&["character", "create", "kohai", "--rc", "actor"]), &caller).await;
         assert!(r.is_ok(), "{}", r.message());
 
         let (senpai_id, kohai_id) = {
@@ -886,7 +886,7 @@ mod tests {
             GuardianLookup::Resolved(g) => {
                 assert_eq!(g.guardian_name, "oss-guardian");
                 assert_eq!(g.model, "oss-v1");
-                assert_eq!(g.source, GuardianSource::Senpai("senpai-lane".into()));
+                assert_eq!(g.source, GuardianSource::Supervisor("senpai-lane".into()));
             }
             other => panic!("expected senpai inheritance, got {other:?}"),
         }
@@ -956,14 +956,14 @@ mod tests {
             .vfs()
             .write_all(
                 std::path::Path::new(&gate_path),
-                b"[guardian]\ncharacter = \"oss-guardian\"\n\n[rc.kohai.guardian]\ncharacter = \"strict-guardian\"\n",
+                b"[guardian]\ncharacter = \"oss-guardian\"\n\n[rc.actor.guardian]\ncharacter = \"strict-guardian\"\n",
             )
             .await
             .unwrap();
         let status_kohai = d.dispatch(&argv(&["gate", "status", "--context", "kohai-lane"]), &caller).await;
         assert!(status_kohai.is_ok(), "{}", status_kohai.message());
         assert!(status_kohai.message().contains("strict-guardian (mock/strict-v1)"), "{}", status_kohai.message());
-        assert!(status_kohai.message().contains("gate.toml [rc.kohai.guardian]"), "{}", status_kohai.message());
+        assert!(status_kohai.message().contains("gate.toml [rc.actor.guardian]"), "{}", status_kohai.message());
 
         let status_senpai = d.dispatch(&argv(&["gate", "status", "--context", "senpai-lane"]), &caller).await;
         assert!(status_senpai.is_ok(), "{}", status_senpai.message());

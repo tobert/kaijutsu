@@ -148,7 +148,7 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
             &[
                 s("board"),
                 s("post"),
-                s(".senpai"),
+                s(".supervisor"),
                 s("--title"),
                 s("CI Failures"),
                 s("secret-body-text-must-not-appear-in-ping"),
@@ -168,7 +168,7 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
         bob_notice.content
     );
     assert!(
-        !bob_notice.content.contains(".senpai") && !bob_notice.content.contains("./"),
+        !bob_notice.content.contains(".supervisor") && !bob_notice.content.contains("./"),
         "ping notice must not use relative board paths: {}",
         bob_notice.content
     );
@@ -177,12 +177,12 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
         "ping notice must never leak post bodies"
     );
 
-    let res_senpai = d.dispatch(&[s("ping"), s(".senpai")], &alice_caller).await;
+    let res_senpai = d.dispatch(&[s("ping"), s(".supervisor")], &alice_caller).await;
     assert!(res_senpai.is_ok(), "ping senpai failed: {}", res_senpai.message());
     let senpai_notice = d.block_store().block_snapshots(senpai).unwrap().pop().unwrap();
     assert!(
-        senpai_notice.content.contains("your kohai"),
-        "expected kohai relation: {}",
+        senpai_notice.content.contains("your actor"),
+        "expected actor relation: {}",
         senpai_notice.content
     );
     assert!(
@@ -475,7 +475,7 @@ async fn ping_help_text_is_clean() {
     let help = d.dispatch(&[s("ping"), s("--help")], &caller).await;
     assert!(help.is_ok());
     assert!(help.message().contains("Usage: ping <TARGET>"), "{}", help.message());
-    assert!(help.message().contains(".senpai"), "{}", help.message());
+    assert!(help.message().contains(".supervisor"), "{}", help.message());
 }
 
 /// Both console kinds, each performed by a model, plus a sender context.

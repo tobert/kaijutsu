@@ -88,6 +88,7 @@ impl KernelDb {
             "ALTER TABLE contexts ADD COLUMN demoted_at INTEGER",
             "ALTER TABLE contexts ADD COLUMN paused_at INTEGER",
             "ALTER TABLE tracks ADD COLUMN deleted_at INTEGER",
+            "ALTER TABLE tracks ADD COLUMN autostart INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE hooks ADD COLUMN action_ask_description TEXT",
             "ALTER TABLE contexts ADD COLUMN origin_host TEXT",
             "ALTER TABLE hooks ADD COLUMN action_kaish_path TEXT",
@@ -206,6 +207,7 @@ impl KernelDb {
         conn.execute_batch("DROP TABLE IF EXISTS approval_identity_config")?;
         Self::remove_retired_classifier(conn)?;
         Self::migrate_house_capability(conn)?;
+        Self::migrate_supervise_capability(conn)?;
         if pre_context_character {
             Self::ensure_legacy_cast_tables(conn)?;
             Self::ensure_pre_context_character_columns(conn)?;
@@ -222,6 +224,7 @@ impl KernelDb {
         Self::migrate_console_label(conn)?;
         Self::migrate_rc_dir_backfill(conn)?;
         Self::migrate_rc_dir_rename(conn)?;
+        Self::migrate_rc_dir_actor_cutover(conn)?;
         Self::migrate_slot_roles(conn)?;
         Self::migrate_type_melt(conn)?;
         Self::migrate_council_backends(conn)?;
@@ -690,6 +693,43 @@ impl KernelDb {
         tx.commit()?;
         if granted > 0 {
             info!(granted, "granted the house capability to existing non-worker bindings");
+        }
+        Ok(())
+    }
+
+    pub(super) const SUPERVISE_CAPABILITY_MIGRATION: &'static str = "supervise-capability-v1";
+
+    /// Move stored `senpai` authority grants in `context_binding_authorities`
+    /// to `supervise` (`docs/actors.md`, "Migration and first rehearsal").
+    /// Idempotent via `kernel_migrations`.
+    pub(super) fn migrate_supervise_capability(conn: &Connection) -> KernelDbResult<()> {
+        let done: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
+            [Self::SUPERVISE_CAPABILITY_MIGRATION],
+            |row| row.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        let migrated = tx.execute(
+            "INSERT OR IGNORE INTO context_binding_authorities (context_id, authority)
+             SELECT context_id, 'supervise'
+             FROM context_binding_authorities
+             WHERE authority = 'senpai'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM context_binding_authorities WHERE authority = 'senpai'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO kernel_migrations (name) VALUES (?1)",
+            [Self::SUPERVISE_CAPABILITY_MIGRATION],
+        )?;
+        tx.commit()?;
+        if migrated > 0 {
+            info!(migrated, "migrated stored `senpai` authority grants to `supervise`");
         }
         Ok(())
     }

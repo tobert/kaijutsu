@@ -77,14 +77,14 @@ pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplat
     create_scripts: &["S10-binding.kai"],
 }];
 
-/// Mechanism fixtures: kohai with every shipped create script, S50 included,
+/// Mechanism fixtures: actor with every shipped create script, S50 included,
 /// so the tests exercise the allowlist, pin and re-verify paths against a
 /// real shipped bucket. Compiled only for this crate's tests and under the
 /// `test-util` feature, so the server's integration tests see it; a release
 /// build has neither, and nothing at runtime can add to a list.
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) const TEST_REVIEWED_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
-    rc_dir: "kohai",
+    rc_dir: "actor",
     create_scripts: &[
         "S00-stance.kai", "S05-env.kai", "S10-binding.kai", "S11-person-input.kai", "S16-handoff.kai",
         "S18-arrival.kai", "S20-cache.kai", "S25-datetime.kai", "S30-build-cache.kai", "S35-orient.kai",

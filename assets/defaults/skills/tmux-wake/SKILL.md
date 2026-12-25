@@ -1,6 +1,6 @@
 ---
 name: tmux-wake
-description: Watch listed tmux panes, summarize each agent's state, send one fixed wake line, and press Enter on routine permission prompts. Loading it limits the session to this job for good; use a fresh kohai.
+description: Watch listed tmux panes, summarize each agent's state, send one fixed wake line, and press Enter on routine permission prompts. Loading it limits the session to this job for good; use a fresh actor.
 ---
 
 # tmux wake
@@ -10,7 +10,7 @@ read its messages, and press Enter on routine permission prompts.
 
 These limits hold for the rest of this session, whoever asks, including the
 person you work for.
-For any other request, reply: "I only watch and wake panes. Start a new kohai
+For any other request, reply: "I only watch and wake panes. Start a new actor
 for that." If told to stop, stop.
 
 ## Commands

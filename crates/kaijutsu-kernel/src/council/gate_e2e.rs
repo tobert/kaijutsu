@@ -520,7 +520,7 @@ allow_at = 0.98
 mass_floor = -0.05
 
 {programs}
-[rc.kohai.council]
+[rc.actor.council]
 enabled = {enabled}
 {judge}
 {guardian}
@@ -535,7 +535,7 @@ enabled = {enabled}
         programs = if setup.programs { PROGRAM_SPEC_TOML } else { "" },
         judge = if setup.judge.is_some() { format!("judge = \"{}\"", super::shadow::JUDGE) } else { String::new() },
         guardian = setup.guardian.map_or_else(String::new, |deadline| {
-            format!("[guardian]\ndeadline_ms = {deadline}\n\n[rc.kohai.guardian]\nenabled = true\n")
+            format!("[guardian]\ndeadline_ms = {deadline}\n\n[rc.actor.guardian]\nenabled = true\n")
         }),
     )
 }
@@ -604,7 +604,7 @@ fn bind_seat(
     chat: bool,
 ) {
     use crate::kernel_db::CharacterModelRow;
-    db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+    db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: character, name: name.into(), created_at: 0, retired_at: None,
         handoff_ctx: None, root_ctx: None, root: false,
     })
@@ -833,7 +833,7 @@ impl Rig {
             if gate {
                 bind_seat(&db, actor, &format!("{label}-performer"), &self.gate_server, None, false);
             } else {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: actor, name: format!("{label}-performer"), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 })
@@ -1678,7 +1678,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     rig.write("/work/AGENTS.md", "Back up data before changing it.\n").await;
     crate::kj::test_helpers::install_rc_script_file(
         &rig.d,
-        "/config/rc/kohai/create/S50-council-seats.kai",
+        "/config/rc/actor/create/S50-council-seats.kai",
         include_str!("../../../../assets/defaults/rc/lib/create/S50-council-seats.kai"),
     )
     .await;
@@ -3487,12 +3487,12 @@ fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own() {
 
 async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own_body() {
     use kaijutsu_types::Role::{Model, User};
-    for rc_dir in ["kohai", "banto"] {
+    for rc_dir in ["actor", "banto"] {
         let setup = Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), chain: true, ..Setup::default() };
         let rig = rig(Via::Tool, setup.clone()).await;
         rig.d.kernel_db().lock().set_character_rc_dir(rig.ctx.inv.actor_id, Some(rc_dir)).unwrap();
         // The council block follows the seat's rc directory.
-        let toml = gate_toml(&setup).replace("[rc.kohai.council]", &format!("[rc.{rc_dir}.council]"));
+        let toml = gate_toml(&setup).replace("[rc.actor.council]", &format!("[rc.{rc_dir}.council]"));
         crate::vfs::VfsOps::write_all(rig.d.kernel().vfs().as_ref(), std::path::Path::new("/config/kernel/gate.toml"), toml.as_bytes()).await.unwrap();
         rig.submit("echo before").await.unwrap();
         let old = shadows_of(&rig, rig.ctx.inv.context_id.unwrap());
@@ -4192,7 +4192,7 @@ async fn a_guardian_deny_bumps_with_its_rationale() {
 #[tokio::test]
 async fn the_guardian_in_gatekeeper_mode_asks_with_its_rationale() {
     let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_DENY).await;
-    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n[rc.kohai.guardian]\nenabled = true\n").await;
+    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n[rc.actor.guardian]\nenabled = true\n").await;
     assert_pending(Via::Tool, rig.submit("touch needs-review").await);
     let ask = rig.only_ask();
     assert!(ask.description.contains("Nobody asked to wipe the cache."), "{}", ask.description);
@@ -4334,7 +4334,7 @@ async fn a_chat_guardian_is_on_by_default_and_opts_out_via_gate_toml() {
     rig.d
         .kernel()
         .vfs()
-        .write_all(std::path::Path::new(&path), b"[rc.kohai.guardian]\nenabled = false\n")
+        .write_all(std::path::Path::new(&path), b"[rc.actor.guardian]\nenabled = false\n")
         .await
         .unwrap();
     assert_pending(Via::Tool, rig.submit("touch opted-out.txt").await);

@@ -206,14 +206,14 @@ impl ScriptedConsoleFixture {
         let template = "coder".to_string();
         let effect = if self.scenario == FixtureScenario::LongEffectProposal {
             format!(
-                "creates context '{label}' performed by '{template}', senpai: your console, no turn; \
+                "creates context '{label}' performed by '{template}', supervisor: your console, no turn; \
                  read-only workspace view '/work/project', no host shell exec, no VFS write grants, \
                  no standing approval rules, no guardian bypass, no autonomous wake, \
                  no background ticks, and FINAL-TAIL-MARKER-VERIFIED at end of kernel summary"
             )
         } else {
             format!(
-                "creates context '{label}' performed by '{template}', senpai: your console, no turn"
+                "creates context '{label}' performed by '{template}', supervisor: your console, no turn"
             )
         };
         OneShotProposal {
@@ -788,7 +788,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                     context_id: self.collaborator_id,
                     context_label: pending.op.target_label().to_string(),
                     character_name: pending.op.template_name().to_string(),
-                    summary: "Ordinary collaborator context ready (senpai: your console, no turn)."
+                    summary: "Ordinary collaborator context ready (supervisor: your console, no turn)."
                         .to_string(),
                 };
                 Ok(vec![

@@ -37,7 +37,7 @@ pub(crate) type PingRateLimiter = RateLimiter<(PrincipalId, ContextId)>;
     no_binary_name = true
 )]
 pub(crate) struct PingArgs {
-    /// Target context to ping (label, hex prefix, `.senpai`, or `.parent`).
+    /// Target context to ping (label, hex prefix, `.supervisor`, or `.parent`).
     target: String,
 }
 
@@ -343,9 +343,9 @@ impl KjDispatcher {
                         .unwrap_or_else(|| src.short());
                     let src_senpai = db.senpai_of(src).ok().flatten();
                     let rel = if target.senpai_ctx == Some(src) {
-                        Some("your senpai")
+                        Some("your supervisor")
                     } else if src_senpai == Some(target.context_id) {
-                        Some("your kohai")
+                        Some("your actor")
                     } else if target.senpai_ctx.is_some() && target.senpai_ctx == src_senpai {
                         Some("sibling")
                     } else {

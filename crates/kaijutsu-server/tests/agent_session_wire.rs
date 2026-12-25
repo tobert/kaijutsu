@@ -99,6 +99,22 @@ fn shipped_claude_and_gemini_split_native_from_client_sessions() {
             assert!(attached.created, "{name}: {data}");
             assert!(data["create_lifecycle"].is_null(), "{name}: {data}");
 
+            // A session binding alone does not imply client placement. This
+            // fixture checks both placements for the very same character.
+            #[cfg(feature = "actor-projection")]
+            for (context, projected) in [(native, true), (attached.context_id, false)] {
+                let argv = ["context".into(), "info".into(), context.to_hex()];
+                let result = kernel.execute_kj_quiet(root, &argv).await.unwrap();
+                assert_eq!(result.exit_code, 0, "kj context info: {}", result.stderr);
+                let info = result.data.expect("context info returns data");
+                assert_eq!(info["context_id"], context.to_hex());
+                assert_eq!(info["performer_name"], name);
+                if projected {
+                    assert!(info["actor_instance"]["id"].is_string(), "{name}: native worker lacks an address");
+                } else {
+                    assert!(info["actor_instance"].is_null(), "{name}: client session has an address");
+                }
+            }
             let contexts = kernel.list_contexts().await.unwrap();
             let db = server.kernel_db.lock();
             let character = db.get_character_by_name(name).unwrap().unwrap();

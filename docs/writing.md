@@ -15,14 +15,14 @@ Kaijutsu's goal is for each model to come through as itself — a Claude as a
 Claude, a Gemini as a Gemini, a GPT as a GPT — rather than wearing a costume.
 Pushing a forced persona, self-honorific (`banto-san`), metaphor (`game master`),
 or feelings prompt (`How do you feel?`) diverts attention into stylistic mimicry
-and degrades reasoning. Role names (`senpai`, `kohai`, `banto`) name a functional
+and degrades reasoning. Role names (`supervisor`, `actor`, `banto`) name a functional
 place in the loop and stop there.
 
 Every sentence that faces a model should supply at least one of four things the
 model cannot infer on its own:
 
 1. **Position and authority.** What objective this context owns, whom it answers
-   to (`senpai`, played by either a model or a person), and where its authority
+   to (`supervisor`, played by either a model or a person), and where its authority
    stops (`gate`).
 2. **Observables.** Where live state lives (`<situation>`, `kj`, `shell`), how
    asynchronous signals arrive (`drift`, completion notices), and the separation
@@ -45,7 +45,7 @@ Published text reaches models through distinct surfaces. Put each fact in the
 surface that owns it instead of repeating it across layers:
 
 - **`<situation>` (`llm/system_prompt.rs`).** Turn-start identity facts
-  (`context`, `model`, `performer`, `senpai`), appended at the end of the
+  (`context`, `model`, `performer`, `supervisor`), appended at the end of the
   system prompt. Static prompts and arrival cards leave these facts to
   `<situation>` rather than repeating them.
 - **`S00-stance.md` (`/config/rc/<rc_dir>/create/`).** First block of the
@@ -54,7 +54,7 @@ surface that owns it instead of repeating it across layers:
   Direct second-person (`you`), plain ASCII, zero CLI flags.
 - **`S05-env.md` (`<environment>`).** Second block of the system prompt. States
   Kaijutsu runtime mechanics for this performer's loadout: how work arrives,
-  how to coordinate with `.senpai` or kohai, and how a turn ends.
+  how to coordinate with `.supervisor`, `.reply-to`, or actors, and how a turn ends.
 - **`<house_rules>` (`S36-house-rules.kai`).** Workspace `AGENTS.md`, wrapped in
   XML so markdown headings stay bounded inside the system prompt.
 - **Runtime notifications (`BlockKind::Notification`).** Volatile turn-1 or
@@ -140,7 +140,7 @@ id, label, path, literal argument, and placeholder in single quotes:
 
 An unquoted hex id with a leading zero is rejected as an octal/padded number in
 kaish, and `#` starts a comment, so quote ids and placeholders every time. Flags
-and `.`, `.parent`, `.senpai` need no quotes. Use double quotes only when a
+and `.`, `.parent`, `.supervisor`, `.reply-to` need no quotes. Use double quotes only when a
 variable or command substitution must expand. Runtime hints printed for the next
 step follow the same quoting rule.
 
@@ -167,9 +167,9 @@ collision appears in real prose, not in advance.
 | character | noun | The persistent someone a name resolves to, person or model — a principal with a sheet (`docs/character.md`). For a text unit say `char`, code point, or byte. |
 | person | noun | A human root character (`characters.root = true`). Prefer "person" over "human" or "player" when referring to the human accountable for the system; use `user` where provider message roles (`Role::User`) or safety-authorization schemas (`user_authorization`) name that wire concept. |
 | performer | noun | The character that plays a context (`contexts.performer`), fixed when the context is created (`docs/character.md`). Not "context character", "character instance", or "seat". |
-| senpai | noun | The context another context answers to (`contexts.senpai_ctx`), or the character playing it. A context's senpai may be played by a model (such as `senpai` or `banto`) or by a person (at a root console); prompts and tools such as `done` adapt to which one holds the edge. |
-| kohai | noun | A context answering to a `senpai` context, or the character performing bounded work under it. |
-| console, root console | noun | The human shell (`characters.root_ctx`). It has no senpai and runs no model turns. Fresh bootstrap uses `console` for both character and label. |
+| supervisor | noun | The context another context answers to, or the character playing it. A context's supervisor may be played by a model (such as `supervisor` or `banto`) or by a person (at a root console); prompts and tools such as `done` adapt to which one holds the edge. |
+| actor | noun | A managed worker answering to a `supervisor` context, or the character performing bounded work under it. |
+| console, root console | noun | The human shell (`characters.root_ctx`). It has no supervisor and runs no model turns. Fresh bootstrap uses `console` for both character and label. |
 | legacy model console | noun | The separate context selected by `characters.console_ctx` on older installations, played by a non-root character. |
 | capability | noun | An ergonomic grant in a loadout that narrows focus and removes footguns, not a security boundary (`docs/instrument-design.md`). |
 | loadout | noun | The set of capabilities and tools bound to a context (`ContextToolBinding`). |

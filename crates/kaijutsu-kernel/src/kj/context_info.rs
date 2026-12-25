@@ -431,7 +431,7 @@ fn work(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         section
             .field("children_count", forked.into())
             .field("drift_count", drift.into())
-            .field("kohai", kohai_json.into())
+            .field("actors", kohai_json.into())
             .field("handoff_note_at", serde_json::json!(handoff_at)),
     ))
 }
@@ -544,12 +544,12 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         ),
         Err(error) => (None, None, None, Some(error.clone())),
     };
-    let senpai = match row.senpai_ctx {
-        Some(sid) => Some(db.get_context(sid).map_err(|e| format!("senpai lookup: {e}"))?.ok_or_else(|| format!("senpai lookup: senpai {} has no row", sid.short()))?),
+    let supervisor = match row.senpai_ctx {
+        Some(sid) => Some(db.get_context(sid).map_err(|e| format!("supervisor lookup: {e}"))?.ok_or_else(|| format!("supervisor lookup: supervisor {} has no row", sid.short()))?),
         None => None,
     };
-    if let Some(senpai) = &senpai {
-        section = section.line(format!("Senpai: {}", context_and_character(db, senpai.context_id)?));
+    if let Some(supervisor) = &supervisor {
+        section = section.line(format!("Supervisor: {}", context_and_character(db, supervisor.context_id)?));
     }
     match (&reviewer_name, &review_source, &reviewer_error) {
         (Some(name), Some(source), _) => section = section.line(format!("Reviewer: {name} ({source})")),
@@ -618,7 +618,25 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     }
 
     let forked_kind = row.fork_kind.as_ref().map(|k| format!("{k:?}"));
-    let senpai_json = senpai.as_ref().map(|s| super::context::context_json(db, s));
+    let supervisor_json = supervisor.as_ref().map(|s| super::context::context_json(db, s));
+    #[cfg(feature = "actor-projection")]
+    let supervisor_json = {
+        let mut parent = supervisor_json;
+        if let Some(actor) = db.actor_instance(id).map_err(|e| format!("actor lookup: {e}"))? {
+            let address = actor.id.to_hex();
+            section = section.line(format!("Actor:   {address} (generation {})", actor.generation))
+                .field("actor_instance", serde_json::json!({
+                    "id": address, "current_context": actor.current_context.to_hex(), "generation": actor.generation,
+                }));
+        }
+        if let (Some(sid), Some(value)) = (row.senpai_ctx, parent.as_mut())
+            && db.senpai_of(id).map_err(|e| e.to_string())? == Some(sid)
+            && let Some(actor) = db.actor_instance(sid).map_err(|e| format!("supervisor actor lookup: {e}"))?
+        {
+            value["actor_instance_id"] = actor.id.to_hex().into();
+        }
+        parent
+    };
     Ok(Some(
         section
             .field("forked_from", serde_json::json!(row.forked_from.map(|f| f.to_hex())))
@@ -629,7 +647,7 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             .field("reviewer_name", serde_json::json!(reviewer_name))
             .field("review_source", serde_json::json!(review_source))
             .field("reviewer_error", serde_json::json!(reviewer_error))
-            .field("senpai", serde_json::json!(senpai_json))
+            .field("supervisor", serde_json::json!(supervisor_json))
             .field("lineage_root", serde_json::json!(root.as_ref().ok().map(|(id, name)| serde_json::json!({ "id": id.to_hex(), "name": name }))))
             .field("lineage_root_error", serde_json::json!(root.as_ref().err()))
             .field("migration_note", serde_json::json!(note))
@@ -1148,7 +1166,7 @@ mod tests {
         assert!(text.contains("Children: 2 answer to this context (1 running)"), "{text}");
         assert!(text.contains(&format!("  busy-kid ({}) running", busy.short())), "{text}");
         assert!(text.contains(&format!("  calm-kid ({}) idle", calm.short())), "{text}");
-        let kohai = json["kohai"].as_array().unwrap();
+        let kohai = json["actors"].as_array().unwrap();
         assert_eq!(kohai.len(), 2, "{json}");
         assert_eq!(kohai.iter().find(|k| k["label"] == "busy-kid").unwrap()["turn_in_flight"], true);
         assert_eq!(json["children_count"], 2, "the fork count keeps its key");
@@ -1183,8 +1201,8 @@ mod tests {
         let amy = crate::kj::test_helpers::register_root_context(&d);
         let kid = register_rooted_context(&d, Some("lineage-kid"), PrincipalId::new());
         let (text, _) = info(&d, kid).await;
-        let senpai = text.lines().find(|l| l.starts_with("Senpai:")).unwrap();
-        assert_eq!(senpai, format!("Senpai: amy ({})", amy.short()), "the label is the character, said once: {text}");
+        let senpai = text.lines().find(|l| l.starts_with("Supervisor:")).unwrap();
+        assert_eq!(senpai, format!("Supervisor: amy ({})", amy.short()), "the label is the character, said once: {text}");
         assert!(!text.contains("()"), "no empty parentheses: {text}");
         let fork = text.lines().find(|l| l.starts_with("Fork:")).unwrap();
         assert!(fork.starts_with(&format!("Fork:    amy ({})", amy.short())), "{fork}");

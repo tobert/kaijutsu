@@ -145,6 +145,39 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
+        Self::for_context_impl(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None).await
+    }
+
+    /// Kernel-only variant carrying the model shell's bound request origin.
+    /// Only the real writable foreground model shell calls this; the origin is
+    /// dropped unless the policy is `Agent` (never Approved replay, Rc, ReadOnly
+    /// or Internal) and is handed only to `KjBuiltin`.
+    #[cfg(feature = "actor-delivery")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn for_context_with_origin(
+        dispatcher: &KjDispatcher,
+        name: &str,
+        identity: ShellIdentity,
+        policy: ShellPolicy,
+        cwd: ShellCwd,
+        semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
+        block_source: Arc<dyn kaijutsu_index::BlockSource>,
+        origin: Option<crate::invocation::ShellOrigin>,
+    ) -> Result<Self> {
+        Self::for_context_impl(dispatcher, name, identity, policy, cwd, semantic_index, block_source, origin).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn for_context_impl(
+        dispatcher: &KjDispatcher,
+        name: &str,
+        identity: ShellIdentity,
+        policy: ShellPolicy,
+        cwd: ShellCwd,
+        semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
+        block_source: Arc<dyn kaijutsu_index::BlockSource>,
+        origin: Option<crate::invocation::ShellOrigin>,
+    ) -> Result<Self> {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
         } = identity;
@@ -158,6 +191,8 @@ impl EmbeddedKaish {
             ShellPolicy::Approved(planned) => Some(planned.clone()),
             _ => None,
         };
+        #[cfg(feature = "actor-delivery")]
+        let carries_model_origin = matches!(&policy, ShellPolicy::Agent);
         // A model-facing shell cuts output at the context's preview limit.
         let (privileged, read_only, model_facing) = match policy {
             ShellPolicy::Agent | ShellPolicy::Approved(_) => (false, false, true),
@@ -165,6 +200,10 @@ impl EmbeddedKaish {
             ShellPolicy::ReadOnly => (false, true, true),
             ShellPolicy::Rc(_) => (true, false, false),
         };
+        #[cfg(feature = "actor-delivery")]
+        let origin = (carries_model_origin && !read_only).then_some(origin).flatten();
+        #[cfg(not(feature = "actor-delivery"))]
+        let _ = origin;
         // Fresh, isolated session map: this kaish lives for one invocation and
         // tracks exactly one session→context mapping. No cross-invocation
         // leakage, nothing to evict.
@@ -215,14 +254,17 @@ impl EmbeddedKaish {
                     d.kernel().shell_operations().clone(),
                     context_id,
                 ));
-                tools.register(crate::runtime::kj_builtin::KjBuiltin::new(
+                let kj = crate::runtime::kj_builtin::KjBuiltin::new(
                     d,
                     scm,
                     identity,
                     semantic_index,
                     block_source,
                     privileged, read_only, approved,
-                ));
+                );
+                #[cfg(feature = "actor-delivery")]
+                let kj = kj.with_origin(origin);
+                tools.register(kj);
                 // The read-only interpreter replaces curl with an explicit
                 // refusal after tool registration.
                 tools.register(crate::runtime::curl_tool::curl_tool(&egress_hosts));

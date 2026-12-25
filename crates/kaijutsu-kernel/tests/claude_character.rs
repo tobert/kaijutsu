@@ -55,7 +55,7 @@ const NEVER: [Capability; 6] = [
     Capability::Admin,
     Capability::ConfigWrite,
     Capability::System,
-    Capability::Senpai,
+    Capability::Supervise,
 ];
 
 struct Harness {

@@ -132,7 +132,7 @@ impl McpServerLike for KernelInfoServer {
             "model": model,
             "provider": provider,
             "performer": performer,
-            "senpai": senpai,
+            "supervisor": senpai,
             "trace_id": handle.map(|h| hex32(h.trace_id)),
             "forked_from": handle.and_then(|h| h.forked_from.map(|p| p.short())),
         });

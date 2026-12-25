@@ -112,7 +112,7 @@ fn route_review_refuses_a_non_root_actor_at_a_top_context() {
     assert!(matches!(error, KernelDbError::Validation(_)), "{error}");
     let text = error.to_string();
     assert!(text.contains("bob") && text.contains("orphan-top") && text.contains("root"), "{text}");
-    assert!(text.contains("kj context set '<ctx>' --senpai '<ctx>'"), "names the fix: {text}");
+    assert!(text.contains("kj context set '<ctx>' --supervisor '<ctx>'"), "names the fix: {text}");
 
     // A lane under a top held by the actor itself climbs into the same refusal.
     let lane = senpai_ctx_row(&db, ws_id, "under-bob", Some(&orphan), Some(coder));
@@ -472,7 +472,7 @@ fn set_context_senpai_moves_a_kohai_and_refuses_cycles_and_missing_rows() {
     db.set_context_senpai(c.context_id, Some(b.context_id)).unwrap();
 
     let own = db.set_context_senpai(a.context_id, Some(a.context_id)).unwrap_err().to_string();
-    assert!(own.contains("mv-a") && own.contains("own senpai"), "{own}");
+    assert!(own.contains("mv-a") && own.contains("own supervisor"), "{own}");
     let cycle = db.set_context_senpai(a.context_id, Some(c.context_id)).unwrap_err().to_string();
     assert!(cycle.contains("cycle") && cycle.contains("mv-a") && cycle.contains("mv-c"), "{cycle}");
     assert_eq!(edge(&a), None, "a refused move changes nothing");
@@ -575,7 +575,7 @@ fn authority_rule_allows_the_senpai_holder_and_the_lineage_root_only() {
             let why = db.context_authority(lane.context_id, refused, act).unwrap().unwrap_err();
             let own = if act == GovernedAct::Archive { ", its own performer (coder)," } else { "" };
             assert_eq!(why, format!(
-                "only lane ({})'s senpai (banto){own} or its lineage root (amy) may {}",
+                "only lane ({})'s supervisor (banto){own} or its lineage root (amy) may {}",
                 lane.context_id.short(), act.as_str()
             ));
         }
@@ -638,14 +638,14 @@ fn a_null_senpai_outside_a_root_console_is_refused() {
     let error = db.set_context_senpai(lane.context_id, None).unwrap_err().to_string();
     assert!(error.contains("only a root console has no senpai"), "{error}");
     let error = db.check_senpai_edge(lane.context_id, Some(coder), None).unwrap_err().to_string();
-    assert!(error.contains("needs a senpai"), "{error}");
+    assert!(error.contains("needs a supervisor"), "{error}");
     let error = db.check_senpai_edge(lane.context_id, None, None).unwrap_err().to_string();
-    assert!(error.contains("needs a senpai"), "a context with no performer has one: {error}");
+    assert!(error.contains("needs a supervisor"), "a context with no performer has one: {error}");
     assert!(db.check_senpai_edge(console.context_id, Some(amy), None).is_ok(), "a root's console has none");
     let mut bare = make_context_row(Some("bare"));
     bare.performer = Some(coder);
     let error = db.insert_placed_context(&bare, ws_id).unwrap_err().to_string();
-    assert!(error.contains("needs a senpai"), "{error}");
+    assert!(error.contains("needs a supervisor"), "{error}");
     // The rule reads the performer: a context a root character performs may
     // be written with no senpai, to become its root console when the same
     // transaction sets `root_ctx`.
@@ -678,7 +678,7 @@ fn authority_rule_names_a_missing_senpai_and_a_missing_root() {
 
     let why = db.context_authority(top.context_id, coder, GovernedAct::Archive).unwrap().unwrap_err();
     assert!(
-        why.starts_with(&format!("only top ({})'s senpai (none), its own performer (banto), or its lineage root (none:", top.context_id.short())),
+        why.starts_with(&format!("only top ({})'s supervisor (none), its own performer (banto), or its lineage root (none:", top.context_id.short())),
         "{why}"
     );
     assert!(why.ends_with("may archive it"), "{why}");

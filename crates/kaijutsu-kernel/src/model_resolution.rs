@@ -527,8 +527,8 @@ pub enum GuardianSource {
     Context,
     /// Inherited from the context's performer (`characters.guardian_id`).
     Performer(String),
-    /// Inherited from a senpai context (`contexts.guardian_id` along `senpai_ctx`).
-    Senpai(String),
+    /// Inherited from a supervisor context (`contexts.guardian_id` along the supervisor edge).
+    Supervisor(String),
     /// Declared in `gate.toml` (`[guardian]`, `[rc.<dir>.guardian]`, `[root.guardian]`, or `[character.<name>.guardian]`).
     GateConfig(String),
 }
@@ -538,7 +538,7 @@ impl std::fmt::Display for GuardianSource {
         match self {
             Self::Context => f.write_str("context"),
             Self::Performer(name) => write!(f, "performer ({name})"),
-            Self::Senpai(label) => write!(f, "senpai ({label})"),
+            Self::Supervisor(label) => write!(f, "supervisor ({label})"),
             Self::GateConfig(section) => write!(f, "gate.toml {section}"),
         }
     }
@@ -725,10 +725,10 @@ pub fn resolve_guardian_with_config(
         if let Some(gid) = db.get_context_guardian(senpai_id)? {
             let label = senpai_row.label.unwrap_or_else(|| senpai_id.short());
             if row.performer != Some(gid) {
-                return resolve_guardian_character(db, gid, GuardianSource::Senpai(label));
+                return resolve_guardian_character(db, gid, GuardianSource::Supervisor(label));
             }
             if self_matched_senpai.is_none() {
-                self_matched_senpai = Some((db.name_for(gid), GuardianSource::Senpai(label)));
+                self_matched_senpai = Some((db.name_for(gid), GuardianSource::Supervisor(label)));
             }
         }
         cursor = senpai_row.senpai_ctx;

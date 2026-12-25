@@ -37,7 +37,7 @@
 # ledger rule still outranks it. `kj ledger rules` states the posture when
 # it is on.
 #
-#   [rc.kohai]
+#   [rc.actor]
 #   uncovered = "allow"   # sandboxed benchmark kernels only
 #
 # A model that runs the `shell` tool from its shell asks twice: once
@@ -45,7 +45,7 @@
 # command it carries. Allowing the statement for a context leaves the tool's
 # gate as the one ask. This default leaves it off so each context opts in:
 #
-#   [rc.kohai]
+#   [rc.actor]
 #   allow = ["shell"]
 
 # Council: a System 1 model check that may allow a statement the tiers
@@ -78,7 +78,7 @@
 #   allow_at = 0.98                         # pooled p(allow); 0 < x <= 1
 #   mass_floor = -0.05                      # each read's verdict mass; log probability, <= 0
 #
-#   [rc.kohai.council]
+#   [rc.actor.council]
 #   enabled = true                          # off for every performer whose layers do not say so
 #   judge = "judge"                         # the character that performs each seat's judge shadow; its model is
 #                                           # the judge's council server. No judge key, no judge. The kernel
@@ -103,7 +103,7 @@
 # /config/kernel/council/guardian.md (plus any optional profile at
 # /config/kernel/council/guardians/<name>.md). Create a guardian character
 # (`kj character create oss-guardian --rc guardian --model chatgpt/<model>`)
-# and bind it on a context, performer, or senpai (`kj character set kohai
+# and bind it on a context, performer, or supervisor (`kj character set actor
 # --guardian oss-guardian` or `kj context set <ctx> --guardian oss-guardian`).
 # Binding takes effect immediately with no rotation and needs no switch here;
 # use `[rc.<dir>.guardian] enabled = false` (or `[character.<name>.guardian]`)
@@ -119,7 +119,7 @@
 #   allow_at = 0.9                          # decisions judge threshold; 0 < x <= 1
 #   vibe = true                             # optional operational-weather question on decisions judges
 #
-#   [rc.kohai.guardian]
+#   [rc.actor.guardian]
 #   character = "oss-guardian"              # override default guardian per rc directory (or [character.<name>.guardian])
 #   allow_at = 0.75                         # optional per-section decisions threshold override; 0 < x <= 1
 #
@@ -174,7 +174,7 @@ allow = [
   "kj context archive",  # a session ends itself; recoverable: `kj context promote`
 ]
 
-# Peer messages need not follow the senpai tree. Console delivery still
+# Peer messages need not follow the supervisor tree. Console delivery still
 # requires the person's approval at the destination.
 [rc.claude]
 allow = ["kj drift push"]
@@ -189,14 +189,14 @@ allow = [
   "kj drift push",
 ]
 
-[rc.senpai]
+[rc.supervisor]
 allow = [
-  "kj context create",     # senpai creates its lanes, `kj context create kohai --name <lane>`
-  "kj context rotate",     # senpai rotates itself and its lanes cleanly
+  "kj context create",     # supervisor creates its lanes, `kj context create actor --name <lane>`
+  "kj context rotate",     # supervisor rotates itself and its lanes cleanly
   "kj fork",               # a fork copies this context's own performer
-  "kj drive",              # runs a turn on a lane senpai directs
-  "kj drift push",         # senpai messages banto and its kohai
-  "kj board create",       # senpai manages its boards and promotes topics
+  "kj drive",              # runs a turn on a lane supervisor directs
+  "kj drift push",         # supervisor messages banto and its actors
+  "kj board create",       # supervisor manages its boards and promotes topics
   "kj board archive",
   "kj board promote",
   "kj board pin",

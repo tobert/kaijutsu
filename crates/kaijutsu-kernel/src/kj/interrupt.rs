@@ -32,7 +32,7 @@ use super::{KjCaller, KjDispatcher, KjResult};
 )]
 pub(crate) struct InterruptArgs {
     /// Context to interrupt (label or id); a seat without `operator` reaches
-    /// itself and its senpai, and its direct kohai with the `senpai` capability. Required: there is no default to
+    /// itself and its supervisor, and its direct actors with the `supervise` capability. Required: there is no default to
     /// the caller's own current context, so a bare `kj interrupt` cannot
     /// stop the caller's own turn by accident.
     target: String,
@@ -305,13 +305,13 @@ mod tests {
         let _leases = [root, lead, kohai, other].map(|c| d.kernel().turns().begin(c));
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(Capability::Drive);
-        binding.grant(Capability::Senpai);
+        binding.grant(Capability::Supervise);
         d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
         let c = performer_caller(&d, lead);
 
         let result = d.dispatch(&[s("interrupt"), s("other")], &c).await;
         assert!(!result.is_ok(), "an unrelated context is out of scope");
-        assert!(result.message().contains("direct kohai"), "{}", result.message());
+        assert!(result.message().contains("direct actors"), "{}", result.message());
         for reachable in ["lead", "up", "worker"] {
             let result = d.dispatch(&[s("interrupt"), s(reachable)], &c).await;
             assert!(result.is_ok(), "{reachable}: {}", result.message());
@@ -349,7 +349,7 @@ mod tests {
             assert!(result.is_ok(), "{reachable}: {}", result.message());
         }
         let result = d.dispatch(&[s("interrupt"), s("peer")], &c).await;
-        assert!(!result.is_ok() && result.message().contains("`senpai` capability"), "{}", result.message());
+        assert!(!result.is_ok() && result.message().contains("`supervise` capability"), "{}", result.message());
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@ const ACP_BIN: &str = env!("CARGO_BIN_EXE_kaijutsu-acp");
 const ROOT: &str = "amy";
 
 /// The character that performs each ACP session.
-const PERFORMER: &str = "kohai";
+const PERFORMER: &str = "actor";
 
 /// How long any one response may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -186,7 +186,7 @@ async fn serve_kernel(
         // runs its character's one model, copied under `model`.
         let db = shared.kernel_db.lock();
         let kohai = db.get_character_by_name(PERFORMER).unwrap().expect("bootstrap creates the kohai");
-        assert_eq!(kohai.rc_dir.as_deref(), Some("kohai"));
+        assert_eq!(kohai.rc_dir.as_deref(), Some("actor"));
         assert_eq!(db.get_character_model(kohai.principal_id).unwrap().expect("the kohai has a model").model, "mock-model");
     }
     let mock = MockClient::new("").with_scripted_stream(script);

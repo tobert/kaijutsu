@@ -29,10 +29,13 @@ pub mod character;
 pub mod reflect;
 pub mod cp;
 pub mod config;
+#[cfg(feature = "actor-delivery")]
+mod actor;
 pub mod context;
 mod rotate;
 mod context_control;
 mod context_info;
+mod context_status;
 pub mod council;
 pub mod gate_cmd;
 pub mod watch;
@@ -452,6 +455,8 @@ impl KjDispatcher {
         warm_command::<cache::CacheArgs>();
         warm_command::<doc::DocArgs>();
         warm_command::<character::CharacterArgs>();
+        #[cfg(feature = "actor-delivery")]
+        warm_command::<actor::ActorArgs>();
         warm_command::<board::BoardArgs>();
         warm_command::<roster::RosterArgs>();
         warm_command::<interrupt::InterruptArgs>();
@@ -609,13 +614,13 @@ impl KjDispatcher {
             return KjResult::ok_ephemeral(self.help_for(caller), ContentType::Markdown);
         }
 
-        // House and senpai verbs are refused here, before any handler (or the
+        // House and supervisor verbs are refused here, before any handler (or the
         // destructive-verb latch) runs.
         // An enrolled agent key bootstraps its own seat from a console whose
         // loadout it does not hold, with exactly the `session` and
         // `character show` shapes the wire admits (`effect::seat_bootstrap`);
         // the handlers narrow it to that one seat (`enrolled_bootstrap`).
-        if (house::is_house_verb(cmd) || house::is_senpai_verb(cmd)) && !self.is_enrolled_seat_bootstrap(argv, caller) {
+        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd)) && !self.is_enrolled_seat_bootstrap(argv, caller) {
             match self.verb_restrictions(caller) {
                 Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
                     "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
@@ -684,6 +689,10 @@ impl KjDispatcher {
         }
         if cmd == "handoff" {
             return boxed(|| self.dispatch_handoff(&argv[1..], caller)).await;
+        }
+        #[cfg(feature = "actor-delivery")]
+        if cmd == "actor" {
+            return boxed(|| self.dispatch_actor(&argv[1..], caller)).await;
         }
         if cmd == "board" {
             return boxed(|| self.dispatch_board(&argv[1..], caller)).await;
@@ -1699,8 +1708,8 @@ pub(crate) mod test_helpers {
             if !matches!(
                 canonical.as_str(),
                 "/config/rc/person/create/S10-binding.kai"
-                    | "/config/rc/senpai/create/S10-binding.kai"
-                    | "/config/rc/kohai/create/S10-binding.kai"
+                    | "/config/rc/supervisor/create/S10-binding.kai"
+                    | "/config/rc/actor/create/S10-binding.kai"
                     | "/config/rc/lib/create/S10-binding.kai"
             ) {
                 continue;
@@ -1766,7 +1775,7 @@ pub(crate) mod test_helpers {
             return sheet.principal_id;
         }
         let principal_id = PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".to_string()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".to_string()), console_ctx: None, mcp_hub_ctx: None,
             principal_id, name: TEST_PERFORMER.to_string(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -1839,7 +1848,7 @@ pub(crate) mod test_helpers {
         {
             let db = dispatcher.kernel_db().lock();
             if db.get_character(created_by).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: created_by, name: format!("model-{}", created_by.short()), created_at: 0,
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -1950,7 +1959,7 @@ pub(crate) mod test_helpers {
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
         if db.get_character(caller.inv.actor_id).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: caller.inv.actor_id, name: format!("caller-{}", caller.inv.actor_id.short()), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -1967,7 +1976,7 @@ pub(crate) mod test_helpers {
     pub fn confirmed_holder_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: caller.inv.actor_id, name: format!("holder-{}", caller.inv.actor_id.short()), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -2649,7 +2658,7 @@ mod house_verb_tests {
         for sub in kj_command().get_subcommands() {
             let name = sub.get_name();
             let count = usize::from(house::HOUSE_VERBS.contains(&name))
-                + usize::from(house::SENPAI_VERBS.contains(&name))
+                + usize::from(house::SUPERVISOR_VERBS.contains(&name))
                 + usize::from(house::WORKER_VERBS.contains(&name));
             if count == 0 {
                 missing.push(name.to_string());
@@ -2657,7 +2666,7 @@ mod house_verb_tests {
                 doubled.push(name.to_string());
             }
         }
-        assert!(missing.is_empty(), "verbs in none of HOUSE_VERBS, SENPAI_VERBS, WORKER_VERBS: {missing:?}");
+        assert!(missing.is_empty(), "verbs in none of HOUSE_VERBS, SUPERVISOR_VERBS, WORKER_VERBS: {missing:?}");
         assert!(doubled.is_empty(), "verbs in more than one list: {doubled:?}");
     }
 
@@ -2665,7 +2674,7 @@ mod house_verb_tests {
     fn every_listed_verb_is_a_real_verb() {
         let cmd = kj_command();
         let real: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-        for v in house::HOUSE_VERBS.iter().chain(house::SENPAI_VERBS).chain(house::WORKER_VERBS) {
+        for v in house::HOUSE_VERBS.iter().chain(house::SUPERVISOR_VERBS).chain(house::WORKER_VERBS) {
             // `help` is answered before routing, so it has no clap subcommand.
             assert!(*v == "help" || real.contains(v), "{v} is listed but is not a kj verb");
         }
@@ -2696,7 +2705,7 @@ mod house_verb_tests {
             let principal_id = PrincipalId::new();
             d.kernel_db()
                 .lock()
-                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
+                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id,
                     name: name.to_string(),
                     created_at: 0,
@@ -2896,9 +2905,9 @@ mod house_verb_tests {
         let d = test_dispatcher().await;
         for (label, grants, visible) in [
             ("worker", &[][..], false),
-            ("lead", &[Capability::Senpai], false),
+            ("lead", &[Capability::Supervise], false),
             ("driver", &[Capability::Drive], false),
-            ("both", &[Capability::Senpai, Capability::Drive], false),
+            ("both", &[Capability::Supervise, Capability::Drive], false),
             ("house", &[Capability::House], true),
             ("conductor", &[Capability::Transport], false),
             ("peer", &[Capability::Cc], true),
@@ -2991,7 +3000,7 @@ mod house_verb_tests {
     async fn senpai_seat_runs_senpai_verbs_and_is_refused_house_verbs() {
         let d = test_dispatcher().await;
         let mut binding = worker_binding();
-        binding.grant(Capability::Senpai);
+        binding.grant(Capability::Supervise);
         binding.grant(Capability::Drive);
         let caller = caller_bound(&d, "senpai", &binding);
 

@@ -757,11 +757,11 @@ mod tests {
         use crate::kj::test_helpers::*;
         let d = test_dispatcher_rc().await;
         let caller = test_caller();
-        let path = "/config/rc/kohai/create/S00-stance.md";
+        let path = "/config/rc/actor/create/S00-stance.md";
         let shown = d.dispatch(&["rc", "show", path].map(String::from), &caller).await;
         assert!(shown.is_ok(), "{}", shown.message());
         assert!(shown.message().contains("kind:       data"));
-        let listed = d.dispatch(&["rc", "list", "--dir", "kohai"].map(String::from), &caller).await;
+        let listed = d.dispatch(&["rc", "list", "--dir", "actor"].map(String::from), &caller).await;
         assert!(listed.is_ok(), "{}", listed.message());
         assert!(listed.message().contains(&format!("{path} [in-sync] [data]")));
         assert!(matches!(parse_rc_entry(path).unwrap(), RcEntry::Data(_)));
@@ -794,7 +794,7 @@ mod tests {
     fn path_valid_canonical_forms() {
         for (path, expected_type, expected_verb, expected_ext) in [
             ("/config/rc/planner/create/S00-prompt.md", "planner", "create", "md"),
-            ("/config/rc/kohai/fork/S05-record.kai", "kohai", "fork", "kai"),
+            ("/config/rc/actor/fork/S05-record.kai", "actor", "fork", "kai"),
             ("/config/rc/test_v2/attach/S100-many.md", "test_v2", "attach", "md"),
             ("/config/rc/long-name-here/drift/S0-noop.kai", "long-name-here", "drift", "kai"),
         ] {
@@ -1284,13 +1284,13 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
-                message.contains("/config/rc/kohai/create/S00-stance.kai [in-sync]"),
+                message.contains("/config/rc/actor/create/S00-stance.kai [in-sync]"),
                 "expected in-sync marker: {message}"
             ),
             other => panic!("expected Ok, got {other:?}"),
@@ -1314,19 +1314,19 @@ mod tests {
         let c = test_caller();
         let s = |v: &str| v.to_string();
 
-        d.write_rc_file("/config/rc/kohai/create/S00-stance.kai", "# user override")
+        d.write_rc_file("/config/rc/actor/create/S00-stance.kai", "# user override")
             .await
             .expect("writing an rc script is an ordinary file write");
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
-                message.contains("/config/rc/kohai/create/S00-stance.kai [differs from seed]"),
+                message.contains("/config/rc/actor/create/S00-stance.kai [differs from seed]"),
                 "expected differs marker: {message}"
             ),
             other => panic!("expected Ok, got {other:?}"),
@@ -1372,7 +1372,7 @@ mod tests {
             "a stale hook body is reported as differing: {message}"
         );
         assert!(
-            !message.contains("/config/rc/kohai/"),
+            !message.contains("/config/rc/actor/"),
             "the lib/hooks filter excludes lifecycle scripts: {message}"
         );
     }
@@ -1456,14 +1456,14 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
                 message.contains(
-                    "/config/rc/kohai/create/S20-cache.kai → ../../lib/create/S20-cache.kai [in-sync]"
+                    "/config/rc/actor/create/S20-cache.kai → ../../lib/create/S20-cache.kai [in-sync]"
                 ),
                 "expected in-sync symlink marker: {message}"
             ),
@@ -1489,7 +1489,7 @@ mod tests {
         // `unlink_removes_the_link_not_its_target` in `vfs/backends/local.rs`).
         let removed = d
             .dispatch(
-                &[s("rc"), s("rm"), s("/config/rc/kohai/create/S20-cache.kai")],
+                &[s("rc"), s("rm"), s("/config/rc/actor/create/S20-cache.kai")],
                 &c,
             )
             .await;
@@ -1502,7 +1502,7 @@ mod tests {
             &[
                 s("rc"),
                 s("add"),
-                s("/config/rc/kohai/create/S20-cache.kai"),
+                s("/config/rc/actor/create/S20-cache.kai"),
                 s("--content"),
                 s("# diverged, no longer a link"),
             ],
@@ -1512,18 +1512,18 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => {
                 assert!(
-                    message.contains("/config/rc/kohai/create/S20-cache.kai [differs from seed]"),
+                    message.contains("/config/rc/actor/create/S20-cache.kai [differs from seed]"),
                     "expected differs marker: {message}"
                 );
                 assert!(
-                    !message.contains("/config/rc/kohai/create/S20-cache.kai →"),
+                    !message.contains("/config/rc/actor/create/S20-cache.kai →"),
                     "should no longer show a symlink annotation: {message}"
                 );
             }
@@ -1546,13 +1546,13 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
         let s = |v: &str| v.to_string();
-        let path = "/config/rc/kohai/create/S00-stance.kai";
+        let path = "/config/rc/actor/create/S00-stance.kai";
 
         d.dispatch(&[s("rc"), s("rm"), s(path)], &c).await;
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
@@ -1595,7 +1595,7 @@ mod tests {
         let c = test_caller();
         let s = |v: &str| v.to_string();
         let target = "/config/rc/lib/create/S20-cache.kai";
-        let link = "/config/rc/kohai/create/S20-cache.kai";
+        let link = "/config/rc/actor/create/S20-cache.kai";
         // The listing shows the real on-disk symlink target, which
         // `reseed_rc_files` writes host-relative — not the absolute
         // `target` path above (used below for the `rc rm` VFS call).
@@ -1604,7 +1604,7 @@ mod tests {
         // Precondition: the link is a real seed symlink onto the shared target.
         let before = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
@@ -1628,7 +1628,7 @@ mod tests {
         // ...and the listing says so instead of calling it healthy.
         let after = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("actor"), s("--verb"), s("create")],
                 &c,
             )
             .await;
@@ -1818,7 +1818,7 @@ mod tests {
                 handoff_ctx: None,
                 root: false,
                 root_ctx: None,
-                rc_dir: Some("kohai".into()),
+                rc_dir: Some("actor".into()),
                 console_ctx: None,
                 mcp_hub_ctx: None,
             })
@@ -1831,7 +1831,7 @@ mod tests {
                 handoff_ctx: None,
                 root: false,
                 root_ctx: None,
-                rc_dir: Some("kohai".into()),
+                rc_dir: Some("actor".into()),
                 console_ctx: None,
                 mcp_hub_ctx: None,
             })
@@ -1844,7 +1844,7 @@ mod tests {
                 handoff_ctx: None,
                 root: false,
                 root_ctx: None,
-                rc_dir: Some("kohai".into()),
+                rc_dir: Some("actor".into()),
                 console_ctx: None,
                 mcp_hub_ctx: None,
             })
@@ -1869,23 +1869,23 @@ mod tests {
         let KjResult::Ok { data: Some(char_data), .. } = &by_char else { panic!("expected data") };
         assert_eq!(char_data["resolved_as"], "character");
         assert_eq!(char_data["character"], "my-scout");
-        assert_eq!(char_data["rc_dir"], "kohai");
+        assert_eq!(char_data["rc_dir"], "actor");
 
-        // Without --dir, `senpai` resolves the character pointing to `kohai`.
+        // Without --dir, `senpai` resolves the character pointing to `actor`.
         let shadowed = d.dispatch(&["rc", "plan", "senpai", "create"].map(String::from), &caller).await;
         assert!(shadowed.is_ok(), "{}", shadowed.message());
         let KjResult::Ok { data: Some(shadow_data), .. } = &shadowed else { panic!("expected data") };
         assert_eq!(shadow_data["resolved_as"], "character");
-        assert_eq!(shadow_data["rc_dir"], "kohai");
+        assert_eq!(shadow_data["rc_dir"], "actor");
 
-        // With --dir, `senpai` inspects `/config/rc/senpai` directly.
+        // With --dir, `supervisor` inspects `/config/rc/supervisor` directly.
         let forced_dir = d
-            .dispatch(&["rc", "plan", "--dir", "senpai", "create"].map(String::from), &caller)
+            .dispatch(&["rc", "plan", "--dir", "supervisor", "create"].map(String::from), &caller)
             .await;
         assert!(forced_dir.is_ok(), "{}", forced_dir.message());
         let KjResult::Ok { data: Some(dir_data), .. } = &forced_dir else { panic!("expected data") };
         assert_eq!(dir_data["resolved_as"], "rc_dir");
-        assert_eq!(dir_data["rc_dir"], "senpai");
+        assert_eq!(dir_data["rc_dir"], "supervisor");
 
         // `claude` ships rc.toml with `[sessions] placement = "client"`.
         let claude = d.dispatch(&["rc", "plan", "claude", "create"].map(String::from), &caller).await;
@@ -1913,7 +1913,7 @@ mod tests {
         let caller = test_caller();
 
         // All verbs for kohai: only non-empty verbs appear, in canonical RC_VERBS order.
-        let all = d.dispatch(&["rc", "plan", "kohai"].map(String::from), &caller).await;
+        let all = d.dispatch(&["rc", "plan", "actor"].map(String::from), &caller).await;
         assert!(all.is_ok(), "{}", all.message());
         let KjResult::Ok { data: Some(all_data), .. } = &all else { panic!("expected data") };
         let verb_names: Vec<&str> = all_data["verbs"]
@@ -1925,7 +1925,7 @@ mod tests {
         assert_eq!(verb_names, vec!["create", "fork", "drift", "done"]);
 
         // Explicit empty verb succeeds and names 0 scripts.
-        let empty = d.dispatch(&["rc", "plan", "kohai", "archive"].map(String::from), &caller).await;
+        let empty = d.dispatch(&["rc", "plan", "actor", "archive"].map(String::from), &caller).await;
         assert!(empty.is_ok(), "{}", empty.message());
         let KjResult::Ok { data: Some(empty_data), .. } = &empty else { panic!("expected data") };
         assert_eq!(empty_data["verbs"][0]["verb"], "archive");
@@ -1933,7 +1933,7 @@ mod tests {
 
         // Refusals: unknown verb, reserved `lib`, traversal, missing dir.
         assert!(matches!(
-            d.dispatch(&["rc", "plan", "kohai", "bogus"].map(String::from), &caller).await,
+            d.dispatch(&["rc", "plan", "actor", "bogus"].map(String::from), &caller).await,
             KjResult::Err(_)
         ));
         assert!(matches!(
@@ -1952,33 +1952,33 @@ mod tests {
         // Invalid script filename fails loudly through the existing validated loader.
         d.kernel()
             .vfs()
-            .write_all(std::path::Path::new("/config/rc/kohai/create/not-canonical.kai"), b"echo hi\n")
+            .write_all(std::path::Path::new("/config/rc/actor/create/not-canonical.kai"), b"echo hi\n")
             .await
             .unwrap();
-        let bad_name = d.dispatch(&["rc", "plan", "kohai", "create"].map(String::from), &caller).await;
+        let bad_name = d.dispatch(&["rc", "plan", "actor", "create"].map(String::from), &caller).await;
         assert!(matches!(bad_name, KjResult::Err(_)), "invalid .kai filename must fail: {bad_name:?}");
         d.kernel()
             .vfs()
-            .unlink(std::path::Path::new("/config/rc/kohai/create/not-canonical.kai"))
+            .unlink(std::path::Path::new("/config/rc/actor/create/not-canonical.kai"))
             .await
             .unwrap();
 
         // Dangling symlink fails loudly through the existing validated loader.
         d.dispatch(&["rc", "rm", "/config/rc/lib/create/S20-cache.kai"].map(String::from), &caller)
             .await;
-        let dangling = d.dispatch(&["rc", "plan", "kohai", "create"].map(String::from), &caller).await;
+        let dangling = d.dispatch(&["rc", "plan", "actor", "create"].map(String::from), &caller).await;
         assert!(matches!(dangling, KjResult::Err(_)), "dangling symlink must fail: {dangling:?}");
 
         assert!(bad_name.message().contains("not-canonical.kai"));
-        assert_eq!(dangling.message(), "kj rc plan: cannot discover or read scripts in /config/rc/kohai/create");
+        assert_eq!(dangling.message(), "kj rc plan: cannot discover or read scripts in /config/rc/actor/create");
 
         // Malformed rc.toml fails loudly through rc_toml::session_placement.
         d.kernel()
             .vfs()
-            .write_all(std::path::Path::new("/config/rc/senpai/rc.toml"), b"[sessions]\nplacement = 'PRIVATE_VALUE'\n")
+            .write_all(std::path::Path::new("/config/rc/supervisor/rc.toml"), b"[sessions]\nplacement = 'PRIVATE_VALUE'\n")
             .await
             .unwrap();
-        let bad_toml = d.dispatch(&["rc", "plan", "senpai", "create"].map(String::from), &caller).await;
+        let bad_toml = d.dispatch(&["rc", "plan", "supervisor", "create"].map(String::from), &caller).await;
         assert!(matches!(bad_toml, KjResult::Err(_)), "malformed rc.toml must fail: {bad_toml:?}");
         assert!(bad_toml.message().contains("rc.toml"));
         assert!(!bad_toml.message().contains("PRIVATE_VALUE"));

@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+#[cfg(feature = "actor-delivery")]
+#[path = "actor_tests.rs"]
+mod actor_tests;
+
 use async_trait::async_trait;
 use clap::CommandFactory;
 use kaijutsu_index::{Embedder, EmbeddingPurpose, IndexConfig, IndexError, SemanticIndex};
@@ -30,7 +34,7 @@ fn worker_binding() -> ContextToolBinding {
 
 fn senpai_binding() -> ContextToolBinding {
     let mut b = worker_binding();
-    b.grant(Capability::Senpai);
+    b.grant(Capability::Supervise);
     b
 }
 
@@ -363,7 +367,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     assert!(empty_dot.message().contains("no topics"), "{}", empty_dot.message());
     assert_eq!(d.kernel_db().lock().get_context(banto_ctx).unwrap().unwrap().board_id, None);
 
-    let empty_senpai = d.dispatch(&[s("board"), s("topics"), s(".senpai")], &kohai_a).await;
+    let empty_senpai = d.dispatch(&[s("board"), s("topics"), s(".supervisor")], &kohai_a).await;
     assert!(empty_senpai.is_ok(), "{}", empty_senpai.message());
     assert_eq!(d.kernel_db().lock().get_context(banto_ctx).unwrap().unwrap().board_id, None);
 
@@ -373,7 +377,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
             &[
                 s("board"),
                 s("post"),
-                s(".senpai"),
+                s(".supervisor"),
                 s("--title"),
                 s("CI Failures"),
                 s("flaky test in block_store"),
@@ -394,7 +398,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     // Kohai B replies via `.senpai/ci-failures` and banto reads via `./ci-failures`.
     let reply_b = d
         .dispatch(
-            &[s("board"), s("reply"), s(".senpai/ci-failures"), s("reproduced locally")],
+            &[s("board"), s("reply"), s(".supervisor/ci-failures"), s("reproduced locally")],
             &kohai_b,
         )
         .await;
@@ -420,7 +424,7 @@ async fn context_board_lazy_creation_and_senpai_coordination_across_rotate() {
     );
     let reply_after_rotate = d
         .dispatch(
-            &[s("board"), s("reply"), s(".senpai/ci-failures"), s("patch ready")],
+            &[s("board"), s("reply"), s(".supervisor/ci-failures"), s("patch ready")],
             &kohai_a,
         )
         .await;

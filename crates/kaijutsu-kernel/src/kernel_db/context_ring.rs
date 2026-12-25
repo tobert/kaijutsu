@@ -255,6 +255,8 @@ impl KernelDb {
              WHERE context_id = ?2 AND archived_at IS NULL",
             params![now, blob_param(id.as_bytes())],
         )?;
+        #[cfg(feature = "actor-projection")]
+        self.end_actor_membership(id)?;
         let swept = approval_ledger::decide::abandon_unresolved_for_archived_context(
             &self.conn,
             id.as_bytes(),
@@ -332,6 +334,8 @@ impl KernelDb {
             // Refuse a successor that is gone before any pointer moves: it
             // has no live place to take, and the predecessor keeps its own.
             db.require_live_rotation_successor(predecessor, successor)?;
+            #[cfg(feature = "actor-projection")]
+            db.rotate_actor_instance(predecessor, successor)?;
             // A console pointer moving does not touch the predecessor's senpai.
             db.conn.execute(
                 "UPDATE characters SET console_ctx = ?1 WHERE console_ctx = ?2",
@@ -735,8 +739,8 @@ impl KernelDb {
                     )));
                 }
                 return Err(KernelDbError::Validation(format!(
-                    "context {} has no senpai, and a live context answers to one; \
-                     give it one with `kj context set '<ctx>' --senpai '<ctx>'` before promoting it",
+                    "context {} has no supervisor, and a live context answers to one; \
+                     give it one with `kj context set '<ctx>' --supervisor '<ctx>'` before promoting it",
                     self.context_name(id)
                 )));
             }
@@ -749,8 +753,8 @@ impl KernelDb {
             {
                 return Err(KernelDbError::Validation(format!(
                     "context {name} answers to {senpai_name}, which is archived, and a live context answers to a \
-                     live senpai; bring {senpai_name} back first with `kj context promote '{senpai_id}'`, or move \
-                     {name} under a live one with `kj context set '{id_hex}' --senpai '<ctx>'`",
+                     live supervisor; bring {senpai_name} back first with `kj context promote '{senpai_id}'`, or move \
+                     {name} under a live one with `kj context set '{id_hex}' --supervisor '<ctx>'`",
                     name = self.context_name(id),
                     senpai_name = self.context_name(senpai),
                     senpai_id = senpai.to_hex(),

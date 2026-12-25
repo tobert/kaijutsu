@@ -99,7 +99,7 @@ fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
         let rig = Rig::new().await;
         for who in ["agent", "mcp"] {
             let kernel = rig.session(who).await;
-            for path in ["/config/kernel/from-rpc.txt", "/config/rc/kohai/from-rpc.txt", "/config/kernel/../kernel/spelled.txt",
+            for path in ["/config/kernel/from-rpc.txt", "/config/rc/actor/from-rpc.txt", "/config/kernel/../kernel/spelled.txt",
                 "/config/./kernel/spelled.txt", "/config/rc/../kernel/spelled.txt"] {
                 let created = kernel.vfs_create(path, 0o644).await;
                 let error = format!("{created:?}");

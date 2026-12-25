@@ -74,10 +74,11 @@ pub(crate) fn refresh_topic_post_count(
 }
 
 #[derive(Parser, Debug)]
+#[cfg_attr(feature = "actor-delivery", command(before_help = "Actor boards: post to '@actor/self/work' to start your notebook. Create another with `kj board create '@actor/self/fixtures'`. Anyone can read '@actor/<actor-id>/<board>/<topic>'; only the current owner can write. Use the full actor ID for durable links."))]
 #[command(
     name = "board",
     about = "Read, post, search, and moderate shared boards and topics",
-    after_help = "Board refs: . (this context), .senpai (senpai context), '@track/<track>', '<slug>', 'self/<slug>', '<character>/<slug>'.\nTopic refs: './<slug>', '.senpai/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', '<board>/<topic>', or '<hex-prefix>'.\nPost refs: '<topic>#<n>' (1-based post number). Quote refs with '#' or leading digits in single quotes.",
+    after_help = "Board refs: . (this context), .supervisor (supervisor context), '@track/<track>', '<slug>', 'self/<slug>', '<character>/<slug>'.\nTopic refs: './<slug>', '.supervisor/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', '<board>/<topic>', or '<hex-prefix>'.\nPost refs: '<topic>#<n>' (1-based post number). Quote refs with '#' or leading digits in single quotes.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -150,7 +151,7 @@ enum BoardCommand {
     },
     /// List topics on a board, pinned first then most recently posted.
     Topics {
-        /// Board ref: ., .senpai, '@track/<track>', '<slug>', 'self/<slug>', or '<character>/<slug>'.
+        /// Board ref: ., .supervisor, '@track/<track>', '<slug>', 'self/<slug>', or '<character>/<slug>'.
         board: String,
         /// Filter by status: open, resolved, pinned, archived, or all (default excludes archived).
         #[arg(long, value_parser = ["open", "resolved", "pinned", "archived", "all"])]
@@ -167,7 +168,7 @@ enum BoardCommand {
     },
     /// Read posts in a topic, numbered #1, #2, ... in log order.
     Read {
-        /// Topic ref: './<slug>', '.senpai/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', or '<hex-prefix>'.
+        /// Topic ref: './<slug>', '.supervisor/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', or '<hex-prefix>'.
         topic: String,
         /// Show the last N visible posts (ignored when --after is set). Default 20.
         #[arg(long, default_value_t = 20)]
@@ -218,7 +219,7 @@ enum BoardCommand {
     Create {
         /// URL-safe board slug (ASCII letters, digits, '-', '_').
         slug: String,
-        /// Owning character name (defaults to the caller's character; another character requires senpai or house).
+        /// Owning character name (defaults to the caller's character; another character requires supervisor or house).
         #[arg(long = "for")]
         for_character: Option<String>,
         /// Write policy: open, curated, or locked. Default 'open'.
@@ -241,7 +242,7 @@ enum BoardCommand {
     },
     /// Start a new topic on a board with an opening post (max 32 KiB; reads stdin when body is omitted).
     Post {
-        /// Target board ref (lazily creates a context board for ., .senpai, or @track/<track>).
+        /// Target board ref (lazily creates a context board for ., .supervisor, or @track/<track>).
         board: String,
         /// Topic title.
         #[arg(long)]
@@ -339,7 +340,7 @@ enum BoardCommand {
     Promote {
         /// Source topic ref to promote.
         topic: String,
-        /// Target board ref (lazily creates a context board for ., .senpai, or @track/<track>).
+        /// Target board ref (lazily creates a context board for ., .supervisor, or @track/<track>).
         #[arg(long)]
         to: String,
         /// Title for the promoted topic (defaults to the source topic's title).
@@ -389,8 +390,8 @@ impl Classify for BoardCommand {
 /// Outcome of resolving a board ref for reading.
 enum ReadBoard {
     Found(BoardRow),
-    /// Context board (`.` or `.senpai`) has not been lazily created yet.
-    UncreatedContextBoard,
+    /// Reading an empty default board never creates it.
+    Uncreated,
 }
 
 impl KjDispatcher {
@@ -530,6 +531,21 @@ impl KjDispatcher {
             .ok_or_else(|| format!("track '{track}' score context {} not found", id.short()))
     }
 
+    #[cfg(feature = "actor-delivery")]
+    fn actor_board_ref<'a>(
+        &self, board_ref: &'a str, caller: &KjCaller, db: &KernelDb, writing: bool,
+    ) -> Result<(crate::kernel_db::actor_instance::ActorInstanceId, &'a str), String> {
+        let Some((address, slug)) = board_ref.strip_prefix("@actor/").and_then(|s| s.split_once('/')) else {
+            return Err("expected '@actor/self/work' or '@actor/<actor>/<board>'".into());
+        };
+        validate_board_slug(slug)?;
+        let id = db.notebook_actor(&caller.inv, address).map_err(|e| e.to_string())?;
+        if writing && id != db.notebook_actor(&caller.inv, "self").map_err(|e| e.to_string())? {
+            return Err(format!("only actor {} can write on this board", id.to_hex()));
+        }
+        Ok((id, slug))
+    }
+
     fn resolve_board_read(
         &self,
         board_ref: &str,
@@ -552,28 +568,28 @@ impl KjDispatcher {
                         .map_err(|e| e.to_string())?
                         .map(ReadBoard::Found)
                         .ok_or_else(|| format!("context board {} not found", bid.short())),
-                    None => Ok(ReadBoard::UncreatedContextBoard),
+                    None => Ok(ReadBoard::Uncreated),
                 }
             }
-            ".senpai" => {
+            ".supervisor" => {
                 let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
-                let senpai_id = db
+                let supervisor_id = db
                     .senpai_of(ctx_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "this context has no senpai context".to_string())?;
-                let senpai = db
-                    .get_context(senpai_id)
+                    .ok_or_else(|| "this context has no supervisor context".to_string())?;
+                let supervisor = db
+                    .get_context(supervisor_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("senpai context {} has no row", senpai_id.short()))?;
-                match senpai.board_id {
+                    .ok_or_else(|| format!("supervisor context {} has no row", supervisor_id.short()))?;
+                match supervisor.board_id {
                     Some(bid) => db
                         .get_board(bid)
                         .map_err(|e| e.to_string())?
                         .map(ReadBoard::Found)
-                        .ok_or_else(|| format!("senpai board {} not found", bid.short())),
-                    None => Ok(ReadBoard::UncreatedContextBoard),
+                        .ok_or_else(|| format!("supervisor board {} not found", bid.short())),
+                    None => Ok(ReadBoard::Uncreated),
                 }
             }
             other if other.starts_with("@track/") => {
@@ -581,7 +597,16 @@ impl KjDispatcher {
                 match ctx.board_id {
                     Some(id) => db.get_board(id).map_err(|e| e.to_string())?
                         .map(ReadBoard::Found).ok_or_else(|| format!("context board {} not found", id.short())),
-                    None => Ok(ReadBoard::UncreatedContextBoard),
+                    None => Ok(ReadBoard::Uncreated),
+                }
+            }
+            #[cfg(feature = "actor-delivery")]
+            other if other.starts_with("@actor/") => {
+                let (owner, slug) = self.actor_board_ref(other, caller, db, false)?;
+                match db.actor_board(owner, slug).map_err(|e| e.to_string())? {
+                    Some(board) => Ok(ReadBoard::Found(board)),
+                    None if slug == "work" => Ok(ReadBoard::Uncreated),
+                    None => Err(format!("no actor board '{other}'")),
                 }
             }
             other => self
@@ -605,31 +630,31 @@ impl KjDispatcher {
                 db.ensure_context_board(ctx_id, caller.inv.actor_id)
                     .map_err(|e| e.to_string())
             }
-            ".senpai" => {
+            ".supervisor" => {
                 let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
-                let senpai_id = db
+                let supervisor_id = db
                     .senpai_of(ctx_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "this context has no senpai context".to_string())?;
-                let senpai = db
-                    .get_context(senpai_id)
+                    .ok_or_else(|| "this context has no supervisor context".to_string())?;
+                let supervisor = db
+                    .get_context(supervisor_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("senpai context {} has no row", senpai_id.short()))?;
-                if let Some(bid) = senpai.board_id {
+                    .ok_or_else(|| format!("supervisor context {} has no row", supervisor_id.short()))?;
+                if let Some(bid) = supervisor.board_id {
                     return db
                         .get_board(bid)
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("senpai board {} not found", bid.short()));
+                        .ok_or_else(|| format!("supervisor board {} not found", bid.short()));
                 }
-                if senpai.is_archived() {
+                if supervisor.is_archived() {
                     return Err(format!(
-                        "senpai context {} is archived and has no working board",
-                        senpai_id.short()
+                        "supervisor context {} is archived and has no working board",
+                        supervisor_id.short()
                     ));
                 }
-                db.ensure_context_board(senpai_id, caller.inv.actor_id)
+                db.ensure_context_board(supervisor_id, caller.inv.actor_id)
                     .map_err(|e| e.to_string())
             }
             other if other.starts_with("@track/") => {
@@ -642,6 +667,15 @@ impl KjDispatcher {
                     return Err(format!("track score context {} is archived and has no board", ctx.context_id.short()));
                 }
                 db.ensure_context_board(ctx.context_id, caller.inv.actor_id).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "actor-delivery")]
+            other if other.starts_with("@actor/") => {
+                let (owner, slug) = self.actor_board_ref(other, caller, db, true)?;
+                match db.actor_board(owner, slug).map_err(|e| e.to_string())? {
+                    Some(board) => Ok(board),
+                    None if slug == "work" => db.create_actor_board(&caller.inv, slug, "", true).map_err(|e| e.to_string()),
+                    None => Err(format!("no actor board '{other}'; run `kj board create '@actor/self/{slug}'` first")),
+                }
             }
             other => self.resolve_named_board(other, caller, db),
         }
@@ -730,7 +764,7 @@ impl KjDispatcher {
         if let Some(topic_slug) = topic_ref.strip_prefix("./") {
             let board = match self.resolve_board_read(".", caller, db)? {
                 ReadBoard::Found(b) => b,
-                ReadBoard::UncreatedContextBoard => {
+                ReadBoard::Uncreated => {
                     return Err(format!("no topic '{topic_ref}': current context has no board yet"));
                 }
             };
@@ -738,15 +772,15 @@ impl KjDispatcher {
                 .ok_or_else(|| format!("no topic '{topic_slug}' on current context board"));
         }
 
-        if let Some(topic_slug) = topic_ref.strip_prefix(".senpai/") {
-            let board = match self.resolve_board_read(".senpai", caller, db)? {
+        if let Some(topic_slug) = topic_ref.strip_prefix(".supervisor/") {
+            let board = match self.resolve_board_read(".supervisor", caller, db)? {
                 ReadBoard::Found(b) => b,
-                ReadBoard::UncreatedContextBoard => {
-                    return Err(format!("no topic '{topic_ref}': senpai context has no board yet"));
+                ReadBoard::Uncreated => {
+                    return Err(format!("no topic '{topic_ref}': supervisor context has no board yet"));
                 }
             };
             return lookup_slug(board.board_id, topic_slug)?
-                .ok_or_else(|| format!("no topic '{topic_slug}' on senpai context board"));
+                .ok_or_else(|| format!("no topic '{topic_slug}' on supervisor context board"));
         }
 
         let parts: Vec<&str> = topic_ref.split('/').collect();
@@ -763,7 +797,16 @@ impl KjDispatcher {
                 let board_ref = format!("@track/{track}");
                 let board = match self.resolve_board_read(&board_ref, caller, db)? {
                     ReadBoard::Found(board) => board,
-                    ReadBoard::UncreatedContextBoard => return Err(format!("no topic '{topic_ref}': track has no board yet")),
+                    ReadBoard::Uncreated => return Err(format!("no topic '{topic_ref}': track has no board yet")),
+                };
+                lookup_slug(board.board_id, topic_slug)?
+                    .ok_or_else(|| format!("no topic '{topic_slug}' on board '{board_ref}'"))
+            }
+            #[cfg(feature = "actor-delivery")]
+            ["@actor", address, slug, topic_slug] => {
+                let board_ref = format!("@actor/{address}/{slug}");
+                let ReadBoard::Found(board) = self.resolve_board_read(&board_ref, caller, db)? else {
+                    return Err(format!("no topic '{topic_ref}': actor has no work board yet"));
                 };
                 lookup_slug(board.board_id, topic_slug)?
                     .ok_or_else(|| format!("no topic '{topic_slug}' on board '{board_ref}'"))
@@ -775,7 +818,7 @@ impl KjDispatcher {
                     .ok_or_else(|| format!("no topic '{topic_slug}' on board '{board_ref}'"))
             }
             _ => Err(format!(
-                "invalid topic ref '{topic_ref}': expected './<slug>', '.senpai/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', '<board>/<topic>', or a hex prefix"
+                "invalid topic ref '{topic_ref}': expected './<slug>', '.supervisor/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', '<board>/<topic>', or a hex prefix"
             )),
         }
     }
@@ -813,7 +856,7 @@ fn validate_board_slug(slug: &str) -> Result<(), String> {
     if slug.is_empty() {
         return Err("board slug must not be empty".to_string());
     }
-    if matches!(slug, "." | ".." | ".senpai" | "self") {
+    if matches!(slug, "." | ".." | ".supervisor" | "self") {
         return Err(format!("board slug '{slug}' is reserved"));
     }
     if !slug
@@ -938,7 +981,19 @@ fn backref_preview(content: &str) -> String {
     }
 }
 
+#[cfg(feature = "actor-delivery")]
+fn actor_board_json(handle: &str, board: &BoardRow, owner: crate::kernel_db::actor_instance::ActorInstanceId) -> serde_json::Value {
+    let mut value = board_json(handle, board, None);
+    value["owner_actor_id"] = owner.to_hex().into();
+    value["policy"] = "owner-only".into();
+    value
+}
+
 fn format_board_label(db: &KernelDb, board_id: BoardId) -> String {
+    #[cfg(feature = "actor-delivery")]
+    if let Ok(Some((owner, slug))) = db.actor_board_owner(board_id) {
+        return format!("@actor/{}/{slug}", owner.to_hex());
+    }
     let Ok(Some(board)) = db.get_board(board_id) else {
         return board_id.short();
     };
