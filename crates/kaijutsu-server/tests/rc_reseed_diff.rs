@@ -44,11 +44,11 @@ fn rc_reseed_diff_reads_a_customized_tree_and_writes_nothing() {
     let root = tmp.path().join("rc");
     let dir = root.to_str().unwrap();
     assert!(server(&["rc", "reseed", "--dir", dir]).status.success());
-    std::fs::write(root.join("kohai/create/S99-mine.kai"), "echo hi\n").unwrap();
-    std::fs::remove_file(root.join("kohai/create/S20-cache.kai")).unwrap();
-    std::fs::write(root.join("kohai/create/S20-cache.kai"), "mine\n").unwrap();
+    std::fs::write(root.join("actor/create/S99-mine.kai"), "echo hi\n").unwrap();
+    std::fs::remove_file(root.join("actor/create/S20-cache.kai")).unwrap();
+    std::fs::write(root.join("actor/create/S20-cache.kai"), "mine\n").unwrap();
     std::fs::create_dir_all(root.join("director/create")).unwrap();
-    let edited = std::fs::read_dir(root.join("senpai/create")).unwrap().map(|e| e.unwrap().path())
+    let edited = std::fs::read_dir(root.join("supervisor/create")).unwrap().map(|e| e.unwrap().path())
         .find(|p| std::fs::symlink_metadata(p).unwrap().is_file()).unwrap();
     std::fs::write(&edited, "edited\n").unwrap();
     std::fs::create_dir_all(root.join("claude")).unwrap();
@@ -60,10 +60,10 @@ fn rc_reseed_diff_reads_a_customized_tree_and_writes_nothing() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("does not show which side changed"), "{text}");
     assert!(text.contains("== differs (1)"), "{text}");
-    assert!(text.contains("--- a/installed/senpai/create/"), "{text}");
+    assert!(text.contains("--- a/installed/supervisor/create/"), "{text}");
     assert!(text.contains("== type or symlink changes (1)"), "{text}");
     assert!(text.contains("director/"), "{text}");
-    assert!(text.contains("kohai/create/S99-mine.kai"), "{text}");
+    assert!(text.contains("actor/create/S99-mine.kai"), "{text}");
     assert!(text.contains("claude/authority.toml (present)"), "{text}");
     assert!(!text.contains("GRANT-MARKER"), "authority contents leaked: {text}");
     assert_eq!(before, snapshot(&root), "--diff must not change the tree");
