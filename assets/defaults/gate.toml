@@ -188,6 +188,19 @@ allow = ["kj drift push"]
 [rc.actor]
 allow = ["kj drift push"]
 
+# A coder inspects a checkout without asking; git commit still passes through
+# the commit guard and gate, and git push asks in [global].
+[rc.coder]
+allow = [
+  "kj drift push",
+  "git status",
+  "git diff",
+  "git log",
+  "git rev-parse",
+  "git show",
+  "git branch",
+]
+
 [rc.banto]
 allow = [
   "kj context rotate",

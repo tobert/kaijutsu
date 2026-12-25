@@ -113,7 +113,7 @@
 
     async fn shipped_instruction_scripts_preserve_order_and_rendered_prompt_body() {
         use crate::vfs::VfsOps;
-        for dir in ["astra", "banto", "toolie", "musician", "council", "supervisor", "actor", "companion"] {
+        for dir in ["astra", "banto", "toolie", "musician", "council", "supervisor", "actor", "coder", "companion"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let prefix = format!("/config/rc/{dir}/create/");
@@ -2709,7 +2709,7 @@ esac
         let caller = console_caller(&d);
         let r = d
             .dispatch(
-                &argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "c1"]),
+                &argv(&["context", "create", rc_performer(&d, "coder").as_str(), "--name", "c1"]),
                 &caller,
             )
             .await;
@@ -2766,8 +2766,8 @@ esac
         );
     }
 
-    /// The per-type policy matrix, create side: coder/director/mcp/default
-    /// ("time-aware" types) each get exactly one seeded datetime note.
+    /// The per-type policy matrix, create side: worker and coordination
+    /// directories ("time-aware" types) each get exactly one seeded datetime note.
     ///
     /// Creating each type re-enters kaish for rc, which nests many levels
     /// deep (see `context_create_as_records_performer_and_loads_director_
@@ -2788,7 +2788,7 @@ esac
     }
 
     async fn create_seeds_datetime_notification_for_time_aware_types_body() {
-        for dir in ["actor", "banto", "mcp"] {
+        for dir in ["actor", "coder", "banto", "mcp"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
@@ -3979,7 +3979,7 @@ esac
         let caller = console_caller(&d);
         let r = d
             .dispatch(
-                &argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "parent"]),
+                &argv(&["context", "create", rc_performer(&d, "coder").as_str(), "--name", "parent"]),
                 &caller,
             )
             .await;
@@ -5204,7 +5204,7 @@ esac
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
-            let args: Vec<String> = ["context", "create", rc_performer(&d, "actor").as_str(), "--name", "loadout"].map(String::from).to_vec();
+            let args: Vec<String> = ["context", "create", rc_performer(&d, "coder").as_str(), "--name", "loadout"].map(String::from).to_vec();
             let r = d.dispatch(&args, &caller).await;
             assert!(r.is_ok(), "create failed: {}", r.message());
             let ctx = lookup_context_id(&d, "loadout");
@@ -5253,14 +5253,16 @@ esac
     fn coder_create_runs_no_recall_script() {
         let dir = tempfile::tempdir().unwrap();
         crate::seed_scripts::ensure_rc_seed_files(dir.path()).unwrap();
-        let create = dir.path().join("actor/create");
-        let scripts: Vec<String> = std::fs::read_dir(&create).unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(!scripts.iter().any(|name| name.contains("recall")), "{scripts:?}");
-        for name in &scripts {
-            let body = std::fs::read_to_string(create.join(name)).unwrap_or_default();
-            assert!(!body.contains("memory recall"), "{name} still writes a recall block");
+        for sub in ["actor/create", "coder/create"] {
+            let create = dir.path().join(sub);
+            let scripts: Vec<String> = std::fs::read_dir(&create).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(!scripts.iter().any(|name| name.contains("recall")), "{sub}: {scripts:?}");
+            for name in &scripts {
+                let body = std::fs::read_to_string(create.join(name)).unwrap_or_default();
+                assert!(!body.contains("memory recall"), "{sub}/{name} still writes a recall block");
+            }
         }
     }
 
@@ -5287,7 +5289,7 @@ esac
             .await;
         d.kernel().mount("/work", crate::vfs::backends::MemoryBackend::new()).await;
         let caller = console_caller(&d);
-        let mut args = vec!["context".to_string(), "create".into(), rc_performer(&d, "actor"), "--name".into(), "orient".into()];
+        let mut args = vec!["context".to_string(), "create".into(), rc_performer(&d, "coder"), "--name".into(), "orient".into()];
         if let Some(cwd) = cwd {
             args.push("--cwd".into());
             args.push(cwd.display().to_string());
@@ -5831,6 +5833,42 @@ esac
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("actor"));
     }
 
+    #[test]
+    fn coder_create_loads_stance_and_env() {
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("coder"));
+    }
+
+    /// A coder create sets the shared build cache and worktree root, an
+    /// explicit caller env wins, and the arrival card omits admin counts.
+    #[test]
+    fn coder_create_sets_coding_env_respects_override_and_omits_worker_counts() {
+        crate::on_rc_thread(coder_create_sets_coding_env_respects_override_and_omits_worker_counts_body);
+    }
+
+    async fn coder_create_sets_coding_env_respects_override_and_omits_worker_counts_body() {
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        let caller = console_caller(&d);
+        let (cards, errors, ctx) = arrival_card_for(&d, &caller, "coder", "c-default", &[]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let env = context_env(&d, ctx);
+        let worktree = env.get("KJ_WORKTREE_ROOT").unwrap_or_else(|| panic!("no KJ_WORKTREE_ROOT: {env:?}"));
+        assert!(worktree.ends_with("/src/wt"), "worktree root is under HOME: {worktree}");
+        let target = env.get("CARGO_TARGET_DIR").unwrap_or_else(|| panic!("no CARGO_TARGET_DIR: {env:?}"));
+        assert!(target.ends_with("/.cache/kaijutsu/cargo-target"), "shared build cache: {target}");
+        let text = &cards[0].content;
+        assert!(!text.contains("pending_asks:"), "a coder gets no kernel ask/worker line:\n{text}");
+        assert!(!text.contains("routes:"), "a coder ships no routes:\n{text}");
+
+        let (_, errors, ctx) = arrival_card_for(&d, &caller, "coder", "c-override", &[
+            "--env", "KJ_WORKTREE_ROOT=/custom/wt", "--env", "CARGO_TARGET_DIR=/custom/target",
+        ]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let env = context_env(&d, ctx);
+        assert_eq!(env.get("KJ_WORKTREE_ROOT").map(String::as_str), Some("/custom/wt"));
+        assert_eq!(env.get("CARGO_TARGET_DIR").map(String::as_str), Some("/custom/target"));
+    }
+
     // ── Arrival card (lib/create/S18-arrival.kai) ─────────────────────────
 
     /// First words of the arrival card.
@@ -6009,16 +6047,17 @@ esac
         });
     }
 
-    /// The shipped set: the supervisor, actor, and banto directories link the
-    /// shared card, and only the supervisor ships a route.
+    /// The shipped set: the supervisor, actor, coder, and banto directories
+    /// link the shared card, and only the supervisor ships a route.
     #[test]
     fn the_arrival_card_ships_to_supervisor_actor_and_banto() {
-        for dir in ["supervisor", "actor", "banto"] {
+        for dir in ["supervisor", "actor", "coder", "banto"] {
             let link = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S18-arrival.kai")).expect(dir);
             assert_eq!(link.trim(), "/config/rc/lib/create/S18-arrival.kai");
         }
         assert_eq!(crate::seed_scripts::seed_body("/config/rc/supervisor/create/S18-arrival.md").unwrap().trim(), "Work monitoring: banto");
         assert!(crate::seed_scripts::seed_body("/config/rc/actor/create/S18-arrival.md").is_none());
+        assert!(crate::seed_scripts::seed_body("/config/rc/coder/create/S18-arrival.md").is_none());
         assert!(crate::seed_scripts::seed_body("/config/rc/banto/create/S18-arrival.md").is_none());
     }
 

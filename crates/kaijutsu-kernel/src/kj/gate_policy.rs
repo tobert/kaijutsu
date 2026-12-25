@@ -3645,6 +3645,40 @@ uncovered = "allow"
         }
     }
 
+    /// The shipped `[rc.coder]` allows read-only git inspection without an
+    /// ask; a commit still reaches the commit guard and gate, and a push asks
+    /// through `[global]`.
+    #[test]
+    fn the_shipped_coder_inspects_git_but_does_not_commit_or_push() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let coder = dir("coder");
+        for (source, key) in [
+            ("git status", "git status"),
+            ("git diff HEAD", "git diff"),
+            ("git log", "git log"),
+            ("git rev-parse HEAD", "git rev-parse"),
+            ("git show HEAD", "git show"),
+            ("git branch", "git branch"),
+            ("kj drift push .reply-to 'done'", "kj drift push"),
+        ] {
+            let v = first_verdict_for(source, &cfg, Some(&coder));
+            assert_eq!(
+                allow_keys(&v),
+                vec![(Layer::Config(Section::Rc("coder".into())), key.to_string())],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            first_verdict_for("git commit -m 'a change'", &cfg, Some(&coder)),
+            PolicyVerdict::Uncovered,
+            "a commit is left to the commit guard and gate"
+        );
+        assert!(
+            matches!(first_verdict_for("git push origin main", &cfg, Some(&coder)), PolicyVerdict::Ask(_)),
+            "a push keeps its global ask"
+        );
+    }
+
     /// The shipped default's `kj` allow keys, seat by seat: board writes and
     /// `kj ping` are global; rotate, board archive, and board set belong to
     /// the seats that moderate; context archive belongs to the mcp seat, which

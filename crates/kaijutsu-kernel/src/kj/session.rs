@@ -990,13 +990,13 @@ mod tests {
         seat.inv.principal_id = kaijutsu_types::PrincipalId::new();
         crate::kj::test_helpers::give_character(&d, &seat);
         let refused = attach(&d, &seat, &["--character", "some-banto"]).await;
-        assert!(!refused.is_ok() && refused.message().contains("only actors"), "{}", refused.message());
+        assert!(!refused.is_ok() && refused.message().contains("spawnable"), "{}", refused.message());
         assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty());
         let _ = &mut sheet;
 
         d.kernel_db().lock().upsert_context_binding(console, &supervisor).unwrap();
         let root = attach(&d, &amy, &["--character", "some-banto"]).await;
-        assert!(!root.message().contains("only actors"), "a live root is not narrowed: {}", root.message());
+        assert!(!root.message().contains("spawnable"), "a live root is not narrowed: {}", root.message());
     }
 
     /// A non-root caller performs the new context itself.
@@ -1901,17 +1901,17 @@ mod tests {
     }
 
     /// The enrollment is what lets an agent make its own seat although its
-    /// character runs an rc directory other than `kohai`, which an operator-less
-    /// seat otherwise may not create; without it that rule refuses, and so
-    /// after a revocation.
+    /// character runs an rc directory other than `actor`/`coder`/spawnable,
+    /// which an operator-less seat otherwise may not create; without it that
+    /// rule refuses, and so after a revocation.
     #[tokio::test]
     async fn the_enrollment_is_what_lets_a_non_actor_agent_attach() {
         let e = enrolled_running("banto").await;
         let argv_attach = ["session", "attach", "--agent", "a", "--session", "s-banto"];
         let past = e.d.dispatch(&argv(&argv_attach), &e.agent).await;
-        assert!(!past.message().contains("only actors") && !past.message().contains("denied"), "{}", past.message());
+        assert!(!past.message().contains("spawnable") && !past.message().contains("denied"), "{}", past.message());
         let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "second"]), &e.agent).await;
-        assert!(!create.message().contains("only actors") && !create.message().contains("denied"), "{}", create.message());
+        assert!(!create.message().contains("spawnable") && !create.message().contains("denied"), "{}", create.message());
         e.enrolled.store(false, std::sync::atomic::Ordering::SeqCst);
         let attach = e.d.dispatch(&argv(&["session", "attach", "--agent", "a", "--session", "s-banto-2"]), &e.agent).await;
         // Without the enrollment the agent holds nothing of the console's, so the verb gate refuses first.

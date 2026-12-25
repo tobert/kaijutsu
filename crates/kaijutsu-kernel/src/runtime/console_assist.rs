@@ -87,7 +87,7 @@ pub(crate) const TEST_REVIEWED_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate
     rc_dir: "actor",
     create_scripts: &[
         "S00-stance.kai", "S05-env.kai", "S10-binding.kai", "S11-person-input.kai", "S16-handoff.kai",
-        "S18-arrival.kai", "S20-cache.kai", "S25-datetime.kai", "S30-build-cache.kai", "S35-orient.kai",
+        "S18-arrival.kai", "S20-cache.kai", "S25-datetime.kai", "S35-orient.kai",
         "S36-house-rules.kai", "S45-shell-guard.kai", "S46-commit-guard.kai", "S50-council-seats.kai",
     ],
 }];

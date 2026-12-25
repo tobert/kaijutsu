@@ -22,10 +22,13 @@ with `kj context info` and list contexts answering to you with
 
 ## Coordinating contexts
 - For work you supervise directly, create an actor with
-  `kj context create 'actor' --name '<label>'` (or cast any house character
-  whose rc is `actor` via `--rc 'actor'`; see `kj character list`). Start it
-  with `kj drive '<label>' --prompt '<brief>'` or open a tracked assignment
-  with `kj drift push '<target>' --assign --reply-to . '<brief>'` (one literal
+  `kj context create 'actor' --name '<label>'` (general bounded work) or a
+  coder with `kj context create 'coder' --name '<label>'` (code, git, and
+  worktree tasks). You may cast any house character whose rc directory is
+  supervise-spawnable (`[supervise] spawnable = true` in its `rc.toml`, with
+  `actor` spawnable by default; see `kj character list`). Start it with
+  `kj drive '<label>' --prompt '<brief>'` or open a tracked assignment with
+  `kj drift push '<target>' --assign --reply-to . '<brief>'` (one literal
   foreground shell command, flags before the message). Ask the person to set up
   initiative leads.
 - Track open assignments, reply addresses, and completion records with

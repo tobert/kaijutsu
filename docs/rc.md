@@ -72,8 +72,17 @@ Houses compose and customize shipped archetypes in three ways:
 - `person/`: root characters (persons). Grants operator and house capabilities
   without `drive`; runs no model turns.
 - `supervisor/`, `actor/`: the core characters — `supervisor` coordinates and keeps
-  state, `actor` executes bounded work. Both split loop stance
-  (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`).
+  state, `actor` is the pure general-assistant archetype for bounded work from
+  investigation through verification. Both split loop stance (`S00-stance.md`)
+  from Kaijutsu mechanics (`S05-env.md`). `actor/` stays general-purpose: its
+  stance and environment carry no coding, cargo, or worktree specifics.
+- `coder/`: `actor`'s coding specialization. It owns its coding stance and
+  environment, links `actor`'s binding and `done` hook plus the shared `lib/`
+  lifecycle scripts, and adds `S30-build-cache.kai` (one shared
+  `CARGO_TARGET_DIR`) and `S31-worktree.kai`, which sets `KJ_WORKTREE_ROOT` to
+  `$HOME/src/wt` at create unless the caller already set one. Override the root
+  with `--env 'KJ_WORKTREE_ROOT=<dir>'` at create or by editing the installed
+  `S31-worktree.kai`. Its `rc.toml` declares `[supervise] spawnable = true`.
 - `astra/` shares the supervisor environment, loadout, and lifecycle scripts
   under its own stance. To personalize it, edit the installed
   `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
@@ -92,9 +101,10 @@ Houses compose and customize shipped archetypes in three ways:
   Use the human console for these operations. Existing contexts keep their
   bindings until rebuilt. Inspect local gate overrides separately.
   `guardian` holds the review stance for gate guardians.
-  (`coder/` is retired and moved aside on `rc reseed --force`, which refuses
-  while any character's rc dir still names a retired directory; repoint it with
-  `kj character set <name> --rc <dir>` or keep the directory with a `.keep` file.)
+  (Retired rc directories are named by a plain `rc reseed` and moved aside on
+  `rc reseed --force`, which refuses while any character's rc dir still names
+  a retired directory; repoint it with `kj character set <name> --rc <dir>` or
+  keep the directory with a `.keep` file.)
 - `judge/`: council judge shadow character (runs no chat turns and binds no
   tool loadout).
 - `mcp/`: characters for external MCP bridge sessions (`kaijutsu-lead`).
@@ -154,6 +164,22 @@ key, and creates nothing. `claude/` and `gemini/` ship this declaration.
 Non-force reseed installs a missing `rc.toml` and preserves a local override.
 The declaration affects new session contexts, not native `kj context create`
 or contexts that already exist.
+
+An rc directory may also declare whether an operator-less supervisor seat may
+create characters running it:
+
+```toml
+[supervise]
+spawnable = true
+```
+
+`kj context create` reads this when the caller lacks `operator`. A directory
+with no `rc.toml`, or none with `[supervise]`, is spawnable only when its name
+is `actor` (backward compatibility). `spawnable = false` refuses; an unknown
+table or key, a missing `spawnable`, a non-boolean value, or any read or parse
+error refuses the create (fail closed), naming the file and key. `actor/` and
+`coder/` ship `spawnable = true`; `supervisor/`, `astra/`, `banto/`, `person/`,
+`mcp/`, and other non-worker seats stay non-spawnable.
 
 `kj binding profile 'session'|'native'` exits 1 when the profile does not fit
 the stored placement, so a create script grants a profile only after the

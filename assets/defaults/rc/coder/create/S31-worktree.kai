@@ -1,0 +1,24 @@
+# Point new coding work at one worktree root instead of a checkout beside
+# each repository. The coder environment and stance tell the worker to
+# isolate changes in a git worktree under KJ_WORKTREE_ROOT.
+#
+# Override per context at create time with
+# `kj context create ... --env 'KJ_WORKTREE_ROOT=<dir>'`, or edit the default
+# below on the installed tree.
+#
+# Only set when the caller has not already chosen one — an operator pointing a
+# context at a specific root outranks this default.
+set -e
+existing="$(kj context info --json | jq -r '.env.KJ_WORKTREE_ROOT | tostring')"
+case "$existing" in
+  null|"")
+    # Quote the WHOLE word: kaish does no token pasting, so an unquoted
+    # `KEY=$VAR/tail` splits into three arguments and `kj context set` sees
+    # the tail as a stray positional.
+    kj context set . --env "KJ_WORKTREE_ROOT=$HOME/src/wt"
+    echo "worktree root: $HOME/src/wt"
+    ;;
+  *)
+    echo "worktree root: left at caller's KJ_WORKTREE_ROOT=$existing"
+    ;;
+esac

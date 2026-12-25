@@ -261,7 +261,6 @@ fn set_ephemeral_host_exec(rc_root: &Path, enabled: bool) {
             "/config/rc/person/create/S10-binding.kai"
                 | "/config/rc/banto/create/S10-binding.kai"
                 | "/config/rc/supervisor/create/S10-binding.kai"
-                | "/config/rc/coder/create/S10-binding.kai"
                 | "/config/rc/actor/create/S10-binding.kai"
                 | "/config/rc/lib/create/S10-binding.kai"
         ) {

@@ -79,40 +79,44 @@ else
 cwd: none (no working directory; shell starts where the kernel runs)"
 fi
 
-# Only contexts with coordination/admin roles (not actor) need ask & worker counts.
-if test "${KJ_RC_DIR:-}" != "actor"; then
-  asks="unknown"
-  set +e
-  raw_asks="$(kj ledger list --json)"
-  rc=$?
-  set -e
-  if test "$rc" -eq 0; then
-    asks="$(jq -n -r --arg a "$raw_asks" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
-  fi
-  case "$asks" in
-    0) asks_text="no asks" ;;
-    1) asks_text="1 ask" ;;
-    unknown|"") asks_text="asks unknown (run `kj ledger list`)" ;;
-    *) asks_text="$asks asks" ;;
-  esac
+# Only contexts with coordination/admin roles need ask and worker counts;
+# worker roles (actor, coder) omit them.
+case "${KJ_RC_DIR:-}" in
+  actor|coder) ;;
+  *)
+    asks="unknown"
+    set +e
+    raw_asks="$(kj ledger list --json)"
+    rc=$?
+    set -e
+    if test "$rc" -eq 0; then
+      asks="$(jq -n -r --arg a "$raw_asks" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
+    fi
+    case "$asks" in
+      0) asks_text="no asks" ;;
+      1) asks_text="1 ask" ;;
+      unknown|"") asks_text="asks unknown (run `kj ledger list`)" ;;
+      *) asks_text="$asks asks" ;;
+    esac
 
-  workers="unknown"
-  set +e
-  raw_workers="$(kj context list --supervisor . --json)"
-  rc=$?
-  set -e
-  if test "$rc" -eq 0; then
-    workers="$(jq -n -r --arg a "$raw_workers" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
-  fi
-  case "$workers" in
-    0) workers_text="no workers" ;;
-    1) workers_text="1 worker" ;;
-    unknown|"") workers_text="workers unknown (run `kj context list --supervisor .`)" ;;
-    *) workers_text="$workers workers" ;;
-  esac
-  out="$out
+    workers="unknown"
+    set +e
+    raw_workers="$(kj context list --supervisor . --json)"
+    rc=$?
+    set -e
+    if test "$rc" -eq 0; then
+      workers="$(jq -n -r --arg a "$raw_workers" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
+    fi
+    case "$workers" in
+      0) workers_text="no workers" ;;
+      1) workers_text="1 worker" ;;
+      unknown|"") workers_text="workers unknown (run `kj context list --supervisor .`)" ;;
+      *) workers_text="$workers workers" ;;
+    esac
+    out="$out
 pending_asks: $asks_text; workers: $workers_text"
-fi
+    ;;
+esac
 
 # Named routes, from the optional companion file.
 routes=""

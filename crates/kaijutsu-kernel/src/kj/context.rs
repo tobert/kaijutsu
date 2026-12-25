@@ -75,8 +75,9 @@ enum ContextCommand {
     /// Create a context performed by a character: `kj context create actor`.
     /// Uses `--name` or `<name>` (`-2`, `-3`, ... if taken), runs the
     /// character's rc directory, and copies its `model`. Requires a live character
-    /// caller and operator; a supervisor without operator creates only actors (a
-    /// character whose rc directory is `actor`).
+    /// caller and operator; without operator, a caller creates only spawnable
+    /// workers (an rc directory whose `rc.toml` declares `[supervise]
+    /// spawnable = true`, with `actor` spawnable by default).
     #[command(alias = "new")]
     Create {
         /// The live character that performs the new context. Its supervisor's
@@ -1341,8 +1342,10 @@ impl KjDispatcher {
             }
             (sheet.principal_id, label, rc_dir)
         };
-        // Without operator, supervisors create only actor. Live root
-        // characters and the rc lifecycle retain full scope.
+        // Without operator, supervisors create only spawnable workers (actor,
+        // coder, or any rc directory whose rc.toml declares [supervise]
+        // spawnable = true). Live root characters and the rc lifecycle retain
+        // full scope.
         // An enrolled agent key that lacks it makes only its own seat, whatever
         // character it runs; the shape is checked once the parent and supervisor are known.
         let mut own_seat_only = None;
@@ -1351,11 +1354,18 @@ impl KjDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     own_seat_only = self.enrolled_bootstrap(caller);
-                    if own_seat_only.is_none() && rc_dir != "actor" {
-                        return KjResult::Err(format!(
-                            "kj context create: a seat without `operator` creates only actors (a character whose rc \
-                             directory is `actor`); '{character}' runs `{rc_dir}`"
-                        ));
+                    if own_seat_only.is_none() {
+                        let spawnable = match crate::rc::rc_toml::supervise_spawnable(self, &rc_dir).await {
+                            Ok(spawnable) => spawnable,
+                            Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+                        };
+                        if !spawnable {
+                            return KjResult::Err(format!(
+                                "kj context create: a seat without `operator` creates only spawnable workers \
+                                 (an rc directory whose rc.toml declares `[supervise] spawnable = true`, or \
+                                 `actor` by default); '{character}' runs `{rc_dir}`, which is not spawnable"
+                            ));
+                        }
                     }
                 }
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
@@ -5613,31 +5623,81 @@ pub(crate) mod tests {
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
-    /// A supervisor without `operator` creates only actor.
-    #[tokio::test]
-    async fn a_supervisor_without_operator_creates_only_actor() {
+    /// A supervisor without `operator` creates only spawnable workers: actor,
+    /// coder, and any rc directory whose `rc.toml` declares
+    /// `[supervise] spawnable = true`.
+    #[test]
+    fn a_supervisor_without_operator_creates_only_spawnable_workers() {
+        crate::on_rc_thread(a_supervisor_without_operator_creates_only_spawnable_workers_body);
+    }
+
+    async fn a_supervisor_without_operator_creates_only_spawnable_workers_body() {
         let f = placement_fixture().await;
+        for (dir, rc_toml) in [
+            ("researcher", "[supervise]\nspawnable = true\n"),
+            ("unspawnable", "[supervise]\nspawnable = false\n"),
+            ("bad-decl", "[supervise]\nspawnable = \"yes\"\n"),
+        ] {
+            crate::kj::test_helpers::install_rc_script_file(
+                &f.d,
+                &format!("/config/rc/{dir}/rc.toml"),
+                rc_toml,
+            ).await;
+            crate::kj::test_helpers::install_rc_script_file(
+                &f.d,
+                &format!("/config/rc/{dir}/create/S00-noop.kai"),
+                "true\n",
+            ).await;
+        }
         {
             let mut db = f.d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: s("a-banto"), created_at: 1, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
-            }).unwrap();
+            for (name, dir) in [
+                ("a-banto", "banto"),
+                ("a-coder", "coder"),
+                ("a-researcher", "researcher"),
+                ("a-unspawnable", "unspawnable"),
+                ("a-bad-decl", "bad-decl"),
+            ] {
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
+                    principal_id: PrincipalId::new(), name: s(name), created_at: 1, retired_at: None,
+                    handoff_ctx: None, root_ctx: None, root: false,
+                }).unwrap();
+            }
             let mut binding = crate::mcp::ContextToolBinding::new();
             binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
         let supervisor = placement_caller(f.lane, f.coder);
+
         let refused = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &supervisor).await;
-        assert!(!refused.is_ok(), "a senpai must not create a banto: {refused:?}");
-        assert!(refused.message().contains("actor"), "{}", refused.message());
+        assert!(!refused.is_ok(), "a senpai must not create a non-spawnable banto: {refused:?}");
+        assert!(refused.message().contains("not spawnable"), "{}", refused.message());
         assert!(f.d.kernel_db().lock().find_context_by_label("boss").unwrap().is_none());
+
+        let disabled = f.d.dispatch(&[s("context"), s("create"), s("a-unspawnable"), s("--name"), s("off")], &supervisor).await;
+        assert!(!disabled.is_ok() && disabled.message().contains("not spawnable"), "{}", disabled.message());
+
+        let malformed = f.d.dispatch(&[s("context"), s("create"), s("a-bad-decl"), s("--name"), s("bad")], &supervisor).await;
+        assert!(!malformed.is_ok(), "{malformed:?}");
+        assert!(
+            malformed.message().contains("/config/rc/bad-decl/rc.toml")
+                && malformed.message().contains("supervise.spawnable"),
+            "a malformed declaration fails closed naming file and key: {}",
+            malformed.message()
+        );
 
         let remote = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--execution"), s("key"), s("--workspace"), s("repo")], &supervisor).await;
         assert!(!remote.is_ok() && remote.message().contains("operator"), "{}", remote.message());
 
-        let made = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--name"), s("lane2")], &supervisor).await;
-        assert!(made.is_ok(), "a senpai creates a kohai: {}", made.message());
+        for (character, label) in [
+            ("placement-coder", "lane2"),
+            ("a-coder", "coder-lane"),
+            ("a-researcher", "research-lane"),
+        ] {
+            let made = f.d.dispatch(&[s("context"), s("create"), s(character), s("--name"), s(label)], &supervisor).await;
+            assert!(made.is_ok(), "a senpai creates spawnable {character}: {}", made.message());
+            assert!(f.d.kernel_db().lock().find_context_by_label(label).unwrap().is_some());
+        }
     }
 
     /// The rule yields the create path's own errors first: an unknown
@@ -5678,7 +5738,7 @@ pub(crate) mod tests {
         }
         let amy = placement_caller(f.lane, f.amy);
         let result = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &amy).await;
-        assert!(!result.message().contains("only actors"), "{}", result.message());
+        assert!(!result.message().contains("not spawnable"), "{}", result.message());
     }
 
     /// root privilege follows the human for rotate as for archive: a live
@@ -7432,7 +7492,7 @@ pub(crate) mod tests {
         let db = d.kernel_db().lock();
         let shell = db.get_context_shell(id).unwrap().unwrap();
         assert_eq!(shell.cwd, Some("/scratch/work".into()));
-        // The coder create lifecycle adds CARGO_TARGET_DIR beside it.
+        // The actor rc adds no coding env beside it.
         let env = db.get_context_env(id).unwrap();
         let rust_log: Vec<_> = env.iter().filter(|row| row.key == "RUST_LOG").collect();
         assert_eq!(rust_log.len(), 1, "{env:?}");

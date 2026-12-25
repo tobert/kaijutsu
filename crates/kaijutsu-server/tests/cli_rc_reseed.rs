@@ -226,20 +226,20 @@ fn reseed_says_what_force_does_to_a_retired_symlink() {
     assert!(target.is_dir(), "the target stays where it is");
 }
 
-/// A kernel.db under the fixture's data home holding one character on `coder`
-/// (retired or not), and a `coder/` directory in the default rc tree.
-fn coder_fixture(xdg: &Xdg, retired: bool) {
+/// A kernel.db under the fixture's data home holding one character on `sol`
+/// (retired or not), and a `sol/` directory in the default rc tree.
+fn retired_dir_fixture(xdg: &Xdg, retired: bool) {
     use kaijutsu_kernel::kernel_db::{CharacterRow, KernelDb};
     use kaijutsu_types::PrincipalId;
     let data = xdg.path().join("xdg-data/kaijutsu/kernel");
     std::fs::create_dir_all(&data).unwrap();
     let db = KernelDb::open(data.join("kernel.db")).unwrap();
     db.insert_character(&CharacterRow {
-        rc_dir: Some("coder".into()),
+        rc_dir: Some("sol".into()),
         console_ctx: None,
         mcp_hub_ctx: None,
         principal_id: PrincipalId::new(),
-        name: "kohai-on-coder".into(),
+        name: "kohai-on-sol".into(),
         created_at: 0,
         retired_at: retired.then_some(1),
         handoff_ctx: None,
@@ -248,9 +248,9 @@ fn coder_fixture(xdg: &Xdg, retired: bool) {
     })
     .unwrap();
     drop(db);
-    let coder = xdg.default_rc_dir().join("coder");
-    std::fs::create_dir_all(&coder).unwrap();
-    std::fs::write(coder.join("mine.kai"), "x").unwrap();
+    let sol = xdg.default_rc_dir().join("sol");
+    std::fs::create_dir_all(&sol).unwrap();
+    std::fs::write(sol.join("mine.kai"), "x").unwrap();
 }
 
 /// `--force` without `--dir` refuses while a live character runs a retired
@@ -258,24 +258,24 @@ fn coder_fixture(xdg: &Xdg, retired: bool) {
 #[test]
 fn force_refuses_a_retired_directory_a_character_runs() {
     let xdg = Xdg::new();
-    coder_fixture(&xdg, false);
+    retired_dir_fixture(&xdg, false);
     let out = xdg.run(&["rc", "reseed", "--force"]);
     assert!(!out.status.success(), "must refuse: {}", stdout(&out));
-    assert!(stderr(&out).contains("kohai-on-coder") && stderr(&out).contains("coder/"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("kohai-on-sol") && stderr(&out).contains("sol/"), "{}", stderr(&out));
     let rc = xdg.default_rc_dir();
-    assert!(rc.join("coder/mine.kai").is_file(), "coder/ stays where it is");
+    assert!(rc.join("sol/mine.kai").is_file(), "sol/ stays where it is");
     let entries: Vec<_> = std::fs::read_dir(&rc).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(entries.len(), 1, "nothing was seeded or moved: {entries:?}");
 }
 
-/// A retired character names nothing: the reseed moves `coder/` aside.
+/// A retired character names nothing: the reseed moves `sol/` aside.
 #[test]
 fn force_proceeds_when_only_a_retired_character_runs_the_directory() {
     let xdg = Xdg::new();
-    coder_fixture(&xdg, true);
+    retired_dir_fixture(&xdg, true);
     let out = xdg.run(&["rc", "reseed", "--force"]);
     assert!(out.status.success(), "reseed failed: {}", stderr(&out));
-    assert!(!xdg.default_rc_dir().join("coder").exists(), "coder/ moved aside");
+    assert!(!xdg.default_rc_dir().join("sol").exists(), "sol/ moved aside");
 }
 
 /// `rc reseed --diff` with no `--dir` resolves the default rc tree and, with

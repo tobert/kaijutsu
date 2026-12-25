@@ -151,9 +151,11 @@ blocks:
   context's existing block log. A context that holds `drive` without `operator` (an actor)
   may drive only itself and its supervisor (`.supervisor`); with `supervise` it also
   reaches its direct actors, and `operator` reaches any context. `kj interrupt`
-  has the same reach. A supervisor without `operator` creates only actors (`kj
-  context create actor --name <lane>`): any create path refuses a character whose
-  rc directory is not `actor`, unless a live root character acts. `--if-idle` starts the turn only when the target has none running,
+  has the same reach. A supervisor without `operator` creates only spawnable
+  workers (`kj context create actor --name <lane>`, or `coder`, or any rc
+  directory whose `rc.toml` declares `[supervise] spawnable = true`; `actor` is
+  spawnable by default): any create path refuses a character whose rc directory
+  is not spawnable, unless a live root character acts. `--if-idle` starts the turn only when the target has none running,
   and a busy target is left alone with nothing written. `kj ping '<ctx>'` is an
   opaque worker-level wake signal with no sender-authored message: the kernel
   writes a trusted notice naming the sender and any recent shared board

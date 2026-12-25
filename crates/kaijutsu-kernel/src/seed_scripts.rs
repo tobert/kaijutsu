@@ -239,11 +239,11 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
 
 /// Directories, relative to the rc root, that earlier seeds installed and the
 /// embedded set no longer carries: `person/` took `root/` and `shell/`,
-/// `banto/` took `director/` and `console/`, `actor/` took `kohai/`, `coder/`,
-/// and `default/`, and `supervisor/` took `senpai/`. [`reseed_rc_files`] names
+/// `banto/` took `director/` and `console/`, `actor/` took `kohai/` and
+/// `default/`, and `supervisor/` took `senpai/`. [`reseed_rc_files`] names
 /// each one still present, with a trailing `/`, and moves it aside under
 /// `force`. Sorted.
-pub const RETIRED_RC_DIRS: &[&str] = &["coder", "console", "default", "director", "kohai", "root", "senpai", "shell", "sol"];
+pub const RETIRED_RC_DIRS: &[&str] = &["console", "default", "director", "kohai", "root", "senpai", "shell", "sol"];
 
 /// Write the embedded seed tree into `root` (the host directory mounted at
 /// `/config/rc`).
@@ -1092,16 +1092,71 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["astra", "supervisor", "actor", "banto", "judge", "toolie"] {
+        for name in ["astra", "supervisor", "actor", "coder", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
-        assert!(!shipped.contains(&"coder"), "coder is retired: {shipped:?}");
+        assert!(!shipped.contains(&"sol"), "sol is retired: {shipped:?}");
         for name in NON_CHARACTER_RC_DIRS {
             assert!(RC_SEED_DIR.get_dir(name).is_some(), "{name}/ is a seed directory");
             assert!(!shipped.contains(name), "{name} is no character: {shipped:?}");
         }
         for name in &shipped {
             assert!(RC_SEED_DIR.get_dir(format!("{name}/create")).is_some(), "{name}/ has a create bundle");
+        }
+    }
+
+    /// `coder/` ships as actor's coding specialization; `actor/` stays pure
+    /// and both declare themselves supervise-spawnable.
+    #[test]
+    fn coder_ships_as_actors_coding_specialization() {
+        let shipped = shipped_characters();
+        assert!(shipped.contains(&"coder"), "coder ships: {shipped:?}");
+        for dir in ["actor", "coder"] {
+            let path = format!("/config/rc/{dir}/rc.toml");
+            let body = seed_body(&path).unwrap_or_else(|| panic!("missing {path}"));
+            assert!(body.contains("[supervise]") && body.contains("spawnable = true"), "{path}: {body}");
+        }
+        assert!(seed_body("/config/rc/actor/create/S30-build-cache.kai").is_none(),
+            "actor ships no coding build-cache script");
+        for path in [
+            "/config/rc/actor/create/S45-shell-guard.kai",
+            "/config/rc/actor/create/S46-commit-guard.kai",
+            "/config/rc/coder/create/S30-build-cache.kai",
+            "/config/rc/coder/create/S31-worktree.kai",
+            "/config/rc/coder/create/S45-shell-guard.kai",
+            "/config/rc/coder/create/S46-commit-guard.kai",
+        ] {
+            assert!(seed_body(path).is_some(), "missing {path}");
+        }
+        for (path, target) in [
+            ("/config/rc/coder/create/S10-binding.kai", "/config/rc/actor/create/S10-binding.kai"),
+            ("/config/rc/coder/done/S10-notify.kai", "/config/rc/actor/done/S10-notify.kai"),
+            ("/config/rc/coder/create/S30-build-cache.kai", "/config/rc/lib/create/S30-build-cache.kai"),
+            ("/config/rc/coder/create/S18-arrival.kai", "/config/rc/lib/create/S18-arrival.kai"),
+        ] {
+            assert_eq!(seed_body(path).unwrap().trim(), target, "{path}");
+        }
+        let worktree = seed_body("/config/rc/coder/create/S31-worktree.kai").expect("S31-worktree.kai");
+        assert!(
+            worktree.contains("KJ_WORKTREE_ROOT=$HOME/src/wt") && worktree.contains("kj context set . --env"),
+            "S31-worktree.kai sets the default worktree root through context env: {worktree}"
+        );
+        assert_ne!(
+            seed_body("/config/rc/coder/create/S00-stance.md"),
+            seed_body("/config/rc/actor/create/S00-stance.md"),
+            "coder owns its coding stance"
+        );
+        let coder_stance = seed_body("/config/rc/coder/create/S00-stance.md").unwrap();
+        let stance_words = coder_stance.split_whitespace().count();
+        assert!((80..=160).contains(&stance_words), "coder stance is {stance_words} words");
+        for path in [
+            "/config/rc/actor/create/S00-stance.md",
+            "/config/rc/actor/create/S05-env.md",
+        ] {
+            let flat = seed_body(path).unwrap().to_ascii_lowercase();
+            for coding in ["cargo", "worktree", "git commit", "build cache"] {
+                assert!(!flat.contains(coding), "{path} stays general-purpose, found {coding:?}");
+            }
         }
     }
 
@@ -1240,7 +1295,7 @@ mod tests {
     /// contexts created for it have a loadout.
     #[test]
     fn every_shipped_character_directory_binds_a_loadout_except_judge() {
-        for dir in ["astra", "banto", "companion", "actor", "musician", "supervisor", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
+        for dir in ["astra", "banto", "companion", "actor", "coder", "musician", "supervisor", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
             let path = format!("/config/rc/{dir}/create/S10-binding.kai");
             assert!(
                 seed_body(&path).is_some(),
@@ -1624,7 +1679,7 @@ mod tests {
     /// installed.
     #[test]
     fn no_seat_seeds_a_kaish_primer() {
-        for ty in ["coder", "default", "mcp", "director", "banto", "toolie", "musician", "lib"] {
+        for ty in ["sol", "default", "mcp", "director", "banto", "toolie", "musician", "lib"] {
             let rel = format!("{ty}/create/S05-kaish.kai");
             assert!(seed_body(&format!("/config/rc/{rel}")).is_none(), "{rel} is still seeded");
             let retired = RETIRED_RC_SEEDS.contains(&rel.as_str()) || RETIRED_RC_DIRS.contains(&ty);
@@ -1823,7 +1878,7 @@ mod tests {
             "a type that selects",
             "seat",
         ];
-        for dir in ["banto", "supervisor", "actor"] {
+        for dir in ["banto", "supervisor", "actor", "coder"] {
             let script_path = format!("/config/rc/{dir}/create/S00-stance.kai");
             let script = seed_body(&script_path).unwrap_or_else(|| panic!("missing {script_path}"));
             assert!(
@@ -1848,7 +1903,7 @@ mod tests {
     /// that absorbed earlier roles carry their bindings.
     #[test]
     fn the_retired_directories_ship_nothing_and_their_successors_bind() {
-        assert_eq!(RETIRED_RC_DIRS, ["coder", "console", "default", "director", "kohai", "root", "senpai", "shell", "sol"]);
+        assert_eq!(RETIRED_RC_DIRS, ["console", "default", "director", "kohai", "root", "senpai", "shell", "sol"]);
         for (path, _) in seed_files() {
             let rel = rc_relpath(&path).unwrap();
             let dir = rel.split('/').next().unwrap();
@@ -1893,21 +1948,21 @@ mod tests {
     fn retired_dir_a_character_runs_blocks_the_forced_reseed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        std::fs::create_dir(root.join("coder")).unwrap();
+        std::fs::create_dir(root.join("sol")).unwrap();
         let chars = vec![
-            ("kohai".to_string(), Some("coder".to_string())),
+            ("kohai".to_string(), Some("sol".to_string())),
             ("amy".to_string(), Some("person".to_string())),
             ("bare".to_string(), None),
         ];
         let err = check_retired_dirs_unused(root, &chars).unwrap_err();
-        assert!(err.contains("coder/") && err.contains("kohai") && !err.contains("amy"), "{err}");
+        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("amy"), "{err}");
         assert!(err.contains("kj character set '<name>' --rc '<dir>'"), "{err}");
         // Nobody runs it, or it is kept, or it is absent: no complaint.
         check_retired_dirs_unused(root, &chars[1..]).unwrap();
-        std::fs::write(root.join("coder.keep"), "").unwrap();
+        std::fs::write(root.join("sol.keep"), "").unwrap();
         check_retired_dirs_unused(root, &chars).unwrap();
-        std::fs::remove_dir(root.join("coder")).unwrap();
-        std::fs::remove_file(root.join("coder.keep")).unwrap();
+        std::fs::remove_dir(root.join("sol")).unwrap();
+        std::fs::remove_file(root.join("sol.keep")).unwrap();
         check_retired_dirs_unused(root, &chars).unwrap();
     }
 
