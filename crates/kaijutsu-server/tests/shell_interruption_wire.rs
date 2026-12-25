@@ -24,7 +24,10 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
             let amy = shared.kernel_db.lock().get_character_by_name("amy").unwrap().unwrap().principal_id;
             let context = shared.kernel_db.lock().get_character(amy).unwrap().unwrap().root_ctx.unwrap();
             let blocks = &shared.documents;
-            let command = blocks.insert_tool_call(context, None, None, "shell", serde_json::json!({}), None).unwrap();
+            let source = format!("echo unexpected > '{}'", marker.display());
+            // The notice copies output only for an intact call, one whose
+            // recorded input names its command.
+            let command = blocks.insert_tool_call(context, None, None, "shell", serde_json::json!({"command": source}), None).unwrap();
             let output = blocks.insert_tool_result(context, &command, Some(&command), "observed stdout", false, None, None).unwrap();
             for id in [&command, &output] { blocks.set_status(context, id, Status::Running).unwrap(); }
             blocks.set_stderr(context, &output, Some("observed stderr".into())).unwrap();
@@ -38,7 +41,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
             conn.execute("INSERT INTO shell_operations(operation_id,context_id,principal_id,actor_id,command_block_id,output_block_id,source,created_at)
                 VALUES('interrupted',?1,?2,?2,?3,?4,?5,1)", rusqlite::params![
                 context.as_bytes().to_vec(), amy.as_bytes().to_vec(), command.to_key(), output.to_key(),
-                format!("echo unexpected > '{}'", marker.display()),
+                source,
             ]).unwrap();
             conn.execute("INSERT INTO execution_notifications(kind,source_id) VALUES('shell','interrupted')", []).unwrap();
             shared.kernel.shutdown_runtime_worker().await.unwrap();

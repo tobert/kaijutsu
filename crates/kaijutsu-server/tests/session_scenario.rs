@@ -250,7 +250,7 @@ async fn boot() -> Scenario {
     let rc_done = config
         .config_mounts
         .host_dir(kaijutsu_types::paths::RC_ROOT)
-        .join("kohai/done/S10-notify.kai");
+        .join("actor/done/S10-notify.kai");
     let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_local(async move {
         if let Err(e) = SshServer::new(config)
@@ -266,7 +266,7 @@ async fn boot() -> Scenario {
     // lane's turn ends; that wake would consume banto's scripted turns at a
     // racy moment. The lanes here report with their own `kj drift push`.
 
-    std::fs::write(&rc_done, "set -e\necho 'scenario: no done notification'\n").expect("silence the kohai done lifecycle");
+    std::fs::write(&rc_done, "set -e\necho 'scenario: no done notification'\n").expect("silence the actor done lifecycle");
 
     let amy_client = connect_with_key(addr, amy_key, "amy").await;
     let (amy, _) = amy_client.bind_kernel().await.expect("bind_kernel");
@@ -341,8 +341,8 @@ fn kaijutsu_session_scenario() {
         // Setup: characters, slots, banto's seat.
         // ------------------------------------------------------------
         s.kj("kj character create banto --rc banto").await;
-        s.kj("kj character create coder-a --rc kohai").await;
-        s.kj("kj character create coder-b --rc kohai").await;
+        s.kj("kj character create coder-a --rc actor").await;
+        s.kj("kj character create coder-b --rc actor").await;
 
         // A character's model is copied when a context is made: banto runs
         // `mock-banto`, and each coder lane runs its own coder's model.

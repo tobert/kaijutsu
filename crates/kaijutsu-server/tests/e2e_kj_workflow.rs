@@ -663,14 +663,16 @@ fn test_fork_with_prompt_drives_autonomous_turn() {
             }
         }
 
-        // The parent should NOT have been driven — no seed there, and fork
-        // didn't switch us. (A Model block in main would mean cross-talk.)
+        // The seed drives only the child. The child's end-of-turn notice then
+        // wakes the parent, its supervisor, so a parent turn is cross-talk
+        // only when it comes before that drift.
         let main_blocks = get_all_blocks(&kernel, main_ctx).await;
         assert!(
             !main_blocks
                 .iter()
+                .take_while(|b| b.kind != BlockKind::Drift)
                 .any(|b| b.role == Role::Model && b.kind == BlockKind::Text),
-            "parent context should not have taken a turn"
+            "the parent took a turn before its child reported"
         );
     });
 }

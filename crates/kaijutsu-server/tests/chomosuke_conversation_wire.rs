@@ -91,6 +91,15 @@ fn conversation_observer_publishes_and_reads_previous_summary_once_per_change() 
         tokio::time::timeout(Duration::from_secs(15), async {
             while server.kernel.turn_in_flight(observer) { tokio::time::sleep(Duration::from_millis(10)).await; }
         }).await.expect("second done hook finishes");
+        // The tick compares the source with the last published post, so an
+        // unpublished second summary would rightly drive again.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let read = kj.execute_kj_quiet(root, &["board".into(), "read".into(), topic.clone()]).await.unwrap();
+                if read.stdout.contains(&second_id.to_key()) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the second summary is published");
         tick(&server, observer, performer).await;
         assert_eq!(prompts().len(), 2, "unchanged conversation must not drive a third turn");
         server.kernel.shutdown_runtime_worker().await.unwrap();

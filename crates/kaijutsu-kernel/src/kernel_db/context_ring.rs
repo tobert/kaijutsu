@@ -729,7 +729,7 @@ impl KernelDb {
                 };
                 if let Some(sheet) = former {
                     return Err(KernelDbError::Validation(format!(
-                        "context {} has no senpai: it was {name}'s root console while {name} was a person, and \
+                        "context {} has no supervisor: it was {name}'s root console while {name} was a person, and \
                          promote does not make a root console; `kj character set '{name}' --root` makes {name} a \
                          person again, with a new root console",
                         self.context_name(id),

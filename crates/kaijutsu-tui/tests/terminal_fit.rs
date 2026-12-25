@@ -1311,40 +1311,15 @@ fn in_active(rows: &[String], label: &str) -> Option<bool> {
     Some(row < recent)
 }
 
-/// Wait until the picker's cursor (`›`) is on `label`'s row.
+/// Wait until the picker's cursor (`›`) is on `label`'s row. Typing a
+/// filter puts it on the best label match, so a test that filters for a label
+/// sends no movement key.
 fn wait_for_cursor_on(session: &TuiSession, label: &str) {
     let landed = session.wait_until(Duration::from_secs(10), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
         picker_row_for(&rows, label).is_some_and(|i| rows[i].trim_start().starts_with('\u{203a}'))
     });
     assert!(landed, "the picker's cursor never reached {label}: {}", session.dump("cursor"));
-}
-
-/// Put the picker's cursor on `label`'s row. The filter also matches a row's
-/// intent and live tail, so the fork's parent (whose last tool call names the
-/// fork) stays listed and may hold the cursor; step down until it is the
-/// fork's row, then require it.
-fn move_cursor_onto(session: &TuiSession, label: &str) {
-    let cursor_row = |screen: &vt100::Screen| -> Option<usize> {
-        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        rows.iter().position(|l| l.trim_start().starts_with('\u{203a}'))
-    };
-    for _ in 0..8 {
-        let on_label = {
-            let rows = session.screen_text();
-            picker_row_for(&rows, label)
-                .is_some_and(|i| rows[i].trim_start().starts_with('\u{203a}'))
-        };
-        if on_label {
-            break;
-        }
-        let rows = session.screen_text();
-        let before = rows.iter().position(|l| l.trim_start().starts_with('\u{203a}'));
-        session.send("j");
-        let moved = session.wait_until(Duration::from_secs(5), |screen| cursor_row(screen) != before);
-        assert!(moved, "`j` did not move the picker's cursor toward {label}: {}", session.dump("j"));
-    }
-    wait_for_cursor_on(session, label);
 }
 
 /// `p` moves a RECENT row into ACTIVE while open, and `d` moves it back.
@@ -1373,7 +1348,7 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     // Editing the filter snapped the cursor onto the only section with a
     // match, and a refresh round keeps it on the row it follows. Press the
     // verb only once the cursor is seen on the fork's row.
-    move_cursor_onto(&session, "seatme");
+    wait_for_cursor_on(&session, "seatme");
 
     // Whichever section the fork starts in, the verb that moves it out.
     let started_active = in_active(&session.screen_text(), "seatme").expect("the fork is listed");
@@ -1417,7 +1392,7 @@ fn a_picker_placement_verb_authors_no_blocks() {
     });
     assert!(listed, "the fork never reached the open picker: {}", session.dump("picker"));
     session.send("/quietme\r");
-    move_cursor_onto(&session, "quietme");
+    wait_for_cursor_on(&session, "quietme");
 
     let before = support::kernel_block_count(&server);
     let started_active = in_active(&session.screen_text(), "quietme").expect("the fork is listed");
@@ -1898,7 +1873,7 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
             && rows[0].contains("filter: altseat")
     });
     assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    move_cursor_onto(&session, "altseat");
+    wait_for_cursor_on(&session, "altseat");
     session.send("\r");
 
     let switched = session.wait_until(Duration::from_secs(10), |screen| {
