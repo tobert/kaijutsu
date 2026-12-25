@@ -40,12 +40,23 @@ async fn fixture_with_slots(
     mock: Option<MockClient>,
     slot_entries: &[(&str, &str, &str)],
 ) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
-    let kernel = Arc::new(Kernel::new_ephemeral("turn-lifetime").await.with_timeouts(
+    fixture_with_timeouts(
+        mock,
+        slot_entries,
         kaijutsu_types::TimeoutPolicy {
             llm_idle_timeout: Duration::from_millis(100),
             ..Default::default()
         },
-    ));
+    )
+    .await
+}
+
+async fn fixture_with_timeouts(
+    mock: Option<MockClient>,
+    slot_entries: &[(&str, &str, &str)],
+    policy: kaijutsu_types::TimeoutPolicy,
+) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
+    let kernel = Arc::new(Kernel::new_ephemeral("turn-lifetime").await.with_timeouts(policy));
     let context = ContextId::new();
     let actor = PrincipalId::new();
     let reviewer = PrincipalId::new();
@@ -1040,6 +1051,323 @@ async fn tool_write_refusal_stops_execution_or_provider_continuation() {
         kernel.shutdown_runtime_worker().await.unwrap();
         assert!(terminal.try_recv().is_none());
     }
+}
+
+/// A stream error shaped exactly as `StateMachine::end_of_stream` builds one
+/// when the transport closes before `response.completed`, `transport_eof`
+/// flag included.
+fn no_response_completed() -> StreamEvent {
+    StreamEvent::Error(
+        crate::llm::StreamError::new(
+            crate::llm::StreamErrorKind::Truncated("no_response_completed".into()),
+            "the stream ended before response.completed",
+        )
+        .with_transport_eof(),
+    )
+}
+
+/// An error the provider itself named as incomplete, with the same reason
+/// text as a transport end: no `transport_eof` flag, so it must not resend.
+fn provider_incomplete_named_no_response_completed() -> StreamEvent {
+    StreamEvent::Error(crate::llm::StreamError::new(
+        crate::llm::StreamErrorKind::Truncated("no_response_completed".into()),
+        "the response is incomplete: no_response_completed",
+    ))
+}
+
+/// The `Notification` blocks a turn left, as text.
+fn failure_notices(blocks: &[kaijutsu_types::BlockSnapshot]) -> impl Iterator<Item = &str> {
+    blocks.iter().filter(|b| b.kind == BlockKind::Notification).map(|b| b.content.as_str())
+}
+
+/// Every `ToolResult` in `messages` answering `call_id`, as
+/// `(tool_use_id, content, is_error)`.
+fn tool_results_for(messages: &[crate::llm::Message], call_id: &str) -> Vec<(String, String, bool)> {
+    messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            crate::llm::MessageContent::Blocks(blocks) => Some(blocks),
+            crate::llm::MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            crate::llm::ContentBlock::ToolResult { tool_use_id, content, is_error }
+                if tool_use_id == call_id =>
+            {
+                Some((tool_use_id.clone(), content.clone(), *is_error))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many `ToolUse` blocks in `messages` name `call_id`.
+fn tool_uses_named(messages: &[crate::llm::Message], call_id: &str) -> usize {
+    messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            crate::llm::MessageContent::Blocks(blocks) => Some(blocks),
+            crate::llm::MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter(|block| matches!(block, crate::llm::ContentBlock::ToolUse { id, .. } if id == call_id))
+        .count()
+}
+
+/// Drive one turn over a bound `count` tool that counts its runs, with
+/// `script` as the provider's answers. Returns the tool's run count, every
+/// provider request's messages, the terminal turn event, and the blocks.
+async fn counting_tool_turn(
+    script: Vec<Vec<StreamEvent>>,
+) -> (usize, Vec<Vec<crate::llm::Message>>, TurnFlow, Vec<kaijutsu_types::BlockSnapshot>) {
+    counting_tool_turn_full(script, None, None).await
+}
+
+/// [`counting_tool_turn`] with the kernel's timeout policy overridden, for
+/// turns whose step deadline must expire during the backoff.
+async fn counting_tool_turn_with(
+    script: Vec<Vec<StreamEvent>>,
+    policy: Option<kaijutsu_types::TimeoutPolicy>,
+) -> (usize, Vec<Vec<crate::llm::Message>>, TurnFlow, Vec<kaijutsu_types::BlockSnapshot>) {
+    counting_tool_turn_full(script, policy, None).await
+}
+
+/// [`counting_tool_turn_with`], optionally holding provider call `hold_call`
+/// (0-based) open until released, for turns whose resend must stall during
+/// provider startup.
+async fn counting_tool_turn_full(
+    script: Vec<Vec<StreamEvent>>,
+    policy: Option<kaijutsu_types::TimeoutPolicy>,
+    hold_call: Option<usize>,
+) -> (usize, Vec<Vec<crate::llm::Message>>, TurnFlow, Vec<kaijutsu_types::BlockSnapshot>) {
+    use super::super::turn_request::TurnRequest;
+    use crate::mcp::{CallContext, ContextToolBinding, InstanceId, InstancePolicy, KernelCallParams,
+        KernelTool, KernelToolResult, McpResult, McpServerLike, ServerNotification};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingTool { id: InstanceId, calls: Arc<AtomicUsize> }
+    #[async_trait::async_trait]
+    impl McpServerLike for CountingTool {
+        fn instance_id(&self) -> &InstanceId { &self.id }
+        async fn list_tools(&self, _: &CallContext) -> McpResult<Vec<KernelTool>> {
+            Ok(vec![KernelTool { instance: self.id.clone(), name: "count".into(), description: None,
+                input_schema: serde_json::json!({"type": "object"}) }])
+        }
+        async fn call_tool(&self, _: KernelCallParams, _: &CallContext, _: tokio_util::sync::CancellationToken) -> McpResult<KernelToolResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(KernelToolResult::text("counted"))
+        }
+        fn notifications(&self) -> tokio::sync::broadcast::Receiver<ServerNotification> {
+            tokio::sync::broadcast::channel(1).1
+        }
+    }
+
+    let (mock, sent) = MockClient::new("").with_scripted_stream(script).recording_sent_messages();
+    let (mock, held) = match hold_call {
+        Some(index) => {
+            let (mock, hold) = mock.holding_call(index);
+            (mock, Some(hold))
+        }
+        None => (mock, None),
+    };
+    let (kernel, context, after, call) = match policy {
+        Some(policy) => fixture_with_timeouts(Some(mock), &[("model", "mock", "mock-model")], policy).await,
+        None => fixture(Some(mock)).await,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let instance = InstanceId::new("count-stream-cut");
+    kernel.broker().register(Arc::new(CountingTool { id: instance.clone(), calls: calls.clone() }), InstancePolicy::default()).await.unwrap();
+    kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+    crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    kernel.request_turn(TurnRequest {
+        context_id: context, after_block_id: after, content: String::new(),
+        principal_id: call.inv.principal_id, continuation_epoch: None, score: None,
+    }).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = terminal.recv().await.unwrap().payload;
+            if matches!(event, TurnFlow::Completed { .. } | TurnFlow::Failed { .. }) {
+                return event;
+            }
+        }
+    }).await.expect("the turn ends");
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    let sent = sent.lock().clone();
+    let calls = calls.load(Ordering::SeqCst);
+    drop(held);
+    kernel.shutdown_runtime_worker().await.unwrap();
+    (calls, sent, event, blocks)
+}
+
+/// A stream cut before `response.completed` after a tool result was committed
+/// is sent again, not failed: the committed tool runs once and the turn
+/// finishes with one reply and no error.
+///
+/// Falsified by the turn failing on the cut, a second tool run, two replies,
+/// a second provider request for the same step, or an error block.
+#[tokio::test]
+async fn an_early_close_after_a_committed_tool_result_resends_the_step() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let (calls, sent, event, blocks) = counting_tool_turn(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![no_response_completed()],
+        vec![StreamEvent::TextStart, StreamEvent::TextDelta("finished".into()), StreamEvent::TextEnd, done()],
+    ]).await;
+    assert!(matches!(event, TurnFlow::Completed { .. }), "{event:?}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 3, "one tool step, the cut, and its resend");
+    // The failed request and the resend carry the same call-linked result:
+    // exactly one ToolUse for the call and one committed ToolResult answering it.
+    let call_linked = |messages: &[crate::llm::Message]| {
+        (tool_uses_named(messages, "call-count"), tool_results_for(messages, "call-count"))
+    };
+    let failed_request = call_linked(&sent[1]);
+    let resent_request = call_linked(&sent[2]);
+    assert_eq!(failed_request.0, 1, "the cut request carries its tool call once");
+    assert_eq!(resent_request, failed_request, "the resend carries the same call-linked ToolResult");
+    assert_eq!(
+        resent_request.1,
+        vec![("call-count".to_string(), "counted".to_string(), false)],
+        "the committed result rides in the resent request"
+    );
+    assert_eq!(blocks.iter().filter(|b| b.content == "finished").count(), 1, "one reply");
+    assert!(!blocks.iter().any(|b| b.kind == BlockKind::Error), "no error block");
+    assert!(!failure_notices(&blocks).any(|content| content.contains("The previous turn failed")), "no failure notice");
+}
+
+/// When the resend also ends before completion, the turn fails once: one
+/// error block, one notice, and the committed tool still ran once.
+///
+/// Falsified by more than one failure or error block, a second tool run, or
+/// fewer than the bounded resends.
+#[tokio::test]
+async fn a_repeat_early_close_fails_the_turn_once_without_rerunning_tools() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let (calls, sent, event, blocks) = counting_tool_turn(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![no_response_completed()],
+        vec![no_response_completed()],
+        vec![no_response_completed()],
+    ]).await;
+    let TurnFlow::Failed { error, .. } = event else { panic!("{event:?}") };
+    assert!(error.contains("no_response_completed"), "{error}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 4, "one tool step and three inference attempts (two resends)");
+    let errors: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::Error).collect();
+    assert_eq!(errors.len(), 1, "one visible failure: {errors:?}");
+    assert!(errors[0].content.contains("no_response_completed"), "{}", errors[0].content);
+    assert_eq!(
+        failure_notices(&blocks).filter(|content| content.contains("The previous turn failed")).count(),
+        1,
+        "one failure notice"
+    );
+}
+
+/// A cut after the attempt already committed a block is not sent again: the
+/// partial reply stays committed and the turn fails with its one error
+/// instead of duplicating output (or a hosted tool's committed result).
+///
+/// Falsified by a third provider request: the two-entry script would panic
+/// the mock on the resend and fail the turn with a panic rather than the
+/// cut.
+#[tokio::test]
+async fn a_cut_after_a_committed_block_is_not_sent_again() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let (calls, sent, event, blocks) = counting_tool_turn(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![StreamEvent::TextStart, StreamEvent::TextDelta("partial".into()), no_response_completed()],
+    ]).await;
+    let TurnFlow::Failed { error, .. } = event else { panic!("{event:?}") };
+    assert!(error.contains("no_response_completed") && !error.contains("panicked"), "{error}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 2, "the cut was not sent again");
+    assert_eq!(blocks.iter().filter(|b| b.content.contains("partial")).count(), 1, "the partial reply is kept once");
+}
+
+/// A provider reason whose text matches a transport end is still the
+/// provider naming an incomplete reply: no transport provenance, no resend.
+///
+/// Falsified by a second request after the provider-reported incomplete.
+#[tokio::test]
+async fn a_provider_incomplete_named_like_a_cut_is_not_resent() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let (calls, sent, event, _blocks) = counting_tool_turn(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![provider_incomplete_named_no_response_completed()],
+        vec![StreamEvent::TextStart, StreamEvent::TextDelta("never asked".into()), StreamEvent::TextEnd, done()],
+    ]).await;
+    let TurnFlow::Failed { error, .. } = event else { panic!("{event:?}") };
+    assert!(error.contains("no_response_completed"), "{error}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 2, "the provider named the reply incomplete; it is not a transport end");
+}
+
+/// A cut whose step budget cannot cover the retry backoff fails without
+/// opening another stream: the backoff never sleeps past the step deadline.
+///
+/// Falsified by a third provider request, or by the backoff outliving the
+/// budget.
+#[tokio::test]
+async fn a_cut_without_budget_for_the_backoff_is_not_resent() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let policy = kaijutsu_types::TimeoutPolicy {
+        llm_request_timeout: Duration::from_millis(400),
+        llm_idle_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let (calls, sent, event, _blocks) = counting_tool_turn_with(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![no_response_completed()],
+        vec![StreamEvent::TextStart, StreamEvent::TextDelta("never asked".into()), StreamEvent::TextEnd, done()],
+    ], Some(policy)).await;
+    let TurnFlow::Failed { error, .. } = event else { panic!("{event:?}") };
+    assert!(error.contains("no_response_completed"), "{error}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 2, "no resend started once the step budget was spent");
+}
+
+/// A resend whose provider startup stalls (a wedged WebSocket handshake or
+/// first-event wait) is cut at the same absolute step deadline instead of
+/// hanging the turn or outliving the step budget.
+///
+/// Falsified by the turn never ending while call 2 stays held: the deadline
+/// race never resolves.
+#[tokio::test]
+async fn a_resend_whose_startup_outlives_the_step_deadline_fails_at_the_deadline() {
+    let done = || StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None };
+    let policy = kaijutsu_types::TimeoutPolicy {
+        llm_request_timeout: Duration::from_millis(1500),
+        llm_idle_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    // Call 0 is the tool step, call 1 the cut, and call 2 (the resend) is
+    // held open until released, which never happens. The retry backoff is at
+    // most 1 s, so the resend starts inside the 1.5 s budget and must be cut
+    // at the deadline.
+    let (calls, sent, event, _blocks) = counting_tool_turn_full(vec![
+        vec![StreamEvent::ToolUse { id: "call-count".into(), name: "count".into(), input: serde_json::json!({}), signature: None }, done()],
+        vec![no_response_completed()],
+        vec![StreamEvent::TextStart, StreamEvent::TextDelta("never asked".into()), StreamEvent::TextEnd, done()],
+    ], Some(policy), Some(2)).await;
+    let TurnFlow::Failed { error, .. } = event else { panic!("{event:?}") };
+    assert!(error.contains("timed out"), "the step deadline ended the stalled resend: {error}");
+    assert_eq!(calls, 1, "the committed tool ran once");
+    assert_eq!(sent.len(), 3, "the resend was attempted, then cut at the deadline");
+}
+
+/// Only a transport end before completion (or a transient kind) is
+/// resendable; a provider reason with the same text carries no transport flag.
+#[test]
+fn only_a_transport_end_before_completion_is_resendable() {
+    use crate::llm::{StreamError, StreamErrorKind};
+    let eof = StreamError::new(StreamErrorKind::Truncated("no_response_completed".into()), "x").with_transport_eof();
+    assert!(mid_stream_cut_is_resendable(&eof));
+    let named = StreamError::new(StreamErrorKind::Truncated("no_response_completed".into()), "x");
+    assert!(!mid_stream_cut_is_resendable(&named), "a provider reason never claims transport provenance");
+    let pause = StreamError::new(StreamErrorKind::Truncated("pause_turn".into()), "x");
+    assert!(!mid_stream_cut_is_resendable(&pause));
+    let transport = StreamError::new(StreamErrorKind::Transport, "x");
+    assert!(mid_stream_cut_is_resendable(&transport));
 }
 
 #[tokio::test]

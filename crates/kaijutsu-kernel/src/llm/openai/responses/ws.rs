@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
@@ -286,7 +287,7 @@ enum First {
     TimedOut,
 }
 
-async fn first_frame(socket: &mut Socket, wait: Duration) -> First {
+async fn first_frame(socket: &mut Socket, wait: Duration, bearer: &str) -> First {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match tokio::time::timeout_at(deadline, socket.next()).await {
@@ -297,7 +298,8 @@ async fn first_frame(socket: &mut Socket, wait: Duration) -> First {
             Ok(Some(Ok(Message::Text(text)))) => return First::Text(text.to_string()),
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
             Ok(Some(Ok(Message::Binary(_)))) => return First::Lost("a binary frame".into()),
-            Ok(Some(Ok(Message::Close(_))) | None) => return First::Lost("the connection closed".into()),
+            Ok(Some(Ok(Message::Close(frame)))) => return First::Lost(close_detail(frame, bearer)),
+            Ok(None) => return First::Lost("WebSocket connection dropped without a close frame".into()),
             Ok(Some(Err(e))) => return First::Lost(e.to_string()),
         }
     }
@@ -371,7 +373,7 @@ pub(crate) async fn open(
             tracing::debug!(session, error = %e, "the Responses WebSocket send failed; sending in full on a new connection");
             continue;
         }
-        let text = match first_frame(&mut conn.socket, wait).await {
+        let text = match first_frame(&mut conn.socket, wait, bearer).await {
             First::Text(text) => text,
             // A pooled connection the server closed while idle never read the
             // request. A fresh one may have, and the server may be running it,
@@ -381,8 +383,13 @@ pub(crate) async fn open(
                 continue;
             }
             First::Lost(why) => {
+                // A fresh connection that closed after the frame went out:
+                // the server may already be running it. This function does
+                // not resend; the runtime's retry loop may send the request
+                // again, which can repeat provider work but no local tool
+                // effect, since no response was read.
                 return Err(OpenError::Other(LlmError::NetworkError(format!(
-                    "the Responses WebSocket closed after the request was sent ({why}); not sending it again"
+                    "the Responses WebSocket closed after the request was sent ({why})"
                 ))));
             }
             First::TimedOut => {
@@ -437,6 +444,7 @@ pub(crate) async fn open(
             lease: conn.lease,
             pool: pool.clone(),
             session: session.to_string(),
+            bearer: bearer.to_string(),
             body: body.clone(),
             response_id: None,
             output: Vec::new(),
@@ -492,12 +500,42 @@ fn frame(body: &Value, continued: Option<&Continuation>) -> Value {
     frame
 }
 
+/// How the server ended the connection, for the error a response cut before
+/// its terminal event carries: the close code and reason when the server
+/// sent a close frame, and a bare end when the socket dropped. The wire
+/// chooses the reason, so `bearer` is redacted from it first, then it is
+/// capped and its control characters escaped before it reaches an error
+/// message or a log: capping or escaping first could split an echoed token
+/// so the later redaction misses it.
+fn close_detail(frame: Option<CloseFrame>, bearer: &str) -> String {
+    const REASON_LIMIT: usize = 128;
+    let Some(frame) = frame else { return "WebSocket closed without a status code".into() };
+    let code = u16::from(frame.code);
+    let redacted = super::redact(frame.reason.as_str(), bearer);
+    let mut reason = String::new();
+    for (n, ch) in redacted.chars().enumerate() {
+        if n >= REASON_LIMIT {
+            reason.push_str("...");
+            break;
+        }
+        reason.extend(ch.escape_default());
+    }
+    if reason.is_empty() {
+        format!("WebSocket closed with code {code}")
+    } else {
+        format!("WebSocket closed with code {code} ({reason})")
+    }
+}
+
 /// A connection with a response in flight.
 pub(crate) struct Live {
     socket: Socket,
     lease: Lease,
     pool: Arc<Pool>,
     session: String,
+    /// Removed from every error message built from this connection, such as
+    /// a close reason the server echoed back.
+    bearer: String,
     /// The request's full body.
     body: Value,
     response_id: Option<String>,
@@ -512,7 +550,8 @@ impl Live {
             Some(Ok(Message::Binary(_))) => {
                 Incoming::Failed(StreamErrorKind::Protocol, "the Responses WebSocket sent a binary frame".into())
             }
-            Some(Ok(Message::Close(_))) | None => Incoming::Closed,
+            Some(Ok(Message::Close(frame))) => Incoming::Closed(Some(close_detail(frame, &self.bearer))),
+            None => Incoming::Closed(Some("WebSocket connection dropped without a close frame".into())),
             Some(Ok(_)) => Incoming::Skip,
             Some(Err(e)) => Incoming::Failed(StreamErrorKind::Transport, format!("WebSocket transport: {e}")),
         }
@@ -991,6 +1030,50 @@ mod tests {
         assert_eq!(Target::url("http://127.0.0.1:9/v1/"), "ws://127.0.0.1:9/v1/responses");
     }
 
+    /// A close reason from the wire is escaped and capped before it reaches
+    /// an error or log line; a bare end says so without a code.
+    ///
+    /// Falsified by an unescaped control character, an unbounded reason, or
+    /// a missing code.
+    #[test]
+    fn a_close_reason_is_escaped_and_capped() {
+        const BEARER: &str = "sk-test-bearer";
+        let frame = CloseFrame { code: 1008.into(), reason: "bad\nline\u{7}".into() };
+        let detail = close_detail(Some(frame), BEARER);
+        assert!(detail.contains("1008"), "{detail}");
+        assert!(!detail.contains('\n') && !detail.contains('\u{7}'), "control characters are escaped: {detail:?}");
+        assert!(detail.contains("bad\\nline\\u{7}"), "{detail}");
+        let long = "y".repeat(400);
+        let frame = CloseFrame { code: 1011.into(), reason: long.as_str().into() };
+        let detail = close_detail(Some(frame), BEARER);
+        assert!(detail.contains("..."), "a long reason is capped: {detail}");
+        assert!(!detail.contains(&"y".repeat(140)), "the reason is bounded: {detail}");
+        let frame = CloseFrame { code: 1000.into(), reason: "".into() };
+        assert_eq!(close_detail(Some(frame), BEARER), "WebSocket closed with code 1000");
+        assert_eq!(close_detail(None, BEARER), "WebSocket closed without a status code");
+    }
+
+    /// An echoed bearer token in the close reason is redacted before the
+    /// reason is capped and escaped: capping first would keep a prefix of a
+    /// token that straddles the cap, which the later redaction would miss.
+    ///
+    /// Falsified by the token, or a prefix of it, surviving in the detail.
+    #[test]
+    fn a_close_reason_echoing_the_bearer_is_redacted_before_capping() {
+        const BEARER: &str = "sk-echoed-bearer-7c1d";
+        let plain = CloseFrame { code: 1008.into(), reason: format!("denied for {BEARER}").as_str().into() };
+        let detail = close_detail(Some(plain), BEARER);
+        assert!(!detail.contains(BEARER), "{detail}");
+        assert!(detail.contains("[redacted]"), "{detail}");
+        // The token starts 8 chars before the 128-char cap: capping first
+        // would keep its first 8 chars and redaction would miss the rest.
+        let long = format!("{}{} tail", "p".repeat(120), BEARER);
+        let straddling = CloseFrame { code: 1008.into(), reason: long.as_str().into() };
+        let detail = close_detail(Some(straddling), BEARER);
+        assert!(!detail.contains(BEARER), "{detail}");
+        assert!(!detail.contains("sk-echo"), "no prefix of the token survives the cap: {detail}");
+    }
+
     /// A frame is the body as `response.create` without `stream`; a
     /// continuation adds the previous response and replaces the input.
     #[test]
@@ -1021,6 +1104,7 @@ pub(crate) mod test_server {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     /// What the server does at an upgrade or a request frame.
     pub enum Answer {
@@ -1033,8 +1117,13 @@ pub(crate) mod test_server {
         /// Send these events, then ping, and close the connection unless a
         /// pong arrives within 500 ms.
         EventsThenPing(Vec<Value>),
+        /// Send these events, then send a close frame with this code and
+        /// reason and end the connection.
+        EventsThenClose(Vec<Value>, u16, &'static str),
         /// Close the connection without answering.
         Close,
+        /// Drop the connection without a close frame, like a lost socket.
+        Drop,
     }
 
     /// What the server is answering.
@@ -1132,10 +1221,21 @@ pub(crate) mod test_server {
                                     return;
                                 }
                             }
+                            Answer::EventsThenClose(events, code, reason) => {
+                                for event in events {
+                                    if ws.send(Message::text(event.to_string())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                let frame = CloseFrame { code: code.into(), reason: reason.into() };
+                                let _ = ws.send(Message::Close(Some(frame))).await;
+                                return;
+                            }
                             Answer::Close => {
                                 let _ = ws.close(None).await;
                                 return;
                             }
+                            Answer::Drop => return,
                             Answer::Accept | Answer::Refuse(..) => {}
                         }
                     }

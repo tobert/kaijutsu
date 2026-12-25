@@ -34,7 +34,7 @@ async fn collect(key: &str, body: &Value) -> (Vec<ContentBlock>, Option<String>,
         .filter_map(|data| serde_json::from_str::<Value>(data).ok())
         .flat_map(|event| machine.step(event))
         .collect();
-    events.extend(machine.end_of_stream());
+    events.extend(machine.end_of_stream(None));
     for event in events {
         if let Some((stop, extra)) = fold_event(&mut content, event) {
             return (content, stop, extra);

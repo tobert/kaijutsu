@@ -15,6 +15,12 @@ use crate::llm::{ProviderRaw, RESPONSES_DIALECT};
 /// Where ChatGPT plan usage and per-app limits are shown.
 pub const PLAN_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
+/// The [`StreamErrorKind::Truncated`] reason `end_of_stream` gives a
+/// response whose stream ended before `response.completed`. It names what
+/// happened in the error text; the resend decision keys on the error's
+/// `transport_eof` flag, which no provider reason can set.
+pub const NO_RESPONSE_COMPLETED: &str = "no_response_completed";
+
 /// Which content block is currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
@@ -60,12 +66,15 @@ impl StateMachine {
     }
 
     /// Whether this is the first `value` of `what` this process has seen from
-    /// the backend and model, so a log line about it appears once.
+    /// the backend and model, so a log line about it appears once. Each
+    /// category (`what`) is capped on its own, so one noisy category cannot
+    /// crowd out another.
     fn first_sight(&self, what: &'static str, value: &str) -> bool {
-        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, &'static str, String)>>> =
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, std::collections::HashSet<FirstSightKey>>>> =
             std::sync::OnceLock::new();
-        let key = (self.origin.0.clone(), self.origin.1.clone(), what, value.to_string());
-        SEEN.get_or_init(Default::default).lock().expect("log dedupe mutex poisoned").insert(key)
+        let key = (self.origin.0.clone(), self.origin.1.clone(), value.to_string());
+        let mut seen = SEEN.get_or_init(Default::default).lock().expect("log dedupe mutex poisoned");
+        remember_first_sight(seen.entry(what).or_default(), key)
     }
 
     /// Log a `phase` the server put on a message, once per backend, model
@@ -113,8 +122,10 @@ impl StateMachine {
 
     /// The stream closed. A response that never reached a terminal event may
     /// have been cut anywhere: its open text is kept, its tool calls are not
-    /// run.
-    pub fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+    /// run. `closed` says how the transport ended, when it said (a
+    /// WebSocket close code and reason), so the error tells a server close
+    /// from a dropped socket.
+    pub fn end_of_stream(&mut self, closed: Option<&str>) -> Vec<StreamEvent> {
         if self.ended {
             return Vec::new();
         }
@@ -123,10 +134,15 @@ impl StateMachine {
         self.tool_calls.clear();
         self.ended = true;
         self.failed = true;
+        let message = match closed {
+            Some(how) => format!("the stream ended before response.completed ({how})"),
+            None => "the stream ended before response.completed".to_string(),
+        };
         let error = StreamError::new(
-            StreamErrorKind::Truncated("no_response_completed".into()),
-            "the stream ended before response.completed",
-        );
+            StreamErrorKind::Truncated(NO_RESPONSE_COMPLETED.into()),
+            message,
+        )
+        .with_transport_eof();
         out.push(StreamEvent::Error(match self.spent() {
             Some(spent) => error.with_usage(spent),
             None => error,
@@ -266,7 +282,27 @@ impl StateMachine {
                     tracing::info!(target: "llm.server_metadata", %metadata, "server metadata on the response");
                 }
             }
-            _ => {}
+            // An event type this client does not handle is ignored, but a
+            // terminal event under an unfamiliar name would otherwise show up
+            // only as `no_response_completed` with nothing in the log saying
+            // what arrived. Say once per backend, model, and type, with the
+            // type bounded and escaped and only while a WARN is wanted.
+            other => {
+                if !other.is_empty()
+                    && tracing::enabled!(target: "llm.stream_event_unknown", tracing::Level::WARN)
+                {
+                    let shown = sanitized_event_type(other);
+                    if self.first_sight("event type", &shown) {
+                        tracing::warn!(
+                            target: "llm.stream_event_unknown",
+                            backend = %self.origin.0,
+                            model = %self.origin.1,
+                            event_type = %shown,
+                            "the stream carried an event type this client does not handle"
+                        );
+                    }
+                }
+            }
         }
         out
     }
@@ -386,6 +422,44 @@ impl StateMachine {
     }
 }
 
+/// The most distinct first-sight keys kept per category for the life of the
+/// process. Once a category is full, a new key in it is neither remembered
+/// nor logged, so a wire that sends unbounded distinct values cannot grow
+/// the store without bound. Categories (`what`) are the fixed string
+/// literals the call sites pass, and each holds its own bounded set, so one
+/// noisy category cannot silence another.
+const FIRST_SIGHT_LIMIT: usize = 64;
+
+/// One first-sight key: backend, model, and the value seen.
+type FirstSightKey = (String, String, String);
+
+/// Remember `key` in `seen` and say whether this call is its first sight. A
+/// known key is never a first sight; a full set drops a new key quietly.
+fn remember_first_sight(seen: &mut std::collections::HashSet<FirstSightKey>, key: FirstSightKey) -> bool {
+    if seen.contains(&key) {
+        return false;
+    }
+    if seen.len() >= FIRST_SIGHT_LIMIT {
+        return false;
+    }
+    seen.insert(key)
+}
+
+/// An event type as the log shows it. The wire chooses the string, so cap it
+/// and escape control characters before logging or deduping on it.
+fn sanitized_event_type(kind: &str) -> String {
+    const LIMIT: usize = 64;
+    let mut bounded = String::new();
+    for (n, ch) in kind.chars().enumerate() {
+        if n >= LIMIT {
+            bounded.push_str("...");
+            break;
+        }
+        bounded.extend(ch.escape_default());
+    }
+    bounded
+}
+
 /// Reasoning items the API took out of the request, counted by its reason
 /// (`prefix_mismatch`, `model_mismatch`, `turn_boundary`, ...).
 fn removed_reasoning(response: &Value) -> std::collections::BTreeMap<String, usize> {
@@ -495,7 +569,7 @@ mod tests {
     fn run(events: Vec<Value>) -> Vec<StreamEvent> {
         let mut machine = StateMachine::new();
         let mut out: Vec<StreamEvent> = events.into_iter().flat_map(|e| machine.step(e)).collect();
-        out.extend(machine.end_of_stream());
+        out.extend(machine.end_of_stream(None));
         out
     }
 
@@ -756,6 +830,102 @@ mod tests {
         ]);
         assert_eq!(out[..3], [StreamEvent::TextStart, StreamEvent::TextDelta("par".into()), StreamEvent::TextEnd]);
         assert!(matches!(&out[3], StreamEvent::Error(e) if e.kind == StreamErrorKind::Truncated("no_response_completed".into())), "{out:?}");
+    }
+
+    /// A transport close detail rides in the truncation message, so a server
+    /// close frame is told from a dropped socket in the log and the error
+    /// block.
+    ///
+    /// Falsified by a message that drops the detail or changes the kind.
+    #[test]
+    fn a_close_detail_rides_in_the_truncation_message() {
+        let mut machine = StateMachine::new();
+        let out = machine.end_of_stream(Some("WebSocket closed with code 1011 (internal error)"));
+        let [StreamEvent::Error(error)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(error.kind, StreamErrorKind::Truncated("no_response_completed".into()));
+        assert_eq!(
+            error.message,
+            "the stream ended before response.completed (WebSocket closed with code 1011 (internal error))"
+        );
+        assert!(error.transport_eof, "a close before completion is a transport end");
+    }
+
+    /// A provider's own `response.incomplete` reason is not transport
+    /// provenance, even when its text is `no_response_completed`: only
+    /// `end_of_stream` sets `transport_eof`, so the runtime will not resend
+    /// a reply the provider itself declared incomplete.
+    ///
+    /// Falsified by an incomplete reason carrying `transport_eof`.
+    #[test]
+    fn an_explicit_incomplete_reason_is_not_a_transport_eof() {
+        let out = run(vec![json!({
+            "type": "response.incomplete",
+            "response": { "incomplete_details": { "reason": "no_response_completed" } }
+        })]);
+        let [StreamEvent::Error(error)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(error.kind, StreamErrorKind::Truncated("no_response_completed".into()));
+        assert!(!error.transport_eof, "a provider reason never claims transport provenance");
+    }
+
+    /// An event type on the wire is bounded and escaped before it is logged
+    /// or deduped on: control characters cannot forge log lines and a huge
+    /// type cannot grow the log or the key.
+    ///
+    /// Falsified by an unescaped control character or an unbounded type.
+    #[test]
+    fn an_unknown_event_type_is_sanitized_before_logging() {
+        let (log, _guard) = crate::test_logs::capture_logs();
+        let mut machine = StateMachine::new().observed_as("backend-under-test", "sanitized-event-model");
+        let hostile = format!("evil\nforged\u{7}{}", "x".repeat(128));
+        assert!(machine.step(json!({ "type": hostile })).is_empty());
+        let text = log.text();
+        assert!(!text.contains("evil\nforged"), "a newline must be escaped: {text}");
+        assert!(text.contains("evil\\nforged\\u{7}"), "{text}");
+        assert!(text.contains("..."), "a long type is capped: {text}");
+        assert!(!text.contains(&"x".repeat(80)), "the capped type is bounded: {text}");
+    }
+
+    /// The first-sight dedup set is capped per category: past the limit no
+    /// new key is remembered or reported, and another category starts with
+    /// its own fresh budget.
+    ///
+    /// Falsified by the set taking more than the limit or reporting new keys
+    /// after it is full.
+    #[test]
+    fn the_first_sight_set_stays_bounded() {
+        let mut seen = std::collections::HashSet::new();
+        let mut first_sights = 0;
+        for i in 0..FIRST_SIGHT_LIMIT + 32 {
+            let key = (String::new(), String::new(), format!("type-{i}"));
+            if remember_first_sight(&mut seen, key) {
+                first_sights += 1;
+            }
+        }
+        assert_eq!(first_sights, FIRST_SIGHT_LIMIT, "only the first limit-many keys are new");
+        assert_eq!(seen.len(), FIRST_SIGHT_LIMIT, "the set never grows past the limit");
+        assert!(!remember_first_sight(&mut seen, (String::new(), String::new(), "type-0".into())), "a known key is never new again");
+        assert!(!remember_first_sight(&mut seen, (String::new(), String::new(), "late-key".into())), "a new key is dropped once full");
+        // A second category holds its own set, so a full first one cannot
+        // silence it.
+        let mut other = std::collections::HashSet::new();
+        assert!(remember_first_sight(&mut other, (String::new(), String::new(), "late-key".into())));
+    }
+
+    /// An event type this client does not handle is named in the log, once,
+    /// so a terminal event under an unfamiliar name is not confused with a
+    /// dropped connection.
+    ///
+    /// Falsified by an unknown type logged twice or not at all.
+    #[test]
+    fn an_unknown_event_type_is_named_in_the_log_once() {
+        let (log, _guard) = crate::test_logs::capture_logs();
+        let mut machine = StateMachine::new().observed_as("backend-under-test", "unknown-event-model");
+        let event = json!({ "type": "response.some_unhandled_event" });
+        assert!(machine.step(event.clone()).is_empty());
+        assert!(machine.step(event).is_empty());
+        let text = log.text();
+        assert_eq!(text.matches("response.some_unhandled_event").count(), 1, "{text}");
+        assert!(text.contains("llm.stream_event_unknown"), "{text}");
     }
 
     /// The output limit completes the response as `max_tokens`; a content

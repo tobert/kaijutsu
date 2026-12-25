@@ -1002,6 +1002,34 @@ fn retry_disposition(error: &LlmError) -> RetryDisposition {
     }
 }
 
+/// Whether a mid-stream error may be answered by sending the same step again.
+/// A transport that ended before the response did (the error's `transport_eof`
+/// flag, set only by `StateMachine::end_of_stream`) is a connection closing,
+/// not the model stopping: its held tool calls were cleared and, with no
+/// block written this attempt, sending the step again repeats no effect. A
+/// provider reason whose text is `no_response_completed` does not carry the
+/// flag and stays permanent, as does every other `Truncated` reason.
+fn mid_stream_cut_is_resendable(error: &StreamError) -> bool {
+    error.transport_eof || error.kind.retry_disposition() == RetryDisposition::Transient
+}
+
+/// Resolve when `deadline` passes, or never when the step has none yet.
+async fn step_deadline_elapsed(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The error a step reports when its wall-clock budget runs out while the
+/// provider stream is still starting, shaped like the stream loop's timeout.
+fn step_timeout_error(request_timeout: std::time::Duration) -> LlmError {
+    LlmError::from(StreamError::new(
+        StreamErrorKind::Timeout,
+        format!("LLM request timed out after {:?}", request_timeout),
+    ))
+}
+
 /// How long to wait before retry number `attempt` (1-based) of a failed
 /// inference. The ceiling doubles from 1 s and stops at 30 s; the wait is
 /// that ceiling less up to half of it, chosen by `entropy`, so callers that
@@ -2699,20 +2727,34 @@ async fn run_llm_stream(
                     Ok(Some(false)) => Err(LlmError::InvalidRequest(
                         "The continuation closed after performer reassignment; this inference request was not started.".into()
                     )),
-                    Ok(_) => tokio::select! {
-                        biased;
-                        _ = interrupt.cancel.cancelled() => {
-                            stop_reason_out = TurnStopReason::Cancelled { immediate: true };
-                            break 'agentic;
+                    Ok(_) => {
+                        // A step resent after a mid-stream cut keeps the
+                        // previous attempt's deadline: never start the stream
+                        // after it, and race the startup (WS handshake, first
+                        // event) against it so a resend cannot hang past the
+                        // step.
+                        if step_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                            Err(step_timeout_error(stream_timeouts.request))
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = interrupt.cancel.cancelled() => {
+                                    stop_reason_out = TurnStopReason::Cancelled { immediate: true };
+                                    break 'agentic;
+                                }
+                                _ = step_deadline_elapsed(step_deadline) => {
+                                    Err(step_timeout_error(stream_timeouts.request))
+                                }
+                                result = tracing::Instrument::instrument(
+                                    provider.stream(
+                                        build_opts.clone().with_trace(request_trace.at_step(iteration).at_attempt(step_attempt)),
+                                        messages.clone(),
+                                    ),
+                                    call_span.clone(),
+                                ) => result,
+                            }
                         }
-                        result = tracing::Instrument::instrument(
-                            provider.stream(
-                                build_opts.clone().with_trace(request_trace.at_step(iteration).at_attempt(step_attempt)),
-                                messages.clone(),
-                            ),
-                            call_span.clone(),
-                        ) => result,
-                    },
+                    }
                     Err(error) => Err(LlmError::InvalidRequest(format!(
                         "Could not record inference request: {error}"
                     ))),
@@ -2727,27 +2769,38 @@ async fn run_llm_stream(
                         }
                         break s;
                     }
-                    Err(e) if attempt <= max_retries
-                        && !signoff_call
-                        && retry_disposition(&e) == RetryDisposition::Transient => {
-                        let delay = retry_delay(attempt);
-                        tracing::warn!(
-                            "LLM stream failed (attempt {}/{}): {}, retrying in {:?}",
-                            attempt,
-                            MAX_LLM_RETRIES + 1,
-                            e,
-                            delay
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = interrupt.cancel.cancelled() => {
-                                stop_reason_out = TurnStopReason::Cancelled { immediate: true };
-                                break 'agentic;
-                            }
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
                     Err(e) => {
+                        // A step resent after a mid-stream cut keeps its original
+                        // deadline; never start or wait past it.
+                        let remaining = step_deadline
+                            .and_then(|deadline| deadline.checked_duration_since(tokio::time::Instant::now()));
+                        let within_step = step_deadline.is_none() || remaining.is_some_and(|left| !left.is_zero());
+                        let can_retry = attempt <= max_retries
+                            && !signoff_call
+                            && retry_disposition(&e) == RetryDisposition::Transient
+                            && within_step;
+                        if can_retry {
+                            let delay = remaining.map_or_else(|| retry_delay(attempt), |left| retry_delay(attempt).min(left));
+                            tracing::warn!(
+                                "LLM stream failed (attempt {}/{}): {}, retrying in {:?}",
+                                attempt,
+                                MAX_LLM_RETRIES + 1,
+                                e,
+                                delay
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = interrupt.cancel.cancelled() => {
+                                    stop_reason_out = TurnStopReason::Cancelled { immediate: true };
+                                    break 'agentic;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            if !step_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                                continue;
+                            }
+                            // The backoff spent the step: report this failure below.
+                        }
                         tracing::error!(
                             "Failed to start LLM stream after {} attempts: {}",
                             attempt,
@@ -3167,14 +3220,25 @@ async fn run_llm_stream(
                         );
                     }
                     // Retry transient mid-stream errors only before any block is written.
+                    // A stream cut before its terminal event resends here too: local tool
+                    // execution happens only after `Done`, so held calls a cut discarded
+                    // never ran; committed results already ride in `messages`, so the
+                    // resend repeats no local tool effect. Any block this attempt wrote
+                    // (partial text, a hosted call or result committed at item.done)
+                    // advances `last_block_id` and blocks the resend. A provider-side
+                    // hosted call started before its `item.done` is unobservable on EOF
+                    // and may run again; that is the residual cost of the resend.
+                    let remaining = total_deadline.deadline().checked_duration_since(tokio::time::Instant::now());
                     if last_block_id == attempt_start_block
                         && !signoff_call
                         && stream_retries < max_retries
-                        && err.kind.retry_disposition() == RetryDisposition::Transient
-                        && tokio::time::Instant::now() < total_deadline.deadline()
+                        && mid_stream_cut_is_resendable(&err)
+                        && remaining.is_some_and(|left| !left.is_zero())
                     {
                         stream_retries += 1;
-                        let delay = retry_delay(stream_retries);
+                        // Never sleep past the step's remaining budget; a resend that
+                        // starts at the deadline cannot finish inside it.
+                        let delay = remaining.map_or_else(|| retry_delay(stream_retries), |left| retry_delay(stream_retries).min(left));
                         tracing::info!(
                             %context_id, step = iteration, kind = ?err.kind,
                             "sending the step again, retry {stream_retries}/{MAX_LLM_RETRIES} in {delay:?}"
@@ -3187,8 +3251,12 @@ async fn run_llm_stream(
                             }
                             _ = tokio::time::sleep(delay) => {}
                         }
-                        resending = true;
-                        continue 'agentic;
+                        if tokio::time::Instant::now() < total_deadline.deadline() {
+                            resending = true;
+                            continue 'agentic;
+                        }
+                        // The backoff spent the step's budget: fall through and report
+                        // this failure without opening another stream.
                     }
                     if err.kind.is_refusal() {
                         // A refusal repeats for the same request: log how the

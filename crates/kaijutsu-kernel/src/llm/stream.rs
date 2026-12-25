@@ -267,6 +267,11 @@ pub struct StreamError {
     /// What the failed call still spent, when the provider had reported it
     /// before the stream failed. `None` means no counts arrived.
     pub usage: Option<SpentUsage>,
+    /// The transport ended (EOF or close) before any terminal event arrived,
+    /// not the provider naming a stop reason or failure. Typed provenance so
+    /// a provider reason string can never be mistaken for a transport end.
+    #[serde(default)]
+    pub transport_eof: bool,
 }
 
 /// Token counts a failed call reported before it failed. They are spend,
@@ -280,7 +285,13 @@ pub struct SpentUsage {
 
 impl StreamError {
     pub fn new(kind: StreamErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), request_id: None, usage: None }
+        Self { kind, message: message.into(), request_id: None, usage: None, transport_eof: false }
+    }
+
+    /// Mark this error as a transport that ended before any terminal event.
+    pub fn with_transport_eof(mut self) -> Self {
+        self.transport_eof = true;
+        self
     }
 
     pub fn with_usage(mut self, usage: SpentUsage) -> Self {

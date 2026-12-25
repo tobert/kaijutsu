@@ -92,7 +92,9 @@ enum Incoming {
     Data(String),
     /// Nothing to decode, such as a ping.
     Skip,
-    Closed,
+    /// The stream ended. `Some` says how the transport closed when it knows
+    /// (a WebSocket close frame's code and reason); `None` is a bare end.
+    Closed(Option<String>),
     Failed(StreamErrorKind, String),
 }
 
@@ -102,7 +104,7 @@ impl Source {
             Self::Sse(inner) => match inner.next().await {
                 Some(Ok(event)) => Incoming::Data(event.data),
                 Some(Err(e)) => Incoming::Failed(StreamErrorKind::Transport, format!("SSE transport: {e}")),
-                None => Incoming::Closed,
+                None => Incoming::Closed(None),
             },
             Self::WebSocket(live) => live.next().await,
         }
@@ -125,6 +127,9 @@ pub struct Stream {
     slot: Option<Slot>,
     /// Removed from every error message.
     bearer: String,
+    /// How the transport closed, when it said; rides in the truncation
+    /// error so a server close is told from a dropped socket.
+    closed: Option<String>,
 }
 
 impl Stream {
@@ -157,6 +162,7 @@ impl Stream {
             finished: false,
             slot,
             bearer: bearer.to_string(),
+            closed: None,
         }
     }
 
@@ -178,7 +184,7 @@ impl Stream {
                 return None;
             }
             let Some(source) = self.source.as_mut() else {
-                let tail = self.state.end_of_stream();
+                let tail = self.state.end_of_stream(self.closed.take().as_deref());
                 self.take(tail);
                 continue;
             };
@@ -196,7 +202,10 @@ impl Stream {
                 }
                 Some(Incoming::Data(data)) => self.data(&data),
                 Some(Incoming::Skip) => {}
-                Some(Incoming::Closed) => self.source = None,
+                Some(Incoming::Closed(detail)) => {
+                    self.closed = detail;
+                    self.source = None;
+                }
                 Some(Incoming::Failed(kind, message)) => self.fail(kind, message),
             }
         }
@@ -328,6 +337,25 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         let payload = "data: {\"type\":\"response.created\"}\n\n";
         let out = drain(Stream::for_test_bytes(payload)).await;
         assert!(matches!(out.as_slice(), [StreamEvent::Error(e)] if matches!(e.kind, StreamErrorKind::Truncated(_))), "{out:?}");
+    }
+
+    /// A terminal event whose blank terminator line never arrived is dropped
+    /// by the SSE parser, so a completion cut at its last byte reads exactly
+    /// like an early close: one truncation and no `Done`. The runtime treats
+    /// both the same way when the attempt committed nothing.
+    ///
+    /// Falsified by a `Done` for a completion that never closed, or by a
+    /// different error kind.
+    #[tokio::test]
+    async fn a_completion_cut_before_its_terminator_is_still_a_truncation() {
+        let payload = "event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n";
+        let out = drain(Stream::for_test_bytes(payload)).await;
+        assert!(
+            matches!(out.as_slice(), [StreamEvent::Error(e)]
+                if e.kind == StreamErrorKind::Truncated("no_response_completed".into())),
+            "{out:?}"
+        );
     }
 
     /// Undecodable data is a protocol error, not a silent skip.

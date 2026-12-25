@@ -395,6 +395,126 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             assert_eq!(seen.lock().unwrap().len(), 1, "one connection, no resend");
         }
 
+        /// A server close frame before `response.completed` keeps its code
+        /// and reason in the truncation error, so a provider close is told
+        /// from a socket that simply dropped.
+        ///
+        /// Falsified by an error that drops the code or the reason.
+        #[tokio::test]
+        async fn a_server_close_before_completion_keeps_its_code_and_reason() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, _seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(_) => Answer::EventsThenClose(
+                    vec![json!({ "type": "response.created", "response": { "id": "resp_1" } })],
+                    1011,
+                    "internal error",
+                ),
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), "tok"));
+            let events = drain(&client, opts(ContextId::new()), vec![Message::user("go")]).await;
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("{events:?}") };
+            assert_eq!(
+                error.kind,
+                crate::llm::StreamErrorKind::Truncated("no_response_completed".into()),
+                "{error:?}"
+            );
+            assert!(
+                error.message.contains("1011") && error.message.contains("internal error"),
+                "the close frame rides in the error: {}",
+                error.message
+            );
+        }
+
+        /// A connection that closes before any event reports how it ended:
+        /// a server close frame's code and reason, or a dropped socket with
+        /// no close frame at all. Both stay a retryable network error.
+        ///
+        /// Falsified by a close frame whose code is dropped or by a drop
+        /// reported as a close frame.
+        #[tokio::test]
+        async fn a_pre_event_close_reports_its_frame_and_a_drop_reports_the_loss() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, _seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(_) => Answer::EventsThenClose(vec![], 1008, "policy violation"),
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), "tok"));
+            let err = client.stream(opts(ContextId::new()), vec![Message::user("go")]).await.err().expect("no stream");
+            let crate::llm::LlmError::NetworkError(message) = err else { panic!("expected a network error, got {err:?}") };
+            assert!(message.contains("closed after the request was sent"), "{message}");
+            assert!(message.contains("1008") && message.contains("policy violation"), "{message}");
+
+            let (base, _seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(_) => Answer::Drop,
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), "tok"));
+            let err = client.stream(opts(ContextId::new()), vec![Message::user("go")]).await.err().expect("no stream");
+            let crate::llm::LlmError::NetworkError(message) = err else { panic!("expected a network error, got {err:?}") };
+            assert!(message.contains("closed after the request was sent"), "{message}");
+            assert!(!message.contains("1008"), "a drop is not reported as a close frame: {message}");
+        }
+
+        /// A close frame that echoes the bearer before the first event never
+        /// leaks it: this path bypasses the stream's own redaction, so the
+        /// token must be redacted from the raw reason before it is capped or
+        /// escaped, and the error still names the close code and reason.
+        ///
+        /// Falsified by the echoed token appearing in the error message.
+        #[tokio::test]
+        async fn a_pre_event_close_reason_echoing_the_bearer_is_redacted() {
+            const TOKEN: &str = "sk-echoed-bearer-7c1d";
+            const REASON: &str = "denied policy sk-echoed-bearer-7c1d violation";
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, _seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(_) => Answer::EventsThenClose(vec![], 1008, REASON),
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), TOKEN));
+            let err = client.stream(opts(ContextId::new()), vec![Message::user("go")]).await.err().expect("no stream");
+            let crate::llm::LlmError::NetworkError(message) = err else { panic!("expected a network error, got {err:?}") };
+            assert!(!message.contains(TOKEN), "the echoed bearer must be redacted: {message}");
+            assert!(message.contains("[redacted]"), "{message}");
+            assert!(message.contains("1008") && message.contains("policy") && message.contains("violation"), "{message}");
+        }
+
+        /// A mid-stream close reason that echoes the bearer is redacted from
+        /// the raw reason before control characters are escaped; escaping
+        /// first would alter a token holding a backslash, so the stream's
+        /// later redaction of the message would miss it. (A real close
+        /// frame holds at most 125 bytes, so this exercises the ordering
+        /// through an escaping-sensitive token; the cap boundary is covered
+        /// by the ws unit test.)
+        ///
+        /// Falsified by an escaped fragment of the echoed token appearing in
+        /// the error.
+        #[tokio::test]
+        async fn a_mid_stream_close_reason_echoing_the_bearer_is_redacted_before_escaping() {
+            const TOKEN: &str = "sk-echo\\bearer-7c1d";
+            const REASON: &str = "echo sk-echo\\bearer-7c1d now";
+            let tmp = tempfile::tempdir().unwrap();
+            let (base, _seen) = serve(|_, ask| match ask {
+                Ask::Upgrade(_) => Answer::Accept,
+                Ask::Frame(_) => Answer::EventsThenClose(
+                    vec![json!({ "type": "response.created", "response": { "id": "resp_1" } })],
+                    1008,
+                    REASON,
+                ),
+            })
+            .await;
+            let client = ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), TOKEN));
+            let events = drain(&client, opts(ContextId::new()), vec![Message::user("go")]).await;
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("{events:?}") };
+            assert!(!error.message.contains(TOKEN), "the echoed bearer must be redacted: {}", error.message);
+            assert!(!error.message.contains("sk-echo"), "no fragment of the token survives escaping: {}", error.message);
+            assert!(error.message.contains("[redacted]"), "{}", error.message);
+        }
+
         /// A continuation the server rejects is sent once more in full on a
         /// new connection, whichever shape the error takes: the code under
         /// `error`, or at the top level.
