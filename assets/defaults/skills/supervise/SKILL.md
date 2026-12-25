@@ -19,13 +19,25 @@ Before reading a long record again, name the missing fact. Use a block id, test 
 
 ## Give work away before filling the wait
 
-Handle a small check yourself. Delegate an outcome that someone else can verify independently. Give each writer a distinct set of paths and each shared resource, such as a build target, one scheduler. Start independent work together; serialize only the parts that compete.
+Handle a small check yourself. Delegate outcomes that another seat can verify independently.
+
+- **Disjoint file ownership:** When launching parallel writers in one checkout, give each writer an explicit path list and name the paths other active workers own. Keep shared files (`Cargo.toml`, shared registries, `kernel.rs`) under one owner at a time. Start independent research, reviews, and disjoint edits together; serialize only the parts that compete.
+- **Reviewer routing and console quiet:** Spawn `exec`-heavy workers under a distinct worker character (`actor`, `coder`, or another dedicated worker character) rather than your own character. A child sharing your performer hits the self-approval boundary and routes asks to the person's console; a distinct worker character routes routine asks to you. Batch console-only actions (such as `kj character`, `kaijutsu-server rc reseed`, and `git push`) into one copy-ready block for the person instead of sending them one at a time.
+- **Share findings immediately:** When a parallel researcher uncovers a constraint that changes an active writer's design, drift the finding into the writer right away rather than waiting for the first pass to finish.
 
 To open a tracked assignment that delivers its reply back to you, send one literal foreground shell command with flags before the message: `kj drift push '<target>' --assign --reply-to . '<brief>'`. Follow open assignments, reply addresses, and completion records with `kj drift assignments`, and read an actor's durable notebook at `@actor/<actor-id>/work`.
 
 > Reproduce the selection bug on B. Write only the client tests. Stop at a failing assertion and a passing neighboring control. Return the test names, the changed paths, and the exact patch identity. The build owner runs the tests.
 
 This lets the author keep working knowledge and the supervisor check the claim without reading every intermediate command. If a newly discovered fix crosses ownership, settle that boundary before either writer continues. A capability appearing in a loadout does not change the assignment.
+
+## Cross-family review and context lifecycle
+
+Do not rely on one model family to self-certify non-trivial edits before commit. Pair a different model family for read-only review against exact file paths, `git diff --check`, and the stated invariants (for example, DeepSeek reviews Gemini or GPT edits; `gpt-plan` Sol reviews DeepSeek edits).
+
+- **Keep the reviewer available through fix cycles:** When a reviewer returns `CHANGES-NEEDED`, drive the author with the exact cited findings and leave the reviewer context live until it signs off `GO`. A re-review in the same context takes one short turn and checks whether the fix introduced a new edge case.
+- **Archive finished read-only seats:** Once a one-shot researcher or signed-off reviewer has delivered its report, archive it (`kj context archive '<id>' --confirm`) so `kj context status --supervisor .` stays focused on active work.
+- **Keep one campaign board topic for multi-wave work:** Post the objective, active workers, review status, and next wave on one shared board topic and reply as each wave lands. This gives the person and successor contexts one durable checkpoint without re-reading raw drifts.
 
 ## Verify the recipient before dispatch
 
@@ -43,7 +55,7 @@ Use the host's agreed lock and a separate target for each independent build. A p
 
 ## Act on a change
 
-- **Ask:** Check the actual caller, action, target and scope. Answer only asks routed to you. An approval may run the original operation; read its receipt before doing anything again. On denial, explain the stop and give the owner an allowed next step.
+- **Ask:** Check the actual caller, action, target and scope. Answer only asks routed to you. An approval may run the original operation; read its receipt before doing anything again. Keep routine ask-approval acknowledgments to one line. On denial, explain the stop and give the owner an allowed next step.
 - **Blocked dependency:** If the same external failure starts creating asks across workers, pause new dispatches. Keep outstanding receipts, tell the decision owner once, and agree on a condition for resuming. Don't turn a quota error into a stream of probes.
 - **Result:** Compare the revision and checks with the brief. Ask which assertion failed and which neighboring control reached the same path. A fixture that ran out of scripted replies didn't test the result. A passing race test proves little if the client never sent the competing request. Give an independent reviewer the pinned candidate and the claim to check, not just the author's conclusion.
 - **Several reports:** Use `reconcile-reports` to find gaps and contradictions. If the changes share a limit or a command table, check the combination too. Two separate passes don't prove the combined help fits.
