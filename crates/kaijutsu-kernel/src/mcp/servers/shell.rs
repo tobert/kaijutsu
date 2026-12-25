@@ -336,7 +336,6 @@ impl ShellServer {
     /// Whether this shell call may carry a kernel-bound model request origin.
     /// Only the real writable foreground model shell qualifies: read-only,
     /// background, replay, hook, rc and joined shells never claim an origin.
-    #[cfg(feature = "actor-delivery")]
     fn model_shell_origin(
         &self,
         params: &ShellParams,
@@ -440,7 +439,6 @@ impl McpServerLike for ShellServer {
         // An approved writable submission carries the directory it authorized.
         let mut cwd_source = ShellCwd::Context;
         let mut judged = Vec::new();
-        #[cfg(feature = "actor-delivery")]
         let mut shell_origin = self.model_shell_origin(&parsed, &ctx.inv);
         if !self.read_only {
             // A submission that does not parse is refused here, before the
@@ -465,7 +463,6 @@ impl McpServerLike for ShellServer {
                     ctx.inv.clone(),
                 )
             };
-            #[cfg(feature = "actor-delivery")]
             if let Some(origin) = shell_origin.as_mut() {
                 origin.delivery = match crate::kj::drift::ActorPlan::capture(&dispatcher.kernel_db().lock(), &caller, &parsed.command) {
                     Ok(plan) => plan.map(Arc::new),
@@ -477,12 +474,17 @@ impl McpServerLike for ShellServer {
             // allowed; a retry of the same call does not.
             let gate_config =
                 crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
-            #[cfg(feature = "actor-delivery")]
-            if let Some(plan) = shell_origin.as_ref().and_then(|origin| origin.delivery.as_ref())
-                && let Ok(config) = &gate_config
-                && let Err(why) = plan.authorize(&dispatcher.kernel_db().lock(), &caller, config)
-            {
-                return Ok(rejected(&format!("kj drift: {why}; assignments need a standing allow, not approval replay. Nothing was sent.")));
+            if let Some(plan) = shell_origin.as_ref().and_then(|origin| origin.delivery.as_ref()) {
+                match &gate_config {
+                    Ok(config) => {
+                        if let Err(why) = plan.authorize(&dispatcher.kernel_db().lock(), &caller, config) {
+                            return Ok(rejected(&format!("kj drift: {why}; assignments need a standing allow, not approval replay. Nothing was sent.")));
+                        }
+                    }
+                    Err(e) => {
+                        return Ok(rejected(&format!("kj drift: cannot check delivery policy ({e}); nothing was sent.")));
+                    }
+                }
             }
             let outcome = crate::kj::gate::run_gate(
                 dispatcher.kernel(),
@@ -573,14 +575,8 @@ impl McpServerLike for ShellServer {
         };
         let shell_name = if self.read_only { "model-shell-ro" } else { "model-shell" };
         let shell_policy = if self.read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent };
-        #[cfg(feature = "actor-delivery")]
         let built = EmbeddedKaish::for_context_with_origin(
             &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source, shell_origin,
-        )
-        .await;
-        #[cfg(not(feature = "actor-delivery"))]
-        let built = EmbeddedKaish::for_context(
-            &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source,
         )
         .await;
         let kaish = built.map_err(|e| McpError::Protocol(format!("materialize context shell: {e}")))?;
@@ -894,7 +890,6 @@ mod tests {
         assert!(out.contains("hello-shell"), "stdout missing, got: {out:?}");
     }
 
-    #[cfg(feature = "actor-delivery")]
     #[tokio::test]
     async fn actor_delivery_crosses_the_gated_shell_as_one_literal_call() {
         use crate::kj::test_helpers::register_rooted_context;
@@ -934,7 +929,6 @@ mod tests {
         assert_eq!(drifts().len(), 1);
     }
 
-    #[cfg(feature = "actor-delivery")]
     async fn actor_caller(broker: &Arc<Broker>, d: &crate::kj::KjDispatcher, context: ContextId) -> CallContext {
         use crate::kj::test_helpers::test_reviewer_principal;
         use kaijutsu_types::{BlockId, TurnId};
@@ -959,7 +953,6 @@ mod tests {
         caller
     }
 
-    #[cfg(feature = "actor-delivery")]
     #[tokio::test]
     async fn actor_delivery_retry_uses_the_original_push_policy_and_exact_message() {
         use crate::kj::test_helpers::register_rooted_context;
@@ -998,7 +991,6 @@ mod tests {
         assert_eq!(d.kernel_db().lock().actor_assignments(&cc.inv).unwrap()[0].state, "open");
     }
 
-    #[cfg(feature = "actor-delivery")]
     #[tokio::test]
     async fn actor_delivery_reply_can_use_an_actual_direct_edge_but_not_a_label() {
         use crate::kj::test_helpers::register_rooted_context;
@@ -1032,7 +1024,6 @@ mod tests {
     /// Only the real writable foreground model shell can hand the bound
     /// request origin to its `kj` builtin. Read-only and background calls,
     /// unbound invocations, and shells rebuilt from variables carry nothing.
-    #[cfg(feature = "actor-delivery")]
     #[test]
     fn only_a_writable_foreground_model_shell_carries_request_origin() {
         use crate::invocation::Invocation;

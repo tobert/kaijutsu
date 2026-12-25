@@ -33,7 +33,7 @@ jq -n -c --argjson run "$example_run" '$run | [
 
 The shell passes the record as data through `--argjson`. The single-quoted filter runs in `jq`, so `$id` belongs to the filter. If you already have a complete JSON document on stdin, start the filter at `[` and omit `-n`, `--argjson` and `$run |`.
 
-For real work, check that the source succeeded and the data is complete before extracting fields. A truncated preview, a missing outcome, or an inaccessible source means unknown, not a pass or an empty queue. Match the assignment, revision and attempt as well as the operation. Keep the original receipts; this summary only tells you where to look.
+For real work, check that the source succeeded and the data is complete before extracting fields. Start from `kj --json drift assignments` for expected assignments and reply records, and `kj --json context status --supervisor .` for live placement, turn state, pending asks, and latest operation receipts. A truncated preview, a missing outcome, or an inaccessible source means unknown, not a pass or an empty queue. Match the assignment, revision and attempt as well as the operation. Keep the original receipts; this summary only tells you where to look.
 
 ## Which claim did the check prove?
 
@@ -44,6 +44,6 @@ For real work, check that the source succeeded and the data is complete before e
 | Merged | The intended branch contains the verified change and preserves concurrent edits. A detached commit is not a landing. |
 | Deployed | An independent operator verified the installed artifact and effective configuration, checked the running service and exercised the affected caller. A build is not a rollout. |
 
-If a configuration file differs from today's default, compare it to the previous shipped versions before calling it a local edit. Preserve deliberate differences. Check what the upgrade actually replaces and what rollback restores, including missing files and links. A new default on disk does not prove that an existing context uses it.
+If a configuration file differs from today's default, compare it to the previous shipped versions before calling it a local edit. Use `kj skill read 'config-update'` for rc, skill, `gate.toml`, and `authority.toml` diffing. Preserve deliberate differences. Check what the upgrade actually replaces and what rollback restores, including missing files and links. A new default on disk does not prove that an existing context uses it.
 
 If a reviewer reports a problem after a green run, check the test selection first. A test that was filtered out didn't pass. Then check how far the relevant test got: a setup failure and a failed assertion about the result call for different repairs. Record which earlier claim the new evidence replaces and which other claims still stand.

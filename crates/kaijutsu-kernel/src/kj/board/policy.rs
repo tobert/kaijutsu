@@ -439,7 +439,6 @@ impl KjDispatcher {
             }
             None => None,
         };
-        #[cfg(feature = "actor-delivery")]
         if db.require_actor_board_writer(board.board_id, &caller.inv).map_err(|e| e.to_string())?.is_some() {
             // A character-level review cannot stand in for the writing actor.
             if matches!(gate, Some(ConfigTierOverride::Deny | ConfigTierOverride::Ask)) {

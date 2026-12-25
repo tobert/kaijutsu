@@ -1816,7 +1816,7 @@ impl BeatScheduler {
                         db.get_context(att.context_id)
                             .ok()
                             .flatten()
-                            .is_some_and(|ctx| !ctx.is_archived())
+                            .is_some_and(|ctx| !ctx.is_archived() && ctx.concluded_at.is_none())
                     })
                     .collect::<Vec<_>>()
             };
@@ -5489,14 +5489,15 @@ mod tests {
         let (kernel, documents, db, ctx_watch) = db_backed_kernel_and_docs().await;
         let ctx_stopped = ContextId::new();
         let ctx_music = ContextId::new();
-        for ctx in [ctx_stopped, ctx_music] {
+        let ctx_concluded = ContextId::new();
+        for ctx in [ctx_stopped, ctx_music, ctx_concluded] {
             let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
             db.lock().insert_context_with_document(&kaijutsu_kernel::ContextRow {
                 context_id: ctx, label: None, system_prompt: None,
                 context_state: kaijutsu_types::ContextState::Live,
                 created_at: 0, created_by: PrincipalId::system(),
                 forked_from: None, fork_kind: None, archived_at: None,
-                concluded_at: None, last_activity_at: None, promoted_at: None,
+                concluded_at: (ctx == ctx_concluded).then_some(100), last_activity_at: None, promoted_at: None,
                 demoted_at: None, paused_at: None, workspace_id: None,
                 preset_id: None, origin_host: None, performer: None,
                 supervisor_ctx: None, persona: None, board_id: None,
@@ -5505,6 +5506,7 @@ mod tests {
         }
         let watch = TrackId::new("banto-watch").unwrap();
         let stopped_watch = TrackId::new("paused-watch").unwrap();
+        let concluded_watch = TrackId::new("concluded-watch").unwrap();
         let music = TrackId::new("bass").unwrap();
         {
             let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
@@ -5514,11 +5516,14 @@ mod tests {
             sched.attach(stopped_watch.clone(), ctx_stopped, slow_attachment(), slow_policy()).unwrap();
             sched.play(&stopped_watch, base);
             sched.stop(&stopped_watch);
+            sched.attach(concluded_watch.clone(), ctx_concluded, slow_attachment(), slow_policy()).unwrap();
+            sched.play(&concluded_watch, base);
             sched.attach(music.clone(), ctx_music, slow_attachment(), slow_policy()).unwrap();
             sched.play(&music, base);
         }
         assert!(db.lock().set_track_autostart("banto-watch", true).unwrap());
         assert!(db.lock().set_track_autostart("paused-watch", true).unwrap());
+        assert!(db.lock().set_track_autostart("concluded-watch", true).unwrap());
         // `bass` keeps the default autostart = false.
 
         // Simulate cold restart: fresh scheduler restores only `banto-watch`.

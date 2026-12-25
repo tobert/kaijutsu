@@ -54,7 +54,6 @@ impl KjDispatcher {
         caller: &KjCaller,
         db: &KernelDb,
     ) -> Result<WriteDecision, String> {
-        #[cfg(feature = "actor-delivery")]
         if db.actor_board_owner(board.board_id).map_err(|e| e.to_string())?.is_some() {
             return match admit {
                 Admit::Direct => Ok(WriteDecision::PublishActor),
@@ -224,15 +223,12 @@ impl KjDispatcher {
 
 pub(super) enum WriteDecision {
     PublishDirect,
-    #[cfg(feature = "actor-delivery")]
     PublishActor,
     HoldForReview { reviewer: PrincipalId },
 }
 
 impl WriteDecision {
     pub(super) fn records_topic(&self) -> bool {
-        #[cfg(feature = "actor-delivery")]
-        if matches!(self, Self::PublishActor) { return true; }
-        false
+        matches!(self, Self::PublishActor)
     }
 }

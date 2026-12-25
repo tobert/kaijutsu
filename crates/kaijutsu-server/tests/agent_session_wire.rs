@@ -101,7 +101,6 @@ fn shipped_claude_and_gemini_split_native_from_client_sessions() {
 
             // A session binding alone does not imply client placement. This
             // fixture checks both placements for the very same character.
-            #[cfg(feature = "actor-projection")]
             for (context, projected) in [(native, true), (attached.context_id, false)] {
                 let argv = ["context".into(), "info".into(), context.to_hex()];
                 let result = kernel.execute_kj_quiet(root, &argv).await.unwrap();

@@ -619,7 +619,6 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 
     let forked_kind = row.fork_kind.as_ref().map(|k| format!("{k:?}"));
     let supervisor_json = supervisor.as_ref().map(|s| super::context::context_json(db, s));
-    #[cfg(feature = "actor-projection")]
     let supervisor_json = {
         let mut parent = supervisor_json;
         if let Some(actor) = db.actor_instance(id).map_err(|e| format!("actor lookup: {e}"))? {

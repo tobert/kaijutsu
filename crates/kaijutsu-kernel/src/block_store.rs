@@ -669,7 +669,6 @@ impl BlockStore {
             status,
             content_type,
             false,
-            #[cfg(feature = "actor-delivery")]
             None,
         )
     }
@@ -700,12 +699,10 @@ impl BlockStore {
             Status::Pending,
             content_type,
             true,
-            #[cfg(feature = "actor-delivery")]
             None,
         )
     }
 
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn create_actor_topic(
         &self, topic: &crate::kernel_db::BoardTopicRow, inv: &crate::invocation::Invocation, text: &str,
     ) -> BlockStoreResult<BlockId> {
@@ -727,7 +724,6 @@ impl BlockStore {
         status: Status,
         content_type: ContentType,
         excluded: bool,
-        #[cfg(feature = "actor-delivery")]
         actor_post: Option<(&crate::kernel_db::BoardTopicRow, &crate::invocation::Invocation)>,
     ) -> BlockStoreResult<BlockId> {
         use dashmap::mapref::entry::Entry;
@@ -784,7 +780,6 @@ impl BlockStore {
                     let rows_wanted = kind != DocKind::File && self.block_rows_wanted();
                     match db_guard.insert_document_with_op_then(&row, FIRST_SEQ, &payload_bytes, |db| {
                         if rows_wanted { db.apply_block_rows(context_id, &payload, &entry.doc, version)?; }
-                        #[cfg(feature = "actor-delivery")]
                         if let Some((topic, inv)) = actor_post {
                             db.insert_topic(topic)?;
                             db.record_actor_post(topic.board_id, inv, block_id)?;
@@ -807,7 +802,6 @@ impl BlockStore {
                                 .store(payload_bytes.len() as u64, Ordering::SeqCst);
                         }
                         Err(KernelDbError::DuplicateDocument(id)) => {
-                            #[cfg(feature = "actor-delivery")]
                             if actor_post.is_some() || db_guard.actor_topic_board(id)
                                 .map_err(|e| BlockStoreError::Db(e.to_string()))?.is_some()
                             {
@@ -1194,7 +1188,6 @@ impl BlockStore {
     ) -> BlockStoreResult<T> {
         // Topic ownership is immutable. Refuse generic writers before they
         // change the resident document, including writers outside `kj`.
-        #[cfg(feature = "actor-delivery")]
         if entry.kind == DocKind::Topic && let Some(handle) = self.journaling_db()? {
             let guard;
             let db = match db_guard.as_deref() {
@@ -1545,7 +1538,6 @@ impl BlockStore {
         Ok((ops, vec![event], id))
     }
 
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn reply_to_actor_topic(
         &self, topic: &crate::kernel_db::BoardTopicRow, inv: &crate::invocation::Invocation,
         parent: Option<&BlockId>, text: &str,
@@ -1567,18 +1559,17 @@ impl BlockStore {
     /// under both guards so a stale turn can't edit or moderate a successor's
     /// posts after the dispatcher has released its read lock.
     fn accept_post_change(
-        &self, context_id: ContextId, _block: &BlockId, _inv: Option<&crate::invocation::Invocation>,
+        &self, context_id: ContextId, block: &BlockId, inv: Option<&crate::invocation::Invocation>,
         mutate: impl FnOnce(&mut DocumentEntry) -> BlockStoreResult<(SyncPayload, Vec<BlockFlow>, ())>,
     ) -> BlockStoreResult<()> {
-        #[cfg(feature = "actor-delivery")]
-        if let Some(inv) = _inv && let Some(handle) = self.journaling_db()? {
+        if let Some(inv) = inv && let Some(handle) = self.journaling_db()? {
             let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
             let db = handle.lock();
             if let Some(board) = db.actor_topic_board(context_id).map_err(|e| BlockStoreError::Db(e.to_string()))? {
                 let check = |db: &KernelDb| {
                     let owner = db.require_actor_board_writer(board, inv)?;
-                    if owner.is_none() || _block.context_id != context_id || _block.principal_id != inv.actor_id
-                        || db.actor_post_author(*_block)? != owner
+                    if owner.is_none() || block.context_id != context_id || block.principal_id != inv.actor_id
+                        || db.actor_post_author(*block)? != owner
                     {
                         return Err(KernelDbError::Validation("the post does not belong to this actor".into()));
                     }
@@ -4758,9 +4749,7 @@ pub fn shared_block_store_with_db(
     ))
 }
 
-#[cfg(feature = "actor-delivery")]
 mod actor_delivery;
-#[cfg(feature = "actor-delivery")]
 mod actor_reminders;
 
 #[cfg(test)]

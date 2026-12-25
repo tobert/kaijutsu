@@ -337,4 +337,64 @@ impl KernelDb {
         let message = self.checked_message(delivery)?;
         self.finish_actor_delivery(message, block, delivery.issuer.context_id)
     }
+
+    pub(crate) fn actor_assignment_context(&self, id: ActorRequestId) -> KernelDbResult<ContextId> {
+        let worker: ActorInstanceId = self
+            .conn
+            .query_row(
+                "SELECT worker FROM actor_assignments WHERE assignment_id = ?1",
+                [blob_param(id.0.as_bytes())],
+                |r| Ok(ActorInstanceId(uuid::Uuid::from_bytes(r.get(0)?))),
+            )
+            .optional()?
+            .ok_or_else(|| invalid("no such actor assignment"))?;
+        if let Some(live) = self.actor_by_id(worker)? {
+            return Ok(live.current_context);
+        }
+        if let Ok(cp) = self.actor_checkpoint(worker) {
+            return Ok(cp.previous);
+        }
+        self.conn
+            .query_row(
+                "SELECT context_id FROM actor_memberships WHERE instance_id = ?1 ORDER BY generation DESC LIMIT 1",
+                [blob_param(worker.0.as_bytes())],
+                |r| read_context_id(r, 0),
+            )
+            .optional()?
+            .ok_or_else(|| invalid("the assignment's worker has no context"))
+    }
+
+    /// Transition a queued, open, or replying assignment to cancelled and drop
+    /// any pending inbox row for it so dormant wake and retire can proceed.
+    pub(crate) fn cancel_actor_assignment(&self, id: ActorRequestId) -> KernelDbResult<(ActorInstanceId, String)> {
+        self.in_transaction(|db| {
+            let (worker, state): (ActorInstanceId, String) = db
+                .conn
+                .query_row(
+                    "SELECT worker, state FROM actor_assignments WHERE assignment_id = ?1",
+                    [blob_param(id.0.as_bytes())],
+                    |r| Ok((ActorInstanceId(uuid::Uuid::from_bytes(r.get(0)?)), r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| invalid("no such actor assignment"))?;
+            if !matches!(state.as_str(), "queued" | "open" | "replying") {
+                return Err(KernelDbError::Validation(format!("assignment '{}' is already {state}", id.to_hex())));
+            }
+            if db.conn.execute(
+                "UPDATE actor_assignments SET state = 'cancelled', completed_at = ?2
+                 WHERE assignment_id = ?1 AND state IN ('queued', 'open', 'replying')",
+                params![blob_param(id.0.as_bytes()), now_millis()],
+            )? != 1
+            {
+                return Err(invalid("the assignment changed during cancel"));
+            }
+            db.conn.execute(
+                "DELETE FROM actor_inbox WHERE message_id IN (
+                     SELECT message_id FROM actor_messages WHERE assignment_id = ?1
+                 )",
+                [blob_param(id.0.as_bytes())],
+            )?;
+            Ok((worker, state))
+        })
+    }
 }

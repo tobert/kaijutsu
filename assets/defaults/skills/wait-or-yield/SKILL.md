@@ -9,7 +9,7 @@ description: Choose between a bounded wait, ending a turn with a way back, and h
 
 ## Make one decision before you stop
 
-Complete this sentence: “I still own ___; when ___ changes, I will ___.” If you no longer own the work, report the outcome and what remains unverified through the assignment's completion route, such as `done` for a worker that has it. If you own a decision you can make now, make it first.
+Complete this sentence: "I still own ___; when ___ changes, I will ___." If you no longer own the work, report the outcome and what remains unverified through the assignment's completion route, such as `done` for a worker that has it. If you own a decision you can make now, make it first.
 
 | Situation | Choice |
 |---|---|
@@ -21,9 +21,9 @@ Complete this sentence: “I still own ___; when ___ changes, I will ___.” If 
 ## Check the return path
 
 1. **Catch up first.** A new `kj wait --from` starts at the current delivery position, not at the start of the assignment. If a reply might already have arrived, check the named exchange. Resume with the returned cursor for this context and sender, including after a timeout. A matching sender can have several assignments; verify which result arrived.
-2. **Choose one owner.** Prefer an existing completion signal to a second timer. A ping asks for attention; it doesn't attest to success or guarantee interruption of a foreground wait. An RC `tick` hook needs an attached, active track. Check the effective schedule and what the hook does, not just the default file. If you ask a monitor for a check, specify when to stop checking. A request isn't confirmation.
+2. **Choose one owner.** Prefer an existing completion signal to a second timer. A ping asks for attention; it doesn't attest to success or guarantee interruption of a foreground wait. An RC `tick` hook needs an attached, active track (inspect the effective plan with `kj rc plan '<character>' tick`; operators persist a watch track across restarts with `kj transport autostart on --track '<track>'`). Check the effective schedule and what the hook does, not just the default file. If you ask a monitor for a check, specify when to stop checking. A request isn't confirmation.
 3. **Keep the deadline.** A timeout, unrelated message, or repeated status check is not progress. Reassess only the decision that was due. If a wait would hide an urgent response, shorten it or end the turn with a confirmed return path. Don't cancel the underlying work just to stop waiting.
-4. **Reconcile on return.** Read the receipt before retrying. Several signals can refer to one result. Check for a newer stop or change of authority. After rotation, check the old context's last exchange and verify what the successor can read and what will wake it. A drift cursor belongs to one context and sender. If you can't recover a result, report the gap.
+4. **Reconcile on return.** Read the receipt before retrying. Several signals can refer to one result. Check for a newer stop or change of authority. After rotation (`kj context rotate --handoff '<brief>' --continue` starts the successor once this turn ends; omit `--continue` to leave it idle), check the old context's last exchange and verify what the successor can read and what will wake it. `@actor/self/work` and open assignments follow rotation; a drift cursor belongs to one context and sender. If you can't recover a result, report the gap.
 
 ## Wait for one peer without losing an early reply
 

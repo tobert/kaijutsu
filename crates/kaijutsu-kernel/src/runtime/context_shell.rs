@@ -152,7 +152,6 @@ impl EmbeddedKaish {
     /// Only the real writable foreground model shell calls this; the origin is
     /// dropped unless the policy is `Agent` (never Approved replay, Rc, ReadOnly
     /// or Internal) and is handed only to `KjBuiltin`.
-    #[cfg(feature = "actor-delivery")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn for_context_with_origin(
         dispatcher: &KjDispatcher,
@@ -191,7 +190,6 @@ impl EmbeddedKaish {
             ShellPolicy::Approved(planned) => Some(planned.clone()),
             _ => None,
         };
-        #[cfg(feature = "actor-delivery")]
         let carries_model_origin = matches!(&policy, ShellPolicy::Agent);
         // A model-facing shell cuts output at the context's preview limit.
         let (privileged, read_only, model_facing) = match policy {
@@ -200,10 +198,7 @@ impl EmbeddedKaish {
             ShellPolicy::ReadOnly => (false, true, true),
             ShellPolicy::Rc(_) => (true, false, false),
         };
-        #[cfg(feature = "actor-delivery")]
         let origin = (carries_model_origin && !read_only).then_some(origin).flatten();
-        #[cfg(not(feature = "actor-delivery"))]
-        let _ = origin;
         // Fresh, isolated session map: this kaish lives for one invocation and
         // tracks exactly one session→context mapping. No cross-invocation
         // leakage, nothing to evict.
@@ -262,7 +257,6 @@ impl EmbeddedKaish {
                     block_source,
                     privileged, read_only, approved,
                 );
-                #[cfg(feature = "actor-delivery")]
                 let kj = kj.with_origin(origin);
                 tools.register(kj);
                 // The read-only interpreter replaces curl with an explicit

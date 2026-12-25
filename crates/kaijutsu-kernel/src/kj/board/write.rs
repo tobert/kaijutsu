@@ -60,7 +60,6 @@ impl KjDispatcher {
         desc: &str,
         caller: &KjCaller,
     ) -> KjResult {
-        #[cfg(feature = "actor-delivery")]
         if slug.starts_with("@actor/") {
             if for_character.is_some() || policy_str != "open" {
                 return KjResult::Err("kj board create: actor boards accept only their owner's writes; omit --for and --policy".into());
@@ -189,7 +188,6 @@ impl KjDispatcher {
                 .map_err(|e| refuse(format!("kj board set: {e}")))?;
             self.authorize_board(BoardVerb::Set, &board, None, None, None, caller, db)
                 .map_err(&mut refuse)?;
-            #[cfg(feature = "actor-delivery")]
             if policy.is_some() && db.actor_board_owner(board.board_id)?.is_some() {
                 return Err(refuse("kj board set: actor boards accept only their owner's writes; omit --policy".into()));
             }
@@ -207,7 +205,6 @@ impl KjDispatcher {
             .unwrap_or(board);
         let label = format_board_label(&db, updated.board_id);
         let policy = updated.write_policy.as_str();
-        #[cfg(feature = "actor-delivery")]
         let policy = if label.starts_with("@actor/") { "owner-only" } else { policy };
         KjResult::ok_with_data(
             format!("updated board '{label}' [{policy}]"),
@@ -437,7 +434,6 @@ impl KjDispatcher {
             post_count: if matches!(decision, WriteDecision::HoldForReview { .. }) { 0 } else { 1 },
         };
         let block_id = match decision {
-            #[cfg(feature = "actor-delivery")]
             WriteDecision::PublishActor => self.block_store().create_actor_topic(&topic_row, &caller.inv, text),
             WriteDecision::PublishDirect => self.block_store().create_document_with_block(
                 doc_id,
@@ -658,7 +654,6 @@ impl KjDispatcher {
         }
 
         let block_id = match decision {
-            #[cfg(feature = "actor-delivery")]
             WriteDecision::PublishActor => self.block_store().reply_to_actor_topic(&topic, &caller.inv, parent_id.as_ref(), text),
             WriteDecision::PublishDirect => self.block_store().insert_block_as(
                 topic.document_id,

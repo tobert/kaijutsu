@@ -139,6 +139,7 @@ allow = [
   "kj board resolve",
   "kj board reopen",
   "kj ping",             # opaque wake signal; consoles and opted-out characters still refuse
+  "kj yield",            # explicit turn yield; must be allowed outright (no approval prompt)
   "kj block create",
   "kj block append",
   "kj stage include",
@@ -180,6 +181,11 @@ allow = [
 allow = ["kj drift push"]
 
 [rc.gemini]
+allow = ["kj drift push"]
+
+# Replies to explicit assignments (.reply-to) and --assign dispatches need a
+# standing allow. Console destinations still hold for the person's approval.
+[rc.actor]
 allow = ["kj drift push"]
 
 [rc.banto]

@@ -61,13 +61,6 @@ BEGIN SELECT RAISE(ABORT, 'actor post authors are immutable'); END;
 
 fn invalid(reason: impl Into<String>) -> KernelDbError { KernelDbError::Validation(reason.into()) }
 
-impl ActorInstanceId {
-    pub(crate) fn parse_hex(s: &str) -> Option<Self> {
-        if s.len() != 32 { return None; }
-        uuid::Uuid::try_parse(s).ok().map(Self)
-    }
-}
-
 impl KernelDb {
     pub(crate) fn notebook_actor(&self, inv: &Invocation, address: &str) -> KernelDbResult<ActorInstanceId> {
         if address == "self" {

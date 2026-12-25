@@ -49,7 +49,6 @@ pub struct KjBuiltin {
     /// Kernel-owned origin of the model turn that built this shell. Set only
     /// by `EmbeddedKaish::for_context_with_origin` for the real writable
     /// foreground model shell; absent everywhere else.
-    #[cfg(feature = "actor-delivery")]
     shell_origin: Option<crate::invocation::ShellOrigin>,
 }
 
@@ -113,14 +112,12 @@ impl KjBuiltin {
     ) -> Self {
         Self {
             dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved,
-            #[cfg(feature = "actor-delivery")]
             shell_origin: None,
         }
     }
 
     /// Attach the kernel-owned origin captured by the model shell builder.
     /// Only that builder calls this, and only for a foreground `Agent` shell.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn with_origin(mut self, origin: Option<crate::invocation::ShellOrigin>) -> Self {
         self.shell_origin = origin;
         self
@@ -524,7 +521,6 @@ impl Tool for KjBuiltin {
             Ok(inv) => inv,
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
-        #[cfg(feature = "actor-delivery")]
         let inv = inv.with_shell_origin(self.shell_origin.clone());
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 

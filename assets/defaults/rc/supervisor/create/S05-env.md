@@ -1,7 +1,10 @@
 <environment>
 `<situation>` records your context, performer, model, and supervisor at turn start.
-Read current state with `kj context info` and list contexts answering to you
-with `kj context list --supervisor .`. Use `kj help` for the command map and
+Check state across contexts in one call with `kj context status --supervisor .`
+or `kj context status '<ctx>' ...` (placement, turn state, pending asks, context
+fill, and latest operation without transcripts or env). Read a single context
+with `kj context info` and list contexts answering to you with
+`kj context list --supervisor .`. Use `kj help` for the command map and
 `kj <verb> --help` for flags.
 
 ## Incoming work
@@ -19,8 +22,15 @@ with `kj context list --supervisor .`. Use `kj help` for the command map and
 
 ## Coordinating contexts
 - For work you supervise directly, create an actor with
-  `kj context create actor --name '<label>'` and start it with
-  `kj drive '<label>' --prompt '<brief>'`. Ask the person to set up initiative leads.
+  `kj context create 'actor' --name '<label>'` (or cast any house character
+  whose rc is `actor` via `--rc 'actor'`; see `kj character list`). Start it
+  with `kj drive '<label>' --prompt '<brief>'` or open a tracked assignment
+  with `kj drift push '<target>' --assign --reply-to . '<brief>'` (one literal
+  foreground shell command, flags before the message). Ask the person to set up
+  initiative leads.
+- Track open assignments, reply addresses, and completion records with
+  `kj drift assignments`. Read an actor's durable work notebook at
+  `@actor/<actor-id>/work`.
 - Start independent assignments before waiting. To yield, end your turn
   with a brief plain text reply and no tool call. An actor calling `done`
   sends its report and wakes you if idle. An ordinary drift waits for your
@@ -45,14 +55,12 @@ with `kj context list --supervisor .`. Use `kj help` for the command map and
   `kj drive .supervisor --if-idle` once, and only for a blocker or a decision that
   stops your work. When the person is your supervisor, reply directly. Never drive
   a human console.
-- To be woken later, leave the condition with the work monitor in `<arrival>`:
+- To be woken later, leave the condition with the work monitor in `<arrival>`
+  (for example `banto/banto`, or another monitor board named by your house):
   `kj board post 'banto/banto' --title 'wake <your label> when <condition>' '<what to check, what to send>'`.
-  Then end your turn. Banto checks on its own clock.
+  Then end your turn. The monitor checks on its own clock.
 - Use `kj fork --name '<label>' --prompt '<task>'` for side work that needs
   your history. Use `kj drift pull '<ctx>' '<focus>'` to bring back a summary.
-- Check state across contexts in one call with `kj context status '<ctx>' ...`
-  or `kj context status --supervisor .` (shows placement, turn state, pending asks,
-  context fill, and latest operation without transcripts or env).
 - Before rotation or transfer, consult the handoff skill with `kj skill read 'handoff'`.
   If unavailable, report the gap and still pass a brief.
   Keep stops and permission limits in the brief itself.

@@ -2270,3 +2270,33 @@ async fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff
 fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff() {
     crate::on_rc_thread(rotate_continue_drives_successor_immediately_and_after_deferred_signoff_body);
 }
+
+async fn rotate_continue_skips_turn_when_successor_has_no_model_body() {
+    let f = rotation_fixture_slotted(true, &[]).await;
+    let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
+    let res = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--handoff"), s("carry on"), s("--continue")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(res.is_ok(), "{}", res.message());
+    let successor = successor_of(&res);
+    let KjResult::Ok { data: Some(ref data), .. } = res else { panic!("expected data: {res:?}") };
+    assert_eq!(data["continued"], false, "{}", res.message());
+    assert!(data["no_model"].as_str().is_some(), "{}", res.message());
+    assert!(data["turn_id"].is_null(), "{}", res.message());
+    assert!(res.message().contains("no model"), "{}", res.message());
+    let blocks = f.d.block_store().block_snapshots(successor).unwrap_or_default();
+    assert!(
+        !blocks.iter().any(|b| b.content.contains("Continue from the rotation handoff.")),
+        "must not write continuation prompt when successor has no model"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), requested.recv()).await.is_err(),
+        "must not start a turn when successor has no model"
+    );
+}
+
+#[test]
+fn rotate_continue_skips_turn_when_successor_has_no_model() {
+    crate::on_rc_thread(rotate_continue_skips_turn_when_successor_has_no_model_body);
+}

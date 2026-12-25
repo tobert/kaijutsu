@@ -1,4 +1,3 @@
-#![cfg(feature = "actor-delivery")]
 //! Main-path rehearsal: borrow one dormant reviewer for two senders, start a
 //! tracked check, rotate the supervisor, race two wakes, answer both.
 

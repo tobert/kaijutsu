@@ -130,3 +130,71 @@ fn revoked_sender_grant_rolls_back_wake_and_leaves_inbox_and_checkpoint_intact()
     assert_eq!(db.actor_checkpoint(worker_id).unwrap().previous, previous);
     assert_eq!(db.actor_inbox(worker_id).unwrap().len(), 1, "letter stays queued");
 }
+
+#[test]
+fn cancel_unsticks_dormant_actor_with_revoked_inbox_letter_for_wake_and_retire() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_arc = Arc::new(parking_lot::Mutex::new(
+        KernelDb::open(dir.path().join("kernel.db")).unwrap(),
+    ));
+    let (ws, worker_id, previous, assignment_id, letters) = {
+        let mut db = db_arc.lock();
+        let f = fixture(&mut db);
+        let worker_id = db.suspend_actor(f.worker, None).unwrap();
+        let inv = issuing(&db, f.sender, f.requester);
+        let stmt = format!("kj drift push '{}' --assign --reply-to . 'goal'", worker_id.to_hex());
+        let (assignment_id, _) = db.queue_actor_assignment(&inv, worker_id, f.worker, "goal", &stmt).unwrap();
+        // Revoke sender's Drift grant so wake fails while the letter is queued.
+        db.upsert_context_binding(f.sender, &ContextToolBinding::new()).unwrap();
+        let letters = db.actor_inbox(worker_id).unwrap();
+        assert_eq!(letters.len(), 1);
+        assert_eq!(letters[0].assignment, assignment_id);
+        (f.ws, worker_id, f.worker, assignment_id, letters)
+    };
+
+    // Confirm retire is blocked and wake fails before cancel.
+    assert!(db_arc.lock().retire_actor(worker_id).is_err(), "queued assignment blocks retire");
+    let bus = Arc::new(FlowBus::new(64));
+    let store = crate::block_store::BlockStore::with_db_and_flows(
+        db_arc.clone(),
+        ws,
+        PrincipalId::system(),
+        bus,
+    );
+    let blocked_next = ContextId::new();
+    store
+        .create_document(blocked_next, crate::block_store::DocumentKind::Conversation, None)
+        .unwrap();
+    let entries: Vec<_> = letters.iter().cloned().map(|l| (l, None)).collect();
+    assert!(
+        store
+            .commit_actor_wake(
+                blocked_next,
+                &entries,
+                |db, write_ops| db.resume_actor_into(worker_id, previous, blocked_next, write_ops),
+                |tx, receipts| tx.accept_actor_inbox(worker_id, blocked_next, &letters, receipts, |_, _| Ok(())),
+            )
+            .is_err(),
+        "revoked sender blocks wake"
+    );
+
+    // Cancel transitions to cancelled and removes the inbox letter.
+    let (cancelled_worker, prev_state) = db_arc.lock().cancel_actor_assignment(assignment_id).unwrap();
+    assert_eq!(cancelled_worker, worker_id);
+    assert_eq!(prev_state, "queued");
+    assert!(db_arc.lock().actor_inbox(worker_id).unwrap().is_empty(), "inbox cleared");
+    assert!(
+        db_arc.lock().cancel_actor_assignment(assignment_id).is_err(),
+        "cancelling an already-cancelled assignment refuses cleanly"
+    );
+
+    // Both wake (into a fresh context) and suspend+retire now succeed.
+    let resumed = db_arc.lock().resume_actor(worker_id).unwrap();
+    assert_eq!(resumed.id, worker_id);
+    db_arc.lock().suspend_actor(resumed.current_context, None).unwrap();
+    db_arc.lock().retire_actor(worker_id).unwrap();
+    let summary = db_arc.lock().actor_summary(worker_id).unwrap().unwrap();
+    assert_eq!(summary.state, "retired");
+    assert_eq!(summary.inbox_count, 0);
+    assert!(summary.open_assignments.is_empty());
+}

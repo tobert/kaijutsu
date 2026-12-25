@@ -854,15 +854,20 @@ impl KjDispatcher {
         let mut turn_id: Option<String> = None;
         let mut continue_error: Option<String> = None;
         if continue_work {
-            match self.continue_rotated_successor(successor_id, caller) {
-                Ok(id) => {
-                    continued = true;
-                    msg.push_str(&format!("\nSuccessor turn started: {id}."));
-                    turn_id = Some(id);
-                }
-                Err(err) => {
-                    msg.push_str(&format!("\nSuccessor turn did not start: {err}."));
-                    continue_error = Some(err);
+            if no_model.is_some() {
+                msg.push_str("\nSuccessor turn did not start: successor has no model.");
+                continue_error = Some("successor has no model".to_string());
+            } else {
+                match self.continue_rotated_successor(successor_id, caller) {
+                    Ok(id) => {
+                        continued = true;
+                        msg.push_str(&format!("\nSuccessor turn started: {id}."));
+                        turn_id = Some(id);
+                    }
+                    Err(err) => {
+                        msg.push_str(&format!("\nSuccessor turn did not start: {err}."));
+                        continue_error = Some(err);
+                    }
                 }
             }
         }
@@ -1355,9 +1360,13 @@ impl KjDispatcher {
                     ));
                 }
                 if continue_successor {
-                    match self.continue_rotated_successor(successor, caller) {
-                        Ok(turn_id) => message.push_str(&format!("\nSuccessor turn started: {turn_id}.")),
-                        Err(err) => message.push_str(&format!("\nSuccessor turn did not start: {err}.")),
+                    if self.successor_no_model_notice(false, successor).is_some() {
+                        message.push_str("\nSuccessor turn did not start: successor has no model.");
+                    } else {
+                        match self.continue_rotated_successor(successor, caller) {
+                            Ok(turn_id) => message.push_str(&format!("\nSuccessor turn started: {turn_id}.")),
+                            Err(err) => message.push_str(&format!("\nSuccessor turn did not start: {err}.")),
+                        }
                     }
                 }
                 Ok(message)

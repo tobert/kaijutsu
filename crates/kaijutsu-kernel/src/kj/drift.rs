@@ -17,9 +17,7 @@ use super::format::format_drift_queue;
 use super::refs;
 use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
 
-#[cfg(feature = "actor-delivery")]
 mod actor;
-#[cfg(feature = "actor-delivery")]
 pub(crate) use actor::ActorPlan;
 
 enum DriftDeliveryOutcome {
@@ -166,21 +164,17 @@ enum DriftCommand {
         stage: bool,
         /// Open an assignment. Use one literal foreground model shell command.
         /// Put the options before the message. Cannot stage or summarize.
-        #[cfg(feature = "actor-delivery")]
         #[arg(long)]
         assign: bool,
         /// Reply address for --assign. Only `.` (the sending actor, the default) is accepted.
-        #[cfg(feature = "actor-delivery")]
         #[arg(long)]
         reply_to: Option<String>,
         /// With destination `.reply-to`, return one result to this assignment's sender.
         /// Use the full ID from `kj drift assignments` when several are open.
-        #[cfg(feature = "actor-delivery")]
         #[arg(long)]
         assignment: Option<String>,
         /// Retry to the same recipient under current policy. Give a full message ID
         /// from `kj drift assignments` instead of content or other options.
-        #[cfg(feature = "actor-delivery")]
         #[arg(long)]
         retry_message: Option<String>,
         /// Content to send (joined with spaces). Omit when using --summarize.
@@ -188,7 +182,6 @@ enum DriftCommand {
         content: Vec<String>,
     },
     /// List this actor's assignments, reply addresses, message IDs and completion records.
-    #[cfg(feature = "actor-delivery")]
     Assignments,
     /// Send an intentional notification drift to a target context (typically
     /// `.supervisor` or a person's console). Writes a durable notification drift
@@ -294,12 +287,10 @@ impl KjDispatcher {
             return denied;
         }
 
-        #[cfg(feature = "actor-delivery")]
         if parsed.command.addressed() {
             return self.actor_drift(argv, caller).await;
         }
         match parsed.command {
-            #[cfg(feature = "actor-delivery")]
             DriftCommand::Assignments => self.drift_assignments(caller),
             DriftCommand::Push {
                 dst,
@@ -1486,7 +1477,6 @@ impl Classify for DriftArgs {
 impl Classify for DriftCommand {
     fn effect(&self) -> Effect {
         match self {
-            #[cfg(feature = "actor-delivery")]
             DriftCommand::Assignments => Effect::Read,
             DriftCommand::Queue | DriftCommand::History { .. } => Effect::Read,
             DriftCommand::Push { .. }

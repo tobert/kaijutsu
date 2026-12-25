@@ -87,8 +87,6 @@ name = "session_scenario"
 path = "tests/session_scenario.rs"
 
 [features]
-actor-projection = ["kaijutsu-kernel/actor-projection"]
-actor-delivery = ["actor-projection", "kaijutsu-kernel/actor-delivery"]
 # EXPERIMENTAL. Compiles the in-process Monty guest into the kernel; it still
 # needs `--monty-experiment` at run time. No global allocator is installed, so
 # Monty's memory limit is not enforced (docs/monty-lab.md).

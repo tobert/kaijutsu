@@ -11,15 +11,10 @@
 mod common;
 mod support;
 
-#[cfg(feature = "actor-delivery")]
 mod actor_delivery_wire;
-#[cfg(feature = "actor-delivery")]
 mod actor_notebook_wire;
-#[cfg(feature = "actor-delivery")]
 mod actor_wake_wire;
-#[cfg(feature = "actor-delivery")]
 mod actor_rehearsal_wire;
-#[cfg(feature = "actor-projection")]
 mod actor_projection_wire;
 mod agent_session_wire;
 mod always_asks_wire;

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-#[cfg(feature = "actor-delivery")]
 #[path = "actor_tests.rs"]
 mod actor_tests;
 

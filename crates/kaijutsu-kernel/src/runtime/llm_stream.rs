@@ -29,7 +29,6 @@ use crate::runtime::interrupt::ContextInterruptState;
 use super::turn_state::{ConversationCache, Disposition, TurnLease};
 use crate::kj::yield_intent::YieldIntent;
 
-#[cfg(feature = "actor-delivery")]
 mod actor_reminders;
 mod instructions;
 mod lifetime;
@@ -2459,7 +2458,6 @@ async fn run_llm_stream(
     // It can join an existing system-message tool result; never inject a second
     // text copy or spend a separate turn to display it.
     let mut carried_input: Vec<kaijutsu_types::BlockId> = Vec::new();
-    #[cfg(feature = "actor-delivery")]
     match actor_reminders::emit(&documents, context_id, &messages, context_window) {
         Ok(true) => {
             deliver_live_input(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id,

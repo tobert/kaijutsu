@@ -10,14 +10,12 @@ use crate::{Kernel, kernel_db::{ContextRow, KernelDb}};
 /// In-memory admission and fence state for one context. Admissions do not
 /// survive restart, so one kernel sequencer owns this order; `ContextId` is
 /// globally unique, keeping independent kernels and tests disjoint.
-#[cfg(feature = "actor-delivery")]
 #[derive(Default)]
 struct ContextGate {
     admissions: usize,
     fenced: bool,
 }
 
-#[cfg(feature = "actor-delivery")]
 fn gates() -> &'static parking_lot::Mutex<std::collections::HashMap<ContextId, ContextGate>> {
     static GATES: std::sync::OnceLock<
         parking_lot::Mutex<std::collections::HashMap<ContextId, ContextGate>>,
@@ -25,7 +23,6 @@ fn gates() -> &'static parking_lot::Mutex<std::collections::HashMap<ContextId, C
     GATES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
-#[cfg(feature = "actor-delivery")]
 fn enroll_admission(context: ContextId) -> Result<(), String> {
     let mut gates = gates().lock();
     if gates.get(&context).is_some_and(|gate| gate.fenced) {
@@ -35,7 +32,6 @@ fn enroll_admission(context: ContextId) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "actor-delivery")]
 fn release_admission(context: ContextId) {
     let mut gates = gates().lock();
     let Some(gate) = gates.get_mut(&context) else { return; };
@@ -46,7 +42,6 @@ fn release_admission(context: ContextId) {
     }
 }
 
-#[cfg(feature = "actor-delivery")]
 fn release_fence(context: ContextId) {
     let mut gates = gates().lock();
     let Some(gate) = gates.get_mut(&context) else { return; };
@@ -59,10 +54,8 @@ fn release_fence(context: ContextId) {
 
 /// Held actor-suspension fence for one context. Dropping it releases the fence;
 /// the caller keeps it while checking jobs and turns outside the database lock.
-#[cfg(feature = "actor-delivery")]
 struct ActorFence(ContextId);
 
-#[cfg(feature = "actor-delivery")]
 impl Drop for ActorFence {
     fn drop(&mut self) { release_fence(self.0); }
 }
@@ -70,7 +63,6 @@ impl Drop for ActorFence {
 /// Fence `context` against new admissions and report refusal when an accepted
 /// admission is still in flight. Callers hold the database guard while taking
 /// the fence so acquisition and admission enrollment cannot interleave.
-#[cfg(feature = "actor-delivery")]
 pub(crate) fn fence_actor(context: ContextId) -> Result<impl Drop, String> {
     let mut gates = gates().lock();
     let gate = gates.entry(context).or_default();
@@ -97,7 +89,6 @@ impl ContextAdmission {
     /// retaining the guard keeps archive ordered after this acceptance point.
     pub(crate) fn for_inserted(row: &ContextRow) -> Self {
         assert!(!row.is_archived(), "an inserted archived context cannot admit work");
-        #[cfg(feature = "actor-delivery")]
         enroll_admission(row.context_id).expect("a newly inserted context cannot be fenced before admission");
         Self { context: row.context_id }
     }
@@ -108,13 +99,11 @@ impl ContextAdmission {
         if row.is_archived() {
             return Err(format!("context {context} is archived; restore it with `kj context promote '{context}'` before starting new work"));
         }
-        #[cfg(feature = "actor-delivery")]
         enroll_admission(context)?;
         Ok(Self { context })
     }
 }
 
-#[cfg(feature = "actor-delivery")]
 impl Drop for ContextAdmission {
     fn drop(&mut self) {
         release_admission(self.context);
@@ -196,7 +185,6 @@ mod tests {
             tokio::pin!(request);
             assert!(futures::poll!(&mut request).is_pending(), "admitted preparation waits for the worker");
             assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty(), "no receipt exists before preparation");
-            #[cfg(feature = "actor-delivery")]
             {
                 let fenced = {
                     let _db = kernel.kernel_db().lock();
@@ -215,7 +203,6 @@ mod tests {
 
     /// A fence rejects new admissions until it drops; an in-flight admission
     /// blocks a fence until it drops, and a refused fence leaves none behind.
-    #[cfg(feature = "actor-delivery")]
     #[tokio::test]
     async fn actor_fence_orders_admission_drop_and_new_admission() {
         let dispatcher = test_dispatcher_persistent().await;

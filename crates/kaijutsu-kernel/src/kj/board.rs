@@ -74,7 +74,7 @@ pub(crate) fn refresh_topic_post_count(
 }
 
 #[derive(Parser, Debug)]
-#[cfg_attr(feature = "actor-delivery", command(before_help = "Actor boards: post to '@actor/self/work' to start your notebook. Create another with `kj board create '@actor/self/fixtures'`. Anyone can read '@actor/<actor-id>/<board>/<topic>'; only the current owner can write. Use the full actor ID for durable links."))]
+#[command(before_help = "Actor boards: post to '@actor/self/work' to start your notebook. Create another with `kj board create '@actor/self/fixtures'`. Anyone can read '@actor/<actor-id>/<board>/<topic>'; only the current owner can write. Use the full actor ID for durable links.")]
 #[command(
     name = "board",
     about = "Read, post, search, and moderate shared boards and topics",
@@ -531,7 +531,6 @@ impl KjDispatcher {
             .ok_or_else(|| format!("track '{track}' score context {} not found", id.short()))
     }
 
-    #[cfg(feature = "actor-delivery")]
     fn actor_board_ref<'a>(
         &self, board_ref: &'a str, caller: &KjCaller, db: &KernelDb, writing: bool,
     ) -> Result<(crate::kernel_db::actor_instance::ActorInstanceId, &'a str), String> {
@@ -600,7 +599,6 @@ impl KjDispatcher {
                     None => Ok(ReadBoard::Uncreated),
                 }
             }
-            #[cfg(feature = "actor-delivery")]
             other if other.starts_with("@actor/") => {
                 let (owner, slug) = self.actor_board_ref(other, caller, db, false)?;
                 match db.actor_board(owner, slug).map_err(|e| e.to_string())? {
@@ -668,7 +666,6 @@ impl KjDispatcher {
                 }
                 db.ensure_context_board(ctx.context_id, caller.inv.actor_id).map_err(|e| e.to_string())
             }
-            #[cfg(feature = "actor-delivery")]
             other if other.starts_with("@actor/") => {
                 let (owner, slug) = self.actor_board_ref(other, caller, db, true)?;
                 match db.actor_board(owner, slug).map_err(|e| e.to_string())? {
@@ -802,7 +799,6 @@ impl KjDispatcher {
                 lookup_slug(board.board_id, topic_slug)?
                     .ok_or_else(|| format!("no topic '{topic_slug}' on board '{board_ref}'"))
             }
-            #[cfg(feature = "actor-delivery")]
             ["@actor", address, slug, topic_slug] => {
                 let board_ref = format!("@actor/{address}/{slug}");
                 let ReadBoard::Found(board) = self.resolve_board_read(&board_ref, caller, db)? else {
@@ -981,7 +977,6 @@ fn backref_preview(content: &str) -> String {
     }
 }
 
-#[cfg(feature = "actor-delivery")]
 fn actor_board_json(handle: &str, board: &BoardRow, owner: crate::kernel_db::actor_instance::ActorInstanceId) -> serde_json::Value {
     let mut value = board_json(handle, board, None);
     value["owner_actor_id"] = owner.to_hex().into();
@@ -990,7 +985,6 @@ fn actor_board_json(handle: &str, board: &BoardRow, owner: crate::kernel_db::act
 }
 
 fn format_board_label(db: &KernelDb, board_id: BoardId) -> String {
-    #[cfg(feature = "actor-delivery")]
     if let Ok(Some((owner, slug))) = db.actor_board_owner(board_id) {
         return format!("@actor/{}/{slug}", owner.to_hex());
     }

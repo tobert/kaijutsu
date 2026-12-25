@@ -25,6 +25,32 @@ impl ActorInstanceId {
     pub fn to_hex(self) -> String {
         self.0.simple().to_string()
     }
+
+    pub(crate) fn parse_hex(s: &str) -> Option<Self> {
+        if s.len() != 32 { return None; }
+        uuid::Uuid::try_parse(s).ok().map(Self)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActorAssignmentBrief {
+    pub id: ActorRequestId,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActorSummary {
+    pub id: ActorInstanceId,
+    pub state: &'static str,
+    pub label: Option<String>,
+    pub context_id: ContextId,
+    pub performer: PrincipalId,
+    pub generation: i64,
+    pub handoff: Option<String>,
+    pub supervisor: Option<ContextId>,
+    pub supervisor_actor: Option<ActorInstanceId>,
+    pub inbox_count: usize,
+    pub open_assignments: Vec<ActorAssignmentBrief>,
 }
 
 /// One snapshot of an actor. Compare `id` across rotations: both the current
@@ -125,32 +151,126 @@ impl KernelDb {
         )?;
         Ok(())
     }
+
+    pub(crate) fn actor_summary(&self, id: ActorInstanceId) -> KernelDbResult<Option<ActorSummary>> {
+        let latest: Option<(ContextId, PrincipalId, i64, bool)> = self
+            .conn
+            .query_row(
+                "SELECT context_id, performer, generation, current
+                 FROM actor_memberships
+                 WHERE instance_id = ?1
+                 ORDER BY generation DESC
+                 LIMIT 1",
+                [blob_param(id.0.as_bytes())],
+                |r| Ok((read_context_id(r, 0)?, read_principal_id(r, 1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((latest_ctx, performer, generation, current)) = latest else {
+            return Ok(None);
+        };
+        let parked: Option<(ContextId, String, Option<String>, ContextId, Option<ActorInstanceId>, String)> = self
+            .conn
+            .query_row(
+                "SELECT context_id, label, handoff, supervisor, supervisor_actor, state
+                 FROM actor_checkpoints
+                 WHERE instance_id = ?1 AND state != 'resumed'
+                 LIMIT 1",
+                [blob_param(id.0.as_bytes())],
+                |r| {
+                    Ok((
+                        read_context_id(r, 0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        read_context_id(r, 3)?,
+                        r.get::<_, Option<[u8; 16]>>(4)?.map(|v| ActorInstanceId(uuid::Uuid::from_bytes(v))),
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (state, context_id, label, handoff, supervisor, supervisor_actor) = match parked {
+            Some((cp_ctx, label, handoff, sup, sup_actor, cp_state)) if cp_state == "dormant" => {
+                ("dormant", cp_ctx, Some(label), handoff, Some(sup), sup_actor)
+            }
+            Some((cp_ctx, label, handoff, sup, sup_actor, cp_state)) if cp_state == "retired" => {
+                ("retired", cp_ctx, Some(label), handoff, Some(sup), sup_actor)
+            }
+            _ => {
+                let row = self.get_context(latest_ctx)?;
+                let state = if current && self.actor_instance(latest_ctx)?.is_some() {
+                    "live"
+                } else {
+                    "archived"
+                };
+                let label = row.as_ref().and_then(|r| r.label.clone());
+                let sup = row.as_ref().and_then(|r| r.supervisor_ctx);
+                let sup_actor = match sup {
+                    Some(s) => self.actor_instance(s)?.map(|a| a.id),
+                    None => None,
+                };
+                (state, latest_ctx, label, None, sup, sup_actor)
+            }
+        };
+        let inbox_count = self.actor_inbox(id)?.len();
+        let mut stmt = self.conn.prepare(
+            "SELECT assignment_id, state
+             FROM actor_assignments
+             WHERE worker = ?1 AND state IN ('queued', 'open', 'replying')
+             ORDER BY created_at DESC, assignment_id DESC",
+        )?;
+        let open_assignments = stmt
+            .query_map([blob_param(id.0.as_bytes())], |r| {
+                Ok(ActorAssignmentBrief {
+                    id: ActorRequestId(uuid::Uuid::from_bytes(r.get(0)?)),
+                    state: r.get(1)?,
+                })
+            })?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        Ok(Some(ActorSummary {
+            id,
+            state,
+            label,
+            context_id,
+            performer,
+            generation,
+            handoff,
+            supervisor,
+            supervisor_actor,
+            inbox_count,
+            open_assignments,
+        }))
+    }
+
+    pub(crate) fn list_actor_instances(&self) -> KernelDbResult<Vec<ActorSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT instance_id FROM actor_memberships ORDER BY instance_id",
+        )?;
+        let ids = stmt
+            .query_map([], |r| Ok(ActorInstanceId(uuid::Uuid::from_bytes(r.get(0)?))))?
+            .collect::<SqliteResult<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(summary) = self.actor_summary(id)? {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
 }
 
 mod request;
 pub use request::{ActorRequest, ActorRequestId, ActorRequestRoutes};
 
-#[cfg(feature = "actor-delivery")]
 mod notebook;
-#[cfg(feature = "actor-delivery")]
 pub(crate) use notebook::NOTEBOOK_SCHEMA;
-#[cfg(feature = "actor-delivery")]
 mod sleep;
-#[cfg(feature = "actor-delivery")]
 pub(super) use sleep::SLEEP_SCHEMA;
-#[cfg(feature = "actor-delivery")]
 mod receipts;
-#[cfg(feature = "actor-delivery")]
 pub(super) use receipts::CHECK_SCHEMA;
-#[cfg(feature = "actor-delivery")]
 mod reminders;
-#[cfg(feature = "actor-delivery")]
 pub(super) use reminders::REMINDER_SCHEMA;
-#[cfg(feature = "actor-delivery")]
 mod assignments;
-#[cfg(feature = "actor-delivery")]
 pub(crate) use assignments::{ActorDelivery, ActorMessageId, DELIVERY_SCHEMA};
-#[cfg(feature = "actor-delivery")]
 pub(crate) use assignments::inbox::{ActorLetter, INBOX_SCHEMA};
 
 #[cfg(test)]

@@ -74,7 +74,6 @@ mod console_assist;
 mod review;
 mod contexts;
 mod context_ring;
-#[cfg(feature = "actor-projection")]
 pub mod actor_instance;
 mod boards;
 mod agent_sessions;
@@ -589,19 +588,12 @@ impl KernelDb {
         Self::apply_additive_migrations(&conn)?;
         Self::migrate_ledger(&conn)?;
         Self::ensure_singleton_kernel(&conn)?;
-        #[cfg(feature = "actor-projection")]
         conn.execute_batch(actor_instance::SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::DELIVERY_SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::INBOX_SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::NOTEBOOK_SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::SLEEP_SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::CHECK_SCHEMA)?;
-        #[cfg(feature = "actor-delivery")]
         conn.execute_batch(actor_instance::REMINDER_SCHEMA)?;
         Ok(Self {
             conn,

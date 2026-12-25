@@ -1,11 +1,8 @@
 use super::*;
 
 mod routes;
-#[cfg(feature = "actor-delivery")]
 mod assignments;
-#[cfg(feature = "actor-delivery")]
 mod notebook;
-#[cfg(feature = "actor-delivery")]
 mod sleep;
 
 fn console_row(db: &KernelDb) -> ContextRow {

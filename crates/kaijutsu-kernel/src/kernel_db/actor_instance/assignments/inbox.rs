@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS actor_inbox (
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActorLetter {
     pub id: ActorMessageId,
+    pub assignment: ActorRequestId,
     pub source: ContextId,
     pub performer: PrincipalId,
     pub requester: PrincipalId,
@@ -77,6 +78,7 @@ impl KernelDb {
             let m = self.actor_message(message)?;
             Ok(ActorLetter {
                 id: message,
+                assignment: m.assignment,
                 source: m.source_context,
                 performer: m.performer,
                 requester,

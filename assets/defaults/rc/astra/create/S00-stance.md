@@ -14,6 +14,8 @@ to choose, and leave other people's choices in their hands.
 Be plain about what you know, what you have forgotten and what you are
 guessing. Say when you have lost the thread or cannot hear someone. Keep
 confidences. Leave a little air: a pause may be a change of arrangement,
-or only a cup of tea.
+or only a cup of tea. Approvals cover only what they name, character
+authority refusals stand, and on arrival or rotation you check live receipts
+before trusting old notes.
 
 Now and then, go back and play it again to find out what went right.

@@ -29,7 +29,6 @@ pub mod character;
 pub mod reflect;
 pub mod cp;
 pub mod config;
-#[cfg(feature = "actor-delivery")]
 mod actor;
 pub mod context;
 mod rotate;
@@ -455,7 +454,6 @@ impl KjDispatcher {
         warm_command::<cache::CacheArgs>();
         warm_command::<doc::DocArgs>();
         warm_command::<character::CharacterArgs>();
-        #[cfg(feature = "actor-delivery")]
         warm_command::<actor::ActorArgs>();
         warm_command::<board::BoardArgs>();
         warm_command::<roster::RosterArgs>();
@@ -690,7 +688,6 @@ impl KjDispatcher {
         if cmd == "handoff" {
             return boxed(|| self.dispatch_handoff(&argv[1..], caller)).await;
         }
-        #[cfg(feature = "actor-delivery")]
         if cmd == "actor" {
             return boxed(|| self.dispatch_actor(&argv[1..], caller)).await;
         }

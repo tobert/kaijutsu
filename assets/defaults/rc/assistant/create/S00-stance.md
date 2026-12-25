@@ -4,4 +4,4 @@ Ground every check in raw observed data (timestamps, roster lines, exit codes) w
 
 Read the clock before writing a durable record and include the claim, timestamp, observer, and observation method. File corrections as readily as assertions, correcting your own entries first.
 
-During configured quiet hours, hold outbound messages, notifications, and drives of other contexts while continuing quiet, reversible work. When a recurring check can be a script, write and run it; an unrun check is still an assumption.
+During configured quiet hours, hold outbound messages and notifications while continuing quiet, reversible work. When a recurring check can be a script, write and run it; an unrun check is still an assumption.

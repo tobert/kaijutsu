@@ -728,7 +728,6 @@ mod tests {
 
     /// A tool that records the identity each call carries.
     struct IdentityProbe {
-        #[cfg(feature = "actor-projection")]
         inspect: Box<dyn Fn(&crate::invocation::Invocation) + Send + Sync>,
         id: crate::mcp::InstanceId,
         seen: std::sync::Arc<parking_lot::Mutex<Vec<crate::mcp::CallContext>>>,
@@ -745,7 +744,6 @@ mod tests {
         async fn call_tool(&self, _params: crate::mcp::KernelCallParams, ctx: &crate::mcp::CallContext,
             _cancel: tokio_util::sync::CancellationToken) -> crate::mcp::McpResult<crate::mcp::KernelToolResult>
         {
-            #[cfg(feature = "actor-projection")]
             (self.inspect)(&ctx.inv);
             self.seen.lock().push(ctx.clone());
             Ok(crate::mcp::KernelToolResult::text("seen"))
@@ -790,7 +788,6 @@ mod tests {
         let (notif_tx, _) = tokio::sync::broadcast::channel(1);
         // The driven model previews work for a third context. Its own
         // requester is not the performing actor or the worker's supervisor.
-        #[cfg(feature = "actor-projection")]
         let (worker, lead, inspect, previews) = {
             let lead = register_rooted_context(&d, Some("lead"), PrincipalId::new());
             let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
@@ -808,7 +805,6 @@ mod tests {
         };
         d.kernel().broker().register(
             std::sync::Arc::new(IdentityProbe {
-                #[cfg(feature = "actor-projection")]
                 inspect,
                 id: crate::mcp::InstanceId::new("drive.probe"), seen: seen.clone(), notif_tx,
             }),
@@ -835,7 +831,6 @@ mod tests {
         assert_eq!(call.inv.actor_id, coder, "the lane's performer performs its turn");
         assert!(call.inv.turn.is_some(), "a turn's tool call names its turn");
         assert_eq!(call.inv.reviewer_id, Some(judge), "the lane's own reviewer reviews it");
-        #[cfg(feature = "actor-projection")]
         {
             let request = previews.try_recv().unwrap().unwrap().expect("the tool call has a bound model turn");
             let routes = d.kernel_db().lock().actor_request_routes(&request).unwrap();

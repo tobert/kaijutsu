@@ -55,7 +55,7 @@ impl KjDispatcher {
             .await
             .map_err(|e| format!("cannot check delivery policy: {e}"))?;
         let next = ContextId::new();
-        let (old, label, actor) = match self.prepare_actor_wake(id, next, &config, caller) {
+        let (old, label, actor, delivered_assignments) = match self.prepare_actor_wake(id, next, &config, caller) {
             Ok(claimed) => claimed,
             Err(e) => {
                 let cleanup = self.discard_unowned_document(next);
@@ -70,9 +70,23 @@ impl KjDispatcher {
         self.drift_router().write().register(next, Some(&label), None, caller.inv.principal_id)
             .map_err(|e| fault(e.to_string()))?;
         self.kernel().broker().binding_checked(&next).await.map_err(|e| fault(e.to_string()))?;
+        let mut message = format!("actor '{address}' is awake in '{live}'; no turn started");
+        if !delivered_assignments.is_empty() {
+            message.push_str(&format!(
+                "; delivered {} queued assignment(s): {}",
+                delivered_assignments.len(),
+                delivered_assignments.join(", "),
+            ));
+        }
         Ok(KjResult::ok_with_data(
-            format!("actor '{address}' is awake in '{live}'; no turn started"),
-            serde_json::json!({"actor_id":address, "context_id":live, "previous":old.to_hex(), "generation":actor.generation}),
+            message,
+            serde_json::json!({
+                "actor_id": address,
+                "context_id": live,
+                "previous": old.to_hex(),
+                "generation": actor.generation,
+                "delivered_assignments": delivered_assignments,
+            }),
         ))
     }
 
@@ -82,7 +96,7 @@ impl KjDispatcher {
         next: ContextId,
         config: &gate_policy::GateConfig,
         caller: &KjCaller,
-    ) -> Result<(ContextId, String, ActorInstance), String> {
+    ) -> Result<(ContextId, String, ActorInstance, Vec<String>), String> {
         let (checkpoint, binding, index, checks, letters) = {
             let db = self.kernel_db().lock();
             let checkpoint = db.actor_checkpoint(id).map_err(db_error)?;
@@ -163,6 +177,7 @@ impl KjDispatcher {
                 },
             )
             .map_err(|e| e.to_string())?;
-        Ok((old, checkpoint.label, actor))
+        let delivered_assignments = letters.iter().map(|letter| letter.assignment.to_hex()).collect();
+        Ok((old, checkpoint.label, actor, delivered_assignments))
     }
 }

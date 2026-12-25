@@ -2072,8 +2072,6 @@ fn redirects_ok(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> bool {
 
 /// Allow `kj drift push` along the caller's supervisor edge (except forks made by another character).
 fn supervisor_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool, reply: Option<ContextId>) -> Option<Decision> {
-    #[cfg(not(feature = "actor-delivery"))]
-    let _ = reply;
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
     }
@@ -2099,7 +2097,6 @@ fn supervisor_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCalle
         ("drift", m) => match m.subcommand()? {
             ("push", m) => {
                 let dst = m.try_get_one::<String>("dst").ok()??;
-                #[cfg(feature = "actor-delivery")]
                 if m.get_flag("assign")
                     && crate::kernel_db::actor_instance::ActorInstanceId::parse_hex(dst).is_some()
                 {
@@ -2109,7 +2106,6 @@ fn supervisor_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCalle
                 }
                 let target = match dst.as_str() {
                     // The assignment, never a label with this spelling, owns the reply route.
-                    #[cfg(feature = "actor-delivery")]
                     ".reply-to" => match reply {
                         Some(target) => target,
                         None => {

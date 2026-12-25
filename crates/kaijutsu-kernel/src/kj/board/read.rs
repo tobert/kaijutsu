@@ -93,7 +93,6 @@ impl KjDispatcher {
             handles.push(board_json(".", &board, None));
         }
 
-        #[cfg(feature = "actor-delivery")]
         if character.is_none() {
             let current = if all { None } else {
                 caller.inv.context_id.and_then(|ctx| db.actor_instance(ctx).ok().flatten()).map(|actor| actor.id)
@@ -366,7 +365,6 @@ impl KjDispatcher {
                     "parent_number": parent_number,
                     "text": post.snap.content,
                 }));
-                #[cfg(feature = "actor-delivery")]
                 match db.actor_post_author(post.snap.id) {
                     Ok(Some(id)) => posts_json.last_mut().unwrap()["author_actor_id"] = id.to_hex().into(),
                     Ok(None) => {}

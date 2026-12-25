@@ -7,10 +7,10 @@ and the kernel configuration mounted under `/config`.
 
 Config is ordinary host files reached through `LocalBackend`:
 
-- **Four sibling mounts:** `/config/rc`, `/config/kernel`, `/config/client`,
-  and `/config/midi` are sibling mount points in the kernel mount table
-  (`mounts.toml`, `--config-root`, or `--mount`). `/config` itself has no
-  backing store, and the host's `/etc` remains a plain read-only host path.
+- **Five sibling mounts:** `/config/rc`, `/config/skills`, `/config/kernel`,
+  `/config/client`, and `/config/midi` are sibling mount points in the kernel
+  mount table (`mounts.toml`, `--config-root`, or `--mount`). `/config` itself
+  has no backing store, and the host's `/etc` remains a plain read-only host path.
 - **Seeds and reseeding (`assets/defaults/`):** Shipped defaults are embedded
   at compile time from `assets/defaults/`. On a fresh tree, boot seeds missing
   files. When deploying changes to `assets/defaults/rc/`, materialize them onto
@@ -27,6 +27,9 @@ Config is ordinary host files reached through `LocalBackend`:
   two-way diff does not show which side changed, and nothing is merged. It cannot be combined with `--force`.
   Inside the tree, symlinks are compared by target and never followed; the
   root itself may be a link. A missing root prints a count, not every file.
+  Shared Markdown guides under `/config/skills` follow the same seed contract
+  via `kaijutsu-server skills reseed [--force]` and `skills reseed --diff`
+  (using `SKILL.md.keep` to preserve local edits or removals).
 - **Local kernel config (`/config/kernel`):** Holds `gate.toml`, `mcp.toml`,
   `theme.toml`, `distillation.md`, and `continuation.md`. Because local config
   points at host secrets and local endpoints, `rc reseed` never overwrites
@@ -47,11 +50,24 @@ A context has no type; it runs the lifecycle scripts in its performer's
 `rc_dir` (`/config/rc/<rc_dir>/<verb>/`). A context with no performer runs no
 rc.
 
-### Shipped directories (`assets/defaults/rc/`)
+### Shipped archetypes and characters (`assets/defaults/rc/`)
 Each top-level directory except `lib/`, `mcp/`, and `person/` ships a
 character of the same name, which `kaijutsu-server bootstrap` creates when it
 is missing (`seed_scripts::shipped_characters`). Adding a directory ships a
 character.
+
+Houses compose and customize shipped archetypes in three ways:
+
+1. **Cast a house character onto an archetype:** create a character whose
+   `rc_dir` points at a shipped archetype (for example `--rc 'actor'` or
+   `--rc 'supervisor'`), keeping character identity and host-only
+   `authority.toml` separate from the shared scripts.
+2. **Compose a new directory with symlinks:** link unchanged lifecycle scripts
+   and guides from `/config/rc/lib/` or another archetype (as `astra/` does
+   over `supervisor/`), owning only the files that differ.
+3. **Edit in place with `.keep`:** modify an installed file directly and place
+   `<filename>.keep` beside it so neither `rc reseed` nor `rc reseed --force`
+   overwrites it. Review drift with `kaijutsu-server rc reseed --diff`.
 
 - `person/`: root characters (persons). Grants operator and house capabilities
   without `drive`; runs no model turns.
@@ -108,7 +124,7 @@ Lifecycle events:
 | `attach` | `kj attach` | Per-attach hooks on the target context. |
 | `drift` | `kj drift push` / `flush` / `pull` / `merge` | Prompt-cache maintenance (`S40-cache.kai`) or opt-in turn wake. |
 | `submit` | Before a turn a person starts by submitting a compose draft; drives (`kj drive`), ticks, and drift wakes run none | Per-turn notifications (e.g., companion one-turn handoff view, storyteller reminders). |
-| `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
+| `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). Operators persist a watch track across restarts with `kj transport autostart on --track '<track>'`. The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
 | `rotate` | Beat scheduler page-turn | Periodic context rotation. |
 | `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
 | `done` | After an autonomous turn ends | Tell the supervisor how it ended and wake it (actor `S10-notify.kai`). |

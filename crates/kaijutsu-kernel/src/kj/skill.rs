@@ -73,7 +73,7 @@ mod tests {
         let catalog = list.message();
         assert!(!catalog.contains("# Handoff"));
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/defaults/skills");
-        for name in ["handoff", "review-by-counterexample", "tmux-wake", "supervise", "reconcile-reports", "wait-or-yield"] {
+        for name in ["config-update", "handoff", "review-by-counterexample", "tmux-wake", "supervise", "reconcile-reports", "wait-or-yield"] {
             let uri = format!("kj://skills/{name}/SKILL.md");
             assert!(catalog.lines().any(|line| line.starts_with(&format!("{name}\t")) && line.ends_with(&uri)), "missing {name}: {catalog}");
             let expected = std::fs::read_to_string(assets.join(name).join("SKILL.md")).unwrap();

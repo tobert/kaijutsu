@@ -22,7 +22,6 @@ async fn command(kj: &KernelHandle, root: ContextId, args: &[&str]) -> Option<Va
     result.data
 }
 
-#[cfg(feature = "actor-projection")]
 fn instance(info: &Value, generation: u64) -> &str {
     let actor = &info["actor_instance"];
     let id = actor["id"].as_str().expect("actor_instance.id for a kernel worker");
@@ -295,7 +294,6 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
         assert_eq!(child["reviewer_name"], actor);
         assert_eq!(child["turns"]["llm_calls"], 1);
         assert_eq!(child["last_stop_reason"], "end_turn");
-        #[cfg(feature = "actor-projection")]
         let projection = {
             create_context_as(&kj, "peer", &actor).await.unwrap();
             let lead = command(&kj, root, &["context", "info", "lead"]).await.unwrap();
@@ -325,7 +323,6 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
         assert_eq!(after["supervisor"]["context"], lead["context_id"]);
         assert_eq!(after["reviewer_name"], actor);
         assert_eq!(after["context_id"], child["context_id"]);
-        #[cfg(feature = "actor-projection")]
         {
             let (lead_before, peer_before) = projection;
             assert_eq!(instance(&lead, 2), instance(&lead_before, 1));

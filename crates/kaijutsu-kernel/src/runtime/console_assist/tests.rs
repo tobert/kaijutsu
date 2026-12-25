@@ -1808,7 +1808,7 @@ mod held_privacy {
             blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
         }
         let sender = PrincipalId::new();
-        let mut held = |text: &str| {
+        let held = |text: &str| {
             blocks.insert_held_drift_block_as(rig.console, blocks.last_block_id(rig.console).as_ref(), text, source, None, DriftKind::Push, sender).unwrap()
         };
         let (pending, rejected, released) = (held(PENDING), held(REJECTED), held(RELEASED));

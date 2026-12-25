@@ -28,7 +28,7 @@ fn latest_operation(db: &KernelDb, context: ContextId, now_ms: i64) -> Result<Op
             "SELECT operation_id, created_at, completed_at, ask_id, envelope_json
              FROM shell_operations
              WHERE context_id = ?1
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, operation_id DESC
              LIMIT 1",
             [context.as_bytes().as_slice()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),

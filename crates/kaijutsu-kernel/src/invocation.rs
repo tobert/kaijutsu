@@ -55,16 +55,12 @@ pub(crate) struct BoundTurn {
     actor: PrincipalId,
     turn: TurnId,
     epoch: i64,
-    #[cfg(feature = "actor-projection")]
     caller: (PrincipalId, SessionId),
 }
 
 /// Kernel-owned proof that a command came from a real, bound foreground model
 /// shell. It captures the complete tuple at handoff; no shell variable, copied
-/// invocation, or other context can construct or widen it. Under
-/// `actor-delivery` it is stored on `Invocation`; the placeholder otherwise
-/// keeps the context-shell signature stable.
-#[cfg(feature = "actor-delivery")]
+/// invocation, or other context can construct or widen it.
 #[derive(Clone, Debug)]
 pub(crate) struct ShellOrigin {
     pub(crate) delivery: Option<std::sync::Arc<crate::kj::drift::ActorPlan>>,
@@ -78,11 +74,6 @@ pub(crate) struct ShellOrigin {
     tool_call: Option<BlockId>,
 }
 
-#[cfg(not(feature = "actor-delivery"))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ShellOrigin;
-
-#[cfg(feature = "actor-delivery")]
 impl ShellOrigin {
     /// Every field the kernel bound at handoff must still match. A script can
     /// clear or change `KJ_TURN` and switch contexts, but cannot forge this.
@@ -123,7 +114,6 @@ pub struct Invocation {
     /// Kernel-only proof that this invocation is a command run inside a real
     /// model shell. Separate from `continuation`: it never grants
     /// `issuing_epoch()`, approval resume, or wake authority.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) shell_origin: Option<ShellOrigin>,
     pub trace: TraceContext,
     /// Recursion depth from rc lifecycle dispatch (capped at `MAX_RC_DEPTH`
@@ -143,7 +133,6 @@ impl Invocation {
             tool_call: None,
             turn: None,
             continuation: None,
-            #[cfg(feature = "actor-delivery")]
             shell_origin: None,
             trace: TraceContext::empty(),
             rc_depth: 0,
@@ -154,7 +143,6 @@ impl Invocation {
         self.turn = Some(turn);
         self.continuation = self.context_id.zip(epoch).map(|(context, epoch)| BoundTurn {
             context, actor: self.actor_id, turn, epoch,
-            #[cfg(feature = "actor-projection")]
             caller: (self.principal_id, self.session_id),
         });
     }
@@ -166,14 +154,12 @@ impl Invocation {
 
     // Caller attribution is stricter than continuation matching. These extra
     // checks belong only to the preview, never to approval or wake policy.
-    #[cfg(feature = "actor-projection")]
     pub(crate) fn request_origin(&self) -> Option<(ContextId, TurnId, i64)> {
         if let Some(bound) = self.continuation {
             let epoch = self.issuing_epoch()?;
             return (bound.caller == (self.principal_id, self.session_id))
                 .then_some((bound.context, bound.turn, epoch));
         }
-        #[cfg(feature = "actor-delivery")]
         {
             if let Some(origin) = &self.shell_origin {
                 return origin.matches(self).then_some((origin.context, origin.turn, origin.epoch));
@@ -185,7 +171,6 @@ impl Invocation {
     /// Capture the kernel-owned origin of a real model tool call for handoff
     /// to the model shell. `None` outside a bound model request; never derived
     /// from shell variables.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn bound_shell_origin(&self) -> Option<ShellOrigin> {
         self.continuation?;
         let (context, turn, epoch) = self.request_origin()?;
@@ -206,14 +191,12 @@ impl Invocation {
 
     /// Attach a shell origin received from the kernel shell builder. A tuple
     /// that does not match this rebuilt invocation is dropped, not repaired.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn with_shell_origin(mut self, origin: Option<ShellOrigin>) -> Self {
         self.shell_origin = origin.filter(|origin| origin.matches(&self));
         self
     }
 
     /// The ToolCall block pinned on the original model request, if any.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) fn request_origin_tool_call(&self) -> Option<BlockId> {
         self.request_origin()?;
         match &self.shell_origin {
@@ -292,7 +275,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "actor-delivery")]
     #[test]
     fn a_shell_origin_matches_only_the_complete_kernel_bound_tuple() {
         let who = identity();
@@ -339,7 +321,6 @@ mod tests {
         assert_eq!(direct.request_origin(), Some((who.context, turn, 7)));
     }
 
-    #[cfg(feature = "actor-projection")]
     #[test]
     fn request_origin_requires_the_original_requester_and_session() {
         let who = identity();

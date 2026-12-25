@@ -255,7 +255,6 @@ impl KernelDb {
              WHERE context_id = ?2 AND archived_at IS NULL",
             params![now, blob_param(id.as_bytes())],
         )?;
-        #[cfg(feature = "actor-projection")]
         self.end_actor_membership(id)?;
         let swept = approval_ledger::decide::abandon_unresolved_for_archived_context(
             &self.conn,
@@ -334,7 +333,6 @@ impl KernelDb {
             // Refuse a successor that is gone before any pointer moves: it
             // has no live place to take, and the predecessor keeps its own.
             db.require_live_rotation_successor(predecessor, successor)?;
-            #[cfg(feature = "actor-projection")]
             db.rotate_actor_instance(predecessor, successor)?;
             // A console pointer moving does not touch the predecessor's supervisor.
             db.conn.execute(

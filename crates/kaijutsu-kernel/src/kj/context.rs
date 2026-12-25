@@ -464,7 +464,6 @@ pub(crate) fn client_rotation_refusal(name: &str) -> String {
 fn insert_new_context_checked(db: &KernelDb, row: &ContextRow, placement: CharacterPlacement) -> KernelDbResult<()> {
     db.in_transaction(|db| {
         insert_new_context_rows(db, row, placement)?;
-        #[cfg(feature = "actor-projection")]
         if matches!(placement, CharacterPlacement::Start { .. }) {
             db.start_actor_instance(row.context_id)?;
         }

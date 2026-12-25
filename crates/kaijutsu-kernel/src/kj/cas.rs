@@ -318,7 +318,7 @@ impl KjDispatcher {
         let cas = self.kernel().cas();
         match cas.inspect(&hash) {
             Ok(Some(r)) => {
-                let mut lines = vec![
+                let lines = vec![
                     format!("hash:  {}", r.hash),
                     format!("mime:  {}", r.mime_type),
                     format!("size:  {} bytes", r.size_bytes),

@@ -14,7 +14,6 @@ use super::command_result::shell_envelope_to_tool_result;
 use super::embedded_kaish::EmbeddedKaish;
 use super::completion_notice::{wake_on_completion_from_arguments, WakeOnCompletion};
 
-#[cfg(feature = "actor-delivery")]
 mod actor_check;
 
 pub(crate) fn create_operation(
@@ -112,13 +111,10 @@ impl ToolCommand {
         let completion_receipt = receipt.clone();
         let failure_kernel = self.kernel.clone();
         let background = self.background;
-        #[cfg(feature = "actor-delivery")]
         let tracked = match &receipt {
             Some(receipt) if wake == WakeOnCompletion::False => self.track_check(receipt).await,
             _ => false,
         };
-        #[cfg(not(feature = "actor-delivery"))]
-        let tracked = false;
         // A detached check settles its own receipt, never the successor's
         // shell state. Until the job attaches, the durable row blocks sleep.
         let admission = (!tracked).then_some(self.admission);
@@ -147,7 +143,6 @@ impl ToolCommand {
                 let run = CommandRunOptions { stdin: self.stdin,
                     context_switch: CommandContextSwitch::Pinned,
                     hooks: Some(CommandHooks {
-                        #[cfg(feature = "actor-delivery")]
                         tracked_check: tracked,
                         broker: &self.broker, params: &self.params, max_result_bytes: policy.max_result_bytes,
                     }),

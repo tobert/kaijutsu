@@ -244,7 +244,6 @@ impl KernelDb {
             let above = self.get_context(supervisor_id)?.ok_or_else(|| {
                 KernelDbError::NotFound(format!("supervisor context {} has no row, so the climb cannot continue", supervisor_id.short()))
             })?;
-            #[cfg(feature = "actor-delivery")]
             if above.is_archived() && let Some(id) = self.dormant_supervisor(supervisor_id)? {
                 // The actor still supervises the child but cannot receive a
                 // review. Its own supervisor may have rotated during sleep.

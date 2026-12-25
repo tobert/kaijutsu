@@ -979,7 +979,6 @@ impl KernelDb {
                     self.context_name(context_id)
                 ))
             })?;
-            #[cfg(feature = "actor-delivery")]
             if row.is_archived() && let Some(id) = self.dormant_supervisor(current)? {
                 current = self.checkpoint_supervisor(&self.actor_checkpoint(id)?)?;
                 continue;

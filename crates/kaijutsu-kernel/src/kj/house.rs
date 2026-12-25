@@ -12,7 +12,6 @@ use crate::mcp::{Capability, ContextToolBinding};
 
 /// House verbs. Dedicated grants can expose `kj transport` or `kj cc`.
 pub(crate) const HOUSE_VERBS: &[&str] = &[
-    #[cfg(feature = "actor-delivery")]
     "actor",
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
     "db", "decide", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
@@ -60,10 +59,6 @@ pub(crate) fn is_supervisor_verb(word: &str) -> bool {
 /// their own capability and target constraints.
 pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
     let verb = canonical(word);
-    #[cfg(not(feature = "actor-delivery"))]
-    if verb == "actor" {
-        return false;
-    }
     if binding.allows(&Capability::House) {
         return true;
     }

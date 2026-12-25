@@ -52,7 +52,6 @@ pub enum CommandContextSwitch<'a> {
 /// Tool commands retain their original invocation and broker policy. Direct
 /// interactive commands use the normalized shell_write invocation instead.
 pub struct CommandHooks<'a> {
-    #[cfg(feature = "actor-delivery")]
     pub tracked_check: bool,
     pub broker: &'a crate::mcp::Broker,
     pub params: &'a crate::mcp::KernelCallParams,
@@ -634,7 +633,6 @@ async fn finish_result_hooks(
         // or start result hooks after their owner has stopped.
         return true;
     }
-    #[cfg(feature = "actor-delivery")]
     if let Some(hook) = &invocation && hook.tracked_check {
         // This check was admitted with no result hooks. Never start a newly
         // installed hook on a possibly archived lease or expose unchecked

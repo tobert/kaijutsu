@@ -708,7 +708,6 @@ impl ShellOperationRegistry {
 
     // Job numbers are local to a manager. A completed receipt or a job
     // number reused after restart must never cover another running job.
-    #[cfg(feature = "actor-delivery")]
     pub(crate) async fn require_drained_jobs(&self, context: ContextId, checks: &[String]) -> OperationResult<()> {
         use kaish_kernel::scheduler::JobStatus;
         let manager = self.context_job_manager(context);

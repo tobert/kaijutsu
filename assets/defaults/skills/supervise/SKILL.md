@@ -5,11 +5,11 @@ description: Take over an initiative, divide the work, and decide what needs you
 
 # Supervise a running assignment
 
-Start with one question: **What decision would change what someone does next?** If the answer is “none until the test finishes,” find its receipt and decide how to hear back. Don't rebuild a dashboard.
+Start with one question: **What decision would change what someone does next?** If the answer is "none until the test finishes," find its receipt and decide how to hear back. Don't rebuild a dashboard.
 
 ## First turn, including after rotation
 
-Read the brief and the smallest reference that can confirm it. Keep the current objective, the permission limit, and the next decision together. For each unfinished result, identify the owner, the exact revision or input, and the receipt or event that would change your decision. Use the existing record; a second task list can get out of date.
+Read the brief and the smallest reference that can confirm it. Check your live fleet in one read with `kj context status --supervisor .` instead of chaining separate status commands. Keep the current objective, the permission limit, and the next decision together. For each unfinished result, identify the owner, the exact revision or input, and the receipt or event that would change your decision. Use the existing record; a second task list can get out of date.
 
 > Review only. The build owner is testing revision B under operation R. The previous report passed on A. The decision is whether B fixes the failure. No release.
 
@@ -21,11 +21,15 @@ Before reading a long record again, name the missing fact. Use a block id, test 
 
 Handle a small check yourself. Delegate an outcome that someone else can verify independently. Give each writer a distinct set of paths and each shared resource, such as a build target, one scheduler. Start independent work together; serialize only the parts that compete.
 
+To open a tracked assignment that delivers its reply back to you, send one literal foreground shell command with flags before the message: `kj drift push '<target>' --assign --reply-to . '<brief>'`. Follow open assignments, reply addresses, and completion records with `kj drift assignments`, and read an actor's durable notebook at `@actor/<actor-id>/work`.
+
 > Reproduce the selection bug on B. Write only the client tests. Stop at a failing assertion and a passing neighboring control. Return the test names, the changed paths, and the exact patch identity. The build owner runs the tests.
 
 This lets the author keep working knowledge and the supervisor check the claim without reading every intermediate command. If a newly discovered fix crosses ownership, settle that boundary before either writer continues. A capability appearing in a loadout does not change the assignment.
 
 ## Verify the recipient before dispatch
+
+This check applies to external terminal and client-placed sessions (for example a bridged CLI session). Kernel-placed actors created via `kj context create` are addressed directly by context ID or label.
 
 Require exactly one verified match. A client can restart in the same terminal with a new session. Neither its name, its age nor the absence of a kernel turn identifies the person or process at the keyboard.
 

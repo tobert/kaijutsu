@@ -330,7 +330,6 @@ impl KjDispatcher {
             }
         };
 
-        #[cfg(feature = "actor-delivery")]
         if let Some(operation) = parsed.operation.as_deref() {
             let home = self.kernel_db().lock().actor_check_home(&caller.inv, operation);
             match home {

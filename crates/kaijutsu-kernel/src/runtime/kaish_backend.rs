@@ -32,7 +32,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 
-use kaijutsu_types::{BlockId, Status};
+use kaijutsu_types::BlockId;
 use crate::Kernel as KaijutsuKernel;
 use crate::block_store::SharedBlockStore;
 use crate::ExecResult;
@@ -1073,7 +1073,7 @@ mod tests {
         let blocks = backend.blocks.clone();
         blocks.create_document(context, DocKind::Conversation, None).unwrap();
         let block = blocks.insert_block(context, None, None, kaijutsu_types::Role::User,
-            kaijutsu_types::BlockKind::Text, "original", Status::Done,
+            kaijutsu_types::BlockKind::Text, "original", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain).unwrap();
         assert_eq!(block.principal_id, requester);
         let filesystem = super::super::docs_filesystem::KaijutsuFilesystem::new(Arc::new(backend));
@@ -1097,7 +1097,7 @@ mod tests {
         let blocks = backend.blocks.clone();
         blocks.create_document(context, DocKind::Conversation, None).unwrap();
         let block = blocks.insert_block(context, None, None, kaijutsu_types::Role::User,
-            kaijutsu_types::BlockKind::Text, "preserve me", Status::Done,
+            kaijutsu_types::BlockKind::Text, "preserve me", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain).unwrap();
         let filesystem = super::super::docs_filesystem::KaijutsuFilesystem::new(Arc::new(backend));
 

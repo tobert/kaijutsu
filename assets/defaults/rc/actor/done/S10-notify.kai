@@ -34,4 +34,6 @@ else
 $KJ_DONE_FEEDBACK
 '$label' is still live. Continue with: `kj drive '$label' --prompt '<what next>'`"
 fi
-kj drive .supervisor --if-idle
+# A human console, client-placed session, or held supervisor refuses drive;
+# keep the durable drift report without turning the done lifecycle into an error block.
+kj drive .supervisor --if-idle || true
