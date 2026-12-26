@@ -4,14 +4,19 @@
 //! and any active overlay between them. Pure over passed-in `now_millis`.
 
 use chrono::{Local, TimeZone};
-use kaijutsu_types::{BlockSnapshot, Status};
+use kaijutsu_types::{BlockSnapshot, ContextId, Status};
+use std::collections::HashMap;
+
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Terminal;
 
-use crate::app::App;
+use crate::app::{App, ContextView};
+use crate::kitty::KittyStore;
+use crate::present::{Palette, WrapCache};
+use crate::score::InlineScoreCache;
 use crate::status::{legend_line, status_line};
 
 /// Rows the band always takes: the separator/in-flight strip, one draft row,
@@ -134,7 +139,10 @@ fn run_text_summary<'a>(
 /// on screen once. A hidden block still moves the divider decision along, so
 /// a call in the strip and its result still read as one unit when the pair
 /// lands.
-fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
+///
+/// Each entry is the block's position in the current mirror: a frame plans
+/// every block, so it copies none of their bodies.
+fn transcript_plan(app: &App) -> Vec<(usize, BlockPlan)> {
     let Some(context_id) = app.current else {
         return Vec::new();
     };
@@ -188,7 +196,7 @@ fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
         parts.push(&clock);
         let stamp = parts.join(" · ");
         out.push((
-            block.clone(),
+            idx,
             BlockPlan {
                 speaker,
                 stamp,
@@ -223,7 +231,8 @@ pub fn reader_target(
     let reader = reader_block(app, width);
     let view = app.current_view()?;
     let plan = transcript_plan(app);
-    kaijutsu_present::reader::target(plan.iter().map(|(b, _)| b), reader, |b| fits(view, b))
+    let blocks = view.mirror.blocks();
+    kaijutsu_present::reader::target(plan.iter().map(|(at, _)| &blocks[*at]), reader, |b| fits(view, b))
 }
 
 /// The block `Ctrl+O` acts on: the reader's block, or the nearest foldable block above it.
@@ -273,30 +282,49 @@ fn waiting_line(app: &App) -> Option<Line<'static>> {
     ))
 }
 
+/// What drawing a block reads and fills, borrowed apart from each other so a
+/// block can stay borrowed from its view while the caches change.
+struct Painter<'a> {
+    views: &'a HashMap<ContextId, ContextView>,
+    wrap: &'a mut WrapCache,
+    scores: &'a mut InlineScoreCache,
+    kitty: &'a mut KittyStore,
+    palette: Palette,
+}
+
+/// Split `app` into the painter and the current context's blocks. `None` with
+/// no current view.
+fn painter(app: &mut App) -> Option<(Painter<'_>, &[BlockSnapshot])> {
+    let current = app.current?;
+    let App { views, wrap, inline_scores, kitty, palette, .. } = app;
+    let blocks = views.get(&current)?.mirror.blocks();
+    Some((Painter { views, wrap, scores: inline_scores, kitty, palette: *palette }, blocks))
+}
+
 /// Measure a block's row count without rasterizing or uploading Kitty images.
 ///
 /// For settled uncollapsed ABC blocks when Kitty graphics are active, this hits
 /// `app.inline_scores` (O(1) on repeat frames and keystrokes); otherwise it
 /// uses the wrap cache.
 fn measure_block_rows(
-    app: &mut App,
+    paint: &mut Painter<'_>,
     block: &BlockSnapshot,
     item: &BlockPlan,
     performer: &str,
     width: u16,
 ) -> usize {
-    let palette = app.palette;
-    if !item.collapsed && app.kitty.enabled && is_settled(block) {
-        let ver = crate::present::block_version(block, app.revision_for(block), item.collapsed);
-        if let Some(entry) = app.inline_scores.measure(block, ver, width, app.kitty.cell_px, &palette) {
+    let palette = paint.palette;
+    let revision = crate::app::revision_in(paint.views, block);
+    if !item.collapsed && paint.kitty.enabled && is_settled(block) {
+        let ver = crate::present::block_version(block, revision, item.collapsed);
+        if let Some(entry) = paint.scores.measure(block, ver, width, paint.kitty.cell_px, &palette) {
             return usize::from(item.show_divider) + entry.total_rows;
         }
     }
     let view = block_view(item, performer, block);
-    let revision = app.revision_for(block);
-    let lineage = crate::app::lineage_in(&app.views, block);
+    let lineage = crate::app::lineage_in(paint.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
-    app.wrap.lines(block, &view, width, &palette).len()
+    paint.wrap.lines(block, &view, width, &palette).len()
 }
 
 /// Render the visible slice `[skip .. skip + room)` of one block for the
@@ -304,7 +332,7 @@ fn measure_block_rows(
 ///
 /// Only visible inline ABC systems are rasterized/uploaded to Kitty.
 fn render_block_window_slice(
-    app: &mut App,
+    paint: &mut Painter<'_>,
     block: &BlockSnapshot,
     item: &BlockPlan,
     performer: &str,
@@ -312,16 +340,16 @@ fn render_block_window_slice(
     skip: usize,
     room: usize,
 ) -> (Vec<Line<'static>>, bool) {
-    let palette = app.palette;
+    let palette = paint.palette;
     let view = block_view(item, performer, block);
-    let revision = app.revision_for(block);
-    let lineage = crate::app::lineage_in(&app.views, block);
+    let revision = crate::app::revision_in(paint.views, block);
+    let lineage = crate::app::lineage_in(paint.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
-    if !item.collapsed && app.kitty.enabled && is_settled(block) {
+    if !item.collapsed && paint.kitty.enabled && is_settled(block) {
         let ver = crate::present::block_version(block, view.revision, item.collapsed);
-        let entry = app
-            .inline_scores
-            .measure(block, ver, width, app.kitty.cell_px, &palette)
+        let entry = paint
+            .scores
+            .measure(block, ver, width, paint.kitty.cell_px, &palette)
             .cloned();
         if let Some(entry) = entry {
             let mut out = Vec::with_capacity(room);
@@ -345,16 +373,19 @@ fn render_block_window_slice(
                 }
             }
             if rem_take > 0 {
-                out.extend(entry.render_slice(width, rem_skip, rem_take, &mut app.kitty));
+                out.extend(entry.render_slice(width, rem_skip, rem_take, paint.kitty));
             }
             return (out, entry.truncated);
         }
     }
-    let mut block_lines = app.wrap.lines(block, &view, width, &palette).to_vec();
-    if item.gap {
-        block_lines.insert(0, Line::default());
-    }
-    let drawn: Vec<Line<'static>> = block_lines.into_iter().skip(skip).take(room).collect();
+    // Copy only the rows the window shows: a block can be far taller than it.
+    let gap = item.gap.then(Line::default);
+    let drawn: Vec<Line<'static>> = gap
+        .into_iter()
+        .chain(paint.wrap.lines(block, &view, width, &palette).iter().cloned())
+        .skip(skip)
+        .take(room)
+        .collect();
     (drawn, false)
 }
 
@@ -362,20 +393,20 @@ fn render_block_window_slice(
 /// the exact row count of [`measure_block_rows`] without emitting `U+10EEEE`
 /// placeholder glyphs or triggering Kitty uploads.
 fn render_block_plain_lines(
-    app: &mut App,
+    paint: &mut Painter<'_>,
     block: &BlockSnapshot,
     item: &BlockPlan,
     performer: &str,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let palette = app.palette;
+    let palette = paint.palette;
     let view = block_view(item, performer, block);
-    let revision = app.revision_for(block);
-    let lineage = crate::app::lineage_in(&app.views, block);
+    let revision = crate::app::revision_in(paint.views, block);
+    let lineage = crate::app::lineage_in(paint.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
-    if !item.collapsed && app.kitty.enabled && is_settled(block) {
+    if !item.collapsed && paint.kitty.enabled && is_settled(block) {
         let ver = crate::present::block_version(block, view.revision, item.collapsed);
-        if let Some(entry) = app.inline_scores.measure(block, ver, width, app.kitty.cell_px, &palette) {
+        if let Some(entry) = paint.scores.measure(block, ver, width, paint.kitty.cell_px, &palette) {
             let mut lines = entry.render_plain_lines();
             if item.show_divider {
                 let header = crate::present::divider_text(&view, width);
@@ -384,7 +415,7 @@ fn render_block_plain_lines(
             return lines;
         }
     }
-    app.wrap.lines(block, &view, width, &palette).to_vec()
+    paint.wrap.lines(block, &view, width, &palette).to_vec()
 }
 
 /// The transcript's visible rows: `height` rows of the current context's
@@ -421,7 +452,11 @@ pub fn transcript_window(app: &mut App, width: u16, height: u16) -> Vec<Line<'st
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(height.min(total));
     let mut row = 0usize;
     let mut edge = None;
-    for ((block, item), entry) in plan.iter().zip(&rows) {
+    let Some((mut paint, blocks)) = painter(app) else {
+        return Vec::new();
+    };
+    for ((at, item), entry) in plan.iter().zip(&rows) {
+        let block = &blocks[*at];
         let block_rows = entry.rows;
         if row + block_rows <= start {
             row += block_rows;
@@ -432,7 +467,7 @@ pub fn transcript_window(app: &mut App, width: u16, height: u16) -> Vec<Line<'st
         let remaining_in_block = block_rows.saturating_sub(skip);
         let cropped = remaining_in_block > room;
         let (drawn, score_truncated) =
-            render_block_window_slice(app, block, item, &performer, width, skip, room);
+            render_block_window_slice(&mut paint, block, item, &performer, width, skip, room);
         if !drawn.is_empty() {
             let whole = !cropped && !item.collapsed && !score_truncated;
             edge = Some((block.id, whole.then(|| block.content.chars().count() as u64)));
@@ -459,7 +494,7 @@ pub fn transcript_window(app: &mut App, width: u16, height: u16) -> Vec<Line<'st
 /// — the first of `transcript_window`'s two passes, shared with the
 /// whole-transcript render the scrolled view's search and yank read.
 struct PlannedRows {
-    plan: Vec<(BlockSnapshot, BlockPlan)>,
+    plan: Vec<(usize, BlockPlan)>,
     /// Where each block sits: its leading rows (the blank row and the
     /// divider) and its rows in all. The anchor counts from the first
     /// content row, so a divider appearing above a block — which a block
@@ -477,8 +512,10 @@ fn plan_rows(app: &mut App, width: u16) -> Option<PlannedRows> {
     }
     let performer = performer_of(app);
     let mut rows: Vec<crate::copy::RowBlock> = Vec::with_capacity(plan.len());
-    for (block, item) in &plan {
-        let counted = measure_block_rows(app, block, item, &performer, width);
+    let (mut paint, blocks) = painter(app)?;
+    for (at, item) in &plan {
+        let block = &blocks[*at];
+        let counted = measure_block_rows(&mut paint, block, item, &performer, width);
         // `render_block` puts the divider first when there is one, and the
         // gap row goes above that.
         let leading = usize::from(item.gap) + usize::from(item.show_divider);
@@ -511,8 +548,12 @@ pub fn transcript_all_lines(app: &mut App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let mut out: Vec<Line<'static>> = Vec::with_capacity(rows.iter().map(|r| r.rows).sum());
-    for (block, item) in &plan {
-        let mut block_lines = render_block_plain_lines(app, block, item, &performer, width);
+    let Some((mut paint, blocks)) = painter(app) else {
+        return Vec::new();
+    };
+    for (at, item) in &plan {
+        let block = &blocks[*at];
+        let mut block_lines = render_block_plain_lines(&mut paint, block, item, &performer, width);
         if item.gap {
             block_lines.insert(0, Line::default());
         }

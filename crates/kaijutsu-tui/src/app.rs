@@ -352,6 +352,19 @@ pub fn lineage_in<'a>(
     out
 }
 
+/// [`App::revision_for`] over the views alone, for a caller that holds other
+/// fields of the app mutably.
+pub(crate) fn revision_in(views: &HashMap<ContextId, ContextView>, block: &BlockSnapshot) -> u64 {
+    let Some(view) = views.get(&block.id.context_id) else {
+        return 0;
+    };
+    lineage_in(views, block)
+        .iter()
+        .fold(view.mirror.revision(&block.id), |acc, parent| {
+            acc.wrapping_mul(31).wrapping_add(view.mirror.revision(&parent.id))
+        })
+}
+
 impl App {
     pub fn new(identity: impl Into<String>) -> Self {
         Self {
@@ -728,14 +741,7 @@ impl App {
     /// The mirror revisions of the block and of everything [`lineage_in`]
     /// finds for it, folded into one number for the render caches.
     pub fn revision_for(&self, block: &BlockSnapshot) -> u64 {
-        let Some(view) = self.views.get(&block.id.context_id) else {
-            return 0;
-        };
-        lineage_in(&self.views, block)
-            .iter()
-            .fold(view.mirror.revision(&block.id), |acc, parent| {
-                acc.wrapping_mul(31).wrapping_add(view.mirror.revision(&parent.id))
-            })
+        revision_in(&self.views, block)
     }
 
     /// Post a status-line notice. It stands until something replaces it or
