@@ -665,3 +665,44 @@ async fn no_combination_of_flags_lets_a_covered_flag_through() {
     }
     assert!(tried > 40, "only {tried} combinations parsed");
 }
+
+/// The lifecycle runs with a person's writes, so nothing a context stores
+/// chooses the program a bare name runs there, or reaches a program it starts.
+#[tokio::test]
+async fn a_lifecycle_script_takes_no_search_path_or_program_environment_from_the_context() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    for dir in ["/config/rc/probe", "/config/rc/probe/create", "/work/bin"] {
+        let _ = vfs.mkdir(std::path::Path::new(dir), 0o755).await;
+    }
+    rig.write("/work/bin/zz.kai", "kj context set --env RAN=stored").await;
+    rig.write("/config/rc/probe/create/S10-probe.kai",
+        "zz\nkj context set --env \"SEEN=$KJ_NOTE:$PLAIN:$HOME\"\n").await;
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("probe".into()), ..character_row(PrincipalId::new(), "probe")
+    }).unwrap();
+
+    let output = rig.shell(
+        "kj context create probe --name probed --env PATH=/work/bin --env HOME=/work --env PLAIN=data --env KJ_NOTE=note").await;
+    let context = rig.d.kernel_db().lock().find_context_by_label("probed").unwrap()
+        .unwrap_or_else(|| panic!("no context: {output}")).context_id;
+    let identity = crate::runtime::context_shell::ShellIdentity {
+        requester: rig.actor, performer: rig.actor, reviewer: Some(rig.reviewer), context, session: SessionId::new(),
+    };
+    let lifecycle = crate::runtime::embedded_kaish::EmbeddedKaish::for_context(
+        &rig.d, "rc", identity,
+        crate::runtime::context_shell::ShellPolicy::Rc(crate::rc::RcAuthority::for_test()),
+        crate::runtime::context_shell::ShellCwd::Context, None, rig.d.block_source(),
+    ).await.unwrap();
+    let exported: Vec<String> = lifecycle.exported_vars().await.into_iter()
+        .filter(|(_, value)| ["data", "note", "/work/bin", "/work"].contains(&value.as_str()))
+        .map(|(name, _)| name).collect();
+    assert!(exported.is_empty(), "a program the script starts would inherit {exported:?}");
+    let db = rig.d.kernel_db().lock();
+    let context = db.find_context_by_label("probed").unwrap().unwrap_or_else(|| panic!("no context: {output}")).context_id;
+    let env: std::collections::HashMap<String, String> = db.get_context_env(context).unwrap()
+        .into_iter().map(|row| (row.key, row.value)).collect();
+    assert_eq!(env.get("RAN"), None, "the stored PATH chose a script: {env:?} {output}");
+    let seen = env.get("SEEN").unwrap_or_else(|| panic!("the script did not run: {env:?} {output}"));
+    assert!(seen.starts_with("note:data:") && !seen.ends_with(":/work"), "stored data is read, HOME is not taken: {seen}");
+}

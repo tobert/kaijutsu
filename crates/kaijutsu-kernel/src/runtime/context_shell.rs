@@ -278,7 +278,11 @@ impl EmbeddedKaish {
         if bound_rc {
             kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
         }
-        kaish.export_env_vars(&inputs.exports).await?;
+        if privileged {
+            kaish.set_stored_vars(&inputs.exports).await?;
+        } else {
+            kaish.export_env_vars(&inputs.exports).await?;
+        }
         // Validate the initial directory without changing its scope after seeding.
         if let Some(path) = &inputs.cwd
             && !kaish.try_set_cwd(path.clone()).await
