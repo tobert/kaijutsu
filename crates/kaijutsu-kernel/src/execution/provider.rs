@@ -89,4 +89,49 @@ mod tests {
         assert!(r.run(&binding, "pwd").await.is_err());
         assert!(next.try_recv().is_err());
     }
+
+    fn connected() -> (Registry, Binding, mpsc::Receiver<Probe>) {
+        let r = Registry::default();
+        let (binding, jobs) = r.register("key".into(), hello("one")).unwrap();
+        (r, binding, jobs)
+    }
+
+    fn hello(generation: &str) -> Hello {
+        Hello { version: 1, provider: "key".into(), workspace: "repo".into(), generation: generation.into() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_probe_times_out() {
+        let (r, binding, mut jobs) = connected();
+        let started = tokio::time::Instant::now();
+        // The provider takes the probe and keeps its reply channel open.
+        let (result, _held) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(60), r.run(&binding, "pwd")),
+            async { jobs.recv().await.unwrap() },
+        );
+        assert_eq!(result.expect("the probe ends on its own"), Err("execution probe timed out".to_string()));
+        assert_eq!(started.elapsed().as_secs(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_probe_dropped_without_a_reply_reads_as_disconnected() {
+        let (r, binding, mut jobs) = connected();
+        let (result, ()) = tokio::join!(r.run(&binding, "pwd"), async {
+            drop(jobs.recv().await.unwrap().reply);
+        });
+        assert_eq!(result, Err("execution provider disconnected".to_string()));
+    }
+
+    /// The reply of a generation that has since been replaced answers nothing.
+    #[tokio::test]
+    async fn a_reply_from_a_replaced_generation_is_refused() {
+        let (r, binding, mut jobs) = connected();
+        let (result, ()) = tokio::join!(r.run(&binding, "pwd"), async {
+            let probe = jobs.recv().await.unwrap();
+            drop(jobs);
+            r.register("key".into(), hello("two")).unwrap();
+            probe.reply.send(Ok("/work/old".into())).unwrap();
+        });
+        assert_eq!(result, Err("stale execution reply".to_string()));
+    }
 }
