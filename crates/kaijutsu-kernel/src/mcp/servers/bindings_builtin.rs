@@ -242,7 +242,7 @@ impl McpServerLike for BuiltinBindingsServer {
                 // instance under it changes nothing. Say so instead of
                 // reporting a removal and sending tool_removed events that
                 // will never come.
-                let current = broker.binding(&context).await.unwrap_or_default();
+                let current = broker.binding_checked(&context).await?;
                 if let Some(cover) = current.revoke_cover(&Capability::Instance(instance.clone())) {
                     return Ok(KernelToolResult {
                         is_error: true,
@@ -265,7 +265,7 @@ impl McpServerLike for BuiltinBindingsServer {
             }
             "show" => {
                 let _: ShowParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
-                let binding = broker.binding(&context).await.unwrap_or_default();
+                let binding = broker.binding_checked(&context).await?;
                 let allowed: Vec<&str> = binding
                     .allowed_instances
                     .iter()
@@ -437,6 +437,21 @@ mod tests {
         let mut c = CallContext::test();
         c.inv.context_id = Some(ctx_id);
         c
+    }
+
+    /// A binding that cannot be read is an error from `unbind` and `show`, not
+    /// an empty loadout in their answer.
+    #[tokio::test]
+    async fn unbind_and_show_report_an_unreadable_binding() {
+        let broker = Arc::new(Broker::new());
+        let server = BuiltinBindingsServer::new(Arc::downgrade(&broker));
+        for (tool, args) in [("unbind", serde_json::json!({ "instance": "target" })), ("show", serde_json::json!({}))] {
+            broker.fail_next_binding_read_for_test();
+            let result = server
+                .call_tool(call_params(tool, args), &call_ctx_for(ContextId::new()), CancellationToken::new())
+                .await;
+            assert!(matches!(result, Err(McpError::BindingUnavailable { .. })), "{tool}: {result:?}");
+        }
     }
 
     fn call_params(tool: &str, args: serde_json::Value) -> KernelCallParams {

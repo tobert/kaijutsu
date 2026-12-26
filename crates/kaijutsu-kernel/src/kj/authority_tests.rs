@@ -3158,3 +3158,18 @@ async fn a_failed_unbind_that_leaves_its_revocation_says_so_body() {
     let error = rig.d.kernel().broker().unbind(ctx, &InstanceId::new("builtin.file")).await.unwrap_err();
     assert!(error.to_string().contains("revocation is still recorded"), "{error}");
 }
+
+#[test]
+fn show_reports_unreadable_activations() {
+    crate::on_rc_thread(show_reports_unreadable_activations_body);
+}
+
+async fn show_reports_unreadable_activations_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().conn_for_ledger()
+        .execute_batch("ALTER TABLE context_binding_activations RENAME TO gone")
+        .unwrap();
+    let r = rig.run(&["binding", "show"], &privileged(ctx)).await;
+    assert!(matches!(&r, KjResult::Err(m) if m.contains("activat")), "{r:?}");
+}

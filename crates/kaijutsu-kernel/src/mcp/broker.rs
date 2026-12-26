@@ -1556,6 +1556,12 @@ impl Broker {
         }
     }
 
+    /// [`Self::binding`] for a caller that reports what it finds: `None` is a
+    /// context with no binding, and a failed read is an error.
+    pub(crate) async fn binding_if_any(&self, context_id: &ContextId) -> McpResult<Option<ContextToolBinding>> {
+        Ok(self.binding_with_generation(context_id).await?.map(|(binding, _)| binding))
+    }
+
     /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
         Ok(self.binding_with_generation(context_id).await?.map(|(binding, _)| binding).unwrap_or_default())

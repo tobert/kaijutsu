@@ -237,7 +237,15 @@ impl KjDispatcher {
             }
         };
 
-        let held = self.kernel().broker().binding(&ctx_id).await;
+        let held = match self.kernel().broker().binding_if_any(&ctx_id).await {
+            Ok(held) => held,
+            Err(e) => {
+                return KjResult::Err(format!(
+                    "kj binding show: the binding of context {} could not be read: {e}",
+                    ctx_id.short()
+                ));
+            }
+        };
         // With an authority ceiling, report what the checks admit and name the
         // stored entries the file cuts.
         let cut: Option<Vec<String>> = held
@@ -247,9 +255,12 @@ impl KjDispatcher {
         let binding = held.map(|b| if b.ceiling.is_some() { b.effective_stored() } else { b });
         let activated: Option<Vec<String>> = {
             let db = self.kernel_db().lock();
-            match db.context_is_converted(ctx_id) {
-                Ok(true) => db.binding_activations(ctx_id).ok().map(|caps| caps.iter().map(cap_label).collect()),
-                _ => None,
+            let read = db.context_is_converted(ctx_id).and_then(|converted| {
+                converted.then(|| db.binding_activations(ctx_id)).transpose()
+            });
+            match read {
+                Ok(activations) => activations.map(|caps| caps.iter().map(cap_label).collect()),
+                Err(e) => return KjResult::Err(format!("kj binding show: activations: {e}")),
             }
         };
         let data = match &binding {
@@ -887,6 +898,18 @@ mod tests {
             let stored = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
             assert_eq!(stored.capabilities(), vec![file], "{verb} must not rewrite the stored binding");
         }
+    }
+
+    /// `show` says what it could not read instead of reporting no binding or no
+    /// activations.
+    #[tokio::test]
+    async fn show_reports_an_unreadable_binding() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("unreadable"), None, PrincipalId::system());
+        d.kernel().broker().fail_next_binding_read_for_test();
+        let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
+        let out = d.dispatch(&argv(&["binding", "show"]), &caller).await;
+        assert!(matches!(&out, KjResult::Err(m) if m.contains("could not be read")), "{out:?}");
     }
 
     /// `allow` and `revoke` write the whole binding back. A write that lands
