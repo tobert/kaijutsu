@@ -22,8 +22,10 @@ pub(crate) fn is_read_only_kj(cmd: &PlannedCommand) -> bool {
     matches!(classify(&args), Ok(Effect::Read))
 }
 
-/// Whether `cmd` may skip PreCall hooks: a read-only `kj` call or any `kj ledger` call
-/// passing the structural checks of [`resolved_kj_args`].
+/// Whether `cmd` may skip PreCall hooks: a read-only `kj` call, any `kj ledger`
+/// call, or sidecar turn/gate settlement verbs (`kj session settle-turn`,
+/// `kj session gate-tool`, `kj session abandon-ask`) passing the structural
+/// checks of [`resolved_kj_args`].
 pub(crate) fn is_gate_exempt_kj(cmd: &PlannedCommand) -> bool {
     if is_read_only_kj(cmd) {
         return true;
@@ -36,9 +38,18 @@ pub(crate) fn is_gate_exempt_kj(cmd: &PlannedCommand) -> bool {
     let Some(verb) = args.first() else {
         return false;
     };
-    super::kj_command()
-        .find_subcommand(verb)
-        .is_some_and(|sub| sub.get_name() == "ledger")
+    let root = super::kj_command();
+    let Some(sub) = root.find_subcommand(verb) else {
+        return false;
+    };
+    if sub.get_name() == "ledger" {
+        return true;
+    }
+    sub.get_name() == "session"
+        && args
+            .get(1)
+            .and_then(|s| sub.find_subcommand(s))
+            .is_some_and(|s| matches!(s.get_name(), "settle-turn" | "gate-tool" | "abandon-ask"))
 }
 
 /// Extract plain argv (dropping leading `kj`) if `cmd` is bare `kj` with no redirects,
@@ -324,5 +335,19 @@ mod tests {
         assert!(!is_gate_exempt_kj(&plan_one("kj ledger allow 01a0 > /tmp/out")));
         assert!(!is_gate_exempt_kj(&plan_one("kj ledger allow 01a0 &")));
         assert!(!is_gate_exempt_kj(&plan_one("kj block create --role user --kind text")));
+    }
+
+    #[test]
+    fn sidecar_session_verbs_are_gate_exempt_only_without_shell_syntax() {
+        assert!(is_gate_exempt_kj(&plan_one("kj session settle-turn --turn-id 019a --stop-reason end-turn")));
+        assert!(is_gate_exempt_kj(&plan_one("kj --json session gate-tool --tool Bash --args-json '{}' --description 'run'")));
+        assert!(is_gate_exempt_kj(&plan_one("kj session abandon-ask --ask-id ask-1")));
+        assert!(is_gate_exempt_kj(&plan_one("kj session claim-turn")));
+        assert!(is_gate_exempt_kj(&plan_one("kj session wait-interrupt --turn-id 019a")));
+
+        assert!(!is_gate_exempt_kj(&plan_one("kj session attach --agent agy-acp --session s1")));
+        assert!(!is_gate_exempt_kj(&plan_one("kj session settle-turn --turn-id 019a --stop-reason end-turn > /tmp/out")));
+        assert!(!is_gate_exempt_kj(&plan_one("kj session gate-tool --tool Bash --args-json '{}' --description 'run' &")));
+        assert!(!is_gate_exempt_kj(&plan_one("kj session abandon-ask --ask-id ask-1 <<'EOF'\nbody\nEOF\n")));
     }
 }

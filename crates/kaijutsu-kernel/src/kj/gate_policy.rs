@@ -2967,6 +2967,25 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_session_verbs_key_as_verb_and_subcommand() {
+        let e = unconfigured("kj session settle-turn --turn-id 019a --stop-reason end-turn");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session settle-turn");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj --json session gate-tool --tool Bash --args-json '{}' --description 'run'");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session gate-tool");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj session abandon-ask --ask-id ask-1");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session abandon-ask");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj session attach --agent agy-acp --session s1");
+        assert_eq!(e.per_statement[0], PolicyVerdict::Uncovered);
+        assert_eq!(e.verdict(), AskVerdict::Escalate);
+    }
+
+    #[test]
     fn a_pipeline_of_reads_keys_every_command_once() {
         let e = unconfigured("kj block list | kj block list");
         assert_eq!(builtin_key_of(&e.per_statement[0]), "kj block list");

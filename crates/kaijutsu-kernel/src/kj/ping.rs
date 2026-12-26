@@ -97,8 +97,11 @@ impl KjDispatcher {
             .ok_or_else(|| KjResult::Err(format!("kj ping: context {} not found", target.short())))?;
         let name = row.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| target.short());
         let error = |e| KjResult::Err(format!("kj ping: {e}"));
-        // Client placement wins even over opt-out and the rate limit.
-        if db.context_placement(target).map_err(error)? == crate::kernel_db::ContextPlacement::Client {
+        // Client placement wins even over opt-out and the rate limit, unless a
+        // 1:1 sidecar driver is attached to run turns for it.
+        if db.context_placement(target).map_err(error)? == crate::kernel_db::ContextPlacement::Client
+            && !self.kernel().sidecars().is_attached(target)
+        {
             return Ok(PingRecipient { row, name, disposition: PingDisposition::Client });
         }
         let facts = db.context_facts(target).map_err(error)?;

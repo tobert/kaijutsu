@@ -182,3 +182,143 @@ fn attach_host_is_read_back_on_the_wire_and_survives_a_restart() {
         assert_eq!(resolved.origin_host.as_deref(), Some("ember"));
     });
 }
+
+/// Session-shaped `authorBlock` mirroring accepts the context's own seat key,
+/// refuses an unattached owner `user` key, accepts the owner `user` key while
+/// actively attached as `driver/<ctx>`, and refuses again after detach.
+/// Unrelated agent keys and non-session-shaped spoofed principals stay refused.
+#[test]
+fn session_mirror_allows_seat_and_attached_owner_driver_and_refuses_others() {
+    use kaijutsu_client::{AuthorBlock, HostKeyPolicy, KeySource, PeerConfig, RpcClient, SshClient, SshConfig};
+    use kaijutsu_kernel::kernel_db::CharacterRow;
+    use kaijutsu_server::auth_db::KeyRole;
+    use kaijutsu_server::{AuthDb, SshServer, SshServerConfig};
+    use kaijutsu_types::{PrincipalId, Role};
+    use russh::keys::{Algorithm, PrivateKey};
+    use std::sync::Arc;
+
+    run_local(|| async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral(addr.port());
+        let auth_path = config.auth_db_path.clone().expect("ephemeral auth db");
+        let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
+        let root_key = config.root_key();
+        let (root_principal, performer_principal) = {
+            let db = kaijutsu_kernel::KernelDb::open(&db_path).unwrap();
+            let root = db.get_character_by_name(SshServerConfig::EPHEMERAL_ROOT).unwrap().unwrap().principal_id;
+            let performer = PrincipalId::new();
+            db.insert_character(&CharacterRow {
+                principal_id: performer,
+                name: "gemini-mirror-test".into(),
+                created_at: 0,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                console_ctx: None,
+                mcp_hub_ctx: None,
+                rc_dir: Some("gemini".into()),
+                root: false,
+            }).unwrap();
+            (root, performer)
+        };
+        let other_principal = PrincipalId::new();
+        let seat_key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        let other_key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        {
+            let auth = AuthDb::open(&auth_path).unwrap();
+            let seat_fp = auth.add_key(performer_principal, seat_key.public_key(), Some("seat")).unwrap();
+            auth.set_key_role(&seat_fp, KeyRole::Unknown).unwrap();
+            let other_fp = auth.add_key(other_principal, other_key.public_key(), Some("other")).unwrap();
+            auth.set_key_role(&other_fp, KeyRole::Unknown).unwrap();
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let kernel_state = rx.await.unwrap();
+        kernel_state.kernel_db.lock().insert_character(&CharacterRow {
+            principal_id: other_principal,
+            name: "other-agent".into(),
+            created_at: 0,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            rc_dir: Some("actor".into()),
+            root: false,
+        }).unwrap();
+
+        let connect_as = |key: Arc<PrivateKey>, user: &'static str| async move {
+            let mut ssh = SshClient::new(SshConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: user.to_string(),
+                key_source: KeySource::InMemory(key),
+                host_key_policy: HostKeyPolicy::AcceptAny,
+            });
+            let channel = ssh.connect().await.expect("SSH connect");
+            let rpc = RpcClient::new(channel.into_stream()).await.expect("RPC init");
+            let (handle, _) = rpc.bind_kernel().await.expect("bind kernel");
+            (rpc, handle)
+        };
+
+        let (_owner_rpc, owner) = connect_as(root_key, "owner").await;
+        let (_seat_rpc, seat) = connect_as(seat_key, "seat").await;
+        let (_other_rpc, other) = connect_as(other_key, "other").await;
+
+        let contexts = owner.list_contexts().await.unwrap();
+        let root_ctx = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
+        let argv = SessionAttach { agent: "agy-acp", session: "mirror-auth-0001", character: Some("gemini-mirror-test"), ..Default::default() }.argv();
+        let attached = AttachedSession::from_data(&owner.execute_kj_quiet(root_ctx, &argv).await.unwrap().data.unwrap()).unwrap();
+        let ctx = attached.context_id;
+        let session_principal = PrincipalId::for_agent_session("mirror-auth-0001");
+
+        // (a) The context's own agent key may mirror session-shaped blocks.
+        seat.author_block(&AuthorBlock::text(ctx, session_principal, Role::User, "from seat"))
+            .await
+            .expect("seat agent key mirrors session block");
+
+        // (b) An unattached owning person's user key is refused.
+        owner.author_block(&AuthorBlock::text(ctx, session_principal, Role::User, "unattached owner"))
+            .await
+            .expect_err("unattached owner user key must be refused");
+
+        // (c) While attached as `driver/<ctx>`, the owning person's user key may mirror.
+        let driver_nick = format!("driver/{}", ctx.to_hex());
+        owner.attach_peer(&PeerConfig { nick: driver_nick.clone(), instance: "sidecar-wire-test".into() })
+            .await
+            .expect("owner attaches driver peer");
+        owner.author_block(&AuthorBlock::text(ctx, session_principal, Role::User, "from owner driver"))
+            .await
+            .expect("attached owner driver mirrors session block");
+
+        // (d) An unrelated non-root agent key is refused even while a driver is attached.
+        let err = other.author_block(&AuthorBlock::text(ctx, session_principal, Role::User, "from other"))
+            .await
+            .expect_err("unrelated agent key must be refused");
+        assert!(!err.to_string().is_empty());
+
+        // (e) Non-session-shaped spoofed principals are refused for both callers.
+        for spoof in [other_principal, root_principal, PrincipalId::system(), PrincipalId::new()] {
+            seat.author_block(&AuthorBlock::text(ctx, spoof, Role::User, "spoofed by seat"))
+                .await
+                .expect_err("seat cannot spoof non-session principal");
+        }
+        for spoof in [other_principal, performer_principal, PrincipalId::system(), PrincipalId::new()] {
+            owner.author_block(&AuthorBlock::text(ctx, spoof, Role::User, "spoofed by owner"))
+                .await
+                .expect_err("owner cannot spoof non-session principal");
+        }
+
+        // (f) After driver detach, the owner user key is refused again.
+        kernel_state.kernel.detach_peer(&driver_nick, root_principal).await.unwrap();
+        owner.author_block(&AuthorBlock::text(ctx, session_principal, Role::User, "detached owner"))
+            .await
+            .expect_err("detached owner user key must be refused again");
+
+        server.abort();
+    });
+}

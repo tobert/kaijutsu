@@ -963,9 +963,11 @@ impl KjDispatcher {
                     let held = db.last_turn_was_refused(id).unwrap_or(false);
                     let paused = row.paused_at.is_some();
                     let turn_in_flight = self.kernel().turn_in_flight(id);
-                    // A client-driven context runs no kernel turn, so
-                    // `turn_in_flight == false` never means idle.
+                    // A client-driven context with an attached sidecar reports
+                    // `running` / `idle`; without one it runs no kernel turn.
                     let activity = match placement {
+                        ContextPlacement::Client if turn_in_flight => "running",
+                        ContextPlacement::Client if self.kernel().sidecars().is_attached(id) => "idle",
                         ContextPlacement::Client => "client-driven",
                         ContextPlacement::Kernel if turn_in_flight => "running",
                         ContextPlacement::Kernel => "idle",

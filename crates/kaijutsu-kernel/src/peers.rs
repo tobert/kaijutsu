@@ -41,6 +41,9 @@ pub struct PeerConfig {
 /// since `kj audio` selects a node by its nick.
 pub const AUDIO_NICK_PREFIX: &str = "audio/";
 
+/// Nick prefix reserved for 1:1 sidecar drivers (`driver/<full-32-hex-context-id>`).
+pub const DRIVER_NICK_PREFIX: &str = "driver/";
+
 /// The registry key for a peer: its unique `instance`, or `nick` when no
 /// instance was supplied (single-peer back-compat). Public so the server can
 /// derive the same key a peer was attached under (to detach it when the
@@ -267,6 +270,12 @@ pub enum PeerError {
     /// The caller does not own the nick it tried to detach.
     #[error("nick '{nick}' belongs to another principal; only its owner may detach it")]
     NotOwner { nick: String },
+    /// A `driver/` nick did not name an attachable live client context.
+    #[error("invalid driver target '{nick}': {reason}")]
+    InvalidDriverTarget { nick: String, reason: String },
+    /// Another driver instance already holds this context.
+    #[error("context '{context}' is already held by another sidecar driver")]
+    DriverHeld { context: String },
 }
 
 /// Shared peer registry (Arc-wrapped for async access).

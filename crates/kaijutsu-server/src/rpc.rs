@@ -4791,9 +4791,10 @@ impl kernel::Server for KernelImpl {
         // A block's author is the connection's own principal, never one the
         // request names, and only the owner's user key authors into a context.
         // Both checks come before anything is written.
-        // The one exception is a hook mirror, which writes under the agent
-        // session it mirrors: allowed only into the context the connection
-        // performs itself, and only for an id of the session shape.
+        // The one exception is a hook mirror or active sidecar driver, which
+        // writes under the agent session it mirrors: allowed only for the
+        // context's own seat or an owning user key actively attached as
+        // `driver/<ctx>`, and only for an id of the session shape.
         let gated = if principal_id == self.connection.borrow().principal {
             crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id)
         } else if principal_id.is_agent_session_shaped() {
