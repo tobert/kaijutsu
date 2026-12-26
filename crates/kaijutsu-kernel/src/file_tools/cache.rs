@@ -437,23 +437,9 @@ impl FileDocumentCache {
             return Ok(());
         }
 
-        // Fetch the existing block content so we can diff and apply a minimal
-        // edit. A store error here is a real backend failure — propagate it
-        // rather than defaulting to "" which would wipe the whole block.
-        let snaps = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| CacheReadError::Backend(format!("block_snapshots failed for {}: {}", path, e)))?;
-        let old = snaps
-            .iter()
-            .find(|s| s.id == *block_id)
-            .map(|s| s.content.clone())
-            .ok_or_else(|| {
-                CacheReadError::Backend(format!(
-                    "block not found in live document for {} during stale reload",
-                    path
-                ))
-            })?;
+        // The existing text, to replace it in place. A store error is a real
+        // backend failure: defaulting to "" would wipe the whole block.
+        let old = self.buffer_text(path, ctx_id, block_id).map_err(CacheReadError::Backend)?;
 
         if old != text {
             // Char-indexed delete (block text positions are chars, not bytes).
@@ -580,18 +566,7 @@ impl FileDocumentCache {
                 CacheReadError::Backend(msg) => CacheReadError::Backend(msg),
             })?;
 
-        let snapshots = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| CacheReadError::Backend(format!("failed to read {}: {}", path, e)))?;
-
-        snapshots
-            .iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content.clone())
-            .ok_or_else(|| {
-                CacheReadError::Backend(format!("block not found in document for {}", path))
-            })
+        self.buffer_text(path, ctx_id, &block_id).map_err(CacheReadError::Backend)
     }
 
     /// Read `path` directly from VFS without consulting or populating the cache.
@@ -991,13 +966,8 @@ impl FileDocumentCache {
         // A buffer that cannot be read is an error, never empty text: writing
         // "" would truncate the host file and clear the swap marker.
         let content = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| FlushError::Backend(format!("flush_one({path}): cannot read the buffer: {e}")))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| FlushError::Backend(format!("flush_one({path}): buffer block {block_id} is missing")))?;
+            .buffer_text(path, ctx_id, &block_id)
+            .map_err(|e| FlushError::Backend(format!("flush_one({path}): {e}")))?;
 
         let vfs_path = std::path::Path::new(path);
         // Only capture bytes this shell submitted. A concurrent editor can
@@ -1076,13 +1046,8 @@ impl FileDocumentCache {
             _ => return Ok(false),
         };
         let text = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| format!("settle({path}): cannot read the buffer: {e}"))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| format!("settle({path}): buffer block {block_id} is missing"))?;
+            .buffer_text(path, ctx_id, &block_id)
+            .map_err(|e| format!("settle({path}): {e}"))?;
         let disk = match self.read_disk_text(path).await {
             Ok(disk) => disk,
             Err(e) => {
@@ -1123,14 +1088,7 @@ impl FileDocumentCache {
         else {
             return Ok(None);
         };
-        let text = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| format!("failed to read the buffer of {path}: {e}"))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| format!("the buffer of {path} has no text block"))?;
+        let text = self.buffer_text(path, ctx_id, &block_id)?;
         Ok(Some(BufferMark { text, marks, dirty }))
     }
 
