@@ -15,7 +15,7 @@ use crate::llm::endpoint::Endpoint;
 use crate::llm::stream::{BuildOpts, StreamEvent};
 use crate::llm::sse_stream::{Decoder, SseStream};
 use crate::llm::stream::SpentUsage;
-use crate::llm::http::Secret;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::build::Dialect;
@@ -207,13 +207,12 @@ impl Client {
             opts.trace.as_deref(), &self.provider_name, &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
-        let response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.secret()))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
 
-        let response = self.error_for_status(response).await?;
+        let response = error_for_status(response, &self.secret(), read_error).await?;
 
-        let key = self.api_key.as_deref().map(Secret::new).unwrap_or_default();
-        Ok(Stream::from_response(response, slot, key))
+        Ok(Stream::from_response(response, slot, self.secret()))
     }
 
     /// Refuse an effort name the request cannot carry. `persistent` needs the
@@ -305,7 +304,7 @@ impl Client {
         if let Some(timeout) = self.request_timeout {
             request = request.timeout(timeout);
         }
-        let response = request.send().await.map_err(|e| OpenError::Other(http_error(e)))?;
+        let response = request.send().await.map_err(|e| OpenError::Other(transport_error(e, &self.secret())))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
         let status = response.status();
         if !status.is_success() {
@@ -315,71 +314,30 @@ impl Client {
         Ok(responses::Stream::from_response(response, slot, bearer))
     }
 
-    /// Map an OpenAI-compatible 4xx/5xx response body into [`LlmError`].
-    ///
-    /// These servers return OpenAI-shaped `{"error": {"message": …, "type":
-    /// …}}`. We decode the inner error to map onto kaijutsu-typed
-    /// variants; unparseable bodies pass through raw — never swallowed.
-    async fn error_for_status(
-        &self,
-        response: reqwest::Response,
-    ) -> LlmResult<reqwest::Response> {
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|e| format!("(failed to read body: {e})"));
-        let body = match self.api_key.as_deref() {
-            Some(key) => responses::redact(&body, key),
-            None => body,
-        };
-        Err(error_from_body(status, body))
+    /// The key as error text must not show it.
+    fn secret(&self) -> Secret {
+        self.api_key.as_deref().map(Secret::new).unwrap_or_default()
     }
 }
 
-/// Map a failing response's status and body to [`LlmError`]. A spent balance
-/// is permanent whatever status carries it (OpenAI sends it as a 429).
-fn error_from_body(status: reqwest::StatusCode, body: String) -> LlmError {
-    let parsed = serde_json::from_str::<ApiError>(&body).ok();
-    let detail = match &parsed {
-        // A body with no message still names its code; keep it readable.
-        Some(e) if e.error.message.is_empty() => body.clone(),
-        Some(e) => match &e.error.kind {
-            Some(k) => format!("{k}: {}", e.error.message),
-            None => e.error.message.clone(),
-        },
-        None => body,
+/// An OpenAI-shaped server's refusal is `{"error": {"message", "type",
+/// "code"}}`; any other body is passed through.
+fn read_error(body: String) -> (String, Vec<String>) {
+    let Ok(parsed) = serde_json::from_str::<ApiError>(&body) else {
+        return (body, Vec::new());
     };
-    let names = |codes: &[&str]| {
-        parsed.as_ref().is_some_and(|e| {
-            [&e.error.code, &e.error.kind].into_iter().flatten().any(|c| codes.contains(&c.as_str()))
-        })
-    };
-    if names(&["insufficient_quota", "billing_error"]) {
-        return LlmError::InsufficientBalance(detail);
-    }
-    if names(&["context_length_exceeded"]) {
-        return LlmError::ContextFull(detail);
-    }
-    map_status(status, detail)
-}
-
-/// Map a failing HTTP status and its decoded detail onto [`LlmError`].
-fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    LlmError::from_http_status(status.as_u16(), detail)
-}
-
-fn http_error(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
-        LlmError::NetworkError(format!("timeout: {e}"))
-    } else if e.is_connect() {
-        LlmError::NetworkError(format!("connect: {e}"))
+    let error = parsed.error;
+    let codes = [error.code, error.kind.clone()].into_iter().flatten().collect();
+    // A body with no message still names its code; keep it readable.
+    let detail = if error.message.is_empty() {
+        body
     } else {
-        LlmError::NetworkError(format!("{e}"))
-    }
+        match error.kind {
+            Some(kind) => format!("{kind}: {}", error.message),
+            None => error.message,
+        }
+    };
+    (detail, codes)
 }
 
 /// Streaming response from an OpenAI-compatible server.
@@ -404,42 +362,6 @@ mod tests {
     use super::*;
     use crate::llm::stream::StreamErrorKind;
     use crate::llm::stream::{OpenAiCompatUsageExtra, UsageExtra};
-
-    mod map_status_tests {
-        use super::*;
-
-        #[test]
-        fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
-            let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
-            for n in [404, 422] {
-                assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
-            }
-            for n in [408, 409, 425, 503] {
-                assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
-            }
-            assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
-        }
-
-        #[test]
-        fn a_spent_quota_is_a_balance_error_even_as_a_429() {
-            let body = r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, body.into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("exceeded your current quota")), "{err:?}");
-            let busy = r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, busy.into());
-            assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
-            // A server that names the code but sends no message is still spent.
-            let terse = r#"{"error":{"code":"insufficient_quota"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, terse.into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
-        }
-
-        #[test]
-        fn payment_required_is_an_insufficient_balance_error() {
-            let err = map_status(reqwest::StatusCode::PAYMENT_REQUIRED, "Insufficient Balance".into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m == "Insufficient Balance"), "{err:?}");
-        }
-    }
 
     mod is_hosted_openai_tests {
         use super::*;
@@ -1214,6 +1136,27 @@ data: [DONE]
         let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
         let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("expected an error") };
         assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{error}");
+    }
+
+    /// OpenAI sends a spent quota as a 429; it is a balance error, also when
+    /// the body names the code and sends no message.
+    ///
+    /// Falsified by a spent quota reported as a rate limit.
+    #[tokio::test]
+    async fn a_spent_quota_is_told_from_a_rate_limit() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let spent = reply(429, r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#);
+        let terse = reply(429, r#"{"error":{"code":"insufficient_quota"}}"#);
+        let busy = reply(429, r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#);
+        let (base, _) = serve(vec![spent, terse, busy]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("exceeded your current quota")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
     }
 
 }

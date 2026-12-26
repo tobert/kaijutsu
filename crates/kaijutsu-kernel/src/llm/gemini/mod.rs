@@ -21,7 +21,7 @@ use crate::llm::endpoint::Endpoint;
 use crate::llm::stream::{BuildOpts, StreamEvent};
 use crate::llm::sse_stream::{Decoder, SseStream};
 use crate::llm::stream::SpentUsage;
-use crate::llm::http::Secret;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::sse::decode_event;
@@ -140,55 +140,24 @@ impl Client {
             &body,
         );
 
-        let response = request.send().await.map_err(|e| http_error(e, &self.key))?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.key))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
 
-        let response = error_for_status(response, &self.key).await?;
+        let response = error_for_status(response, &self.key, read_error).await?;
         Ok(Stream::from_response(response, slot, self.key.clone()))
     }
 }
 
-async fn error_for_status(response: reqwest::Response, key: &Secret) -> LlmResult<reqwest::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("(failed to read body: {e})"));
+/// Google's refusal is `{"error": {"code", "status", "message"}}`; any other
+/// body is passed through.
+fn read_error(body: String) -> (String, Vec<String>) {
     let detail = serde_json::from_str::<ApiErrorEnvelope>(&body)
         .map(|e| match e.error.status {
             Some(s) => format!("{s}: {}", e.error.message),
             None => e.error.message,
         })
         .unwrap_or(body);
-    Err(map_status(status, key.redact(detail)))
-}
-
-/// Map a failing HTTP status onto [`LlmError`]. Gemini has no code for a full
-/// context: it is a 400 whose message says "The input token count (N) exceeds
-/// the maximum number of tokens allowed (M)."
-fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    let full = || {
-        let said = detail.to_ascii_lowercase();
-        said.contains("input token count") && said.contains("exceeds the maximum number of tokens")
-    };
-    if status.as_u16() == 400 && full() {
-        return LlmError::ContextFull(detail);
-    }
-    LlmError::from_http_status(status.as_u16(), detail)
-}
-
-fn http_error(err: reqwest::Error, key: &Secret) -> LlmError {
-    let text = if err.is_timeout() {
-        format!("timeout: {err}")
-    } else if err.is_connect() {
-        format!("connect: {err}")
-    } else {
-        err.to_string()
-    };
-    LlmError::NetworkError(key.redact(text))
+    (detail, Vec::new())
 }
 
 /// Streaming Gemini response, emitting kaijutsu [`StreamEvent`]s.
@@ -214,19 +183,6 @@ mod tests {
     use super::*;
     use crate::llm::{Provider, http_user_agent};
     use kaijutsu_council::test_server::{serve, sse};
-
-    #[test]
-    fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
-        let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
-        for n in [404, 422] {
-            assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
-        }
-        for n in [408, 409, 425, 503] {
-            assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
-        }
-        assert!(matches!(map_status(code(402), "x".into()), LlmError::InsufficientBalance(_)));
-        assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
-    }
 
     /// A turn's request labels its context (`labels.kaijutsu_context`) and
     /// carries the context and turn headers; a one-shot request has neither;

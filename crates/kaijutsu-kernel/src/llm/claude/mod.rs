@@ -13,7 +13,7 @@ use crate::llm::endpoint::{Endpoint, Slot};
 use crate::llm::stream::{BuildOpts, StreamEvent};
 use crate::llm::sse_stream::{Decoder, SseStream};
 use crate::llm::stream::SpentUsage;
-use crate::llm::http::Secret;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::sse::decode_event;
@@ -225,23 +225,15 @@ impl Client {
             opts.trace.as_deref(), self.dialect.provider_label(), &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
-        let response = request.send().await.map_err(|e| http_error(e, &self.key))?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.key))?;
         observe(slot.as_ref(), &response, true);
 
-        let response = error_for_status(response, &self.key).await?;
+        let response = error_for_status(response, &self.key, read_error).await?;
 
         Ok(Stream::from_response(response, slot, self.key.clone()))
     }
 }
 
-/// Map an Anthropic 4xx/5xx response body into [`LlmError`].
-///
-/// Anthropic returns JSON `{"type": "error", "error": {"type":
-/// "...", "message": "..."}}` for known failure modes. We decode
-/// the inner error to map onto kaijutsu-typed variants. Unparseable
-/// bodies fall back to raw status text — never silently swallow.
-///
-/// A free function: it is pure over the response.
 /// Name the beta features the body uses in the `anthropic-beta` header.
 fn with_betas(request: reqwest::RequestBuilder, body: &types::MessagesRequest) -> reqwest::RequestBuilder {
     if body.betas.is_empty() {
@@ -251,34 +243,17 @@ fn with_betas(request: reqwest::RequestBuilder, body: &types::MessagesRequest) -
     }
 }
 
-pub(crate) async fn error_for_status(response: reqwest::Response, key: &Secret) -> LlmResult<reqwest::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("(failed to read body: {e})"));
-    // Parse the error JSON if we can; otherwise pass through.
+/// Anthropic's refusal is `{"type": "error", "error": {"type", "message"}}`;
+/// any other body is passed through. 529 (`overloaded_error`) and 504
+/// (`timeout_error`) are transient server failures.
+fn read_error(body: String) -> (String, Vec<String>) {
     let detail = serde_json::from_str::<sse::SseError>(&body)
         .map(|e| match e.request_id {
             Some(id) => format!("{}: {} (request_id: {id})", e.error.kind, e.error.message),
             None => format!("{}: {}", e.error.kind, e.error.message),
         })
         .unwrap_or(body);
-    Err(map_status(status.as_u16(), key.redact(detail)))
-}
-
-/// Map a failing HTTP status onto [`LlmError`]. 529 is Anthropic's
-/// `overloaded_error` and 504 its `timeout_error`; both are transient server
-/// failures. A 400 that says the prompt is too long is a full context, which
-/// no retry fixes.
-fn map_status(status: u16, detail: String) -> LlmError {
-    match status {
-        400 if detail.contains("prompt is too long") => LlmError::ContextFull(detail),
-        _ => LlmError::from_http_status(status, detail),
-    }
+    (detail, Vec::new())
 }
 
 /// Tells `slot`'s endpoint how it answered `response`. A 529 is told as a
@@ -295,17 +270,6 @@ fn observe(slot: Option<&Slot>, response: &reqwest::Response, opening: bool) {
     } else {
         crate::llm::endpoint::observe(slot, response);
     }
-}
-
-pub(crate) fn http_error(e: reqwest::Error, key: &Secret) -> LlmError {
-    let text = if e.is_timeout() {
-        format!("timeout: {e}")
-    } else if e.is_connect() {
-        format!("connect: {e}")
-    } else {
-        format!("{e}")
-    };
-    LlmError::NetworkError(key.redact(text))
 }
 
 /// Streaming response from Claude.
@@ -614,28 +578,6 @@ data: {\"type\":\"message_stop\"}
         assert!(matches!(&err, LlmError::ApiError(m) if m.contains("overloaded_error") && m.contains("req_1")), "{err:?}");
         let (_, status) = endpoint.status().cooldown.expect("cooling down");
         assert_eq!(status, 503);
-    }
-
-    #[test]
-    fn http_statuses_map_to_distinguishable_errors() {
-        assert!(matches!(map_status(402, "x".into()), LlmError::InsufficientBalance(_)));
-        assert!(matches!(map_status(401, "x".into()), LlmError::AuthError(_)));
-        assert!(matches!(map_status(403, "x".into()), LlmError::AuthError(_)));
-        assert!(matches!(map_status(413, "x".into()), LlmError::InvalidRequest(_)));
-        assert!(matches!(map_status(429, "x".into()), LlmError::RateLimited(_)));
-        assert!(matches!(map_status(500, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(map_status(504, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(map_status(529, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(
-            map_status(400, "invalid_request_error: prompt is too long: 250000 tokens > 200000 maximum".into()),
-            LlmError::ContextFull(_)
-        ));
-        assert!(matches!(map_status(400, "other".into()), LlmError::InvalidRequest(_)));
-        assert!(matches!(map_status(422, "x".into()), LlmError::InvalidRequest(_)));
-        for transient in [408, 409, 425] {
-            assert!(matches!(map_status(transient, "x".into()), LlmError::ApiError(_)), "{transient}");
-        }
-        assert!(matches!(map_status(302, "x".into()), LlmError::Protocol(_)));
     }
 
     /// A mid-stream `overloaded_error` ends the stream with an error that
