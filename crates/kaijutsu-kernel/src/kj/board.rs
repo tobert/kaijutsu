@@ -256,6 +256,9 @@ enum BoardCommand {
         /// Topic tag (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// After publishing, run `kj ping` for this context (label, ID, or .supervisor). Put this before the body; incompatible with --vi.
+        #[arg(long, value_name = "TARGET", conflicts_with = "vi")]
+        ping: Option<String>,
         /// Draft the opening post in the kernel vi editor; `:w` posts it.
         #[arg(long)]
         vi: bool,
@@ -273,6 +276,9 @@ enum BoardCommand {
         /// 1-based post number to reference in a backref header.
         #[arg(long)]
         to: Option<usize>,
+        /// After publishing, run `kj ping` for this context (label, ID, or .supervisor). Put this before the body; incompatible with --vi.
+        #[arg(long, value_name = "TARGET", conflicts_with = "vi")]
+        ping: Option<String>,
         /// Draft the reply in the kernel vi editor; `:w` posts it.
         #[arg(long)]
         vi: bool,
@@ -358,6 +364,15 @@ enum BoardCommand {
     },
 }
 
+impl BoardArgs {
+    pub(super) fn ping_target(&self) -> Option<&str> {
+        match &self.command {
+            BoardCommand::Post { ping, .. } | BoardCommand::Reply { ping, .. } => ping.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 impl Classify for BoardArgs {
     fn effect(&self) -> Effect {
         self.command.effect()
@@ -414,7 +429,11 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        match parsed.command {
+        let ping = match parsed.ping_target().map(|query| self.prepare_board_ping(query, caller)).transpose() {
+            Ok(target) => target,
+            Err(answer) => return answer,
+        };
+        let mut result = match parsed.command {
             BoardCommand::Notes { topic, track, performer, after, before, limit, json } => {
                 self.board_notes(topic.as_deref(), track.as_deref(), performer.as_deref(), after, before, limit, json, caller)
             }
@@ -447,7 +466,7 @@ impl KjDispatcher {
             BoardCommand::Set { board, policy, desc } => {
                 self.board_set(&board, policy.as_deref(), desc.as_deref(), caller)
             }
-            BoardCommand::Post { board, title, tags, vi, content, body } => {
+            BoardCommand::Post { board, title, tags, vi, content, body, .. } => {
                 let text = resolve_body_text(&body, content.as_deref());
                 if vi {
                     self.board_post_vi(&board, &title, tags, &text, caller).await
@@ -455,7 +474,7 @@ impl KjDispatcher {
                     self.board_post(&board, &title, tags, &text, caller).await
                 }
             }
-            BoardCommand::Reply { topic, to, vi, content, body } => {
+            BoardCommand::Reply { topic, to, vi, content, body, .. } => {
                 let text = resolve_body_text(&body, content.as_deref());
                 if vi {
                     self.board_reply_vi(&topic, to, &text, caller).await
@@ -493,7 +512,28 @@ impl KjDispatcher {
             BoardCommand::Promote { topic, to, title, summarize } => {
                 self.board_promote(&topic, &to, title.as_deref(), summarize, caller).await
             }
+        };
+        if let Some(target) = ping
+            && let KjResult::Ok { message, data: Some(data), .. } = &mut result
+        {
+            // The post is durable. A later ping failure must not invite a duplicate write.
+            let (status, detail, mut ack) = if data["held"] == false {
+                match self.ping_context(target, caller) {
+                    KjResult::Ok { message, data: Some(ack), .. } => {
+                        let status = if ack["client_driven"] == true { "client_driven" } else { "acknowledged" };
+                        (status, message, ack)
+                    }
+                    error => ("failed", format!("ping failed: {}", error.message()), serde_json::json!({"context_id": target.to_hex()})),
+                }
+            } else {
+                ("skipped", "ping skipped: post held for review".to_string(), serde_json::json!({"context_id": target.to_hex()}))
+            };
+            message.push_str(&format!("\n{detail}"));
+            ack["status"] = status.into();
+            ack["message"] = detail.into();
+            data["ping"] = ack;
         }
+        result
     }
 
     /// The board that holds `topic`.

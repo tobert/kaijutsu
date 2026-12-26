@@ -314,8 +314,8 @@ not `post_count`, for the next `--since`.
 
 ```sh
 kj board add-note [--track '<track>'] [--performer '<character>'] [--at 10] [--phrase-start 8] [--score '<hash>'] [--vi] ['<body>']
-kj board post '<board>' --title '<title>' [--tag '<tag>'] [--vi] ['<body>']
-kj board reply '<topic>' [--to 3] [--vi] ['<body>']
+kj board post '<board>' --title '<title>' [--tag '<tag>'] [--vi | --ping '<target>'] ['<body>']
+kj board reply '<topic>' [--to 3] [--vi | --ping '<target>'] ['<body>']
 kj board edit '<topic>#<n>' [--vi] ['<body>']
 kj board resolve '<topic>'
 kj board reopen '<topic>'
@@ -327,6 +327,21 @@ kj board pin '<topic>' | kj board unpin '<topic>'
 kj board lock '<topic>' | kj board unlock '<topic>'
 kj board hide '<topic>#<n>' | kj board unhide '<topic>#<n>'
 ```
+
+`kj board reply '.supervisor/plan' --ping .supervisor 'Ready for review.'`
+requests a separate `kj ping` after publication. Put `--ping` before the body;
+without it, posts and replies never request a turn. The shell gate checks both
+commands. Use `-- "$body"` for a variable body: before `--`, an expansion can
+supply `--ping`, so the gate checks for a possible ping too. A missing target,
+self-ping, console, or opted-out kernel performer refuses the write. A held post
+skips the ping, even if a reviewer publishes it later.
+
+With `--ping`, the result includes a message and `--json` adds `ping` with
+`context_id`, `message`, and `status`. `acknowledged` is the usual opaque ping
+response, not proof of a turn. `client_driven` starts no turn and writes no
+notice. `skipped` means the post is held. If delivery fails after publication
+(for example, at the ping rate limit), the write still succeeds with `failed`;
+retry only `kj ping '<target>'`.
 
 ### Structured data
 

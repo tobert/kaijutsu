@@ -1249,6 +1249,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_ping_cannot_use_a_board_allow_to_bypass_a_ping_deny() {
+        use crate::kj::test_helpers::register_rooted_context;
+        use crate::vfs::VfsOps;
+        let (broker, d) = wired().await;
+        d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nuncovered = 'allow'\nallow = ['kj board post', 'kj board reply']\ndeny = ['kj ping']\n").await.unwrap();
+        let writer = PrincipalId::new();
+        let ctx = register_rooted_context(&d, Some("writer"), writer);
+        let target = register_rooted_context(&d, Some("reader"), PrincipalId::new());
+        d.block_store().load_one_from_db(target).unwrap();
+        crate::kj::test_helpers::insert_text_block(&d, target, "seed");
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        broker.set_binding(ctx, binding).await.unwrap();
+        let cc = CallContext::new(writer, ctx, SessionId::new(), d.kernel_id());
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        for source in [
+            "kj board post . --title Ready --ping reader first",
+            "kj board reply './ready' --ping reader second",
+            "option='--ping'; kj board post . --title Ready $option reader first",
+        ] {
+            let err = broker.call_tool(call_write(source), &cc, CancellationToken::new()).await.unwrap_err();
+            assert!(err.is_refusal(RefusalKind::Denied), "{source}: {err:?}");
+        }
+        assert!(d.kernel_db().lock().get_context(ctx).unwrap().unwrap().board_id.is_none());
+        assert_eq!(d.block_store().block_snapshots(target).unwrap().len(), 1);
+        assert!(requested.try_recv().is_none());
+    }
+
+    #[tokio::test]
     async fn actor_delivery_crosses_the_gated_shell_as_one_literal_call() {
         use crate::kj::test_helpers::register_rooted_context;
         use crate::vfs::VfsOps;

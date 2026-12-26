@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 #[path = "actor_tests.rs"]
 mod actor_tests;
+#[path = "ping_tests.rs"]
+mod ping_tests;
 
 use async_trait::async_trait;
 use clap::CommandFactory;

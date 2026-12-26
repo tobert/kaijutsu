@@ -237,9 +237,12 @@ pub enum ClassifyError {
 /// up to `--` before normalizing trailing `help` and parsing with clap.
 /// Runs no handler and touches no kernel state.
 pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
+    Ok(parse_command(argv)?.effect())
+}
+
+pub(super) fn parse_command(argv: &[String]) -> Result<KjCommand, ClassifyError> {
     let matches = cached_kj_args_command().try_get_matches_from(parser_argv(argv))?;
-    let parsed = KjArgs::from_arg_matches(&matches)?;
-    Ok(parsed.command.effect())
+    Ok(KjArgs::from_arg_matches(&matches)?.command)
 }
 
 // Match dispatch order: lift the root flags before checking for extra help.
