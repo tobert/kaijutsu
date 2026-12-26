@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "D3-inspired scales and layout primitives for kaijutsu's bespoke data-driven views"
+description = "Ring-seat placement for the context picker"
 
 [lints]
 workspace = true
 
 [dependencies]
-voronator = { version = "0.2.1", default-features = false }
 
 [dev-dependencies]
 proptest = "1"

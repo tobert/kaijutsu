@@ -1,4 +1,4 @@
-//! Explicit ring-seat placement for the time-well context browser.
+//! Explicit ring-seat placement for the context picker.
 //!
 //! [`assign_ring_seats`] seats contexts across two rings of [`RING_SLOTS`]
 //! (10) seats plus an unseated `horizon` list:
