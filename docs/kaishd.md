@@ -1,6 +1,6 @@
 # kaijutsu-kaishd: bind a context to an execution environment
 
-Design draft, not shipped. The examples below propose syntax, not commands to run today.
+Stage 1 is shipped; the rest is a design draft. Apart from the Stage 1 section, the examples below propose syntax, not commands to run today.
 
 **A context works in one place by default.** Give a worker a checkout on a build machine and its ordinary `pwd`, read, edit, search, test and background operations all see that checkout. The model does not need an SSH command, a second model, or a terminal on the destination. If the machine goes away, the context can still talk to its supervisor. Its next edit must not land on the kernel host.
 

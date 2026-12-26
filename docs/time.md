@@ -4,7 +4,7 @@ Kaijutsu's timing substrate (`hyoushigi`) coordinates model turns, musical compo
 
 ## The one timebase
 
-- **Scheduled-periodic kernel beat grid:** The kernel beat scheduler drives the canonical beat grid from `metronome.toml`, emitting discrete ticks at a configured tempo and meter (for example, 120 BPM, 4/4).
+- **Scheduled-periodic kernel beat grid:** The kernel beat scheduler drives the canonical beat grid, emitting discrete ticks at each track's tempo (`kj transport tempo`). `metronome.toml` configures the sink's click, not the grid.
 - **Emission wall-clock stamps:** Every clock emission and cue carries a wall-clock `Instant` alongside its logical tick so downstream sinks can measure latency and drift.
 - **Sink back-dating:** Sinks back-date events from hardware or network sources by measured offset and buffer latency to align them with their logical beat position.
 - **Stale event rejection:** Observations or inputs arriving after their target tick window has closed are rejected.

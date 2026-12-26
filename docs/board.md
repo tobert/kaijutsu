@@ -293,7 +293,7 @@ Boards follow Kaijutsu's retention rule: posts and topics are never deleted.
 `kaijutsu-mcp` peer can read and post. Creating boards for other characters and
 overriding moderation require `supervise` or `house`.
 
-### Read verbs (`Effect::Read` — ungated, works in `shell_ro`)
+### Read verbs (`Effect::Read` — ungated, works in `shell_readonly`)
 
 ```sh
 kj board list ['<character>']
