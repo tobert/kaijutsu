@@ -15,6 +15,7 @@
 //! the pure-Rust `rustysynth` SoundFont synthesizer, so a model that reads
 //! audio can hear what a track played. It is offline CPU work like `beats`.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -425,8 +426,28 @@ pub(crate) fn cell_offset_samples(
     usize::try_from(samples).unwrap_or(usize::MAX)
 }
 
+/// The beat period a cell's stored MIDI records for its track: its first
+/// tempo, when the notation named none of its own and the track's was written
+/// in. A cell with its own `Q:`, or with no notation, says nothing about the
+/// track.
+fn written_beat_period(abc: &str, midi: &[u8], current: Duration) -> Option<Duration> {
+    if !matches!(kaijutsu_abc::with_default_tempo(abc, current), Cow::Owned(_)) {
+        return None;
+    }
+    // Set Tempo: FF 51 03, then microseconds per quarter note. 0xFF never
+    // occurs in the writer's UTF-8 text events.
+    let at = midi.windows(3).position(|w| w == [0xFF, 0x51, 0x03])?;
+    let us = midi.get(at + 3..at + 6)?;
+    let us = u32::from_be_bytes([0, us[0], us[1], us[2]]);
+    (us > 0).then(|| Duration::from_micros(us.into()))
+}
+
 /// Select and place the last `phrases` phrases a track committed. A window
 /// with no committed notation is refused.
+///
+/// The gap after a cell is counted at the beat period that cell was written
+/// at, so a later tempo change does not move it. A cell that records none
+/// keeps the period before it, and `beat_period` when there is none.
 pub(crate) type MidiLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>, String>;
 
 #[allow(clippy::too_many_arguments)]
@@ -475,7 +496,9 @@ pub(crate) fn track_parts(
     // track sounded like at the track's tempo. Without one, its notation is
     // rendered; a cell with neither played nothing.
     // The clip starts at the first cell that played, with no silence before it.
-    let mut origin = None;
+    let mut grid = beat_period;
+    // The tick and sample offset of the cell placed last.
+    let mut last: Option<(i64, usize)> = None;
     for cell in window_cells(blocks, playhead, span) {
         let label = format!("{track}@{}", cell.tick);
         let played = match cell.midi {
@@ -493,11 +516,17 @@ pub(crate) fn track_parts(
                 None => continue,
             }
         }
-        let offset_samples = cell_offset_samples(cell.tick, *origin.get_or_insert(cell.tick), beat_period, rate);
+        let offset_samples = last.map_or(0, |(tick, offset)| {
+            offset.saturating_add(cell_offset_samples(cell.tick, tick, grid, rate))
+        });
+        last = Some((cell.tick, offset_samples));
+        if let Some(period) = played.as_deref().and_then(|midi| written_beat_period(cell.abc, midi, beat_period)) {
+            grid = period;
+        }
         match played {
             Some(midi) => parts.push(RenderPart { offset_samples, midi }),
             None => {
-                let abc = kaijutsu_abc::with_default_tempo(cell.abc, beat_period);
+                let abc = kaijutsu_abc::with_default_tempo(cell.abc, grid);
                 for midi in abc_to_midis(&abc, &label)? {
                     parts.push(RenderPart { offset_samples, midi });
                 }
@@ -1759,6 +1788,46 @@ mod tests {
         let blocks = vec![repeat.clone(), midi_asset(2, &repeat, "gone")];
         let err = track_parts("bass", &blocks, 72, 32, beat, 1, 16000, &|_| Ok(None)).unwrap_err();
         assert!(err.contains("bass@48") && err.contains("gone") && !err.contains("committed nothing"), "{err}");
+    }
+
+    /// Cells keep the spacing they were written at when the track's tempo has
+    /// since changed: each stored MIDI records the period of its time.
+    #[test]
+    fn cells_are_spaced_by_the_tempo_they_were_written_at() {
+        let derivers = crate::hyoushigi::DeriverRegistry::production();
+        let midi_at = |abc: &str, ms: u64| {
+            let mut out = derivers
+                .get(ABC_MIME)
+                .unwrap()
+                .derive(abc.as_bytes(), Duration::from_millis(ms))
+                .unwrap();
+            out.remove(0).0
+        };
+        let abc = "X:1\nL:1/4\nK:C\nC|\n".to_string();
+        let slow_q = "X:1\nQ:1/4=60\nL:1/4\nK:C\nC|\n".to_string();
+        let cells = [
+            (abc_block(1, 0, &abc), midi_at(&abc, 500)),
+            (abc_block(3, 16, &abc), midi_at(&abc, 250)),
+            // Its own `Q:` says nothing about the track's period.
+            (abc_block(5, 32, &slow_q), midi_at(&slow_q, 250)),
+            (abc_block(7, 48, &abc), midi_at(&abc, 250)),
+        ];
+        let mut blocks = Vec::new();
+        for (i, (cell, _)) in cells.iter().enumerate() {
+            blocks.push(cell.clone());
+            blocks.push(midi_asset(2 * i as u64 + 2, cell, &i.to_string()));
+        }
+        let load = |hash: &str| -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(cells[hash.parse::<usize>().unwrap()].1.clone()))
+        };
+        // The track now runs at 125 ms a beat.
+        let (parts, _) =
+            track_parts("bass", &blocks, 64, 16, Duration::from_millis(125), 4, 16000, &load).unwrap();
+        // 16 beats of 0.5 s, then 16 and 16 of 0.25 s, at 16 kHz.
+        assert_eq!(
+            parts.iter().map(|p| p.offset_samples).collect::<Vec<_>>(),
+            vec![0, 128_000, 192_000, 256_000]
+        );
     }
 
     #[test]
