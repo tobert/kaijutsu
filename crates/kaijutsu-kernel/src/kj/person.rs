@@ -323,6 +323,25 @@ pub(crate) fn plans_a_gated_verb(source: &str) -> bool {
         })
 }
 
+/// The action word and path of a `hook add` whose body is a file.
+fn hook_file(gated: &Gated) -> Option<(String, String)> {
+    if gated.leaf != "hook add" {
+        return None;
+    }
+    let action = gated.value("action_json")?;
+    let parsed: serde_json::Value = serde_json::from_str(action).ok()?;
+    (parsed.get("type")?.as_str()? == "kaish_path")
+        .then_some((action.to_string(), parsed.get("path")?.as_str()?.to_string()))
+}
+
+/// What [`KjDispatcher::hold_for_person`] decided.
+pub(super) enum Hold {
+    Run,
+    /// A person allowed it, and these words hold what they read.
+    RunAs(Vec<String>),
+    Held(KjResult),
+}
+
 /// The statement an ask records: the final argv, quoted so that it reads back
 /// as the same words.
 fn rendered(argv: &[String]) -> String {
@@ -359,35 +378,65 @@ impl KjDispatcher {
         &self, tool: &str, argv: Vec<String>, inv: &crate::invocation::Invocation, cancel: CancellationToken,
     ) -> Option<String> {
         let caller = KjCaller { inv: inv.clone(), confirmed: false, privileged: false, cancel };
-        self.hold_for_person(&argv, &caller, Some(tool)).await.map(|held| held.message().to_string())
+        match self.hold_for_person(&argv, &caller, Some(tool), false).await {
+            Hold::Held(held) => Some(held.message().to_string()),
+            Hold::Run | Hold::RunAs(_) => None,
+        }
     }
 
     /// `None` when `argv` may run now. Otherwise the answer the caller gets:
     /// the verb's own refusal, or that a person has to allow this call first.
-    pub(super) async fn hold_for_person(&self, argv: &[String], caller: &KjCaller, tool: Option<&str>) -> Option<KjResult> {
+    pub(super) async fn hold_for_person(
+        &self, argv: &[String], caller: &KjCaller, tool: Option<&str>, person_allowed: bool,
+    ) -> Hold {
         let gated = match gated(argv) {
             Ok(Some(gated)) => gated,
-            Ok(None) => return None,
+            Ok(None) => return Hold::Run,
             Err(error) => {
                 return match self.person_at_hand(caller) {
-                    Ok(true) => None,
-                    Ok(false) => Some(KjResult::Err(format!("kj: {error}"))),
-                    Err(error) => Some(KjResult::Err(format!("kj: could not read who is calling: {error}"))),
+                    Ok(true) => Hold::Run,
+                    Ok(false) if person_allowed => Hold::Run,
+                    Ok(false) => Hold::Held(KjResult::Err(format!("kj: {error}"))),
+                    Err(error) => Hold::Held(KjResult::Err(format!("kj: could not read who is calling: {error}"))),
                 };
             }
         };
         let name = format!("kj {}", gated.leaf);
         match self.person_at_hand(caller) {
-            Ok(true) => return None,
+            Ok(true) => return Hold::Run,
             Ok(false) => {}
-            Err(error) => return Some(KjResult::Err(format!("{name}: could not read who is calling: {error}"))),
+            Err(error) => return Hold::Held(KjResult::Err(format!("{name}: could not read who is calling: {error}"))),
+        }
+        let file = hook_file(&gated);
+        // A person who allowed the command text saw a path, not the file.
+        if person_allowed && file.is_none() {
+            return Hold::Run;
         }
         match self.refusal_before_the_ask(&gated, argv, caller).await {
             Ok(Before::Ask) => {}
-            Ok(Before::Run) => return None,
-            Err(refusal) => return Some(refusal),
+            Ok(Before::Run) => return Hold::Run,
+            Err(refusal) => return Hold::Held(refusal),
         }
-        self.ask_a_person(&gated, argv, caller, tool).await
+        // What the ask shows is what runs: a body named by path is read now and
+        // installed as text.
+        let mut run_as = None;
+        let mut shown = None;
+        if let Some((action, path)) = file {
+            let body = match self.kernel().broker().read_kaish_hook_body(&path).await {
+                Ok(body) => body,
+                Err(error) => return Hold::Held(KjResult::Err(format!("{name}: could not read {path}: {error}"))),
+            };
+            let mut pinned = argv.to_vec();
+            if let Some(word) = pinned.iter_mut().rev().find(|word| **word == action) {
+                *word = serde_json::json!({ "type": "kaish", "body": body }).to_string();
+            }
+            run_as = Some(pinned);
+            shown = Some(format!("The text of {path}, which is what the hook will run:\n{body}"));
+        }
+        match self.ask_a_person(&gated, argv, caller, tool, shown.as_deref()).await {
+            Some(held) => Hold::Held(held),
+            None => run_as.map_or(Hold::Run, Hold::RunAs),
+        }
     }
 
     /// The verb's own checks, in the order the handler makes them, so that a
@@ -488,12 +537,19 @@ impl KjDispatcher {
         Ok(Before::Ask)
     }
 
-    async fn ask_a_person(&self, gated: &Gated, argv: &[String], caller: &KjCaller, tool: Option<&str>) -> Option<KjResult> {
+    async fn ask_a_person(
+        &self, gated: &Gated, argv: &[String], caller: &KjCaller, tool: Option<&str>, shown: Option<&str>,
+    ) -> Option<KjResult> {
         let name = tool.map_or_else(|| format!("kj {}", gated.leaf), str::to_string);
-        let call = match tool {
+        let mut call = match tool {
             Some(tool) => format!("{tool}: {}", rendered(argv)),
             None => rendered(argv),
         };
+        // In the recorded statement, so an allow holds for this text only.
+        if let Some(shown) = shown {
+            call.push_str("\n\n");
+            call.push_str(shown);
+        }
         let mut description = format!(
             "change kaijutsu itself, which only a person allows. An allow lets this exact call run \
              once, when it is made again.\n\n{call}"

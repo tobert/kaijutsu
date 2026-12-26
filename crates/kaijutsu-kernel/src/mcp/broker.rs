@@ -2867,7 +2867,7 @@ impl Broker {
     /// edit to the file reaches the running hook with no reinstall. Reached the same way
     /// `run_kaish_hook` reaches its `KjDispatcher`: upgrade the stashed
     /// `Weak`, then `dispatcher.kernel().vfs()`.
-    async fn read_kaish_hook_body(&self, path: &str) -> Result<String, String> {
+    pub(crate) async fn read_kaish_hook_body(&self, path: &str) -> Result<String, String> {
         use crate::vfs::VfsOps as _;
         let dispatcher = self
             .kj_dispatcher()

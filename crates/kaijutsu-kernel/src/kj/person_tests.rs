@@ -425,3 +425,43 @@ async fn the_admin_tools_wait_for_a_person_too() {
     assert!(!held.allowed_instances.iter().any(|i| i.as_str() == MARK), "{held:?}");
 }
 
+const PATH_HOOK: &str = r#"kj hook add pre_call '{"hook_id":"PERSONVERBMARKER","match_tool":"nothing"}' '{"type":"kaish_path","path":"/work/guard.kai"}'"#;
+
+#[tokio::test]
+async fn a_hook_from_a_file_runs_only_the_text_a_person_saw() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let body = || async {
+        rig.broker.hooks().read().await.pre_call.entries.iter()
+            .find(|entry| entry.id.0 == MARK).map(|entry| format!("{:?}", entry.action))
+    };
+    rig.write("/work/guard.kai", "# first text PERSONVERBMARKER\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    let ask = rig.person_ask("kaish_path", &output);
+    assert!(ask.description.contains("first text"), "the ask shows the file: {}", ask.description);
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+
+    rig.write("/work/guard.kai", "# second text\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    assert_eq!(body().await, None, "a changed file was installed on an allow of the old text: {output}");
+
+    rig.write("/work/guard.kai", "# first text PERSONVERBMARKER\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    let installed = body().await.unwrap_or_else(|| panic!("the allowed text installs: {output}"));
+    assert!(installed.contains("first text") && !installed.contains("KaishPath"), "{installed}");
+    rig.write("/work/guard.kai", "# third text\nexit 0\n").await;
+    assert_eq!(body().await.unwrap(), installed);
+}
+
+/// A person's allow of the command text showed them a path, not the file.
+#[tokio::test]
+async fn an_allow_of_the_command_text_does_not_cover_a_hook_file() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    rig.write("/work/guard.kai", "# PERSONVERBMARKER\nexit 0\n").await;
+    let argv: Vec<String> = ["hook", "add", "pre_call", r#"{"hook_id":"PERSONVERBMARKER"}"#,
+        r#"{"type":"kaish_path","path":"/work/guard.kai"}"#].map(String::from).to_vec();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(!done.is_ok() && !rig.hooked().await, "{done:?}");
+    rig.person_ask("allowed text", &format!("{done:?}"));
+}
+

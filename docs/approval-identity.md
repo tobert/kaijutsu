@@ -63,6 +63,10 @@ set`; an ask for a tool call allows that tool call only.
   tier, guardian or model supervisor answers it, and the answer needs the
   person's `user` key.
 - **What an allow does.** The same call, made again, runs once.
+- **A hook body in a file.** For a `hook add` whose body is a `kaish_path`, the
+  ask shows the file's text, the allow holds for that text only, and the hook
+  is installed with that text as its body. A person's own `hook add` still
+  reads the file at each fire.
 - **A command a person already allowed.** When a person allows a shell ask, the
   literal `kj` calls its text held run without a second ask. Content that
   arrived by pipe or stdin was not in the text, so that call asks. A model
