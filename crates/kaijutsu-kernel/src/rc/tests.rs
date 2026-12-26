@@ -1494,14 +1494,15 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
     }
 
     /// A FULL fork (regular `kj fork`) is the take-it-all / new-KV-cache path,
-    /// not a player spawn — windowing is a thin-fork concern, so the script
-    /// leaves a full fork un-windowed (full history stays live, no policy set).
+    /// not a player spawn, so the script sets no window on it. The kernel may:
+    /// a parent's window carries over, and a fork attached to a track gets the
+    /// default. This child has neither.
     #[tokio::test]
     async fn musician_fork_hydrate_skips_a_full_clone() {
         let (_d, _child, policy) = run_musician_fork_hydrate(ForkKind::Full).await;
         assert!(
             policy.is_none(),
-            "a full clone must NOT be windowed (it would pin the whole inherited log); got {policy:?}"
+            "the script must set no window on a full clone; got {policy:?}"
         );
     }
 

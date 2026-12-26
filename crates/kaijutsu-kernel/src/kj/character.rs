@@ -129,7 +129,7 @@ enum CharacterCommand {
         /// Clear this character's default guardian character.
         #[arg(long = "no-guardian", conflicts_with = "guardian")]
         no_guardian: bool,
-        /// Let this character read stored objects (`kj cas get|info|ls`,
+        /// Let this character read stored objects (`kj cas get|info|list`,
         /// `/v/cas`). On by default. Only a person changes it.
         #[arg(long, conflicts_with = "no_cas")]
         cas: bool,
