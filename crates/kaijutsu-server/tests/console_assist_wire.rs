@@ -3196,7 +3196,10 @@ mod wake_combined {
                 },
                 done("tool_use"),
             ];
-            let rig = Rig::new(vec![script]).await;
+            // A collaborator holds no `done`: the call is refused and the next
+            // reply ends the turn.
+            let closing = vec![StreamEvent::TextStart, StreamEvent::TextDelta("noted".into()), StreamEvent::TextEnd, done("end_turn")];
+            let rig = Rig::new(vec![script, closing]).await;
             let owner = rig.session("user").await;
             let created = rig.allow_once_collaborator(&owner).await;
             let assist = {
@@ -3220,6 +3223,7 @@ mod wake_combined {
             let blocks = owner.get_blocks(created, &BlockQuery::All).await.unwrap();
             assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("scripted collaborator reply")), "{blocks:?}");
             assert!(blocks.iter().any(|b| b.kind == BlockKind::ToolCall && b.tool_name.as_deref() == Some("done")), "the model called done: {blocks:?}");
+            assert!(blocks.iter().any(|b| b.role == Role::Model && b.content == "noted"), "the turn ran on to its closing reply: {blocks:?}");
             assert_eq!(rig.w_state(created).1, 1, "the collaborator ran exactly the owner's turn");
             for (ctx, state) in others.iter().zip(&before) {
                 assert_eq!(&rig.w_state(*ctx), state, "context {ctx} changed after the collaborator's done");
