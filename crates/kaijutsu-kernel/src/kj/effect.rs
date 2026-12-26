@@ -243,7 +243,7 @@ pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
 }
 
 // Match dispatch order: lift the root flags before checking for extra help.
-fn parser_argv(argv: &[String]) -> Vec<String> {
+pub(super) fn parser_argv(argv: &[String]) -> Vec<String> {
     let mut argv = argv.to_vec();
     super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
     if argv.last().is_some_and(|word| word == "help") {

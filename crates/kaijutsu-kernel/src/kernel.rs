@@ -1749,6 +1749,14 @@ impl Kernel {
         check.is_some_and(|check| check())
     }
 
+    /// Whether `session` is a connection whose key is not its principal's
+    /// `user` key now: a bridge or tool acting under that name. `false` for a
+    /// session no connection registered.
+    pub fn session_holds_other_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let check = self.session_user_keys.lock().get(&session).cloned();
+        check.is_some_and(|check| !check())
+    }
+
     /// Record `session` as the host's own offline `kj`: whoever can run it can
     /// edit the key database and the kernel's files directly, so it acts as the
     /// person it names. It is not a `user` key: [`Self::session_holds_user_key`]

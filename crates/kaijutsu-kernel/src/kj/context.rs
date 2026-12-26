@@ -871,6 +871,48 @@ impl KjDispatcher {
         }
     }
 
+    /// A seat without `operator` creates only spawnable workers.
+    async fn require_spawnable(&self, character: &str, rc_dir: &str) -> Result<(), KjResult> {
+        match crate::rc::rc_toml::supervise_spawnable(self, rc_dir).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(KjResult::Err(format!(
+                "kj context create: a seat without `operator` creates only spawnable workers \
+                 (an rc directory whose rc.toml declares `[supervise] spawnable = true`, or \
+                 `actor` by default); '{character}' runs `{rc_dir}`, which is not spawnable"
+            ))),
+            Err(e) => Err(KjResult::Err(format!("kj context create: {e}"))),
+        }
+    }
+
+    /// What `kj context create` or `set` refuses `caller` before it changes
+    /// anything, for [`Self::hold_for_person`].
+    pub(super) async fn context_refusal(&self, argv: &[String], caller: &KjCaller) -> Result<(), KjResult> {
+        let Ok(parsed) = super::try_parse_cached::<ContextArgs, _, _>(&argv[1..]) else { return Ok(()) };
+        self.require_context_mutation(&parsed.command, caller)?;
+        match parsed.command {
+            ContextCommand::Set { context, egress_allow, .. } if !egress_allow.is_empty() => {
+                let target = {
+                    let db = self.kernel_db().lock();
+                    super::refs::resolve_context_arg(context.as_deref(), caller, &db)
+                        .map_err(|e| KjResult::Err(format!("kj context set: {e}")))?
+                };
+                self.require_authority(target, caller, GovernedAct::Egress)
+                    .map_err(|refusal| KjResult::Err(format!("kj context set: {refusal}")))?;
+            }
+            ContextCommand::Create { character, .. }
+                if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() =>
+            {
+                let sheet = self.kernel_db().lock().get_character_by_name(&character)
+                    .map_err(|e| KjResult::Err(format!("kj context create: {e}")))?;
+                if let Some(rc_dir) = sheet.and_then(|sheet| crate::rc::performer_rc_dir(&sheet).ok()) {
+                    self.require_spawnable(&character, &rc_dir).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The capability `command` needs before it runs.
     fn require_context_mutation(&self, command: &ContextCommand, caller: &KjCaller) -> Result<(), KjResult> {
         // Mutating an existing context requires Operator. `scratch` (bootstrap
@@ -1371,16 +1413,8 @@ impl KjDispatcher {
                 Ok(false) => {
                     own_seat_only = self.enrolled_bootstrap(caller);
                     if own_seat_only.is_none() {
-                        let spawnable = match crate::rc::rc_toml::supervise_spawnable(self, &rc_dir).await {
-                            Ok(spawnable) => spawnable,
-                            Err(e) => return KjResult::Err(format!("kj context create: {e}")),
-                        };
-                        if !spawnable {
-                            return KjResult::Err(format!(
-                                "kj context create: a seat without `operator` creates only spawnable workers \
-                                 (an rc directory whose rc.toml declares `[supervise] spawnable = true`, or \
-                                 `actor` by default); '{character}' runs `{rc_dir}`, which is not spawnable"
-                            ));
+                        if let Err(refused) = self.require_spawnable(&character, &rc_dir).await {
+                            return refused;
                         }
                     }
                 }
@@ -7472,7 +7506,8 @@ pub(crate) mod tests {
                 s("--max-tokens"), s("4096"),
             ]
         };
-        let r = d.dispatch(&set("claude-opus-5"), &c).await;
+        // Each change of a character's model is one a person allowed.
+        let r = d.dispatch_allowed(&set("claude-opus-5"), &c, true).await;
         assert!(r.is_ok(), "{}", r.message());
 
         let create = d
@@ -7488,7 +7523,7 @@ pub(crate) mod tests {
         assert_eq!(model_of(modeled), "claude-opus-5");
         assert!(d.kernel_db().lock().context_slot(modeled, "distill").unwrap().is_some(), "distill takes the model too");
 
-        let r = d.dispatch(&set("claude-haiku-4-5"), &c).await;
+        let r = d.dispatch_allowed(&set("claude-haiku-4-5"), &c, true).await;
         assert!(r.is_ok(), "{}", r.message());
         assert_eq!(model_of(modeled), "claude-opus-5", "a model edit moves no running context");
 
