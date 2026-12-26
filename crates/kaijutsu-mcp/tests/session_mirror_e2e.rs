@@ -254,6 +254,9 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
         assert_eq!(data["supervisor"], parent.context_id.to_hex(), "the session's context is the child's supervisor: {data}");
         assert_mirrored(&listener.handle_event(agent_tool_after(SID, "list the call sites", "agent-7f2654d6")).await);
 
+        // A child with its reply and prompt both recorded is archived, after
+        // both are written.
+        await_archived(&mcp, child_ctx).await;
         let author = PrincipalId::for_agent_session(SID);
         let in_child = mirrored(&mcp, child_ctx, author).await;
         assert_eq!(
@@ -275,8 +278,6 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
             !blocks(&mcp, child_ctx).await.iter().any(|b| matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolResult)),
             "the prompt is a User block, not a tool block"
         );
-        // A child with its reply and prompt both recorded is archived.
-        await_archived(&mcp, child_ctx).await;
     });
 }
 
@@ -429,7 +430,7 @@ fn after_a_kernel_restart_the_next_event_reattaches_to_the_same_context() {
 /// archive reads an absent context as finished.
 #[test]
 fn a_restarted_kernel_still_reads_an_archived_context_as_archived() {
-    use kaijutsu_mcp::archive_queue::ArchiveSink;
+    use kaijutsu_mcp::mirror_queue::MirrorSink;
     run_local(async {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -464,6 +465,58 @@ fn a_restarted_kernel_still_reads_an_archived_context_as_archived() {
         .expect("the actor reconnects");
 
         assert!(actor.is_archived(child).await.unwrap(), "an archived context reads as archived after a restart");
+    });
+}
+
+/// A subagent that stops while the kernel is away keeps its reply: the write
+/// and the archive wait, in order, for the connection. Falsified by writing
+/// the reply on the hook path, where the failure loses it and the archive.
+#[test]
+fn a_reply_the_kernel_could_not_take_is_written_and_then_archived() {
+    run_local(async {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+        seed_mcp_character(&config);
+        let key = kaijutsu_client::KeySource::InMemory(config.root_key());
+        let first_server = spawn_server(socket, config.clone());
+        tokio::task::yield_now().await;
+
+        let mcp = connect_with(addr, key, None, Some(MCP_CHARACTER));
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-away0001", "Explore")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "go and look", "agent-away0001")).await);
+        let child = remote(&mcp).bound_subagent("claude-code", SID, "agent-away0001").await.unwrap().context_id;
+
+        first_server.abort();
+        let _ = first_server.await;
+        let actor = &remote(&mcp).actor;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while actor.list_contexts().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the actor notices the kernel is gone");
+        listener.handle_event(subagent_stop(SID, "agent-away0001", "Explore", "Found it.")).await;
+        let rebound = tokio::net::TcpListener::bind(addr).await.expect("rebind the kernel's port");
+        let _second_server = spawn_server(rebound, config.clone());
+
+        // Reading fails until the actor is back.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !actor.list_contexts().await.is_ok_and(|all| all.iter().all(|c| c.id != child || c.archived)) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the child stays live");
+        let author = PrincipalId::for_agent_session(SID);
+        assert_eq!(
+            user_and_model(&mirrored(&mcp, child, author).await),
+            [(Role::User, "go and look".to_string()), (Role::Model, "Found it.".to_string())]
+        );
     });
 }
 

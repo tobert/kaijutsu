@@ -16,11 +16,12 @@
 //! - `tree`: DAG visualization as ASCII tree
 
 #[doc(hidden)]
-pub mod archive_queue;
 mod helpers;
 pub mod hook_listener;
 pub mod hook_adapter;
 pub mod hook_types;
+#[doc(hidden)]
+pub mod mirror_queue;
 mod models;
 pub mod pane;
 pub mod session_binding;

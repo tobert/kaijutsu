@@ -1,30 +1,37 @@
-//! Archives the contexts of finished subagents off the hook path, which has no
-//! time to spare for a busy kernel. Each context has its own task, so one that
-//! is slow or held delays no other. A failure that can pass is retried with a
+//! What a typed subagent's context still needs, done off the hook path: its
+//! prompt and reply blocks, then its archive. A hook has no time to spare for a
+//! busy or absent kernel, and a hook cut off by its budget loses what it was
+//! awaiting. Each context's jobs run in the order queued, and one context's
+//! slow job delays no other's. A failure that can pass is retried with a
 //! doubling delay, a bounded number of times.
 //!
 //! The queue lives in this process. A reconnect does not lose it: a context id
-//! outlives the connection. A process exit does, after [`ArchiveQueue::drain`].
+//! outlives the connection. A process exit does, after [`MirrorQueue::drain`].
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaijutsu_client::constants::{BACKOFF_BASE, BACKOFF_MAX};
-use kaijutsu_client::{ActorHandle, ArchiveError, CallError};
+use kaijutsu_client::{ActorHandle, ArchiveError, AuthorBlock, CallError};
 use kaijutsu_types::{ContextId, RefusalKind};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-/// Where a queued archive goes: the kernel, or a test's stand-in.
-pub trait ArchiveSink: Send + Sync + 'static {
+/// Where queued jobs go: the kernel, or a test's stand-in.
+pub trait MirrorSink: Send + Sync + 'static {
     /// Whether nothing is left to archive: the context is archived, or the
     /// kernel no longer lists it. A restarted kernel lists no archived context.
     fn is_archived(&self, id: ContextId) -> impl Future<Output = Result<bool, ArchiveError>> + Send;
     fn archive(&self, id: ContextId) -> impl Future<Output = Result<(), ArchiveError>> + Send;
+    fn write(&self, block: AuthorBlock) -> impl Future<Output = Result<(), CallError>> + Send;
+    /// Whether the newest block of this author and role in the context is
+    /// this one.
+    fn landed(&self, block: &AuthorBlock) -> impl Future<Output = Result<bool, CallError>> + Send;
 }
 
-impl ArchiveSink for ActorHandle {
+impl MirrorSink for ActorHandle {
     async fn is_archived(&self, id: ContextId) -> Result<bool, ArchiveError> {
         let contexts = self.list_contexts().await.map_err(ArchiveError::List)?;
         Ok(contexts.iter().find(|context| context.id == id).is_none_or(|context| context.archived))
@@ -33,9 +40,21 @@ impl ArchiveSink for ActorHandle {
     async fn archive(&self, id: ContextId) -> Result<(), ArchiveError> {
         self.archive_context_from_parent(id).await
     }
+
+    async fn write(&self, block: AuthorBlock) -> Result<(), CallError> {
+        self.author_block(block).await.map(drop)
+    }
+
+    async fn landed(&self, block: &AuthorBlock) -> Result<bool, CallError> {
+        let blocks = self.get_all_blocks(block.context_id).await?;
+        Ok(blocks
+            .iter()
+            .rfind(|b| b.author() == block.principal_id && b.role == block.role && b.kind == block.kind)
+            .is_some_and(|b| b.content == block.content))
+    }
 }
 
-/// How often a failing archive is tried, and how far apart.
+/// How often a failing job is tried, and how far apart.
 #[derive(Debug, Clone, Copy)]
 struct Retry {
     attempts: u32,
@@ -64,8 +83,31 @@ fn may_pass(error: &ArchiveError) -> bool {
     }
 }
 
+/// Write `block`, returning once it is written or given up, which is logged.
+/// A call can fail after the kernel applied it, and a block has no
+/// idempotency key, so each retry first reads whether it is there.
+async fn run_write(sink: impl MirrorSink, block: AuthorBlock, retry: Retry) {
+    let context = block.context_id.short();
+    let mut delay = retry.first_delay;
+    for attempt in 1..=retry.attempts {
+        let outcome = match if attempt == 1 { Ok(false) } else { sink.landed(&block).await } {
+            Ok(true) => Ok(()),
+            Ok(false) => sink.write(block.clone()).await,
+            Err(e) => Err(e),
+        };
+        let Err(error) = outcome else { return };
+        if attempt == retry.attempts || !matches!(error, CallError::NotReady(_) | CallError::Rpc(_) | CallError::Timeout(_)) {
+            tracing::error!(%context, attempt, role = ?block.role, "gave up writing a subagent's block: {error}");
+            return;
+        }
+        tracing::debug!(%context, attempt, ?delay, "could not write a subagent's block yet: {error}");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(retry.max_delay);
+    }
+}
+
 /// Archive `id`, returning once it is archived or given up, which is logged.
-async fn run(sink: impl ArchiveSink, id: ContextId, retry: Retry) {
+async fn run_archive(sink: impl MirrorSink, id: ContextId, retry: Retry) {
     let context = id.short();
     let mut delay = retry.first_delay;
     for attempt in 1..=retry.attempts {
@@ -93,32 +135,53 @@ async fn run(sink: impl ArchiveSink, id: ContextId, retry: Retry) {
     }
 }
 
-/// The archives still running. Dropping the queue abandons them.
+/// The jobs still running. Dropping the queue abandons them.
 #[derive(Default)]
-pub(crate) struct ArchiveQueue {
+pub(crate) struct MirrorQueue {
     tasks: Mutex<JoinSet<()>>,
-    pending: Arc<Mutex<HashSet<ContextId>>>,
+    /// Per context, what the last job queued for it drops when it ends.
+    tails: Mutex<HashMap<ContextId, oneshot::Receiver<()>>>,
+    /// Unfinished jobs per context.
+    pending: Arc<Mutex<HashMap<ContextId, u32>>>,
 }
 
-impl ArchiveQueue {
-    /// Start archiving `id`. The caller has already written everything the
-    /// context should hold, and queues each context once.
-    pub(crate) fn push(&self, sink: impl ArchiveSink, id: ContextId) {
-        self.push_with(sink, id, Retry::default());
+impl MirrorQueue {
+    /// Write `block` after what is already queued for its context.
+    pub(crate) fn write(&self, sink: impl MirrorSink, block: AuthorBlock) {
+        self.push(block.context_id, run_write(sink, block, Retry::default()));
     }
 
-    fn push_with(&self, sink: impl ArchiveSink, id: ContextId, retry: Retry) {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+    /// Archive `id` after what is already queued for it. The caller queues
+    /// each context's archive once, after its last write.
+    pub(crate) fn archive(&self, sink: impl MirrorSink, id: ContextId) {
+        self.push(id, run_archive(sink, id, Retry::default()));
+    }
+
+    fn push(&self, id: ContextId, job: impl Future<Output = ()> + Send + 'static) {
+        let (ended, tail) = oneshot::channel::<()>();
+        let before = self.tails.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tail);
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default() += 1;
         let pending = Arc::clone(&self.pending);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            run(sink, id, retry).await;
-            pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            // Nothing is sent on the channel: it closes when that job ends.
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            job.await;
+            let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(left) = pending.get_mut(&id) {
+                *left -= 1;
+                if *left == 0 {
+                    pending.remove(&id);
+                }
+            }
+            drop(ended);
         });
     }
 
-    /// Wait up to `timeout` for the queued archives, then abandon and log the
+    /// Wait up to `timeout` for the queued jobs, then abandon and log the
     /// rest.
     pub(crate) async fn drain(&self, timeout: Duration) {
         let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
@@ -126,8 +189,8 @@ impl ArchiveQueue {
             return;
         }
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let left: Vec<String> = pending.iter().map(|id| id.short()).collect();
-        tracing::error!(contexts = %left.join(", "), "exiting with finished subagents' contexts not archived");
+        let left: Vec<String> = pending.keys().map(|id| id.short()).collect();
+        tracing::error!(contexts = %left.join(", "), "exiting with finished subagents' mirrors unfinished");
     }
 }
 
@@ -154,6 +217,12 @@ mod tests {
         answers: VecDeque<Answer>,
         calls: u32,
         archived: bool,
+        /// Failures the next writes return.
+        writes: VecDeque<CallError>,
+        /// Whether a write that returns a failure has been applied anyway.
+        failed_writes_land: bool,
+        /// The calls that reached the kernel, writes that failed left out.
+        log: Vec<&'static str>,
     }
 
     impl Kernel {
@@ -169,7 +238,7 @@ mod tests {
         }
     }
 
-    impl ArchiveSink for Kernel {
+    impl MirrorSink for Kernel {
         async fn is_archived(&self, _: ContextId) -> Result<bool, ArchiveError> {
             Ok(self.0.lock().unwrap().archived)
         }
@@ -178,6 +247,7 @@ mod tests {
             let answer = {
                 let mut state = self.0.lock().unwrap();
                 state.calls += 1;
+                state.log.push("archive");
                 let answer = state.answers.pop_front().unwrap_or(Answer::Done);
                 if matches!(answer, Answer::Done | Answer::LandsLate) {
                     state.archived = true;
@@ -190,6 +260,22 @@ mod tests {
                 Answer::LandsLate => Err(timed_out()),
                 Answer::Never => std::future::pending().await,
             }
+        }
+
+        async fn write(&self, _: AuthorBlock) -> Result<(), CallError> {
+            let answer = {
+                let mut state = self.0.lock().unwrap();
+                let answer = state.writes.pop_front();
+                if answer.is_none() || state.failed_writes_land {
+                    state.log.push("write");
+                }
+                answer
+            };
+            answer.map_or(Ok(()), Err)
+        }
+
+        async fn landed(&self, _: &AuthorBlock) -> Result<bool, CallError> {
+            Ok(self.0.lock().unwrap().log.contains(&"write"))
         }
     }
 
@@ -204,8 +290,9 @@ mod tests {
     const QUICK: Retry = Retry { attempts: 4, first_delay: Duration::from_millis(1), max_delay: Duration::from_millis(2) };
 
     async fn finish(kernel: &Kernel) {
-        let queue = ArchiveQueue::default();
-        queue.push_with(kernel.clone(), ContextId::new(), QUICK);
+        let queue = MirrorQueue::default();
+        let id = ContextId::new();
+        queue.push(id, run_archive(kernel.clone(), id, QUICK));
         queue.drain(Duration::from_secs(30)).await;
         assert!(queue.pending.lock().unwrap().is_empty(), "the archive did not settle");
     }
@@ -253,13 +340,41 @@ mod tests {
         assert_eq!(kernel.state(), (QUICK.attempts, false));
     }
 
+    fn block(id: ContextId) -> AuthorBlock {
+        AuthorBlock::text(id, kaijutsu_types::PrincipalId::new(), kaijutsu_types::Role::Model, "reply")
+    }
+
+    #[tokio::test]
+    async fn an_archive_waits_for_the_write_queued_before_it() {
+        let kernel = Kernel::default();
+        kernel.0.lock().unwrap().writes.push_back(CallError::Rpc("busy".into()));
+        let queue = MirrorQueue::default();
+        let id = ContextId::new();
+        queue.push(id, run_write(kernel.clone(), block(id), QUICK));
+        queue.push(id, run_archive(kernel.clone(), id, QUICK));
+        queue.drain(Duration::from_secs(30)).await;
+        assert_eq!(kernel.0.lock().unwrap().log, ["write", "archive"]);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_landed_is_not_sent_again() {
+        let kernel = Kernel::default();
+        {
+            let mut state = kernel.0.lock().unwrap();
+            state.failed_writes_land = true;
+            state.writes.push_back(CallError::Rpc("connection lost".into()));
+        }
+        run_write(kernel.clone(), block(ContextId::new()), QUICK).await;
+        assert_eq!(kernel.0.lock().unwrap().log, ["write"]);
+    }
+
     #[tokio::test]
     async fn drain_abandons_an_archive_that_does_not_finish() {
         let kernel = Kernel::answering([Answer::Never]);
-        let queue = ArchiveQueue::default();
+        let queue = MirrorQueue::default();
         let id = ContextId::new();
-        queue.push_with(kernel.clone(), id, QUICK);
+        queue.push(id, run_archive(kernel.clone(), id, QUICK));
         queue.drain(Duration::from_millis(50)).await;
-        assert!(queue.pending.lock().unwrap().contains(&id), "the abandoned archive is still named as pending");
+        assert!(queue.pending.lock().unwrap().contains_key(&id), "the abandoned archive is still named as pending");
     }
 }

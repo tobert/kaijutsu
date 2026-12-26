@@ -26,7 +26,7 @@ use kaijutsu_kernel::SharedBlockStore;
 use kaijutsu_client::AuthorBlock;
 
 use crate::RemoteState;
-use crate::archive_queue::ArchiveQueue;
+use crate::mirror_queue::MirrorQueue;
 use crate::hook_types::{HookEvent, HookResponse, PingResponse};
 use crate::session_binding::{BindError, Subagent};
 
@@ -44,8 +44,8 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// per session holds all their replies.
 const MISC_SUBAGENT: &str = "misc";
 
-/// How long process exit waits for queued subagent archives.
-const ARCHIVE_DRAIN_TIMEOUT: Duration = tiers::HANDSHAKE;
+/// How long process exit waits for queued subagent writes and archives.
+const MIRROR_DRAIN_TIMEOUT: Duration = tiers::HANDSHAKE;
 
 /// What the listener has recorded of a typed subagent. Its context is
 /// archived once both the reply and the prompt are in, in either order.
@@ -140,8 +140,8 @@ pub struct HookListener {
     /// Typed subagents by `(session id, agent id)`, to close each one's
     /// context when its mirror is complete.
     subagents: Mutex<HashMap<(String, String), SubagentMirror>>,
-    /// Finished subagents' contexts being archived, off the hook path.
-    archives: ArchiveQueue,
+    /// Subagent blocks and archives on their way, off the hook path.
+    queue: MirrorQueue,
 }
 
 /// Whether `incoming`, carried by a hook event named `event`, replaces the
@@ -280,7 +280,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
             subagents: Mutex::new(HashMap::new()),
-            archives: ArchiveQueue::default(),
+            queue: MirrorQueue::default(),
         }
     }
 
@@ -311,7 +311,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions,
             subagents: Mutex::new(HashMap::new()),
-            archives: ArchiveQueue::default(),
+            queue: MirrorQueue::default(),
         }
     }
 
@@ -751,8 +751,8 @@ impl HookListener {
             .await
             .map_err(Self::bind_failure)?;
         match reply {
-            Some(text) => self.insert_text_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await?,
-            None => self.insert_text_block(ctx, Role::System, "Subagent ended with no final message.").await?,
+            Some(text) => self.mirror_subagent_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await?,
+            None => self.mirror_subagent_block(ctx, Role::System, "Subagent ended with no final message.").await?,
         }
         self.subagent_recorded(event, id, ctx, false).await
     }
@@ -772,9 +772,21 @@ impl HookListener {
         closed
     }
 
+    /// Author a block in a typed subagent's context. Remote mode queues it,
+    /// before the context's archive, and awaits nothing, so the hook's budget
+    /// cannot lose it. A write that fails is logged, not noted in the reply.
+    async fn mirror_subagent_block(&self, ctx: ContextId, role: Role, content: &str) -> Result<(), String> {
+        let Some(remote) = &self.remote else {
+            return self.insert_text_block(ctx, role, content).await;
+        };
+        let block = AuthorBlock::text(ctx, self.author_principal(), role, content);
+        self.queue.write(remote.actor.clone(), block);
+        Ok(())
+    }
+
     /// Note a typed subagent's prompt (`prompt`) or reply (`!prompt`) as
-    /// recorded, and queue its context's archive once both are in: append
-    /// first, archive second. The hook does not wait for the archive.
+    /// recorded, and queue its context's archive once both are in, behind
+    /// their writes. The hook waits for neither.
     async fn subagent_recorded(&self, event: &HookEvent, id: &str, ctx: ContextId, prompt: bool) -> Result<(), String> {
         let Some(remote) = self.remote.as_ref() else { return Ok(()) };
         let session = self.session_for(event).map_err(|e| e.message)?;
@@ -800,16 +812,16 @@ impl HookListener {
         }
         // Queued with no await since the mirror closed: the hook's budget can
         // end this future at any await, and a closed mirror is not queued again.
-        self.archives.push(remote.actor.clone(), ctx);
+        self.queue.archive(remote.actor.clone(), ctx);
         remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
         Ok(())
     }
 
-    /// Give queued subagent archives a bounded time to finish before the
-    /// process exits; the ones that do not are logged and stay live. A later
-    /// `/clear` or ended session archives them with the session's context.
-    pub async fn finish_subagent_archives(&self) {
-        self.archives.drain(ARCHIVE_DRAIN_TIMEOUT).await;
+    /// Give queued subagent writes and archives a bounded time to finish
+    /// before the process exits; the rest are logged and lost. A later
+    /// `/clear` or ended session archives a context left live.
+    pub async fn finish_subagent_mirrors(&self) {
+        self.queue.drain(MIRROR_DRAIN_TIMEOUT).await;
     }
 
     /// `tool.after` for the subagent-launching tool (`Agent`, once called
@@ -841,7 +853,7 @@ impl HookListener {
         }
         let kind = tool.input.get("subagent_type").and_then(|k| k.as_str());
         let (ctx, _) = self.bind_subagent(event, &agent_id, kind).await.map_err(Self::bind_failure)?;
-        self.insert_text_block(ctx, Role::User, &truncate(prompt, self.max_block_size)).await?;
+        self.mirror_subagent_block(ctx, Role::User, &truncate(prompt, self.max_block_size)).await?;
         self.subagent_recorded(event, &agent_id, ctx, true).await
     }
 
