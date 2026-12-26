@@ -3188,28 +3188,6 @@ impl BlockStore {
         Ok((id, text))
     }
 
-    /// Discard this principal's draft. Returns the text that was thrown away,
-    /// so a caller can offer it back.
-    pub fn clear_draft(
-        &self,
-        context_id: ContextId,
-        principal_id: PrincipalId,
-    ) -> BlockStoreResult<String> {
-        let mut entry = self.get_mut(context_id)
-            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
-        let Some(draft) = entry.doc.blocks_ordered().into_iter()
-            .find(|b| b.status == Status::Draft && b.id.principal_id == principal_id)
-        else {
-            return Ok(String::new());
-        };
-        #[cfg(test)]
-        self.pause_after_compose_selection();
-        self.accept_locked(context_id, &mut entry, |entry| {
-            self.prepare_deletion(entry, context_id, &draft.id)
-        })?;
-        Ok(draft.content)
-    }
-
     #[cfg(test)]
     fn pause_after_compose_selection(&self) {
         let hook = self.after_compose_selection.lock().take();
@@ -8519,9 +8497,6 @@ mod tests {
     fn compose_selection_edit_keeps_ownership() { assert_compose_selection("edit"); }
 
     #[test]
-    fn compose_selection_clear_keeps_ownership() { assert_compose_selection("clear"); }
-
-    #[test]
     fn compose_selection_consume_keeps_ownership() { assert_compose_selection("consume"); }
 
     fn assert_compose_selection(action: &'static str) {
@@ -8543,7 +8518,6 @@ mod tests {
         let first = std::thread::spawn(move || match action {
             "create" => { writer.get_or_create_draft(ctx, me).unwrap(); }
             "edit" => { writer.edit_draft(ctx, me, 5, " world", 0).unwrap(); }
-            "clear" => { assert_eq!(writer.clear_draft(ctx, me).unwrap(), "hello"); }
             "consume" => {
                 let draft = writer.draft_for_submission(ctx, me).unwrap().unwrap();
                 assert!(writer.consume_draft(&draft).unwrap());
@@ -8802,24 +8776,6 @@ mod tests {
             store.draft_block(ctx, model).unwrap().unwrap().status,
             Status::Draft
         );
-    }
-
-    /// Clearing returns the discarded text, so a caller can offer it back
-    /// rather than swallowing it.
-    #[test]
-    fn clearing_a_draft_returns_what_it_threw_away() {
-        let (store, _bus) = store_with_flows();
-        let ctx = ContextId::new();
-        let me = PrincipalId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-
-        store.edit_draft(ctx, me, 0, "second thoughts", 0).unwrap();
-        assert_eq!(store.clear_draft(ctx, me).unwrap(), "second thoughts");
-        assert!(store.draft_block(ctx, me).unwrap().is_none());
-        // Clearing nothing is not an error.
-        assert_eq!(store.clear_draft(ctx, me).unwrap(), "");
     }
 
     /// A draft is created at the tail when the player starts typing, but

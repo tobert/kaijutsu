@@ -2779,16 +2779,8 @@ impl Kernel {
         self.vfs.mount_arc(path, fs).await
     }
 
-    pub async fn unmount(&self, path: impl AsRef<Path>) -> bool {
-        self.vfs.unmount(path).await
-    }
-
     pub fn freeze_mounts(&self) {
         self.vfs.freeze();
-    }
-
-    pub async fn list_mounts(&self) -> Vec<crate::vfs::MountInfo> {
-        self.vfs.list_mounts().await
     }
 
     // LLM Providers
@@ -3867,7 +3859,6 @@ mod tests {
 
         // Whatever caused the failure clears (permissions restored, disk
         // space freed) — remount the same host directory read-write.
-        kernel.unmount("/mem").await;
         kernel.mount("/mem", LocalBackend::new(dir.path())).await;
 
         let st = kernel.editor_keys(id, ":w<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();

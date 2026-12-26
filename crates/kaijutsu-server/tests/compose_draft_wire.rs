@@ -859,7 +859,7 @@ async fn edit_during_shell_submit(replace: bool, restore_text: bool) {
     tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await
         .expect("submission reaches the hook after reading its draft");
     if replace {
-        live_kernel.documents.clear_draft(context_id, before.id.principal_id).unwrap();
+        live_kernel.documents.delete_block(context_id, &before.id).unwrap();
         kernel.edit_input(context_id, 0, "echo hi", 0).await.unwrap();
     } else {
         kernel.edit_input(context_id, 7, " later", 0).await.unwrap();

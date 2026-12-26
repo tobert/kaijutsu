@@ -28,6 +28,13 @@ have no way to stop it:
 - While PreCall hooks run: the command and output blocks already read
   `running`, but no job exists yet, so `jobs` does not list it.
 
+## Dead letters that cannot reach lost+found (2026-12-25)
+
+`kj drift flush` cannot write a dead letter whose origin is a peer to
+`lost+found`: the drift block needs a source context. Such an item is restored
+to the queue on every flush and reported as retained. No verb lists, replays or
+drops it. No production code stages a peer-origin drift today.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and

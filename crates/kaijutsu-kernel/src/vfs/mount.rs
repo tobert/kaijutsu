@@ -51,13 +51,12 @@ pub struct MountInfo {
 /// `/mnt/project` are both mounted, a path like `/mnt/project/src/main.rs`
 /// will be routed to the `/mnt/project` mount.
 ///
-/// Once `freeze()` is called, `mount()` and `unmount()` become no-ops and
-/// return `false`. This is the security perimeter: the set of paths visible
+/// Once `freeze()` is called, `mount()` becomes a no-op that returns `false`. This is the security perimeter: the set of paths visible
 /// to the kernel is fixed at startup and cannot be expanded at runtime.
 pub struct MountTable {
     /// Mount points, keyed by normalized path.
     mounts: RwLock<BTreeMap<PathBuf, Arc<dyn VfsOps>>>,
-    /// When true, mount()/unmount() are rejected.
+    /// When true, mount() is rejected.
     frozen: AtomicBool,
     /// Per-directory listing-generation stamps (stage-1 groundwork,
     /// `docs/scenes/vfs.md`), keyed by the directory's normalized full VFS
@@ -116,7 +115,7 @@ impl MountTable {
         }
     }
 
-    /// Freeze the mount table. After this, `mount()` and `unmount()` are rejected.
+    /// Freeze the mount table. After this, `mount()` is rejected.
     ///
     /// This establishes the security perimeter: the set of real paths visible
     /// to the kernel is fixed and cannot be expanded at runtime.
@@ -181,20 +180,6 @@ impl MountTable {
             .expect("unlisted set lock poisoned")
             .insert(path);
         true
-    }
-
-    /// Unmount the filesystem at the given path.
-    ///
-    /// Returns `true` if a mount was removed, `false` if nothing was mounted
-    /// there or the table is frozen.
-    pub async fn unmount(&self, path: impl AsRef<Path>) -> bool {
-        if self.is_frozen() {
-            tracing::warn!("unmount rejected: mount table is frozen");
-            return false;
-        }
-        let path = Self::normalize_mount_path(path.as_ref().to_path_buf());
-        let mut mounts = self.mounts.write().await;
-        mounts.remove(&path).is_some()
     }
 
     /// Whether the mount backing `path` is writable (longest-prefix match).
@@ -1614,32 +1599,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unmount() {
-        let table = MountTable::new();
-
-        let fs = MemoryBackend::new();
-        fs.create(Path::new("test.txt"), 0o644).await.unwrap();
-        fs.write(Path::new("test.txt"), 0, b"data").await.unwrap();
-        table.mount("/scratch", fs).await;
-
-        assert!(
-            table
-                .read(Path::new("/scratch/test.txt"), 0, 100)
-                .await
-                .is_ok()
-        );
-
-        table.unmount("/scratch").await;
-
-        assert!(
-            table
-                .read(Path::new("/scratch/test.txt"), 0, 100)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn test_list_mounts() {
         let table = MountTable::new();
         table.mount("/scratch", MemoryBackend::new()).await;
@@ -1834,20 +1793,6 @@ mod tests {
         let mounts = table.list_mounts().await;
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].path, PathBuf::from("/scratch"));
-    }
-
-    #[tokio::test]
-    async fn test_freeze_blocks_unmount() {
-        let table = MountTable::new();
-        table.mount("/scratch", MemoryBackend::new()).await;
-        table.freeze();
-
-        // unmount after freeze returns false
-        assert!(!table.unmount("/scratch").await);
-
-        // mount is still there
-        let mounts = table.list_mounts().await;
-        assert_eq!(mounts.len(), 1);
     }
 
     #[tokio::test]
