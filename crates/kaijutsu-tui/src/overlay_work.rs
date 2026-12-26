@@ -11,6 +11,9 @@ pub enum OverlayWork {
     LoadBoards,
     LoadTopics { board: String },
     LoadPosts { topic_id: String },
+    /// Generation keeps a slow read from populating a later dashboard open.
+    DashboardRecent { generation: u64 },
+    DashboardPreview { generation: u64, topic_id: String },
     /// A verb on one topic (`resolve`, `reopen`, `pin`, `unpin`); `done` is
     /// the status line it earns, and the board's topics reload after it.
     TopicVerb { argv: Vec<String>, verb: String, done: String, reload_board: Option<String> },

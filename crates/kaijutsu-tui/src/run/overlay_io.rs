@@ -22,6 +22,8 @@ pub enum OverlayLanded {
     Boards(Result<Vec<BoardRow>, String>),
     Topics { board: String, result: Result<Vec<TopicRow>, String> },
     Posts { topic_id: String, result: Result<TopicRead, String> },
+    DashboardRecent { generation: u64, result: Result<Vec<TopicRow>, String> },
+    DashboardPreview { generation: u64, topic_id: String, result: Result<TopicRead, String> },
     TopicVerb { done: String, reload_board: Option<String>, result: Result<(), String> },
     ViOpened(Result<(), String>),
     /// The transport verb's answer, with the tracks read after it ran.
@@ -41,6 +43,9 @@ pub(super) fn spawn_overlay_work(
     let Some(ctx) = app.current else {
         if let Some(m) = app.overlay.boards_mut() {
             m.status = Some("no context attached".to_string());
+        }
+        if let Some(picker) = app.overlay.picker_mut() {
+            picker.set_topics(Err("no context attached".into()));
         }
         if app.overlay.stage().is_some() {
             app.note("no context attached");
@@ -65,18 +70,20 @@ async fn run(bridge: &KernelBridge, ctx: kaijutsu_types::ContextId, item: Overla
             OverlayLanded::Boards(read(bridge, ctx, argv).await.and_then(|d| decode_boards(&d).map_err(|e| e.to_string())))
         }
         OverlayWork::LoadTopics { board } => {
-            let argv = if board == RECENT_BOARD {
-                vec!["board".into(), "recent".into(), "--limit".into(), "50".into()]
-            } else {
-                vec!["board".into(), "topics".into(), board.clone(), "--status".into(), "all".into(), "--limit".into(), "50".into()]
-            };
-            let result = read(bridge, ctx, argv).await.and_then(|d| decode_topics(&d).map_err(|e| e.to_string()));
+            let result = read_topics(bridge, ctx, &board, 50).await;
             OverlayLanded::Topics { board, result }
         }
         OverlayWork::LoadPosts { topic_id } => {
-            let argv = vec!["board".into(), "read".into(), topic_id.clone(), "--tail".into(), "100".into()];
-            let result = read(bridge, ctx, argv).await.and_then(|d| decode_topic_read(&d).map_err(|e| e.to_string()));
+            let result = read_posts(bridge, ctx, &topic_id, 100).await;
             OverlayLanded::Posts { topic_id, result }
+        }
+        OverlayWork::DashboardRecent { generation } => {
+            let result = read_topics(bridge, ctx, RECENT_BOARD, 20).await;
+            OverlayLanded::DashboardRecent { generation, result }
+        }
+        OverlayWork::DashboardPreview { generation, topic_id } => {
+            let result = read_posts(bridge, ctx, &topic_id, 1).await;
+            OverlayLanded::DashboardPreview { generation, topic_id, result }
         }
         OverlayWork::TopicVerb { argv, verb, done, reload_board } => {
             let result = quiet(bridge, ctx, argv).await.map(|_| ()).map_err(|e| format!("{verb} failed: {e}"));
@@ -98,6 +105,23 @@ async fn run(bridge: &KernelBridge, ctx: kaijutsu_types::ContextId, item: Overla
             OverlayLanded::Transport(result)
         }
     }
+}
+
+async fn read_topics(bridge: &KernelBridge, ctx: kaijutsu_types::ContextId, board: &str, limit: usize) -> Result<Vec<TopicRow>, String> {
+    let mut argv = if board == RECENT_BOARD {
+        vec!["board".into(), "recent".into()]
+    } else {
+        vec!["board".into(), "topics".into(), board.into(), "--status".into(), "all".into()]
+    };
+    argv.extend(["--limit".into(), limit.to_string()]);
+    let data = read(bridge, ctx, argv).await?;
+    decode_topics(&data).map_err(|e| e.to_string())
+}
+
+async fn read_posts(bridge: &KernelBridge, ctx: kaijutsu_types::ContextId, topic_id: &str, tail: usize) -> Result<TopicRead, String> {
+    let argv = vec!["board".into(), "read".into(), topic_id.into(), "--tail".into(), tail.to_string()];
+    let data = read(bridge, ctx, argv).await?;
+    decode_topic_read(&data).map_err(|e| e.to_string())
 }
 
 /// Run a quiet `kj` verb; a nonzero exit is its first stderr line.
@@ -127,12 +151,28 @@ async fn read(
 /// whether anything on screen changed.
 pub(super) fn land_overlay(app: &mut App, landed: OverlayLanded) -> bool {
     match landed {
+        OverlayLanded::DashboardRecent { generation, result } => {
+            let Some(picker) = app.overlay.picker_mut().filter(|p| p.generation == generation) else { return false };
+            picker.set_topics(result);
+            app.queue_picker_preview();
+            true
+        }
+        OverlayLanded::DashboardPreview { generation, topic_id, result } => {
+            let Some(picker) = app.overlay.picker_mut().filter(|p| p.generation == generation) else { return false };
+            picker.set_topic_preview(&topic_id, result)
+        }
         OverlayLanded::Boards(result) => {
             let Some(m) = app.overlay.boards_mut() else { return false };
+            // A jump from the dashboard already has a topic list and has
+            // requested that topic's posts. Loading the index must not
+            // replace the list (or pick another topic) on the way in.
+            let previous = m.selected_board().map(|b| b.handle.clone());
             match result {
                 Ok(rows) => {
                     m.set_boards(boards::board_entries(&rows));
-                    if let Some(board) = m.selected_board().map(|b| b.handle.clone()) {
+                    if let Some(board) = m.selected_board().map(|b| b.handle.clone())
+                        && (m.topics.is_empty() || previous.as_ref() != Some(&board))
+                    {
                         app.overlay_work.push(OverlayWork::LoadTopics { board });
                     }
                 }
@@ -140,8 +180,11 @@ pub(super) fn land_overlay(app: &mut App, landed: OverlayLanded) -> bool {
                 // `recent` view.
                 Err(why) => {
                     m.set_boards(boards::board_entries(&[]));
+                    if m.topics.is_empty() || previous.as_deref() != Some(RECENT_BOARD) {
+                        m.set_topics(Vec::new());
+                        app.overlay_work.push(OverlayWork::LoadTopics { board: RECENT_BOARD.to_string() });
+                    }
                     m.status = Some(why);
-                    app.overlay_work.push(OverlayWork::LoadTopics { board: RECENT_BOARD.to_string() });
                 }
             }
             true
@@ -311,6 +354,31 @@ mod tests {
         assert!(!app.overlay.boards().unwrap().posts_loaded);
         assert!(land_overlay(&mut app, OverlayLanded::Posts { topic_id: "a1b2c3d4".to_string(), result: Ok(read_of("a1b2c3d4")) }));
         assert_eq!(app.overlay.boards().unwrap().posts.len(), 1);
+    }
+
+    #[test]
+    fn dashboard_answers_belong_to_one_open_and_only_read_the_focused_topic() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new("writer");
+        app.open_picker(1_000);
+        let old = app.overlay.picker().unwrap().generation;
+        assert_eq!(app.overlay_work.pop(), Some(OverlayWork::DashboardRecent { generation: old }));
+        app.overlay.close();
+        app.open_picker(2_000);
+        let generation = app.overlay.picker().unwrap().generation;
+        assert_eq!(app.overlay_work.pop(), Some(OverlayWork::DashboardRecent { generation }));
+        let id = "1234abcd";
+        assert!(!land_overlay(&mut app, OverlayLanded::DashboardRecent { generation: old, result: Ok(vec![topic_row(id)]) }));
+        assert!(app.overlay.picker().unwrap().topics().is_empty());
+        assert!(land_overlay(&mut app, OverlayLanded::DashboardRecent { generation, result: Ok(vec![topic_row(id)]) }));
+        assert!(app.overlay_work.is_empty(), "the roster still has focus");
+        app.overlay.picker_mut().unwrap().handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.queue_picker_preview();
+        assert_eq!(app.overlay_work.pop(), Some(OverlayWork::DashboardPreview { generation, topic_id: id.into() }));
+        assert!(!land_overlay(&mut app, OverlayLanded::DashboardPreview { generation: old, topic_id: id.into(), result: Ok(read_of(id)) }));
+        assert!(land_overlay(&mut app, OverlayLanded::DashboardPreview { generation, topic_id: id.into(), result: Ok(read_of(id)) }));
+        app.queue_picker_preview();
+        assert!(app.overlay_work.is_empty(), "the preview was cached");
     }
 
     #[test]

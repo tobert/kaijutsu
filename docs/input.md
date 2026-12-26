@@ -26,16 +26,33 @@ shell to resume the TUI. Inside kaish, `fg` returns to the conversation.
 
 The TUI reads `Ctrl+A` as a prefix and the next key as its chord
 (`crates/kaijutsu-tui/src/keys.rs`). The chords keep the screen/tmux habit, and vi
-surfaces keep the standard vi keys. These three open full-screen surfaces.
+surfaces keep the standard vi keys. These chords open full-screen surfaces.
 
 | Action | Keyboard | Intent |
 |---|---|---|
+| Open the Roster and recent Boards dashboard; the same chord closes it | `Ctrl+A` then `"` | `TogglePicker` |
 | Open the Neo Boards browser; the same chord closes it | `Ctrl+A` then `b` | `ToggleBoards` |
 | Open Live Music / Stage; the same chord closes it | `Ctrl+A` then `m` | `ToggleStage` |
 | Open the ABC sheet music viewer for the nearest ABC score block at or above the reader's line | `Ctrl+A` then `s` | `OpenScore` |
 
 `Ctrl+A s` does not toggle. With no ABC score block in reach, a note says why
 and the screen stays as it was.
+
+### Roster and Boards dashboard
+
+`Tab` and `BackTab` move focus between the Roster and the 20 most recent
+board topics. `/` filters both lists. `Enter` switches to a context (or a
+track's score context), filters to a guardian's watched contexts, or opens a
+topic in the Boards browser. `z` zooms the focused pane; `z` or `Esc`
+restores the split. `Space` expands the selection preview; `v` hides or shows it.
+
+The Roster shows explicit pins first (`0◆`–`9◆`), then fluid contexts,
+guardians, and tracks. Fluid row order holds while the dashboard is open
+and across reopens for five minutes. Digits still reflect the current
+`Ctrl+A` shortcuts. `s` cycles sticky, activity, running, and name order;
+`m` shows or hides quiet unpinned mirror sessions; `h` opens the horizon.
+`p` pins to the lowest free slot, `P` prompts for a slot from `0` to `9`,
+`d` demotes or unpins, and `Z` pauses or resumes. `a` archives and `c` concludes.
 
 ## The vi editor and registers
 

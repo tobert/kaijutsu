@@ -56,8 +56,9 @@ pub(super) async fn handle_picker_key(
     tracing::trace!(target: "kaijutsu_tui::keys", code = ?key.code, modifiers = ?key.modifiers,
         kind = ?key.kind, armed, surface = "picker", ?outcome, "key");
     match outcome {
-        PickerOutcome::None => {}
+        PickerOutcome::None => app.queue_picker_preview(),
         PickerOutcome::Dismiss => app.overlay.close(),
+        PickerOutcome::OpenTopic(id) => open_dashboard_topic(app, id),
         PickerOutcome::Switch(id) => {
             // The picker comes down first, so the switch's own notice is
             // the one on screen and the band shrinks on the same frame.
@@ -105,6 +106,19 @@ pub(super) fn handle_boards_key(app: &mut App, key: crossterm::event::KeyEvent, 
 fn open_boards(app: &mut App) {
     app.overlay = Overlay::Boards(BoardsModel::new());
     apply_boards_outcome(app, BoardsOutcome::LoadBoards);
+}
+
+fn open_dashboard_topic(app: &mut App, topic_id: String) {
+    let Some(picker) = app.overlay.picker() else { return };
+    let mut boards = BoardsModel::new();
+    boards.set_boards(crate::boards::board_entries(&[]));
+    boards.set_topics(crate::boards::topic_entries(picker.topics(), true));
+    let Some(index) = boards.topics.iter().position(|t| t.id == topic_id) else { return };
+    boards.topic_idx = index;
+    boards.focus = crate::boards::Focus::Posts;
+    app.overlay = Overlay::Boards(boards);
+    apply_boards_outcome(app, BoardsOutcome::LoadBoards);
+    apply_boards_outcome(app, BoardsOutcome::LoadPosts { topic_id });
 }
 
 fn apply_boards_outcome(app: &mut App, outcome: BoardsOutcome) {

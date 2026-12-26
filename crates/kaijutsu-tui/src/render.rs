@@ -2272,8 +2272,8 @@ mod tests {
         assert!(!strip_animating(&app), "nothing animates for a terminal nobody is looking at");
     }
 
-    /// The full-screen context browser renders header, sections, detail pane,
-    /// and footer bar across the whole terminal without drawing the compose row.
+    /// The full-screen dashboard draws both lists, the preview and two
+    /// footer rows without drawing the compose row.
     #[test]
     fn draw_picker_renders_fullscreen_header_list_detail_and_footer() {
         let (mut app, _id) = fixture();
@@ -2281,11 +2281,12 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(96, 16)).expect("test backend");
         draw_picker(&mut terminal, &app, false).expect("draw picker");
         let screen = rows(&terminal);
-        assert!(screen[0].contains("CONTEXTS"), "header on row 0: {screen:?}");
-        assert!(screen.iter().any(|r| r == "ACTIVE"), "ACTIVE section: {screen:?}");
-        assert!(screen.iter().any(|r| r.contains("kaijutsu*")), "current context marked: {screen:?}");
-        assert!(screen.iter().any(|r| r.contains("deepseek/deepseek-v4")), "detail pane shows model: {screen:?}");
-        assert!(screen.last().unwrap().contains("Esc dismiss"), "footer hints on last row: {screen:?}");
+        assert!(screen[0].starts_with("Roster ·"), "header on row 0: {screen:?}");
+        assert!(screen.iter().any(|r| r.starts_with("Boards ·")), "Boards heading: {screen:?}");
+        assert!(screen[1].starts_with("› 0 *") && screen[1].contains("kaijutsu"), "current context marked: {screen:?}");
+        assert!(screen.iter().any(|r| r.contains("deepseek-v4") && r.contains("1.0/1.0k")), "preview shows model and tokens: {screen:?}");
+        assert!(screen[14].starts_with("Row 1/1: kaijutsu"), "selection readout: {screen:?}");
+        assert!(screen[15].contains("q/Esc close"), "footer hints on last row: {screen:?}");
         assert!(!screen.iter().any(|r| r.starts_with('❯')), "compose row hidden in full-screen browser: {screen:?}");
     }
 
@@ -2300,7 +2301,7 @@ mod tests {
         draw_picker(&mut terminal, &app, false).expect("draw picker");
         let screen = rows(&terminal);
         let selected = screen.iter().find(|r| r.starts_with('›')).unwrap_or_else(|| panic!("no cursor row: {screen:?}"));
-        assert!(selected.contains("kaijutsu*"), "cursor on the attached context: {selected:?}");
+        assert!(selected.starts_with("› 0 *") && selected.contains("kaijutsu"), "cursor on the attached context: {selected:?}");
         assert!(selected.contains(" ! "), "the ask flag: {selected:?}");
     }
 
