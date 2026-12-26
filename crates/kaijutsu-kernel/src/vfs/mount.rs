@@ -902,56 +902,13 @@ impl MountTable {
         Ok((fs, relative))
     }
 
-    /// List the root directory, synthesizing entries from mount points.
-    async fn list_root(&self) -> VfsResult<Vec<DirEntry>> {
-        let mounts = self.mounts.read().await;
-        let mut entries = Vec::new();
-        let mut seen_names = std::collections::HashSet::new();
-
-        for mount_path in mounts.keys() {
-            let mount_str = mount_path.to_string_lossy();
-            if mount_str == "/" {
-                // Root mount: list its contents directly
-                if let Some(fs) = mounts.get(mount_path)
-                    && let Ok(root_entries) = fs.readdir(Path::new("")).await
-                {
-                    for entry in root_entries {
-                        if seen_names.insert(entry.name.clone()) {
-                            entries.push(entry);
-                        }
-                    }
-                }
-            } else {
-                // Non-root mount: extract first path component
-                let first_component = mount_str
-                    .trim_start_matches('/')
-                    .split('/')
-                    .next()
-                    .unwrap_or("");
-
-                if !first_component.is_empty() && seen_names.insert(first_component.to_string()) {
-                    entries.push(DirEntry {
-                        name: first_component.to_string(),
-                        kind: FileType::Directory,
-                    });
-                }
-            }
-        }
-
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
-    }
-
     /// Every entry of `path`: the owning backend's listing merged with
     /// synthetic mount children. [`VfsOps::readdir`] removes unlisted paths
     /// from this.
     async fn readdir_all(&self, path: &Path) -> VfsResult<Vec<DirEntry>> {
-        // Special case: listing root might need to show mount points
         let normalized = Self::normalize_mount_path(path.to_path_buf());
-        if normalized == Path::new("/") {
-            return self.list_root().await;
-        }
-
+        // The root lists even with nothing mounted, and in name order.
+        let root = normalized == Path::new("/");
         // Merge the backend's own listing with any synthetic mount children
         // (see [`Self::mount_children`]) — a directory can be both real on
         // its backend AND the parent of deeper mounts. Backend misses are
@@ -968,10 +925,10 @@ impl MountTable {
                 Err(VfsError::NotFound(_)) if !synthetic.is_empty() => Vec::new(),
                 Err(e) => return Err(e),
             },
-            Err(_) if !synthetic.is_empty() => Vec::new(),
+            Err(_) if root || !synthetic.is_empty() => Vec::new(),
             Err(e) => return Err(e),
         };
-        if synthetic.is_empty() {
+        if synthetic.is_empty() && !root {
             return Ok(backend_entries);
         }
         let mut seen: std::collections::HashSet<String> =
@@ -2834,5 +2791,17 @@ mod tests {
         table.write_all(Path::new("/a/other/../new"), b"dotdot").await.unwrap();
         assert_eq!(std::fs::read_to_string(host.path().join("new")).unwrap(), "dotdot");
         assert!(table.getattr(Path::new("//a//kept")).await.unwrap().is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_root_listing_that_fails_is_an_error() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("file"), "x").unwrap();
+        let table = MountTable::new();
+        // A backend rooted at a file cannot list itself.
+        table.mount("/", crate::vfs::backends::LocalBackend::new(host.path().join("file"))).await;
+        table.mount("/scratch", MemoryBackend::new()).await;
+        let listed = table.readdir(Path::new("/")).await;
+        assert!(listed.is_err(), "listed as {listed:?}");
     }
 }
