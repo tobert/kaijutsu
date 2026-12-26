@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kaijutsu-types",
+    "crates/kaijutsu-wire",
     "crates/kaijutsu-kaishd",
     "crates/kaijutsu-editor",
     "crates/kaijutsu-diff",
@@ -61,6 +62,7 @@ kaijutsu-hyoushigi = { path = "crates/kaijutsu-hyoushigi" }
 kaijutsu-viz = { path = "crates/kaijutsu-viz" }
 kaijutsu-present = { path = "crates/kaijutsu-present" }
 kaijutsu-types = { path = "crates/kaijutsu-types" }
+kaijutsu-wire = { path = "crates/kaijutsu-wire" }
 kaijutsu-editor = { path = "crates/kaijutsu-editor" }
 kaijutsu-diff = { path = "crates/kaijutsu-diff" }
 kaijutsu-kernel = { path = "crates/kaijutsu-kernel" }

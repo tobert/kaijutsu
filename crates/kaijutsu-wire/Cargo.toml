@@ -1,0 +1,20 @@
+[package]
+name = "kaijutsu-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Generated Cap'n Proto code for kaijutsu.capnp and the conversions both ends of the wire share"
+
+[lints]
+workspace = true
+
+[dependencies]
+capnp.workspace = true
+kaijutsu-types.workspace = true
+log.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+capnpc.workspace = true

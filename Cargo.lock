@@ -4484,6 +4484,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-wire"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnpc",
+ "kaijutsu-types",
+ "log",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kaijutsu-xr"
 version = "0.1.0"
 dependencies = [
