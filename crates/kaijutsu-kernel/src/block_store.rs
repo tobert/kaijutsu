@@ -5385,6 +5385,183 @@ mod tests {
         client
     }
 
+    /// One journaled mutation: the block it works on, the call, the oplog
+    /// rows it adds, and what its effect looks like on a replayed document.
+    struct Journaled {
+        name: &'static str,
+        setup: fn(&BlockStore, ContextId) -> BlockId,
+        mutate: fn(&BlockStore, ContextId, BlockId) -> BlockId,
+        rows: usize,
+        check: fn(&BlockSnapshot),
+    }
+
+    fn put(store: &BlockStore, ctx: ContextId, role: Role, kind: BlockKind, text: &str) -> BlockId {
+        let after = store.block_snapshots(ctx).unwrap().last().map(|b| b.id);
+        store
+            .insert_block(ctx, None, after.as_ref(), role, kind, text, Status::Done, ContentType::Plain)
+            .unwrap()
+    }
+
+    const SENT: &str = r#"{"stdout":"hi\n","exit_code":0}"#;
+    const ENVELOPE: &str = r#"{"stdout":"","status":"done","exit_code":0}"#;
+
+    fn running_result(store: &BlockStore, ctx: ContextId) -> BlockId {
+        let call = store.insert_tool_call_as(ctx, None, None, "shell", serde_json::json!({}),
+            None, Some(PrincipalId::new()), Some("sent-1".into()), None).unwrap();
+        store.insert_tool_result_as(ctx, &call, Some(&call), "", Status::Running,
+            None, None, Some(PrincipalId::system()), Some("sent-1".into())).unwrap()
+    }
+
+    fn settle(store: &BlockStore, ctx: ContextId, result: BlockId, content: &str, record: ModelRecord<'_>) {
+        let call = store.get_block_snapshot(ctx, &result).unwrap().unwrap().parent_id.unwrap();
+        store.settle_tool_result_as(ctx, &call, &result, content, record, Status::Done, false,
+            PrincipalId::system(), None, None).unwrap();
+    }
+
+    fn provenance() -> kaijutsu_types::ProvenanceTag {
+        kaijutsu_types::ProvenanceTag { transform: "ansi-strip".to_string(), version: 2 }
+    }
+
+    fn span() -> kaijutsu_types::StyleSpan {
+        kaijutsu_types::StyleSpan {
+            start: 0,
+            end: 6,
+            fg: Some(kaijutsu_types::StyleColor::Rgb(0x12, 0x34, 0x56)),
+            bg: None,
+            attrs: kaijutsu_types::StyleAttrs::ITALIC,
+        }
+    }
+
+    #[test]
+    fn every_journaled_mutation_survives_oplog_replay() {
+        use kaijutsu_types::{OutputData, OutputNode};
+
+        let text: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::User, BlockKind::Text, "hello");
+        let result: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::Tool, BlockKind::ToolResult, "stdout");
+        let thinking: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::Model, BlockKind::Thinking, "reasoning...");
+        let cases = [
+            Journaled { name: "insert", setup: text, rows: 1,
+                mutate: |s, c, _| put(s, c, Role::User, BlockKind::Text, "second"),
+                check: |b| assert_eq!(b.content, "second") },
+            Journaled { name: "append", setup: text, rows: 1,
+                mutate: |s, c, id| { s.append_text(c, &id, " there").unwrap(); id },
+                check: |b| assert_eq!(b.content, "hello there") },
+            Journaled { name: "edit", setup: text, rows: 1,
+                mutate: |s, c, id| { s.edit_text(c, &id, 5, "X", 0).unwrap(); id },
+                check: |b| assert_eq!(b.content, "helloX") },
+            Journaled { name: "status", setup: text, rows: 1,
+                mutate: |s, c, id| { s.set_status(c, &id, Status::Running).unwrap(); id },
+                check: |b| assert_eq!(b.status, Status::Running) },
+            Journaled { name: "stderr", setup: result, rows: 1,
+                mutate: |s, c, id| { s.set_stderr(c, &id, Some("boom".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.stderr.as_deref(), Some("boom")) },
+            Journaled { name: "style spans", setup: result, rows: 1,
+                mutate: |s, c, id| {
+                    s.set_style_spans(c, &id, vec![span()], Some(provenance())).unwrap();
+                    id
+                },
+                check: |b| {
+                    assert_eq!(b.style_spans, vec![span()]);
+                    assert_eq!(b.provenance, Some(provenance()));
+                } },
+            Journaled { name: "signature", setup: thinking, rows: 1,
+                mutate: |s, c, id| { s.set_signature(c, &id, Some("sig".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.signature.as_deref(), Some("sig")) },
+            Journaled { name: "summary", setup: thinking, rows: 1,
+                mutate: |s, c, id| { s.set_summary(c, &id, "a gist".to_string()).unwrap(); id },
+                check: |b| assert_eq!(b.summary.as_deref(), Some("a gist")) },
+            Journaled { name: "output", setup: result, rows: 1,
+                mutate: |s, c, id| {
+                    let output = OutputData::nodes(vec![OutputNode::text("row-one")]);
+                    s.set_output(c, &id, Some(&output)).unwrap();
+                    id
+                },
+                check: |b| assert_eq!(b.output, Some(OutputData::nodes(vec![OutputNode::text("row-one")]))) },
+            Journaled { name: "tool use id", setup: |s, c| put(s, c, Role::Model, BlockKind::ToolCall, "{}"), rows: 1,
+                mutate: |s, c, id| { s.set_tool_use_id(c, &id, Some("toolu_1".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.tool_use_id.as_deref(), Some("toolu_1")) },
+            Journaled { name: "move", rows: 1,
+                setup: |s, c| {
+                    put(s, c, Role::User, BlockKind::Text, "first");
+                    put(s, c, Role::User, BlockKind::Text, "second")
+                },
+                mutate: |s, c, id| {
+                    s.move_block(c, &id, None).unwrap();
+                    assert_eq!(s.block_snapshots(c).unwrap()[0].id, id, "the move must reorder");
+                    id
+                },
+                check: |b| assert_eq!(b.content, "second") },
+            Journaled { name: "settlement", setup: running_result, rows: 1,
+                mutate: |s, c, id| {
+                    settle(s, c, id, "hi\n",
+                        ModelRecord { model_content: Some(SENT), envelope: Some(ENVELOPE), only_for_model_call: false });
+                    id
+                },
+                check: |b| {
+                    assert_eq!(b.model_content.as_deref(), Some(SENT), "what a model was sent");
+                    assert_eq!(b.shell_envelope.as_deref(), Some(ENVELOPE), "the kaish record");
+                    assert_eq!(b.content, "hi\n", "people still read the clean output");
+                } },
+            Journaled { name: "resettlement", rows: 1,
+                setup: |s, c| {
+                    let id = running_result(s, c);
+                    settle(s, c, id, "hi\n",
+                        ModelRecord { model_content: Some(SENT), envelope: Some(ENVELOPE), only_for_model_call: false });
+                    id
+                },
+                mutate: |s, c, id| { settle(s, c, id, "resumed", ModelRecord::default()); id },
+                check: |b| {
+                    assert_eq!(b.model_content, None, "no stale text");
+                    assert_eq!(b.shell_envelope, None, "no stale record");
+                } },
+            Journaled { name: "draft submit",
+                setup: |s, c| {
+                    let earlier = put(s, c, Role::Model, BlockKind::Text, "earlier reply");
+                    s.edit_draft(c, PrincipalId::system(), 0, "reply to that", 0).unwrap();
+                    earlier
+                },
+                mutate: |s, c, earlier| {
+                    let edge = InputEdge { block: earlier, shown: Some(7) };
+                    let (submitted, _) = s.submit_draft(c, PrincipalId::system(), Some(edge)).unwrap();
+                    let block = s.get_block_snapshot(c, &submitted).unwrap().unwrap();
+                    assert_eq!(block.edge_block, Some(earlier), "the edge names the earlier reply");
+                    submitted
+                },
+                rows: 1,
+                check: |b| {
+                    assert!(b.edge_block.is_some());
+                    assert_eq!(b.edge_shown, Some(7));
+                    assert_eq!(b.status, Status::Done);
+                    assert!(!b.ephemeral);
+                } },
+        ];
+
+        for case in cases {
+            let (store, _bus, db, _dir) = store_with_db_and_flows();
+            let ctx = ContextId::new();
+            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            let rows = || db.lock().load_oplog_since(ctx, 0).unwrap().len();
+
+            let base = (case.setup)(&store, ctx);
+            let before = rows();
+            let id = (case.mutate)(&store, ctx, base);
+            assert_eq!(rows() - before, case.rows, "{}: oplog rows", case.name);
+
+            let live = store.get_block_snapshot(ctx, &id).unwrap().unwrap();
+            let replayed = replay_journal(&db, ctx)
+                .get_block_snapshot(&id)
+                .unwrap_or_else(|| panic!("{}: block missing after replay", case.name));
+            (case.check)(&live);
+            (case.check)(&replayed);
+            assert_eq!(replayed.order_key, live.order_key, "{}: order", case.name);
+            assert_eq!(replayed.edge_block, live.edge_block, "{}: edge", case.name);
+            assert!(live.content_eq(&replayed), "{}: live {live:#?} != replay {replayed:#?}", case.name);
+        }
+    }
+
     #[test]
     fn acceptance_keeps_the_document_locked_through_commit_and_publication() {
         for (before_publish, compact) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -5783,102 +5960,6 @@ mod tests {
         }
     }
 
-    // Five write-once snapshot fields must survive oplog replay without compaction.
-
-    #[tokio::test]
-    async fn test_set_stderr_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "stdout",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_stderr(ctx, &block_id, Some("boom on stderr".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.stderr.as_deref(),
-            Some("boom on stderr"),
-            "stderr set before the next compaction must survive a restart replay"
-        );
-    }
-
-    /// Spans are snapshot-only fields like `stderr`, so they need the same
-    /// full-snapshot journal payload: a header-only op would replay a block
-    /// whose styling silently vanished at the next restart.
-    #[tokio::test]
-    async fn test_set_style_spans_survives_oplog_replay_without_compaction() {
-        use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleColor, StyleSpan};
-
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "stdout",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let spans = vec![StyleSpan {
-            start: 0,
-            end: 6,
-            fg: Some(StyleColor::Rgb(0x12, 0x34, 0x56)),
-            bg: None,
-            attrs: StyleAttrs::ITALIC,
-        }];
-        store
-            .set_style_spans(
-                ctx,
-                &block_id,
-                spans.clone(),
-                Some(ProvenanceTag {
-                    transform: "ansi-strip".to_string(),
-                    version: 2,
-                }),
-            )
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.style_spans, spans,
-            "spans set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(
-            snapshot.provenance.map(|p| p.version),
-            Some(2),
-            "the provenance tag replays with its spans"
-        );
-    }
-
     #[test]
     fn text_mutations_replay_with_live_style_and_provenance() {
         use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleSpan};
@@ -5916,219 +5997,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_set_signature_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "reasoning...",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_signature(ctx, &block_id, Some("sig-continuity-token".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.signature.as_deref(),
-            Some("sig-continuity-token"),
-            "signature set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_output_survives_oplog_replay_without_compaction() {
-        use kaijutsu_types::{OutputData, OutputNode};
-
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let output = OutputData::nodes(vec![OutputNode::text("row-one")]);
-        store.set_output(ctx, &block_id, Some(&output)).unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.output,
-            Some(output),
-            "output set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_tool_use_id_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::ToolCall,
-                "{}",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_tool_use_id(ctx, &block_id, Some("toolu_abc123".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.tool_use_id.as_deref(),
-            Some("toolu_abc123"),
-            "tool_use_id set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_move_block_order_key_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let first = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "first",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let second = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "second",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        // Move `second` to land before `first` (after = None means "at the
-        // beginning").
-        store.move_block(ctx, &second, None).unwrap();
-        let live_order_key = store
-            .block_snapshots(ctx)
-            .unwrap()
-            .into_iter()
-            .find(|b| b.id == second)
-            .unwrap()
-            .order_key;
-
-        let replayed = replay_journal(&db, ctx);
-        let replayed_key = replayed
-            .get_block_snapshot(&second)
-            .expect("block should exist after replay")
-            .order_key;
-        assert_eq!(
-            replayed_key, live_order_key,
-            "order_key set by move_block before the next compaction must survive a restart replay"
-        );
-        // Sanity: the move actually reordered the live document (otherwise
-        // this test would pass trivially even with the pre-fix gap, since
-        // the order_key never changed from its insert-time value).
-        let first_order_key = store
-            .block_snapshots(ctx)
-            .unwrap()
-            .into_iter()
-            .find(|b| b.id == first)
-            .unwrap()
-            .order_key;
-        assert!(
-            live_order_key < first_order_key,
-            "move_block should have placed `second` before `first`"
-        );
-    }
-
-    /// `summary` is a write-once snapshot field like `stderr`/`signature`
-    /// above, not part of `BlockHeader` — `set_summary` must journal the
-    /// full post-mutation snapshot (`SyncPayload::from_updated_snapshot`),
-    /// same as `set_stderr`, or a restart replaying the real oplog loses it.
-    #[tokio::test]
-    async fn test_set_summary_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "Hmm. Let me think about this some more.",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_summary(ctx, &block_id, "Let me think about this some more".to_string())
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.summary.as_deref(),
-            Some("Let me think about this some more"),
-            "summary set before the next compaction must survive a restart replay"
-        );
-    }
-
     /// The log tail counts ephemeral blocks the player saw and skips
     /// drafts and the excluded id.
     #[test]
@@ -6150,41 +6018,6 @@ mod tests {
         assert_eq!(store.log_tail(ctx, &draft), Some(marker));
         assert_eq!(store.log_tail(ctx, &marker), Some(older));
         assert_eq!(store.log_tail(ContextId::new(), &draft), None);
-    }
-
-    /// `edge_block`/`edge_shown` are snapshot-only fields like `summary`
-    /// above, not part of `BlockHeader` — `submit_draft` must journal the
-    /// full post-mutation snapshot for the promoted block, or a restart
-    /// replaying the real oplog loses the edge.
-    #[tokio::test]
-    async fn test_settled_model_content_survives_oplog_replay_and_resettlement_clears_it() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
-        let call = store.insert_tool_call_as(ctx, None, None, "shell", serde_json::json!({}),
-            None, Some(PrincipalId::new()), Some("sent-1".into()), None).unwrap();
-        let result = store.insert_tool_result_as(ctx, &call, Some(&call), "", Status::Running,
-            None, None, Some(PrincipalId::system()), Some("sent-1".into())).unwrap();
-        let sent = r#"{"stdout":"hi\n","exit_code":0}"#;
-        let envelope = r#"{"stdout":"","status":"done","exit_code":0}"#;
-        store.settle_tool_result_as(ctx, &call, &result, "hi\n",
-            ModelRecord { model_content: Some(sent), envelope: Some(envelope), only_for_model_call: false }, Status::Done, false,
-            PrincipalId::system(), None, None).unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed.get_block_snapshot(&result).expect("result after replay");
-        assert_eq!(snapshot.model_content.as_deref(), Some(sent),
-            "the text a model was sent must survive a restart replay");
-        assert_eq!(snapshot.shell_envelope.as_deref(), Some(envelope),
-            "the kaish record must survive a restart replay");
-        assert_eq!(snapshot.content, "hi\n", "people still read the clean output");
-
-        store.settle_tool_result_as(ctx, &call, &result, "resumed", ModelRecord::default(), Status::Done, false,
-            PrincipalId::system(), None, None).unwrap();
-        let resettled = store.get_block_snapshot(ctx, &result).unwrap().unwrap();
-        assert_eq!(resettled.model_content, None,
-            "a later settlement no model turn sent must not replay stale text");
-        assert_eq!(resettled.shell_envelope, None, "nor keep a stale record");
     }
 
     /// A client-chosen `pos`/`delete` whose sum overflows `usize` is an
@@ -6214,50 +6047,6 @@ mod tests {
 
         store.edit_draft(ctx, me, 1, "E", 1).expect("document must not be poisoned");
         assert_eq!(text(&store), "hEllo wörld ✨");
-    }
-
-    #[tokio::test]
-    async fn test_submit_draft_edge_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        let me = PrincipalId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let edge_target = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Text,
-                "earlier reply",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store.edit_draft(ctx, me, 0, "reply to that", 0).unwrap();
-        let (submitted, _) = store
-            .submit_draft(ctx, me, Some(InputEdge { block: edge_target, shown: Some(7) }))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&submitted)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.edge_block,
-            Some(edge_target),
-            "edge_block set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(
-            snapshot.edge_shown,
-            Some(7),
-            "edge_shown set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(snapshot.status, Status::Done, "the promotion itself must also survive");
-        assert!(!snapshot.ephemeral, "the promotion's ephemeral clear must also survive");
     }
 
     /// Streaming append (`append_text`) does two independent things per
@@ -7078,127 +6867,6 @@ mod tests {
         );
         drop(store);
         check(&drop_and_reload(db, ws));
-    }
-
-    // ====================================================================
-    // 2. Per-Mutation Journal Verification
-    // ====================================================================
-
-    #[test]
-    fn test_journal_row_per_insert_block() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "first", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "second", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(entries.len(), 2, "should have 2 oplog rows for 2 inserts");
-
-        for (i, (_seq, payload_bytes)) in entries.iter().enumerate() {
-            let payload: SyncPayload = codec::decode(payload_bytes)
-                .unwrap_or_else(|e| panic!("deserialize oplog entry {}: {}", i, e));
-            assert!(
-                !payload.new_blocks.is_empty(),
-                "insert oplog entry {} should have new_blocks",
-                i
-            );
-        }
-    }
-
-    #[test]
-    fn test_journal_row_per_append() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
-        for i in 0..5 {
-            let ch = (b'a' + i) as char;
-            store.append_text(ctx, &block_id, &ch.to_string()).unwrap();
-        }
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            6,
-            "1 insert + 5 appends = 6 oplog rows, got {}",
-            entries.len()
-        );
-    }
-
-    #[test]
-    fn test_journal_row_per_edit() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "hello", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
-        // Replace "hello" → "helloX" (insert at pos 5, delete 0)
-        store.edit_text(ctx, &block_id, 5, "X", 0).unwrap();
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            2,
-            "1 insert + 1 edit = 2 oplog rows, got {}",
-            entries.len()
-        );
-    }
-
-    #[test]
-    fn test_journal_row_per_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::Model, BlockKind::Text,
-                "thinking", Status::Running, ContentType::Plain,
-            )
-            .unwrap();
-
-        store.set_status(ctx, &block_id, Status::Done).unwrap();
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            2,
-            "1 insert + 1 set_status = 2 oplog rows, got {}",
-            entries.len()
-        );
-
-        // Decode the second entry and verify it has updated_headers
-        let (_seq, payload_bytes) = &entries[1];
-        let payload: SyncPayload = codec::decode(payload_bytes).unwrap();
-        assert!(
-            !payload.updated_headers.is_empty(),
-            "set_status oplog entry should have updated_headers"
-        );
     }
 
     // ====================================================================
