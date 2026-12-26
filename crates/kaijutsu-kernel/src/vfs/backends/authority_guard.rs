@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 
 use super::LocalBackend;
+use super::local::MAX_LINK_HOPS;
 use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
@@ -35,9 +36,6 @@ const CONFIG_WRITES_FILE: &str = crate::vfs::config_writes::CONFIG_WRITES_FILE;
 fn is_authority_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(AUTHORITY_FILE) || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE))
 }
-
-/// Symlink hops chased while resolving a dangling link before failing closed.
-const MAX_LINK_HOPS: usize = 40;
 
 /// Wraps a [`LocalBackend`] and refuses character authority files.
 #[derive(Debug)]
@@ -91,31 +89,7 @@ impl Judge {
                 }
                 _ => Ok(full),
             },
-            Resolve::Follow => {
-                let mut current = LocalBackend::canonicalize_deepest_existing(&full);
-                let mut hops = 0;
-                // A dangling link canonicalizes as itself; chase it by hand so
-                // a create through it cannot land on a protected name.
-                while let Ok(meta) = std::fs::symlink_metadata(&current) {
-                    if !meta.file_type().is_symlink() {
-                        break;
-                    }
-                    hops += 1;
-                    if hops > MAX_LINK_HOPS {
-                        return Err(VfsError::permission_denied(format!(
-                            "{}: too many symbolic links",
-                            path.display()
-                        )));
-                    }
-                    let target = std::fs::read_link(&current).map_err(VfsError::from)?;
-                    let next = match current.parent() {
-                        Some(parent) => parent.join(target),
-                        None => target,
-                    };
-                    current = LocalBackend::canonicalize_deepest_existing(&next);
-                }
-                Ok(current)
-            }
+            Resolve::Follow => LocalBackend::follow_links(&full, path),
         }
     }
 

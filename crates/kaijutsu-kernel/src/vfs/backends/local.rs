@@ -13,6 +13,9 @@ use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, FileType, SetAttr, StatFs};
 
+/// Symlink hops chased while resolving a dangling link before giving up.
+pub(crate) const MAX_LINK_HOPS: usize = 40;
+
 /// Longest file name component the host accepts.
 const NAME_MAX: usize = 255;
 
@@ -184,6 +187,31 @@ impl LocalBackend {
             tail.push(name);
             cursor = parent;
         }
+    }
+
+    /// The host file `full` names, following links. A link whose target is
+    /// missing canonicalizes as itself, so it is chased by hand: a create
+    /// through it lands on the target. A chain that cannot be followed to its
+    /// end is an error naming `asked`.
+    pub(crate) fn follow_links(full: &Path, asked: &Path) -> VfsResult<PathBuf> {
+        let mut current = Self::canonicalize_deepest_existing(full);
+        let mut hops = 0;
+        while let Ok(meta) = std::fs::symlink_metadata(&current) {
+            if !meta.file_type().is_symlink() {
+                break;
+            }
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Err(VfsError::permission_denied(format!("{}: too many symbolic links", asked.display())));
+            }
+            let target = std::fs::read_link(&current).map_err(VfsError::from)?;
+            let next = match current.parent() {
+                Some(parent) => parent.join(target),
+                None => target,
+            };
+            current = Self::canonicalize_deepest_existing(&next);
+        }
+        Ok(current)
     }
 
     /// Refuse a path that climbs above the mount root — lexically, before any
@@ -819,6 +847,18 @@ impl VfsOps for LocalBackend {
         let _guard = self.lock_mutation(&full_path).await;
         let _inode = self.lock_inode(&full_path).await;
 
+        // Owner and group cannot be changed here. Refuse before anything else
+        // is applied, so no part of a refused request takes effect.
+        if attr.uid.is_some() || attr.gid.is_some() {
+            let held = fs::metadata(&full_path).await.map_err(VfsError::from)?;
+            if attr.changes_owner(Some(held.uid()), Some(held.gid())) {
+                return Err(VfsError::permission_denied(format!(
+                    "{}: changing the owner or group is not supported",
+                    path.display()
+                )));
+            }
+        }
+
         // Handle size
         if let Some(size) = attr.size {
             let file = fs::OpenOptions::new()
@@ -861,12 +901,6 @@ impl VfsOps for LocalBackend {
             .await
             .map_err(|e| VfsError::other(format!("setattr: blocking task join failed: {e}")))?
             .map_err(VfsError::from)?;
-        }
-
-        // Handle uid/gid (requires nix crate or libc)
-        if attr.uid.is_some() || attr.gid.is_some() {
-            // Would use nix::unistd::chown here
-            // For now, skip silently
         }
 
         self.getattr(path).await
@@ -1785,6 +1819,42 @@ mod tests {
              single worker: resolve is canonicalizing inline instead of on \
              the blocking pool"
         );
+    }
+
+    #[tokio::test]
+    async fn setattr_refuses_a_change_of_owner_it_cannot_make() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "four").unwrap();
+        let backend = LocalBackend::new(dir.path());
+        let held = backend.getattr(Path::new("f")).await.unwrap();
+        let (uid, gid) = (held.uid.unwrap(), held.gid.unwrap());
+
+        for (uid, gid) in [(Some(uid + 1), None), (None, Some(gid + 1))] {
+            let mut attr = SetAttr::new().with_size(0);
+            (attr.uid, attr.gid) = (uid, gid);
+            let result = backend.setattr(Path::new("f"), attr).await;
+            assert!(result.is_err(), "uid {uid:?} gid {gid:?} reported success");
+            assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "four", "nothing else changed");
+        }
+        // The owner the file already has, as a client echoing attributes sends.
+        let mut attr = SetAttr::new();
+        (attr.uid, attr.gid) = (Some(uid), Some(gid));
+        backend.setattr(Path::new("f"), attr).await.unwrap();
+    }
+
+    /// `chown` over a mounted SFTP filesystem sends `u32::MAX` for the side
+    /// it leaves alone, which `chown(2)` reads as "no change".
+    #[tokio::test]
+    async fn setattr_reads_the_largest_id_as_leave_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "four").unwrap();
+        let backend = LocalBackend::new(dir.path());
+        let held = backend.getattr(Path::new("f")).await.unwrap();
+        for (uid, gid) in [(Some(u32::MAX), held.gid), (held.uid, Some(u32::MAX))] {
+            let mut attr = SetAttr::new();
+            (attr.uid, attr.gid) = (uid, gid);
+            backend.setattr(Path::new("f"), attr).await.unwrap_or_else(|e| panic!("uid {uid:?} gid {gid:?}: {e}"));
+        }
     }
 }
 

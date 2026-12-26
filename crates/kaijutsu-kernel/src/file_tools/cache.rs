@@ -43,7 +43,7 @@ impl std::error::Error for CacheReadError {}
 /// Why a flush to disk did not happen.
 #[derive(Debug)]
 pub enum FlushError {
-    /// Disk generation moved past `loaded_generation` (W12; only with `force: false`).
+    /// Disk generation moved off `loaded_generation` (W12; only with `force: false`).
     DiskChanged {
         path: String,
         loaded: Option<u64>,
@@ -91,9 +91,9 @@ struct CachedFileDoc {
     /// Edited since last flush.
     dirty: bool,
     last_access: Instant,
-    /// VFS `generation` at load/flush; clean entries reload if disk generation advances.
+    /// VFS `generation` at load/flush; clean entries reload if disk's differs.
     loaded_generation: Option<u64>,
-    /// Disk moved past `loaded_generation` while dirty (used by the W12 `:w` guard).
+    /// Disk moved off `loaded_generation` while dirty (used by the W12 `:w` guard).
     disk_changed_since_load: bool,
     /// Forces a reload on next clean read (e.g. rename-over-path with lower generation).
     needs_reload: bool,
@@ -390,12 +390,7 @@ impl FileDocumentCache {
         // real I/O errors (Backend).
         let bytes = match self.vfs.read_all(vfs_path).await {
             Ok(b) => b,
-            Err(crate::vfs::VfsError::NotFound(_)) => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(crate::vfs::VfsError::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::NotFound =>
-            {
+            Err(e) if e.is_not_found() => {
                 return Err(CacheReadError::NotCached);
             }
             Err(e) => {
@@ -437,23 +432,9 @@ impl FileDocumentCache {
             return Ok(());
         }
 
-        // Fetch the existing block content so we can diff and apply a minimal
-        // edit. A store error here is a real backend failure — propagate it
-        // rather than defaulting to "" which would wipe the whole block.
-        let snaps = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| CacheReadError::Backend(format!("block_snapshots failed for {}: {}", path, e)))?;
-        let old = snaps
-            .iter()
-            .find(|s| s.id == *block_id)
-            .map(|s| s.content.clone())
-            .ok_or_else(|| {
-                CacheReadError::Backend(format!(
-                    "block not found in live document for {} during stale reload",
-                    path
-                ))
-            })?;
+        // The existing text, to replace it in place. A store error is a real
+        // backend failure: defaulting to "" would wipe the whole block.
+        let old = self.buffer_text(path, ctx_id, block_id).map_err(CacheReadError::Backend)?;
 
         if old != text {
             // Char-indexed delete (block text positions are chars, not bytes).
@@ -533,10 +514,7 @@ impl FileDocumentCache {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(|t| (t, true))
                 .map_err(|_| CacheReadError::NotCached),
-            Err(crate::vfs::VfsError::NotFound(_)) => Err(CacheReadError::NotCached),
-            Err(crate::vfs::VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(CacheReadError::NotCached)
-            }
+            Err(e) if e.is_not_found() => Err(CacheReadError::NotCached),
             Err(e) => Err(CacheReadError::Backend(format!("failed to read {path}: {e}"))),
         }
     }
@@ -572,26 +550,9 @@ impl FileDocumentCache {
     /// edits), creating the file's document on first touch. A caller that
     /// only reads uses [`Self::read_text`].
     pub async fn try_read_content(&self, path: &str) -> Result<String, CacheReadError> {
-        let (ctx_id, block_id) = self
-            .try_get_or_load(path)
-            .await
-            .map_err(|e| match e {
-                CacheReadError::NotCached => CacheReadError::NotCached,
-                CacheReadError::Backend(msg) => CacheReadError::Backend(msg),
-            })?;
+        let (ctx_id, block_id) = self.try_get_or_load(path).await?;
 
-        let snapshots = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| CacheReadError::Backend(format!("failed to read {}: {}", path, e)))?;
-
-        snapshots
-            .iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content.clone())
-            .ok_or_else(|| {
-                CacheReadError::Backend(format!("block not found in document for {}", path))
-            })
+        self.buffer_text(path, ctx_id, &block_id).map_err(CacheReadError::Backend)
     }
 
     /// Read `path` directly from VFS without consulting or populating the cache.
@@ -627,10 +588,11 @@ impl FileDocumentCache {
             let mut cache = self.cache.write();
             cache.get_mut(&ctx_id).map(|e| {
                 e.last_access = Instant::now();
-                (e.context_id, e.block_id, e.dirty, e.loaded_generation, e.needs_reload, e.marks)
+                let state = (e.context_id, e.block_id, e.dirty, e.loaded_generation, e.needs_reload, e.marks);
+                (state, e.base_hash.clone())
             })
         };
-        if let Some((cid, bid, dirty, loaded_generation, needs_reload, marks)) = cached {
+        if let Some(((cid, bid, dirty, loaded_generation, needs_reload, marks), base_hash)) = cached {
             // Only a definite not-found means the file is gone. Any other
             // failure (permission, transient I/O) says nothing about whether
             // it exists, so it must not evict or reload a good entry.
@@ -643,14 +605,22 @@ impl FileDocumentCache {
                 }
             };
             let disk_generation = disk_attr.as_ref().map(|a| a.generation);
+            // Any other stamp may be another file: `cp -p`, `mv` and `rsync -a`
+            // leave an earlier one.
             let stale =
-                matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
+                matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
             if dirty {
                 // Keep unsaved work, but record if disk moved under it for W12.
                 if stale {
+                    let moved = self.disk_differs(path, base_hash.as_deref()).await;
                     let mut cache = self.cache.write();
                     if let Some(entry) = cache.get_mut(&ctx_id) {
-                        entry.disk_changed_since_load = true;
+                        if moved {
+                            entry.disk_changed_since_load = true;
+                        } else if entry.base_hash == base_hash {
+                            // The same text under a new stamp; do not read it again.
+                            entry.loaded_generation = disk_generation;
+                        }
                     }
                 }
                 return Ok((cid, bid));
@@ -675,16 +645,10 @@ impl FileDocumentCache {
             }
         }
 
-        // Cache miss: load from VFS (LocalBackend surfaces ENOENT via io::Error).
+        // Cache miss: load from VFS.
         let content = match self.vfs.read_all(vfs_path).await {
             Ok(bytes) => bytes,
-            Err(crate::vfs::VfsError::NotFound(_)) => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(crate::vfs::VfsError::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::NotFound =>
-            {
-                // LocalBackend maps ENOENT through io::Error → VfsError::Io.
+            Err(e) if e.is_not_found() => {
                 return Err(CacheReadError::NotCached);
             }
             Err(e) => {
@@ -989,13 +953,8 @@ impl FileDocumentCache {
         // A buffer that cannot be read is an error, never empty text: writing
         // "" would truncate the host file and clear the swap marker.
         let content = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| FlushError::Backend(format!("flush_one({path}): cannot read the buffer: {e}")))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| FlushError::Backend(format!("flush_one({path}): buffer block {block_id} is missing")))?;
+            .buffer_text(path, ctx_id, &block_id)
+            .map_err(|e| FlushError::Backend(format!("flush_one({path}): {e}")))?;
 
         let vfs_path = std::path::Path::new(path);
         // Only capture bytes this shell submitted. A concurrent editor can
@@ -1074,13 +1033,8 @@ impl FileDocumentCache {
             _ => return Ok(false),
         };
         let text = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| format!("settle({path}): cannot read the buffer: {e}"))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| format!("settle({path}): buffer block {block_id} is missing"))?;
+            .buffer_text(path, ctx_id, &block_id)
+            .map_err(|e| format!("settle({path}): {e}"))?;
         let disk = match self.read_disk_text(path).await {
             Ok(disk) => disk,
             Err(e) => {
@@ -1100,7 +1054,7 @@ impl FileDocumentCache {
     }
 
     /// Force the next clean read to reload from disk (used after rename-over-path,
-    /// where an older file's mtime-based generation can be lower than the prior one).
+    /// where the new file can carry the same mtime-based generation as the old).
     pub fn recheck_disk_on_next_read(&self, path: &str) {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1121,14 +1075,7 @@ impl FileDocumentCache {
         else {
             return Ok(None);
         };
-        let text = self
-            .block_store
-            .block_snapshots(ctx_id)
-            .map_err(|e| format!("failed to read the buffer of {path}: {e}"))?
-            .into_iter()
-            .find(|s| s.id == block_id)
-            .map(|s| s.content)
-            .ok_or_else(|| format!("the buffer of {path} has no text block"))?;
+        let text = self.buffer_text(path, ctx_id, &block_id)?;
         Ok(Some(BufferMark { text, marks, dirty }))
     }
 
@@ -1191,6 +1138,16 @@ impl FileDocumentCache {
             .map_err(|e| format!("{path}: rolled the buffer back but {e}"))
     }
 
+    /// Whether the disk holds other text than `base`, the hash of what a
+    /// buffer was read from or last wrote. Without a base, or when the disk
+    /// cannot be read as text, it counts as different.
+    async fn disk_differs(&self, path: &str, base: Option<&str>) -> bool {
+        match base {
+            Some(base) => self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != base),
+            None => true,
+        }
+    }
+
     /// Flush a file, refusing with `DiskChanged` (W12) if disk moved since load
     /// unless `force` (`:w!`) is true. Unacknowledged swaps still refuse when forced.
     pub async fn flush_one_guarded(&self, path: &str, force: bool) -> Result<(), FlushError> {
@@ -1211,22 +1168,25 @@ impl FileDocumentCache {
         };
 
         let vfs_path = std::path::Path::new(path);
-        let disk_attr = self.vfs.getattr(vfs_path).await.ok();
-        let disk_generation = disk_attr.as_ref().map(|a| a.generation);
-        // `getattr` stamps a link, not its target, so a link's target is
-        // judged by content. A target that cannot be read, or a buffer with no
-        // record of the text it came from, counts as changed.
-        let target_moved = match (&disk_attr, &base_hash) {
-            (Some(attr), Some(base)) if attr.kind.is_symlink() => {
-                self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != *base)
+        let disk_attr = match self.vfs.getattr(vfs_path).await {
+            Ok(attr) => Some(attr),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(FlushError::Backend(format!("cannot check {path} on disk before writing it: {e}")));
             }
-            (Some(attr), None) => attr.kind.is_symlink(),
-            _ => false,
         };
-        // Combine sticky flag with live check since LocalBackend mtime-based generations can step backward.
-        let disk_moved = already_flagged
-            || target_moved
-            || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
+        // A file this buffer was read from and that is now gone has changed.
+        let vanished = disk_attr.is_none() && loaded_generation.is_some();
+        let disk_generation = disk_attr.as_ref().map(|a| a.generation);
+        // A new stamp alone is not a change (`touch`, a re-copy of the same
+        // bytes), and `getattr` stamps a link rather than its target, so both
+        // are judged by content.
+        let restamped = matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
+        let symlink = disk_attr.as_ref().is_some_and(|attr| attr.kind.is_symlink());
+        let content_moved = (restamped || symlink) && self.disk_differs(path, base_hash.as_deref()).await;
+        // The sticky flag keeps a change seen earlier even if the old stamp
+        // has since returned.
+        let disk_moved = already_flagged || vanished || content_moved;
 
         if disk_moved {
             let mut cache = self.cache.write();
@@ -3215,6 +3175,132 @@ mod tests {
                 .contains_key(&file_context_id("/tmp/held.txt")),
             "an unpinned invalidate must remove the entry"
         );
+    }
+
+    /// A cache over one host directory mounted at `/work`, with `f` holding
+    /// `first`.
+    async fn host_cache(first: &str) -> (tempfile::TempDir, FileDocumentCache) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), first).unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/work", crate::vfs::LocalBackend::new(root.path())).await;
+        let cache = FileDocumentCache::new(shared_block_store(PrincipalId::system()), vfs, tmp_db());
+        (root, cache)
+    }
+
+    /// Replace `f` with a file stamped before the one it replaces, as `cp -p`,
+    /// `mv` and `rsync -a` do.
+    fn replace_with_older_file(root: &Path, text: &str) {
+        let target = root.join("f");
+        let earlier = std::fs::metadata(&target).unwrap().modified().unwrap() - std::time::Duration::from_secs(3600);
+        std::fs::write(&target, text).unwrap();
+        std::fs::File::options().write(true).open(&target).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(earlier)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_by_an_older_one_is_read_again() {
+        let (root, cache) = host_cache("first\n").await;
+        assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "first\n");
+        replace_with_older_file(root.path(), "older\n");
+        assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "older\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_refuses_a_file_replaced_by_an_older_one() {
+        let (root, cache) = host_cache("first\n").await;
+        cache.try_read_content("/work/f").await.unwrap();
+        cache.create_or_replace("/work/f", "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/work/f").unwrap();
+        replace_with_older_file(root.path(), "older\n");
+        let result = cache.flush_one_guarded("/work/f", false).await;
+        assert!(matches!(result, Err(FlushError::DiskChanged { .. })), "{result:?}");
+        assert_eq!(std::fs::read_to_string(root.path().join("f")).unwrap(), "older\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_does_not_recreate_a_deleted_file() {
+        let (vfs, cache) = tmp_cache().await;
+        let path = "/tmp/gone.txt";
+        vfs.write_all(Path::new(path), b"first\n").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+        vfs.unlink(Path::new(path)).await.unwrap();
+
+        let result = cache.flush_one_guarded(path, false).await;
+        assert!(matches!(result, Err(FlushError::DiskChanged { .. })), "{result:?}");
+        assert!(!vfs.exists(Path::new(path)).await, "the deleted file came back");
+        cache.flush_one_guarded(path, true).await.unwrap();
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"edited\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_fails_when_the_file_cannot_be_checked() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/unchecked.txt";
+        vfs.write_all(Path::new(path), b"first\n").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+
+        backend.pause_next(Pause::GetattrFails);
+        let flush = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.flush_one_guarded(path, false).await }
+        });
+        backend.holding().await;
+        backend.release();
+        let result = flush.await.unwrap();
+        assert!(matches!(result, Err(FlushError::Backend(_))), "{result:?}");
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"first\n");
+    }
+
+    /// Eviction takes only clean entries: a dirty one holds the only route to
+    /// writing its unsaved text.
+    #[tokio::test]
+    async fn eviction_passes_over_a_buffer_with_unsaved_text() {
+        let (vfs, mut cache) = tmp_cache().await;
+        cache.max_cached = 1;
+        let path = "/tmp/unsaved.txt";
+        vfs.write_all(Path::new(path), b"v1").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "unsaved", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+
+        vfs.write_all(Path::new("/tmp/other.txt"), b"o").await.unwrap();
+        cache.try_read_content("/tmp/other.txt").await.unwrap();
+
+        cache.flush_one(path).await.unwrap();
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"unsaved");
+    }
+
+    /// Give `f` the same text under another stamp, `by` seconds from the old
+    /// one, as `touch`, `cp -p`, `rsync -a` and re-extraction do.
+    fn restamp(root: &Path, by: i64) {
+        let target = root.join("f");
+        let old = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let shift = std::time::Duration::from_secs(by.unsigned_abs());
+        let new = if by < 0 { old - shift } else { old + shift };
+        std::fs::File::options().write(true).open(&target).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(new)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_stamp_on_the_same_text_is_not_a_change() {
+        for by in [-3600, 3600] {
+            let (root, cache) = host_cache("first\n").await;
+            cache.try_read_content("/work/f").await.unwrap();
+            cache.create_or_replace("/work/f", "edited\n", PrincipalId::system()).await.unwrap();
+            cache.mark_dirty("/work/f").unwrap();
+            restamp(root.path(), by);
+            // A read of the unsaved buffer looks at the disk too.
+            assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "edited\n");
+            assert!(!cache.disk_changed_since_load("/work/f"), "restamped by {by}s: flagged as changed");
+            restamp(root.path(), by);
+            cache.flush_one_guarded("/work/f", false).await.unwrap_or_else(|e| panic!("restamped by {by}s: {e}"));
+            assert_eq!(std::fs::read_to_string(root.path().join("f")).unwrap(), "edited\n");
+        }
     }
 }
 

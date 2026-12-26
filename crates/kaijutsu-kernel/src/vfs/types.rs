@@ -256,6 +256,16 @@ pub struct SetAttr {
 }
 
 impl SetAttr {
+    /// Whether this asks for an owner or group other than the ones held. An
+    /// id of `u32::MAX` asks for no change, as `-1` does to `chown(2)`; a
+    /// `chown` over a mounted SFTP filesystem sends it for the side left alone.
+    pub fn changes_owner(&self, uid: Option<u32>, gid: Option<u32>) -> bool {
+        let changes = |asked: Option<u32>, held: Option<u32>| {
+            asked.is_some_and(|id| id != u32::MAX && held != Some(id))
+        };
+        changes(self.uid, uid) || changes(self.gid, gid)
+    }
+
     /// Create a new empty SetAttr.
     pub fn new() -> Self {
         Self::default()
