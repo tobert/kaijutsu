@@ -340,6 +340,33 @@ fn a_database_with_millisecond_periods_converts_once_and_keeps_them() {
     assert_eq!(db.get_track("bass").unwrap().unwrap().period_ms, 462, "rounded, for readers in milliseconds");
 }
 
+#[test]
+fn a_period_written_in_milliseconds_by_an_older_kernel_wins_on_the_next_open() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let db = KernelDb::open(&path).unwrap();
+    let exact = Duration::from_nanos(461_538_462);
+    db.upsert_track_with_period(&make_track("bass", 0), exact).unwrap();
+    db.upsert_track_with_period(&make_track("keys", 0), exact).unwrap();
+    // Under half a millisecond, which `period_ms` holds as 1.
+    let tiny = Duration::from_micros(100);
+    db.upsert_track_with_period(&make_track("tick", 0), tiny).unwrap();
+    drop(db);
+    // An older kernel knows only `period_ms`.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE tracks SET period_ms = 500 WHERE track_id = 'bass'", [])
+        .unwrap();
+
+    let db = KernelDb::open(&path).unwrap();
+    assert_eq!(db.track_period("bass").unwrap(), Some(Duration::from_millis(500)));
+    assert_eq!(db.track_period("keys").unwrap(), Some(exact), "an untouched row keeps its period");
+    assert_eq!(db.track_period("tick").unwrap(), Some(tiny));
+}
+
+
 // ── Attachments CRUD ──────────────────────────────────────────────
 
 #[test]
