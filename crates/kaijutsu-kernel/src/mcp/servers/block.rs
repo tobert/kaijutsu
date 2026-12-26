@@ -1,5 +1,6 @@
 //! MCP block and content-creation tools over the kernel block store, VFS, and CAS.
 
+use crate::file_tools::{WorkspaceGuard, path::resolve_str};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -244,6 +245,8 @@ pub struct BlockToolsServer {
     documents: SharedBlockStore,
     cas: Arc<FileStore>,
     vfs: Arc<MountTable>,
+    /// Workspace scope for the tools that read a path.
+    guard: Option<WorkspaceGuard>,
     notif_tx: broadcast::Sender<ServerNotification>,
 }
 
@@ -252,7 +255,9 @@ impl BlockToolsServer {
 
     pub fn new(documents: SharedBlockStore, cas: Arc<FileStore>, vfs: Arc<MountTable>) -> Self {
         let (notif_tx, _) = broadcast::channel(16);
+        let guard = documents.db().cloned().map(WorkspaceGuard::new);
         Self {
+            guard,
             instance_id: InstanceId::new(Self::INSTANCE),
             documents,
             cas,
@@ -409,7 +414,7 @@ impl McpServerLike for BlockToolsServer {
             tool_def::<AbcBlockParams>(&self.instance_id, "abc_block", "Append an ABC music notation block. Validates parse; renders as sheet music inline.")?,
             tool_def::<DiffBlockParams>(&self.instance_id, "diff_block", "Append a unified-diff block to the current context. Validates the diff parses strictly; renders as a diff view inline.")?,
             tool_def::<ImgBlockParams>(&self.instance_id, "img_block", "Append an image block referencing content already in the CAS by hash. Refuses a hash that is missing from the CAS or whose recorded type is not a raster image.")?,
-            tool_def::<ImgBlockFromPathParams>(&self.instance_id, "img_block_from_path", "Read an image from the mounted filesystem, store it in the CAS, and append an image block.")?,
+            tool_def::<ImgBlockFromPathParams>(&self.instance_id, "img_block_from_path", "Read an image from the mounted filesystem, store it in the CAS, and append an image block. A relative path resolves against the working directory.")?,
         ])
     }
 
@@ -970,19 +975,29 @@ impl McpServerLike for BlockToolsServer {
             "img_block_from_path" => {
                 let p: ImgBlockFromPathParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
 
-                let data = match self.vfs.read_all(std::path::Path::new(&p.path)).await {
+                let Some(cwd) = tool_ctx.cwd.as_deref() else {
+                    return Ok(from_exec_result(super::file::refuse_missing_cwd(&params.tool)));
+                };
+                let path = resolve_str(cwd, &p.path).map_err(|e| McpError::Protocol(e.to_string()))?;
+                if let Some(ref guard) = self.guard
+                    && let Err(denied) = guard.check_read(&tool_ctx, &path)
+                {
+                    return Ok(from_exec_result(denied));
+                }
+
+                let data = match self.vfs.read_all(std::path::Path::new(&path)).await {
                     Ok(d) => d,
                     Err(e) => {
                         return Ok(from_exec_result(ExecResult::failure(
                             1,
-                            format!("read error {}: {}", p.path, e),
+                            format!("read error {}: {}", path, e),
                         )));
                     }
                 };
 
-                let mime = crate::kj::cas::mime_from_extension(&p.path);
+                let mime = crate::kj::cas::mime_from_extension(&path);
                 if let Err(e) = crate::kj::cas::validate_image_bytes(mime, &data) {
-                    return Ok(from_exec_result(ExecResult::failure(1, format!("{}: {}", p.path, e))));
+                    return Ok(from_exec_result(ExecResult::failure(1, format!("{}: {}", path, e))));
                 }
                 let hash = self.cas.store(&data, mime).map_err(|e| McpError::Protocol(format!("CAS error: {e}")))?;
                 let hash_str = hash.to_string();
@@ -1139,7 +1154,7 @@ mod tests {
         };
         let store = shared_block_store_with_db(db.clone(), ws_id, creator);
 
-        let mut ctx = CallContext::test();
+        let mut ctx = CallContext::test().with_cwd("/");
         ctx.inv.principal_id = creator;
         {
             let g = db.lock();
@@ -1414,6 +1429,59 @@ mod tests {
             kaijutsu_cas::ContentHash::from_data(MOUNTED_PNG).to_string(),
             "the asset must hold the mounted bytes' CAS hash"
         );
+    }
+
+    /// The image import reads a path, so the workspace guard covers it and a
+    /// relative path resolves against the working directory.
+    #[tokio::test]
+    async fn img_block_from_path_resolves_cwd_and_honors_the_workspace() {
+        let (broker, ctx, db, store) = setup().await;
+        let context = ctx.inv.context_id.unwrap();
+        let in_images = ctx.clone().with_cwd("/images");
+
+        let relative = call(&broker, &in_images, "img_block_from_path", serde_json::json!({ "path": "pixel.png" })).await;
+        assert!(!relative.is_error, "{}", text_of(&relative));
+        let before = store.block_snapshots(context).unwrap().len();
+
+        {
+            let g = db.lock();
+            let workspace_id = g.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+            g.insert_context(&crate::kernel_db::ContextRow {
+                context_id: context,
+                label: None,
+                system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0,
+                created_by: PrincipalId::system(),
+                forked_from: None,
+                fork_kind: None,
+                archived_at: None,
+                workspace_id: Some(workspace_id),
+                preset_id: None,
+                concluded_at: None,
+                last_activity_at: None,
+                promoted_at: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: None,
+                supervisor_ctx: None,
+                persona: None,
+                board_id: None,
+            })
+            .unwrap();
+            g.insert_workspace_path(&crate::kernel_db::WorkspacePathRow {
+                workspace_id,
+                path: "/elsewhere".into(),
+                read_only: false,
+                created_at: 0,
+            })
+            .unwrap();
+        }
+        let outside = call(&broker, &in_images, "img_block_from_path", serde_json::json!({ "path": "/images/pixel.png" })).await;
+        assert!(outside.is_error, "{}", text_of(&outside));
+        assert!(text_of(&outside).contains("outside workspace scope"), "{}", text_of(&outside));
+        assert_eq!(store.block_snapshots(context).unwrap().len(), before, "a refused import appends no block");
     }
 
     #[tokio::test]
