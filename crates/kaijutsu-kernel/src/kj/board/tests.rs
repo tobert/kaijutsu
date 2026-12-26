@@ -2364,7 +2364,12 @@ async fn board_writes_and_state_changes_exclude_each_other() {
     let write_in_flight = d.board_fence().read();
     std::thread::scope(|scope| {
         let lock = scope.spawn(|| run(vec![s("board"), s("lock"), s(&hex)], &finished));
-        pause();
+        // A writer waiting on the fence turns new readers away.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.board_fence().try_read().is_some() {
+            assert!(std::time::Instant::now() < deadline, "lock never waited on the fence");
+            std::thread::yield_now();
+        }
         assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "lock ran while a write was in flight");
         drop(write_in_flight);
         assert!(lock.join().unwrap().is_ok());

@@ -2553,6 +2553,8 @@ mod tests {
             principal_id: PrincipalId::new(),
             continuation_epoch: None,
         });
+        // On a paused clock the waiter has handled the event before time moves.
+        tokio::time::pause();
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
             d.kernel().context_status_rescan_count(),
@@ -2561,6 +2563,7 @@ mod tests {
         );
         let early = tokio::time::timeout(Duration::from_millis(150), &mut waiter).await;
         assert!(early.is_err(), "unrelated turn event must not wake a scoped wait");
+        tokio::time::resume();
 
         // A scoped event combined with a real transition ("idle" -> "running") wakes it.
         let lease = d.kernel().turns().begin(worker);

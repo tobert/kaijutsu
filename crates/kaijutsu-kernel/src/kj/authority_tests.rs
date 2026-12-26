@@ -1990,9 +1990,12 @@ async fn wait_for(rig: &Rig, ctx: ContextId, what: &str, want: impl Fn(Received)
     }
 }
 
-/// Time for a wrongly delivered event to land after the coalescing window.
-async fn settle() {
-    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+/// Run delivery out past the coalescing window and wait for every accepted
+/// notification, so a wrongly delivered one has landed when this returns.
+async fn settle(rig: &Rig) {
+    tokio::time::pause();
+    rig.d.kernel().broker().settle_notifications().await;
+    tokio::time::resume();
 }
 
 /// A context holding its own scoped `Feed`, subscribed and seeded.
@@ -2069,7 +2072,7 @@ async fn a_scoped_revocation_stops_notifications_and_resource_updates_for_that_c
         h.feed.updated();
     }
     wait_for(&rig, theirs.ctx, "the sibling's re-read warning", |r| r.reread_failures == 1).await;
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, mine.ctx), frozen, "nothing reached the revoked context");
     assert_eq!(received(&rig, theirs.ctx).logs, 2, "the sibling kept its notifications");
 }
@@ -2102,7 +2105,7 @@ async fn a_facade_revocation_stops_an_existing_subscription_body() {
     let frozen = received(&rig, ctx);
     feed.log("after");
     feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), frozen, "an already-active stream stops with the permission");
 }
 
@@ -2143,7 +2146,7 @@ async fn a_revocation_during_the_upstream_subscribe_refuses_it_body() {
     assert!(result.is_err(), "a revocation during the subscribe refuses it, got {result:?}");
     assert_eq!(received(&rig, ctx).seeds, 0, "and no seed block was written");
     feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), Received::default(), "no row was kept");
 }
 
@@ -2184,7 +2187,7 @@ async fn a_revocation_during_the_seed_read_refuses_the_subscribe_body() {
     assert_eq!(received(&rig, ctx).seeds, 0, "the seed was not written after the revocation");
     let before = received(&rig, ctx);
     feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), before, "no row was kept, so no update follows");
 }
 
@@ -2204,7 +2207,7 @@ async fn a_persons_allow_resumes_delivery_body() {
     assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(mine.ctx)).await.is_ok());
     mine.feed.log("while revoked");
     mine.feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, mine.ctx).logs + received(&rig, mine.ctx).updates, 0, "cut while revoked");
 
     let r = rig.run(&["binding", "allow", "context-servers", &mine.ctx.to_hex()], &root).await;
@@ -2281,7 +2284,7 @@ async fn builtin_resources_refuses_an_instance_the_binding_does_not_allow_body()
     }
     assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
     feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), Received::default(), "and no subscription");
 
     // A sibling allowed the instance still can.
@@ -2323,7 +2326,7 @@ async fn a_revoked_scoped_server_cannot_be_read_or_subscribed_body() {
     }
     assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
     feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), Received::default(), "no subscription row");
 }
 
@@ -2495,7 +2498,7 @@ async fn a_revocation_during_a_flush_read_delivers_nothing_body() {
         tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the flush read started");
         assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(held.ctx)).await.is_ok());
         gate.release.notify_one();
-        settle().await;
+        settle(&rig).await;
         assert_eq!(rig.blocks(held.ctx), before, "fails={fails}: no block was written");
     }
 }
@@ -2519,7 +2522,7 @@ async fn a_revoked_context_can_unsubscribe_body() {
     assert!(r.is_ok(), "{}", r.message());
     let before = received(&rig, held.ctx);
     held.feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, held.ctx), before, "the row is gone, so nothing resumes");
 }
 
@@ -2573,7 +2576,7 @@ async fn a_revocation_while_the_subscribe_waits_for_its_row_refuses_it_body() {
     assert!(msg.contains("context-servers") && msg.contains("authority"), "names the revocation and the file: {msg}");
     feed.updated();
     let before = received(&rig, ctx);
-    settle().await;
+    settle(&rig).await;
     assert_eq!(received(&rig, ctx), before, "no row was kept");
 }
 
@@ -2622,7 +2625,7 @@ async fn an_unreadable_binding_refuses_resource_access_and_delivery_body() {
     assert!(broker.list_resources(&held.id, &call).await.is_err(), "list refuses");
     assert!(subscribe(&rig, held.ctx, &held.id).await.is_err(), "subscribe refuses");
     held.feed.updated();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(rig.blocks(held.ctx), before, "and nothing reached the existing subscriber");
 }
 
@@ -2675,7 +2678,7 @@ async fn a_revocation_during_an_on_notification_hook_delivers_nothing_body() {
     tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the hook is running");
     assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(held.ctx)).await.is_ok());
     gate.release.notify_one();
-    settle().await;
+    settle(&rig).await;
     assert_eq!(rig.blocks(held.ctx), before, "the update the hook admitted was not written");
 }
 

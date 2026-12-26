@@ -1967,7 +1967,8 @@ mod tests {
         settle_drift_answer(&kernel, &ask.request_id, true).unwrap();
         assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0);
         assert!(kernel.blocks().settle_held_drift(h.console, &block, true).is_err(), "a settled drift is not settled again");
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        // A whole delivery pass later, the worker has had its chance to settle again.
+        crate::runtime::approval_resume::await_delivery_pass(&kernel).await;
         assert_eq!(kernel.blocks().version(h.console).unwrap(), version, "a second settlement published a change");
         assert_eq!(kernel.blocks().block_snapshots(h.console).unwrap().len(), count, "a block was duplicated");
         assert!(!kernel.blocks().is_held_private_block(h.console, &block));

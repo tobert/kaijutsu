@@ -2358,7 +2358,7 @@ mod tests {
         assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn duplicate_cancel_keeps_one_active_poller() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
@@ -2409,6 +2409,11 @@ mod tests {
         assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
         // Duplicate explicit cancel while the poller is active.
         assert!(d.audio_keep_cancel(job.id, &caller).await.is_ok());
+        // Each poller asks once per interval, and on a paused clock every one
+        // that was due has asked before the test runs again.
+        tokio::time::sleep(CANCEL_POLL_INTERVAL + std::time::Duration::from_millis(50)).await;
+        let asked = actions.lock().iter().filter(|action| *action == "keep_status").count();
+        assert_eq!(asked, 1, "duplicate cancel must not spawn a second poller");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let phase = job.state.lock().phase;
@@ -2418,14 +2423,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(job.state.lock().phase, "cancelled");
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        while job.cancel_poller.lock().active {
+            assert!(std::time::Instant::now() < deadline, "the poller never stopped");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         daemon.abort();
         let _ = daemon.await;
         let seen = actions.lock().clone();
         assert_eq!(seen.iter().filter(|action| *action == "keep_cancel").count(), 2);
-        assert_eq!(seen.iter().filter(|action| *action == "keep_status").count(), 2, "duplicate cancel must not spawn a second poller");
+        assert_eq!(seen.iter().filter(|action| *action == "keep_status").count(), 2, "two polls finish the cancel");
         assert!(!seen.iter().any(|action| action == "keep_release" || action == "keep_retry"));
-        assert!(!job.cancel_poller.lock().active);
     }
 
     #[tokio::test]
