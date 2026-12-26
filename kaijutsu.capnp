@@ -1464,20 +1464,6 @@ struct StagedDriftInfo {
   createdAt @6 :UInt64;
 }
 
-# A staged drift that exceeded its retry budget or whose target dropped
-# out of the drift router. Mirrors `kaijutsu_kernel::drift::StagedDrift`.
-struct DeadLetter {
-  id @0 :UInt64;
-  sourceCtx @1 :Data;
-  targetCtx @2 :Data;
-  content @3 :Text;
-  sourceModel @4 :Text;       # empty when not known
-  hasSourceModel @5 :Bool;
-  driftKind @6 :Text;
-  createdAt @7 :UInt64;
-  retryCount @8 :UInt32;
-}
-
 # ============================================================================
 # Music and time
 # ============================================================================
@@ -1610,11 +1596,6 @@ struct MountSpec {
   path @0 :Text;           # e.g. "/mnt/kaijutsu"
   source @1 :Text;         # e.g. "~/src/kaijutsu" or "kernel://other"
   writable @2 :Bool;
-}
-
-struct MountInfo {
-  path @0 :Text;
-  readOnly @1 :Bool;
 }
 
 enum FileType {
@@ -1837,16 +1818,6 @@ struct OutputData {
   richJson @3 :Text;   # kj / builtin structured payload (JSON-encoded); empty = none. See OutputData::rich_json.
 }
 
-# Result from shell command execution (matches kaish ExecResult)
-struct ShellExecResult {
-  code @0 :Int64;           # Exit code (0 = success)
-  ok @1 :Bool;              # Convenience: code == 0
-  stdout @2 :Data;          # Raw bytes (may be binary — images, serialized blobs, etc.)
-  stderr @3 :Text;          # Always text (diagnostics, warnings)
-  data @4 :ShellValue;      # Parsed result value (structured)
-  outputData @5 :OutputData; # Structured output for tables/trees
-}
-
 # Shell variable value (mirrors kaish ast::Value)
 struct ShellValue {
   union {
@@ -1957,20 +1928,6 @@ interface AudioNodeCommands {
 # MCP (Model Context Protocol) Types
 # ============================================================================
 
-struct McpServerInfo {
-  name @0 :Text;              # Server name
-  protocolVersion @1 :Text;   # MCP protocol version
-  serverName @2 :Text;        # Server's reported name
-  serverVersion @3 :Text;     # Server's reported version
-  tools @4 :List(McpToolInfo);
-}
-
-struct McpToolInfo {
-  name @0 :Text;              # Tool name (e.g., "git_status")
-  description @1 :Text;       # Tool description
-  inputSchema @2 :Text;       # JSON Schema for parameters
-}
-
 struct McpResource {
   uri @0 :Text;               # Resource URI (e.g., "file:///path/to/file")
   name @1 :Text;              # Resource name
@@ -2000,56 +1957,6 @@ interface ResourceEvents {
   onResourceUpdated @0 (server :Text, uri :Text, contents :McpResourceContents, hasContents :Bool);
   # Called when a server's resource list changes (resources added or removed)
   onResourceListChanged @1 (server :Text, resources :List(McpResource), hasResources :Bool);
-}
-
-# MCP Root — workspace directory advertised to servers
-struct McpRoot {
-  uri @0 :Text;              # file:// URI for the root
-  name @1 :Text;             # Optional display name
-  hasName @2 :Bool;
-}
-
-# MCP Prompt — reusable prompt template from a server
-struct McpPrompt {
-  name @0 :Text;             # Prompt identifier
-  title @1 :Text;            # Optional display title
-  hasTitle @2 :Bool;
-  description @3 :Text;      # Optional description
-  hasDescription @4 :Bool;
-  arguments @5 :List(McpPromptArgument);
-}
-
-struct McpPromptArgument {
-  name @0 :Text;             # Argument name
-  title @1 :Text;            # Optional title
-  hasTitle @2 :Bool;
-  description @3 :Text;      # Optional description
-  hasDescription @4 :Bool;
-  required @5 :Bool;         # Whether the argument is required
-}
-
-struct McpPromptMessage {
-  role @0 :Text;             # "user" or "assistant"
-  content @1 :Text;          # Message content
-}
-
-# MCP Progress — updates during long-running operations
-struct McpProgress {
-  server @0 :Text;           # Server name
-  token @1 :Text;            # Progress token
-  progress @2 :Float64;      # Current progress value
-  total @3 :Float64;         # Total value if known
-  hasTotal @4 :Bool;
-  message @5 :Text;          # Human-readable message
-  hasMessage @6 :Bool;
-}
-
-interface ProgressEvents {
-  # Next free ordinal: 1. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  onProgress @0 (progress :McpProgress);
 }
 
 # MCP Elicitation — server requests user input
@@ -2096,30 +2003,6 @@ interface LedgerEvents {
 
   retired0 @0 ();
   onAsks @1 (generation :Int64, asks :List(AskSummary)) -> ();
-}
-
-# MCP Completion — argument value suggestions
-struct McpCompletionResult {
-  values @0 :List(Text);     # Suggested completions
-  total @1 :UInt32;          # Total available if known
-  hasTotal @2 :Bool;
-}
-
-# MCP Logging — log messages from servers
-struct McpLogMessage {
-  server @0 :Text;           # Server name
-  level @1 :Text;            # Log level (error, warn, info, debug)
-  logger @2 :Text;           # Logger name
-  hasLogger @3 :Bool;
-  data @4 :Text;             # JSON log data
-}
-
-interface LoggingEvents {
-  # Next free ordinal: 1. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  onLog @0 (log :McpLogMessage);
 }
 
 # ============================================================================
@@ -2318,12 +2201,11 @@ interface Kernel {
   # Creates ToolCall (ToolKind::Shell) and ToolResult (ToolKind::Shell) blocks, streams output via BlockEvents
   shellExecute @7 (code :Text, contextId :Data, trace :TraceContext, userInitiated :Bool) -> (outcome :ShellExecuteOutcome);
 
-  # Shell state (kaish working directory and last result)
-  getCwd @8 () -> (path :Text);
+  retired8 @8 ();
 
-  setCwd @9 (path :Text) -> (success :Bool, error :Text);
+  retired9 @9 ();
 
-  getLastResult @10 () -> (result :ShellExecResult);
+  retired10 @10 ();
 
   # Shell variable introspection (kaish scope)
   getShellVar @11 (name :Text) -> (value :ShellValue, found :Bool);
@@ -2332,9 +2214,8 @@ interface Kernel {
 
   listShellVars @13 () -> (vars :List(ShellVar));
 
-  # Addressed forms of the durable context cwd operations. Unlike getCwd /
-  # setCwd these never consult or mutate the connection's ambient joined
-  # context, so one client can safely manage several sessions.
+  # The durable context cwd, by context id. Neither call reads or changes the
+  # connection's joined context.
   getContextCwd @97 (contextId :Data, trace :TraceContext) -> (path :Text, found :Bool);
 
   setContextCwd @98 (contextId :Data, path :Text, trace :TraceContext) -> (success :Bool, error :Text);
@@ -2345,11 +2226,11 @@ interface Kernel {
 
   vfs @14 () -> (vfs :Vfs);
 
-  listMounts @15 () -> (mounts :List(MountInfo));
+  retired15 @15 ();
 
-  mount @16 (path :Text, source :Text, writable :Bool);
+  retired16 @16 ();
 
-  unmount @17 (path :Text) -> (success :Bool);
+  retired17 @17 ();
 
   # ── VFS activity digest stream (Lane K, FSN slice-1, docs/scenes/vfs.md) ──
   # Push channel: server ticks a per-connection timer and streams
@@ -2406,19 +2287,13 @@ interface Kernel {
   # Rename a context's label
   renameContext @29 (contextId :Data, label :Text);
 
-  # Set lifecycle state for a context (e.g., Staging → Live).
-  setContextState @30 (contextId :Data, state :Text, trace :TraceContext) -> (success :Bool, error :Text);
+  retired30 @30 ();
 
   # Concluding a context is `kj context conclude`, run through `executeKj`:
   # the verb checks placement authority.
   retired31 @31 ();
 
-  # Drop this session's binding to a context. Used by the constellation
-  # archive flow so the drift router can mark the context Archived
-  # without an active session re-resurrecting it on the next op.
-  # Idempotent: returns true if the session held a binding to that
-  # context, false otherwise.
-  contextLeave @32 (contextId :Data, trace :TraceContext) -> (left :Bool);
+  retired32 @32 ();
 
   # List all presets for this kernel
   listPresets @33 (trace :TraceContext) -> (presets :List(PresetInfo));
@@ -2554,8 +2429,7 @@ interface Kernel {
 
   # The past is read-only, but forking is ubiquitous.
 
-  # Cherry-pick a block into another context (carries lineage)
-  cherryPickBlock @47 (sourceBlockId :BlockId, targetContextId :Data, trace :TraceContext) -> (newBlockId :BlockId);
+  retired47 @47 ();
 
   # Get context version history for timeline scrubber
   getContextHistory @48 (contextId :Data, limit :UInt32, trace :TraceContext) -> (snapshots :List(VersionSnapshot));
@@ -2696,16 +2570,9 @@ interface Kernel {
   # Cancel a staged drift by ID
   driftCancel @53 (stagedId :UInt64) -> (success :Bool);
 
-  # Inspect the drift router's dead-letter queue. Non-consuming — pairs with
-  # replayDeadLetter. Drifts land here when MAX_DRIFT_RETRIES is exceeded or
-  # the target context unregisters before delivery.
-  listDeadLetters @54 (trace :TraceContext) -> (items :List(DeadLetter));
+  retired54 @54 ();
 
-  # Replay a dead-letter item by id: extract from DLQ, reset retry count,
-  # push back to the staging queue for another flush attempt. Returns
-  # `replayed = false` when the id isn't present (already drained or
-  # never queued).
-  replayDeadLetter @55 (id :UInt64, trace :TraceContext) -> (replayed :Bool);
+  retired55 @55 ();
 
   # ==========================================================================
   # Configuration
@@ -2723,7 +2590,7 @@ interface Kernel {
   # MCP (Model Context Protocol) management
   # ==========================================================================
 
-  listMcpServers @57 () -> (servers :List(McpServerInfo));
+  retired57 @57 ();
 
   retired58 @58 ();
 
@@ -2732,30 +2599,24 @@ interface Kernel {
 
   subscribeMcpResources @60 (callback :ResourceEvents, instance :Text);
 
-  # MCP Roots (client advertises workspaces to servers)
-  setMcpRoots @61 (roots :List(McpRoot));
+  retired61 @61 ();
 
-  # MCP Prompts (poll-based with optional caching)
-  listMcpPrompts @62 (server :Text) -> (prompts :List(McpPrompt));
+  retired62 @62 ();
 
-  getMcpPrompt @63 (server :Text, name :Text, arguments :Text) -> (messages :List(McpPromptMessage));
+  retired63 @63 ();
 
-  # MCP Progress (push-based streaming)
-  subscribeMcpProgress @64 (callback :ProgressEvents);
+  retired64 @64 ();
 
   # MCP Elicitation (server-initiated requests for user input)
   subscribeMcpElicitations @65 (callback :ElicitationEvents, instance :Text);
 
-  # MCP Completion (request/response)
-  completeMcp @66 (server :Text, refType :Text, refName :Text, argName :Text, value :Text) -> (result :McpCompletionResult);
+  retired66 @66 ();
 
-  # MCP Logging
-  setMcpLogLevel @67 (server :Text, level :Text);
+  retired67 @67 ();
 
-  subscribeMcpLogs @68 (callback :LoggingEvents);
+  retired68 @68 ();
 
-  # MCP Cancellation
-  cancelMcpRequest @69 (server :Text, requestId :Text);
+  retired69 @69 ();
 
   # ==========================================================================
   # Peer roster

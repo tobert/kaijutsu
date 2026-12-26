@@ -14,7 +14,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -2006,117 +2005,6 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    fn list_mounts(
-        self: Rc<Self>,
-        _params: kernel::ListMountsParams,
-        mut results: kernel::ListMountsResults,
-    ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "list_mounts");
-        Promise::from_future(
-            async move {
-                let mounts = kernel_arc.list_mounts().await;
-                let mut builder = results.get().init_mounts(mounts.len() as u32);
-                for (i, mount) in mounts.iter().enumerate() {
-                    let mut m = builder.reborrow().get(i as u32);
-                    m.set_path(mount.path.to_string_lossy());
-                    m.set_read_only(mount.read_only);
-                }
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn mount(
-        self: Rc<Self>,
-        params: kernel::MountParams,
-        _results: kernel::MountResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(capnp::Error::failed(format!("{}", e))),
-        };
-        let path = match params.get_path().and_then(|p| get_path_str(p)) {
-            Ok(s) => s,
-            Err(e) => return Promise::err(e),
-        };
-        let source = match params.get_source().and_then(|p| get_path_str(p)) {
-            Ok(s) => s,
-            Err(e) => return Promise::err(e),
-        };
-        let writable = params.get_writable();
-
-        let kernel = self.kernel.clone();
-        let kernel_arc = kernel.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "mount");
-        Promise::from_future(
-            async move {
-                // Expand source path (e.g., ~ to home dir)
-                let expanded = shellexpand::tilde(&source);
-                let source_path = std::path::PathBuf::from(expanded.as_ref());
-
-                if !source_path.exists() {
-                    return Err(capnp::Error::failed(format!(
-                        "source path does not exist: {}",
-                        source_path.display()
-                    )));
-                }
-
-                let backend = if writable {
-                    LocalBackend::new(source_path)
-                } else {
-                    LocalBackend::read_only(source_path)
-                };
-                let rc_host = kernel_arc
-                    .vfs()
-                    .real_path(std::path::Path::new(paths::RC_ROOT))
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| capnp::Error::failed("rc tree is not mounted".to_string()))?;
-                let backend = AuthorityGuard::new(backend, rc_host);
-
-                if !kernel_arc.mount(&path, backend).await {
-                    return Err(capnp::Error::failed(
-                        "mount table is frozen — mounts cannot be changed at runtime".to_string(),
-                    ));
-                }
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn unmount(
-        self: Rc<Self>,
-        params: kernel::UnmountParams,
-        mut results: kernel::UnmountResults,
-    ) -> Promise<(), capnp::Error> {
-        let path = match params
-            .get()
-            .and_then(|p| p.get_path())
-            .and_then(|p| get_path_str(p))
-        {
-            Ok(s) => s,
-            Err(e) => return Promise::err(e),
-        };
-
-        let kernel_arc = self.kernel.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "unmount");
-        Promise::from_future(
-            async move {
-                let success = kernel_arc.unmount(&path).await;
-                results.get().set_success(success);
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
     // Tool execution
 
     fn get_tool_schemas(
@@ -3239,15 +3127,6 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    fn list_mcp_servers(
-        self: Rc<Self>,
-        _params: kernel::ListMcpServersParams,
-        mut results: kernel::ListMcpServersResults,
-    ) -> Promise<(), capnp::Error> {
-        results.get().init_servers(0);
-        Promise::ok(())
-    }
-
     // --- Shell execution (kaish REPL) ---
 
     fn shell_execute(
@@ -3328,66 +3207,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // --- Shell state (cwd, last result) ---
-
-    fn get_cwd(
-        self: Rc<Self>,
-        _params: kernel::GetCwdParams,
-        mut results: kernel::GetCwdResults,
-    ) -> Promise<(), capnp::Error> {
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "get_cwd");
-        Promise::from_future(
-            async move {
-                // cwd is durable context state (L1), shared across the context's
-                // lifetime; default to the VFS landing dir when unset.
-                let context_id = connection.borrow().require_context()?;
-                let cwd = context_cwd(&kernel.kernel, context_id).map_err(capnp::Error::failed)?
-                    .unwrap_or_else(|| std::path::PathBuf::from("/docs"));
-
-                results.get().set_path(cwd.to_string_lossy());
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn set_cwd(
-        self: Rc<Self>,
-        params: kernel::SetCwdParams,
-        mut results: kernel::SetCwdResults,
-    ) -> Promise<(), capnp::Error> {
-        let path = match params.get().and_then(|p| p.get_path()) {
-            Ok(p) => match p.to_str() {
-                Ok(s) => s.to_owned(),
-                Err(e) => {
-                    return Promise::err(capnp::Error::failed(format!("invalid path: {}", e)));
-                }
-            },
-            Err(e) => return Promise::err(capnp::Error::failed(format!("missing path: {}", e))),
-        };
-
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "set_cwd");
-        Promise::from_future(
-            async move {
-                // cwd is durable, context-scoped state: write it straight to L1
-                // (`context_shell.cwd`). Every materialized shell for this
-                // context — model, interactive, headless — seeds from here.
-                let context_id = connection.borrow().require_context()?;
-
-                let outcome = set_context_cwd(&kernel, &connection, context_id, &path).await?;
-                results.get().set_success(outcome.is_ok());
-                results.get().set_error(outcome.err().unwrap_or_default());
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
+    // --- Context cwd ---
 
     fn get_context_cwd(
         self: Rc<Self>,
@@ -3861,24 +3681,6 @@ impl kernel::Server for KernelImpl {
             }
             Ok(())
         }.instrument(trace_span))
-    }
-
-    fn get_last_result(
-        self: Rc<Self>,
-        _params: kernel::GetLastResultParams,
-        mut results: kernel::GetLastResultResults,
-    ) -> Promise<(), capnp::Error> {
-        let _span = tracing::info_span!("rpc", method = "get_last_result").entered();
-
-        // Invocations have independent scope. This legacy method returns an
-        // empty result; durable exit codes belong to command output blocks and
-        // operation receipts, settled by runtime::command.
-        let mut result_builder = results.get().init_result();
-        result_builder.set_code(0);
-        result_builder.set_ok(true);
-        result_builder.set_stdout(&[]);
-        result_builder.set_stderr("");
-        Promise::ok(())
     }
 
     // --- MCP Resource Operations (legacy) ---
@@ -4473,115 +4275,6 @@ impl kernel::Server for KernelImpl {
     }
 
     // --- Timeline Navigation ---
-
-    fn cherry_pick_block(
-        self: Rc<Self>,
-        params: kernel::CherryPickBlockParams,
-        mut results: kernel::CherryPickBlockResults,
-    ) -> Promise<(), capnp::Error> {
-        let params_reader = pry!(params.get());
-        let source_block_id_reader = pry!(params_reader.get_source_block_id());
-        let source_block_id = pry!(parse_block_id_from_reader(&source_block_id_reader));
-        // Schema: cherryPickBlock(sourceBlockId, targetContextId :Data)
-        let target_ctx_bytes = pry!(params_reader.get_target_context_id());
-        let target_ctx_id =
-            pry!(
-                ContextId::try_from_slice(target_ctx_bytes).ok_or_else(|| capnp::Error::failed(
-                    "invalid target context ID (expected 16 bytes)".into()
-                ))
-            );
-
-        log::info!(
-            "Cherry-pick request: block={} to context={}",
-            source_block_id.to_key(),
-            target_ctx_id
-        );
-
-        let documents = self.kernel.documents.clone();
-        let kernel_arc = self.kernel.kernel.clone();
-        let user_principal_id = self.connection.borrow().principal;
-
-        // A private context is never a cherry-pick source, for its owner too:
-        // this copies content out under the caller's authorship.
-        if kernel_arc
-            .may_read_context(source_block_id.context_id, &kaijutsu_kernel::runtime::console_assist::ReadAs::Other)
-            .is_err()
-        {
-            return Promise::err(capnp::Error::failed("Source document not found".into()));
-        }
-
-        // Get the source document and extract block snapshot (DashMap access is sync)
-        let doc_entry = match documents.get(source_block_id.context_id) {
-            Some(entry) => entry,
-            None => return Promise::err(capnp::Error::failed("Source document not found".into())),
-        };
-        let block_snapshot = match doc_entry.doc.get_block_snapshot(&source_block_id) {
-            Some(snapshot) => snapshot,
-            None => return Promise::err(capnp::Error::failed("Block not found".into())),
-        };
-        drop(doc_entry);
-
-        // A held console drift is never a cherry-pick source, for its owner
-        // too: this copies the body out under the caller's authorship.
-        if kaijutsu_kernel::runtime::console_assist::is_held_candidate(&block_snapshot)
-            && !kernel_arc.may_read_held(
-                source_block_id.context_id, &block_snapshot, &kaijutsu_kernel::runtime::console_assist::ReadAs::Other,
-            )
-        {
-            return Promise::err(capnp::Error::failed("Block not found".into()));
-        }
-
-        let span = extract_rpc_trace(params_reader.get_trace(), "cherry_pick_block");
-        Promise::from_future(
-            async move {
-                // Look up target context in drift router for trace linkage
-                let drift = kernel_arc.drift().read();
-                let target_handle = drift.get(target_ctx_id).ok_or_else(|| {
-                    capnp::Error::failed(format!("target context {} not found", target_ctx_id))
-                })?;
-                let trace_id = target_handle.trace_id;
-                drop(drift);
-                let _ctx_span =
-                    kaijutsu_telemetry::context_root_span(&trace_id, "cherry_pick_block").entered();
-
-                // Target document must exist
-                if !documents.contains(target_ctx_id) {
-                    return Err(capnp::Error::failed(format!(
-                        "target context {} not found — join target context first",
-                        target_ctx_id
-                    )));
-                }
-
-                // Insert the block into target document (authored by calling user)
-                let after_id = documents.last_block_id(target_ctx_id);
-                let new_block_id = documents
-                    .insert_block_as(
-                        target_ctx_id,
-                        None,
-                        after_id.as_ref(),
-                        block_snapshot.role,
-                        block_snapshot.kind,
-                        block_snapshot.content,
-                        Status::Done,
-                        block_snapshot.content_type,
-                        Some(user_principal_id),
-                    )
-                    .map_err(|e| capnp::Error::failed(format!("Failed to insert block: {}", e)))?;
-
-                // Build result
-                let mut new_block_builder = results.get().init_new_block_id();
-                set_block_id_builder(&mut new_block_builder, &new_block_id);
-
-                log::info!(
-                    "Cherry-pick complete: {} -> {}",
-                    source_block_id.to_key(),
-                    new_block_id.to_key()
-                );
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
 
     fn get_context_history(
         self: Rc<Self>,
@@ -5709,79 +5402,6 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    fn set_context_state(
-        self: Rc<Self>,
-        params: kernel::SetContextStateParams,
-        mut results: kernel::SetContextStateResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "set_context_state").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-        let state_str = pry!(pry!(p.get_state()).to_str());
-        let new_state = match kaijutsu_types::ContextState::from_str(state_str) {
-            Ok(s) => s,
-            Err(_) => {
-                results.get().set_success(false);
-                results
-                    .get()
-                    .set_error(format!("unknown state '{state_str}'"));
-                return Promise::ok(());
-            }
-        };
-
-        // Validate transition: only Staging → Live allowed in v1
-        let drift_router = self.kernel.kernel.drift().clone();
-        {
-            let drift = drift_router.read();
-            if let Some(current) = drift.context_state(context_id) {
-                use kaijutsu_types::ContextState::*;
-                match (current, new_state) {
-                    (Staging, Live) => {} // allowed
-                    (same, target) if same == target => {
-                        results.get().set_success(true);
-                        return Promise::ok(());
-                    }
-                    (from, to) => {
-                        results.get().set_success(false);
-                        results
-                            .get()
-                            .set_error(format!("transition {from} → {to} not allowed"));
-                        return Promise::ok(());
-                    }
-                }
-            } else {
-                results.get().set_success(false);
-                results.get().set_error("context not found in drift router");
-                return Promise::ok(());
-            }
-        }
-
-        // The DB commits first; the router follows it.
-        {
-            let db = self.kernel.kernel_db.lock();
-            if let Err(e) = db.update_context_state(context_id, new_state) {
-                results.get().set_success(false);
-                results.get().set_error(e.to_string());
-                return Promise::ok(());
-            }
-        }
-        if let Err(e) = drift_router.write().set_state(context_id, new_state) {
-            log::error!("set_context_state: drift set_state failed: {e}");
-        }
-
-        log::info!(
-            "set_context_state: context={} state={}",
-            context_id.short(),
-            new_state
-        );
-        results.get().set_success(true);
-        Promise::ok(())
-    }
-
     fn rename_context(
         self: Rc<Self>,
         params: kernel::RenameContextParams,
@@ -6270,87 +5890,6 @@ impl kernel::Server for KernelImpl {
             }
             Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
         }
-    }
-
-    fn list_dead_letters(
-        self: Rc<Self>,
-        params: kernel::ListDeadLettersParams,
-        mut results: kernel::ListDeadLettersResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "list_dead_letters").entered();
-        let kernel = self.kernel.kernel.clone();
-        Promise::from_future(async move {
-            let drift = kernel.drift().read();
-            let items = drift.dead_letters().to_vec();
-            drop(drift);
-            let count = items.len() as u32;
-            let mut out = results.get().init_items(count);
-            for (i, dl) in items.iter().enumerate() {
-                let mut row = out.reborrow().get(i as u32);
-                row.set_id(dl.id);
-                row.set_source_ctx(&origin_ctx_bytes(&dl.origin));
-                row.set_target_ctx(dl.target_ctx.as_bytes());
-                row.set_content(&dl.content);
-                if let Some(ref m) = dl.source_model {
-                    row.set_source_model(m);
-                    row.set_has_source_model(true);
-                } else {
-                    row.set_source_model("");
-                    row.set_has_source_model(false);
-                }
-                row.set_drift_kind(dl.drift_kind.as_str());
-                row.set_created_at(dl.created_at);
-                row.set_retry_count(dl.retry_count);
-            }
-            Ok(())
-        })
-    }
-
-    fn replay_dead_letter(
-        self: Rc<Self>,
-        params: kernel::ReplayDeadLetterParams,
-        mut results: kernel::ReplayDeadLetterResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "replay_dead_letter").entered();
-        let id = p.get_id();
-        let kernel = self.kernel.kernel.clone();
-        Promise::from_future(async move {
-            let mut drift = kernel.drift().write();
-            let replayed = drift.replay_dead_letter(id).is_some();
-            results.get().set_replayed(replayed);
-            Ok(())
-        })
-    }
-
-    fn context_leave(
-        self: Rc<Self>,
-        params: kernel::ContextLeaveParams,
-        mut results: kernel::ContextLeaveResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "context_leave").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-
-        let connection = self.connection.clone();
-        let session_id = connection.borrow().session_id;
-        // Drop the binding only if it still points at `context_id`.
-        let mut left = false;
-        let map = connection.borrow().session_contexts.clone();
-        map.remove_if(&session_id, |_, ctx| {
-            let matches = *ctx == context_id;
-            if matches {
-                left = true;
-            }
-            matches
-        });
-        results.get().set_left(left);
-        Promise::ok(())
     }
 
     fn move_block(
