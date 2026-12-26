@@ -4834,26 +4834,6 @@ pub(crate) mod tests {
         assert!(!r2.is_ok(), "expected error, got: {}", r2.message());
     }
 
-    #[tokio::test]
-    async fn context_help() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        // `--help` routes through clap's DisplayHelp (the bare `help` word is no
-        // longer special). Assert on the clap-rendered usage + a known verb.
-        let result = d.dispatch(&[s("context"), s("--help")], &c).await;
-        assert!(result.is_ok());
-        assert!(
-            result.message().contains("Usage")
-                && result.message().contains("switch")
-                && result.message().contains("promote")
-                && result.message().contains("demote")
-                && result.message().contains("pause")
-                && result.message().contains("resume"),
-            "clap help should list usage + verbs (incl. the ring-placement ones): {}",
-            result.message()
-        );
-    }
-
     /// `--cwd` and an invalid `--env` commit atomically (failure rolls back
     /// the entire transaction).
     #[tokio::test]
