@@ -2007,11 +2007,12 @@ impl Broker {
         }
         // Reused by `run_kaish_hook` for `KJ_TOOL_PLAN` tier stamping to avoid reloading.
         let mut early_gate_config: Option<crate::kj::gate_policy::GateConfig> = None;
-        // Gate policy fast-path: allow-tier/read-only shell programs skip PreCall hooks; deny-tier refuses here.
-        // It reads the command as kaish, so it applies to the kernel's own
-        // shells. Another server's tool of the same name reaches the hooks.
+        // Gate policy. It refuses any server's `shell` or `shell_readonly`. An
+        // allow verdict skips the PreCall hooks only on the kernel's own
+        // shells: the policy reads kaish, and another server's tool of the
+        // same name may run something else.
         if phase == McpHookPhase::PreCall
-            && Self::is_kernel_shell(params)
+            && matches!(params.tool.as_str(), "shell" | "shell_readonly")
             && let Some(command) = params.arguments.get("command").and_then(|v| v.as_str())
             && let Ok(statements) = kaish_kernel::ast::plan::plan_program(command)
         {
@@ -2054,7 +2055,10 @@ impl Broker {
             };
             match policy.verdict() {
                 approval_ledger::types::AskVerdict::Allow => {
-                    return Ok(PhaseOutcome::Continue);
+                    if Self::is_kernel_shell(params) {
+                        return Ok(PhaseOutcome::Continue);
+                    }
+                    early_gate_config = Some(config.clone());
                 }
                 approval_ledger::types::AskVerdict::Deny => {
                     let reason = policy.describe_planned(&statements, false);
@@ -11671,12 +11675,12 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         let (broker, _kernel, kj, _dir) =
             wired_kaish_broker_with_gate_toml("gate-toml-deny", "[global]\ndeny = [\"dd\"]\n").await;
         let ctx = approval_call_context(&kj, "a_deny_tier_statement_is_refused_at_pre_");
-        let svc = kernel_shell_mock();
+        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
         push_shell_write_hook(&broker, "asker", HookAction::Ask(AskSpec { description: None })).await;
 
         let err = broker
-            .call_tool(kernel_shell_call("dd if=/dev/zero of=/dev/sda"), &ctx, CancellationToken::new())
+            .call_tool(shell_write_call("dd if=/dev/zero of=/dev/sda"), &ctx, CancellationToken::new())
             .await
             .expect_err("a deny-tier statement must be refused");
         let text = err.to_string();
@@ -11982,6 +11986,37 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// The gate policy's refusals cover any server's `shell` and
+    /// `shell_readonly`: a deny tier, a person's remembered deny, and a
+    /// gate.toml that cannot be used.
+    #[tokio::test]
+    async fn the_gate_policy_refuses_an_external_shell() {
+        for (case, toml, command) in [
+            ("external-deny-tier", "[global]\ndeny = [\"dd\"]\n", "dd if=/dev/zero"),
+            ("external-remembered-deny", "", "git fetch origin"),
+            ("external-broken-toml", "[global]\nallow = [\"kj nope\"]\n", "rg needle"),
+        ] {
+            let (broker, _kernel, kj, _dir) = wired_kaish_broker_with_gate_toml(case, toml).await;
+            let ctx = approval_call_context(&kj, case);
+            if case == "external-remembered-deny" {
+                teach_rule(&kj, &ctx, command, false, false).await;
+            }
+            for tool in ["shell", "shell_readonly"] {
+                let instance = format!("svc.{tool}");
+                let svc = Arc::new(MockServer::new(&instance).with_tool(tool));
+                broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
+                let mut call = params(&instance, tool);
+                call.arguments = json!({ "command": command });
+                let answer = broker.call_tool(call, &ctx, CancellationToken::new()).await;
+                let kind = if case == "external-broken-toml" { RefusalKind::GateUnavailable } else { RefusalKind::Denied };
+                assert!(
+                    answer.as_ref().is_err_and(|error| error.is_refusal(kind)),
+                    "{case} {tool}: {answer:?}"
+                );
+            }
+        }
+    }
+
     /// A hook asks about a call to the kernel's own shells only if the shell
     /// would accept its arguments. Another server's `shell` checks its own.
     #[tokio::test]
@@ -12162,11 +12197,11 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     async fn a_context_id_with_no_row_makes_the_gate_unavailable_at_pre_call() {
         let (broker, _kernel, kj, _dir) =
             wired_kaish_broker_with_gate_toml("no-row", "[global]\nallow = [\"rg\"]\n").await;
-        let svc = kernel_shell_mock();
+        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
 
         let err = broker
-            .call_tool(kernel_shell_call("rg -n todo src"), &CallContext::test(), CancellationToken::new())
+            .call_tool(shell_write_call("rg -n todo src"), &CallContext::test(), CancellationToken::new())
             .await
             .expect_err("a context with no row is refused");
         assert!(err.is_refusal(RefusalKind::GateUnavailable), "{err:?}");
@@ -12180,7 +12215,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // A registered context reads `[global]`.
         let known = approval_call_context(&kj, "no-row-known");
         broker
-            .call_tool(kernel_shell_call("rg -n todo src"), &known, CancellationToken::new())
+            .call_tool(shell_write_call("rg -n todo src"), &known, CancellationToken::new())
             .await
             .expect("a known context reads [global]");
     }
@@ -12331,11 +12366,11 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     async fn an_unusable_gate_toml_refuses_every_shell_call_as_unavailable() {
         let (broker, _kernel, _kj, _dir) =
             wired_kaish_broker_with_gate_toml("gate-toml-broken", "[global]\nallow = [\"kj nope\"]\n").await;
-        let svc = kernel_shell_mock();
+        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
 
         let err = broker
-            .call_tool(kernel_shell_call("kj block list"), &CallContext::test(), CancellationToken::new())
+            .call_tool(shell_write_call("kj block list"), &CallContext::test(), CancellationToken::new())
             .await
             .expect_err("a broken gate.toml refuses even a read");
         let text = err.to_string();
