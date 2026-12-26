@@ -1469,3 +1469,45 @@ agents) without changing `kaijutsu.capnp` or spawning agent processes inside
   `sidecar_e2e` drives a real child `kaijutsu-acp` across two kernels, checking
   drift+drive prompt delivery, two-hop `Origin::Hook` ledger allow/deny and
   rule audit rows, and two-hop cancel with ask abandonment.
+
+## Ergonomics, Context Diagnostics, Cold-Cache Telemetry, and Steward (`Capability::Catalog`) (December 26)
+
+Landed a cross-family-reviewed ergonomics and authority wave across kernel, TUI,
+RC, and skills (zero `kaijutsu.capnp` or SQLite schema/column changes):
+
+- **Character templates, rotate slimming, board sprint reads/pings, and `kj wait`
+  clamping (`c80313a77..70c31a500`).** Added `kj character create --from
+  <template> <name>`; `--drop media`, implicit `--migrate`, `--dry-run`/
+  `--estimate`, cached media summary stubs, and skipping redundant
+  `S16-handoff.kai` recap on `KJ_ROTATE_MODE=migrate`; `kj board read
+  --since`/`--seqs` and dual-action-gated `post|reply --ping`; and local
+  foreground `kj wait` clamping anchored on the actual shell watchdog execution
+  deadline (returning exit 0 + `Timeout reached.` instead of being killed).
+- **TUI Context Diagnostics (`Ctrl+A t`, `4febe201f..1a67a0e9e`).** Suppressed
+  routine `BlockKind::Trace` blocks from default chat transcripts while keeping
+  `BlockKind::Error` and typed workbench `ContentType::Diff` traces visible;
+  added `Ctrl+A t` unfolded trace & live context-health view with queued
+  navigation settled against live `LineAnchor`s, `unicode-segmentation`
+  grapheme wrapping, unified tiny-viewport layout, and parked-REPL paste guard.
+- **Ephemeral cold-cache tooltips (`a9daa5f65..95747d486`).** Added atomic
+  `kj block create --ephemeral` (visible to people, skipped by LLM hydration),
+  normalized chat-only `cold_cache` telemetry in `kj context info --json`
+  (ignoring one-shot `distill`/`rotation`/`summarizer` turns and leaving
+  un-gauged counts null rather than double-counting raw turn aggregates), and
+  opt-in `assets/defaults/rc/lib/attach/S20-cold-cache.kai`.
+- **Steward config agent & `Capability::Catalog` (`06369d6b3..257465c74`).**
+  Added narrow, self-covering `Capability::Catalog` exposing only `price`,
+  `backend`, `character`, `rc`, `config`, and `gate` with handler-level
+  read-only enforcement except `kj price` and typed inert `backend model set`
+  metadata on existing non-guardian/non-council-judge rows under the DB write
+  lock. Added `[input] human_only = true` in `rc.toml` blocking model-originated
+  `drift` (push/staged/flush/actor/notify/merge), `ping` (including `board
+  --ping`), and `drive`. Shipped `assets/defaults/rc/steward/` (zero `catalog`
+  grant in rc — host-only `authority.toml` required), `guardians/steward.md`,
+  `[rc.steward.guardian]`, and `steward-tuning` skill.
+- **Collaborator skill discovery & supervision/overnight playbooks (`d5e38ccd2`
+  and follow-up).** Surfaced `kj skill list` / `kj skill read` in
+  `rc/{gemini,claude}/create/S05-env.md` and updated `supervise`, `handoff`,
+  `review-by-counterexample`, and `wait-or-yield` with proactive worker
+  `--migrate` rotation, worktree-private Cargo target handoff, reviewer-idle
+  worktree discipline, and the tiered zero-polling / overnight wakeup ladder.

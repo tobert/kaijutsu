@@ -65,4 +65,13 @@ A process list is a snapshot, not a reservation. Give a second host a different 
 - **Several reports:** Use `reconcile-reports` to find gaps and contradictions. If the changes share a limit or a command table, check the combination too. Two separate passes don't prove the combined help fits.
 - **No change:** Use `wait-or-yield` to choose how to stop. A progress question deserves an answer, not a new assignment. Tell the person about a decision, changed risk, or verified outcome; leave a quiet wait quiet.
 
+## Keep going across long or overnight stretches
+
+Avoid both over-polling (burning input tokens on unchanged state) and silent stalls past the 30-minute continuation window. Use the cheapest wakeup tier that fits:
+
+1. **Event-driven yield (0 tokens while idle — default):** Dispatch all independent workers/reviewers, then end the turn cleanly. Let actor `done`, pending asks, `wake_on_completion: true`, and `kj drive .supervisor --if-idle` wake you.
+2. **Delta-filtered in-turn wait (only inside cache TTL):** Use `kj context status --supervisor . --delta --wait --timeout 180 --min-change attention` (emits only changed rows; ignores routine fill/op noise) or `kj wait --from '<char>' --since '<cursor>' --adaptive`. Never loop raw `sleep` or repeated full-status polls.
+3. **Zero-LLM `tick` guard on a slow watch track (>30m or overnight):** Attach to an autostart watch track (`kj transport autostart on --track '<track>'`, 5–10m cadence) running a kaish `tick` script that checks `kj context status --supervisor '<ctx>' --delta --min-change attention --json`, `kj ledger list --answerable`, and worker `fill >= 90%`, calling `kj drive '<ctx>' --if-idle` only when a predicate triggers (0 LLM tokens when quiet).
+4. **Pre-sleep slimming and safety fence:** Before parking for a long quiet stretch above ~50% fill, rotate with `kj context rotate --migrate --drop images,tool_results,thinking` so later wakes hydrate a slim context. Every overnight stretch must declare an explicit stop condition, a max-wake ceiling, and an authority fence (park verified `GO` commits on local `main` plus a board summary and handoff note; never push, deploy, or edit live config unattended unless pre-authorized).
+
 Before rotation use `handoff`. For an executable challenge to a fix use `review-by-counterexample`. Use `kj skill list` to find installed guides and `kj skill read '<name>'` to open one. During development, a checkout copy is only a draft, not evidence of installation or permission.
