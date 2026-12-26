@@ -17,16 +17,16 @@ struct House {
     judge_seat: ContextId,
     lane: ContextId,
     other: ContextId,
-    amy: PrincipalId,
+    ann: PrincipalId,
     banto: PrincipalId,
     coder: PrincipalId,
     sibling: PrincipalId,
 }
 
-/// amy's console → banto's seat → a lane (coder) and another lane
-/// (sibling); judge's seat under amy's console too.
+/// ann's console → banto's seat → a lane (coder) and another lane
+/// (sibling); judge's seat under ann's console too.
 fn house(d: &KjDispatcher) -> House {
-    let amy = test_reviewer_principal();
+    let ann = test_reviewer_principal();
     let [banto, coder, sibling, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
     for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -34,15 +34,15 @@ fn house(d: &KjDispatcher) -> House {
         }).unwrap();
     }
     let root = register_root_context(d);
-    let seat = register_context(d, Some("banto-seat"), Some(root), amy);
-    let judge_seat = register_context(d, Some("judge-seat"), Some(root), amy);
-    let lane = register_context(d, Some("lane"), Some(seat), amy);
-    let other = register_context(d, Some("other-lane"), Some(seat), amy);
+    let seat = register_context(d, Some("banto-seat"), Some(root), ann);
+    let judge_seat = register_context(d, Some("judge-seat"), Some(root), ann);
+    let lane = register_context(d, Some("lane"), Some(seat), ann);
+    let other = register_context(d, Some("other-lane"), Some(seat), ann);
     let db = d.kernel_db().lock();
     for (ctx, who) in [(seat, banto), (judge_seat, judge), (lane, coder), (other, sibling)] {
         db.update_performer(ctx, Some(who)).unwrap();
     }
-    House { root, seat, judge_seat, lane, other, amy, banto, coder, sibling }
+    House { root, seat, judge_seat, lane, other, ann, banto, coder, sibling }
 }
 
 fn caller(actor: PrincipalId, context: ContextId) -> KjCaller {
@@ -65,7 +65,7 @@ async fn context_info_names_the_supervisor_its_holder_the_root_and_the_reviewer(
     let text = shown.message();
     assert!(text.contains("Performer: coder"), "{text}");
     assert!(text.contains(&format!("Supervisor: banto-seat ({}), played by banto", h.seat.short())), "{text}");
-    assert!(text.contains("Lineage root: amy"), "{text}");
+    assert!(text.contains("Lineage root: ann"), "{text}");
     assert!(text.contains("Reviewer: banto (supervisor)"), "{text}");
     assert_eq!(text.matches("Supervisor:").count(), 1, "one supervisor line: {text}");
     let data = data(&shown);
@@ -74,19 +74,19 @@ async fn context_info_names_the_supervisor_its_holder_the_root_and_the_reviewer(
     assert_eq!(data["supervisor"]["character"], "banto");
     assert_eq!(data["supervisor"]["character_id"], h.banto.to_hex());
     assert_eq!(data["performer_name"], "coder");
-    assert_eq!(data["lineage_root"]["name"], "amy");
+    assert_eq!(data["lineage_root"]["name"], "ann");
     assert_eq!(data["reviewer_name"], "banto");
     assert_eq!(data["review_source"], "supervisor");
     assert!(data["migration_note"].is_null());
 
-    let top = d.dispatch(&[s("context"), s("info"), h.root.to_hex()], &caller(h.amy, h.root)).await;
+    let top = d.dispatch(&[s("context"), s("info"), h.root.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!top.message().contains("Supervisor:"), "a root console has no supervisor: {}", top.message());
-    assert!(top.message().contains("Reviewer: amy (self_confirmation)"), "{}", top.message());
+    assert!(top.message().contains("Reviewer: ann (self_confirmation)"), "{}", top.message());
     assert!(self::data(&top)["supervisor"].is_null());
 }
 
 /// The holder of the lane's supervisor (banto) may move it under a context
-/// banto holds, but not under one it does not; the lineage root (amy)
+/// banto holds, but not under one it does not; the lineage root (ann)
 /// may move it anywhere in its lineage. The move reroutes the asks.
 #[tokio::test]
 async fn context_move_moves_a_actor_under_the_rule_and_reroutes_its_asks() {
@@ -96,9 +96,9 @@ async fn context_move_moves_a_actor_under_the_rule_and_reroutes_its_asks() {
     let refused = d.dispatch(&[s("context"), s("set"), lane.clone(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.banto, h.seat)).await;
     assert!(!refused.is_ok());
     assert!(refused.message().contains(&format!(
-        "only the holder of judge-seat ({}) (judge) or its lineage root (amy) may place a context under it", h.judge_seat.short()
+        "only the holder of judge-seat ({}) (judge) or its lineage root (ann) may place a context under it", h.judge_seat.short()
     )), "{}", refused.message());
-    let moved = d.dispatch(&[s("context"), s("set"), lane.clone(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
+    let moved = d.dispatch(&[s("context"), s("set"), lane.clone(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
     assert_eq!(d.kernel().resolve_context_review(h.lane).await.unwrap().reviewer.name, "judge");
@@ -117,22 +117,22 @@ async fn context_move_moves_a_actor_under_the_rule_and_reroutes_its_asks() {
 async fn context_move_refuses_a_root_console_and_a_judge_shadow() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let refused = d.dispatch(&[s("context"), s("set"), h.root.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let refused = d.dispatch(&[s("context"), s("set"), h.root.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!refused.is_ok(), "a root console has no senpai");
     assert!(refused.message().contains("root console"), "{}", refused.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.root).unwrap(), None);
 
     let judge = d.kernel_db().lock().get_character_by_name("judge").unwrap().unwrap().principal_id;
-    let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.amy);
+    let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.ann);
     d.kernel_db().lock().update_performer(shadow, Some(judge)).unwrap();
     d.kernel_db().lock().mark_judge_shadow(shadow).unwrap();
     assert_eq!(d.kernel_db().lock().supervisor_of(shadow).unwrap(), Some(h.lane));
-    let refused = d.dispatch(&[s("context"), s("set"), shadow.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let refused = d.dispatch(&[s("context"), s("set"), shadow.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!refused.is_ok(), "a judge shadow stays under the context it shadows");
     assert!(refused.message().contains("judge shadow"), "{}", refused.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(shadow).unwrap(), Some(h.lane));
 
-    let moved = d.dispatch(&[s("context"), s("set"), h.other.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
+    let moved = d.dispatch(&[s("context"), s("set"), h.other.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(moved.is_ok(), "a context no judge performs moves: {}", moved.message());
 }
 
@@ -170,7 +170,7 @@ async fn context_move_moves_an_ordinary_fork_when_gate_toml_does_not_load() {
     let d = test_dispatcher().await;
     let h = house(&d);
     write_gate_toml(&d, "[council\nthis is not toml").await;
-    let moved = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
+    let moved = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
 }
@@ -187,9 +187,9 @@ async fn context_move_moves_a_actor_whose_character_has_a_council_model() {
     let judge = give_judge_a_council_model(&d);
     for gate in ["[global]\n", "[council\nthis is not toml"] {
         write_gate_toml(&d, gate).await;
-        let actor = register_context(&d, None, Some(h.lane), h.amy);
+        let actor = register_context(&d, None, Some(h.lane), h.ann);
         d.kernel_db().lock().update_performer(actor, Some(judge)).unwrap();
-        let moved = d.dispatch(&[s("context"), s("set"), actor.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+        let moved = d.dispatch(&[s("context"), s("set"), actor.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
         assert!(moved.is_ok(), "{gate:?}: {}", moved.message());
         assert_eq!(d.kernel_db().lock().supervisor_of(actor).unwrap(), Some(h.seat));
     }
@@ -207,12 +207,12 @@ async fn archiving_a_context_archives_its_judge_shadow_in_the_row_and_the_router
     let d = test_dispatcher().await;
     let h = house(&d);
     let judge = give_judge_a_council_model(&d);
-    let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.amy);
+    let shadow = register_context(&d, Some("judge-lane"), Some(h.lane), h.ann);
     d.kernel_db().lock().update_performer(shadow, Some(judge)).unwrap();
     d.kernel_db().lock().mark_judge_shadow(shadow).unwrap();
-    let actor = register_context(&d, Some("judge-kohai"), Some(h.lane), h.amy);
+    let actor = register_context(&d, Some("judge-kohai"), Some(h.lane), h.ann);
     d.kernel_db().lock().update_performer(actor, Some(judge)).unwrap();
-    let confirmed = KjCaller { confirmed: true, ..caller(h.amy, h.root) };
+    let confirmed = KjCaller { confirmed: true, ..caller(h.ann, h.root) };
     let archived = d.dispatch(&[s("context"), s("archive"), h.lane.to_hex()], &confirmed).await;
     assert!(archived.is_ok(), "{}", archived.message());
     assert!(archived.message().contains("judge shadow judge-lane"), "{}", archived.message());
@@ -234,20 +234,20 @@ async fn context_move_refuses_the_rule_a_cycle_a_holderless_supervisor_and_pendi
         let result = d.dispatch(&set(h.lane, h.root), &caller(refused, h.lane)).await;
         assert!(!result.is_ok());
         assert!(result.message().contains(&format!(
-            "only lane ({})'s supervisor (banto) or its lineage root (amy) may move it to another supervisor", h.lane.short()
+            "only lane ({})'s supervisor (banto) or its lineage root (ann) may move it to another supervisor", h.lane.short()
         )), "{}", result.message());
     }
-    let cycle = d.dispatch(&set(h.seat, h.lane), &caller(h.amy, h.root)).await;
+    let cycle = d.dispatch(&set(h.seat, h.lane), &caller(h.ann, h.root)).await;
     assert!(!cycle.is_ok() && cycle.message().contains("cycle"), "{}", cycle.message());
 
     // A context with no performer and no supervisor has nobody to answer for the actor.
-    let empty = register_context(&d, Some("nobody-holds"), Some(h.root), h.amy);
+    let empty = register_context(&d, Some("nobody-holds"), Some(h.root), h.ann);
     d.kernel_db().lock().conn_for_ledger().execute_batch(&format!(
         "DROP TRIGGER contexts_performer_fixed; DROP TRIGGER contexts_senpai_required;
          UPDATE contexts SET performer = NULL, senpai_ctx = NULL WHERE context_id = x'{}';",
         empty.to_hex()
     )).unwrap();
-    let holderless = d.dispatch(&set(h.lane, empty), &caller(h.amy, h.root)).await;
+    let holderless = d.dispatch(&set(h.lane, empty), &caller(h.ann, h.root)).await;
     assert!(
         !holderless.is_ok() && holderless.message().contains("nobody-holds"),
         "{}", holderless.message()
@@ -257,7 +257,7 @@ async fn context_move_refuses_the_rule_a_cycle_a_holderless_supervisor_and_pendi
     let spec = crate::kj::gate::GateSpec { publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook, instance: "test".into(), tool: "test".into(), hook_id: None, description: "pending".into(), authorized_label: "pending".into(), statements: vec![crate::kj::gate::GatedStatement { rendered: "pending".into(), statement_kind: "test".into(), vars: vec![], source_index: None }], exec_source: None, exec_stdin: None, planned: vec![] };
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     assert!(outcome.ask.is_some());
-    let pending = d.dispatch(&set(h.lane, h.judge_seat), &caller(h.amy, h.root)).await;
+    let pending = d.dispatch(&set(h.lane, h.judge_seat), &caller(h.ann, h.root)).await;
     assert!(!pending.is_ok() && pending.message().contains("pending asks"), "{}", pending.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat), "every refusal changed nothing");
 }
@@ -272,11 +272,11 @@ async fn context_info_prints_the_migration_note_until_the_supervisor_is_set_agai
         "INSERT INTO senpai_migration_report (context_id, senpai_ctx, note, old_reviewer, recorded_at) VALUES (?1, ?2, 'mapped by hand; set its senpai again', NULL, 1)",
         rusqlite::params![h.lane.as_bytes().as_slice(), h.seat.as_bytes().as_slice()],
     ).unwrap();
-    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.amy, h.root)).await;
+    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.ann, h.root)).await;
     assert!(shown.message().contains("Migration note: mapped by hand"), "{}", shown.message());
-    let set = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let set = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(set.is_ok(), "{}", set.message());
-    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.amy, h.root)).await;
+    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!shown.message().contains("Migration note:"), "{}", shown.message());
     assert!(self::data(&shown)["migration_note"].is_null());
 }
@@ -301,7 +301,7 @@ async fn context_info_prints_the_context_character_migration_notes() {
             ).unwrap();
         }
     }
-    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.amy, h.root)).await;
+    let shown = d.dispatch(&[s("context"), s("info"), h.lane.to_hex()], &caller(h.ann, h.root)).await;
     assert!(shown.is_ok(), "{}", shown.message());
     let text = shown.message();
     assert!(text.contains("Character migration note (no_slot): has no slot for its type"), "{text}");
@@ -314,7 +314,7 @@ async fn context_info_prints_the_context_character_migration_notes() {
     ]));
     assert!(self::data(&shown)["migration_note"].is_null(), "the senpai note is its own key");
 
-    let other = d.dispatch(&[s("context"), s("info"), h.root.to_hex()], &caller(h.amy, h.root)).await;
+    let other = d.dispatch(&[s("context"), s("info"), h.root.to_hex()], &caller(h.ann, h.root)).await;
     assert_eq!(self::data(&other)["character_migration_notes"], serde_json::json!([]));
 }
 
@@ -322,7 +322,7 @@ async fn context_info_prints_the_context_character_migration_notes() {
 async fn list_supervisor_lists_the_live_contexts_that_answer_to_a_context() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let gone = register_context(&d, Some("gone-lane"), Some(h.seat), h.amy);
+    let gone = register_context(&d, Some("gone-lane"), Some(h.seat), h.ann);
     d.kernel_db().lock().archive_context(gone).unwrap();
     let listed = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s(".")], &caller(h.banto, h.seat)).await;
     assert!(listed.is_ok(), "{}", listed.message());
@@ -377,7 +377,7 @@ async fn context_create_supervisor_needs_the_caller_to_hold_it_or_be_its_root() 
     assert!(refused.message().contains("only the holder of judge-seat"), "{}", refused.message());
     assert!(d.kernel_db().lock().find_context_by_label("x").unwrap().is_none(), "a refusal creates nothing");
 
-    let made = d.dispatch(&create("by-root", &["--supervisor", "judge-seat", "--parent", "lane"]), &caller(h.amy, h.root)).await;
+    let made = d.dispatch(&create("by-root", &["--supervisor", "judge-seat", "--parent", "lane"]), &caller(h.ann, h.root)).await;
     assert!(made.is_ok(), "{}", made.message());
     let row = d.kernel_db().lock().find_context_by_label("by-root").unwrap().unwrap();
     assert_eq!(row.forked_from, Some(h.lane), "--parent records provenance");
@@ -417,7 +417,7 @@ async fn drift_push_supervisor_drifts_the_text_to_the_supervisor_and_needs_no_id
     assert_eq!(landed[0].source_context, Some(h.lane), "the report is from the kohai");
     assert!(drifts(h.root).is_empty() && drifts(h.lane).is_empty(), "only the senpai's log gets it");
 
-    let top = d.dispatch(&[s("drift"), s("push"), s(".supervisor"), s("hello?")], &caller(h.amy, h.root)).await;
+    let top = d.dispatch(&[s("drift"), s("push"), s(".supervisor"), s("hello?")], &caller(h.ann, h.root)).await;
     assert!(!top.is_ok());
     assert!(top.message().contains("has no supervisor"), "{}", top.message());
 
@@ -459,7 +459,7 @@ async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
     for ctx in [h.root, h.seat, h.judge_seat, h.lane] {
         d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
     }
-    let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.amy);
+    let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.ann);
     d.block_store().create_document(fork, crate::DocumentKind::Conversation, None).unwrap();
     d.kernel_db().lock().copy_context_character(h.lane, fork).unwrap().expect("the lane has a context character");
     let drifts = |ctx: ContextId| -> usize {
@@ -479,7 +479,7 @@ async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
     assert_eq!((drifts(h.lane), drifts(h.seat)), (1, 0), "a fork reports to the context it forked from");
 
     // `set` moves the fork alone.
-    let moved = d.dispatch(&[s("context"), s("set"), s("lane-fork"), s("--supervisor"), s("judge-seat")], &caller(h.amy, h.root)).await;
+    let moved = d.dispatch(&[s("context"), s("set"), s("lane-fork"), s("--supervisor"), s("judge-seat")], &caller(h.ann, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     let db = d.kernel_db().lock();
     assert_eq!(db.supervisor_of(fork).unwrap(), Some(h.judge_seat));
@@ -500,7 +500,7 @@ async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
         d.block_store().block_snapshots(ctx).unwrap().into_iter()
             .filter(|b| b.kind == kaijutsu_types::BlockKind::Drift).count()
     };
-    let confirmed = KjCaller { confirmed: true, ..caller(h.amy, h.root) };
+    let confirmed = KjCaller { confirmed: true, ..caller(h.ann, h.root) };
     let archived = d.dispatch(&[s("context"), s("archive"), s("banto-seat")], &confirmed).await;
     assert!(archived.is_ok(), "{}", archived.message());
     {
@@ -515,18 +515,18 @@ async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
     assert!(!report.is_ok() && report.message().contains("is archived"), "{}", report.message());
     assert!(report.message().contains("kj context promote") && report.message().contains("kj context set '<ctx>' --supervisor"), "{}", report.message());
     assert_eq!(drifts(h.seat), 0, "a refused report lands nothing");
-    let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!onto.is_ok() && onto.message().contains("is archived"), "{}", onto.message());
     // The contexts stranded under the archived supervisor are found by it.
     let stranded = d.dispatch(&[s("context"), s("list"), s("--supervisor"), h.seat.to_hex()], &caller(h.coder, h.lane)).await;
     assert_eq!(data(&stranded), serde_json::json!(["lane", "other-lane"]), "{}", stranded.message());
 
-    let promoted = d.dispatch(&[s("context"), s("promote"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let promoted = d.dispatch(&[s("context"), s("promote"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(promoted.is_ok(), "{}", promoted.message());
     let report = d.dispatch(&[s("drift"), s("push"), s(".supervisor"), s("back again")], &caller(h.coder, h.lane)).await;
     assert!(report.is_ok(), "{}", report.message());
     assert_eq!(drifts(h.seat), 1);
-    let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--supervisor"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
+    let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--supervisor"), h.seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(onto.is_ok(), "{}", onto.message());
 }
 
@@ -536,13 +536,13 @@ async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
 async fn context_move_refuses_while_a_fork_of_the_context_has_a_pending_ask() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.amy);
+    let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.ann);
     d.kernel_db().lock().copy_context_character(h.lane, fork).unwrap().expect("the lane has a context character");
     let gate_caller = { let base = caller(h.coder, fork); KjCaller { inv: crate::invocation::Invocation { reviewer_id: Some(h.banto), ..base.inv.clone() }, ..base } };
     let spec = crate::kj::gate::GateSpec { publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook, instance: "test".into(), tool: "test".into(), hook_id: None, description: "pending".into(), authorized_label: "pending".into(), statements: vec![crate::kj::gate::GatedStatement { rendered: "pending".into(), statement_kind: "test".into(), vars: vec![], source_index: None }], exec_source: None, exec_stdin: None, planned: vec![] };
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     assert!(outcome.ask.is_some());
-    let pending = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
+    let pending = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!pending.is_ok() && pending.message().contains("pending asks of lane"), "{}", pending.message());
 }
 
@@ -552,8 +552,8 @@ async fn context_move_refuses_while_a_fork_of_the_context_has_a_pending_ask() {
 async fn the_supervisor_ref_chain_follows_supervisor_and_parent_steps_in_any_order() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    // lane: forked from banto-seat, but now answers to judge-seat (forked from amy).
-    let moved = d.dispatch(&[s("context"), s("set"), s("lane"), s("--supervisor"), s("judge-seat")], &caller(h.amy, h.root)).await;
+    // lane: forked from banto-seat, but now answers to judge-seat (forked from ann).
+    let moved = d.dispatch(&[s("context"), s("set"), s("lane"), s("--supervisor"), s("judge-seat")], &caller(h.ann, h.root)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     let resolve = |from: ContextId, reference: &str| {
         let db = d.kernel_db().lock();
@@ -567,11 +567,11 @@ async fn the_supervisor_ref_chain_follows_supervisor_and_parent_steps_in_any_ord
     assert_eq!(resolve(h.other, ".parent.parent").unwrap(), h.root);
 
     let error = resolve(h.root, ".supervisor").unwrap_err();
-    assert!(error.contains("amy") && error.contains("has no supervisor") && error.contains(".supervisor"), "{error}");
+    assert!(error.contains("ann") && error.contains("has no supervisor") && error.contains(".supervisor"), "{error}");
     let error = resolve(h.lane, ".parent.supervisor.supervisor").unwrap_err();
-    assert!(error.contains("amy") && error.contains("has no supervisor"), "the root is where the chain ends: {error}");
+    assert!(error.contains("ann") && error.contains("has no supervisor"), "the root is where the chain ends: {error}");
     let error = resolve(h.root, ".parent").unwrap_err();
-    assert!(error.contains("amy") && error.contains("has no parent"), "{error}");
+    assert!(error.contains("ann") && error.contains("has no parent"), "{error}");
 
     // Not exactly a chain of those segments: a label or prefix query, which finds nothing.
     for query in [".senpaifoo", ".senpai.", ".senpai..parent", ".parent.foo", "senpai"] {
@@ -593,7 +593,7 @@ async fn context_set_supervisor_conflicts_with_the_other_set_options() {
     ] {
         let mut argv = vec![s("context"), s("set"), s("lane"), s("--supervisor"), s("judge-seat")];
         argv.extend(extra.iter().map(|a| s(a)));
-        let refused = d.dispatch(&argv, &caller(h.amy, h.root)).await;
+        let refused = d.dispatch(&argv, &caller(h.ann, h.root)).await;
         assert!(!refused.is_ok(), "{argv:?}: {}", refused.message());
         assert!(refused.message().contains("cannot be used with"), "{argv:?}: {}", refused.message());
     }
@@ -606,10 +606,10 @@ async fn context_set_supervisor_conflicts_with_the_other_set_options() {
 async fn context_set_supervisor_defaults_to_the_current_context_and_list_supervisor_refuses_tree() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let moved = d.dispatch(&[s("context"), s("set"), s("--supervisor"), s("judge-seat")], &caller(h.amy, h.lane)).await;
+    let moved = d.dispatch(&[s("context"), s("set"), s("--supervisor"), s("judge-seat")], &caller(h.ann, h.lane)).await;
     assert!(moved.is_ok(), "{}", moved.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
-    let tree = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("."), s("--tree")], &caller(h.amy, h.root)).await;
+    let tree = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("."), s("--tree")], &caller(h.ann, h.root)).await;
     assert!(!tree.is_ok() && tree.message().contains("cannot be used with"), "{}", tree.message());
 }
 
@@ -621,11 +621,11 @@ async fn list_supervisor_finds_the_contexts_stranded_under_an_archived_superviso
     let h = house(&d);
     d.kernel_db().lock().archive_context(h.seat).unwrap();
     for name in [s("banto-seat"), h.seat.short()] {
-        let listed = d.dispatch(&[s("context"), s("list"), s("--supervisor"), name.clone()], &caller(h.amy, h.root)).await;
+        let listed = d.dispatch(&[s("context"), s("list"), s("--supervisor"), name.clone()], &caller(h.ann, h.root)).await;
         assert!(listed.is_ok(), "{name}: {}", listed.message());
         assert_eq!(data(&listed), serde_json::json!(["lane", "other-lane"]), "{name}");
     }
-    let missing = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("no-such-context")], &caller(h.amy, h.root)).await;
+    let missing = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("no-such-context")], &caller(h.ann, h.root)).await;
     assert!(!missing.is_ok(), "{}", missing.message());
 }
 
@@ -634,11 +634,11 @@ async fn list_supervisor_finds_the_contexts_stranded_under_an_archived_superviso
 async fn list_supervisor_refuses_an_ambiguous_archived_supervisor() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let (a, b) = (register_context(&d, Some("old-a"), Some(h.root), h.amy), register_context(&d, Some("old-b"), Some(h.root), h.amy));
+    let (a, b) = (register_context(&d, Some("old-a"), Some(h.root), h.ann), register_context(&d, Some("old-b"), Some(h.root), h.ann));
     for ctx in [a, b] {
         d.kernel_db().lock().archive_context(ctx).unwrap();
     }
-    let result = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("old-")], &caller(h.amy, h.root)).await;
+    let result = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("old-")], &caller(h.ann, h.root)).await;
     assert!(!result.is_ok());
     assert!(result.message().contains("old-a") && result.message().contains("old-b"), "{}", result.message());
 }
@@ -648,7 +648,7 @@ async fn list_supervisor_refuses_an_ambiguous_archived_supervisor() {
 async fn an_empty_supervisor_value_refuses_on_set_and_create() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let set = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), s("")], &caller(h.amy, h.root)).await;
+    let set = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), s("")], &caller(h.ann, h.root)).await;
     assert!(!set.is_ok() && set.message().contains("--supervisor needs a context"), "{}", set.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat));
     let create = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("empty-senpai"), s("--supervisor"), s("")], &caller(h.banto, h.seat)).await;
@@ -666,7 +666,7 @@ async fn context_set_supervisor_refuses_while_an_ask_is_claimed() {
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     let ask = outcome.ask.expect("the gate raised an ask");
     approval_ledger::claim::claim(d.kernel_db().lock().conn_for_ledger(), &ask.request_id, h.banto.as_bytes()).unwrap();
-    let result = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.amy, h.root)).await;
+    let result = d.dispatch(&[s("context"), s("set"), h.lane.to_hex(), s("--supervisor"), h.judge_seat.to_hex()], &caller(h.ann, h.root)).await;
     assert!(!result.is_ok() && result.message().contains("pending asks"), "{}", result.message());
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat));
 }

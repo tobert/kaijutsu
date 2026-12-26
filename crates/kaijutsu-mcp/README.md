@@ -137,7 +137,7 @@ nothing if the screen has changed since. The `tmux-wake` skill
 Run it on the machine that hosts the tmux server. In the helper's permissions,
 allow this command and no other shell command: the skill's limits are wording.
 
-## Deployment on zorak
+## Deployment
 
 `~/bin/kaijutsu-mcp` is a symlink into `target/debug`; `cargo build -p
 kaijutsu-mcp` is the deploy, and every Claude Code session picks up the new

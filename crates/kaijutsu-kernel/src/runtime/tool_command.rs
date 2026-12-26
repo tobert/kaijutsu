@@ -16,6 +16,7 @@ use super::completion_notice::{wake_on_completion_from_arguments, WakeOnCompleti
 
 mod actor_check;
 
+#[cfg(test)]
 pub(crate) fn create_operation(
     kernel: &crate::Kernel, call: &CallContext, source: &str, ask: Option<&str>,
 ) -> Result<ShellOperationReceipt, String> {
@@ -28,6 +29,7 @@ pub(crate) fn create_operation_with_wake(
     register_operation(kernel, call, source, ask, wake_on_completion)
 }
 
+#[cfg(test)]
 pub(crate) fn create_background_operation(
     kernel: &crate::Kernel, call: &CallContext, source: &str, wake_on_completion: bool,
 ) -> Result<ShellOperationReceipt, String> {

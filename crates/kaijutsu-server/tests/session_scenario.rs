@@ -12,9 +12,9 @@
 //! cast its own children");
 //! banto then drives and waits on them, and each lane drifts a report back
 //! to banto's seat. banto then notes a handoff, and a later
-//! turn issues a gated statement that raises an ask; amy answers it as the
+//! turn issues a gated statement that raises an ask; ann answers it as the
 //! character responsible above banto's seat; a final turn signs off, closing the continuation
-//! window; amy rotates banto's seat and reads the successor's instructions.
+//! window; ann rotates banto's seat and reads the successor's instructions.
 //!
 //! This binary has exactly one `#[test]` function. `KJ_MOCK_SCRIPT_DIR` is
 //! process-wide state read once when the mock backend is constructed
@@ -30,13 +30,13 @@
 //!
 //! ## What this does not cover
 //!
-//! - **A model rotating itself.** amy runs `kj context rotate banto` as
+//! - **A model rotating itself.** ann runs `kj context rotate banto` as
 //!   banto's lineage root. banto running it from its own turn, and the ask
 //!   a model raises when it lacks that authority (`docs/character.md`,
 //!   "Roots and rotation"), are not exercised.
 //! - **Reviewer resolution walks the context forest.** banto's seat is
-//!   created from amy's own context, so the ask this scenario raises
-//!   resolves to `amy` as the character responsible for that parent, and a
+//!   created from ann's own context, so the ask this scenario raises
+//!   resolves to `ann` as the character responsible for that parent, and a
 //!   lane's ask resolves to `banto` as the character responsible for the
 //!   seat that forked it — see the assertions below and
 //!   `docs/character.md`, "Roots and rotation".
@@ -46,7 +46,7 @@
 //!   it `mock-coder-a` or `mock-coder-b`.
 //! - **banto starts its own lanes.** `kj context create <coder> --name <lane>`
 //!   makes a context whose supervisor is banto's context, so the assignment
-//!   happens inside banto's own scripted turn; amy assigns nothing.
+//!   happens inside banto's own scripted turn; ann assigns nothing.
 //! - The kernel worker reserves `KAISH_RC_THREAD_STACK` for nested kaish
 //!   (`crates/kaijutsu-kernel/src/runtime/worker.rs`), and
 //!   `kj handoff note`/`signoff` without `--for` file under the performer
@@ -129,12 +129,12 @@ fn expect_completed(event: ServerEvent, label: &str) {
     }
 }
 
-/// Everything the scenario needs: one authenticated connection for amy, the
+/// Everything the scenario needs: one authenticated connection for ann, the
 /// live kernel handle for direct DB reads, and the two contexts she works
 /// from.
 struct Scenario {
     _amy_client: RpcClient,
-    amy: KernelHandle,
+    ann: KernelHandle,
     amy_principal: PrincipalId,
     kernel: SharedKernel,
     /// Amy's own out-of-band context: character/slot setup, rotation, and
@@ -187,7 +187,7 @@ impl Drop for MockScriptDirGuard {
 /// Boot a server with `KJ_MOCK_SCRIPT_DIR` pointed at this crate's
 /// `tests/mock_scripts/` fixtures, a mock backend seeded (the scenario's
 /// contexts run the models their characters' slots give them), and one real SSH credential bound to a
-/// character named `amy`, whose context banto's seat is created from
+/// character named `ann`, whose context banto's seat is created from
 /// (`docs/approval-identity.md`).
 async fn boot() -> Scenario {
     // SAFETY: this binary has exactly one #[test] (see the module doc) —
@@ -203,15 +203,15 @@ async fn boot() -> Scenario {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    // amy is the kernel's root character, as `kaijutsu-server init` makes
+    // ann is the kernel's root character, as `kaijutsu-server init` makes
     // her, so she is the lineage root of every seat created from her work.
-    let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+    let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
     let amy_key = (*config.root_key()).clone();
     let amy_principal = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().expect("ephemeral data dir").join("kernel.db"))
         .expect("open the ephemeral kernel.db")
-        .get_character_by_name("amy")
-        .expect("read amy's sheet")
-        .expect("init created amy")
+        .get_character_by_name("ann")
+        .expect("read ann's sheet")
+        .expect("init created ann")
         .principal_id;
     bootstrap_mock(&config, "mock-model").await;
 
@@ -268,14 +268,14 @@ async fn boot() -> Scenario {
 
     std::fs::write(&rc_done, "set -e\necho 'scenario: no done notification'\n").expect("silence the actor done lifecycle");
 
-    let amy_client = connect_with_key(addr, amy_key, "amy").await;
-    let (amy, _) = amy_client.bind_kernel().await.expect("bind_kernel");
+    let amy_client = connect_with_key(addr, amy_key, "ann").await;
+    let (ann, _) = amy_client.bind_kernel().await.expect("bind_kernel");
     let amy_home = kernel.kernel_db.lock().root_console(amy_principal).unwrap().unwrap();
-    amy.join_context(amy_home, "amy").await.expect("join the human console");
+    ann.join_context(amy_home, "ann").await.expect("join the human console");
 
     Scenario {
         _amy_client: amy_client,
-        amy,
+        ann,
         amy_principal,
         kernel,
         amy_home,
@@ -284,11 +284,11 @@ async fn boot() -> Scenario {
 }
 
 impl Scenario {
-    /// Run a `kj` command from amy's own context and return its output —
+    /// Run a `kj` command from ann's own context and return its output —
     /// panics on a non-`Done` status or a refusal, since every command this
     /// scenario runs from `amy_home` is expected to succeed outright.
     async fn kj(&self, code: &str) -> String {
-        let (_id, output, status) = shell_exec_wait(&self.amy, code, self.amy_home).await;
+        let (_id, output, status) = shell_exec_wait(&self.ann, code, self.amy_home).await;
         assert_eq!(
             status,
             Status::Done,
@@ -298,8 +298,8 @@ impl Scenario {
     }
 
     async fn prompt(&self, ctx: ContextId) {
-        self.amy.edit_input(ctx, 0, "go", 0).await.unwrap();
-        self.amy.submit_input(ctx, false).await.unwrap();
+        self.ann.edit_input(ctx, 0, "go", 0).await.unwrap();
+        self.ann.submit_input(ctx, false).await.unwrap();
     }
 
     fn context_by_label(&self, label: &str) -> ContextId {
@@ -357,7 +357,7 @@ fn kaijutsu_session_scenario() {
         let coder_b_principal = s.character_principal("coder-b");
 
         // ------------------------------------------------------------
-        // Turn 1a: amy submits a prompt in banto's seat. banto's mock script
+        // Turn 1a: ann submits a prompt in banto's seat. banto's mock script
         // creates lane-a and lane-b, each a context of its coder
         // character under banto's own context (`kj context create coder-x
         // --name lane-x`; `docs/supervisor-actor.md`, "Creating, forking,
@@ -367,23 +367,23 @@ fn kaijutsu_session_scenario() {
         // their performers.
         // ------------------------------------------------------------
         let (callback, mut turn_rx) = turn_events_channel(64);
-        s.amy.subscribe_turn_events(callback).await.expect("subscribe_turn_events");
+        s.ann.subscribe_turn_events(callback).await.expect("subscribe_turn_events");
 
-        s.amy.join_context(banto_ctx, "amy-in-banto").await.expect("join banto");
-        s.amy
+        s.ann.join_context(banto_ctx, "ann-in-banto").await.expect("join banto");
+        s.ann
             .edit_input(banto_ctx, 0, "kick off today's lanes", 0)
             .await
             .expect("edit_input");
-        let submit = s.amy.submit_input(banto_ctx, false).await.expect("submit_input");
+        let submit = s.ann.submit_input(banto_ctx, false).await.expect("submit_input");
 
-        let all = s.amy.get_blocks(banto_ctx, &BlockQuery::All).await.expect("get_blocks");
+        let all = s.ann.get_blocks(banto_ctx, &BlockQuery::All).await.expect("get_blocks");
         let prompt_block = all
             .iter()
             .find(|b| b.id == submit.block_id)
             .expect("the submitted prompt block exists");
         assert_eq!(
             prompt_block.id.principal_id, s.amy_principal,
-            "amy's prompt block must be authored by amy's connection principal"
+            "ann's prompt block must be authored by ann's connection principal"
         );
 
         expect_completed(recv_turn_event(&mut turn_rx, banto_ctx).await, "banto turn 1a (fork)");
@@ -408,7 +408,7 @@ fn kaijutsu_session_scenario() {
 
         // ------------------------------------------------------------
         // Assert: every banto text/tool-call block so far is authored by
-        // banto's principal, not amy's (the requester) or the system's —
+        // banto's principal, not ann's (the requester) or the system's —
         // `docs/issues.md`, "Identity audit", item 5.
         // ------------------------------------------------------------
         let banto_blocks_after_turn1 = s.blocks(banto_ctx);
@@ -428,7 +428,7 @@ fn kaijutsu_session_scenario() {
             );
         }
 
-        // Assert: the lanes are played by the coder characters amy assigned.
+        // Assert: the lanes are played by the coder characters ann assigned.
         for (label, ctx, performer) in [
             ("lane-a", lane_a_ctx, coder_a_principal),
             ("lane-b", lane_b_ctx, coder_b_principal),
@@ -495,7 +495,7 @@ fn kaijutsu_session_scenario() {
 
         // Each report is a drift block, so its sender is the performer that
         // ran `kj drift push` — the pushing lane's own coder character, not
-        // amy's connection principal (`docs/approval-identity.md`, "Three
+        // ann's connection principal (`docs/approval-identity.md`, "Three
         // identities"; `kj/drift.rs`'s `deliver_drift`).
         let mut report_authors: Vec<PrincipalId> =
             report_blocks.iter().map(|b| b.author()).collect();
@@ -508,7 +508,7 @@ fn kaijutsu_session_scenario() {
         );
         assert!(
             !report_authors.contains(&s.amy_principal),
-            "a drift-pushed report must never be authored by amy's connection principal, got {report_authors:?}"
+            "a drift-pushed report must never be authored by ann's connection principal, got {report_authors:?}"
         );
 
         // ------------------------------------------------------------
@@ -533,7 +533,7 @@ fn kaijutsu_session_scenario() {
         // policy, the same one `gate_executes_wire.rs` and
         // `user_input_identity.rs` exercise. The turn holds on the ask
         // (`docs/gate-resume.md`, "The turn holds"), so it is still running
-        // while amy reads and answers it.
+        // while ann reads and answers it.
         // ------------------------------------------------------------
         s.prompt(banto_ctx).await;
         let raised = |a: &approval_ledger::types::ApprovalRow| a.exec_source.as_deref().unwrap_or("").contains("gate-approved-for-real");
@@ -561,8 +561,8 @@ fn kaijutsu_session_scenario() {
         assert_eq!(
             ask.reviewer_id.as_deref(),
             Some(amy_principal_id.as_bytes().as_slice()),
-            "the ask's reviewer resolves to amy by the walk: banto's seat \
-             was created from amy's own context, and amy is the character \
+            "the ask's reviewer resolves to ann by the walk: banto's seat \
+             was created from ann's own context, and ann is the character \
              responsible for it"
         );
 
@@ -626,7 +626,7 @@ fn kaijutsu_session_scenario() {
 
         // A note without `--for` belongs to the performer, not the
         // requesting connection (`kj/handoff.rs`, `resolve_caller_character`).
-        // banto's own signoff lands in banto's log although amy's
+        // banto's own signoff lands in banto's log although ann's
         // `submitInput` started the session.
         let banto_tail = s.kj("kj handoff tail banto").await;
         assert!(
@@ -638,7 +638,7 @@ fn kaijutsu_session_scenario() {
             "banto's signoff without --for belongs to the performer, banto \
              (`kj/handoff.rs`, `resolve_caller_character` reads the actor), got: {banto_tail}"
         );
-        let amy_tail = s.kj("kj handoff tail amy").await;
+        let amy_tail = s.kj("kj handoff tail ann").await;
         assert!(
             !amy_tail.contains("rotating"),
             "the requesting connection's log must not receive the performer's note, got: {amy_tail}"

@@ -86,7 +86,7 @@
 #
 #   [rc.banto.council]
 #   enabled = true
-#   contexts = ["council-amy", "council-banto"]  # replaces the shared contexts for this directory; spec contexts still join
+#   contexts = ["council-ann", "council-banto"]  # replaces the shared contexts for this directory; spec contexts still join
 
 # Optional shared policy for any judge. Without this table, model judges
 # use bumper with a limit of 1 and a 2-bump streak within 30 minutes: the

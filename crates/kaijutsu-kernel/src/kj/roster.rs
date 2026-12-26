@@ -502,8 +502,8 @@ mod tests {
         let mk = |local: &str, at: i64| crate::roster::PresenceSnapshotRow {
             source_local_id: local.to_string(),
             entity,
-            entity_label: Some("amy".to_string()),
-            host: Some("moltar".to_string()),
+            entity_label: Some("ann".to_string()),
+            host: Some("harbor".to_string()),
             pid: None,
             proc_start: None,
             observed_at: Some(at),
@@ -526,13 +526,13 @@ mod tests {
             d.dispatch(&[s("roster"), s("list")], &caller_with_context(principal, None)).await;
         let KjResult::Ok { message, .. } = result else { panic!("expected Ok, got {result:?}") };
         let hits = message.matches(&principal.to_hex()[..8]).count()
-            + message.matches("amy").count();
+            + message.matches("ann").count();
         assert!(
             message.contains("×2"),
             "two connections must render as one row carrying ×2; got:\n{message}"
         );
         assert_eq!(
-            message.lines().filter(|l| l.contains("amy")).count(),
+            message.lines().filter(|l| l.contains("ann")).count(),
             1,
             "the entity must appear on exactly ONE line (hits={hits}); got:\n{message}"
         );

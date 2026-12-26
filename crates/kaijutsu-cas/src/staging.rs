@@ -157,4 +157,12 @@ mod tests {
         let id2 = StagingId::new();
         assert_ne!(id1, id2);
     }
+
+    /// The split names the fan-out directory and the file in it.
+    #[test]
+    fn a_staging_id_splits_into_a_two_character_prefix_and_the_rest() {
+        let id = StagingId::new();
+        assert_eq!(id.prefix().len(), 2);
+        assert_eq!(format!("{}{}", id.prefix(), id.remainder()), id.as_str());
+    }
 }

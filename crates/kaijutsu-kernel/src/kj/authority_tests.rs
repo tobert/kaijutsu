@@ -100,10 +100,10 @@ pub(crate) fn privileged(ctx: ContextId) -> KjCaller {
     KjCaller { privileged: true, ..caller_with_context(ctx) }
 }
 
-/// A person's hands: the live root character `amy`.
+/// A person's hands: the live root character `ann`.
 pub(crate) fn live_root(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
-    let amy = root_character(d);
-    KjCaller::new(crate::invocation::Invocation::new(amy, Some(ctx), kaijutsu_types::SessionId::new()).with_actor(amy, Some(amy)))
+    let ann = root_character(d);
+    KjCaller::new(crate::invocation::Invocation::new(ann, Some(ctx), kaijutsu_types::SessionId::new()).with_actor(ann, Some(ann)))
 }
 
 fn new_row(label: &str) -> ContextRow {

@@ -9,7 +9,6 @@
 //! `kj ledger allow|deny` from its own authenticated connection.
 
 use crate::common;
-use common::create_context;
 
 use std::path::PathBuf;
 use std::sync::Arc;

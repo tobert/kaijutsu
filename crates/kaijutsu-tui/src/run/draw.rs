@@ -242,7 +242,7 @@ mod tests {
     /// `FocusLost` that stopped it.
     #[test]
     fn the_beat_timer_stays_disarmed_while_unfocused() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.tracks = vec![crate::picker::TrackRow {
             id: "t1".to_string(),
             score_context_id: ContextId::new(),
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn an_unknown_tempo_leaves_the_beat_timer_disarmed() {
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.tracks = vec![crate::picker::TrackRow {
             id: "t1".to_string(),
             score_context_id: score,

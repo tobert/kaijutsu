@@ -43,8 +43,8 @@ fn mutation_slot(path: &Path) -> usize {
 /// Local filesystem backend.
 ///
 /// All operations are relative to `root`. For example, if `root` is
-/// `/home/amy/project`, then `read("src/main.rs")` reads
-/// `/home/amy/project/src/main.rs`.
+/// `/home/ann/project`, then `read("src/main.rs")` reads
+/// `/home/ann/project/src/main.rs`.
 ///
 /// Path security is enforced: attempts to escape via `..` are blocked.
 #[derive(Debug, Clone)]

@@ -471,9 +471,9 @@ mod tests {
     async fn note_without_for_files_under_the_actor_not_the_requester() {
         let d = super::super::test_helpers::test_dispatcher().await;
         d.kernel_db().lock().seed_test_root_console().unwrap();
-        let amy = create_and_play(&d, "amy").await;
+        let ann = create_and_play(&d, "ann").await;
         let banto = create_and_play(&d, "banto").await;
-        let turn = amy.clone().with_actor(banto.inv.principal_id, Some(amy.inv.principal_id));
+        let turn = ann.clone().with_actor(banto.inv.principal_id, Some(ann.inv.principal_id));
 
         let result = d.dispatch(&[s("handoff"), s("note"), s("rotating")], &turn).await;
         assert!(matches!(result, KjResult::Ok { .. }), "{result:?}");
@@ -481,7 +481,7 @@ mod tests {
         let (amy_log, banto_log) = {
             let db = d.kernel_db().lock();
             (
-                db.get_character(amy.inv.principal_id).unwrap().unwrap().handoff_ctx,
+                db.get_character(ann.inv.principal_id).unwrap().unwrap().handoff_ctx,
                 db.get_character(banto.inv.principal_id).unwrap().unwrap().handoff_ctx,
             )
         };
@@ -570,7 +570,7 @@ mod tests {
     async fn note_for_another_character_is_authored_by_the_caller() {
         let d = test_dispatcher().await;
         d.kernel_db().lock().seed_test_root_console().unwrap();
-        let writer = create_and_play(&d, "amy").await;
+        let writer = create_and_play(&d, "ann").await;
         let reader = create_and_play(&d, "kaijutsu-lead").await;
 
         let result = d
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(
             blocks[0].author(),
             writer.inv.principal_id,
-            "the note in kaijutsu-lead's log must be authored by amy, the caller"
+            "the note in kaijutsu-lead's log must be authored by ann, the caller"
         );
 
         // Never authored as the target: writing to someone else's log must
@@ -639,7 +639,7 @@ mod tests {
                 .unwrap()
         );
 
-        let writer = create_and_play(&d, "amy").await;
+        let writer = create_and_play(&d, "ann").await;
         let result = d
             .dispatch(
                 &[s("handoff"), s("note"), s("--for"), s("hajime"), s("too"), s("late")],
@@ -661,7 +661,7 @@ mod tests {
             .retire_character(target.inv.principal_id, kaijutsu_types::now_millis() as i64)
             .unwrap();
 
-        let reader = create_and_play(&d, "amy").await;
+        let reader = create_and_play(&d, "ann").await;
         let result = d
             .dispatch(&[s("handoff"), s("tail"), s("hajime")], &reader)
             .await;

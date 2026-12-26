@@ -7,7 +7,7 @@
 > IDs only, never ALSA client numbers (2026-08-02 amendment).
 > Fields listed in `unverified` are best-knowledge drafts — confirm against
 > Amy's unit on the bench and delete from the list as they're verified.
-> **Observed live on moltar 2026-08-02**: USB `1c75:0218`, one MIDI port.
+> **Observed live on harbor 2026-08-02**: USB `1c75:0218`, one MIDI port.
 
 You are driving a **4-track hardware sequencer and keyboard controller that
 makes no sound of its own**. Everything you send it goes somewhere else — to a
@@ -54,12 +54,12 @@ whose KSP support covers device settings but **not** sequencer banks).
       "model": 9,
       "version": "5d010002",
       "pulled_at": "2026-08-02",
-      "_note": "captured live by `kj midi identify keystep-pro` on moltar, the project's first device round-trip; version bytes are the unit's firmware at capture time, not a match criterion"
+      "_note": "captured live by `kj midi identify keystep-pro` on harbor, the project's first device round-trip; version bytes are the unit's firmware at capture time, not a match criterion"
     }
   },
   "observed": {
     "at": "2026-08-02",
-    "host": "moltar",
+    "host": "harbor",
     "backend": "alsa",
     "client_name": "KeyStep Pro",
     "port_count": 1

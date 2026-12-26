@@ -854,7 +854,7 @@ mod tests {
             .finish();
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
         let bridge = KernelBridge::never_answers_for_test();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.open_picker(0);
         let (mut feeds, _hydrated) = feeds_for_test();
         let enter = KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
@@ -876,7 +876,7 @@ mod tests {
         use kaijutsu_types::{BlockId, BlockSnapshot, PrincipalId, Role};
         let id = ContextId::new();
         let principal = PrincipalId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.principal = Some(principal);
         app.current = Some(id);
         let mut draft = BlockSnapshot::text(BlockId::new(id, principal, 1), None, Role::User, "echo hi");
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn a_chord_over_an_overlay_closes_it_only_when_it_leaves() {
         let picker = || {
-            let mut app = App::new("amy");
+            let mut app = App::new("ann");
             app.open_picker(0);
             std::mem::take(&mut app.overlay)
         };
@@ -945,7 +945,7 @@ mod tests {
     fn the_scrolled_transcript_leaves_ctrl_o_to_the_fold_toggle() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, id);
         app.switch_to(id);
         assert!(app.set_scrolled(copy::Scrolled::entering(10)));
@@ -962,7 +962,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
 
         // A one-row draft is the common case, so every `Up` scrolls.
         assert_eq!(tail_key(&mut app, &up, 80), TailKey::LeaveTail(Step::Line));
@@ -986,7 +986,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         // One logical line, three rows at twenty columns; `load_draft` rests
         // the cursor on the last character.
         app.compose.load_draft(&"x".repeat(50));
@@ -1004,7 +1004,7 @@ mod tests {
     #[test]
     fn the_page_keys_leave_the_tail_upward_and_do_nothing_downward() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
         let page_down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
         assert_eq!(tail_key(&mut app, &page_up, 80), TailKey::LeaveTail(Step::Page));
@@ -1015,7 +1015,7 @@ mod tests {
     #[test]
     fn the_colon_bar_keeps_the_arrow_keys() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.compose.press(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
         assert_eq!(tail_key(&mut app, &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80), TailKey::Draft);
         assert_eq!(tail_key(&mut app, &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 80), TailKey::Draft);
@@ -1025,7 +1025,7 @@ mod tests {
     /// does not move, and a page step is the transcript's own height.
     #[test]
     fn leaving_the_tail_takes_the_transcripts_height_for_a_page() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let id = ContextId::new();
         watched(&mut app, id);
         app.switch_to(id);
@@ -1039,7 +1039,7 @@ mod tests {
     #[test]
     fn a_paste_goes_to_the_draft_or_the_colon_bar_and_nowhere_else() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         assert_eq!(paste_target(&app), PasteTarget::Draft);
 
         app.compose.press(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn opening_the_picker_asks_for_a_roster_round() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         assert!(!app.roster_changed);
         open_picker_now(&mut app);
         assert!(app.overlay.picker().is_some());
@@ -1116,7 +1116,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
         let bridge = KernelBridge::never_answers_for_test();
         let (mut feeds, _hydrated) = feeds_for_test();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.open_picker(0);
         let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
 

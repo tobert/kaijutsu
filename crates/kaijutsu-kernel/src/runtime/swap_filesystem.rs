@@ -10,8 +10,8 @@
 //!
 //! # Layout
 //!
-//! A swap for `/home/atobey/src/kaijutsu/docs/issues.md` on kernel
-//! `1234...` appears at `/v/swap/1234.../home/atobey/src/kaijutsu/docs/issues.md`.
+//! A swap for `/home/player/src/kaijutsu/docs/issues.md` on kernel
+//! `1234...` appears at `/v/swap/1234.../home/player/src/kaijutsu/docs/issues.md`.
 //! The kernel-id segment is `KernelId::to_hex()` — the same "id as path
 //! component" spelling block document paths use for context/principal ids.
 //! It exists because an absolute path is only meaningful relative to the

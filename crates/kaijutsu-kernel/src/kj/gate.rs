@@ -1639,7 +1639,7 @@ mod tests {
         direct.inv.actor_id = actor;
         direct.inv.principal_id = actor;
         let judge = kaijutsu_types::PrincipalId::new();
-        // amy's own console: her statement there is a self-confirmation, and
+        // ann's own console: her statement there is a self-confirmation, and
         // she is its lineage root, so she may hand the ask on with --to.
         let context = crate::kj::test_helpers::register_root_context(&d);
         direct.inv.context_id = Some(context);
@@ -1678,7 +1678,7 @@ mod tests {
             .dispatch(
                 &[
                     "ledger".into(), "escalate".into(), request_id.clone(), "--to".into(),
-                    "amy".into(),
+                    "ann".into(),
                 ],
                 &direct,
             )
@@ -2775,7 +2775,7 @@ mod tests {
 
     /// The argv `kaijutsu-mcp` sends to bind a Claude Code session from a
     /// root console: the agent, its session id, the client's cwd and host.
-    const MCP_SESSION_ARGV: &str = "kj session attach --agent claude-code --session s-0001 --cwd /app --host zorak";
+    const MCP_SESSION_ARGV: &str = "kj session attach --agent claude-code --session s-0001 --cwd /app --host ember";
 
     /// The MCP hub of `root`, labeled `mcp/<name>`, with the sheet pointing
     /// at it as `ensure_mcp_hub` leaves it.
@@ -2807,8 +2807,8 @@ mod tests {
     async fn an_mcp_session_attach_from_the_root_console_raises_no_ask() {
         let d = gate_dispatcher().await;
         let console = crate::kj::test_helpers::register_root_context(&d);
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
-        mcp_hub(&d, amy, "amy");
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
+        mcp_hub(&d, ann, "ann");
         let caller = mcp_connection(&d, console);
         let config = gate_config(crate::config_seed::DEFAULT_GATE_CONFIG);
         let named = format!("{MCP_SESSION_ARGV} --character claude");
@@ -2817,7 +2817,7 @@ mod tests {
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
             assert_eq!(outcome.verdict, GateVerdict::Allowed, "{source}: {}", outcome.reason);
             assert!(
-                outcome.reason.contains("builtin allows kj session attach from the lineage root's console, under mcp/amy"),
+                outcome.reason.contains("builtin allows kj session attach from the lineage root's console, under mcp/ann"),
                 "{source}: {}",
                 outcome.reason
             );
@@ -2835,7 +2835,7 @@ mod tests {
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "{source}: {}", outcome.reason);
         }
-        d.kernel_db.lock().set_character_mcp_hub_ctx(amy, None).unwrap();
+        d.kernel_db.lock().set_character_mcp_hub_ctx(ann, None).unwrap();
         let spec = crate::kj::shell_gate::build_shell_gate_spec(MCP_SESSION_ARGV).unwrap();
         let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
         assert_eq!(outcome.verdict, GateVerdict::Pending, "no hub: {}", outcome.reason);
@@ -2850,7 +2850,7 @@ mod tests {
     async fn a_config_key_on_session_attach_decides_before_the_mcp_session_rule() {
         let d = gate_dispatcher().await;
         let console = crate::kj::test_helpers::register_root_context(&d);
-        mcp_hub(&d, crate::kj::test_helpers::test_reviewer_principal(), "amy");
+        mcp_hub(&d, crate::kj::test_helpers::test_reviewer_principal(), "ann");
         let caller = mcp_connection(&d, console);
         for (text, verdict) in [
             ("[root]\nask = [\"kj session attach\"]\n", GateVerdict::Pending),
@@ -2865,23 +2865,23 @@ mod tests {
 
     // ── The acts that always ask (`docs/character.md`, "Gate") ──
 
-    /// `amy`'s root console, a console `con` performed by `banto` that
-    /// answers to it, an ordinary lane, and a caller acting as `amy` in her
+    /// `ann`'s root console, a console `con` performed by `banto` that
+    /// answers to it, an ordinary lane, and a caller acting as `ann` in her
     /// root console.
     fn always_ask_fixture(d: &crate::kj::KjDispatcher) -> (KjCaller, kaijutsu_types::ContextId) {
         let console = crate::kj::test_helpers::register_root_context(d);
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let banto = banto(d);
         let con = crate::kj::test_helpers::register_context(d, Some("con"), Some(console), banto);
         let db = d.kernel_db.lock();
         db.write_context_character(con, banto, Some(console), None).unwrap();
-        db.set_character_console_ctx(amy, Some(con)).unwrap();
+        db.set_character_console_ctx(ann, Some(con)).unwrap();
         drop(db);
         crate::kj::test_helpers::register_rooted_context(d, Some("lane"), kaijutsu_types::PrincipalId::new());
         let mut caller = crate::kj::test_helpers::caller_with_context(console);
-        caller.inv.principal_id = amy;
-        caller.inv.actor_id = amy;
-        caller.inv.reviewer_id = Some(amy);
+        caller.inv.principal_id = ann;
+        caller.inv.actor_id = ann;
+        caller.inv.reviewer_id = Some(ann);
         (caller, con)
     }
 
@@ -2907,48 +2907,48 @@ mod tests {
     #[tokio::test]
     async fn archiving_a_console_always_asks() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         for config in [
             "[root]\nallow = [\"kj context archive\"]\n",
             "[global]\nallow = [\"kj context archive\"]\n",
             "[root]\nuncovered = \"allow\"\n",
         ] {
-            for source in ["kj context archive con --confirm", "kj context archive --children amy"] {
-                let outcome = verdict_of(&d, &amy, source, config).await;
+            for source in ["kj context archive con --confirm", "kj context archive --children ann"] {
+                let outcome = verdict_of(&d, &ann, source, config).await;
                 assert_eq!(outcome.verdict, GateVerdict::Pending, "{config} {source}: {}", outcome.reason);
                 cancel_pending(&d);
             }
-            let lane = verdict_of(&d, &amy, "kj context archive lane --confirm", config).await;
+            let lane = verdict_of(&d, &ann, "kj context archive lane --confirm", config).await;
             assert_eq!(lane.verdict, GateVerdict::Allowed, "an ordinary lane follows the layers: {config}: {}", lane.reason);
         }
-        let denied = verdict_of(&d, &amy, "kj context archive con --confirm", "[root]\ndeny = [\"kj context archive\"]\n").await;
+        let denied = verdict_of(&d, &ann, "kj context archive con --confirm", "[root]\ndeny = [\"kj context archive\"]\n").await;
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
     #[tokio::test]
     async fn no_root_always_asks() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         let allow = "[root]\nallow = [\"kj character set\"]\n";
-        let outcome = verdict_of(&d, &amy, "kj character set amy --no-root --rc kohai", allow).await;
+        let outcome = verdict_of(&d, &ann, "kj character set ann --no-root --rc kohai", allow).await;
         assert_eq!(outcome.verdict, GateVerdict::Pending, "{}", outcome.reason);
         let id = pending_id(&d);
         let description = d.kernel_db.lock().get_approval(&id).unwrap().unwrap().description;
         assert!(description.contains("--no-root"), "{description}");
         cancel_pending(&d);
-        let other = verdict_of(&d, &amy, "kj character set amy --rc person", allow).await;
+        let other = verdict_of(&d, &ann, "kj character set ann --rc person", allow).await;
         assert_eq!(other.verdict, GateVerdict::Allowed, "{}", other.reason);
-        let denied = verdict_of(&d, &amy, "kj character set amy --no-root", "[global]\ndeny = [\"kj character set\"]\n").await;
+        let denied = verdict_of(&d, &ann, "kj character set ann --no-root", "[global]\ndeny = [\"kj character set\"]\n").await;
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
     #[tokio::test]
     async fn an_unreadable_argument_to_either_act_asks() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         let allow = "[root]\nallow = [\"kj context archive\", \"kj character set\"]\n";
-        for source in ["kj context archive $TARGET --confirm", "kj character set amy $FLAG", "kj context archive -- con"] {
-            let outcome = verdict_of(&d, &amy, source, allow).await;
+        for source in ["kj context archive $TARGET --confirm", "kj character set ann $FLAG", "kj context archive -- con"] {
+            let outcome = verdict_of(&d, &ann, source, allow).await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "{source}: {}", outcome.reason);
             cancel_pending(&d);
         }
@@ -2957,42 +2957,42 @@ mod tests {
     #[tokio::test]
     async fn a_learned_allow_does_not_skip_either_act() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
-        for source in ["kj context archive con --confirm", "kj character set amy --no-root --rc kohai"] {
+        let (ann, _con) = always_ask_fixture(&d);
+        for source in ["kj context archive con --confirm", "kj character set ann --no-root --rc kohai"] {
             let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
             let digest = statement_digest(Origin::ShellGate, &spec.statements[0].rendered);
             seed_allow_rule(&d.kernel_db, &digest, &spec.authorized_label);
-            let outcome = verdict_of(&d, &amy, source, "").await;
+            let outcome = verdict_of(&d, &ann, source, "").await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "an exact rule: {source}: {}", outcome.reason);
             cancel_pending(&d);
         }
         seed_family_allow(&d.kernel_db, &["kj context archive", "kj character set"]);
-        for source in ["kj context archive con", "kj character set amy --no-root"] {
-            let outcome = verdict_of(&d, &amy, source, "").await;
+        for source in ["kj context archive con", "kj character set ann --no-root"] {
+            let outcome = verdict_of(&d, &ann, source, "").await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "a family rule: {source}: {}", outcome.reason);
             cancel_pending(&d);
         }
-        let lane = verdict_of(&d, &amy, "kj context archive lane", "").await;
+        let lane = verdict_of(&d, &ann, "kj context archive lane", "").await;
         assert_eq!(lane.verdict, GateVerdict::Allowed, "the family rule still covers a lane: {}", lane.reason);
     }
 
     #[tokio::test]
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()),
             console_ctx: None, mcp_hub_ctx: None, principal_id: kaijutsu_types::PrincipalId::new(),
             name: "plain".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let allow = "[global]\nallow = [\"kj character retire\"]\n";
-        for source in ["kj character retire amy --confirm", "kj character retire banto --confirm"] {
-            let outcome = verdict_of(&d, &amy, source, allow).await;
+        for source in ["kj character retire ann --confirm", "kj character retire banto --confirm"] {
+            let outcome = verdict_of(&d, &ann, source, allow).await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "{source}: {}", outcome.reason);
             cancel_pending(&d);
         }
-        let plain = verdict_of(&d, &amy, "kj character retire plain --confirm", allow).await;
+        let plain = verdict_of(&d, &ann, "kj character retire plain --confirm", allow).await;
         assert_eq!(plain.verdict, GateVerdict::Allowed, "another character follows the layers: {}", plain.reason);
-        let denied = verdict_of(&d, &amy, "kj character retire banto --confirm", "[global]\ndeny = [\"kj character retire\"]\n").await;
+        let denied = verdict_of(&d, &ann, "kj character retire banto --confirm", "[global]\ndeny = [\"kj character retire\"]\n").await;
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
@@ -3007,20 +3007,20 @@ mod tests {
     #[tokio::test]
     async fn a_demote_that_archives_a_console_always_asks() {
         let d = gate_dispatcher().await;
-        let (amy, con) = always_ask_fixture(&d);
+        let (ann, con) = always_ask_fixture(&d);
         let allow = "[global]\nallow = [\"kj context demote\"]\n";
-        let first = verdict_of(&d, &amy, "kj context demote con", allow).await;
+        let first = verdict_of(&d, &ann, "kj context demote con", allow).await;
         assert_eq!(first.verdict, GateVerdict::Allowed, "a step that keeps the console live: {}", first.reason);
 
         let lane = d.kernel_db.lock().find_context_by_label("lane").unwrap().unwrap().context_id;
         demote_until_archiving(&d, con);
         demote_until_archiving(&d, lane);
-        let archiving = verdict_of(&d, &amy, "kj context demote con --confirm", allow).await;
+        let archiving = verdict_of(&d, &ann, "kj context demote con --confirm", allow).await;
         assert_eq!(archiving.verdict, GateVerdict::Pending, "{}", archiving.reason);
         cancel_pending(&d);
-        let lane = verdict_of(&d, &amy, "kj context demote lane --confirm", allow).await;
+        let lane = verdict_of(&d, &ann, "kj context demote lane --confirm", allow).await;
         assert_eq!(lane.verdict, GateVerdict::Allowed, "archiving a lane follows the layers: {}", lane.reason);
-        let denied = verdict_of(&d, &amy, "kj context demote con --confirm", "[global]\ndeny = [\"kj context demote\"]\n").await;
+        let denied = verdict_of(&d, &ann, "kj context demote con --confirm", "[global]\ndeny = [\"kj context demote\"]\n").await;
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
@@ -3036,10 +3036,10 @@ mod tests {
         let allow = "[global]\nallow = [\"kj character set\", \"kj character retire\", \"kj context archive\", \
                      \"kj context demote\"]\n";
         for (source, refusal) in [
-            ("kj character set amy --no-root --rc actor", "only a live person"),
-            ("kj character retire amy", "only a live person"),
-            ("kj context archive con", "only amy may"),
-            ("kj context demote con", "only amy may"),
+            ("kj character set ann --no-root --rc actor", "only a live person"),
+            ("kj character retire ann", "only a live person"),
+            ("kj context archive con", "only ann may"),
+            ("kj context demote con", "only ann may"),
         ] {
             let outcome = verdict_of(&d, &model, source, allow).await;
             assert_eq!(outcome.verdict, GateVerdict::Allowed, "{source}: {}", outcome.reason);
@@ -3055,7 +3055,7 @@ mod tests {
     }
 
     /// A second person, `bea`, with a root console, and `bea-con`, bea's
-    /// console: performed by banto, a child of amy's root console, answering
+    /// console: performed by banto, a child of ann's root console, answering
     /// to bea's. Each context is made a few milliseconds after the one
     /// before, so `fork_children` lists them in the order they were made.
     fn second_person_console(d: &crate::kj::KjDispatcher) -> kaijutsu_types::ContextId {
@@ -3090,14 +3090,14 @@ mod tests {
     #[tokio::test]
     async fn no_ask_for_a_retirement_the_verb_refuses_for_another_person_s_console() {
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         second_person_console(&d);
         let source = "kj character retire banto";
-        let outcome = verdict_of(&d, &amy, source, "[global]\nallow = [\"kj character retire\"]\n").await;
+        let outcome = verdict_of(&d, &ann, source, "[global]\nallow = [\"kj character retire\"]\n").await;
         assert_eq!(outcome.verdict, GateVerdict::Allowed, "{}", outcome.reason);
         let pending = approval_ledger::ask::list_pending(d.kernel_db.lock().conn_for_ledger()).unwrap();
         assert!(pending.is_empty(), "{source} raised an ask: {pending:?}");
-        let refusal = verb_refusal(&d, &amy, source).await;
+        let refusal = verb_refusal(&d, &ann, source).await;
         assert!(refusal.contains("only bea may retire banto"), "{refusal}");
     }
 
@@ -3118,18 +3118,18 @@ mod tests {
     #[tokio::test]
     async fn an_archive_of_children_asks_only_for_the_consoles_it_reaches() {
         let allow = "[global]\nallow = [\"kj context archive\"]\n";
-        let source = "kj context archive --children amy";
+        let source = "kj context archive --children ann";
 
-        // amy's console `con` is made before bea's: the verb archives con,
+        // ann's console `con` is made before bea's: the verb archives con,
         // then refuses at bea-con.
         let d = gate_dispatcher().await;
-        let (amy, _con) = always_ask_fixture(&d);
+        let (ann, _con) = always_ask_fixture(&d);
         second_person_console(&d);
-        let outcome = verdict_of(&d, &amy, source, allow).await;
+        let outcome = verdict_of(&d, &ann, source, allow).await;
         assert_eq!(outcome.verdict, GateVerdict::Pending, "{}", outcome.reason);
         let id = pending_id(&d);
         let description = d.kernel_db.lock().get_approval(&id).unwrap().unwrap().description;
-        let policy = asking_policy(&d, &amy, source, allow);
+        let policy = asking_policy(&d, &ann, source, allow);
         assert!(description.contains(source), "the description carries the statement: {description}");
         assert!(policy.contains("whose child con ("), "names the console the verb archives: {policy}");
         assert!(!policy.contains("bea-con"), "does not name the one it refuses: {policy}");
@@ -3139,12 +3139,12 @@ mod tests {
         let d = gate_dispatcher().await;
         second_person_console(&d);
         std::thread::sleep(std::time::Duration::from_millis(3));
-        let (amy, con) = always_ask_fixture(&d);
-        let outcome = verdict_of(&d, &amy, source, allow).await;
+        let (ann, con) = always_ask_fixture(&d);
+        let outcome = verdict_of(&d, &ann, source, allow).await;
         assert_eq!(outcome.verdict, GateVerdict::Allowed, "{}", outcome.reason);
         let pending = approval_ledger::ask::list_pending(d.kernel_db.lock().conn_for_ledger()).unwrap();
         assert!(pending.is_empty(), "{source} raised an ask: {pending:?}");
-        let refusal = verb_refusal(&d, &amy, source).await;
+        let refusal = verb_refusal(&d, &ann, source).await;
         assert!(refusal.contains("only bea may archive it"), "{refusal}");
         assert!(!d.kernel_db.lock().get_context(con).unwrap().unwrap().is_archived(), "the verb archived no console");
     }

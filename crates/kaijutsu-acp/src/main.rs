@@ -4,8 +4,8 @@
 //! # against a kaijutsu-server on localhost:2222
 //! kaijutsu-acp --connect
 //!
-//! # against zorak
-//! kaijutsu-acp --connect --host zorak --port 2222
+//! # against another host
+//! kaijutsu-acp --connect --host kernel.example --port 2222
 //! ```
 //!
 //! An ACP client launches this as a subprocess and speaks JSON-RPC 2.0 on its
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_default_agent_source_warns_about_acting_as_the_human() {
-        let warning = personal_key_warning(&KeySource::Agent, Some(Path::new("/home/amy/.ssh")))
+        let warning = personal_key_warning(&KeySource::Agent, Some(Path::new("/home/ann/.ssh")))
             .expect("the agent default must warn");
         assert!(warning.contains("KAIJUTSU_KEY_FINGERPRINT"), "{warning}");
     }
@@ -240,26 +240,26 @@ mod tests {
     #[test]
     fn a_named_agent_fingerprint_never_warns() {
         let source = KeySource::agent_key("SHA256:abc");
-        assert!(personal_key_warning(&source, Some(Path::new("/home/amy/.ssh"))).is_none());
+        assert!(personal_key_warning(&source, Some(Path::new("/home/ann/.ssh"))).is_none());
     }
 
     #[test]
     fn a_default_personal_key_file_warns_and_names_the_path() {
-        let source = KeySource::from_file("/home/amy/.ssh/id_ed25519");
-        let warning = personal_key_warning(&source, Some(Path::new("/home/amy/.ssh")))
+        let source = KeySource::from_file("/home/ann/.ssh/id_ed25519");
+        let warning = personal_key_warning(&source, Some(Path::new("/home/ann/.ssh")))
             .expect("a personal key must warn");
-        assert!(warning.contains("/home/amy/.ssh/id_ed25519"), "{warning}");
+        assert!(warning.contains("/home/ann/.ssh/id_ed25519"), "{warning}");
     }
 
     #[test]
     fn a_named_character_key_file_never_warns() {
-        let source = KeySource::from_file("/home/amy/.ssh/kaijutsu-lead");
-        assert!(personal_key_warning(&source, Some(Path::new("/home/amy/.ssh"))).is_none());
+        let source = KeySource::from_file("/home/ann/.ssh/kaijutsu-lead");
+        assert!(personal_key_warning(&source, Some(Path::new("/home/ann/.ssh"))).is_none());
     }
 
     #[test]
     fn key_file_warning_is_silent_when_the_ssh_dir_is_unknown() {
-        let source = KeySource::from_file("/home/amy/.ssh/id_ed25519");
+        let source = KeySource::from_file("/home/ann/.ssh/id_ed25519");
         assert!(personal_key_warning(&source, None).is_none());
     }
 }

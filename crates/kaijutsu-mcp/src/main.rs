@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn default_personal_key_basenames_under_ssh_dir_match() {
-        let ssh_dir = Path::new("/home/amy/.ssh");
+        let ssh_dir = Path::new("/home/ann/.ssh");
         for name in DEFAULT_PERSONAL_KEY_BASENAMES {
             assert!(
                 is_default_personal_key_path(&ssh_dir.join(name), ssh_dir),
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_custom_named_key_under_ssh_dir_does_not_match() {
-        let ssh_dir = Path::new("/home/amy/.ssh");
+        let ssh_dir = Path::new("/home/ann/.ssh");
         assert!(!is_default_personal_key_path(
             &ssh_dir.join("kaijutsu-lead"),
             ssh_dir
@@ -606,16 +606,16 @@ mod tests {
     fn a_default_named_key_outside_ssh_dir_does_not_match() {
         // Same basename, wrong directory — a project-local key someone
         // happened to name id_ed25519 is not the user's personal identity.
-        let ssh_dir = Path::new("/home/amy/.ssh");
+        let ssh_dir = Path::new("/home/ann/.ssh");
         assert!(!is_default_personal_key_path(
-            Path::new("/home/amy/src/kaijutsu/id_ed25519"),
+            Path::new("/home/ann/src/kaijutsu/id_ed25519"),
             ssh_dir
         ));
     }
 
     #[test]
     fn agent_source_always_warns() {
-        let warning = personal_key_warning(&KeySource::Agent, Some(Path::new("/home/amy/.ssh")))
+        let warning = personal_key_warning(&KeySource::Agent, Some(Path::new("/home/ann/.ssh")))
             .expect("Agent must warn");
         assert!(warning.contains("KAIJUTSU_KEY_FINGERPRINT"));
         assert!(warning.contains("--key-file"));
@@ -625,15 +625,15 @@ mod tests {
     #[test]
     fn agent_key_by_fingerprint_never_warns() {
         let source = KeySource::agent_key("SHA256:abc");
-        assert!(personal_key_warning(&source, Some(Path::new("/home/amy/.ssh"))).is_none());
+        assert!(personal_key_warning(&source, Some(Path::new("/home/ann/.ssh"))).is_none());
     }
 
     #[test]
     fn default_personal_key_file_warns_and_names_the_path() {
-        let source = KeySource::from_file("/home/amy/.ssh/id_ed25519");
-        let warning = personal_key_warning(&source, Some(Path::new("/home/amy/.ssh")))
+        let source = KeySource::from_file("/home/ann/.ssh/id_ed25519");
+        let warning = personal_key_warning(&source, Some(Path::new("/home/ann/.ssh")))
             .expect("a default personal key file must warn");
-        assert!(warning.contains("/home/amy/.ssh/id_ed25519"));
+        assert!(warning.contains("/home/ann/.ssh/id_ed25519"));
         assert!(warning.contains("--key-file"));
         assert!(warning.contains("KAIJUTSU_KEY_FILE"));
         assert!(warning.contains("docs/character.md"));
@@ -641,15 +641,15 @@ mod tests {
 
     #[test]
     fn a_named_character_key_file_never_warns() {
-        let source = KeySource::from_file("/home/amy/.ssh/kaijutsu-lead");
-        assert!(personal_key_warning(&source, Some(Path::new("/home/amy/.ssh"))).is_none());
+        let source = KeySource::from_file("/home/ann/.ssh/kaijutsu-lead");
+        assert!(personal_key_warning(&source, Some(Path::new("/home/ann/.ssh"))).is_none());
     }
 
     #[test]
     fn key_file_warning_is_silent_when_ssh_dir_is_unknown() {
         // No $HOME resolved — cannot judge "under ~/.ssh", so stay quiet
         // rather than guess.
-        let source = KeySource::from_file("/home/amy/.ssh/id_ed25519");
+        let source = KeySource::from_file("/home/ann/.ssh/id_ed25519");
         assert!(personal_key_warning(&source, None).is_none());
     }
 }

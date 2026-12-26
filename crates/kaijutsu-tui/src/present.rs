@@ -570,7 +570,7 @@ pub fn block_version(block: &BlockSnapshot, revision: u64, collapsed: bool) -> u
     v
 }
 
-/// The role divider text: `─ amy · senpai ────────────────────── 14:02:11`,
+/// The role divider text: `─ ann · senpai ────────────────────── 14:02:11`,
 /// `─ senpai ────────────────────────────────── gemini-4-neon · 14:02:11`, or
 /// for a tool call `─ senpai · shell ─── gemini-4-neon · jev-1.13 ✓ · 14:02:11`.
 /// Tool arguments render in the block body below rather than in the rule.

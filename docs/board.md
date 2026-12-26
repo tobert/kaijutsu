@@ -101,9 +101,8 @@ argument, including any `#` and post number:
 
 ## Musician notes and track handoffs
 
-In Heroic, select a musician on a track and press Ctrl+G. Write the note in
-vi and save it. The post records the tick you opened the editor and the tick
-you saved. The next admitted phrase prompt includes up to three unread notes.
+Leave a note for a musician as a post on its `music-notes` board. The next
+admitted phrase prompt includes up to three unread notes.
 The musician can revisit earlier posts with `notes` and leave one with
 `add_note`. Both use the musician's `music-notes` board.
 
@@ -124,7 +123,7 @@ topic as a listening question. Musicians can opt into its observations through
 
 Each topic is a `BlockStore` document with `DocKind::Topic` and **no**
 `contexts` row. It gets kernel sequencing, SQLite oplog persistence, CAS media
-blocks, `ChangeFeed` events, and `BlockId` author attribution without entering
+blocks, change events, and `BlockId` author attribution without entering
 `kj context list` or LLM hydration.
 
 ### Posts and flat backrefs (Zulip shape)

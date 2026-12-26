@@ -520,7 +520,7 @@ fn decode_context_id(bytes: Vec<u8>) -> Result<ContextId, IndexError> {
 
 /// Delete a context's rows from all three synthesis tables, within an
 /// already-open transaction. Shared by `save_synthesis` (clear-before-insert),
-/// `delete_synthesis`, `remove`, and `evict_oldest`.
+/// `save_synthesis`, `remove`, and `evict_oldest`.
 fn delete_synthesis_rows(
     tx: &rusqlite::Transaction,
     ctx_bytes: &[u8],
@@ -864,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_synthesis_removes_all_rows() {
+    fn test_remove_deletes_the_synthesis_rows() {
         let dir = TempDir::new().unwrap();
         let mut store = MetadataStore::open(dir.path()).unwrap();
 

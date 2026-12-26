@@ -85,7 +85,8 @@ nagaya-api-fake = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d
 #
 # `[patch.crates-io]` at the end of this file pins kaish to a git revision.
 # A path dependency on a kaish worktree builds only on the machine that has it
-# and follows whatever that tree holds, so pin a revision instead.
+# and follows whatever that tree holds, so pin a revision instead. A git pin is
+# temporary: go back to crates.io when the release lands.
 kaish-kernel = { version = "0.19", features = ["subprocess"] }
 kaish-glob = { version = "0.19" }
 kaish-types = { version = "0.19" }

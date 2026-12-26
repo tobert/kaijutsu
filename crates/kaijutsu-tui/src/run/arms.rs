@@ -565,7 +565,7 @@ mod tests {
             history: Vec::new(),
             jobs: Vec::new(),
         };
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.repl = Some(crate::repl::ReplState::from_snapshot(snapshot, "kaijutsu-tui".into()));
         app
     }
@@ -620,7 +620,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
         runtime.block_on(async {
             let bridge = KernelBridge::never_answers_for_test();
-            let mut app = App::new("amy");
+            let mut app = App::new("ann");
             let mut row = ctx("busy");
             row.promoted_at = Some(1_000);
             let id = row.id;
@@ -654,7 +654,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
         runtime.block_on(async {
             let bridge = KernelBridge::never_answers_for_test();
-            let mut app = App::new("amy");
+            let mut app = App::new("ann");
             let mut other = ctx("other");
             other.promoted_at = Some(1_000);
             let id = other.id;
@@ -685,7 +685,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
         runtime.block_on(async {
             let bridge = KernelBridge::never_answers_for_test();
-            let mut app = App::new("amy");
+            let mut app = App::new("ann");
             let (mut frame, mut refresh) = (frame(), refresh_state());
             let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: ContextId::new(), principal_id: PrincipalId::new() };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;

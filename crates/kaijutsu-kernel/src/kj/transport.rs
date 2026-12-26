@@ -6,7 +6,6 @@
 //! ingress (returns an error if no scheduler is wired).
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{ContentType, ContextId, TrackId};

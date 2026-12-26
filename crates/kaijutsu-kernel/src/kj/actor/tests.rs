@@ -202,3 +202,30 @@ async fn actor_list_show_and_cancel_cover_live_dormant_and_retired_states() {
     let retire_res = d.dispatch_actor(&["retire".into(), dormant_id.to_hex()], &confirm).await;
     assert!(retire_res.is_ok(), "{}", retire_res.message());
 }
+
+/// Only a dormant actor retires, and only for its owning console; a caller
+/// refused by either rule is not asked to confirm.
+#[tokio::test]
+async fn actor_retire_checks_its_rules_before_the_latch() {
+    let d = test_dispatcher_persistent().await;
+    let (root, console) = d.kernel_db().lock().seed_test_root_console().unwrap();
+    let worker = register_context(&d, Some("worker"), None, root);
+    let actor = {
+        let db = d.kernel_db().lock();
+        db.note_supervisor_intent(worker, Some(console)).unwrap();
+        db.assign_stand_in_character(worker, PrincipalId::new()).unwrap();
+        db.in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
+        db.actor_instance(worker).unwrap().unwrap().id
+    };
+    // No user key on the session, so this is not the person at the console.
+    let caller = KjCaller::new(Invocation::new(root, Some(console), SessionId::new()));
+    let retire = ["actor".to_string(), "retire".to_string(), actor.to_hex()];
+    for why in ["no dormant actor", "owning root console"] {
+        let result = d.dispatch(&retire, &caller).await;
+        assert!(!result.is_latch(), "asked to confirm: {result:?}");
+        assert!(result.message().contains(why), "{result:?}");
+        if why == "no dormant actor" {
+            d.kernel_db().lock().suspend_actor(worker, None).unwrap();
+        }
+    }
+}

@@ -256,7 +256,7 @@ mod tests {
             posts: vec![PostRow {
                 number: 1,
                 block_id: "b1".to_string(),
-                author: "amy".to_string(),
+                author: "ann".to_string(),
                 author_id: "a".repeat(32),
                 created_at: 0,
                 status: "done".to_string(),
@@ -268,7 +268,7 @@ mod tests {
     }
 
     fn app_with_boards() -> App {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut m = boards::BoardsModel::new();
         m.set_boards(boards::board_entries(&[]));
         app.overlay = crate::app::Overlay::Boards(m);
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn a_failed_board_list_falls_back_to_recent_with_the_reason() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.overlay = crate::app::Overlay::Boards(boards::BoardsModel::new());
         assert!(land_overlay(&mut app, OverlayLanded::Boards(Err("not allowed".to_string()))));
         let m = app.overlay.boards().unwrap();

@@ -15,12 +15,12 @@ Lines of text for state, ABC for music. This is a reference frame:
 ```
 frame 412, everything
 now: bar 33 beat 1, tick 128, 72 bpm, 4/4, Bb, section B
-stand amy/phone: trombone 1, tenor clef, showing bars 33-36
+stand ann/phone: trombone 1, tenor clef, showing bars 33-36
 ahead: changes to 64, bass to 40, drums to 36, trombone 1 open from 37
 changes 33-40: | Bbmaj7 | Gm7 | Cm7 | F7 | Dm7 | G7 | Cm7 F7 | Bb6 |
 bass 33-36 (committed): B,,2 F,,2 | G,,2 D,2 | C,2 G,,2 | F,,2 A,,2 |
 bass 37-40 (planned): D,2 A,,2 | G,,2 B,,2 | C,2 F,,2 | B,,4 |
-reactions: amy :) at bar 30 beat 3, had just heard trombone 1 bars 28-30
+reactions: ann :) at bar 30 beat 3, had just heard trombone 1 bars 28-30
 ```
 
 The next one is a delta:
@@ -28,9 +28,9 @@ The next one is a delta:
 ```
 frame 413, since 412
 now: bar 37 beat 1, tick 144
-stand amy/phone: bass clef, showing bars 37-40
+stand ann/phone: bass clef, showing bars 37-40
 drums 37-40 (planned): ...
-reactions: amy :| at bar 35 beat 2, had just heard trombone 1 bars 33-35
+reactions: ann :| at bar 35 beat 2, had just heard trombone 1 bars 33-35
 ```
 
 Music ahead is **committed** (it will play), **planned** (it may still change)

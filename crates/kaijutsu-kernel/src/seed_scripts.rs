@@ -1389,7 +1389,8 @@ mod tests {
     /// The musician ALSO seeds a fork-side hydration script — the create script
     /// doesn't run on fork, so a forked player needs its own window re-established
     /// (else it drives at tempo with full history). It branches on KJ_FORK_INFO:
-    /// window a thin fork, skip a full clone (which would pin its whole log).
+    /// window a thin fork, and set none on a full clone, whose window the kernel
+    /// carries over or defaults.
     #[test]
     fn musician_fork_seeds_include_hydration_window() {
         let body = seed_body("/config/rc/musician/fork/S40-hydrate.kai")
@@ -1400,7 +1401,7 @@ mod tests {
         );
         assert!(
             body.contains("KJ_FORK_INFO") && body.contains("full"),
-            "the fork hydrate seed must branch on fork kind (skip a full clone)"
+            "the fork hydrate seed must branch on fork kind (no window of its own on a full clone)"
         );
     }
 

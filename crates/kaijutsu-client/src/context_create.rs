@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn an_archive_runs_from_the_parent_and_confirms() {
-        let root = root("amy");
+        let root = root("ann");
         let seat = ctx("seat", Some(root.id));
         let contexts = vec![root.clone(), seat.clone()];
         assert_eq!(archive_runs_from(seat.id, &contexts), Ok(root.id));
@@ -382,20 +382,20 @@ mod tests {
 
     #[test]
     fn the_only_live_root_is_chosen_when_nothing_is_named() {
-        let amy = root("amy");
-        let banto = ctx("banto", Some(amy.id));
+        let ann = root("ann");
+        let banto = ctx("banto", Some(ann.id));
         let mut old = root("old");
         old.archived = true;
-        let choice = choose_parent(None, &[banto, old, amy.clone()]).unwrap();
-        assert_eq!(choice, ParentChoice { context_id: amy.id, label: "amy".into(), source: ParentSource::OnlyRoot });
+        let choice = choose_parent(None, &[banto, old, ann.clone()]).unwrap();
+        assert_eq!(choice, ParentChoice { context_id: ann.id, label: "ann".into(), source: ParentSource::OnlyRoot });
     }
 
     #[test]
     fn a_named_parent_wins_by_label_or_id() {
-        let amy = root("amy");
+        let ann = root("ann");
         let bob = root("bob");
-        let banto = ctx("banto", Some(amy.id));
-        let contexts = [amy.clone(), bob.clone(), banto.clone()];
+        let banto = ctx("banto", Some(ann.id));
+        let contexts = [ann.clone(), bob.clone(), banto.clone()];
 
         let by_label = choose_parent(Some("banto"), &contexts).unwrap();
         assert_eq!((by_label.context_id, by_label.source), (banto.id, ParentSource::Explicit));
@@ -416,8 +416,8 @@ mod tests {
         let none = choose_parent(None, &[ctx("lane", None)]).unwrap_err();
         assert!(none.contains("kaijutsu-server init"), "{none}");
 
-        let several = choose_parent(None, &[root("amy"), root("bob")]).unwrap_err();
-        assert!(several.contains("amy") && several.contains("bob") && several.contains("--parent"), "{several}");
+        let several = choose_parent(None, &[root("ann"), root("bob")]).unwrap_err();
+        assert!(several.contains("ann") && several.contains("bob") && several.contains("--parent"), "{several}");
     }
 
     /// Only the wire fact makes a root console: a parentless context with
@@ -426,7 +426,7 @@ mod tests {
     /// Falsified by deciding from a missing parent or from the performer.
     #[test]
     fn a_parentless_context_that_is_no_root_console_is_not_a_root() {
-        let mut person_child = ctx("amy-shell", None);
+        let mut person_child = ctx("ann-shell", None);
         person_child.performed_by_person = true;
         for context in [ctx("handoff/banto", None), person_child] {
             let error = choose_parent(None, &[context]).unwrap_err();
@@ -457,7 +457,7 @@ mod tests {
     /// Falsified by deciding from the parent's label or the session's.
     #[test]
     fn an_mcp_session_archives_itself() {
-        let hub = ctx("mcp/amy", None);
+        let hub = ctx("mcp/ann", None);
         let mut session = ctx("session", Some(hub.id));
         session.is_mcp_session = true;
         let lane = ctx("lane", Some(hub.id));

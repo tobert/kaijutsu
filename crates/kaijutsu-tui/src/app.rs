@@ -1075,7 +1075,7 @@ mod tests {
         let mut b = ctx("kaish");
         b.promoted_at = Some(2_000);
         let (aid, bid) = (a.id, b.id);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![a, b]);
         (app, aid, bid)
     }
@@ -1118,7 +1118,7 @@ mod tests {
         let (a, b, seen_id, toggle_id, cold_id) =
             (active_a.id, active_b.id, seen.id, toggle.id, cold.id);
 
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![active_a, active_b, seen, toggle, cold]);
         app.switch_to(toggle_id);
         app.switch_to(seen_id);
@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn the_open_stage_keeps_its_score_context_hot() {
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![kaijutsu_client::TrackInfo {
             id: "jam".to_string(),
             score_context_id: score,
@@ -1164,7 +1164,7 @@ mod tests {
         let mut leaving = ctx("demoted");
         leaving.promoted_at = Some(2_000);
         let (active_id, leaving_id) = (active.id, leaving.id);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![active.clone(), leaving.clone()]);
         watch(&mut app, active_id);
         watch(&mut app, leaving_id);
@@ -1194,7 +1194,7 @@ mod tests {
         let seen = ctx("onscreen");
         let toggle = ctx("previous");
         let (seen_id, toggle_id) = (seen.id, toggle.id);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         // An empty rank: nothing is on a seat at all.
         app.set_contexts(vec![]);
         watch(&mut app, seen_id);
@@ -1215,7 +1215,7 @@ mod tests {
         entering.promoted_at = Some(1_000);
         let seen = ctx("onscreen");
         let (entering_id, seen_id) = (entering.id, seen.id);
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![entering, seen]);
         watch(&mut app, seen_id);
         app.switch_to(seen_id);
@@ -1288,7 +1288,7 @@ mod tests {
         let mut a = ctx("");
         a.promoted_at = Some(1_000);
         let id = a.id;
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![a]);
         app.switch_to(id);
         assert_eq!(app.status_model(0).here.unwrap().label, id.short());
@@ -1300,7 +1300,7 @@ mod tests {
         a.model = String::new();
         a.promoted_at = Some(1_000);
         let id = a.id;
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![a]);
         app.switch_to(id);
         assert_eq!(app.status_model(0).mode, "-- NORMAL --");
@@ -1405,7 +1405,7 @@ mod tests {
     fn the_divider_names_the_local_user_for_their_own_text() {
         let (app, aid, _) = app_with_two();
         let b = block(aid, 1, BlockKind::Text, Role::User);
-        assert_eq!(app.speaker_for(&b, app.info(aid)), "amy");
+        assert_eq!(app.speaker_for(&b, app.info(aid)), "ann");
     }
 
     #[test]
@@ -1765,7 +1765,7 @@ mod tests {
     /// session: the next key says otherwise.
     #[test]
     fn a_key_says_the_terminal_is_focused_whatever_it_last_reported() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.focused = false;
         app.saw_input();
         assert!(app.focused, "input only reaches a focused terminal");

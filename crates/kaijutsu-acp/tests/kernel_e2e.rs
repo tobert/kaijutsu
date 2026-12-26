@@ -22,7 +22,7 @@ const ACP_BIN: &str = env!("CARGO_BIN_EXE_kaijutsu-acp");
 
 /// The root character: the connection the bridge makes, and the reviewer of
 /// every session it opens.
-const ROOT: &str = "amy";
+const ROOT: &str = "ann";
 
 /// The character that performs each ACP session.
 const PERFORMER: &str = "actor";

@@ -1736,8 +1736,8 @@ mod withheld_thinking_tests {
     fn a_user_shell_pair_marked_ephemeral_stays_out_of_history() {
         use kaijutsu_types::ToolKind;
         let ctx = ContextId::new();
-        let amy = PrincipalId::new();
-        let id = |seq| BlockId::new(ctx, amy, seq);
+        let ann = PrincipalId::new();
+        let id = |seq| BlockId::new(ctx, ann, seq);
         let mut call = BlockSnapshot::tool_call(
             id(1), None, ToolKind::Shell, "shell", serde_json::json!({"code": "kj help"}), BlockRole::User, None,
         );

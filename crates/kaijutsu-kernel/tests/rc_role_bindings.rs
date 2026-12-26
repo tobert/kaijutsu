@@ -103,12 +103,12 @@ async fn ensure_root(h: &Harness, name: &str) -> kaijutsu_types::ContextId {
 /// a root console, because `kj context create` needs a current context or
 /// `--parent`.
 async fn create_typed(h: &Harness, label: &str, dir: &str) -> kaijutsu_types::ContextId {
-    let root = ensure_root(h, "amy").await;
-    // amy creates from her console: `kj context create` needs a live character
+    let root = ensure_root(h, "ann").await;
+    // ann creates from her console: `kj context create` needs a live character
     // caller. Unprivileged: the rc create lifecycle assigns the loadout via its
     // own privileged kaish (EmbeddedKaish::for_context), not this caller.
-    let amy = h.db.lock().get_character_by_name("amy").unwrap().expect("amy").principal_id;
-    let caller = KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(amy, Some(root), SessionId::new()));
+    let ann = h.db.lock().get_character_by_name("ann").unwrap().expect("ann").principal_id;
+    let caller = KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(ann, Some(root), SessionId::new()));
     // The context is an instance of a live, non-root character whose rc
     // directory is the one under test; a root cannot be assigned as a performer.
     let performer = format!("rc-{dir}");
@@ -354,7 +354,7 @@ fn root_role_is_a_model_less_admin_console() {
 
 async fn root_role_is_a_model_less_admin_console_body() {
     let h = harness().await;
-    let ctx = ensure_root(&h, "amy").await;
+    let ctx = ensure_root(&h, "ann").await;
 
     let binding = h
         .kernel
@@ -540,7 +540,7 @@ fn only_house_seats_hold_the_house_capability() {
 
 async fn only_house_seats_hold_the_house_capability_body() {
     let h = harness().await;
-    let root = ensure_root(&h, "amy").await;
+    let root = ensure_root(&h, "ann").await;
     let mut seats = vec![("root", root)];
     for ty in ["mcp", "banto", "supervisor", "actor", "toolie", "musician"] {
         let ctx = create_typed(&h, &format!("seat-{ty}"), ty).await;

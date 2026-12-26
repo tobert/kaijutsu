@@ -91,7 +91,7 @@ fn stderr(out: &Output) -> String {
 #[test]
 fn character_create_then_json_list_prints_data_not_the_message() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let create = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(create.status.success(), "kj character create failed: {}", stderr(&create));
@@ -113,7 +113,7 @@ fn character_create_then_json_list_prints_data_not_the_message() {
     let ids = value
         .as_array()
         .unwrap_or_else(|| panic!("character list's data must be an array: {value}"));
-    // amy (the root) and bob — both live.
+    // ann (the root) and bob — both live.
     assert_eq!(ids.len(), 2, "{ids:?}");
     assert!(ids.iter().all(|id| id.as_str().unwrap().chars().all(|c| c.is_ascii_hexdigit())), "{ids:?}");
     assert_ne!(stdout(&json), stdout(&table), "--json must print the data, not the plain message");
@@ -126,7 +126,7 @@ fn character_create_then_json_list_prints_data_not_the_message() {
 #[test]
 fn context_create_and_info_name_the_performer() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let bob = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(bob.status.success(), "{}", stderr(&bob));
@@ -145,7 +145,7 @@ fn context_create_and_info_name_the_performer() {
 #[test]
 fn a_held_lock_makes_kj_refuse_without_touching_the_database() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
     let before = home.character_names();
 
     let _held = KernelLock::acquire(&home.kernel_dir()).expect("test process takes the lock first");
@@ -163,7 +163,7 @@ fn a_held_lock_makes_kj_refuse_without_touching_the_database() {
 #[test]
 fn as_is_required_when_several_roots_exist() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let carol = home.run(&["kj", "--", "character", "create", "carol", "--root"]);
     assert!(carol.status.success(), "{}", stderr(&carol));
@@ -171,11 +171,11 @@ fn as_is_required_when_several_roots_exist() {
     let ambiguous = home.run(&["kj", "--", "character", "list"]);
     assert!(!ambiguous.status.success(), "kj must refuse with no --as when several roots exist");
     let message = stderr(&ambiguous);
-    assert!(message.contains("amy") && message.contains("carol"), "{message}");
+    assert!(message.contains("ann") && message.contains("carol"), "{message}");
     assert!(message.contains("--as"), "{message}");
 
-    let disambiguated = home.run(&["kj", "--as", "amy", "--", "character", "list"]);
-    assert!(disambiguated.status.success(), "--as amy must resolve the caller: {}", stderr(&disambiguated));
+    let disambiguated = home.run(&["kj", "--as", "ann", "--", "character", "list"]);
+    assert!(disambiguated.status.success(), "--as ann must resolve the caller: {}", stderr(&disambiguated));
 }
 
 /// `kj drive` returns once the turn is admitted (`kj/drive.rs`), but the
@@ -187,7 +187,7 @@ fn as_is_required_when_several_roots_exist() {
 #[test]
 fn drive_offline_holds_the_command_until_the_turn_completes() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
     common::seed_mock_backend_with_model(&home.kernel_dir(), "mock-model");
 
     let bob = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
@@ -225,7 +225,7 @@ fn drive_offline_holds_the_command_until_the_turn_completes() {
 #[test]
 fn drive_offline_fails_a_gated_call_instead_of_holding() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
     common::seed_mock_backend_with_model(&home.kernel_dir(), "mock-model");
     let scripts = home.path().join("mock-scripts");
     std::fs::create_dir_all(&scripts).unwrap();
@@ -309,12 +309,12 @@ fn ledger_allow_and_deny_are_refused_before_boot() {
 #[test]
 fn as_refuses_a_retired_root_by_name() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let carol = home.run(&["kj", "--", "character", "create", "carol", "--root"]);
     assert!(carol.status.success(), "{}", stderr(&carol));
 
-    let retire = home.run(&["kj", "--as", "amy", "--", "character", "retire", "carol", "--confirm"]);
+    let retire = home.run(&["kj", "--as", "ann", "--", "character", "retire", "carol", "--confirm"]);
     assert!(retire.status.success(), "kj character retire failed: {}", stderr(&retire));
 
     let out = home.run(&["kj", "--as", "carol", "--", "character", "list"]);
@@ -327,7 +327,7 @@ fn as_refuses_a_retired_root_by_name() {
 #[test]
 fn as_refuses_a_non_root_character() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let bob = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(bob.status.success(), "{}", stderr(&bob));
@@ -343,7 +343,7 @@ fn as_refuses_a_non_root_character() {
 #[test]
 fn a_second_kj_invocation_right_after_the_first_succeeds() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     let first = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(first.status.success(), "first kj invocation failed: {}", stderr(&first));
@@ -363,7 +363,7 @@ fn a_second_kj_invocation_right_after_the_first_succeeds() {
 #[test]
 fn a_destroy_verb_without_confirm_exits_2() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
 
     assert!(home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]).status.success());
     let create = home.run(&["kj", "--", "context", "create", "bob", "--name", "lane"]);
@@ -386,20 +386,20 @@ fn a_destroy_verb_without_confirm_exits_2() {
 #[test]
 fn consolidate_console_uses_the_server_lock_and_preserves_the_login() {
     let home = Home::new();
-    home.bootstrap("amy");
+    home.bootstrap("ann");
     for command in [
         vec!["character", "create", "banto", "--rc", "banto"],
         vec!["context", "create", "banto", "--name", "console"],
-        vec!["character", "set", "amy", "--console", "console"],
+        vec!["character", "set", "ann", "--console", "console"],
     ] {
         let out = home.run(&[&["kj", "--"][..], &command].concat());
         assert!(out.status.success(), "{command:?}: {}", stderr(&out));
     }
     let sheet = |name| kaijutsu_kernel::KernelDb::open_read_only(home.kernel_db_path()).unwrap()
         .get_character_by_name(name).unwrap().unwrap();
-    let before = sheet("amy");
+    let before = sheet("ann");
     let previous = before.console_ctx.unwrap().to_hex();
-    let cmd = ["consolidate-console", "--as", "amy", "--replace", &previous];
+    let cmd = ["consolidate-console", "--as", "ann", "--replace", &previous];
     {
         let _lock = KernelLock::acquire(&home.kernel_dir()).unwrap();
         let blocked = home.run(&cmd);

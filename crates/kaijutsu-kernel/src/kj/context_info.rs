@@ -1208,14 +1208,14 @@ mod tests {
     #[tokio::test]
     async fn lineage_names_the_fork_and_the_supervisor_once() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::register_root_context(&d);
+        let ann = crate::kj::test_helpers::register_root_context(&d);
         let kid = register_rooted_context(&d, Some("lineage-kid"), PrincipalId::new());
         let (text, _) = info(&d, kid).await;
         let supervisor = text.lines().find(|l| l.starts_with("Supervisor:")).unwrap();
-        assert_eq!(supervisor, format!("Supervisor: amy ({})", amy.short()), "the label is the character, said once: {text}");
+        assert_eq!(supervisor, format!("Supervisor: ann ({})", ann.short()), "the label is the character, said once: {text}");
         assert!(!text.contains("()"), "no empty parentheses: {text}");
         let fork = text.lines().find(|l| l.starts_with("Fork:")).unwrap();
-        assert!(fork.starts_with(&format!("Fork:    amy ({})", amy.short())), "{fork}");
+        assert!(fork.starts_with(&format!("Fork:    ann ({})", ann.short())), "{fork}");
         assert!(!fork.ends_with("()"), "{fork}");
     }
 

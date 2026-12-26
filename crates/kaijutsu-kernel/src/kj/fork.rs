@@ -3088,11 +3088,11 @@ mod tests {
     async fn fork_prompt_from_a_persons_context_refuses_before_making_a_child() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
-        let amy = test_reviewer_principal();
-        let lane = register_context(&d, Some("amy-lane"), Some(root), amy);
-        d.kernel_db().lock().assign_test_review(lane, Some(amy), None).unwrap();
+        let ann = test_reviewer_principal();
+        let lane = register_context(&d, Some("ann-lane"), Some(root), ann);
+        d.kernel_db().lock().assign_test_review(lane, Some(ann), None).unwrap();
         d.block_store().create_document(lane, crate::DocumentKind::Conversation, None).unwrap();
-        let c = { let base = caller_with_context(lane); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: amy, ..base.inv.clone() }, ..base } };
+        let c = { let base = caller_with_context(lane); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: ann, ..base.inv.clone() }, ..base } };
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
@@ -3103,7 +3103,7 @@ mod tests {
             let result = d.dispatch(&argv, &c).await;
             assert!(!result.is_ok(), "a person's fork runs no turn: {}", result.message());
             assert!(
-                result.message().ends_with(&crate::runtime::turn_identity::person_refusal("amy")),
+                result.message().ends_with(&crate::runtime::turn_identity::person_refusal("ann")),
                 "the turn's refusal: {}", result.message()
             );
         }

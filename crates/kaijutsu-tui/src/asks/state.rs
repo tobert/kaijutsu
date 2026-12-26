@@ -350,7 +350,7 @@ mod tests {
         let mut summary = fixtures::summary("drift-1", ContextId::new(), "push drift from lane");
         summary.origin = kaijutsu_types::AskOrigin::Drift;
         summary.statements.clear();
-        summary.reviewer = Some(kaijutsu_types::PrincipalRef { id: me, name: "amy".into() });
+        summary.reviewer = Some(kaijutsu_types::PrincipalRef { id: me, name: "ann".into() });
         summary.performer = Some(kaijutsu_types::PrincipalRef { id: PrincipalId::new(), name: "coder".into() });
         let offer = Offer::of(&summary, Some(me));
         assert!(offer.review && !offer.always && !offer.remember, "{offer:?}");

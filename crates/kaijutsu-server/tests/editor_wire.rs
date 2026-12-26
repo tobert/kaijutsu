@@ -132,9 +132,9 @@ fn an_argument_list_moves_over_the_wire_and_a_second_open_joins_it() {
         let (callback, mut rx) = editor_events_channel(64);
         handle.subscribe_editor(callback).await.unwrap();
 
-        let amy = owner.kernel_db.lock().get_context(context).unwrap().unwrap().created_by;
+        let ann = owner.kernel_db.lock().get_context(context).unwrap().unwrap().created_by;
         let opener = || kaijutsu_kernel::editor::EditorOpener {
-            principal: amy, performer: amy, reviewer: None, context_id: context,
+            principal: ann, performer: ann, reviewer: None, context_id: context,
             session_id: kaijutsu_types::SessionId::new(),
         };
         let paths = vec![RC_PATH.to_string(), SECOND.to_string()];

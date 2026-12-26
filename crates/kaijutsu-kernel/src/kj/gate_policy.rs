@@ -2856,8 +2856,8 @@ mod tests {
         assert_eq!(refusal("kj context create coder --name child"), None);
         assert!(refusal("for x in lane-a; do kj drive $x; done").is_some(), "a loop variable is not a literal target");
         assert!(refusal("kj drive ${LANE}").is_some());
-        assert!(refusal("./kj drive amy-lane").is_some());
-        assert!(refusal("kjc -c verify kj context archive amy-lane --confirm").is_some());
+        assert!(refusal("./kj drive ann-lane").is_some());
+        assert!(refusal("kjc -c verify kj context archive ann-lane --confirm").is_some());
         assert!(refusal("kj context set lane --model m").is_some());
     }
 
@@ -2868,12 +2868,12 @@ mod tests {
     fn a_character_allow_is_refused_for_a_wrapper_around_kj() {
         let refusal = |source: &str| character_rule_refusal(&plan(source));
         for source in [
-            "env kj drive amy-lane",
+            "env kj drive ann-lane",
             "xargs kj drive",
-            "timeout 5 kj drive amy-lane",
-            "bash -c 'kj drive amy-lane'",
-            "sh -c \"kjc -c verify kj drive amy-lane\"",
-            "nohup /usr/bin/kj drive amy-lane",
+            "timeout 5 kj drive ann-lane",
+            "bash -c 'kj drive ann-lane'",
+            "sh -c \"kjc -c verify kj drive ann-lane\"",
+            "nohup /usr/bin/kj drive ann-lane",
         ] {
             assert!(refusal(source).is_some(), "{source}");
         }
@@ -2944,7 +2944,7 @@ mod tests {
     async fn archive_of_a_direct_actor_allows_along_the_supervisor_edge() {
         use crate::kj::test_helpers::{register_context, test_dispatcher, test_reviewer_principal};
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let (banto, coder, judge) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
         for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (judge, "judge")] {
             d.kernel_db()
@@ -2963,15 +2963,15 @@ mod tests {
                 })
                 .unwrap();
         }
-        let root = register_context(&d, Some("amy"), None, amy);
-        let seat = register_context(&d, Some("banto-seat"), Some(root), amy);
-        let lane = register_context(&d, Some("lane"), Some(seat), amy);
-        let grandchild = register_context(&d, Some("lane-child"), Some(lane), amy);
-        let shadow = register_context(&d, Some("judge-lane"), Some(seat), amy);
-        let console = register_context(&d, Some("console"), Some(seat), amy);
+        let root = register_context(&d, Some("ann"), None, ann);
+        let seat = register_context(&d, Some("banto-seat"), Some(root), ann);
+        let lane = register_context(&d, Some("lane"), Some(seat), ann);
+        let grandchild = register_context(&d, Some("lane-child"), Some(lane), ann);
+        let shadow = register_context(&d, Some("judge-lane"), Some(seat), ann);
+        let console = register_context(&d, Some("console"), Some(seat), ann);
         // Forked under the seat but answering to the root, and the converse.
-        let forked = register_context(&d, Some("seat-fork"), Some(seat), amy);
-        let adopted = register_context(&d, Some("adopted"), Some(root), amy);
+        let forked = register_context(&d, Some("seat-fork"), Some(seat), ann);
+        let adopted = register_context(&d, Some("adopted"), Some(root), ann);
         {
             let db = d.kernel_db().lock();
             for (ctx, who) in [(seat, banto), (lane, coder), (grandchild, coder), (shadow, judge), (console, coder), (adopted, coder)] {
@@ -3031,7 +3031,7 @@ mod tests {
     fn the_planned_layers_allow_no_session_attach_by_its_argv() {
         for source in [
             "kj session attach --agent claude-code --session s1",
-            "kj context create claude --name sess --parent mcp/amy",
+            "kj context create claude --name sess --parent mcp/ann",
             "kj ctx create claude --name sess --cwd /tmp --cwd-optional",
         ] {
             assert_eq!(unconfigured(source).per_statement[0], PolicyVerdict::Uncovered, "{source}");
@@ -3735,7 +3735,7 @@ uncovered = "allow"
     #[test]
     fn the_shipped_default_grants_each_kj_key_to_exactly_its_seats() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let person = GatePerformer { name: "amy".into(), rc_dir: Some("person".into()), root: true };
+        let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
         let seat = |name: &str| -> Option<GatePerformer> { Some(if name == "root" { person.clone() } else { dir(name) }) };
         // (statement, seats that may run it, seats that ask)
         let table: &[(&str, &[&str], &[&str])] = &[
@@ -3793,7 +3793,7 @@ uncovered = "allow"
     #[test]
     fn the_shipped_default_opens_the_uncovered_tier_for_mcp_only() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let person = GatePerformer { name: "amy".into(), rc_dir: Some("person".into()), root: true };
+        let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
         let asking = [None, Some(dir("coder")), Some(dir("banto")), Some(person)];
         for performer in &asking {
             assert_eq!(
@@ -4056,12 +4056,12 @@ uncovered = "allow"
     #[tokio::test]
     async fn a_section_that_applies_to_nobody_loads_is_listed_and_warns_when_the_set_changes() {
         let (vfs, _rc, config) = rc_tree(&["coder", "director", "lib"]).await;
-        let db = sheet(&["amy", "coder"], &["old-lane"]);
+        let db = sheet(&["ann", "coder"], &["old-lane"]);
         write_gate(
             &config,
             "[global]\nuncovered = \"allow\"\n\
              [rc.directer]\nuncovered = \"ask\"\n[rc.coder]\nallow = [\"rg\"]\n[rc.lib]\nallow = [\"rg\"]\n\
-             [character.bobb]\nallow = [\"rg\"]\n[character.amy]\nallow = [\"rg\"]\n[character.old-lane]\nallow = [\"rg\"]\n",
+             [character.bobb]\nallow = [\"rg\"]\n[character.ann]\nallow = [\"rg\"]\n[character.old-lane]\nallow = [\"rg\"]\n",
         );
         let (logs, guard) = capture_logs();
         let cfg = load_config(&vfs, &db).await.expect("a section that applies to nobody does not fail the load");
@@ -4078,7 +4078,7 @@ uncovered = "allow"
             assert_eq!(lines.len(), 1, "one warning for {header} across three identical loads: {logs}");
             assert!(lines.iter().all(|l| l.contains("WARN") && l.contains("applies to nobody")), "{logs}");
         }
-        assert!(!logs.contains("[rc.coder]") && !logs.contains("[character.amy]") && !logs.contains("old-lane"), "{logs}");
+        assert!(!logs.contains("[rc.coder]") && !logs.contains("[character.ann]") && !logs.contains("old-lane"), "{logs}");
         // The typo'd section applies to nobody, so `director` keeps what
         // `[global]` says: the reason the section is listed.
         assert!(cfg.allows_uncovered(Some(&dir("director"))));
@@ -4124,7 +4124,7 @@ uncovered = "allow"
         vfs.mount(kaijutsu_types::paths::CONFIG_ROOT, LocalBackend::new(config.path())).await;
         write_gate(&config, "[rc.unreadable-tree-dir]\nallow = [\"rg\"]\n[character.unreadable-tree-who]\nallow = [\"rg\"]\n");
         let (logs, guard) = capture_logs();
-        let cfg = load_config(&vfs, &sheet(&["amy"], &[])).await.expect("an unreadable rc tree does not fail the load");
+        let cfg = load_config(&vfs, &sheet(&["ann"], &[])).await.expect("an unreadable rc tree does not fail the load");
         drop(guard);
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         assert_eq!(cfg.applies_to_nobody(), [Section::Character("unreadable-tree-who".into())], "the rc sections are unchecked");
@@ -4141,7 +4141,7 @@ uncovered = "allow"
     #[tokio::test]
     async fn an_unreadable_character_sheet_refuses_naming_the_sheet() {
         let (vfs, _rc, config) = rc_tree(&["coder"]).await;
-        write_gate(&config, "[character.amy]\nallow = [\"rg\"]\n");
+        write_gate(&config, "[character.ann]\nallow = [\"rg\"]\n");
         let db = sheet(&[], &[]);
         db.lock().conn_for_ledger().execute_batch("DROP TABLE characters").unwrap();
         let err = load_config(&vfs, &db).await.unwrap_err();
@@ -4556,9 +4556,9 @@ enabled = false
 
     #[test]
     fn an_rc_directory_can_replace_the_council_contexts() {
-        let cfg = config(&format!("{COUNCIL_FULL}\n[rc.banto.council]\nenabled = true\ncontexts = [\"council-amy\", \"council-banto\"]\n"));
+        let cfg = config(&format!("{COUNCIL_FULL}\n[rc.banto.council]\nenabled = true\ncontexts = [\"council-ann\", \"council-banto\"]\n"));
         let banto = cfg.council_for(Some(&dir("banto"))).unwrap();
-        assert_eq!(banto.contexts, ["council-amy", "council-banto"]);
+        assert_eq!(banto.contexts, ["council-ann", "council-banto"]);
         let coder = cfg.council_for(Some(&dir("coder"))).unwrap();
         assert_eq!(coder.contexts, ["reviewer", "system-rules"]);
         // Everything but the list is inherited: mode, deadline, house rules,
@@ -4621,9 +4621,9 @@ enabled = false
     /// the file says something it does not do. The load refuses it.
     #[test]
     fn a_disabled_section_council_cannot_name_contexts() {
-        let m = council_err(&format!("{COUNCIL_FULL}\n[rc.banto.council]\nenabled = false\ncontexts = [\"council-amy\"]\n"));
+        let m = council_err(&format!("{COUNCIL_FULL}\n[rc.banto.council]\nenabled = false\ncontexts = [\"council-ann\"]\n"));
         assert!(m.contains("[rc.banto.council]") && m.contains("enabled = false"), "{m}");
-        let m = council_err(&format!("{COUNCIL_FULL}\n[root.council]\nenabled = false\ncontexts = [\"council-amy\"]\n"));
+        let m = council_err(&format!("{COUNCIL_FULL}\n[root.council]\nenabled = false\ncontexts = [\"council-ann\"]\n"));
         assert!(m.contains("[root.council]") && m.contains("enabled = false"), "{m}");
     }
 

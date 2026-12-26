@@ -20,6 +20,7 @@ pub(crate) struct Ticket(u64);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Evidence {
     Bookkeeping,
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller reports new evidence yet"))]
     Useful(u64),
 }
 
@@ -61,6 +62,7 @@ impl AdaptiveTimer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pending(&self) -> Option<Ticket> {
         matches!(self.phase, Phase::Pending).then_some(self.generation)
     }
@@ -99,6 +101,7 @@ impl AdaptiveTimer {
         self.phase = Phase::Inert;
     }
 
+    #[cfg(test)]
     /// Start a new observation epoch, including a fresh evidence watermark.
     pub(crate) fn restart(&mut self, now: Instant) {
         self.quiet = 0;

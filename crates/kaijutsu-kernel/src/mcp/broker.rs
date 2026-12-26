@@ -18,7 +18,7 @@ use super::binding::{Capability, ContextToolBinding, ResolvedName};
 use super::coalescer::{NotificationCoalescer, ObserveOutcome};
 use super::context::CallContext;
 use super::error::{GATE_POLICY_SUBJECT, HookId, McpError, McpResult, PolicyError};
-use super::hook_table::{AskSpec, HookAction, HookBody, HookEntry, McpHookPhase, HookTables};
+use super::hook_table::{AskSpec, HookAction, HookBody, McpHookPhase, HookTables};
 use super::hooks_builtin::BuiltinHookRegistry;
 use super::policy::InstancePolicy;
 use super::server_like::{McpServerLike, ServerNotification};
@@ -11304,8 +11304,8 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()))
     }
 
-    fn log_entry(id: &str, match_tool: Option<&str>) -> super::HookEntry {
-        super::HookEntry {
+    fn log_entry(id: &str, match_tool: Option<&str>) -> crate::mcp::hook_table::HookEntry {
+        crate::mcp::hook_table::HookEntry {
             id: super::HookId(id.into()),
             match_instance: None,
             match_tool: match_tool.map(|s| super::super::hook_table::GlobPattern(s.into())),

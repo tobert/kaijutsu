@@ -349,12 +349,12 @@ async fn ping_refuses_console_and_self_and_respects_character_no_pings() {
     let amy_id = PrincipalId::new();
     let alice_id = PrincipalId::new();
     let bob_id = PrincipalId::new();
-    insert_char(&d, amy_id, "ref-amy", true);
+    insert_char(&d, amy_id, "ref-ann", true);
     insert_char(&d, alice_id, "ref-alice", false);
     insert_char(&d, bob_id, "ref-bob", false);
 
     let alice = register_live_context(&d, "ref-alice-ctx", None, alice_id);
-    let console = register_live_context(&d, "amy-console", None, bob_id);
+    let console = register_live_context(&d, "ann-console", None, bob_id);
     let bob = register_live_context(&d, "ref-bob-ctx", None, bob_id);
     d.kernel_db()
         .lock()
@@ -369,7 +369,7 @@ async fn ping_refuses_console_and_self_and_respects_character_no_pings() {
     assert!(self_err.message().contains("own context"), "{}", self_err.message());
 
     // Console target is refused.
-    let console_err = d.dispatch(&[s("ping"), s("amy-console")], &caller).await;
+    let console_err = d.dispatch(&[s("ping"), s("ann-console")], &caller).await;
     assert!(!console_err.is_ok());
     assert!(console_err.message().contains("console"), "{}", console_err.message());
 
@@ -410,12 +410,12 @@ async fn ping_refuses_the_human_console_and_acknowledges_archives_without_a_wake
     let amy_id = PrincipalId::new();
     let alice_id = PrincipalId::new();
     let bob_id = PrincipalId::new();
-    insert_char(&d, amy_id, "noop-amy", true);
+    insert_char(&d, amy_id, "noop-ann", true);
     insert_char(&d, alice_id, "noop-alice", false);
     insert_char(&d, bob_id, "noop-bob", false);
 
     let alice = register_live_context(&d, "noop-alice-ctx", None, alice_id);
-    let person_ctx = register_live_context(&d, "amy-shell", None, amy_id);
+    let person_ctx = register_live_context(&d, "ann-shell", None, amy_id);
     let archived_ctx = register_live_context(&d, "old-lane", None, bob_id);
     d.kernel_db().lock().archive_context(archived_ctx).unwrap();
     let carol_id = PrincipalId::new();
@@ -426,7 +426,7 @@ async fn ping_refuses_the_human_console_and_acknowledges_archives_without_a_wake
     let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
     let before = d.block_store().block_snapshots(person_ctx).unwrap().len();
-    let res = d.dispatch(&[s("ping"), s("amy-shell")], &caller).await;
+    let res = d.dispatch(&[s("ping"), s("ann-shell")], &caller).await;
     assert!(!res.is_ok() && res.message().contains("console"), "{}", res.message());
     assert_eq!(d.block_store().block_snapshots(person_ctx).unwrap().len(), before);
 
@@ -480,10 +480,10 @@ async fn ping_help_text_is_clean() {
 
 /// Both console kinds, each performed by a model, plus a sender context.
 fn ping_consoles(d: &crate::kj::KjDispatcher) -> (ContextId, ContextId, ContextId, PrincipalId) {
-    let amy = PrincipalId::new();
+    let ann = PrincipalId::new();
     let model = PrincipalId::new();
     let sender_id = PrincipalId::new();
-    insert_char(d, amy, "ping-console-amy", true);
+    insert_char(d, ann, "ping-console-ann", true);
     insert_char(d, model, "ping-console-model", false);
     insert_char(d, sender_id, "ping-console-sender", false);
     let root_console = register_live_context(d, "ping-root-console", None, model);
@@ -491,8 +491,8 @@ fn ping_consoles(d: &crate::kj::KjDispatcher) -> (ContextId, ContextId, ContextI
     let sender = register_live_context(d, "ping-console-sender-ctx", Some(root_console), sender_id);
     {
         let db = d.kernel_db().lock();
-        db.set_character_root_ctx(amy, Some(root_console)).unwrap();
-        db.set_character_console_ctx(amy, Some(legacy_console)).unwrap();
+        db.set_character_root_ctx(ann, Some(root_console)).unwrap();
+        db.set_character_console_ctx(ann, Some(legacy_console)).unwrap();
     }
     (root_console, legacy_console, sender, sender_id)
 }

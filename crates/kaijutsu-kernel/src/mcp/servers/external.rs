@@ -3560,7 +3560,7 @@ mod tests {
                     other => panic!("unexpected elicitation params: {other:?}"),
                 }
                 Ok(ElicitResult::new(ElicitationAction::Accept)
-                    .with_content(serde_json::json!({ "name": "Amy" })))
+                    .with_content(serde_json::json!({ "name": "Ann" })))
             })
         }));
 
@@ -3579,7 +3579,7 @@ mod tests {
             .expect("MRTR call_tool must succeed");
 
         assert!(!result.is_error);
-        assert_eq!(texts(&result), vec!["hello:Amy"]);
+        assert_eq!(texts(&result), vec!["hello:Ann"]);
 
         let notif = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
             .await

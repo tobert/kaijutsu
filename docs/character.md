@@ -201,7 +201,7 @@ Every context answers to one supervisor context (`contexts.senpai_ctx`), except 
 - **Model slots**: `model`, `distill`, `image`, `audio`, `video`, and `speech` live on the character (`character_models`, `character_slots`) and are copied into `context_slots` at context creation. There are no fallbacks and no mid-context recasts. Gate judging binds a guardian character (`guardian_id`) and resolves live.
 
 ### The bridge identity: a key per model character
-`credentials` is keyed by fingerprint (`auth_db.rs`), so the string selecting a key from the agent finds the principal. `kaijutsu-mcp` takes `--key-fingerprint` and `--key-file` to connect as a named model character rather than defaulting to `amy`.
+`credentials` is keyed by fingerprint (`auth_db.rs`), so the string selecting a key from the agent finds the principal. `kaijutsu-mcp` takes `--key-fingerprint` and `--key-file` to connect as a named model character rather than with the person's own key.
 
 ```sh
 ssh-keygen -t ed25519 -N "" -C "kaijutsu-lead" -f ~/.ssh/kaijutsu-lead

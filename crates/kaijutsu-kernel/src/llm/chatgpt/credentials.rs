@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(q["client_id"], "dynamic_agent_client");
 
         let id_token = oauth::tests::id_token(serde_json::json!({
-            "iss": "https://auth.openai.com", "aud": "oaiapp_1", "nonce": q["nonce"], "exp": now() + 600, "email": "amy@example",
+            "iss": "https://auth.openai.com", "aud": "oaiapp_1", "nonce": q["nonce"], "exp": now() + 600, "email": "ann@example",
         }));
         let (base2, seen2) = serve(vec![reply(200, serde_json::json!({
             "access_token": "a1", "refresh_token": "r1", "expires_in": 3600, "id_token": id_token,
@@ -385,7 +385,7 @@ mod tests {
         let creds = Credentials { issuer: issuer(&base2), ..creds };
         let pasted = format!("{}?code=CODE&state={}&client_id=oaiapp_1", oauth::REDIRECT_URI, q["state"]);
         let grant = creds.finish_sign_in("gpt", &pasted).await.unwrap();
-        assert_eq!((grant.client_id.as_str(), grant.account.as_deref()), ("oaiapp_1", Some("amy@example")));
+        assert_eq!((grant.client_id.as_str(), grant.account.as_deref()), ("oaiapp_1", Some("ann@example")));
         assert!(seen.lock().unwrap().is_empty());
 
         let body = seen2.lock().unwrap()[0].body.clone();

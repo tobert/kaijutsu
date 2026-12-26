@@ -163,8 +163,8 @@ fn audio_node_channel() -> std::sync::mpsc::Sender<kaijutsu_client::AudioNodeInv
 }
 
 const OTHER: Extra = Extra { name: "other", character: None, retired: false };
-const ZORAK: Extra = Extra { name: "zorak", character: Some("audio/zorak"), retired: false };
-const MOLTAR: Extra = Extra { name: "moltar", character: Some("audio/moltar"), retired: false };
+const ZORAK: Extra = Extra { name: "ember", character: Some("audio/ember"), retired: false };
+const MOLTAR: Extra = Extra { name: "harbor", character: Some("audio/harbor"), retired: false };
 
 /// A script the server seeds into rc on a fresh kernel.
 const RC_PATH: &str = "/config/rc/actor/create/S00-stance.kai";
@@ -361,7 +361,7 @@ fn an_audio_node_name_must_have_the_audio_host_shape() {
         // Each character is named exactly what it attaches as, so only the
         // shape can refuse it.
         let w = world(&[
-            Extra { name: "bare", character: Some("zorak"), retired: false },
+            Extra { name: "bare", character: Some("ember"), retired: false },
             Extra { name: "deep", character: Some("audio/a/b"), retired: false },
             Extra { name: "hostless", character: Some("audio/"), retired: false },
             Extra { name: "dots", character: Some("audio/.."), retired: false },
@@ -370,7 +370,7 @@ fn an_audio_node_name_must_have_the_audio_host_shape() {
         ])
         .await;
         for (who, node) in [
-            ("bare", "zorak"),
+            ("bare", "ember"),
             ("deep", "audio/a/b"),
             ("hostless", "audio/"),
             ("dots", "audio/.."),
@@ -394,10 +394,10 @@ fn only_the_character_named_the_node_may_attach_it() {
         let w = world(&[OTHER, ZORAK, MOLTAR]).await;
 
         let wrong: [(&str, &str); 4] = [
-            ("zorak", "audio/moltar"), // another node's name
-            ("root", "audio/zorak"),   // a character that is not the node
-            ("other", "audio/zorak"),  // a principal with no character
-            ("moltar", "audio/zorak"),
+            ("ember", "audio/harbor"), // another node's name
+            ("root", "audio/ember"),   // a character that is not the node
+            ("other", "audio/ember"),  // a principal with no character
+            ("harbor", "audio/ember"),
         ];
         for (who, node) in wrong {
             let (_c, handle) = w.handle(who).await;
@@ -410,10 +410,10 @@ fn only_the_character_named_the_node_may_attach_it() {
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0, "no refused attach registers a node");
         assert!(w.kernel.kernel.list_peers().await.is_empty(), "nor a roster entry");
 
-        let (_c, zorak) = w.handle("zorak").await;
-        zorak.attach_audio_node(&peer("audio/zorak", "i1"), audio_node_channel()).await.expect("the node's own identity attaches");
-        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak").len(), 1);
-        assert_eq!(roster(&zorak).await, vec!["audio/zorak".to_string()], "an audio node is on the roster too");
+        let (_c, ember) = w.handle("ember").await;
+        ember.attach_audio_node(&peer("audio/ember", "i1"), audio_node_channel()).await.expect("the node's own identity attaches");
+        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/ember").len(), 1);
+        assert_eq!(roster(&ember).await, vec!["audio/ember".to_string()], "an audio node is on the roster too");
     });
 }
 
@@ -421,24 +421,24 @@ fn only_the_character_named_the_node_may_attach_it() {
 fn an_audio_node_reconnect_replaces_and_a_stale_disconnect_is_harmless() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let old = w.client("zorak").await;
+        let old = w.client("ember").await;
         let (old_handle, _) = old.bind_kernel().await.unwrap();
-        old_handle.attach_audio_node(&peer("audio/zorak", "same"), audio_node_channel()).await.unwrap();
+        old_handle.attach_audio_node(&peer("audio/ember", "same"), audio_node_channel()).await.unwrap();
 
         // The daemon's network blipped: it reconnects before the kernel notices.
-        let (_new_client, new_handle) = w.handle("zorak").await;
-        new_handle.attach_audio_node(&peer("audio/zorak", "same"), audio_node_channel()).await.unwrap();
-        let newest = w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak");
+        let (_new_client, new_handle) = w.handle("ember").await;
+        new_handle.attach_audio_node(&peer("audio/ember", "same"), audio_node_channel()).await.unwrap();
+        let newest = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
         assert_eq!(newest.len(), 1, "same principal, same instance: replaced");
 
         // The old connection dies AFTER the re-attach.
         drop(old_handle);
         drop(old);
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let left = w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak");
+        let left = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
         assert_eq!(left.len(), 1, "the stale teardown must not detach the newer attach");
         assert_eq!(left[0].attach_id, newest[0].attach_id);
-        assert_eq!(roster(&new_handle).await, vec!["audio/zorak".to_string()]);
+        assert_eq!(roster(&new_handle).await, vec!["audio/ember".to_string()]);
     });
 }
 
@@ -446,8 +446,8 @@ fn an_audio_node_reconnect_replaces_and_a_stale_disconnect_is_harmless() {
 fn an_audio_node_leaves_when_its_connection_does() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let (client, handle) = w.handle("zorak").await;
-        handle.attach_audio_node(&peer("audio/zorak", "gone"), audio_node_channel()).await.unwrap();
+        let (client, handle) = w.handle("ember").await;
+        handle.attach_audio_node(&peer("audio/ember", "gone"), audio_node_channel()).await.unwrap();
         drop(handle);
         drop(client);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -470,9 +470,9 @@ fn kj_audio_reaches_a_node_that_attached() {
         let roots = root.list_contexts().await.unwrap();
         let root_ctx = kaijutsu_client::choose_parent(None, &roots).unwrap().context_id;
 
-        let (_c, zorak) = w.handle("zorak").await;
+        let (_c, ember) = w.handle("ember").await;
         let (tx, rx) = std::sync::mpsc::channel::<kaijutsu_client::AudioNodeInvocation>();
-        zorak.attach_audio_node(&peer("audio/zorak", "daemon-1"), tx).await.unwrap();
+        ember.attach_audio_node(&peer("audio/ember", "daemon-1"), tx).await.unwrap();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             while let Ok(invocation) = rx.recv() {
@@ -481,7 +481,7 @@ fn kj_audio_reaches_a_node_that_attached() {
             }
         });
         let answered = root
-            .execute_kj_quiet(root_ctx, &["audio".into(), "devices".into(), "--node".into(), "audio/zorak".into()])
+            .execute_kj_quiet(root_ctx, &["audio".into(), "devices".into(), "--node".into(), "audio/ember".into()])
             .await
             .unwrap();
         assert_eq!(answered.exit_code, 0, "{}", answered.stderr);
@@ -499,27 +499,27 @@ fn audio_nicks_are_reserved_for_audio_nodes() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
         let (_c1, root) = w.handle("root").await;
-        let (_c2, zorak) = w.handle("zorak").await;
+        let (_c2, ember) = w.handle("ember").await;
 
-        for (who, handle) in [("root", &root), ("zorak", &zorak)] {
+        for (who, handle) in [("root", &root), ("ember", &ember)] {
             let err = handle
-                .attach_peer(&peer("audio/zorak", "squat"))
+                .attach_peer(&peer("audio/ember", "squat"))
                 .await
                 .expect_err(&format!("{who} must not take an audio nick through attachPeer"));
             assert!(err.to_string().contains("reserved for audio nodes"), "{who}: {err}");
         }
         assert!(w.kernel.kernel.list_peers().await.is_empty(), "the squatter registered nothing");
 
-        zorak.attach_audio_node(&peer("audio/zorak", "daemon"), audio_node_channel()).await.expect("the real daemon attaches");
+        ember.attach_audio_node(&peer("audio/ember", "daemon"), audio_node_channel()).await.expect("the real daemon attaches");
 
         // Disconnecting is how a node leaves; detachPeer refuses even its owner.
-        let (raw, _ssh) = w.raw_kernel("zorak").await;
+        let (raw, _ssh) = w.raw_kernel("ember").await;
         let mut detach = raw.detach_peer_request();
-        detach.get().set_nick("audio/zorak");
+        detach.get().set_nick("audio/ember");
         let err = detach.send().promise.await.err().expect("detachPeer must refuse an audio nick");
         assert!(err.to_string().contains("reserved for audio nodes"), "{err}");
-        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak").len(), 1);
-        assert_eq!(roster(&zorak).await, vec!["audio/zorak".to_string()]);
+        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/ember").len(), 1);
+        assert_eq!(roster(&ember).await, vec!["audio/ember".to_string()]);
     });
 }
 
@@ -555,12 +555,12 @@ fn a_peer_instance_equal_to_anothers_nick_cannot_overwrite_it() {
 fn a_restarted_audiod_with_a_new_instance_replaces_the_old_one() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let (_old_client, old) = w.handle("zorak").await;
-        old.attach_audio_node(&peer("audio/zorak", "old-instance"), audio_node_channel()).await.unwrap();
-        let (_new_client, new) = w.handle("zorak").await;
-        new.attach_audio_node(&peer("audio/zorak", "new-instance"), audio_node_channel()).await.unwrap();
+        let (_old_client, old) = w.handle("ember").await;
+        old.attach_audio_node(&peer("audio/ember", "old-instance"), audio_node_channel()).await.unwrap();
+        let (_new_client, new) = w.handle("ember").await;
+        new.attach_audio_node(&peer("audio/ember", "new-instance"), audio_node_channel()).await.unwrap();
 
-        let nodes = w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak");
+        let nodes = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
         assert_eq!(nodes.iter().map(|n| n.instance.as_str()).collect::<Vec<_>>(), ["new-instance"]);
         let peers = w.kernel.kernel.list_peers().await;
         assert_eq!(peers.iter().map(|p| p.instance.as_str()).collect::<Vec<_>>(), ["new-instance"], "the roster agrees");
@@ -569,7 +569,7 @@ fn a_restarted_audiod_with_a_new_instance_replaces_the_old_one() {
         drop(old);
         drop(_old_client);
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/zorak").len(), 1);
+        assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/ember").len(), 1);
         assert_eq!(w.kernel.kernel.list_peers().await.len(), 1);
     });
 }
@@ -581,10 +581,10 @@ fn an_audio_inventory_report_needs_the_nodes_own_identity() {
     run_local(|| async {
         let w = world(&[OTHER, ZORAK, GONE]).await;
         let report = br#"{"endpoints":[]}"#;
-        let (_c, zorak) = w.handle("zorak").await;
-        zorak.report_audio_inventory("audio/zorak", 1, 1, report).await.expect("the node reports for itself");
+        let (_c, ember) = w.handle("ember").await;
+        ember.report_audio_inventory("audio/ember", 1, 1, report).await.expect("the node reports for itself");
 
-        for (who, node) in [("root", "audio/zorak"), ("other", "audio/zorak"), ("zorak", "audio/moltar"), ("zorak", "audio-zorak"), ("zorak", "audio/..")] {
+        for (who, node) in [("root", "audio/ember"), ("other", "audio/ember"), ("ember", "audio/harbor"), ("ember", "audio-ember"), ("ember", "audio/..")] {
             let (_c, handle) = w.handle(who).await;
             let err = handle
                 .report_audio_inventory(node, 1, 1, report)

@@ -156,11 +156,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_console_confirms_its_root_and_refuses_anyone_else() {
-        let (kernel, ids) = kernel_with_characters(&["amy", "coder"]).await;
+        let (kernel, ids) = kernel_with_characters(&["ann", "coder"]).await;
         let top = context(&kernel, "top", None, Some(ids[0]));
         let error = kernel.resolve_context_review_for(top, ids[1]).await.unwrap_err();
         assert!(error.contains("coder") && error.contains("top") && error.contains("root"), "{error}");
-        assert!(kernel.resolve_context_review_for(top, ids[0]).await.is_err(), "amy is not a root yet");
+        assert!(kernel.resolve_context_review_for(top, ids[0]).await.is_err(), "ann is not a root yet");
         kernel.kernel_db().lock().update_character_root(ids[0], true).unwrap();
         let review = kernel.resolve_context_review_for(top, ids[0]).await.unwrap();
         assert_eq!((review.reviewer.principal_id, review.source), (ids[0], ReviewSource::SelfConfirmation));
@@ -176,16 +176,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_supervisors_holder_reviews_and_a_retired_or_unnamed_holder_refuses() {
-        let (kernel, ids) = kernel_with_characters(&["amy", "lead", "coder"]).await;
-        let [amy, lead, coder] = ids.as_slice() else { unreachable!() };
-        kernel.kernel_db().lock().update_character_root(*amy, true).unwrap();
-        let root = context(&kernel, "amy", None, Some(*amy));
+        let (kernel, ids) = kernel_with_characters(&["ann", "lead", "coder"]).await;
+        let [ann, lead, coder] = ids.as_slice() else { unreachable!() };
+        kernel.kernel_db().lock().update_character_root(*ann, true).unwrap();
+        let root = context(&kernel, "ann", None, Some(*ann));
         let seat = context(&kernel, "lead-seat", Some(root), Some(*lead));
         let lane = context(&kernel, "coder-lane", Some(seat), Some(*coder));
         let review = kernel.resolve_context_review(lane).await.unwrap();
         assert_eq!((review.reviewer.principal_id, review.source), (*lead, ReviewSource::Supervisor));
         let review = kernel.resolve_context_review_for(seat, *lead).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Supervisor));
+        assert_eq!((review.reviewer.principal_id, review.source), (*ann, ReviewSource::Supervisor));
 
         kernel.kernel_db().lock().conn_for_ledger().execute(
             "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [lead.as_bytes().as_slice()],
@@ -198,27 +198,27 @@ mod tests {
         let unheld = context(&kernel, "unheld", Some(root), None);
         let child = context(&kernel, "child-of-unheld", Some(unheld), Some(*coder));
         let review = kernel.resolve_context_review(child).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::Supervisor));
+        assert_eq!((review.reviewer.principal_id, review.source), (*ann, ReviewSource::Supervisor));
     }
 
     #[tokio::test]
     async fn a_root_resolves_but_is_never_a_model_performer() {
-        let (kernel, ids) = kernel_with_characters(&["amy", "lead", "coder"]).await;
-        let [amy, lead, coder] = ids.as_slice() else { unreachable!() };
-        kernel.kernel_db().lock().update_character_root(*amy, true).unwrap();
-        let root = context(&kernel, "amy", None, Some(*amy));
+        let (kernel, ids) = kernel_with_characters(&["ann", "lead", "coder"]).await;
+        let [ann, lead, coder] = ids.as_slice() else { unreachable!() };
+        kernel.kernel_db().lock().update_character_root(*ann, true).unwrap();
+        let root = context(&kernel, "ann", None, Some(*ann));
         let seat = context(&kernel, "lead-seat", Some(root), Some(*lead));
         assert!(kernel.validate_model_review_assignment(ReviewFrom::Supervisor(seat), *coder).await.is_ok());
         // The performer is the holder of its own supervisor: the climb goes past it.
         let review = kernel.validate_model_review_assignment(ReviewFrom::Supervisor(seat), *lead).await.unwrap();
-        assert_eq!(review.reviewer.principal_id, *amy);
+        assert_eq!(review.reviewer.principal_id, *ann);
         // A model acting in a root's console is reviewed by that root, and the
         // source says so.
         let review = kernel.resolve_context_review_for(root, *coder).await.unwrap();
-        assert_eq!((review.reviewer.principal_id, review.source), (*amy, ReviewSource::TopHolder));
+        assert_eq!((review.reviewer.principal_id, review.source), (*ann, ReviewSource::TopHolder));
         // A root confirms its own direct statements, but is never a model performer.
-        assert!(kernel.resolve_context_review_for(root, *amy).await.is_ok());
-        let error = kernel.validate_model_review_assignment(ReviewFrom::Context(root), *amy).await.unwrap_err();
+        assert!(kernel.resolve_context_review_for(root, *ann).await.is_ok());
+        let error = kernel.validate_model_review_assignment(ReviewFrom::Context(root), *ann).await.unwrap_err();
         assert!(error.contains("cannot review its own work"), "{error}");
     }
 
@@ -226,12 +226,12 @@ mod tests {
     async fn gate_routes_new_asks_to_the_current_supervisor_not_a_running_turns_snapshot() {
         use crate::kj::{gate, gate_policy, test_helpers};
         let dispatcher = test_helpers::test_dispatcher().await;
-        let amy = test_helpers::test_reviewer_principal();
+        let ann = test_helpers::test_reviewer_principal();
         let lead = PrincipalId::new();
         let coder = PrincipalId::new();
         {
             let db = dispatcher.kernel_db().lock();
-            for (principal_id, name) in [(amy, "amy"), (lead, "lead"), (coder, "coder")] {
+            for (principal_id, name) in [(ann, "ann"), (lead, "lead"), (coder, "coder")] {
                 if db.get_character(principal_id).unwrap().is_none() {
                     db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
                         principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
@@ -240,8 +240,8 @@ mod tests {
             }
         }
         let root = test_helpers::register_root_context(&dispatcher);
-        let seat = test_helpers::register_context(&dispatcher, Some("lead-seat"), Some(root), amy);
-        let context = test_helpers::register_context(&dispatcher, Some("coder-work"), Some(seat), amy);
+        let seat = test_helpers::register_context(&dispatcher, Some("lead-seat"), Some(root), ann);
+        let context = test_helpers::register_context(&dispatcher, Some("coder-work"), Some(seat), ann);
         {
             let db = dispatcher.kernel_db().lock();
             db.assign_test_review(seat, Some(lead), None).unwrap();
@@ -262,7 +262,7 @@ mod tests {
         let result = gate::run_gate(dispatcher.kernel(), &stale_caller, spec(), dispatcher.kernel().ledger_flows(), &gate_policy::no_config()).await;
         let request = result.ask.expect("new ask is routed after the move");
         let row = dispatcher.kernel_db().lock().get_approval(&request.request_id).unwrap().unwrap();
-        assert_eq!(row.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
+        assert_eq!(row.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()));
         assert_eq!(row.actor_id.as_deref(), Some(coder.as_bytes().as_slice()));
 
         let unknown = test_helpers::caller_with_context(ContextId::new()).with_actor(coder, Some(lead));

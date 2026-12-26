@@ -613,6 +613,6 @@ mod tests {
             append_drift(&kernel, ctx, ids.last(), banto, seat, None, "a drifted direction");
             assert_eq!(contents(&projected(&kernel, label, ctx)), ["a house rule"], "{label}");
         }
-        assert!(is_reviewer_context("council-amy") && !is_reviewer_context("council-system") && !is_reviewer_context("reviewer"));
+        assert!(is_reviewer_context("council-ann") && !is_reviewer_context("council-system") && !is_reviewer_context("reviewer"));
     }
 }

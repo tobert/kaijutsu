@@ -61,7 +61,7 @@ pub fn reviewer(id: PrincipalId, name: &str) -> Option<PrincipalRef> {
 pub fn reviewed_by(me: PrincipalId, id: &str, ctx: ContextId) -> AskSummary {
     let mut ask = summary(id, ctx, "rm");
     ask.performer = reviewer(PrincipalId::new(), "coder");
-    ask.reviewer = reviewer(me, "amy");
+    ask.reviewer = reviewer(me, "ann");
     ask
 }
 
@@ -70,7 +70,7 @@ pub fn reviewed_by(me: PrincipalId, id: &str, ctx: ContextId) -> AskSummary {
 pub fn app_with_card(ids: &[&str]) -> (App, ContextId) {
     let ctx = ContextId::new();
     let me = PrincipalId::new();
-    let mut app = App::new("amy");
+    let mut app = App::new("ann");
     app.current = Some(ctx);
     app.principal = Some(me);
     let open: Vec<AskSummary> = ids.iter().map(|id| reviewed_by(me, id, ctx)).collect();
@@ -83,7 +83,7 @@ pub fn app_with_card(ids: &[&str]) -> (App, ContextId) {
 pub fn app_with_program_card(configure: impl Fn(&mut AskSummary, PrincipalId)) -> (App, PrincipalId) {
     let ctx = ContextId::new();
     let me = PrincipalId::new();
-    let mut app = App::new("amy");
+    let mut app = App::new("ann");
     app.current = Some(ctx);
     app.principal = Some(me);
     let mut ask = reviewed_by(me, "a-1", ctx);
@@ -102,7 +102,7 @@ pub fn row_with(id: &str, offer: Offer) -> LedgerRow {
         performer: "coder".into(),
         hook: "shell_write".into(),
         asker: Some("coder".into()),
-        reviewer: Some("amy".into()),
+        reviewer: Some("ann".into()),
         offer,
         statement: format!("echo {id}"),
         gloss: None,
@@ -117,7 +117,7 @@ pub fn pending(id: &str, ctx: &str) -> LedgerRow {
         performer: "coder".to_string(),
         hook: "shell_write".to_string(),
         asker: Some("coder".to_string()),
-        reviewer: Some("amy".to_string()),
+        reviewer: Some("ann".to_string()),
         offer: REVIEWER,
         statement: "git worktree remove --force ~/src/wt/kaish-arith".to_string(),
         gloss: None,

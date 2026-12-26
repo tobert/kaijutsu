@@ -195,7 +195,7 @@ mod tests {
         v.to_string()
     }
 
-    /// The person `amy`, a live root, past every capability gate.
+    /// The person `ann`, a live root, past every capability gate.
     fn person() -> crate::kj::KjCaller {
         test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal()))
     }

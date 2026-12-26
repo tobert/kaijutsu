@@ -85,9 +85,9 @@ mod tests {
     #[test]
     fn missing_or_self_review_assignment_stops_the_turn() {
         let db = KernelDb::temporary().unwrap();
-        let amy = character(&db, "amy");
-        assert!(resolve(&db, None, amy).unwrap_err().contains("No performer"));
-        assert!(resolve(&db, Some(amy), amy).unwrap_err().contains("cannot review"));
+        let ann = character(&db, "ann");
+        assert!(resolve(&db, None, ann).unwrap_err().contains("No performer"));
+        assert!(resolve(&db, Some(ann), ann).unwrap_err().contains("cannot review"));
     }
 
     /// Every context a person performs runs no model turns, whatever its
@@ -97,14 +97,14 @@ mod tests {
     async fn a_context_a_person_performs_runs_no_model_turns() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let root = crate::kj::test_helpers::register_root_context(&d);
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
-        let lane = crate::kj::test_helpers::register_context(&d, Some("amy-lane"), Some(root), amy);
-        d.kernel_db().lock().assign_test_review(lane, Some(amy), None).unwrap();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
+        let lane = crate::kj::test_helpers::register_context(&d, Some("ann-lane"), Some(root), ann);
+        d.kernel_db().lock().assign_test_review(lane, Some(ann), None).unwrap();
         for context in [root, lane] {
             let Err(IdentityError::Refused(message)) = resolve_for_context(d.kernel(), context, None).await else {
                 panic!("a person's context must refuse a model turn");
             };
-            assert!(message.contains("amy is a person") && message.contains("console"), "{message}");
+            assert!(message.contains("ann is a person") && message.contains("console"), "{message}");
             assert!(!message.contains("review"), "the person rule comes before the self-review check: {message}");
         }
     }
@@ -125,10 +125,10 @@ mod tests {
     fn unknown_and_retired_characters_cannot_perform_or_review() {
         let db = KernelDb::temporary().unwrap();
         let coder = character(&db, "coder");
-        let amy = character(&db, "amy");
-        assert!(resolve(&db, Some(PrincipalId::new()), amy).unwrap_err().contains("no character sheet"));
+        let ann = character(&db, "ann");
+        assert!(resolve(&db, Some(PrincipalId::new()), ann).unwrap_err().contains("no character sheet"));
         db.retire_character(coder, 1).unwrap();
-        assert!(resolve(&db, Some(coder), amy).unwrap_err().contains("performer 'coder' is retired"));
+        assert!(resolve(&db, Some(coder), ann).unwrap_err().contains("performer 'coder' is retired"));
     }
 }
 

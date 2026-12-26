@@ -224,10 +224,10 @@ mod tests {
     #[test]
     fn one_declared_tree_leaves_the_others_alone() {
         let mut m = ConfigMounts::new("/srv/kj");
-        m.set(RC_ROOT, "/home/amy/src/kaijutsu/assets/defaults/rc").unwrap();
+        m.set(RC_ROOT, "/home/ann/src/kaijutsu/assets/defaults/rc").unwrap();
         assert_eq!(
             m.host_dir(RC_ROOT),
-            PathBuf::from("/home/amy/src/kaijutsu/assets/defaults/rc")
+            PathBuf::from("/home/ann/src/kaijutsu/assets/defaults/rc")
         );
         assert_eq!(m.host_dir(MIDI_ROOT), PathBuf::from("/srv/kj/midi"));
         assert!(m.is_declared(RC_ROOT));

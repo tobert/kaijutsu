@@ -538,7 +538,7 @@ mod tests {
     }
 
     fn ledger_with(ids: &[&str]) -> App {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState {
             rows: ids
                 .iter()
@@ -634,7 +634,7 @@ mod tests {
     fn take_over_is_the_lineage_roots_and_names_itself() {
         let (mut app, me) = app_with_program_card(|ask, me| {
             ask.reviewer = reviewer(PrincipalId::new(), "lead");
-            ask.lineage_root = reviewer(me, "amy");
+            ask.lineage_root = reviewer(me, "ann");
         });
         card_key(&mut app, AskCardKey::Decide(AskDecision::TakeOver));
         assert_eq!(app.ask_work, vec![AskWork::Escalate { request_id: "a-1".into(), to: Some(me) }]);
@@ -652,7 +652,7 @@ mod tests {
     }
 
     fn ledger_of(offer: Offer) -> App {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState { rows: vec![row_with("p-1", offer)], ..Default::default() }));
         app
     }

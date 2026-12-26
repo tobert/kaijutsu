@@ -1649,15 +1649,15 @@ mod tests {
         let banto = r.kernel.kernel_db().lock().get_context(lane).unwrap().unwrap().performer.unwrap();
         r.kernel.kernel_db().lock().set_character_rc_dir(banto, Some("banto")).unwrap();
         let console = live_context(&r.kernel, "console");
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         {
             let db = r.kernel.kernel_db().lock();
             db.assign_stand_in_character(console, banto).unwrap();
             db.insert_character(&CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: amy, name: "amy".into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                principal_id: ann, name: "ann".into(), created_at: 0, retired_at: None, handoff_ctx: None,
                 root_ctx: None, root: true,
             }).unwrap();
-            db.set_character_console_ctx(amy, Some(console)).unwrap();
+            db.set_character_console_ctx(ann, Some(console)).unwrap();
         }
 
         let (lane_seats, _) = plan_context_seats(&r.kernel, lane).await.unwrap();
@@ -1901,14 +1901,14 @@ mod tests {
     #[tokio::test]
     async fn prepare_labels_reads_exactly_the_labels_given_in_order() {
         let r = rig().await;
-        let amy = live_context(&r.kernel, "council-amy");
-        append_dialogue(&r.kernel, amy, &["keep main green"]);
-        let labels = vec!["reviewer".to_string(), "council-amy".to_string()];
+        let ann = live_context(&r.kernel, "council-ann");
+        append_dialogue(&r.kernel, ann, &["keep main green"]);
+        let labels = vec!["reviewer".to_string(), "council-ann".to_string()];
         let p = r.kernel.council_sync().prepare_labels(&r.kernel, &r.council, "shell-gate", &labels, None, &[], far(), &SlotWaits::default()).await.unwrap();
-        assert_eq!(p.contexts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["reviewer", "council-amy"]);
-        assert_eq!(p.contexts[1].context_id, amy);
+        assert_eq!(p.contexts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["reviewer", "council-ann"]);
+        assert_eq!(p.contexts[1].context_id, ann);
 
-        let one = vec!["council-amy".to_string()];
+        let one = vec!["council-ann".to_string()];
         let p = r.kernel.council_sync().prepare_labels(&r.kernel, &r.council, "shell-gate", &one, None, &[], far(), &SlotWaits::default()).await.unwrap();
         assert_eq!(p.contexts.len(), 1, "a single reviewer, without [council] contexts");
         assert_eq!(r.mock.builds().len(), 2, "each seat is built once");

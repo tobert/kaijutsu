@@ -753,27 +753,27 @@ mod tests {
         }
     }
 
-    /// banto, performing a turn amy requested, drives coder's lane. The
+    /// banto, performing a turn ann requested, drives coder's lane. The
     /// lane's tool calls carry banto as requester, coder as performer, and
     /// the lane's own reviewer, so the drive does not make banto review
-    /// coder's work or amy request it.
+    /// coder's work or ann request it.
     #[tokio::test]
     async fn a_driven_turn_s_tools_run_with_the_driving_performer_as_requester() {
         use crate::llm::{MockClient, Provider, StreamEvent};
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         d.kernel().broker().set_kj_dispatcher(&d).await;
-        let [amy, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+        let [ann, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         {
             let db = d.kernel_db().lock();
-            for (principal_id, name) in [(amy, "drive-amy"), (banto, "drive-banto"), (coder, "drive-coder"), (judge, "drive-judge")] {
+            for (principal_id, name) in [(ann, "drive-ann"), (banto, "drive-banto"), (coder, "drive-coder"), (judge, "drive-judge")] {
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
         }
         let lane = register_context_with_model(&d, Some("lane"), None, coder, &["model"]);
-        seed_with_block(&d, lane, amy);
+        seed_with_block(&d, lane, ann);
         d.kernel_db().lock().assign_test_review(lane, Some(coder), Some(judge)).unwrap();
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let mock = MockClient::new("").with_scripted_stream(vec![
@@ -815,8 +815,8 @@ mod tests {
         crate::mcp::loaded::load_every_bound_tool(d.kernel(), lane).await;
 
         let banto_seat = register_context(&d, Some("banto-seat"), None, banto);
-        let mut caller = performer_caller_as(&d, banto_seat, banto).with_actor(banto, Some(amy));
-        caller.inv.principal_id = amy;
+        let mut caller = performer_caller_as(&d, banto_seat, banto).with_actor(banto, Some(ann));
+        caller.inv.principal_id = ann;
         let result = d.dispatch(&[s("drive"), s("lane"), s("--prompt"), s("look")], &caller).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
 
@@ -1273,18 +1273,18 @@ mod tests {
     async fn drive_into_a_persons_context_refuses_before_writing() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
-        let amy = test_reviewer_principal();
-        let lane = register_context(&d, Some("amy-lane"), Some(root), amy);
-        d.kernel_db().lock().assign_test_review(lane, Some(amy), None).unwrap();
-        seed_with_block(&d, lane, amy);
+        let ann = test_reviewer_principal();
+        let lane = register_context(&d, Some("ann-lane"), Some(root), ann);
+        d.kernel_db().lock().assign_test_review(lane, Some(ann), None).unwrap();
+        seed_with_block(&d, lane, ann);
         let before = d.block_store().block_snapshots(lane).unwrap().len();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
-        let c = { let base = caller_with_context(root); KjCaller { inv: crate::invocation::Invocation { actor_id: amy, ..base.inv.clone() }, ..base } };
-        for argv in [vec![s("drive"), s("amy-lane"), s("--prompt"), s("hello")], vec![s("drive"), s("amy-lane")]] {
+        let c = { let base = caller_with_context(root); KjCaller { inv: crate::invocation::Invocation { actor_id: ann, ..base.inv.clone() }, ..base } };
+        for argv in [vec![s("drive"), s("ann-lane"), s("--prompt"), s("hello")], vec![s("drive"), s("ann-lane")]] {
             let result = d.dispatch(&argv, &c).await;
             assert!(!result.is_ok(), "a person's context is not driven: {}", result.message());
-            assert_eq!(result.message(), format!("kj drive: {}", crate::runtime::turn_identity::person_refusal("amy")));
+            assert_eq!(result.message(), format!("kj drive: {}", crate::runtime::turn_identity::person_refusal("ann")));
         }
         assert_eq!(d.block_store().block_snapshots(lane).unwrap().len(), before, "no seed was written");
         assert!(sub.try_recv().is_none(), "no turn was requested");
@@ -1294,7 +1294,7 @@ mod tests {
     /// the console rule rather than the person rule.
     struct ConsoleFixture {
         d: crate::kj::KjDispatcher,
-        amy: PrincipalId,
+        ann: PrincipalId,
         root_console: kaijutsu_types::ContextId,
         legacy_console: kaijutsu_types::ContextId,
         lane: kaijutsu_types::ContextId,
@@ -1302,7 +1302,7 @@ mod tests {
 
     async fn console_fixture() -> ConsoleFixture {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let model = PrincipalId::new();
         let coder = PrincipalId::new();
         {
@@ -1313,21 +1313,21 @@ mod tests {
                 }).unwrap();
             }
         }
-        let root_console = register_context(&d, Some("human-root-console"), None, amy);
-        let legacy_console = register_context(&d, Some("legacy-model-console"), Some(root_console), amy);
-        let lane = register_context(&d, Some("drive-lane"), Some(root_console), amy);
+        let root_console = register_context(&d, Some("human-root-console"), None, ann);
+        let legacy_console = register_context(&d, Some("legacy-model-console"), Some(root_console), ann);
+        let lane = register_context(&d, Some("drive-lane"), Some(root_console), ann);
         {
             let db = d.kernel_db().lock();
             db.assign_test_review(root_console, Some(model), None).unwrap();
             db.assign_test_review(legacy_console, Some(model), None).unwrap();
-            db.assign_test_review(lane, Some(coder), Some(amy)).unwrap();
-            db.set_character_root_ctx(amy, Some(root_console)).unwrap();
-            db.set_character_console_ctx(amy, Some(legacy_console)).unwrap();
+            db.assign_test_review(lane, Some(coder), Some(ann)).unwrap();
+            db.set_character_root_ctx(ann, Some(root_console)).unwrap();
+            db.set_character_console_ctx(ann, Some(legacy_console)).unwrap();
         }
         for ctx in [root_console, legacy_console, lane] {
-            seed_with_block(&d, ctx, amy);
+            seed_with_block(&d, ctx, ann);
         }
-        ConsoleFixture { d, amy, root_console, legacy_console, lane }
+        ConsoleFixture { d, ann, root_console, legacy_console, lane }
     }
 
     /// A console is not driven — neither a root character's `root_ctx` console
@@ -1366,19 +1366,19 @@ mod tests {
         // models, so none of them has a person to spend its loadout or own it.
         let human_base = caller_with_context(register_root_context(&f.d));
         let human = KjCaller {
-            inv: crate::invocation::Invocation { principal_id: f.amy, actor_id: f.amy, ..human_base.inv.clone() },
+            inv: crate::invocation::Invocation { principal_id: f.ann, actor_id: f.ann, ..human_base.inv.clone() },
             ..human_base
         };
         let owned_lane = register_rooted_context(&f.d, Some("owned-lane"), PrincipalId::new());
-        seed_with_block(&f.d, owned_lane, f.amy);
+        seed_with_block(&f.d, owned_lane, f.ann);
         f.d.kernel().register_session_user_key(human.inv.session_id, std::sync::Arc::new(|| true));
         let drove = f.d.dispatch(&[s("drive"), s("owned-lane"), s("--if-idle"), s("--prompt"), s("hi")], &human).await;
         assert!(drove.is_ok(), "human console must still drive a model lane: {}", drove.message());
         assert_eq!(accepted(&drove), true);
         assert!(requested.try_recv().is_some(), "the model lane takes the turn");
 
-        let normal = register_context(&f.d, Some("normal-tick"), None, f.amy);
-        seed_with_block(&f.d, normal, f.amy);
+        let normal = register_context(&f.d, Some("normal-tick"), None, f.ann);
+        seed_with_block(&f.d, normal, f.ann);
         let tick = KjCaller { privileged: true, ..caller_with_context(normal) };
         let drove = f.d.dispatch(&[s("drive"), s("--if-idle"), s("--prompt"), s("tick")], &tick).await;
         assert!(drove.is_ok(), "ordinary self tick must still drive: {}", drove.message());

@@ -827,31 +827,31 @@ mod tests {
 
     #[test]
     fn parses_bare_path() {
-        let a = parse_share_arg("/home/amy/Downloads").unwrap();
+        let a = parse_share_arg("/home/ann/Downloads").unwrap();
         assert_eq!(a.name, "Downloads");
-        assert_eq!(a.path, PathBuf::from("/home/amy/Downloads"));
+        assert_eq!(a.path, PathBuf::from("/home/ann/Downloads"));
         assert!(!a.rw);
     }
 
     #[test]
     fn parses_explicit_name() {
-        let a = parse_share_arg("dl=/home/amy/Downloads").unwrap();
+        let a = parse_share_arg("dl=/home/ann/Downloads").unwrap();
         assert_eq!(a.name, "dl");
-        assert_eq!(a.path, PathBuf::from("/home/amy/Downloads"));
+        assert_eq!(a.path, PathBuf::from("/home/ann/Downloads"));
     }
 
     #[test]
     fn parses_rw_suffix() {
-        let a = parse_share_arg("/home/amy/src:rw").unwrap();
+        let a = parse_share_arg("/home/ann/src:rw").unwrap();
         assert_eq!(a.name, "src");
         assert!(a.rw);
     }
 
     #[test]
     fn parses_explicit_name_and_rw() {
-        let a = parse_share_arg("code=/home/amy/src:rw").unwrap();
+        let a = parse_share_arg("code=/home/ann/src:rw").unwrap();
         assert_eq!(a.name, "code");
-        assert_eq!(a.path, PathBuf::from("/home/amy/src"));
+        assert_eq!(a.path, PathBuf::from("/home/ann/src"));
         assert!(a.rw);
     }
 

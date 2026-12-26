@@ -314,7 +314,7 @@ impl BeatScheduler {
             })?;
             // The score answers to the console of the only live root.
             let supervisor = db.default_console_for(None).map_err(|e| {
-                format!("beat: score context for {} has no senpai: {e}", track_id.as_str())
+                format!("beat: score context for {} has no supervisor: {e}", track_id.as_str())
             })?;
             let row = ContextRow {
                 context_id: score_ctx,

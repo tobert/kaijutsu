@@ -3,11 +3,11 @@ use crate::kj::test_helpers::*;
 use crate::kj::KjResult;
 use kaijutsu_types::{ContextId, ContextState, PrincipalId};
 
-/// amy (a root) plays her root context; banto plays a `default` seat
+/// ann (a root) plays her root context; banto plays a `default` seat
 /// created from it, configured in every way rotation carries.
 struct RotationFixture {
     d: std::sync::Arc<crate::kj::KjDispatcher>,
-    amy: PrincipalId,
+    ann: PrincipalId,
     banto: PrincipalId,
     coder: PrincipalId,
     root: ContextId,
@@ -32,18 +32,18 @@ async fn rotation_fixture_slotted(persist_bindings: bool, roles: &[&str]) -> Rot
         d.kernel().broker().set_db(d.kernel_db().clone()).await;
     }
     d.kernel().mount("/tmp/seat", crate::vfs::backends::MemoryBackend::new()).await;
-    let [amy, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+    let [ann, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
     let db = d.kernel_db().lock();
-    for (principal_id, name, root) in [(amy, "amy", true), (banto, "banto", false), (coder, "coder", false), (judge, "judge", false)] {
+    for (principal_id, name, root) in [(ann, "ann", true), (banto, "banto", false), (coder, "coder", false), (judge, "judge", false)] {
         db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
         }).unwrap();
     }
     drop(db);
-    let root = register_context(&d, Some("amy"), None, amy);
-    let seat = register_context(&d, Some("banto"), Some(root), amy);
+    let root = register_context(&d, Some("ann"), None, ann);
+    let seat = register_context(&d, Some("banto"), Some(root), ann);
     let db = d.kernel_db().lock();
-    db.update_performer(root, Some(amy)).unwrap();
+    db.update_performer(root, Some(ann)).unwrap();
     db.seed_test_slots(banto, "mock", "mock-banto", roles).unwrap();
     db.update_performer(seat, Some(banto)).unwrap();
     db.update_settings(seat, Some("seat prompt")).unwrap();
@@ -53,7 +53,7 @@ async fn rotation_fixture_slotted(persist_bindings: bool, roles: &[&str]) -> Rot
     db.upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: seat, cwd: Some(s("/tmp/seat")), updated_at: 1 }).unwrap();
     db.promote_context(seat).unwrap();
     drop(db);
-    RotationFixture { d, amy, banto, coder, root, seat }
+    RotationFixture { d, ann, banto, coder, root, seat }
 }
 
 fn rotation_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
@@ -111,7 +111,7 @@ async fn rotate_carries_the_seat_to_its_successor_body() {
         "the successor is the same character"
     );
     assert_eq!(db.list_context_egress(successor).unwrap(), [s("api.example.com")], "egress hosts carry over");
-    assert_eq!(db.get_character(f.amy).unwrap().unwrap().root_ctx, Some(f.root), "other consoles stay");
+    assert_eq!(db.get_character(f.ann).unwrap().unwrap().root_ctx, Some(f.root), "other consoles stay");
     drop(db);
     assert!(f.d.has_usable_loadout(successor).unwrap(), "the create lifecycle ran on the successor");
     let drift = f.d.drift_router().read();
@@ -135,7 +135,7 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
         store.insert_from_snapshot_as(f.seat, snap, after.as_ref(), Some(principal)).unwrap()
     };
     put(BlockSnapshot::text(BlockId::new(f.seat, system, 0), None, Role::System, "OLD STANCE"));
-    let ask = put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 0), None, Role::User, "read the log"));
+    let ask = put(BlockSnapshot::text(BlockId::new(f.seat, f.ann, 0), None, Role::User, "read the log"));
     let call = put(BlockSnapshot::tool_call(
         BlockId::new(f.seat, f.banto, 0), None, ToolKind::Shell, "shell",
         serde_json::json!({"code": "cat log"}), Role::Model, Some(s("toolu_1")),
@@ -207,7 +207,7 @@ fn seed_bulk(f: &RotationFixture) -> kaijutsu_types::BlockId {
         let after = store.last_block_id(f.seat);
         store.insert_from_snapshot_as(f.seat, snap, after.as_ref(), Some(principal)).unwrap()
     };
-    put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 0), None, Role::User, "look"));
+    put(BlockSnapshot::text(BlockId::new(f.seat, f.ann, 0), None, Role::User, "look"));
     let mut thinking = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 0), None, Role::Model, "THOUGHT");
     thinking.kind = BlockKind::Thinking;
     thinking.signature = Some(s("sig"));
@@ -223,7 +223,7 @@ fn seed_bulk(f: &RotationFixture) -> kaijutsu_types::BlockId {
     let mut image = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 2), None, Role::Asset, "cafebeef");
     image.content_type = ContentType::Media;
     put(image);
-    put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 1), None, Role::User, "next"));
+    put(BlockSnapshot::text(BlockId::new(f.seat, f.ann, 1), None, Role::User, "next"));
     result
 }
 
@@ -371,7 +371,7 @@ fn seed_story(f: &RotationFixture, turns: usize) {
     };
     put(BlockSnapshot::text(BlockId::new(f.seat, PrincipalId::system(), 0), None, Role::System, "OLD STANCE"));
     for i in 0..turns as u64 {
-        put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, i), None, Role::User, format!("U{i}")));
+        put(BlockSnapshot::text(BlockId::new(f.seat, f.ann, i), None, Role::User, format!("U{i}")));
         let mut thinking = BlockSnapshot::text(BlockId::new(f.seat, f.banto, i * 10), None, Role::Model, format!("THOUGHT{i}"));
         thinking.kind = BlockKind::Thinking;
         thinking.signature = Some(s("sig"));
@@ -689,7 +689,7 @@ async fn a_compact_rotation_summary_carries_the_performer_body() {
     recording_mock(&f).await;
     let rotated = f.d.dispatch(
         &[s("context"), s("rotate"), s("banto"), s("--compact"), s("--keep"), s("1")],
-        &rotation_caller(f.root, f.amy),
+        &rotation_caller(f.root, f.ann),
     ).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
     let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
@@ -738,11 +738,11 @@ async fn rotate_authority_and_liveness_body() {
     assert_eq!(count(), before, "a refusal creates nothing");
     assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_none());
 
-    let by_root = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &rotation_caller(f.root, f.amy)).await;
+    let by_root = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &rotation_caller(f.root, f.ann)).await;
     assert!(by_root.is_ok(), "the lineage root may rotate: {}", by_root.message());
 
     // The rotation archived the old seat, so rotating it again refuses.
-    let archived = f.d.dispatch(&[s("context"), s("rotate"), f.seat.to_hex()], &rotation_caller(f.root, f.amy)).await;
+    let archived = f.d.dispatch(&[s("context"), s("rotate"), f.seat.to_hex()], &rotation_caller(f.root, f.ann)).await;
     assert!(!archived.is_ok() && archived.message().contains("archived"), "{}", archived.message());
 }
 
@@ -760,13 +760,13 @@ async fn rotate_runs_the_predecessor_s_archive_lifecycle_body() {
 /// character's console is the successor.
 async fn rotate_a_root_context_body() {
     let f = rotation_fixture().await;
-    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &rotation_caller(f.root, f.amy)).await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("ann")], &rotation_caller(f.root, f.ann)).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
     let db = f.d.kernel_db().lock();
-    let successor = db.get_character(f.amy).unwrap().unwrap().root_ctx.unwrap();
+    let successor = db.get_character(f.ann).unwrap().unwrap().root_ctx.unwrap();
     assert_ne!(successor, f.root);
     let row = db.get_context(successor).unwrap().unwrap();
-    assert_eq!((row.forked_from, row.label.as_deref(), row.performer), (None, Some("amy"), Some(f.amy)));
+    assert_eq!((row.forked_from, row.label.as_deref(), row.performer), (None, Some("ann"), Some(f.ann)));
     assert!(db.get_context(f.root).unwrap().unwrap().is_archived(), "the old root context is archived");
     assert_eq!(db.supervisor_of(f.root).unwrap(), Some(successor), "the archived root answers to its successor");
 }
@@ -897,24 +897,24 @@ async fn rc_admission_fault_in_a_root_rotation_archives_the_successor() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let f = rotation_fixture().await;
-    let caller = rotation_caller(f.root, f.amy);
+    let caller = rotation_caller(f.root, f.ann);
     f.d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
         AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
         _ => Authorization::Allow,
     })).unwrap();
-    let result = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &caller).await;
+    let result = f.d.dispatch(&[s("context"), s("rotate"), s("ann")], &caller).await;
     f.d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
 
     assert!(!result.is_ok(), "{}", result.message());
     assert!(result.message().contains("archived the successor") && result.message().contains("stays live"), "{}", result.message());
     let db = f.d.kernel_db().lock();
     assert!(db.get_context(f.root).unwrap().unwrap().archived_at.is_none(), "the console stays live");
-    assert_eq!(db.root_console(f.amy).unwrap(), Some(f.root));
+    assert_eq!(db.root_console(f.ann).unwrap(), Some(f.root));
     let strays: Vec<_> = db
         .list_all_contexts()
         .unwrap()
         .into_iter()
-        .filter(|row| row.performer == Some(f.amy) && row.context_id != f.root)
+        .filter(|row| row.performer == Some(f.ann) && row.context_id != f.root)
         .collect();
     assert_eq!(strays.len(), 1, "the successor row exists for diagnosis");
     assert!(strays[0].archived_at.is_some(), "and it is archived, not live with no senpai");
@@ -933,7 +933,7 @@ async fn rotating_a_handoff_log_repoints_the_pointer_body() {
 
     let stranger = f.d.dispatch(&[s("context"), s("rotate"), log.to_hex()], &rotation_caller(f.root, f.coder)).await;
     assert!(!stranger.is_ok() && stranger.message().contains("handoff log"), "{}", stranger.message());
-    let bare = register_context(&f.d, Some("bare-no-context-character"), None, f.amy);
+    let bare = register_context(&f.d, Some("bare-no-context-character"), None, f.ann);
     let refused = f.d.dispatch(&[s("context"), s("rotate"), bare.to_hex()], &rotation_caller(f.root, f.banto)).await;
     assert!(!refused.is_ok(), "{}", refused.message());
     assert!(refused.message().contains("has no performer") && refused.message().contains("handoff log"), "{}", refused.message());
@@ -1047,7 +1047,7 @@ async fn a_lifecycle_rotates_its_own_context_and_no_other_body() {
     };
 
     // Another seat's lifecycle may not rotate banto.
-    let stranger = register_context(&f.d, Some("stranger"), None, f.amy);
+    let stranger = register_context(&f.d, Some("stranger"), None, f.ann);
     let refused = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &lifecycle_of(stranger)).await;
     assert!(!refused.is_ok(), "a lifecycle may not rotate another context");
     assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_none());
@@ -1588,7 +1588,7 @@ fn the_kernel_start_abandons_a_rotation_that_never_committed() {
 
 async fn the_kernel_start_abandons_a_rotation_that_never_committed_body() {
     let f = rotation_fixture().await;
-    let successor = register_context(&f.d, None, Some(f.root), f.amy);
+    let successor = register_context(&f.d, None, Some(f.root), f.ann);
     {
         let db = f.d.kernel_db().lock();
         db.update_performer(successor, Some(f.banto)).unwrap();
@@ -1670,8 +1670,8 @@ async fn rotation_restarts_watches_on_the_successor_body() {
 /// not listed by `list_actors`.
 async fn rotate_keeps_the_supervisor_and_reparents_live_actor_body() {
     let f = rotation_fixture().await;
-    let lane = register_context(&f.d, Some("seat-lane"), Some(f.seat), f.amy);
-    let old_lane = register_context(&f.d, Some("seat-old-lane"), Some(f.seat), f.amy);
+    let lane = register_context(&f.d, Some("seat-lane"), Some(f.seat), f.ann);
+    let old_lane = register_context(&f.d, Some("seat-old-lane"), Some(f.seat), f.ann);
     {
         let db = f.d.kernel_db().lock();
         db.update_performer(lane, Some(f.coder)).unwrap();
@@ -1709,12 +1709,12 @@ async fn rotate_keeps_the_supervisor_and_reparents_live_actor_body() {
 /// to the successor.
 async fn rotate_a_root_moves_its_console_and_reparents_live_actor_body() {
     let f = rotation_fixture().await;
-    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &rotation_caller(f.root, f.amy)).await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("ann")], &rotation_caller(f.root, f.ann)).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
     let db = f.d.kernel_db().lock();
-    let successor = db.get_character(f.amy).unwrap().unwrap().root_ctx.unwrap();
+    let successor = db.get_character(f.ann).unwrap().unwrap().root_ctx.unwrap();
     assert_ne!(successor, f.root);
-    assert_eq!(db.root_console(f.amy).unwrap(), Some(successor));
+    assert_eq!(db.root_console(f.ann).unwrap(), Some(successor));
     assert_eq!(db.supervisor_of(successor).unwrap(), None);
     assert_eq!(db.supervisor_of(f.seat).unwrap(), Some(successor), "live seats follow the rotated root console");
     assert_eq!(
@@ -1723,7 +1723,7 @@ async fn rotate_a_root_moves_its_console_and_reparents_live_actor_body() {
         "the rotated root console inherits its live seats"
     );
     assert!(db.list_actors(f.root).unwrap().is_empty(), "the archived console has no live seats left");
-    assert_eq!(db.lineage_root(f.seat).unwrap(), f.amy);
+    assert_eq!(db.lineage_root(f.seat).unwrap(), f.ann);
 }
 
 #[test]
@@ -1895,7 +1895,7 @@ async fn a_successor_carries_the_music_authorities_and_their_revocations_body() 
     .unwrap();
     f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
     let root_caller = crate::kj::KjCaller::new(
-        crate::invocation::Invocation::new(f.amy, Some(f.seat), kaijutsu_types::SessionId::new()).with_actor(f.amy, Some(f.amy)),
+        crate::invocation::Invocation::new(f.ann, Some(f.seat), kaijutsu_types::SessionId::new()).with_actor(f.ann, Some(f.ann)),
     );
     let refreshed = f.d.dispatch(&[s("binding"), s("refresh")], &root_caller).await;
     assert!(refreshed.is_ok(), "{}", refreshed.message());
@@ -2102,7 +2102,7 @@ fn held_drifts_stay_out_of_a_rotation() {
 
 /// The same for a migrating rotation and a compact fork, which copy blocks
 /// rather than summarize them. A dismissed drift is private in a console, so
-/// that half runs on amy's root console.
+/// that half runs on ann's root console.
 async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     use kaijutsu_types::{BlockId, BlockSnapshot, DriftKind, Role};
     const PENDING: &str = "MIG-PENDING-BODY";
@@ -2113,20 +2113,20 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     let source = register_context(&f.d, Some("sender"), None, f.coder);
     let after = store.last_block_id(f.seat);
     store.insert_held_drift_block_as(f.seat, after.as_ref(), PENDING, source, None, DriftKind::Push, f.coder).unwrap();
-    // amy's root context is her console.
+    // ann's root context is her console.
     {
         let db = f.d.kernel_db().lock();
-        db.set_character_root_ctx(f.amy, Some(f.root)).unwrap();
+        db.set_character_root_ctx(f.ann, Some(f.root)).unwrap();
     }
     store.create_document(f.root, crate::DocumentKind::Conversation, None).unwrap();
-    store.insert_from_snapshot_as(f.root, BlockSnapshot::text(BlockId::new(f.root, f.amy, 0), None, Role::User, "hello"), None, Some(f.amy)).unwrap();
+    store.insert_from_snapshot_as(f.root, BlockSnapshot::text(BlockId::new(f.root, f.ann, 0), None, Role::User, "hello"), None, Some(f.ann)).unwrap();
     let held = store.insert_held_drift_block_as(f.root, store.last_block_id(f.root).as_ref(), DISMISSED, source, None, DriftKind::Push, f.coder).unwrap();
     // The ask a real delivery records with its held block, answered "dismiss".
     {
         let db = f.d.kernel_db().lock();
         let ask = approval_ledger::types::NewAsk {
             context_id: f.root.as_bytes().to_vec(), actor_id: f.coder.as_bytes().to_vec(),
-            reviewer_id: f.amy.as_bytes().to_vec(), principal_id: f.coder.as_bytes().to_vec(),
+            reviewer_id: f.ann.as_bytes().to_vec(), principal_id: f.coder.as_bytes().to_vec(),
             origin: approval_ledger::types::Origin::Drift, instance: None, tool: None, hook_id: None,
             description: format!("push drift from {source}:\n{DISMISSED}"), statements: vec![],
             authorized_label: None, rc_run_id: None, expires_at: None, options: vec![], signals: vec![],
@@ -2137,7 +2137,7 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
         }).unwrap();
         approval_ledger::decide::decide(db.conn_for_ledger(), &request, approval_ledger::decide::DecideInput {
             allow: false,
-            decided_by: Some(approval_ledger::decide::Answerer { principal: f.amy.as_bytes().as_slice(), context: None }),
+            decided_by: Some(approval_ledger::decide::Answerer { principal: f.ann.as_bytes().as_slice(), context: None }),
             ..Default::default()
         }).unwrap();
         // Spent, as the approval worker does when it settles the block.
@@ -2148,7 +2148,7 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     recording_mock(&f).await;
 
     let mut copies = Vec::new();
-    let forked = f.d.dispatch(&[s("fork"), s("-n"), s("held-fork")], &rotation_caller(f.root, f.amy)).await;
+    let forked = f.d.dispatch(&[s("fork"), s("-n"), s("held-fork")], &rotation_caller(f.root, f.ann)).await;
     assert!(!forked.is_ok(), "a root console is not forked: {}", forked.message());
     let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
@@ -2157,7 +2157,7 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     if compact.is_ok() {
         copies.push(successor_of(&compact));
     }
-    let console_rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.root, f.amy)).await;
+    let console_rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.root, f.ann)).await;
     assert!(console_rotated.is_ok(), "{}", console_rotated.message());
     copies.push(successor_of(&console_rotated));
     for copy in copies {
@@ -2169,7 +2169,7 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
     // was held and stays private to every kj reader.
     assert!(!f.d.kernel_db().lock().context_facts(f.root).unwrap().is_root_console, "the rotation moved the console off the predecessor");
     assert!(store.is_held_private_block(f.root, &held), "the dismissed drift stays private after the console rotated");
-    let read = f.d.dispatch(&[s("block"), s("read"), held.to_key()], &rotation_caller(f.root, f.amy)).await;
+    let read = f.d.dispatch(&[s("block"), s("read"), held.to_key()], &rotation_caller(f.root, f.ann)).await;
     assert!(!read.message().contains(DISMISSED), "{}", read.message());
 }
 
@@ -2201,7 +2201,7 @@ async fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff
     // Grant `drive` through the real binding command so self-rotation with `--continue` is permitted.
     let allow = f.d.dispatch(
         &[s("binding"), s("allow"), s("drive"), f.seat.to_hex()],
-        &rotation_caller(f.root, f.amy),
+        &rotation_caller(f.root, f.ann),
     ).await;
     assert!(allow.is_ok(), "{}", allow.message());
     let mut requested = f.d.kernel().turn_flows().subscribe("turn.requested");
@@ -2260,7 +2260,7 @@ async fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff
     let before = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
     let refused = f.d.dispatch(
         &[s("context"), s("rotate"), s("--continue")],
-        &rotation_caller(f.root, f.amy),
+        &rotation_caller(f.root, f.ann),
     ).await;
     assert!(!refused.is_ok(), "console must refuse --continue: {}", refused.message());
     assert_eq!(f.d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
@@ -2311,7 +2311,7 @@ fn an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read() {
 async fn an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read_body() {
     for from_the_verb in [true, false] {
         let f = rotation_fixture().await;
-        let successor = register_context(&f.d, None, Some(f.root), f.amy);
+        let successor = register_context(&f.d, None, Some(f.root), f.ann);
         {
             let db = f.d.kernel_db().lock();
             db.update_performer(successor, Some(f.banto)).unwrap();

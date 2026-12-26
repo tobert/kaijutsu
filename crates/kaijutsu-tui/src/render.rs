@@ -1026,7 +1026,7 @@ mod tests {
     /// Two settled blocks, a status line and a 24-row screen.
     fn fixture() -> (App, ContextId) {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![ctx(id, "kaijutsu")]);
         let mut mirror = ContextMirror::new(id);
         mirror
@@ -1307,7 +1307,7 @@ mod tests {
     #[test]
     fn a_run_by_one_speaker_repeats_no_divider() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.set_contexts(vec![ctx(id, "kaijutsu")]);
         snapshot(
             &mut app,
@@ -1634,7 +1634,7 @@ mod tests {
 
         let rows = rows(&terminal);
         assert!(
-            rows[0].starts_with("─ amy · coder ─"),
+            rows[0].starts_with("─ ann · coder ─"),
             "the user's divider leads: {rows:?}"
         );
         assert_eq!(rows[1], "and getattr?");
@@ -2023,7 +2023,7 @@ mod tests {
 
     #[test]
     fn transcript_all_lines_is_empty_with_no_context_on_screen() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         assert!(transcript_all_lines(&mut app, 80).is_empty());
     }
 

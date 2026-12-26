@@ -1149,7 +1149,7 @@ pub fn ensure_lost_found_context(
                     .and_then(|ws| {
                         let supervisor = db
                             .default_console_for(None)
-                            .map_err(|e| format!("lost+found has no senpai: {e}"))?;
+                            .map_err(|e| format!("lost+found has no supervisor: {e}"))?;
                         let row = ContextRow {
                             context_id: id,
                             label: Some(label.clone()),
@@ -1259,7 +1259,7 @@ pub fn ensure_drift_queue_context(
             .and_then(|ws| {
                 let supervisor = db
                     .default_console_for(None)
-                    .map_err(|e| format!("drift-queue has no senpai: {e}"))?;
+                    .map_err(|e| format!("drift-queue has no supervisor: {e}"))?;
                 let row = ContextRow {
                     context_id: id,
                     label: Some("drift-queue".to_string()),

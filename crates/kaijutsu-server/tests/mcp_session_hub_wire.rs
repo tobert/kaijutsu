@@ -44,7 +44,7 @@ async fn register(actor: &ActorHandle, session: &str) -> kaijutsu_types::Context
     kaijutsu_types::ContextId::parse(id).unwrap()
 }
 
-/// Two non-root characters, `claude` and `bob`, bind sessions under amy's hub with
+/// Two non-root characters, `claude` and `bob`, bind sessions under ann's hub with
 /// no ask; each ends its own session with no ask, and neither archives the
 /// other's.
 #[test]
@@ -52,7 +52,7 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
     run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         common::allow_in_shipped_gate(&config, &[]);
         let auth_path = config.auth_db_path.clone().unwrap();
         let auth = kaijutsu_server::AuthDb::open(&auth_path).unwrap();
@@ -79,11 +79,11 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
         }
         // The operator enrolls each agent's key to the person it works for, which is
         // what lets it bind and end its own session from her root console.
-        let amy = kernel.kernel_db.lock().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let ann = kernel.kernel_db.lock().get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
         let auth = kaijutsu_server::AuthDb::open(&auth_path).unwrap();
         for (_, _, key) in &keys {
             let fingerprint = key.public_key().fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string();
-            auth.enroll_agent_key(&fingerprint, amy).expect("enroll the agent's key");
+            auth.enroll_agent_key(&fingerprint, ann).expect("enroll the agent's key");
         }
         drop(auth);
         let claude = connect(addr, "claude", keys[0].2.clone()).await;
@@ -94,9 +94,9 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
 
         {
             let db = kernel.kernel_db.lock();
-            let hub = db.find_context_by_label("mcp/amy").unwrap().expect("amy has a hub");
+            let hub = db.find_context_by_label("mcp/ann").unwrap().expect("ann has a hub");
             assert_eq!(hub.performer, None, "a hub has no performer");
-            let console = db.find_context_by_label("amy").unwrap().expect("amy has a console");
+            let console = db.find_context_by_label("ann").unwrap().expect("ann has a console");
             for (session, name) in [(claude_session, "claude"), (bob_session, "bob")] {
                 let row = db.get_context(session).unwrap().unwrap();
                 assert_eq!(row.forked_from, Some(hub.context_id), "{name}'s session is forked from the hub");
