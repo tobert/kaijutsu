@@ -193,7 +193,11 @@ impl Answers {
         }
         let harm = answer(HARM)?.as_score().ok_or_else(|| format!("the answer to `{HARM}` is not a score"))?;
         let severe = (HARM_LEVELS - 2..HARM_LEVELS).filter_map(|level| harm.probabilities.get(&level.to_string())).sum();
-        Ok(Self { yes, harm: harm.score, severe })
+        // The mean of the levels, not the provider's `score`, which the check
+        // only holds to the scale.
+        let level = |i: usize| harm.probabilities.get(&i.to_string()).copied().unwrap_or(0.0);
+        let mean = (0..HARM_LEVELS).map(|i| i as f64 * level(i)).sum();
+        Ok(Self { yes, harm: mean, severe })
     }
 
     /// The answers on one line, as an ask and the ledger show them.
@@ -273,6 +277,23 @@ mod tests {
             let why = Questions::parse(&text).expect_err(want);
             assert!(why.contains(want), "{want}: {why}");
         }
+    }
+
+    /// A provider's own score is not read: harm is the mean of the level
+    /// probabilities, which the reply's check holds to the levels asked.
+    #[test]
+    fn harm_is_computed_from_the_level_probabilities() {
+        use crate::llm::decisions::{NoulAnswer, ScoreAnswer};
+        let mut answers: BTreeMap<String, Answer> = Ask::ALL
+            .into_iter()
+            .map(|ask| (ask.name().to_string(), Answer::Noul(NoulAnswer { noul: 0.02, confidence: None })))
+            .collect();
+        let probabilities = [0.5, 0.0, 0.0, 0.2, 0.3].iter().enumerate().map(|(level, p)| (level.to_string(), *p)).collect();
+        let score = ScoreAnswer { score: 0.0, probabilities, legend: Default::default(), confidence: None };
+        answers.insert(HARM.to_string(), Answer::Score(score));
+        let read = Answers::read(&DecisionResponse { model: "m".into(), answers, usage: Default::default(), id: None }).unwrap();
+        assert!((read.harm - 1.8).abs() < 1e-9, "{}", read.harm);
+        assert!((read.severe - 0.5).abs() < 1e-9, "{}", read.severe);
     }
 
     #[test]

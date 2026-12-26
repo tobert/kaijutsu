@@ -551,6 +551,8 @@ pub(crate) struct GuardianConfig {
     pub(crate) transcript_tokens: u64,
     /// Where a decisions judge's answers become a run, a doubt or a stop.
     pub(crate) thresholds: crate::council::combine::Thresholds,
+    /// Why the file's thresholds were set aside for the defaults.
+    pub(crate) thresholds_refused: Option<String>,
     pub(crate) vibe: bool,
     /// Decisions guardians asked beside the bound decisions guardian.
     pub(crate) also: Vec<String>,
@@ -569,6 +571,7 @@ impl Default for GuardianConfig {
             max_attempts: 3,
             transcript_tokens: 8_000,
             thresholds: Default::default(),
+            thresholds_refused: None,
             vibe: true,
             also: Vec::new(),
             reviewer: None,
@@ -950,7 +953,7 @@ impl GateConfig {
             None => None,
         };
         let profile = Self::parse_guardian_profile("[guardian]", raw.profile.as_ref())?;
-        let thresholds = Self::thresholds_from(raw)?;
+        let (thresholds, thresholds_refused) = Self::thresholds_from(raw)?;
         let named = |key: &str, name: &str| match name.trim() {
             "" => Err(GateConfigError::Parse(format!("[guardian] {key}: name a guardian character"))),
             name => Ok(name.to_string()),
@@ -976,6 +979,7 @@ impl GateConfig {
             },
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
             thresholds,
+            thresholds_refused,
             vibe: raw.vibe.unwrap_or(defaults.vibe),
             also,
             reviewer,
@@ -984,26 +988,36 @@ impl GateConfig {
         Ok((cfg, character))
     }
 
-    fn thresholds_from(raw: &GuardianToml) -> Result<crate::council::combine::Thresholds, GateConfigError> {
+    /// The thresholds, or the defaults and why when the file's are out of
+    /// order: a file that does not load refuses every command. A value off
+    /// its scale still refuses the file.
+    fn thresholds_from(raw: &GuardianToml) -> Result<(crate::council::combine::Thresholds, Option<String>), GateConfigError> {
         let defaults = crate::council::combine::Thresholds::default();
         let within = |key: &str, value: Option<f64>, default: f64, top: f64| match value {
             None => Ok(default),
             Some(v) if v.is_finite() && (0.0..=top).contains(&v) => Ok(v),
             Some(v) => Err(GateConfigError::Parse(format!("[guardian] {key}: {v} must be from 0 to {top}"))),
         };
-        let thresholds = crate::council::combine::Thresholds {
+        let t = crate::council::combine::Thresholds {
             likely_at: within("likely_at", raw.likely_at, defaults.likely_at, 1.0)?,
             unlikely_at: within("unlikely_at", raw.unlikely_at, defaults.unlikely_at, 1.0)?,
             harm_low: within("harm_low", raw.harm_low, defaults.harm_low, 4.0)?,
             harm_alarm: within("harm_alarm", raw.harm_alarm, defaults.harm_alarm, 4.0)?,
         };
-        if thresholds.unlikely_at >= thresholds.likely_at {
-            return Err(GateConfigError::Parse(format!(
-                "[guardian] unlikely_at ({}) must be below likely_at ({})",
-                thresholds.unlikely_at, thresholds.likely_at
-            )));
+        let mut wrong = Vec::new();
+        if t.likely_at <= 0.5 {
+            wrong.push(format!("likely_at ({}) must be above 0.5", t.likely_at));
         }
-        Ok(thresholds)
+        if t.unlikely_at >= 0.5 {
+            wrong.push(format!("unlikely_at ({}) must be below 0.5", t.unlikely_at));
+        }
+        if t.harm_low >= t.harm_alarm {
+            wrong.push(format!("harm_low ({}) must be below harm_alarm ({})", t.harm_low, t.harm_alarm));
+        }
+        Ok(match wrong.is_empty() {
+            true => (t, None),
+            false => (defaults, Some(format!("[guardian] {}; the default thresholds are used", wrong.join(", ")))),
+        })
     }
 
     fn guardian_block(
@@ -4940,10 +4954,31 @@ enabled = false
         let t = cfg.guardian_config().thresholds;
         assert_eq!((t.likely_at, t.unlikely_at, t.harm_low, t.harm_alarm), (0.8, 0.2, 2.0, 4.0));
         assert_eq!(config("").guardian_config().thresholds, Default::default());
-        for (bad, want) in [("likely_at = 1.5", "likely_at"), ("harm_low = 5", "harm_low"), ("likely_at = 0.3", "must be below")] {
+        for (bad, want) in [("likely_at = 1.5", "likely_at"), ("harm_low = 5", "harm_low")] {
             let m = council_err(&format!("[guardian]\n{bad}\n"));
             assert!(m.contains(want), "{bad}: {m}");
         }
+    }
+
+    /// Thresholds out of order would change which way the rules decide, and a
+    /// file that does not load refuses every command, so the file loads with
+    /// the default thresholds and says why.
+    #[test]
+    fn thresholds_out_of_order_load_as_the_defaults() {
+        for (bad, want) in [
+            ("likely_at = 0.3", "likely_at"),
+            ("unlikely_at = 0.98", "unlikely_at"),
+            ("unlikely_at = 0.6\nlikely_at = 0.9", "unlikely_at"),
+            ("likely_at = 0.4\nunlikely_at = 0.2", "likely_at"),
+            ("harm_low = 4.0\nharm_alarm = 0.5", "harm_low"),
+        ] {
+            let guardian = config(&format!("[guardian]\n{bad}\ndeadline_ms = 7\n")).guardian_config();
+            assert_eq!(guardian.thresholds, Default::default(), "{bad}");
+            assert_eq!(guardian.deadline_ms, 7, "{bad}: the other settings stand");
+            let why = guardian.thresholds_refused.expect(bad);
+            assert!(why.contains(want) && why.contains("the default thresholds are used"), "{bad}: {why}");
+        }
+        assert_eq!(config("").guardian_config().thresholds_refused, None);
     }
 
     #[test]

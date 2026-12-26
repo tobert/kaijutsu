@@ -425,6 +425,9 @@ impl KjDispatcher {
         if let Err(e) = crate::council::questions::load(self.kernel()).await {
             return KjResult::Err(format!("kj gate check: {e}"));
         }
+        if let Some(why) = cfg.guardian_config().thresholds_refused {
+            return KjResult::Err(format!("kj gate check: {why}"));
+        }
         let known_rc = match super::rc::known_rc_dirs(self.kernel().vfs()).await {
             Ok(dirs) => dirs,
             Err(e) => return KjResult::Err(format!("kj gate check: rc directories: {e}")),
@@ -1183,6 +1186,26 @@ mod tests {
         d.kernel().vfs().write_all(&gate_path, shipped.as_bytes()).await.unwrap();
         let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
         assert!(!checked.message().contains("earlier kernel"), "{}", checked.message());
+    }
+
+    #[tokio::test]
+    async fn gate_check_refuses_thresholds_that_are_out_of_order() {
+        let d = test_dispatcher_rc().await;
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new(&gate_path), b"[guardian]\nharm_low = 4.0\nharm_alarm = 0.5\n")
+            .await
+            .unwrap();
+        let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(!checked.is_ok(), "{}", checked.message());
+        assert!(checked.message().contains("harm_low (4) must be below harm_alarm (0.5)"), "{}", checked.message());
     }
 
     /// A guardian whose model row cannot be read is reported, not passed over.

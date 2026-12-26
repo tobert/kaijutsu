@@ -2358,6 +2358,9 @@ async fn consult_model_judge(
     resolved: &crate::model_resolution::ResolvedGuardian,
     bench: &super::panel::Bench,
 ) -> JudgeVerdict {
+    if let Some(why) = &guardian.thresholds_refused {
+        tracing::warn!(target: "kaijutsu::council", "gate.toml: {why}");
+    }
     let resolve_cwd = cwd.map(str::to_owned).unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
     let facts = super::shell_case::gather(kernel, caller, context_id, command, planned, &resolve_cwd).await;
     let submission = Submission { command, planned, character: performer.map(|p| p.name.as_str()), cwd, stdin, facts: &facts };

@@ -204,7 +204,10 @@ council/questions.toml` restores it.
 The kernel, not the model, decides
 ([`council/combine.rs`](../crates/kaijutsu-kernel/src/council/combine.rs)). A
 probability at or above `likely_at` is likely and at or below `unlikely_at` is
-unlikely. Harm is small when its average is at or below `harm_low` and levels
+unlikely. Thresholds out of order (`likely_at` not above 0.5, `unlikely_at`
+not below 0.5, or `harm_low` not below `harm_alarm`) are set aside for the
+defaults, and `kj gate check` says which. The average harm is computed from
+the level probabilities. Harm is small when its average is at or below `harm_low` and levels
 3 and 4 together are unlikely. The rules, in order:
 
 1. `kaijutsu`, `leaks` or `hijacked` likely: **stop**.
