@@ -918,7 +918,6 @@ fn parse_duration_ms(s: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::VfsOps as _;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
 
     fn argv(words: &[&str]) -> Vec<String> {

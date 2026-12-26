@@ -135,7 +135,6 @@ struct TwoConnections {
     a: KernelHandle,
     b: KernelHandle,
     a_principal: PrincipalId,
-    b_principal: PrincipalId,
     server: SharedKernel,
 }
 
@@ -188,7 +187,6 @@ async fn two_connections(mock_llm: bool) -> TwoConnections {
         a,
         b,
         a_principal,
-        b_principal,
         server,
     }
 }

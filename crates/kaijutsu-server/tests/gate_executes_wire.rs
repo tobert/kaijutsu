@@ -28,7 +28,6 @@
 //!     `Waiting` is the one that fills.
 
 use crate::common;
-use common::{create_context};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1303,7 +1302,6 @@ fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
         // A third context whose approved command holds the single-threaded
         // driver busy. Its performer cannot approve the ask, so the assigned
         // reviewer does — same as every other answer here.
-        let kj = &s.worker_kj;
         let worker_principal = s.kernel.kernel_db.lock().get_context(s.worker).unwrap().unwrap().created_by;
         let blocker_ctx = common::seed_context(&s.kernel, worker_principal, "gate-exec-blocker").await.unwrap();
         let actor = s
