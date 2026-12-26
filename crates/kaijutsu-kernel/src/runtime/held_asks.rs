@@ -86,6 +86,15 @@ impl HeldAsks {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+impl crate::Kernel {
+    /// Whether a model turn is holding on this ask. A holding turn sends its
+    /// model nothing until the worker releases it.
+    pub fn turn_holds_ask(&self, request_id: &str) -> bool {
+        self.held_asks().holder(request_id).is_some()
+    }
+}
+
 /// One turn's hold on one ask. Dropping it before the worker releases it
 /// ends the hold and stops a command the worker is running for it.
 pub(crate) struct HeldAsk<'a> {

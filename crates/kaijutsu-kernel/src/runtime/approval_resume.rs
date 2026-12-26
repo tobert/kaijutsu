@@ -1031,6 +1031,38 @@ pub(crate) fn recover_unpublished_pairs(kernel: &Kernel) -> Result<usize, String
     Ok(held.len())
 }
 
+/// Delivery passes each kernel has finished. A test that expects the worker to
+/// leave something alone waits for passes, not for time.
+#[cfg(any(test, feature = "test-util"))]
+static PASSES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::KernelId, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(test, feature = "test-util"))]
+struct Pass(kaijutsu_types::KernelId);
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for Pass {
+    fn drop(&mut self) {
+        *PASSES.lock().entry(self.0).or_default() += 1;
+    }
+}
+
+/// Return once a delivery pass that started after this call has finished.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn await_delivery_pass(kernel: &Kernel) {
+    let finished = || PASSES.lock().get(&kernel.id()).copied().unwrap_or(0);
+    // A pass may be under way; the second to finish from here started after.
+    let wanted = finished() + 2;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while finished() < wanted {
+            kernel.ledger_flows().publish(crate::flows::LedgerFlow::Changed { generation: 0 });
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approval worker finishes a delivery pass");
+}
+
 /// Subscribe and snapshot old answers before accepting new delivery. Startup
 /// failure reaches the host; the worker owns cancellation and joined settlement.
 pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<(), String> {
@@ -1074,6 +1106,8 @@ async fn run_delivery(
         }
         let Some(owner) = owner.upgrade() else { return; };
         let kernel = &owner;
+        #[cfg(any(test, feature = "test-util"))]
+        let _pass = Pass(kernel.id());
         super::reviewer_wake::scan(kernel, &mut reviewer_wake);
         if let Err(error) = super::command::retry_retained_outcomes(kernel, DELIVERY_CAP_PER_SCAN) {
             tracing::error!(%error, "could not retry captured outcomes");

@@ -687,9 +687,9 @@ fn an_allowed_ask_fills_the_pair_that_was_waiting_on_it() {
             "an executed ask must be redeemed, so its answer is no longer undelivered"
         );
 
-        // Give a seed time to appear if the driver were going to write one,
-        // then insist it did not: a session-owned pair tells nobody.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // A session-owned pair tells nobody: a whole delivery pass later there
+        // is still no seed.
+        kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&s.kernel.kernel).await;
         assert!(
             !s.worker_blocks().iter().any(|b| b.content.contains("approved and ran: ")),
             "a session-owned pair must not get a seed telling anyone it ran"
@@ -701,7 +701,7 @@ fn an_allowed_ask_fills_the_pair_that_was_waiting_on_it() {
             .kernel
             .ledger_flows()
             .publish(kaijutsu_kernel::flows::LedgerFlow::Changed { generation: 9_999 });
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&s.kernel.kernel).await;
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap(),
             "gate-executed\n",
@@ -1353,10 +1353,9 @@ fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
             "the worker context was Live before this"
         );
 
-        // Long enough for the blocker to finish and the driver to read the
-        // next ledger change — the moment it would run this if the check
-        // were missing.
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        // A pass that starts now reads the archived context's answered ask,
+        // and would run it if the check were missing.
+        kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&s.kernel.kernel).await;
 
         assert!(
             !marker.exists(),
@@ -1438,9 +1437,8 @@ fn shell_box_pair_fills_when_its_own_ask_is_allowed() {
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "shell-box-ran\n");
         assert!(!s.undelivered(&ask), "an executed ask is redeemed");
 
-        // Give a seed or a second pair time to appear if the driver were
-        // going to author one; then insist it did not.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The driver has had a whole pass to author a seed or a second pair.
+        kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&s.kernel.kernel).await;
         let blocks = s.worker_blocks();
         assert_eq!(
             blocks.len(),
