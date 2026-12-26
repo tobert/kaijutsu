@@ -938,11 +938,21 @@ impl HookListener {
             return self.write_top(event, Role::System, &content).await;
         };
         let agent = self.agent_name_for(event);
-        let Some(bound) = remote.bound(&agent, &session_id).await else {
-            tracing::info!(session_id, "session.end for a session that was never bound; nothing to mirror");
-            return Ok(());
+        // An empty cache is not an unbound session: a reconnect clears it.
+        let top = match remote.bound(&agent, &session_id).await {
+            Some(bound) => Some(bound),
+            None => match remote.kernel_session(&agent, &session_id).await? {
+                Some(top) => top,
+                None => {
+                    tracing::info!(session_id, "session.end for a session that was never bound; nothing to mirror");
+                    return Ok(());
+                }
+            },
         };
-        let wrote = self.insert_text_block(bound.context_id, Role::System, &content).await;
+        let wrote = match &top {
+            Some(bound) => self.insert_text_block(bound.context_id, Role::System, &content).await,
+            None => Ok(()),
+        };
 
         if is_clear {
             remote
@@ -952,7 +962,7 @@ impl HookListener {
         } else {
             *self.session_end_recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_id);
             tracing::info!(
-                context = %bound.context_id.short(),
+                context = ?top.map(|bound| bound.context_id.short()),
                 "recorded session.end — archiving deferred until the process \
                  actually exits (archive_if_session_ended)"
             );

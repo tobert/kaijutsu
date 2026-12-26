@@ -599,6 +599,36 @@ fn clear_after_losing_the_cache_still_archives_the_sessions_children() {
     });
 }
 
+/// `/clear` can be the first event a connection sees: nothing has rebound the
+/// session since a reconnect. Falsified by taking an empty cache to mean the
+/// session was never bound.
+#[test]
+fn clear_as_a_connections_first_event_archives_the_session() {
+    run_local(async {
+        let server = start_server().await;
+        let first = connect_mcp(&server, None);
+        let first_listener = listener_for(&first);
+        wait_connected(&first).await;
+        assert_mirrored(&first_listener.handle_event(prompt(SID, "before")).await);
+        assert_mirrored(&first_listener.handle_event(subagent_start(SID, "agent-lost0002", "Explore")).await);
+        let parent = remote(&first).bound("claude-code", SID).await.unwrap().context_id;
+        let child = remote(&first).bound_subagent("claude-code", SID, "agent-lost0002").await.unwrap().context_id;
+
+        let second = connect_mcp(&server, None);
+        let second_listener = listener_for(&second);
+        wait_connected(&second).await;
+        assert_mirrored(&second_listener.handle_event(session_end(SID, "clear")).await);
+
+        assert!(is_archived(&second, child).await, "the session's child is archived");
+        assert!(is_archived(&second, parent).await, "and so is its context");
+        let author = PrincipalId::for_agent_session(SID);
+        assert!(
+            mirrored(&second, parent, author).await.iter().any(|(_, text)| text == "Session ended: clear"),
+            "the end is noted in the session's context"
+        );
+    });
+}
+
 /// A subagent that ends without a final message (one that handed its
 /// report back through a tool call) still closes: `SubagentStop` is the end,
 /// with or without text. Falsified by waiting for a reply that never comes.

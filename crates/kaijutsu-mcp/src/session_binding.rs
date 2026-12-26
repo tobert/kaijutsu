@@ -262,6 +262,12 @@ impl RemoteState {
         }
     }
 
+    /// What the kernel holds for a session this connection has not cached:
+    /// `None` when it was never bound, else its context if still live.
+    pub(crate) async fn kernel_session(&self, agent: &str, session_id: &str) -> Result<Option<Option<Bound>>, String> {
+        Ok(self.kernel_bindings(agent, session_id).await?.map(|(top, _)| top))
+    }
+
     /// The session's live bindings as the kernel holds them: its top-level
     /// context when live, and its live subagents'. `None` when the kernel
     /// has no binding for the session.
