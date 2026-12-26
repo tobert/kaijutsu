@@ -203,6 +203,38 @@ instead. A run lets the command go; a stop or an unclear answer refuses it
 with that reason, under the bump settings above. A stop at `harm_alarm` is a
 report.
 
+### Several judges
+
+A decisions guardian need not judge alone. `[guardian]` names more decisions
+guardians, asked at the same time, and one reviewer, a guardian on a chat
+model:
+
+```toml
+[guardian]
+character = "luna-guardian"    # a decisions guardian; a binding outranks this
+also = ["gemini-guardian"]     # more decisions guardians
+reviewer = "flash-guardian"    # decides what they do not all find fine
+```
+
+All that answer finding it fine: run, and the reviewer is not asked. Anything
+else goes to the reviewer, which reads the policy, its role profile, the
+evidence, and a `# First judges` section with what each decisions judge
+answered. Its answer decides.
+
+| What is down | What happens |
+|---|---|
+| A decisions judge, or one that refuses a question | The others decide |
+| The reviewer, and all the answers are fine | Run |
+| The reviewer, and an answer is a stop | Refused with the reason |
+| The reviewer, and an answer is unclear | A person is asked |
+| Every judge | A person is asked |
+
+With no reviewer named, a stop or a doubt is refused with its reason. A
+guardian whose own model is a chat model judges alone, whatever these keys
+say. The context's own performer is never one of its judges. All attempts
+share `deadline_ms`; with a reviewer named, the decisions judges get half of it
+and the reviewer gets what is left.
+
 ### What runs is what was judged or approved
 
 An allow from a judge or a person holds the run that follows it.

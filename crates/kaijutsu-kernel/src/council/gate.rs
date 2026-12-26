@@ -738,6 +738,8 @@ pub(crate) struct JudgeVerdict {
     pub(crate) reads: String,
     record: NewCouncilDecision,
     signal: NewSignal,
+    /// Each judge's own answer, when more than one could be asked.
+    member_signals: Vec<NewSignal>,
     note: String,
     /// Characters on the reviewer chain with no council context.
     skipped: Vec<SkippedReviewerContext>,
@@ -1051,6 +1053,7 @@ impl JudgeVerdict {
     /// decision's.
     pub(crate) fn signals(&self) -> Vec<NewSignal> {
         let mut signals = vec![self.signal.clone()];
+        signals.extend(self.member_signals.iter().cloned());
         signals.extend(self.programs.iter().filter_map(|p| p.decision.as_ref().ok()).map(|d| d.signal.clone()));
         if !self.bump_history.is_empty() {
             signals.push(NewSignal {
@@ -1474,6 +1477,7 @@ fn build_verdict(
         p_allow,
         record,
         signal,
+        member_signals: Vec::new(),
         note,
         skipped: carried.chain.skipped,
         observing: carried.chain.observing,
@@ -1975,12 +1979,15 @@ pub(crate) fn model_judge_verdict(
 ) -> JudgeVerdict {
     use super::guardian::Answer;
     let spec = judged.kind.spec();
-    let noun = judged.kind.noun();
-    let name = judged.name();
     let panel = match &judged.answer {
         Some(Answer::Panel(panel)) => Some(panel.as_ref()),
         _ => None,
     };
+    let noun = match panel.and_then(super::panel::Panel::decided_by_reviewer) {
+        Some(_) => super::guardian::JudgeKind::Guardian.noun(),
+        None => judged.kind.noun(),
+    };
+    let name = judged.name();
     let bump = if judged.outcome == Outcome::Ask && policy.mode != JudgeMode::Gatekeeper {
         match &judged.answer {
             Some(Answer::Assessment(a)) if a.outcome == super::guardian::Verdict::Deny => Some(a.rationale.trim().to_string()),
@@ -2037,6 +2044,25 @@ pub(crate) fn model_judge_verdict(
     if let Some(panel) = panel {
         note.push_str(&format!("\n\nJudges asked:\n{}", panel.detail()));
     }
+    let member_signals: Vec<NewSignal> = panel
+        .map(|panel| {
+            panel
+                .judges()
+                .into_iter()
+                .map(|(guardian, model, runs, line)| NewSignal {
+                    source_kind: SignalSourceKind::Council,
+                    source_id: Some(guardian),
+                    model_id: Some(model),
+                    weight_hash: None,
+                    stmt_seq: None,
+                    cmd_seq: None,
+                    label: Some(line),
+                    score: None,
+                    verdict: if runs { SignalVerdict::Allow } else { SignalVerdict::Escalate },
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let label = match (&judged.outcome, &judged.answer) {
         (Outcome::Miss(cause), _) => format!("miss: {cause}"),
         (_, Some(Answer::Assessment(a))) => {
@@ -2084,6 +2110,7 @@ pub(crate) fn model_judge_verdict(
         reads: String::new(),
         record,
         signal,
+        member_signals,
         note,
         skipped: Vec::new(),
         observing: Vec::new(),
@@ -2113,7 +2140,7 @@ enum GateJudge {
     /// The council, on the server the bound guardian character's model names.
     Council(CouncilConfig, crate::model_resolution::ResolvedGuardian),
     /// A model judge on the bound guardian character: chat guardian or decisions judge.
-    Model(super::guardian::JudgeKind, crate::kj::gate_policy::GuardianConfig, crate::model_resolution::ResolvedGuardian),
+    Model(super::guardian::JudgeKind, crate::kj::gate_policy::GuardianConfig, crate::model_resolution::ResolvedGuardian, super::panel::Bench),
     /// A guardian character is bound, but cannot judge right now (retired, no model, etc.).
     Misconfigured {
         guardian_name: String,
@@ -2143,6 +2170,50 @@ fn model_judge(kind: crate::llm::BackendKind) -> Option<super::guardian::JudgeKi
         #[cfg(any(test, feature = "test-mock"))]
         BackendKind::Mock => Some(JudgeKind::Guardian),
     }
+}
+
+/// The guardians `[guardian]` names beside the bound decisions guardian
+/// `bound`. The context's own performer is left out of `also`, and as
+/// reviewer it is one that cannot be asked: no character judges itself.
+fn bench_of(
+    db: &crate::kernel_db::KernelDb,
+    config: &crate::kj::gate_policy::GuardianConfig,
+    performer: Option<&crate::kj::gate_policy::GatePerformer>,
+    bound: &str,
+) -> Result<super::panel::Bench, String> {
+    use super::guardian::JudgeKind;
+    use crate::model_resolution::{GuardianLookup, GuardianSource};
+    let itself = |name: &str| performer.is_some_and(|p| p.name == name);
+    let seat = |name: &str, key: &str, want: JudgeKind| -> Result<super::panel::Seat, String> {
+        let down = |why: String| Ok(Err((name.to_string(), why)));
+        let unread = |e: crate::kernel_db::KernelDbError| {
+            format!("the gate could not resolve guardian `{name}`: {e} (fail-closed — a database fault, not a decision)")
+        };
+        if itself(name) {
+            return down(format!("guardian `{name}` is this context's own performer and cannot judge itself"));
+        }
+        let Some(sheet) = db.get_character_by_name(name).map_err(unread)? else {
+            return down(format!("no character named `{name}` (gate.toml [guardian] {key})"));
+        };
+        let source = GuardianSource::GateConfig(format!("[guardian] {key}"));
+        match crate::model_resolution::resolve_guardian_character(db, sheet.principal_id, source).map_err(unread)? {
+            GuardianLookup::Resolved(g) if model_judge(g.backend_kind) == Some(want) => Ok(Ok(g)),
+            GuardianLookup::Resolved(g) => down(format!(
+                "guardian `{name}` runs on a {} backend, which [guardian] {key} does not take",
+                g.backend_kind.as_str()
+            )),
+            GuardianLookup::Misconfigured { reason, .. } => down(reason),
+            GuardianLookup::None => down(format!("guardian `{name}` could not be resolved")),
+        }
+    };
+    let also = config
+        .also
+        .iter()
+        .filter(|name| name.as_str() != bound && !itself(name))
+        .map(|name| seat(name, "also", JudgeKind::Decisions))
+        .collect::<Result<_, _>>()?;
+    let reviewer = config.reviewer.as_deref().map(|name| seat(name, "reviewer", JudgeKind::Guardian)).transpose()?;
+    Ok(super::panel::Bench { also, reviewer })
 }
 
 /// Who judges `context`'s gate asks, resolved live from the guardian binding
@@ -2176,7 +2247,12 @@ fn gate_judge(
         GuardianLookup::Resolved(resolved) => {
             if let Some(kind) = model_judge(resolved.backend_kind) {
                 if let Some(guardian) = crate::kj::gate_policy::guardian_for_context(db, config, context, performer)? {
-                    return Ok(Some(GateJudge::Model(kind, guardian, resolved)));
+                    // A chat guardian judges alone.
+                    let bench = match kind {
+                        super::guardian::JudgeKind::Guardian => Default::default(),
+                        super::guardian::JudgeKind::Decisions => bench_of(db, &guardian, performer, &resolved.guardian_name)?,
+                    };
+                    return Ok(Some(GateJudge::Model(kind, guardian, resolved, bench)));
                 }
                 return Ok(None);
             }
@@ -2198,7 +2274,7 @@ pub(crate) fn judge_summary(
         GateJudge::Council(_, g) => {
             format!("council via guardian {} ({}/{}, from {})", g.guardian_name, g.backend, g.model, g.source)
         }
-        GateJudge::Model(kind, _, g) => {
+        GateJudge::Model(kind, _, g, _) => {
             let kind = match kind {
                 super::guardian::JudgeKind::Guardian => "guardian",
                 super::guardian::JudgeKind::Decisions => "decisions guardian",
@@ -2227,7 +2303,7 @@ pub(crate) fn hud_gate_info(
                 .unwrap_or_else(|| "council".to_string());
             (label, c.bump_limit, c.escalate)
         }
-        GateJudge::Model(_, _, g) => {
+        GateJudge::Model(_, _, g, _) => {
             let policy = config.model_judge_policy();
             (
                 crate::hud::short_judge_label(&g.model),
@@ -2269,6 +2345,7 @@ async fn consult_model_judge(
     guardian: &crate::kj::gate_policy::GuardianConfig,
     policy: crate::kj::gate_policy::JudgePolicy,
     resolved: &crate::model_resolution::ResolvedGuardian,
+    bench: &super::panel::Bench,
 ) -> JudgeVerdict {
     let resolve_cwd = cwd.map(str::to_owned).unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
     let facts = super::shell_case::gather(kernel, caller, context_id, command, planned, &resolve_cwd).await;
@@ -2287,7 +2364,7 @@ async fn consult_model_judge(
             super::guardian::judge(kernel, resolved, guardian, context_id, &gathered.action).await
         }
         super::guardian::JudgeKind::Decisions => {
-            super::panel::judge(kernel, resolved, guardian, context_id, &gathered.action).await
+            super::panel::judge(kernel, resolved, bench, guardian, context_id, &gathered.action).await
         }
     };
     tracing::info!(
@@ -2344,11 +2421,11 @@ pub(crate) async fn consult(
     let _judging = kernel.hud().begin_judging(context_id, &spec.tool);
     let (council, resolved_council) = match judge {
         GateJudge::Council(council, resolved) => (council, resolved),
-        GateJudge::Model(kind, guardian, resolved) => {
+        GateJudge::Model(kind, guardian, resolved, bench) => {
             // Boxed so the model judge's state does not grow every gate
             // caller's future.
             let verdict = Box::pin(consult_model_judge(
-                kernel, kind, caller, context_id, command, spec.exec_stdin.as_deref(), &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &resolved,
+                kernel, kind, caller, context_id, command, spec.exec_stdin.as_deref(), &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &resolved, &bench,
             ))
             .await;
             return Ok(Some(verdict));

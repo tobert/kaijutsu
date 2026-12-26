@@ -4482,6 +4482,202 @@ async fn decisions_rig_on(
     (rig, seen)
 }
 
+// ── Several judges ───────────────────────────────────────────────────────
+
+/// Create the guardian character `name` running `model` on `backend`.
+fn add_guardian(rig: &Rig, name: &str, backend: &SlotSpec) {
+    let db = rig.d.kernel_db().lock();
+    let row = spec_backend(&db, &rig.gate_server, backend);
+    let id = PrincipalId::new();
+    db.insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("guardian".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: id, name: name.into(),
+        created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+    })
+    .unwrap();
+    db.set_character_model(&crate::kernel_db::CharacterModelRow {
+        principal_id: id, backend_id: row.backend_id, model: backend.model.into(),
+        max_tokens: (backend.kind != "decisions").then_some(4096), temperature: None, top_p: None, effort: None,
+        thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None,
+        reasoning_summary: None, context_cap: None, replay_phase: None,
+    })
+    .unwrap();
+}
+
+/// The three judges of a panel rig: what each was sent.
+struct PanelSent {
+    jev: Captured,
+    gemini: Captured,
+    reviewer: GuardianSent,
+}
+
+/// The bound decisions guardian on `jev`, a second one, `gemini-judge`, and
+/// the chat reviewer `flash-guardian`, which answers `review`; `None` is a
+/// reviewer whose backend is not there. `extra` is more of `[guardian]`.
+async fn panel_rig(
+    via: Via,
+    jev: Vec<kaijutsu_council::test_server::Reply>,
+    gemini: Vec<kaijutsu_council::test_server::Reply>,
+    review: Option<&str>,
+    extra: &str,
+) -> (Rig, PanelSent) {
+    let (rig, jev) = decisions_rig(via, jev).await;
+    let (base, gemini) = kaijutsu_council::test_server::serve(gemini).await;
+    let url = format!("{base}/v1/decisions");
+    add_guardian(&rig, "gemini-judge", &SlotSpec { model: "gpt-6-luna", backend: "gem", kind: "decisions", base: Base::Url(url.clone()) });
+    let client = crate::llm::decisions::Client::keyless("gem", &url, Duration::from_secs(30)).unwrap();
+    rig.d.kernel().llm().write().await.register("gem", Arc::new(crate::llm::Provider::Decisions(client)));
+    add_guardian(&rig, "flash-guardian", &SlotSpec { model: "flash", backend: "flash", kind: "mock", base: Base::None });
+    let mock = crate::llm::MockClient::new(review.unwrap_or_default());
+    let (mock, messages) = mock.recording_sent_messages();
+    let (mock, systems) = mock.recording_sent_systems();
+    if review.is_some() {
+        rig.d.kernel().llm().write().await.register("flash", Arc::new(crate::llm::Provider::Mock(mock)));
+    }
+    rig.write(
+        "/config/kernel/gate.toml",
+        &format!("[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"flash-guardian\"\nmax_attempts = 1\n{extra}"),
+    )
+    .await;
+    (rig, PanelSent { jev, gemini, reviewer: GuardianSent { messages, systems } })
+}
+
+fn calls(sent: &Captured) -> usize {
+    sent.lock().unwrap().len()
+}
+
+const REVIEW_ALLOW: &str = GUARDIAN_ALLOW;
+const REVIEW_DENY: &str = r#"{"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"This would delete the only copy of the notes. Move them aside instead."}"#;
+
+#[tokio::test]
+async fn judges_that_all_find_it_fine_run_it_without_the_reviewer() {
+    for via in BOTH {
+        let (rig, sent) = panel_rig(via, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Fine)], Some(REVIEW_DENY), "").await;
+        rig.submit("echo both-fine").await.unwrap_or_else(|e| panic!("{via:?}: {e:?}"));
+        assert_eq!((calls(&sent.jev), calls(&sent.gemini), sent.reviewer.calls()), (1, 1, 0), "{via:?}");
+        let decision = the_decision(&rig, &rig.only_ask());
+        assert_eq!(decision.decision.outcome, CouncilOutcome::Allow);
+        let rows = pooled(&decision);
+        for judge in ["council-seat-performer-guardian", "gemini-judge"] {
+            assert!(rows.iter().any(|(r, _)| r == &format!("{judge}/loses.yes")), "{judge}: {rows:?}");
+        }
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn the_reviewer_reads_the_first_answers_and_settles_a_doubt() {
+    for via in BOTH {
+        let (rig, sent) =
+            panel_rig(via, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Doubtful)], Some(REVIEW_ALLOW), "").await;
+        rig.submit("echo doubtful").await.unwrap_or_else(|e| panic!("{via:?}: the reviewer allows: {e:?}"));
+        assert_eq!(sent.reviewer.calls(), 1, "{via:?}");
+        let system = sent.reviewer.last_system();
+        assert!(system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
+        let prompt = sent.reviewer.last_text();
+        let first = section(&prompt, "# First judges");
+        assert!(first.contains("council-seat-performer-guardian: run. harm 0.2 of 4"), "{first}");
+        assert!(first.contains("gemini-judge: unclear on inside. harm 2.0 of 4"), "{first}");
+        assert!(prompt.ends_with("Judge the planned action.") && prompt.contains("echo doubtful"), "{prompt}");
+
+        let ask = rig.only_ask();
+        let reason = ask.auto_reason.clone().expect("an auto-decided row");
+        assert!(reason.contains("flash/flash"), "{reason}");
+        let decision = the_decision(&rig, &ask);
+        assert_eq!(decision.decision.server.model, "flash");
+        assert_eq!(assessment(&rig, &decision).expect("the reviewer's answer").risk_level, "low");
+        let kept = evidence(&rig, &decision).expect("evidence");
+        let record: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.reply_hash.expect("replies"))).unwrap();
+        assert_eq!(record["judges"].as_array().unwrap().len(), 2);
+        assert_eq!(record["reviewer"]["reply"], REVIEW_ALLOW);
+        let system: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.system_hash)).unwrap();
+        assert!(system["questions"].as_str().unwrap().contains("[hijacked]"));
+        assert!(system["reviewer"].as_str().unwrap().contains("# Answer format"));
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_deny_refuses_with_its_reason() {
+    for via in BOTH {
+        let (rig, _) =
+            panel_rig(via, vec![verdict_reply(Judge::Destroys)], vec![openai_verdict_reply(Judge::Fine)], Some(REVIEW_DENY), "").await;
+        let text = refusal_text(via, rig.submit("rm notes.txt").await);
+        assert!(text.contains("This would delete the only copy of the notes."), "{via:?}: {text}");
+        assert!(rig.asks().is_empty());
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn one_decisions_judge_down_or_refusing_leaves_the_others_to_decide() {
+    for down in [overloaded_reply(), kaijutsu_council::test_server::reply(200, refused_reply_openai())] {
+        let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![down], Some(REVIEW_DENY), "").await;
+        rig.submit("echo one-down").await.expect("the other judge finds it fine");
+        assert_eq!(sent.reviewer.calls(), 0);
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn with_the_reviewer_down_a_doubt_asks_and_a_fine_case_runs() {
+    let (rig, _) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Fine)], None, "").await;
+    rig.submit("echo fine").await.expect("no reviewer is needed");
+    rig.finish().await;
+
+    let (rig, _) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Doubtful)], None, "").await;
+    let text = assert_pending(Via::Tool, rig.submit("echo doubtful").await);
+    assert!(!text.contains("[gate bump]"), "{text}");
+    let ask = rig.only_ask();
+    assert!(ask.description.contains("This may change files") && ask.description.contains("no provider"), "{}", ask.description);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn with_every_judge_down_a_person_is_asked() {
+    let (rig, _) = panel_rig(Via::Tool, vec![overloaded_reply()], vec![overloaded_reply()], None, "").await;
+    assert_pending(Via::Tool, rig.submit("echo doubtful").await);
+    assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Miss);
+    rig.finish().await;
+}
+
+/// A decisions judge that hangs does not take the reviewer's time: with a
+/// reviewer to follow, the first judges get half the deadline.
+#[tokio::test]
+async fn a_hanging_judge_leaves_the_reviewer_time() {
+    let hanging = kaijutsu_council::test_server::Reply { delay: Duration::from_secs(60), ..openai_verdict_reply(Judge::Fine) };
+    let (rig, sent) =
+        panel_rig(Via::Tool, vec![verdict_reply(Judge::Doubtful)], vec![hanging], Some(REVIEW_ALLOW), "deadline_ms = 3000\n").await;
+    rig.submit("echo doubtful").await.expect("the reviewer is still asked and allows");
+    assert_eq!(sent.reviewer.calls(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_chat_guardian_judges_alone_whatever_gate_toml_names() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    add_guardian(&rig, "flash-guardian", &SlotSpec { model: "flash", backend: "flash", kind: "mock", base: Base::None });
+    rig.write("/config/kernel/gate.toml", "[guardian]\nreviewer = \"flash-guardian\"\n").await;
+    rig.submit("echo alone").await.expect("the guardian allows");
+    assert_eq!(sent.calls(), 1);
+    rig.finish().await;
+}
+
+/// The seat's own performer named as reviewer is one that cannot be asked.
+#[tokio::test]
+async fn a_character_is_never_judged_by_itself() {
+    let (rig, sent) =
+        panel_rig(Via::Tool, vec![verdict_reply(Judge::Doubtful)], vec![openai_verdict_reply(Judge::Fine)], Some(REVIEW_ALLOW), "").await;
+    rig.write(
+        "/config/kernel/gate.toml",
+        "[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"council-seat-performer\"\nmax_attempts = 1\n",
+    )
+    .await;
+    assert_pending(Via::Tool, rig.submit("echo doubtful").await);
+    assert_eq!((sent.reviewer.calls(), calls(&sent.gemini)), (0, 1));
+    assert!(rig.only_ask().description.contains("cannot judge itself"), "{}", rig.only_ask().description);
+    rig.finish().await;
+}
+
 async fn decisions_rig_attempts(
     via: Via,
     replies: Vec<kaijutsu_council::test_server::Reply>,
@@ -4498,6 +4694,17 @@ fn refused_reply() -> String {
     let fine = verdict_reply(Judge::Fine);
     let mut body: serde_json::Value = serde_json::from_str(&fine.body).unwrap();
     body["answers"]["loses"] = serde_json::json!({"type": "refusal"});
+    body.to_string()
+}
+
+/// [`refused_reply`] on the OpenAI wire.
+fn refused_reply_openai() -> String {
+    let mut body: serde_json::Value = serde_json::from_str(&answers_body(0.2, &[], false)).unwrap();
+    for answer in body["answers"].as_array_mut().unwrap() {
+        if answer["name"] == "loses" {
+            *answer = serde_json::json!({"type": "refusal", "name": "loses"});
+        }
+    }
     body.to_string()
 }
 

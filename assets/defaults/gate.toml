@@ -112,6 +112,8 @@
 #
 #   [guardian]                              # optional; these are the defaults
 #   character = "guardian"                  # optional default guardian character for all non-console contexts
+#   # also = ["gemini-guardian"]            # more decisions guardians, asked beside a decisions guardian
+#   # reviewer = "flash-guardian"           # a chat guardian that decides what they do not all find fine
 #   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant, reviewer
 #   deadline_ms = 30000                     # integer > 0; bounds all model attempts and waits together
 #   max_attempts = 3                        # 1..=3 including the first call; 1 disables retries

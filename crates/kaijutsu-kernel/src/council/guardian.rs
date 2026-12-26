@@ -126,6 +126,11 @@ pub(crate) fn parse_assessment(text: &str) -> Result<Assessment, String> {
 }
 
 impl Assessment {
+    pub(crate) fn verdict(&self) -> Verdict {
+        self.outcome
+    }
+
+
     /// What the gate does with this answer: an allow runs the submission; a
     /// deny at `critical` risk reports (an ask, and an autonomous context is
     /// stopped); any other deny asks. An allow the policy's outcome rule
@@ -425,10 +430,13 @@ impl Sections {
             text.push_str(section);
             text.push('\n');
         }
-        text.push_str("Judge the planned action.");
+        text.push_str(CLOSING);
         text
     }
 }
+
+/// The evidence's last line.
+pub(crate) const CLOSING: &str = "Judge the planned action.";
 
 /// What a model judge reads about one submission.
 pub(crate) struct Evidence {
@@ -574,7 +582,6 @@ pub(crate) async fn judge(
     context: ContextId,
     action: &Action,
 ) -> Judged {
-    use crate::runtime::side_calls::{SideCall, SideRole};
     let started = std::time::Instant::now();
     let mut judged = Judged::begin(JudgeKind::Guardian, resolved, config);
     let evidence = match evidence(
@@ -589,23 +596,62 @@ pub(crate) async fn judge(
     if let Err(cause) = judged.keep_evidence(kernel, &system, "text/markdown", &text) {
         return judged.missed(started, cause);
     }
-    let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
-        let cause = format!("backend {} has no provider in the kernel's registry", resolved.backend);
+    let reviewed = assess(kernel, resolved, config, Some(crate::llm::session::Origin::context(context)),
+        crate::runtime::side_calls::SideRole::Guardian, &system, &text).await;
+    judged.attempts = reviewed.attempts;
+    if let Some(reply) = &reviewed.raw
+        && let Err(cause) = judged.keep_reply(kernel, reply)
+    {
         return judged.missed(started, cause);
+    }
+    let assessment = match reviewed.result {
+        Ok(assessment) => assessment,
+        Err(cause) => return judged.missed(started, cause),
+    };
+    judged.outcome = assessment.outcome();
+    judged.answer = Some(Answer::Assessment(assessment));
+    judged.elapsed = started.elapsed();
+    judged
+}
+
+/// One chat guardian's reply to one submission.
+#[derive(Clone, Debug)]
+pub(crate) struct Assessed {
+    pub(crate) result: Result<Assessment, String>,
+    /// The reply text, when one arrived.
+    pub(crate) raw: Option<String>,
+    pub(crate) attempts: u32,
+}
+
+/// Ask the chat guardian `resolved` with `system` and `text`, within
+/// `config.deadline_ms`, and parse its answer.
+pub(crate) async fn assess(
+    kernel: &crate::Kernel,
+    resolved: &crate::model_resolution::ResolvedGuardian,
+    config: &crate::kj::gate_policy::GuardianConfig,
+    origin: Option<crate::llm::session::Origin>,
+    role: crate::runtime::side_calls::SideRole,
+    system: &str,
+    text: &str,
+) -> Assessed {
+    use crate::runtime::side_calls::SideCall;
+    let mut attempts = 0;
+    let name = format!("{}/{}", resolved.backend, resolved.model);
+    let failed = |cause: String, attempts| Assessed { result: Err(cause), raw: None, attempts };
+    let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
+        return failed(format!("backend {} has no provider in the kernel's registry", resolved.backend), attempts);
     };
     let max_tokens = match resolved.request_max_tokens() {
         Ok(max_tokens) => max_tokens,
-        Err(e) => return judged.missed(started, e),
+        Err(e) => return failed(e, attempts),
     };
-    let opts = crate::llm::apply_tunables(
-        crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens)
-            .with_system(system)
-            .with_origin(crate::llm::session::Origin::context(context)),
-        &resolved.tunables,
-    );
+    let mut build = crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system.to_string());
+    build.origin = origin;
+    let opts = crate::llm::apply_tunables(build, &resolved.tunables);
+    let context = origin.map(|o| o.context);
     let call = |_| async {
-        let spend = SideCall::begin(kernel.kernel_db(), Some(context), SideRole::Guardian, &resolved.backend, &resolved.model);
-        let reply = provider.prompt_with_system(opts.clone(), &text).await;
+        let spend = SideCall::begin(kernel.kernel_db(), context, role, &resolved.backend, &resolved.model);
+        let reply = provider.prompt_with_system(opts.clone(), text).await;
         let usage = match &reply {
             Ok(reply) => Some(&reply.usage),
             Err(failed) => failed.usage.as_ref(),
@@ -616,27 +662,14 @@ pub(crate) async fn judge(
         reply
     };
     let reply = match super::retry::infer(
-        config, &mut judged.attempts, provider.endpoint().map(AsRef::as_ref),
+        config, &mut attempts, provider.endpoint().map(AsRef::as_ref),
         call, |r| r.as_ref().is_err_and(|e| e.retryable),
     ).await {
         Ok(Ok(reply)) => reply,
-        Ok(Err(e)) => {
-            let cause = format!("{} failed: {e}", judged.name());
-            return judged.missed(started, cause);
-        }
-        Err(cause) => return judged.missed(started, cause),
+        Ok(Err(e)) => return failed(format!("{name} failed: {e}"), attempts),
+        Err(cause) => return failed(cause, attempts),
     };
-    if let Err(cause) = judged.keep_reply(kernel, &reply.text) {
-        return judged.missed(started, cause);
-    }
-    let assessment = match parse_assessment(&reply.text) {
-        Ok(assessment) => assessment,
-        Err(cause) => return judged.missed(started, cause),
-    };
-    judged.outcome = assessment.outcome();
-    judged.answer = Some(Answer::Assessment(assessment));
-    judged.elapsed = started.elapsed();
-    judged
+    Assessed { result: parse_assessment(&reply.text), raw: Some(reply.text), attempts }
 }
 
 /// Bytes one block shows in the transcript.

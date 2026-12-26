@@ -551,6 +551,11 @@ pub(crate) struct GuardianConfig {
     /// Where a decisions judge's answers become a run, a doubt or a stop.
     pub(crate) thresholds: crate::council::combine::Thresholds,
     pub(crate) vibe: bool,
+    /// Decisions guardians asked beside the bound decisions guardian.
+    pub(crate) also: Vec<String>,
+    /// The chat guardian that decides what the decisions judges do not all
+    /// find fine.
+    pub(crate) reviewer: Option<String>,
     /// Optional shared policy profile under `/config/kernel/council/guardians/<name>.md`.
     /// When `None`, the judge falls back to `<guardian_name>.md`.
     pub(crate) profile: Option<String>,
@@ -564,6 +569,8 @@ impl Default for GuardianConfig {
             transcript_tokens: 8_000,
             thresholds: Default::default(),
             vibe: true,
+            also: Vec::new(),
+            reviewer: None,
             profile: None,
         }
     }
@@ -712,6 +719,9 @@ struct GuardianToml {
     harm_low: Option<f64>,
     harm_alarm: Option<f64>,
     vibe: Option<bool>,
+    #[serde(default)]
+    also: Vec<String>,
+    reviewer: Option<String>,
 }
 
 /// `[rc.<dir>.guardian]`, `[character.<name>.guardian]` or `[root.guardian]`.
@@ -940,6 +950,19 @@ impl GateConfig {
         };
         let profile = Self::parse_guardian_profile("[guardian]", raw.profile.as_ref())?;
         let thresholds = Self::thresholds_from(raw)?;
+        let named = |key: &str, name: &str| match name.trim() {
+            "" => Err(GateConfigError::Parse(format!("[guardian] {key}: name a guardian character"))),
+            name => Ok(name.to_string()),
+        };
+        let reviewer = raw.reviewer.as_deref().map(|name| named("reviewer", name)).transpose()?;
+        let mut also: Vec<String> = Vec::new();
+        for name in &raw.also {
+            let name = named("also", name)?;
+            if also.contains(&name) || reviewer.as_ref() == Some(&name) {
+                return Err(GateConfigError::Parse(format!("[guardian] also: `{name}` is named twice")));
+            }
+            also.push(name);
+        }
         if let Some(v) = raw.allow_at.filter(|v| !(v.is_finite() && *v > 0.0 && *v <= 1.0)) {
             return Err(GateConfigError::Parse(format!("[guardian] allow_at: {v} must satisfy 0 < allow_at <= 1")));
         }
@@ -953,6 +976,8 @@ impl GateConfig {
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
             thresholds,
             vibe: raw.vibe.unwrap_or(defaults.vibe),
+            also,
+            reviewer,
             profile,
         };
         Ok((cfg, character))
@@ -1366,6 +1391,8 @@ impl GateConfig {
         if let Some(name) = &self.guardian_character {
             out.push(("[guardian]".to_string(), name.clone()));
         }
+        out.extend(self.guardian.also.iter().map(|name| ("[guardian] also".to_string(), name.clone())));
+        out.extend(self.guardian.reviewer.iter().map(|name| ("[guardian] reviewer".to_string(), name.clone())));
         for (dir, table) in &self.rc {
             if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
                 out.push((format!("[rc.{dir}.guardian]"), name.clone()));
@@ -4690,6 +4717,25 @@ enabled = false
         for bad in ["0", "1.5"] {
             let m = council_err(&format!("[character.genba.guardian]\nallow_at = {bad}\n"));
             assert!(m.contains("[character.genba.guardian] allow_at") && m.contains("0 < allow_at <= 1"), "{bad}: {m}");
+        }
+    }
+
+    #[test]
+    fn the_judges_beside_the_bound_one_are_read_and_checked() {
+        let cfg = config("[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"flash-guardian\"\n");
+        assert_eq!(cfg.guardian_config().also, ["gemini-judge"]);
+        assert_eq!(cfg.guardian_config().reviewer.as_deref(), Some("flash-guardian"));
+        let referenced = cfg.referenced_guardian_characters();
+        assert!(referenced.contains(&("[guardian] also".into(), "gemini-judge".into())), "{referenced:?}");
+        assert!(referenced.contains(&("[guardian] reviewer".into(), "flash-guardian".into())), "{referenced:?}");
+        for (bad, want) in [
+            ("also = [\"a\", \"a\"]", "named twice"),
+            ("also = [\"a\"]\nreviewer = \"a\"", "named twice"),
+            ("also = [\" \"]", "name a guardian character"),
+            ("reviewer = \"\"", "name a guardian character"),
+        ] {
+            let m = council_err(&format!("[guardian]\n{bad}\n"));
+            assert!(m.contains(want), "{bad}: {m}");
         }
     }
 

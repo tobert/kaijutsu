@@ -172,6 +172,13 @@ impl KjDispatcher {
                 gc.thresholds.harm_alarm,
                 if cfg.has_council() { "configured" } else { "off" }
             ));
+            if !gc.also.is_empty() || gc.reviewer.is_some() {
+                lines.push(format!(
+                    "  beside a decisions guardian: also=[{}]  reviewer={}",
+                    gc.also.join(", "),
+                    gc.reviewer.as_deref().unwrap_or("none")
+                ));
+            }
             let nobody = cfg.applies_to_nobody();
             if !nobody.is_empty() {
                 let list: Vec<String> = nobody.iter().map(|s| s.header()).collect();
@@ -448,6 +455,28 @@ impl KjDispatcher {
                 })
                 .collect()
         };
+        {
+            let guardians = cfg.guardian_config();
+            let db = self.kernel_db().lock();
+            let seats = guardians
+                .also
+                .iter()
+                .map(|name| ("also", name, true))
+                .chain(guardians.reviewer.iter().map(|name| ("reviewer", name, false)));
+            for (key, name, wants_decisions) in seats {
+                let Ok(Some(ch)) = db.get_character_by_name(name) else { continue };
+                if let Ok(GuardianLookup::Resolved(g)) =
+                    model_resolution::resolve_guardian_character(&db, ch.principal_id, GuardianSource::Context)
+                    && (g.backend_kind == crate::llm::BackendKind::Decisions) != wants_decisions
+                {
+                    let takes = if wants_decisions { "decisions backends" } else { "chat models" };
+                    guardian_warnings.push(format!(
+                        "[guardian] {key} character `{name}` runs on a {} backend; {key} takes {takes}",
+                        g.backend_kind.as_str()
+                    ));
+                }
+            }
+        }
         if cfg.sets_ignored_house_rules_tokens() {
             guardian_warnings.push(
                 "[guardian] house_rules_tokens no longer does anything: a judge is not shown AGENTS.md".to_string(),
@@ -717,9 +746,10 @@ impl KjDispatcher {
                 use crate::council::panel;
                 let panel = panel::run(
                     self.kernel(),
-                    panel::Seats { bound: &resolved },
+                    &resolved,
+                    &Default::default(),
                     Ok(questions),
-                    panel::Run { config: &replay_cfg, origin, role: Some(SideRole::Replay), evidence: &prompt_text },
+                    panel::Run { config: &replay_cfg, origin, role: Some(SideRole::Replay), evidence: &prompt_text, policy: None },
                 )
                 .await;
                 let detail = panel.detail();
