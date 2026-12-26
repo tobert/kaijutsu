@@ -64,6 +64,9 @@ window and budget; allow room for instructions, reasoning and tools.
 kj backend model set 'local' 'small' --context-window 65536 --max-tokens 4096 --effort 'medium'
 ```
 
+The edit waits for the person to allow it; once they have, run the same
+command again.
+
 Use `--thinking-style` and `--thinking-budget` only where documented for the
 model. `--clear effort` removes an override, which is different from setting
 it to a low value. Compare the returned summary with the proposed diff. If
