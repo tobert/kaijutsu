@@ -46,24 +46,116 @@ pub(crate) fn shown_value(name: &str, value: &str) -> String {
 }
 
 /// `text` with each word that starts like a credential, each literal
-/// assigned to a name that says it is a secret, and each private key block
-/// withheld. A value that expands or substitutes when it runs stays, so no
-/// code is hidden.
+/// assigned to a name that says it is a secret, and the material of each
+/// private key block withheld. A value that expands or substitutes when it
+/// runs stays, so no code is hidden.
 pub(crate) fn mask_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_key = false;
-    for line in text.split_inclusive('\n') {
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            in_key = true;
-            out.push_str("[withheld: a private key block]\n");
-        }
-        if in_key {
-            in_key = !(line.contains("-----END ") && line.contains("PRIVATE KEY-----"));
+    withhold_keys(text).0.split_inclusive('\n').map(mask_line).collect()
+}
+
+/// [`mask_text`], with the key lines withheld from `what` named in
+/// `not_shown`.
+pub(crate) fn mask_noting(what: &str, text: &str, not_shown: &mut Vec<String>) -> String {
+    let lines = withhold_keys(text).1;
+    if lines > 0 {
+        let (noun, verb) = if lines == 1 { ("line", "is") } else { ("lines", "are") };
+        not_shown.push(format!("{what}: {lines} {noun} of private key material {verb} withheld"));
+    }
+    mask_text(text)
+}
+
+/// The shortest base64 line withheld from between key markers when what is
+/// between them also holds other text.
+const KEY_LINE: usize = 40;
+
+/// The next `-----BEGIN ... PRIVATE KEY-----` in `text` that has its END, as
+/// the ranges of what is between them.
+fn next_key_body(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let mut from = from;
+    while let Some(at) = text[from..].find("-----BEGIN ").map(|at| from + at) {
+        let label_at = at + "-----BEGIN ".len();
+        from = label_at;
+        let Some(label) = text[label_at..].find("-----").map(|end| &text[label_at..label_at + end]) else { continue };
+        let is_key = (label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+            && label.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+        if !is_key {
             continue;
         }
-        out.push_str(&mask_line(line));
+        let body = label_at + label.len() + "-----".len();
+        if let Some(end) = text[body..].find(&format!("-----END {label}-----")) {
+            return Some(body..body + end);
+        }
     }
-    out
+    None
+}
+
+/// Whether `core`, a line between key markers, is base64 and nothing else.
+fn is_base64(core: &str) -> bool {
+    !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// An armor header such as `Proc-Type: 4,ENCRYPTED`.
+fn is_armor_header(core: &str) -> bool {
+    core.split_once(": ").is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-'))
+}
+
+/// `body`, the text between two key markers, with its key material replaced,
+/// and how many lines of it. Every other line stays. A line break may be
+/// written `\n`, as in a key held in a JSON string.
+fn withhold_body(body: &str) -> (String, usize) {
+    // Each line as what precedes its core, the core, and what follows it.
+    let parts: Vec<(&str, &str, &str)> = body
+        .split_inclusive('\n')
+        .flat_map(|line| line.split_inclusive("\\n"))
+        .map(|piece| {
+            let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '|' | '#' | ',' | '\\');
+            let text = piece.strip_suffix("\\n").unwrap_or(piece);
+            let start = text.len() - text.trim_start_matches(edge).len();
+            let core = text[start..].trim_end_matches(edge);
+            (&piece[..start], core, &piece[start + core.len()..])
+        })
+        .collect();
+    // A body of nothing but key-shaped lines is a key, short last line and all.
+    let pure = parts.iter().all(|(_, core, _)| core.is_empty() || is_base64(core) || is_armor_header(core));
+    let key = |core: &str| {
+        let word = core.len() < 16 && core.bytes().all(|b| b.is_ascii_lowercase());
+        is_base64(core) && !word && (pure || core.len() >= KEY_LINE)
+    };
+    let (mut out, mut withheld, mut i) = (String::new(), 0, 0);
+    while i < parts.len() {
+        let (before, core, after) = parts[i];
+        if !key(core) {
+            out.extend([before, core, after]);
+            i += 1;
+            continue;
+        }
+        let mut last = i;
+        while parts.get(last + 1).is_some_and(|(_, core, _)| key(core)) {
+            last += 1;
+        }
+        let count = last - i + 1;
+        out.push_str(before);
+        out.push_str(&format!("[withheld: {count} {} of private key material]", if count == 1 { "line" } else { "lines" }));
+        out.push_str(parts[last].2);
+        withheld += count;
+        i = last + 1;
+    }
+    (out, withheld)
+}
+
+/// `text` with the material of each private key block replaced, and how
+/// many lines of it. A BEGIN with no matching END hides nothing.
+fn withhold_keys(text: &str) -> (String, usize) {
+    let (mut out, mut copied, mut lines) = (String::with_capacity(text.len()), 0, 0);
+    while let Some(body) = next_key_body(text, copied) {
+        let (masked, withheld) = withhold_body(&text[body.clone()]);
+        out.push_str(&text[copied..body.start]);
+        out.push_str(&masked);
+        lines += withheld;
+        copied = body.end;
+    }
+    out.push_str(&text[copied..]);
+    (out, lines)
 }
 
 fn mask_line(line: &str) -> String {
@@ -128,6 +220,14 @@ mod tests {
             assert_eq!(mask_text(code), code);
         }
         let key = "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1\n-----END OPENSSH PRIVATE KEY-----\nz\n";
-        assert_eq!(mask_text(key), "a\n[withheld: a private key block]\nz\n");
+        assert_eq!(
+            mask_text(key),
+            "a\n-----BEGIN OPENSSH PRIVATE KEY-----\n[withheld: 1 line of private key material]\n-----END OPENSSH PRIVATE KEY-----\nz\n"
+        );
+        let json = r#"{"k":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nAoIBAQC7VJTU\n-----END PRIVATE KEY-----\n"}"#;
+        let masked = mask_text(json);
+        assert!(!masked.contains("MIIEvQ") && !masked.contains("AoIBAQ") && masked.contains(r#"\n-----END PRIVATE KEY-----"#), "{masked}");
+        let open = "# -----BEGIN RSA PRIVATE KEY-----\nrm -rf /work\n";
+        assert_eq!(mask_text(open), open, "no END hides nothing");
     }
 }

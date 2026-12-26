@@ -15,7 +15,7 @@ use kaish_types::plan::PlannedValue;
 use super::programs::{
     JudgedFile, Language, ProgramRun, ProgramSource, PINNED_CAP, PROGRAM_CAP, programs_in, read_programs, sha256_of,
 };
-use super::secrets::{mask_text, shown_value};
+use super::secrets::{mask_noting, mask_text, shown_value};
 use super::shell_case::{Facts, Runs};
 
 /// Starts each line of text the kernel did not write.
@@ -226,25 +226,29 @@ async fn read_scripts(
             not_shown.push(format!("{name}: {}, not shown; {SCRIPTS} scripts or {} of them are", size(text.text.len()), size(SCRIPTS_SHOWN)));
             continue;
         }
-        let mut body = text.text;
+        // Masked before it is cut, so a cut cannot part a key from its end.
+        let mut body = mask_noting(&name, &text.text, not_shown);
         if body.len() > limit {
             not_shown.push(format!("{name}: {}, only the first {} shown", size(body.len()), size(limit)));
             body.truncate(floor(&body, limit));
             body.push_str("\n[... the rest is not shown ...]");
         }
         used += body.len();
-        out.shown.push(ShownProgram { name, text: mask_text(&body), imports_not_shown: text.imports_not_shown });
+        out.shown.push(ShownProgram { name, text: body, imports_not_shown: text.imports_not_shown });
     }
     out
 }
 
 /// The command and its stdin.
 fn submission(command: &str, stdin: Option<&str>, not_shown: &mut Vec<String>) -> String {
-    let shown = start_and_end("the command", command, COMMAND_SHOWN, not_shown);
-    let mut out = format!("command:\n{}", untrusted(&mask_text(&shown)));
+    let mut part = |what: &str, text: &str| {
+        // Masked before it is cut, so a cut cannot part a key from its end.
+        let masked = mask_noting(what, text, not_shown);
+        untrusted(&start_and_end(what, &masked, COMMAND_SHOWN, not_shown))
+    };
+    let mut out = format!("command:\n{}", part("the command", command));
     if let Some(stdin) = stdin {
-        let shown = start_and_end("stdin", stdin, COMMAND_SHOWN, not_shown);
-        out.push_str(&format!("stdin:\n{}", untrusted(&mask_text(&shown))));
+        out.push_str(&format!("stdin:\n{}", part("stdin", stdin)));
     }
     out
 }
@@ -378,7 +382,7 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<Str
         }
         for (label, diff) in [("staged diff", &git.staged_diff), ("unstaged diff", &git.unstaged_diff)] {
             if let Some(diff) = diff {
-                out.push_str(&format!("  {label}:\n{}", untrusted(&mask_text(diff))));
+                out.push_str(&format!("  {label}:\n{}", untrusted(&mask_noting(label, diff, not_shown))));
             }
         }
         if let Some(note) = &git.note {
@@ -611,7 +615,7 @@ fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String
         };
         let decision = one_line(&mask_text(&decision));
         let decision = &decision[..floor(&decision, decision.len().min(RECENT_SHOWN))];
-        let source = mask_text(ask.exec_source.as_deref().unwrap_or_default());
+        let source = mask_noting("a recent command", ask.exec_source.as_deref().unwrap_or_default(), not_shown);
         let source = match source.len() > RECENT_SHOWN {
             true => format!("{} [shortened]", &source[..floor(&source, RECENT_SHOWN)]),
             false => source,

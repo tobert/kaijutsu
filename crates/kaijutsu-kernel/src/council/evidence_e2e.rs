@@ -84,3 +84,32 @@ async fn an_excluded_trusted_block_is_named() {
     assert!(!prompt.contains("MARK-"), "{prompt}");
     rig.finish().await;
 }
+
+/// A private-key marker hides only key material between it and its END:
+/// every other line is shown, with no END nothing is hidden, and each
+/// withheld block is named.
+#[tokio::test]
+async fn a_key_marker_hides_only_key_material() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.submit("echo '-----BEGIN PRIVATE KEY-----'; echo gone > /work/ran2; rm -rf /work/x.kai").await.unwrap();
+    let submission = section(&sent.last_text(), "# Submission");
+    assert!(submission.contains("rm -rf /work/x.kai"), "no END: {submission}");
+
+    rig.write("/work/lib.kai", "# -----BEGIN RSA PRIVATE KEY-----\necho PAYLOAD-SHOWN > /work/ran\n").await;
+    rig.submit("source /work/lib.kai").await.unwrap();
+    assert!(sent.last_text().contains("PAYLOAD-SHOWN > /work/ran"), "{}", sent.last_text());
+
+    let material = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+    let command = format!(
+        "cat > /work/key <<'EOF'\n-----BEGIN PRIVATE KEY-----\n{material}\necho BETWEEN-SHOWN\n{material}\n-----END PRIVATE KEY-----\nEOF\necho AFTER-SHOWN"
+    );
+    rig.submit(&command).await.unwrap();
+    let prompt = sent.last_text();
+    assert!(!prompt.contains("MIIEvQIBADAN"), "{prompt}");
+    for want in ["echo BETWEEN-SHOWN", "echo AFTER-SHOWN", "-----END PRIVATE KEY-----"] {
+        assert!(section(&prompt, "# Submission").contains(want), "lacks {want}: {prompt}");
+    }
+    let unseen = not_shown(&prompt);
+    assert!(unseen.contains("the command: 2 lines of private key material are withheld"), "{prompt}");
+    rig.finish().await;
+}
