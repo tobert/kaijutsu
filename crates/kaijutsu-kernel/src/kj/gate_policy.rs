@@ -3742,6 +3742,7 @@ uncovered = "allow"
             ("kj board archive alice/notes/hi", &["supervisor", "root"], &["banto", "actor", "coder"]),
             ("kj board set alice/notes --policy locked", &["root"], &["banto", "supervisor", "astra", "actor", "coder"]),
             ("kj context archive lane", &["mcp"], &["supervisor", "banto", "actor", "coder", "root"]),
+            ("kj session attach --agent claude-code --session s1 --subagent a1", &["mcp"], &["supervisor", "actor", "coder"]),
         ];
         for (source, may, may_not) in table {
             for name in *may {
@@ -3781,13 +3782,13 @@ uncovered = "allow"
         );
     }
 
-    /// The shipped default leaves the uncovered tier at ask for every seat
-    /// except mcp, the outside hand, which opens it in `[rc.mcp]`.
+    /// The shipped default leaves the uncovered tier at ask for every seat, so
+    /// a statement no key covers reaches the guardian or a person.
     #[test]
-    fn the_shipped_default_opens_the_uncovered_tier_for_mcp_only() {
+    fn the_shipped_default_opens_the_uncovered_tier_for_nobody() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
         let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
-        let asking = [None, Some(dir("coder")), Some(dir("banto")), Some(person)];
+        let asking = [None, Some(dir("coder")), Some(dir("banto")), Some(dir("mcp")), Some(person)];
         for performer in &asking {
             assert_eq!(
                 cfg.uncovered_for(performer.as_ref()),
@@ -3800,10 +3801,6 @@ uncovered = "allow"
                 "{performer:?}"
             );
         }
-        assert_eq!(
-            cfg.uncovered_for(Some(&dir("mcp"))),
-            (UncoveredTier::Allow, Section::Rc("mcp".into()))
-        );
         // Ask and deny keys still decide before the tier is reached.
         assert!(matches!(first_verdict("git push", &cfg, Some("mcp")), PolicyVerdict::Ask(..)));
         assert!(matches!(first_verdict("dd if=/dev/zero of=/dev/sda", &cfg, Some("mcp")), PolicyVerdict::Deny(..)));

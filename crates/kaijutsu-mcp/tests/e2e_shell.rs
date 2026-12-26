@@ -55,6 +55,8 @@ async fn start_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = SshServerConfig::ephemeral(addr.port());
+    // These tests are about the shell's envelope, not about who approves a command.
+    crate::common::allow_in_shipped_gate(&config, &["shell", "echo", "false"]);
     // An MCP session's character runs the `mcp` rc directory, as in production.
     kaijutsu_kernel::kernel_db::KernelDb::open(config.data_dir.as_ref().expect("an ephemeral config has a data dir").join("kernel.db"))
         .expect("open the ephemeral kernel.db")

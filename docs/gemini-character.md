@@ -157,8 +157,7 @@ Why each boundary is drawn here:
 
 ### Proposed local `gate.toml` section (`/config/kernel/gate.toml`)
 
-Keep `uncovered = "ask"` rather than inheriting `[rc.mcp]`'s
-`uncovered = "allow"`:
+Keep `uncovered = "ask"`, the default:
 
 ```toml
 [rc.gemini]

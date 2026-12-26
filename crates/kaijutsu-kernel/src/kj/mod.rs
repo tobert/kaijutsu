@@ -81,7 +81,7 @@ pub mod search;
 #[cfg(test)]
 mod authority_tests;
 #[cfg(test)]
-mod edge_tests;
+pub(crate) mod edge_tests;
 #[cfg(test)]
 mod retire_tests;
 #[cfg(test)]

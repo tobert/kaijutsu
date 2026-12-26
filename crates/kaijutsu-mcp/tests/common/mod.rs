@@ -64,7 +64,7 @@ pub fn seed_mcp_character(config: &SshServerConfig) {
     let principal = PrincipalId::new();
     // The bridge is an ordinary character now, not the root, so the `kj` verbs
     // these tests run through it, which a root runs unasked, are allowed in the gate.
-    allow_in_shipped_gate(config, &["kj context archive", "kj drift push"]);
+    allow_in_shipped_gate(config, &["kj context archive", "kj drift push", "echo"]);
     let auth = kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().expect("an ephemeral config has an auth db"))
         .expect("open the ephemeral auth.db");
     let fingerprint = auth
@@ -313,7 +313,7 @@ pub fn bash_before_in(sid: &str, agent_id: &str, kind: &str) -> HookEvent {
 
 /// Write the shipped `gate.toml` into `config`'s kernel config with `keys`
 /// added to its global allow tier.
-fn allow_in_shipped_gate(config: &SshServerConfig, keys: &[&str]) {
+pub fn allow_in_shipped_gate(config: &SshServerConfig, keys: &[&str]) {
     let path = config.config_mounts.host_dir(kaijutsu_types::paths::CONFIG_ROOT).join("gate.toml");
     std::fs::create_dir_all(path.parent().expect("gate.toml has a parent dir")).expect("create the kernel config dir");
     let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/defaults/gate.toml"))

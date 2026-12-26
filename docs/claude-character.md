@@ -109,8 +109,8 @@ optional = ["exec", "house"]   # the console turns one on for one context
   follow a fork. Neither placement grants `builtin.turn`: `claude` is an
   interactive collaborator seat and closes a turn with a plain reply
   (`docs/rc.md`, "The `done` verb").
-- **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
-  "ask"` instead of `"allow"`.
+- **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]`. Neither sets `uncovered`,
+  so a statement no key covers goes to the guardian.
 
 ## The shipped rc directory: `assets/defaults/rc/claude/`
 

@@ -135,7 +135,7 @@ async fn context_move_refuses_a_root_console_and_a_judge_shadow() {
 }
 
 /// Write `text` as the kernel's gate.toml.
-async fn write_gate_toml(d: &KjDispatcher, text: &str) {
+pub(crate) async fn write_gate_toml(d: &KjDispatcher, text: &str) {
     use crate::vfs::VfsOps;
     let path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
     d.kernel().vfs().write_all(std::path::Path::new(&path), text.as_bytes()).await.expect("write gate.toml");

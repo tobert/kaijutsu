@@ -170,15 +170,12 @@ deny = [
   "kj context create",     # a toolie uses tools; lifecycle belongs to its parent
 ]
 
-# The mcp seat is the outside hand: an external agent (Claude Code) drives it
-# and Amy is the one at the keyboard. Statements no key covers run without an
-# ask. The ask and deny keys in [global] still fire (`git push`, `kj rc add`,
-# `dd`), a learned ledger rule still outranks this, and in the kernel's own
-# shells the shell-escape guard does not see a statement the uncovered tier
-# allows outright.
+# An agent or program outside the kernel (`kjc`, a coding agent over MCP)
+# performs as a character on `mcp`. A statement no key covers goes to that
+# character's guardian, else to the `[guardian]` default, else to a person.
 [rc.mcp]
-uncovered = "allow"
 allow = [
+  "kj session attach",     # the MCP bridge records a session and its subagents by itself
   "kj context create",     # an mcp seat spins up coders; recoverable: archive it
   "kj drive",            # runs a turn on a context this seat can already reach
   "kj context archive",  # a session ends itself; recoverable: `kj context promote`

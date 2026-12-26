@@ -3298,6 +3298,8 @@ esac
             .register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
             .await
             .expect("register builtin mcp servers");
+        // The seat rotates itself; the shipped gate would hold that for a guardian.
+        crate::kj::edge_tests::write_gate_toml(&d, "[rc.mcp]\nallow = [\"kj context rotate\"]\n").await;
         let console = console_caller(&d);
 
         let r = d.dispatch(&argv(&["context", "create", rc_performer(&d, "actor").as_str(), "--name", "mid"]), &console).await;
