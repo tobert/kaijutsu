@@ -34,7 +34,7 @@ Amy answered these on 2026-12-25.
 
 | # | Decision |
 |---|---|
-| D1 | **Schema floor: yes, with a check.** Delete the migration ladder and its tests (DB-1, about 11,000 lines; `migrate*` alone is 8,456 ✔). A database below the floor is refused, and the error names the last commit that can migrate it. The change waits on its branch until Amy reports that the read-only check in `DB.md` passes on every live `kernel.db`. Each live kernel must open its database once with the pre-floor `main` first. |
+| D1 | **Schema floor: yes, with a check.** Delete the migration ladder and its tests (DB-1, about 11,000 lines; `migrate*` alone is 8,456 ✔). A database below the floor is refused, and the error names the last commit that can migrate it. One live database has to survive; other installs start fresh. In one stop, the last build with the ladder opens a backed-up database once, the read-only check runs, and the floor build starts only if it passes. |
 | D2 | **Wire break: yes, all of it.** Retire 20 kernel methods with no caller ✔, the inert MCP resource and elicitation chains, dead structs, retired stubs and the VFS activity feed, in one `WIRE_VERSION` bump (SRV-1, 2, 5; CLI-2, 3). Every client, Android included, is rebuilt together. Amy chooses when to deploy. |
 | D3 | **Delete the `builtin.hooks` MCP server** (B1). `kj hook` is the one way in. |
 | D4 | **Retire `execute` and `KernelOutput`** with D2, after their tests are ported to `shellExecute` (SRV-3). |
