@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, PrincipalId, Role, Status, TurnId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::llm::stream::SpentUsage;
 use crate::Kernel;
@@ -25,7 +26,7 @@ use crate::flows::TurnStopReason;
 use crate::kernel_db::{ContextPlacement, KernelDb, KernelDbResult, TurnStart};
 use crate::llm::session::Origin;
 use crate::llm::stream::BuildOpts;
-use crate::llm::{BackendKind, ContentBlock, Message, MessageContent};
+use crate::llm::{BackendKind, ContentBlock, Message, MessageContent, Provider};
 use crate::model_resolution::{RoleSlot, SUMMARIZER, role_slot};
 
 const DEFAULT_SUMMARIZER_MAX_TOKENS: u64 = 48;
@@ -317,17 +318,81 @@ pub fn resolve_summarizer(
     }))
 }
 
-fn resolve_target_and_performer(
-    db: &KernelDb,
+/// One gloss model call: the context it is for, who the spend belongs to, and
+/// the model it runs on.
+struct GlossCall {
+    kernel: Arc<Kernel>,
     context_id: ContextId,
-) -> Option<(ResolvedSummarizer, PrincipalId)> {
-    let target = resolve_summarizer(db, context_id).ok().flatten()?;
-    let performer = db
-        .get_context(context_id)
-        .ok()
-        .flatten()
-        .and_then(|row| row.performer)?;
-    Some((target, performer))
+    performer: PrincipalId,
+    target: ResolvedSummarizer,
+    /// Names the gloss in logs.
+    kind: &'static str,
+}
+
+impl GlossCall {
+    /// `None` when the context has no summarizer or no performer.
+    fn resolve(kernel: &Arc<Kernel>, context_id: ContextId, kind: &'static str) -> Option<Self> {
+        let db = kernel.kernel_db().lock();
+        let target = resolve_summarizer(&db, context_id).ok().flatten()?;
+        let performer = db.get_context(context_id).ok().flatten()?.performer?;
+        drop(db);
+        Some(Self { kernel: Arc::clone(kernel), context_id, performer, target, kind })
+    }
+
+    async fn provider(&self) -> Option<Arc<Provider>> {
+        self.kernel.llm().read().await.get(&self.target.backend)
+    }
+
+    /// Make the call under its own `turns` row, with its spend recorded.
+    /// `None` when it was stopped, timed out or failed.
+    async fn run(
+        &self,
+        provider: &Provider,
+        system: &str,
+        messages: Vec<Message>,
+        stop: &CancellationToken,
+    ) -> Option<String> {
+        let Self { kernel, context_id, performer, target, kind } = self;
+        let turn_row = OpenSummarizerTurn::begin(
+            kernel.kernel_db(),
+            *context_id,
+            *performer,
+            &target.backend,
+            &target.model,
+        )
+        .ok()?;
+        let opts = BuildOpts::with_output_limit(&target.model, target.max_tokens)
+            .with_system(system)
+            .with_effort("none")
+            .with_reasoning_summary("none")
+            .with_verbosity("low")
+            .with_origin(Origin::turn(*context_id, turn_row.id()));
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            res = tokio::time::timeout(GLOSS_TIMEOUT, provider.prompt_messages(opts, messages)) => res,
+        };
+        let reply = match outcome {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                if let Some(usage) = &err.usage {
+                    turn_row.record_spend(provider.name(), &target.model, usage);
+                }
+                turn_row.finish("failed");
+                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, error = %err.error, "{kind} summarizer skipped");
+                return None;
+            }
+            Err(_) => {
+                turn_row.finish("failed");
+                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, "{kind} summarizer timed out");
+                return None;
+            }
+        };
+        turn_row.record_spend(provider.name(), &target.model, &reply.usage);
+        let stop_reason = crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref());
+        turn_row.finish(stop_reason.as_str());
+        Some(reply.text)
+    }
 }
 
 /// Sanitize a model-returned gloss into a clean single line within `max_cols`.
@@ -361,9 +426,7 @@ pub fn spawn_tool_call_gloss(
     if !tier0.needs_model {
         return;
     }
-    let Some((target, performer)) =
-        resolve_target_and_performer(&kernel.kernel_db().lock(), context_id)
-    else {
+    let Some(call) = GlossCall::resolve(kernel, context_id, "tool call") else {
         return;
     };
     let now_ms = kaijutsu_types::now_millis();
@@ -382,56 +445,19 @@ pub fn spawn_tool_call_gloss(
             format!("tool: {tool_name}\ninput: {clipped}")
         });
 
-    let kernel = Arc::clone(kernel);
     let _ = slot.spawn(move |stop| async move {
         let _permit = permit;
-        let Some(provider) = kernel.llm().read().await.get(&target.backend) else {
+        let Some(provider) = call.provider().await else {
             return;
         };
-        let Ok(turn_row) = OpenSummarizerTurn::begin(
-            kernel.kernel_db(),
-            context_id,
-            performer,
-            &target.backend,
-            &target.model,
-        ) else {
+        let messages = vec![Message::user(payload)];
+        let Some(text) = call.run(&provider, COMMAND_GLOSS_SYSTEM, messages, &stop).await else {
             return;
         };
-        let turn_id = turn_row.id();
-        let opts = BuildOpts::with_output_limit(&target.model, target.max_tokens)
-            .with_system(COMMAND_GLOSS_SYSTEM)
-            .with_effort("none")
-            .with_reasoning_summary("none")
-            .with_verbosity("low")
-            .with_origin(Origin::turn(context_id, turn_id));
-        let outcome = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            res = tokio::time::timeout(GLOSS_TIMEOUT, provider.prompt_with_system(opts, &payload)) => res,
-        };
-        let reply = match outcome {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => {
-                if let Some(usage) = &err.usage {
-                    turn_row.record_spend(provider.name(), &target.model, usage);
-                }
-                turn_row.finish("failed");
-                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, error = %err.error, "tool call summarizer skipped");
-                return;
-            }
-            Err(_) => {
-                turn_row.finish("failed");
-                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, "tool call summarizer timed out");
-                return;
-            }
-        };
-        turn_row.record_spend(provider.name(), &target.model, &reply.usage);
-        let stop_reason = crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref());
-        turn_row.finish(stop_reason.as_str());
-        let Some(gloss) = clean_gloss(&reply.text, 42) else {
+        let Some(gloss) = clean_gloss(&text, 42) else {
             return;
         };
-        let _ = kernel.blocks().update_summary(context_id, &block_id, |prev| {
+        let _ = call.kernel.blocks().update_summary(context_id, &block_id, |prev| {
             let (_, existing_gate) = kaijutsu_present::kaish::split_tool_summary(prev);
             kaijutsu_present::kaish::merge_tool_summary(Some(&gloss), existing_gate)
         });
@@ -469,9 +495,7 @@ pub fn spawn_user_prompt_gloss(
     context_id: ContextId,
     _trigger_block_id: BlockId,
 ) {
-    let Some((target, performer)) =
-        resolve_target_and_performer(&kernel.kernel_db().lock(), context_id)
-    else {
+    let Some(call) = GlossCall::resolve(kernel, context_id, "prompt") else {
         return;
     };
 
@@ -527,14 +551,13 @@ pub fn spawn_user_prompt_gloss(
         &trimmed.split_whitespace().collect::<Vec<_>>().join(" "),
         600,
     );
-    let kernel = Arc::clone(kernel);
     let _ = slot.spawn(move |stop| async move {
         let _permit = permit;
-        let Some(provider) = kernel.llm().read().await.get(&target.backend) else {
+        let Some(provider) = call.provider().await else {
             return;
         };
         let attachment = if let Some(hash) = media_hash {
-            let cas = kernel.cas().clone();
+            let cas = call.kernel.cas().clone();
             tokio::task::spawn_blocking(move || {
                 use kaijutsu_cas::{ContentHash, ContentStore};
 
@@ -548,22 +571,12 @@ pub fn spawn_user_prompt_gloss(
         if attachment.is_none() && !needs_text_gloss {
             return;
         }
-        let Ok(turn_row) = OpenSummarizerTurn::begin(
-            kernel.kernel_db(),
-            context_id,
-            performer,
-            &target.backend,
-            &target.model,
-        ) else {
-            return;
-        };
-        let turn_id = turn_row.id();
         let mut parts = vec![ContentBlock::Text {
             text: format!("User prompt:\n{prompt_excerpt}"),
         }];
         if let Some(part) = attachment
             && let ContentBlock::Media { media_type, .. } = &part
-            && matches!(provider.media_refusal(&target.model, media_type).await, Ok(None))
+            && matches!(provider.media_refusal(&call.target.model, media_type).await, Ok(None))
         {
             parts.push(part);
         }
@@ -573,38 +586,11 @@ pub fn spawn_user_prompt_gloss(
             turn_scoped: false,
         }];
 
-        let opts = BuildOpts::with_output_limit(&target.model, target.max_tokens)
-            .with_system(PROMPT_GLOSS_SYSTEM)
-            .with_effort("none")
-            .with_reasoning_summary("none")
-            .with_verbosity("low")
-            .with_origin(Origin::turn(context_id, turn_id));
-        let outcome = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            res = tokio::time::timeout(GLOSS_TIMEOUT, provider.prompt_messages(opts, messages)) => res,
+        let Some(text) = call.run(&provider, PROMPT_GLOSS_SYSTEM, messages, &stop).await else {
+            return;
         };
-        let reply = match outcome {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => {
-                if let Some(usage) = &err.usage {
-                    turn_row.record_spend(provider.name(), &target.model, usage);
-                }
-                turn_row.finish("failed");
-                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, error = %err.error, "prompt summarizer skipped");
-                return;
-            }
-            Err(_) => {
-                turn_row.finish("failed");
-                tracing::debug!(%context_id, backend = %target.backend, model = %target.model, "prompt summarizer timed out");
-                return;
-            }
-        };
-        turn_row.record_spend(provider.name(), &target.model, &reply.usage);
-        let stop_reason = crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref());
-        turn_row.finish(stop_reason.as_str());
-        if let Some(gloss) = clean_gloss(&reply.text, 56) {
-            let _ = kernel.blocks().update_summary(context_id, &user_block_id, |prev| {
+        if let Some(gloss) = clean_gloss(&text, 56) {
+            let _ = call.kernel.blocks().update_summary(context_id, &user_block_id, |prev| {
                 if prev.is_some_and(|s| !s.is_empty()) {
                     None
                 } else {
@@ -623,7 +609,7 @@ mod tests {
     use crate::block_store::DocumentKind;
     use crate::kernel_db::{BackendRow, CharacterRow, CharacterSlotRow, ContextRow, NewModelPrice};
     use crate::llm::stream::{SpentUsage, StreamError, StreamErrorKind, StreamEvent};
-    use crate::llm::{MockClient, Provider};
+    use crate::llm::MockClient;
 
     fn make_context(label: &str, ws: kaijutsu_types::WorkspaceId) -> ContextRow {
         ContextRow {
