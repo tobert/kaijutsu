@@ -1,5 +1,6 @@
 //! MCP block and content-creation tools over the kernel block store, VFS, and CAS.
 
+use crate::block_tools::{EditOp, commit_block_edit};
 use crate::file_tools::{WorkspaceGuard, path::resolve_str};
 use std::sync::Arc;
 
@@ -14,8 +15,7 @@ use crate::block_store::SharedBlockStore;
 // Block edits use character offsets; byte offsets would split multibyte text.
 use crate::block_tools::translate::{
     byte_to_char_offset, content_with_line_numbers, extract_lines_with_numbers, line_count,
-    line_range_to_char_range, line_to_byte_offset, line_to_char_offset, splice_chars,
-    validate_expected_text,
+    line_to_byte_offset,
 };
 use kaijutsu_types::{BlockId, BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAMES, STATUS_NAMES};
 use kaijutsu_types::ContextId;
@@ -59,25 +59,6 @@ pub struct BlockEditParams {
     pub block_id: String,
     /// List of edit operations to apply atomically.
     pub operations: Vec<EditOp>,
-}
-
-/// Edit operation on a block (1-indexed line numbers, inclusive ranges).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum EditOp {
-    /// Insert text before 1-indexed line `line` (`1` inserts at start; `line_count + 1` appends at end).
-    Insert { line: u32, content: String },
-    /// Delete 1-indexed lines `start_line..=end_line` (inclusive).
-    Delete { start_line: u32, end_line: u32 },
-    /// Replace 1-indexed lines `start_line..=end_line` (inclusive) with `content`.
-    Replace {
-        start_line: u32,
-        end_line: u32,
-        content: String,
-        /// Optional: expected text for compare-and-set validation.
-        #[serde(default)]
-        expected_text: Option<String>,
-    },
 }
 
 // `offset` and `delete_count` are char-indexed (`String::chars()`), not
@@ -497,35 +478,8 @@ impl McpServerLike for BlockToolsServer {
                 let p: BlockEditParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
                 let (context_id, block_id) = self.find_block(&p.block_id)?;
 
-                let original = self.documents
-                    .get(context_id)
-                    .and_then(|entry| {
-                        entry
-                            .doc
-                            .get_block_snapshot(&block_id)
-                            .map(|s| s.content.clone())
-                    })
-                    .ok_or_else(|| McpError::Protocol(format!("block not found: {}", p.block_id)))?;
-
-                // Validate and fold the whole batch against progressively
-                // updated text, in memory, before touching the store: op N's
-                // line numbers and CAS check apply to the text as ops
-                // 0..N-1 would leave it, and a failure here must not have
-                // mutated anything, since nothing has been written yet.
-                let mut working = original.clone();
-                for (idx, op) in p.operations.iter().enumerate() {
-                    working = Self::simulate_edit_op(&working, op)
-                        .map_err(|e| McpError::Protocol(format!("edit error at op {}: {}", idx, e)))?;
-                }
-
-                // Commit the whole batch as one mutation and one event. The
-                // store compares against `original` inside that mutation, so
-                // text written since the snapshot is never overwritten.
-                if working != original {
-                    self.documents
-                        .replace_text_if_unchanged_as(context_id, &block_id, &original, &working, Some(tool_ctx.inv.actor_id))
-                        .map_err(|e| McpError::Protocol(e.to_string()))?;
-                }
+                commit_block_edit(&self.documents, context_id, &block_id, &p.operations, tool_ctx.inv.actor_id)
+                    .map_err(|e| McpError::Protocol(e.to_string()))?;
 
                 let version = self.documents.get(context_id).map(|c| c.version()).unwrap_or(0);
                 let res_json = serde_json::json!({
@@ -1079,58 +1033,6 @@ impl BlockToolsServer {
         content_type: ContentType,
     ) -> McpResult<String> {
         append_to_context(&self.documents, ctx, role, content, content_type)
-    }
-
-    /// Applies one line-based edit operation to `content` in memory,
-    /// returning the resulting text. `block_edit` folds a whole batch
-    /// through this, op by op, before any operation touches the store: each
-    /// op's line numbers and CAS check (`expected_text`) are checked against
-    /// the text as the PRECEDING ops in the same batch would leave it, never
-    /// against a stale snapshot from before the batch started.
-    fn simulate_edit_op(content: &str, op: &EditOp) -> crate::block_tools::Result<String> {
-        match op {
-            EditOp::Insert {
-                line,
-                content: text,
-            } => {
-                let pos = line_to_char_offset(content, *line)?;
-                let text_with_newline = if text.ends_with('\n') || content.is_empty() {
-                    text.clone()
-                } else {
-                    format!("{}\n", text)
-                };
-                Ok(splice_chars(content, pos, &text_with_newline, 0))
-            }
-            EditOp::Delete {
-                start_line,
-                end_line,
-            } => {
-                let (start, end) = line_range_to_char_range(content, *start_line, *end_line)?;
-                if start < end {
-                    Ok(splice_chars(content, start, "", end - start))
-                } else {
-                    Ok(content.to_string())
-                }
-            }
-            EditOp::Replace {
-                start_line,
-                end_line,
-                content: text,
-                expected_text,
-            } => {
-                if let Some(expected) = expected_text {
-                    validate_expected_text(content, *start_line, *end_line, expected)?;
-                }
-
-                let (start, end) = line_range_to_char_range(content, *start_line, *end_line)?;
-                let text_with_newline = if text.ends_with('\n') || text.is_empty() {
-                    text.clone()
-                } else {
-                    format!("{}\n", text)
-                };
-                Ok(splice_chars(content, start, &text_with_newline, end - start))
-            }
-        }
     }
 }
 

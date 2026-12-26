@@ -290,6 +290,8 @@ pub struct BlockStore {
     #[cfg(test)]
     fail_accept_countdown: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    before_text_edit: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     before_journal: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_publish: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -339,6 +341,8 @@ impl BlockStore {
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_publish: parking_lot::Mutex::new(None),
@@ -363,6 +367,8 @@ impl BlockStore {
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -393,6 +399,8 @@ impl BlockStore {
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_publish: parking_lot::Mutex::new(None),
@@ -422,6 +430,8 @@ impl BlockStore {
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -456,6 +466,21 @@ impl BlockStore {
     #[cfg(test)]
     pub(crate) fn arm_accept_fault(&self, n: usize) {
         self.fail_accept_countdown.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Run `write` once, just before the next text edit is accepted: the point
+    /// where another writer can move the text an edit was computed from.
+    #[cfg(test)]
+    pub(crate) fn before_next_text_edit(&self, write: impl FnOnce() + Send + 'static) {
+        *self.before_text_edit.lock() = Some(Box::new(write));
+    }
+
+    #[cfg(test)]
+    fn run_before_text_edit(&self) {
+        let write = self.before_text_edit.lock().take();
+        if let Some(write) = write {
+            write();
+        }
     }
 
     /// Get a reference to the database handle, if one is configured.
@@ -2289,6 +2314,8 @@ impl BlockStore {
         principal_id: Option<PrincipalId>, board_writer: Option<&crate::invocation::Invocation>,
     ) -> BlockStoreResult<()> {
         let principal_id = board_writer.map(|inv| inv.actor_id).or(principal_id);
+        #[cfg(test)]
+        self.run_before_text_edit();
         self.accept_post_change(context_id, block_id, board_writer, |entry| {
             let current = entry.doc.get_block_snapshot(block_id)
                 .ok_or_else(|| BlockStoreError::Validation(format!("block not found: {block_id}")))?
@@ -2319,6 +2346,8 @@ impl BlockStore {
         delete: usize,
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<()> {
+        #[cfg(test)]
+        self.run_before_text_edit();
         self.accept(context_id, |entry| {
             self.prepare_text_edit(entry, context_id, block_id, pos, insert, delete, principal_id)
         })
