@@ -594,7 +594,8 @@ fn test_shell_cd_and_export_persist_across_commands() {
 /// admits the request to the kernel runtime, which runs
 /// `spawn_llm_for_prompt` for the child, and the mock provider streams a
 /// response. We assert a Done assistant block appears in the *child* — it can
-/// only exist if that whole chain fired. The parent is untouched (POSIX fork).
+/// only exist if that whole chain fired. The parent gets the child's report and
+/// no copy of the seed.
 #[test]
 fn test_fork_with_prompt_drives_autonomous_turn() {
     run_local(|| async {
@@ -664,15 +665,29 @@ fn test_fork_with_prompt_drives_autonomous_turn() {
         }
 
         // The seed drives only the child. The child's end-of-turn notice then
-        // wakes the parent, its supervisor, so a parent turn is cross-talk
-        // only when it comes before that drift.
-        let main_blocks = get_all_blocks(&kernel, main_ctx).await;
+        // wakes the parent, its supervisor, so the first drift the parent
+        // receives must be that notice, with no parent turn before it.
+        let main_blocks = loop {
+            let blocks = get_all_blocks(&kernel, main_ctx).await;
+            if blocks.iter().any(|b| b.kind == BlockKind::Drift) {
+                break blocks;
+            }
+            assert!(std::time::Instant::now() < deadline, "the child never reported to its parent: {blocks:#?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let report = main_blocks.iter().position(|b| b.kind == BlockKind::Drift).unwrap();
         assert!(
-            !main_blocks
-                .iter()
-                .take_while(|b| b.kind != BlockKind::Drift)
-                .any(|b| b.role == Role::Model && b.kind == BlockKind::Text),
+            main_blocks[report].content.starts_with("actor 'explorer' ended its turn"),
+            "the parent's first drift is not the child's report: {}",
+            main_blocks[report].content
+        );
+        assert!(
+            !main_blocks[..report].iter().any(|b| b.role == Role::Model && b.kind == BlockKind::Text),
             "the parent took a turn before its child reported"
+        );
+        assert!(
+            !main_blocks.iter().any(|b| b.kind == BlockKind::Drift && b.content.contains("investigate the bug")),
+            "the child's seed reached the parent"
         );
     });
 }

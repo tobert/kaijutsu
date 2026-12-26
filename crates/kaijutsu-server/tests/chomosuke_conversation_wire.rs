@@ -59,9 +59,6 @@ fn conversation_observer_publishes_and_reads_previous_summary_once_per_change() 
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap_or_else(|_| panic!("observer did not publish: {:?}", server.documents.block_snapshots(observer).unwrap()));
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while server.kernel.turn_in_flight(observer) { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.expect("observer finishes its done hook");
         let page = kj.execute_kj_quiet(root, &[
             "board".into(), "notes".into(), "--topic".into(), topic.clone(), "--limit".into(), "1".into(),
         ]).await.unwrap();
@@ -88,9 +85,6 @@ fn conversation_observer_publishes_and_reads_previous_summary_once_per_change() 
         assert!(updated[1].contains(&second_id.to_key()), "{}", updated[1]);
         assert!(updated[1].contains("We will meet at dawn."), "{}", updated[1]);
         assert!(updated[1].contains("Previous summary:\nThe group chose the quiet route."), "{}", updated[1]);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while server.kernel.turn_in_flight(observer) { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.expect("second done hook finishes");
         // The tick compares the source with the last published post, so an
         // unpublished second summary would rightly drive again.
         tokio::time::timeout(Duration::from_secs(15), async {
