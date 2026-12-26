@@ -574,7 +574,7 @@ impl KjDispatcher {
                 model: model.clone(),
                 started_at: kaijutsu_types::now_millis() as i64,
             })
-            .map(|()| super::OpenTurnRow { db: db.clone(), turn_id, open: true })
+            .map(|()| super::distill::OpenTurnRow { db: db.clone(), turn_id, open: true })
             .map_err(|e| format!("could not write the description's turn record: {e}. The call was not made."))?;
         let slot = &bound.slot;
         let tunables = crate::llm::SlotTunables {
