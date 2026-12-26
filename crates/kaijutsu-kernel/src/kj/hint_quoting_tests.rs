@@ -1,9 +1,8 @@
 //! Next-step hints the kernel prints follow the quoting rule in
 //! `docs/writing.md` ("Commands in examples"): an interpolated id or a
-//! `<placeholder>` argument inside a `kj` command is single-quoted, because
-//! kaish reads an unquoted hex id with a leading zero as a number and `#` as
-//! a comment. This scans the kernel's own source for `kj` commands written in
-//! string literals and fails on any such argument that is not quoted.
+//! `<placeholder>` argument inside a `kj` command is single-quoted so it
+//! stays one literal word. This scans the kernel's string literals for `kj`
+//! commands and fails on any such argument that is not quoted.
 
 use std::fs;
 use std::path::{Path, PathBuf};

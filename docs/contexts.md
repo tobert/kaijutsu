@@ -226,6 +226,25 @@ the app. The kernel owns the binding: table `agent_sessions` keys
   `failed_scripts`); `kj context rebind '<ctx>'` repairs a missing loadout,
   and its scripts see `KJ_PLACEMENT=session` as the create's did.
 
+From a host shell, `kjc` runs one command in the selected context's working
+directory and exits. Use `kjc --context 'console' kj whoami` for an existing
+context labeled `console`. Without `--context`, each call binds the `kjc`
+agent's `kjc` session, or another session with `--session 'deploy'`. Create
+the default performer once with `kj character create 'kjc' --rc 'mcp'` in
+kaish. In `gate.toml`, its rules go under `[character.kjc]`.
+
+- `kjc kj context info 'release notes'` passes the verb and its arguments
+  separately. Quote each literal for the host shell. Use `--help` for usage:
+  `kjc kj context info 'help'` looks up the label `help`. Put `--` before
+  flag-shaped operands, as in `kjc kj context info -- '--confirm'`.
+- `kjc --context 'console' kj --json character list` prints the RPC result's
+  `.data` (here, ids). A flag after the verb goes to that command:
+  `kjc --context 'console' kj --json character list --json` asks for rows
+  instead. Not all commands accept a trailing `--json`.
+- `kjc sh 'echo "two words" && pwd'` passes one string for kaish to parse.
+  The outer quotes protect the command from the host shell; the inner
+  quotes reach kaish.
+
 `kaijutsu-mcp`, the stdio MCP server each Claude Code session starts, binds
 lazily: the first hook event or tool call that names a session runs
 `kj session attach`, and no context exists before that. The session id comes
@@ -242,16 +261,9 @@ main context's drift, and one that names a subagent takes only its already
 bound child's staged drift (nothing, if none is bound) and never the main
 context's.
 
-`kjc` (`crates/kaijutsu-cli`) is a portal for occasional work from outside:
-`kjc kj <verb>` or `kjc sh '<command>'`. With no `--context` it binds the
-session `kjc` (agent `kjc`, or `--session <name>`), so every call lands in one
-context performed by the `kjc` character, which `gate.toml` addresses as
-`[character.kjc]`; make it once with `kj character create 'kjc' --rc 'mcp'`. A
-command runs in the context's working directory, never the caller's:
-`kjc sh 'cd ~/src/foo && cat file'`. The bridge caches the
-binding for its connection; a reconnect after a kernel restart attaches again
-and gets the same context, and each prompt asks again so a context archived
-under a live session is replaced.
+`kaijutsu-mcp` caches the binding for its connection. A reconnect after a
+kernel restart attaches again and gets the same context. Each prompt asks
+again so a context archived under a live session is replaced.
 
 The mirror records the person's prompts (User blocks) and the model's final
 reply of each turn (`last_assistant_message`, Model blocks), plus short System

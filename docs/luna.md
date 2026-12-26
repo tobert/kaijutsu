@@ -2,8 +2,10 @@
 
 Use this guide from the human console. An agent can inspect the setup and
 prepare changes. The operator owns credentials and gate policy. Run each
-`kj` command in kaish. From a host shell, prefix it with `kjc --context console`
-if your human console has that label.
+`kj` command in kaish. From a host shell, pass the words separately:
+`kjc --context 'console' kj gate check`. Substitute your console's label.
+For a pipeline or other kaish syntax, pass one command string to `kjc sh`
+(see [agent sessions](contexts.md#agent-sessions)).
 
 Luna judges proposed actions. A character can keep its current chat model.
 The `decisions` backend uses an OpenAI API key and separate billing from

@@ -81,9 +81,9 @@ character such as `librarian` (`librarian/kb`, `librarian/decisions`,
 
 ## Addressing
 
-Board references follow `kj`'s relative ref conventions. Quote ids, labels, and
-board paths in single quotes so kaish does not treat `#` as a comment or parse
-leading digits as numbers:
+Board references follow `kj`'s relative ref conventions. Single-quote ids,
+labels, and board paths so the shell passes each reference as one literal
+argument, including any `#` and post number:
 
 | Ref | Resolves to |
 |---|---|

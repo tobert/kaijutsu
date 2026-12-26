@@ -5,8 +5,9 @@ and the `kaijutsu-server.service` user unit serving the local default SSH
 endpoint. The unit's main process must be the server itself. Container
 launchers have their own staging and recovery procedure. Only the `hold`
 and `release` commands change the kernel's quiesce state. The
-checker reads structured results with `kjc kj --json`, which leaves command
-receipts in the probe context. It runs the staged server's
+checker puts `--json` before the verb to read the structured RPC result,
+for example `kjc --context 'probe' kj --json system status`. These commands
+leave receipts in the probe context. It runs the staged server's
 `rc reseed --dir` only in a temporary directory.
 
 ## Prepare

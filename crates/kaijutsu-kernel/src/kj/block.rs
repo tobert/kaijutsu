@@ -456,24 +456,15 @@ impl KjDispatcher {
         }
 
         let Some((prefix, seq_str)) = id_str.split_once('#') else {
-            // A bare 8-hex word with no `#seq` is almost always the kaish
-            // comment trap, not a typo: kaish starts a comment at a `#` even
-            // MID-WORD, so `kj block read 2d25fb02#3` arrives here as the
-            // truncated `2d25fb02` and the `#3` is gone before kj ever runs
-            // before argument parsing. Without this hint the message
-            // names a value the user never typed, so a shell problem reads as
-            // a kj bug.
             if prefix_looks_like_a_principal_short(id_str) {
                 return Err(format!(
-                    "malformed id '{id_str}': looks like a short id whose '#<seq>' was \
-                     stripped — kaish treats '#' as a comment even mid-word, so quote it: \
-                     kj block read \"{id_str}#<seq>\""
+                    "malformed id '{id_str}': a short id needs the sequence number from `kj block list`; \
+                     use `kj block read '{id_str}#<seq>'`"
                 ));
             }
             return Err(format!(
                 "malformed id '{id_str}' (expected context_hex_principal_hex_seq, \
-                 or the short <principal8>#<seq> form `kj block list` prints — \
-                 quote it, since kaish eats an unquoted '#')"
+                 or the short '<principal8>#<seq>' form `kj block list` prints)"
             ));
         };
         let Ok(seq) = seq_str.parse::<u64>() else {
@@ -3219,18 +3210,17 @@ mod tests {
         );
     }
 
-    /// A bare 8-hex word is the kaish mid-word-comment trap, and the error has
-    /// to say so.
-    ///
-    /// `kj block read 2d25fb02#3` reaches kj as `2d25fb02` — kaish starts a
-    /// comment at a `#` even mid-word and drops the rest of the line.
-    #[test]
-    fn bare_hex_prefix_error_names_the_kaish_comment_trap() {
-        assert!(prefix_looks_like_a_principal_short("2d25fb02"));
+    #[tokio::test]
+    async fn bare_hex_prefix_error_shows_the_missing_sequence() {
+        let d = test_dispatcher().await;
+        let c = caller_with_context(kaijutsu_types::ContextId::new());
+        let result = d.dispatch(&[s("block"), s("read"), s("0123abcd")], &c).await;
+        assert!(result.message().contains("kj block read '0123abcd#<seq>'"), "{}", result.message());
+        assert!(prefix_looks_like_a_principal_short("0123abcd"));
         // Narrow on purpose: a genuine typo gets the generic message.
-        assert!(!prefix_looks_like_a_principal_short("2d25fb0"), "7 chars");
-        assert!(!prefix_looks_like_a_principal_short("2d25fb023"), "9 chars");
-        assert!(!prefix_looks_like_a_principal_short("2d25fb0z"), "not hex");
+        assert!(!prefix_looks_like_a_principal_short("0123abc"), "7 chars");
+        assert!(!prefix_looks_like_a_principal_short("0123abcde"), "9 chars");
+        assert!(!prefix_looks_like_a_principal_short("0123abcg"), "not hex");
         assert!(!prefix_looks_like_a_principal_short(""), "empty");
     }
 
