@@ -297,14 +297,13 @@ impl McpServerLike for FileToolsServer {
                     },
                     None => cwd.to_string_lossy().into_owned(),
                 };
-                let search_root = match glob_path.static_prefix() {
-                    Some(prefix) => {
-                        let mut root = std::path::PathBuf::from(&base);
-                        root.push(prefix);
-                        root
-                    }
-                    None => std::path::PathBuf::from(&base),
-                };
+                // The walk starts in the pattern's literal directories and
+                // matches the rest of the pattern beneath them.
+                let (prefix, glob_path) = glob_path.split_static_dir();
+                let mut search_root = std::path::PathBuf::from(&base);
+                if !prefix.as_os_str().is_empty() {
+                    search_root.push(prefix);
+                }
                 // Checked on `search_root`, NOT on `base`: `PathBuf::push`
                 // REPLACES the whole path when the pushed component is
                 // absolute, so a pattern whose static prefix starts with `/`
@@ -1700,16 +1699,47 @@ mod tests {
         );
     }
 
+    /// A pattern with literal leading directories matches beneath them, with
+    /// or without a wildcard, and at any depth after the prefix.
+    #[tokio::test]
+    async fn glob_matches_behind_a_literal_prefix() {
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        for dir in ["/tmp/ro", "/tmp/ro/deep"] {
+            vfs.mkdir(std::path::Path::new(dir), 0o755).await.unwrap();
+        }
+        for file in ["/tmp/top.txt", "/tmp/ro/a.txt", "/tmp/ro/deep/b.txt"] {
+            vfs.create(std::path::Path::new(file), 0o644).await.unwrap();
+        }
+        let cache = Arc::new(FileDocumentCache::new(
+            shared_block_store(PrincipalId::system()), vfs.clone(), test_kernel_db(),
+        ));
+        let broker = Arc::new(Broker::new());
+        broker.register(Arc::new(file_server(cache, vfs)), InstancePolicy::default()).await.unwrap();
+
+        for (pattern, found) in [
+            ("ro/*.txt", &["/tmp/ro/a.txt"][..]),
+            ("ro/deep/*.txt", &["/tmp/ro/deep/b.txt"]),
+            ("ro/**/*.txt", &["/tmp/ro/a.txt", "/tmp/ro/deep/b.txt"]),
+            ("ro/a.txt", &["/tmp/ro/a.txt"]),
+            ("top.txt", &["/tmp/top.txt"]),
+        ] {
+            let res = call(&broker, "glob", serde_json::json!({ "pattern": pattern, "path": "/tmp" })).await;
+            let text = text_of(&res);
+            let paths: Vec<&str> = text.lines().filter(|line| line.starts_with('/')).collect();
+            assert_eq!(paths, found, "{pattern}: {text}");
+        }
+    }
+
     /// An absolute *pattern* must not escape the given `path`.
     ///
     /// `PathBuf::push` replaces the whole path when handed an absolute
-    /// component, so if `static_prefix()` ever returned one, the base would
+    /// component, so if `split_static_dir()` ever returned one, the base would
     /// silently become `/` — which is why the guard sits on `search_root`
-    /// rather than on `base`. Checked against kaish-glob 0.13: it never
-    /// does. `/etc/*.conf` yields `Some("etc")` (leading slash stripped) and
-    /// `/**/*.rs`, `/*`, `/**` all yield `None`. This test pins that
-    /// assumption, so a future kaish-glob that starts returning absolute
-    /// prefixes fails here instead of quietly widening every walk.
+    /// rather than on `base`. It drops the anchor: `/etc/*.conf` yields `etc`
+    /// and `/**/*.rs` yields an empty directory. This test pins that, so a
+    /// future kaish-glob that returns an absolute directory fails here instead
+    /// of quietly widening every walk.
     #[tokio::test]
     async fn an_absolute_pattern_does_not_escape_the_given_path() {
         let (broker, _cache) = broker_with_file("/tmp/d.rs", "fn main() {}\n").await;
