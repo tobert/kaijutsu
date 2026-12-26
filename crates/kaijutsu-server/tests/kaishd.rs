@@ -83,8 +83,7 @@ impl Fixture {
         std::fs::create_dir_all(&kernel_config).unwrap();
         std::fs::write(
             kernel_config.join("gate.toml"),
-            include_str!("../../../assets/defaults/gate.toml")
-                .replace("allow = [\"kj yield\"]", "allow = [\"kj yield\", \"wc\"]"),
+            concat!(include_str!("../../../assets/defaults/gate.toml"), "\n[global]\nallow = [\"wc\"]\n"),
         )
         .unwrap();
 

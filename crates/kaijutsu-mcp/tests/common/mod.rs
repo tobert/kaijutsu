@@ -318,9 +318,8 @@ pub fn allow_in_shipped_gate(config: &SshServerConfig, keys: &[&str]) {
     std::fs::create_dir_all(path.parent().expect("gate.toml has a parent dir")).expect("create the kernel config dir");
     let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/defaults/gate.toml"))
         .expect("read the shipped gate.toml");
-    let global = "[global]\nallow = [\"kj yield\"]\n";
-    assert_eq!(shipped.matches(global).count(), 1, "the shipped gate.toml carries one global allow key");
-    let added: String = keys.iter().map(|k| format!(", {k:?}")).collect();
-    let widened = format!("[global]\nallow = [\"kj yield\"{added}]\n");
-    std::fs::write(&path, shipped.replacen(global, &widened, 1)).expect("write gate.toml");
+    assert!(!shipped.lines().any(|line| line == "[global]"), "the shipped gate.toml has no global section");
+    let added: Vec<String> = keys.iter().map(|k| format!("{k:?}")).collect();
+    let widened = format!("{shipped}\n[global]\nallow = [{}]\n", added.join(", "));
+    std::fs::write(&path, widened).expect("write gate.toml");
 }

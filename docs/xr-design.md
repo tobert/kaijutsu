@@ -57,8 +57,8 @@ of inventing a second authority or mediation schema.
     bounded by `authority.toml`, loadout, and `gate.toml`.
   - Even on its own context, an enrolled key is denied `authorBlock` (except
     `agent_session`-shaped mirrors), `submit`, `prompt`, `edit`, and `repl*`.
-- **`gate.toml` baseline reality:** the shipped file has no allow keys but
-  `kj yield`. `kj drift push` along the supervisor edge is a built-in allow;
+- **`gate.toml` baseline reality:** the shipped file has no allow keys.
+  `kj yield` and `kj drift push` along the supervisor edge are built-in allows;
   `kj board post`, `kj ping` and `kj handoff note` go to the guardian, or to a
   person without one. An `[rc.xr-helper]` policy sets its own `ask` and `deny`
   keys and `[rc.xr-helper.guardian] enabled = false`.

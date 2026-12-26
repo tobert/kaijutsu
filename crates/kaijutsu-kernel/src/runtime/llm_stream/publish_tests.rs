@@ -1037,14 +1037,12 @@ enum YieldGate {
     Ask,
     Hook,
     DenyControl,
-    /// `[global]` allows `kj yield` by name and asks about everything uncovered.
+    /// `[global]` asks about `kj yield` by name.
+    AskYield,
+    /// No key names `kj yield`, and every other command is uncovered and asks.
     NarrowAllow,
     /// The same policy, for a command that must still wait on an ask.
     NarrowAllowOrdinary,
-    /// Nothing is allowed or denied by name, so every command is uncovered.
-    PlainAsk,
-    /// The same policy, for a command that must wait on an ask.
-    PlainAskOrdinary,
     /// `[global]` denies `kj yield` by name and allows everything uncovered.
     DenyYield,
 }
@@ -1071,9 +1069,9 @@ async fn yield_turn_in_epoch(
         YieldGate::Ask | YieldGate::Hook | YieldGate::DenyControl =>
             "[global]\nuncovered = \"ask\"\ndeny = [\"echo\"]\n[rc.yield-test.guardian]\nenabled = false\n",
         YieldGate::NarrowAllow | YieldGate::NarrowAllowOrdinary =>
-            "[global]\nuncovered = \"ask\"\nallow = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
-        YieldGate::PlainAsk | YieldGate::PlainAskOrdinary =>
             "[global]\nuncovered = \"ask\"\n[rc.yield-test.guardian]\nenabled = false\n",
+        YieldGate::AskYield =>
+            "[global]\nuncovered = \"allow\"\nask = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
         YieldGate::DenyYield =>
             "[global]\nuncovered = \"allow\"\ndeny = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
     };
@@ -1090,8 +1088,8 @@ async fn yield_turn_in_epoch(
             priority: 0, kaish_script_id: None,
         });
     }
-    // A policy that names `kj yield` is judged by what the shell call answers.
-    if !matches!(gate, YieldGate::Allow | YieldGate::NarrowAllow | YieldGate::NarrowAllowOrdinary | YieldGate::DenyYield) {
+    // A yield the policy decides is judged by what the shell call answers.
+    if matches!(gate, YieldGate::Ask | YieldGate::Hook | YieldGate::DenyControl) {
         use crate::kj::gate_policy::{load_config, performer_of};
         let config = load_config(kernel.vfs(), kernel.kernel_db()).await.unwrap();
         let performer = performer_of(&kernel.kernel_db().lock(), Some(ctx)).unwrap().unwrap();
@@ -1139,7 +1137,7 @@ async fn yield_turn_in_epoch(
     params.origin = origin;
     params.continuation_epoch = Some(epoch);
     let turn = process_llm_stream(params, lease);
-    if matches!(gate, YieldGate::NarrowAllowOrdinary | YieldGate::PlainAskOrdinary) {
+    if gate == YieldGate::NarrowAllowOrdinary {
         // The turn waits on its ask, so stop at the ask and drop the turn.
         let asks = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut turn = Box::pin(turn);
@@ -1182,7 +1180,7 @@ async fn yield_turn_in_epoch(
         let unresolved = db.list_unresolved_asks().unwrap();
         assert!(unresolved.is_empty(), "turn parked on an ask: {unresolved:?}");
         let history = approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap();
-        if gate == YieldGate::NarrowAllow && expected_requests == 1 {
+        if matches!(gate, YieldGate::NarrowAllow | YieldGate::Hook) && expected_requests == 1 {
             // The gate may record its own allow; nobody was asked for it.
             assert!(history.iter().all(|row| row.status.is_allowed() && row.decided_by.is_none()), "{history:?}");
         } else if matches!(gate, YieldGate::DenyControl | YieldGate::DenyYield) {
@@ -1227,9 +1225,6 @@ async fn rejected_yield_under_ask(grant_done: bool, commands: &[&str], gate: Yie
         let results: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).collect();
         assert_eq!(results.len(), commands.len(), "{results:?}");
         assert!(results.iter().all(|b| b.is_error && b.status != Status::Waiting), "{results:?}");
-        if gate == YieldGate::Hook {
-            assert!(results[0].content.contains("yield-review"), "{results:?}");
-        }
         if !grant_done {
             assert!(results[0].content.contains("builtin.turn:done"), "{results:?}");
         }
@@ -1253,15 +1248,18 @@ async fn mixed_batch_yield_never_opens_an_executable_ask() {
 }
 
 #[tokio::test]
-async fn uncovered_valid_yield_never_opens_an_executable_ask() {
+async fn an_ask_key_on_yield_refuses_it_and_opens_no_ask() {
     for command in ["kj yield --inert --reason wait", "kj yield --done --feedback reviewed"] {
-        rejected_yield_under_ask(true, &[command], YieldGate::Ask).await;
+        rejected_yield_under_ask(true, &[command], YieldGate::AskYield).await;
     }
 }
 
 #[tokio::test]
-async fn hook_review_of_yield_never_opens_an_executable_ask() {
-    rejected_yield_under_ask(true, &["kj yield --inert --reason wait"], YieldGate::Hook).await;
+async fn a_hook_that_asks_about_the_shell_does_not_hold_a_yield() {
+    tokio::task::LocalSet::new().run_until(async {
+        yield_turn_in_epoch(TurnOrigin::Interactive, false, yield_shell_batch(&["kj yield --inert --reason wait"]), 1,
+            None, false, YieldGate::Hook).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -1293,7 +1291,7 @@ async fn composed_yield_is_rejected(gate: YieldGate) {
 }
 
 #[tokio::test]
-async fn explicit_yield_allow_ends_the_turn_in_one_inference() {
+async fn a_yield_with_no_key_ends_the_turn_in_one_inference() {
     tokio::task::LocalSet::new().run_until(async {
         for origin in [TurnOrigin::Autonomous, TurnOrigin::Interactive] {
             yield_turn_in_epoch(origin, false, yield_shell_batch(&["kj yield --inert --reason wait"]), 1,
@@ -1305,7 +1303,7 @@ async fn explicit_yield_allow_ends_the_turn_in_one_inference() {
 }
 
 #[tokio::test]
-async fn explicit_yield_allow_leaves_other_commands_asking() {
+async fn a_yield_with_no_key_leaves_other_commands_asking() {
     tokio::task::LocalSet::new().run_until(async {
         for command in ["echo ordinary", "kj fork --name other"] {
             yield_turn_in_epoch(TurnOrigin::Interactive, true, yield_shell_batch(&[command]), 1,
@@ -1314,25 +1312,9 @@ async fn explicit_yield_allow_leaves_other_commands_asking() {
     }).await;
 }
 
-/// The same commands ask when no key names `kj yield`.
 #[tokio::test]
-async fn uncovered_commands_ask_without_a_yield_key() {
-    tokio::task::LocalSet::new().run_until(async {
-        for command in ["echo ordinary", "kj fork --name other"] {
-            yield_turn_in_epoch(TurnOrigin::Interactive, true, yield_shell_batch(&[command]), 1,
-                None, false, YieldGate::PlainAskOrdinary).await;
-        }
-    }).await;
-}
-
-#[tokio::test]
-async fn explicit_yield_allow_does_not_cover_a_composed_program() {
+async fn a_composed_program_with_a_yield_never_opens_an_executable_ask() {
     composed_yield_is_rejected(YieldGate::NarrowAllow).await;
-}
-
-#[tokio::test]
-async fn composed_yield_under_plain_ask_never_opens_an_executable_ask() {
-    composed_yield_is_rejected(YieldGate::PlainAsk).await;
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ If the connection breaks after submission, mark the outcome unknown. Check the o
 
 ## End a turn deliberately
 
-When available, `kj yield` runs alone in a foreground shell call. Inert keeps responsibility without scheduling a wake. Reporting needs `builtin.turn:done`. Both a successful report and an inert yield end automatic resumes for the current continuation chain, including work started by earlier turns. Jobs keep running. If you rely on their wake, end the turn normally instead. The gate must allow yield outright; it does not wait for approval.
+When available, `kj yield` runs alone in a foreground shell call. Inert keeps responsibility without scheduling a wake. Reporting needs `builtin.turn:done`. Both a successful report and an inert yield end automatic resumes for the current continuation chain, including work started by earlier turns. Jobs keep running. If you rely on their wake, end the turn normally instead. It needs no gate key and never waits for approval.
 
 ## Rehearsal
 

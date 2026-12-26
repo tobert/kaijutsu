@@ -30,20 +30,11 @@ as one foreground `shell` command with literal arguments. Add no pipe,
 redirect, stdin, second command, or flag before `yield`. `--done`, `--blocked`,
 `--gave-up`, and `--refused` also need `builtin.turn:done`; `--inert` does not.
 
-The gate policy must allow the call. If uncovered commands require approval,
-the operator can allow just this command in an applicable section of
-`/config/kernel/gate.toml`:
+A yield only ends the caller's own turn, so it needs no gate key and no
+judge is asked about it. A `deny` or `ask` entry for `kj yield` in
+`/config/kernel/gate.toml` still refuses it.
 
-```toml
-[global]
-allow = ["kj yield"]
-```
-
-A section with `uncovered = "allow"` also covers it. A `deny` entry for the key
-wins over both in the same section. The shipped policy lists the key, the one
-tier key it has, and the key covers no other command.
-
-A yield never waits for approval. If the policy or a hook would ask about it,
+A yield never waits for approval. If the policy would ask about it,
 the call is rejected, no ask is opened, and the turn continues. Correct the
 call, or continue the work and finish the turn as usual.
 

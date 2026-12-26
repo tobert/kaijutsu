@@ -86,7 +86,7 @@ impl GateOutcome {
         }
     }
 
-    /// A program that calls `kj yield` and that no policy allows. A stored ask
+    /// A program that calls `kj yield` and would have to wait. A stored ask
     /// could run it after its turn has ended.
     fn yield_not_allowed() -> Self {
         Self {
@@ -1444,13 +1444,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_yield_no_policy_allows_is_refused_without_a_row() {
+    async fn a_yield_a_key_asks_about_is_refused_without_a_row() {
         let d = gate_dispatcher().await;
         let caller = registered_caller(&d);
+        let asked = Ok(crate::kj::gate_policy::GateConfig::parse("[global]\nask = [\"kj yield\"]\n").unwrap());
         for source in ["kj yield --inert --reason wait", "echo ready; kj yield --done --feedback x"] {
             let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(),
-                &crate::kj::gate_policy::no_config()).await;
+                &asked).await;
             assert_eq!(outcome.verdict, GateVerdict::Denied, "{source}: {}", outcome.reason);
             assert!(outcome.ask.is_none() && outcome.reason.contains("kj yield"), "{source}: {}", outcome.reason);
         }

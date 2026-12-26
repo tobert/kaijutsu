@@ -9,9 +9,9 @@ use crate::mcp::servers::turn::DoneStatus;
 /// key tables name it here.
 pub(crate) const POLICY_KEY: &str = "kj yield";
 
-/// Why the gate refuses a yield that no policy allows.
+/// Why the gate refuses a yield that would have to wait.
 pub(crate) const NOT_ALLOWED: &str = "kj yield does not wait for approval, so nothing was run and no ask was opened. \
-     It needs a gate policy that allows `kj yield` by name or allows uncovered commands, and no hook that asks about it.";
+     Run it alone, with literal arguments and no redirect. An `ask` or `deny` key for `kj yield` in gate.toml also stops it.";
 
 /// Whether `cmd` calls `kj yield`, however its arguments are written. A word
 /// passed to another command or `kj` verb is data, not a call.
@@ -82,7 +82,7 @@ pub(crate) enum YieldIntent {
     name = "yield",
     no_binary_name = true,
     about = "End this model turn. Run kj yield alone in a foreground shell call.",
-    after_help = "Choose one mode. Inert keeps responsibility without scheduling a wake. Inert and successful reports (including done) end automatic resumes for this context's current continuation chain, including work started by earlier turns in that chain. Do not go inert if you rely on another automatic wake in the same chain. Jobs still run and receipts remain available. Explicit input can start a new turn. Reports require builtin.turn:done and follow its usual delivery rules. The gate policy must allow kj yield; it never waits for approval.\n\nExamples:\n  kj yield --inert --reason 'Waiting for authorization'\n  kj yield --done --feedback 'Verified the change; all checks passed.'",
+    after_help = "Choose one mode. Inert keeps responsibility without scheduling a wake. Inert and successful reports (including done) end automatic resumes for this context's current continuation chain, including work started by earlier turns in that chain. Do not go inert if you rely on another automatic wake in the same chain. Jobs still run and receipts remain available. Explicit input can start a new turn. Reports require builtin.turn:done and follow its usual delivery rules. It needs no gate key and never waits for approval.\n\nExamples:\n  kj yield --inert --reason 'Waiting for authorization'\n  kj yield --done --feedback 'Verified the change; all checks passed.'",
     group(ArgGroup::new("mode").args(["inert", "done", "blocked", "gave_up", "refused"]).required(true).multiple(false))
 )]
 pub(crate) struct YieldArgs {

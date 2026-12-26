@@ -2505,13 +2505,19 @@ fn keyed_command_verdict(cmd: &PlannedCommand, layers: Layers<'_>) -> PolicyVerd
             }
         }
     }
-    if let Some(key) = builtin_key(cmd) {
+    if let Some(key) = builtin_key(cmd).or_else(|| yield_key(cmd)) {
         return PolicyVerdict::Allow(vec![Decision {
             layer: Layer::Builtin,
             key,
         }]);
     }
     PolicyVerdict::Uncovered
+}
+
+/// A literal `kj yield` only ends the caller's own turn, so it needs no
+/// judge. It never waits for a person, so it could not be judged either.
+fn yield_key(cmd: &PlannedCommand) -> Option<String> {
+    super::yield_intent::allow_may_cover(cmd).then(|| super::yield_intent::POLICY_KEY.to_string())
 }
 
 /// Whether `cmd` is the MCP bridge recording a session or a subagent of one:
@@ -2893,14 +2899,15 @@ mod tests {
     }
 
     #[test]
-    fn a_yield_is_allowed_or_denied_only_by_its_own_key() {
+    fn a_yield_is_allowed_without_a_key_and_a_key_still_holds_it() {
         let verdict = |text: &str, source: &str| {
             evaluate_planned(&plan(source), Layers { config: &config(text), performer: None }).verdict()
         };
         let inert = "kj yield --inert --reason wait";
-        assert_eq!(unconfigured(inert).verdict(), AskVerdict::Escalate, "nothing allows a yield by default");
+        assert_eq!(unconfigured(inert).verdict(), AskVerdict::Allow, "a yield only ends the caller's own turn");
         let allow = "[global]\nallow = [\"kj yield\"]\n";
         assert_eq!(verdict(allow, inert), AskVerdict::Allow);
+        assert_eq!(verdict("[global]\nask = [\"kj yield\"]\n", inert), AskVerdict::Escalate);
         for other in ["kj fork --name other", "echo kj yield", "kj yield --inert --reason $why",
             "kj yield --inert --reason wait > out", "kj --json yield --inert --reason wait",
             "kj yield --inert --reason wait; echo ordinary"] {
@@ -3396,13 +3403,13 @@ deny = ["dd"]
 deny = ["kj context create"]
 "#;
 
-    /// The shipped file holds one tier key: what runs is judged by what it
-    /// does, and a yield, which no judge is asked about, needs the key.
+    /// The shipped file holds no tier key: what runs is judged by what it
+    /// does.
     #[test]
-    fn the_shipped_default_s_only_tier_key_is_a_yield() {
+    fn the_shipped_default_has_no_tier_key() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
         let keys: Vec<_> = cfg.entries().into_iter().map(|(section, key, verdict)| (section, key, verdict.to_string())).collect();
-        assert_eq!(keys, [("[global]".to_string(), "kj yield".to_string(), "allow".to_string())]);
+        assert!(keys.is_empty(), "{keys:?}");
     }
 
     /// A file an earlier kernel seeded, and one that uses every key, still
