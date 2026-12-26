@@ -299,6 +299,9 @@ the execution provider, and:
 - A `pre_call` hook runs as it does for any command. A hook that reviews a
   result, after the run, still refuses the call.
 
+The council server is not asked about such a command, since its cases are
+read on the kernel's host; a person is asked.
+
 ### What runs is what was judged or approved
 
 An allow from a judge or a person holds the run that follows it.

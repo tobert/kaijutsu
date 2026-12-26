@@ -2451,6 +2451,16 @@ impl crate::Kernel {
     }
 }
 
+/// Whether `planned` runs on the execution provider `context` is bound to.
+fn runs_on_a_provider(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    planned: &[kaish_kernel::PlannedStatement],
+) -> Result<bool, String> {
+    let bound = crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)?.is_some();
+    Ok(bound && matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace))
+}
+
 /// Consult the council for one gate ask, or return `None` and leave the gate
 /// as it is without one. `Err` is a fault reading the gate's own state, and
 /// the caller refuses the submission as gate unavailable.
@@ -2488,6 +2498,12 @@ pub(crate) async fn consult(
             .and_then(|row| row.cwd);
         (performer, judge, cwd)
     };
+    // The council server's cases hold programs, names and paths read on this
+    // host. A command that runs on an execution provider is not put to it.
+    if matches!(judge, GateJudge::Council(..)) && runs_on_a_provider(kernel, context_id, &spec.planned)? {
+        tracing::info!("the council is not consulted: the command runs on an execution provider");
+        return Ok(None);
+    }
     let _judging = kernel.hud().begin_judging(context_id, &spec.tool);
     let (council, resolved_council) = match judge {
         GateJudge::Council(council, resolved) => (council, resolved),

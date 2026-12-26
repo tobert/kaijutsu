@@ -6165,6 +6165,19 @@ fn nothing_sent(jobs: &mut Jobs) {
     assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "nothing reaches the provider");
 }
 
+/// The council server's cases are read on the kernel's host, which holds
+/// other files than a bound context's provider. It is not asked about a
+/// command that runs there, so it cannot allow one; a person is asked.
+#[tokio::test]
+async fn a_bound_context_s_command_is_not_put_to_the_council_server() {
+    let rig = rig(Via::Tool, Setup::default()).await;
+    let mut jobs = bind_remote(&rig).await;
+    assert_pending(Via::Tool, rig.submit("./build.sh").await);
+    assert!(rig.mock.decisions().is_empty(), "{:?}", rig.mock.decisions().len());
+    nothing_sent(&mut jobs);
+    rig.finish().await;
+}
+
 /// A bound context's command is judged like any other, is told the judge the
 /// real bounds, and runs on the provider with what the judge was shown.
 #[tokio::test]
