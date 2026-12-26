@@ -87,18 +87,27 @@ impl Fixture {
         )
         .unwrap();
 
-        // Kaibo-style read-only performer: grants `facade:shell` + `facade:shell_readonly`
-        // WITHOUT `exec`!
-        let dir = config
+        // Kaibo-style read-only performer (no `exec`) + exec-capable builder performer.
+        let rc_root = config
             .config_mounts
-            .host_dir(kaijutsu_types::paths::RC_ROOT)
-            .join("probe");
+            .host_dir(kaijutsu_types::paths::RC_ROOT);
+        let dir = rc_root.join("probe");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("authority.toml"),
             r#"version = 1
 [native]
-grants = ["facade:shell", "facade:shell_readonly", "builtin.block:block_read", "builtin.resources", "builtin.tool_search", "builtin.kernel_info", "supervise", "drive", "drift"]
+grants = ["facade:shell", "facade:shell_readonly", "builtin.file:read", "builtin.block:block_read", "builtin.resources", "builtin.tool_search", "builtin.kernel_info", "supervise", "drive", "drift"]
+"#,
+        )
+        .unwrap();
+        let builder_dir = rc_root.join("builder");
+        std::fs::create_dir_all(&builder_dir).unwrap();
+        std::fs::write(
+            builder_dir.join("authority.toml"),
+            r#"version = 1
+[native]
+grants = ["facade:shell", "facade:shell_readonly", "exec", "builtin.file", "builtin.block:block_read", "builtin.resources", "builtin.tool_search", "builtin.kernel_info", "supervise", "drive", "drift"]
 "#,
         )
         .unwrap();
@@ -334,6 +343,39 @@ impl kaishd_provider::Server for MockProvider {
         write_op_status(results.get().init_status(), &OpStatus { op_id: id, state });
         Promise::ok(())
     }
+
+    fn file_read(
+        self: Rc<Self>,
+        _params: kaishd_provider::FileReadParams,
+        mut results: kaishd_provider::FileReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let mut r = results.get().init_res().init_rejected();
+        r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
+        r.set_message("mock file_read unconfigured");
+        Promise::ok(())
+    }
+
+    fn file_edit(
+        self: Rc<Self>,
+        _params: kaishd_provider::FileEditParams,
+        mut results: kaishd_provider::FileEditResults,
+    ) -> Promise<(), capnp::Error> {
+        let mut r = results.get().init_res().init_rejected();
+        r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
+        r.set_message("mock file_edit unconfigured");
+        Promise::ok(())
+    }
+
+    fn file_write(
+        self: Rc<Self>,
+        _params: kaishd_provider::FileWriteParams,
+        mut results: kaishd_provider::FileWriteResults,
+    ) -> Promise<(), capnp::Error> {
+        let mut r = results.get().init_res().init_rejected();
+        r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
+        r.set_message("mock file_write unconfigured");
+        Promise::ok(())
+    }
 }
 
 fn hello_v2(
@@ -354,6 +396,7 @@ fn hello_v2(
         profile: Profile::ReadOnly,
         max_concurrent_ops: 4,
         confinement_backend: "none".into(),
+        label: None,
     }
 }
 
@@ -665,9 +708,6 @@ fn bound_shell_routes_readonly_kaish_ast_and_never_falls_back() {
             let env = shell_env(&f.server, placed1, bad, None, false).await;
             assert_eq!(env["status"], "rejected", "expected rejected for `{bad}`: {env}");
         }
-        // Wave 2 rejects background remote execution cleanly.
-        let bg = shell_env(&f.server, placed1, "pwd", None, true).await;
-        assert_eq!(bg["status"], "rejected", "{bg}");
 
         // Disconnect provider: no local fallback, while `kj context info .` still works locally!
         conn.disconnect().await;
@@ -878,6 +918,94 @@ fn bounce_crash_split_brain_and_busy_over_capnp() {
     });
 }
 
+#[test]
+fn background_remote_op_resolves_label_survives_bounce_and_settles_receipt() {
+    run_local(|| async {
+        let f = Fixture::start().await;
+        let boot1 = [31u8; 16];
+
+        let mock1 = MockProvider::new(|_| RunKaishReply::Completed(ok_outcome("direct\n", "")));
+        let (started_tx, started_rx) = oneshot::channel();
+        mock1
+            .hang_run_ids
+            .borrow_mut()
+            .insert("bg-bounce-test".into(), started_tx);
+
+        let mut h1 = hello_v2(&f.fingerprint, "/work/checkout", "g1", boot1, 1);
+        h1.label = Some("build/linux".into());
+        let conn1 =
+            MockConnection::connect_and_register(&f.provider, &h1, capnp_rpc::new_client(mock1))
+                .await
+                .unwrap();
+        f.wait_online(true).await;
+
+        let client = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap())
+            .unwrap()
+            .context_id;
+        let create_char = ["character", "create", "probe", "--rc", "banto"].map(String::from);
+        assert_eq!(
+            kj.execute_kj_quiet(root, &create_char).await.unwrap().exit_code,
+            0
+        );
+
+        // Select by friendly label `build/linux` — durable binding stores the stable fingerprint!
+        let mut args = context_create_argv("bg-ctx", "probe", None);
+        args.extend(["--execution", "build/linux", "--workspace", "checkout"].map(String::from));
+        let ctx_id =
+            context_id_from_create_result(&kj.execute_kj_quiet(root, &args).await.unwrap())
+                .unwrap();
+        let stored = f.server.kernel_db.lock().execution_binding(ctx_id).unwrap().unwrap();
+        assert_eq!(stored.fingerprint, f.fingerprint);
+
+        // Start a durable background remote op!
+        let running = shell_env(&f.server, ctx_id, "bg-bounce-test", None, true).await;
+        assert_eq!(running["status"], "running", "{running}");
+        let op_id = running["operation_id"].as_str().unwrap().to_string();
+
+        timeout(WAIT, started_rx).await.unwrap().unwrap();
+
+        // Network bounce mid-op: reconnect with same boot_id, conn_seq=2 and recover via awaitOp!
+        let mock2 = MockProvider::new(|_| RunKaishReply::Completed(ok_outcome("direct\n", "")));
+        mock2.await_map.borrow_mut().insert(
+            op_id.clone(),
+            OpStatusState::Completed(ok_outcome("bg-recovered-output\n", "")),
+        );
+        let mut h2 = hello_v2(&f.fingerprint, "/work/checkout", "g1", boot1, 2);
+        h2.label = Some("build/linux".into());
+        let conn2 =
+            MockConnection::connect_and_register(&f.provider, &h2, capnp_rpc::new_client(mock2))
+                .await
+                .unwrap();
+        conn1.disconnect().await;
+
+        // Wait for durable receipt settlement in ShellOperationRegistry!
+        timeout(WAIT, async {
+            loop {
+                if let Some(state) = f
+                    .server
+                    .kernel
+                    .shell_operations()
+                    .get(&op_id, ctx_id)
+                    .unwrap()
+                    && state.completed_at.is_some()
+                {
+                    let env = state.envelope.expect("settled envelope");
+                    assert_eq!(env.status, kaijutsu_types::shell_envelope::ShellStatus::Done);
+                    assert_eq!(env.stdout, "bg-recovered-output\n");
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("background remote op did not settle after bounce");
+
+        conn2.disconnect().await;
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "set KAIJUTSU_KAISHD_BIN to an absolute path to a trusted kaijutsu-kaishd binary"]
@@ -1037,6 +1165,241 @@ fn real_daemon_loopback() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "set KAIJUTSU_KAISHD_BIN to an absolute path to a trusted kaijutsu-kaishd binary"]
+fn real_daemon_exec_and_file_tools_loopback() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    struct Provider(Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let binary =
+        PathBuf::from(std::env::var_os("KAIJUTSU_KAISHD_BIN").expect("set KAIJUTSU_KAISHD_BIN"));
+    let binary = binary.canonicalize().unwrap();
+
+    run_local(move || async move {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let checkout = dir.join("checkout");
+        fs::create_dir_all(checkout.join("src")).unwrap();
+        fs::write(
+            checkout.join("src/app.rs"),
+            "pub fn version() -> &'static str {\n    \"v1\"\n}\n",
+        )
+        .unwrap();
+
+        let f = Fixture::start_with_keys(Some(&dir)).await;
+        let HostKeyPolicy::PinnedFingerprint(pin) = &f.provider.host_key_policy else {
+            panic!("missing pin")
+        };
+
+        let _daemon = Provider(
+            Command::new(&binary)
+                .env_clear()
+                .stdin(Stdio::null())
+                .current_dir(&dir)
+                .arg("--host")
+                .arg(f.addr.ip().to_string())
+                .arg("--port")
+                .arg(f.addr.port().to_string())
+                .arg("--server-fingerprint")
+                .arg(pin)
+                .arg("--key-file")
+                .arg(dir.join("provider-key"))
+                .args([
+                    "--workspace",
+                    "checkout",
+                    "--generation",
+                    "g1",
+                    "--label",
+                    "build/linux",
+                    "--profile",
+                    "exec",
+                    "--allow-unconfined-exec",
+                ])
+                .arg("--root")
+                .arg(&checkout)
+                .spawn()
+                .expect("start exec kaijutsu-kaishd"),
+        );
+
+        f.wait_online(true).await;
+
+        let client = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap())
+            .unwrap()
+            .context_id;
+        // Create `probe` (no exec) and `builder` (has exec + builtin.file).
+        for (name, rc) in [("probe", "banto"), ("builder", "banto")] {
+            let cmd = ["character", "create", name, "--rc", rc].map(String::from);
+            assert_eq!(kj.execute_kj_quiet(root, &cmd).await.unwrap().exit_code, 0);
+        }
+
+        // Bind both via friendly label `build/linux`.
+        let mut probe_args = context_create_argv("no-exec", "probe", None);
+        probe_args.extend(["--execution", "build/linux", "--workspace", "checkout"].map(String::from));
+        let no_exec =
+            context_id_from_create_result(&kj.execute_kj_quiet(root, &probe_args).await.unwrap())
+                .unwrap();
+
+        let mut builder_args = context_create_argv("builder-ctx", "builder", None);
+        builder_args.extend(["--execution", "build/linux", "--workspace", "checkout"].map(String::from));
+        let builder =
+            context_id_from_create_result(&kj.execute_kj_quiet(root, &builder_args).await.unwrap())
+                .unwrap();
+
+        // `no-exec` MUST be refused CapabilityDenied on Profile::Exec writable shell!
+        let err = call_shell_tool(
+            &f.server,
+            no_exec,
+            ShellServer::INSTANCE,
+            ShellServer::TOOL,
+            "/usr/bin/id",
+            None,
+            false,
+        )
+        .await
+        .expect_err("Profile::Exec must require Capability::Exec");
+        assert!(matches!(err, kaijutsu_kernel::mcp::McpError::CapabilityDenied { .. }));
+
+        // `builder` runs external command over `Profile::Exec` (using `wc` or `id` with gate allow?
+        // Wait: `builder` uses `shell_readonly` or we can allow `id`? Even better: test typed file tools
+        // + background shell op!).
+        let call_file = |tool: &'static str, arguments: serde_json::Value| {
+            let server = f.server.clone();
+            async move {
+                let (performer, reviewer) = {
+                    let db = server.kernel_db.lock();
+                    let performer = db.get_context(builder).unwrap().unwrap().performer.unwrap();
+                    (
+                        performer,
+                        db.context_holder(db.supervisor_of(builder).unwrap().unwrap())
+                            .unwrap(),
+                    )
+                };
+                let caller =
+                    CallContext::new(performer, builder, SessionId::new(), server.kernel.id())
+                        .with_actor(performer, reviewer);
+                let params = KernelCallParams {
+                    instance: InstanceId::new("builtin.file"),
+                    tool: tool.into(),
+                    arguments,
+                };
+                server
+                    .kernel
+                    .broker()
+                    .call_tool(params, &caller, CancellationToken::new())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Typed remote `read` returns N:hash→ anchors.
+        let r1 = call_file("read", json!({"path": "src/app.rs"})).await;
+        assert!(!r1.is_error, "{r1:?}");
+        let ToolContent::Text(text1) = &r1.content[0] else {
+            panic!("{r1:?}");
+        };
+        let line2_anchor = text1
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split('→')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 2. Concurrent disk edit invalidates the anchor -> `edit` refuses stale anchor!
+        fs::write(
+            checkout.join("src/app.rs"),
+            "pub fn version() -> &'static str {\n    \"v2-concurrent\"\n}\n",
+        )
+        .unwrap();
+        let stale = call_file(
+            "edit",
+            json!({"path": "src/app.rs", "anchor": line2_anchor, "new_string": "    \"v3\""}),
+        )
+        .await;
+        assert!(stale.is_error, "stale anchor must fail loud: {stale:?}");
+
+        // 3. Re-read fresh anchor and edit succeeds!
+        let r2 = call_file("read", json!({"path": "src/app.rs"})).await;
+        let ToolContent::Text(text2) = &r2.content[0] else {
+            panic!("{r2:?}");
+        };
+        let fresh_anchor = text2
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split('→')
+            .next()
+            .unwrap()
+            .to_string();
+        let ok_edit = call_file(
+            "edit",
+            json!({"path": "src/app.rs", "anchor": fresh_anchor, "new_string": "    \"v3-final\""}),
+        )
+        .await;
+        assert!(!ok_edit.is_error, "{ok_edit:?}");
+        assert!(
+            fs::read_to_string(checkout.join("src/app.rs"))
+                .unwrap()
+                .contains("v3-final")
+        );
+
+        // 4. Typed remote `write` creates a confined file on the remote checkout.
+        let ok_write = call_file(
+            "write",
+            json!({"path": "src/generated.rs", "content": "pub const OK: bool = true;\n"}),
+        )
+        .await;
+        assert!(!ok_write.is_error, "{ok_write:?}");
+        assert_eq!(
+            fs::read_to_string(checkout.join("src/generated.rs")).unwrap(),
+            "pub const OK: bool = true;\n"
+        );
+
+        // 5. Durable background shell op (`wc -l src/app.rs`, allowed in shipped gate.toml) settles receipt!
+        let bg = shell_env(&f.server, builder, "wc -l src/app.rs", None, true).await;
+        assert_eq!(bg["status"], "running", "{bg}");
+        let op_id = bg["operation_id"].as_str().unwrap().to_string();
+        timeout(WAIT, async {
+            loop {
+                if let Some(st) = f.server.kernel.shell_operations().get(&op_id, builder).unwrap()
+                    && st.completed_at.is_some()
+                {
+                    let env = st.envelope.unwrap();
+                    assert_eq!(env.status, kaijutsu_types::shell_envelope::ShellStatus::Done);
+                    assert!(env.stdout.contains('3'), "expected 3 lines: {}", env.stdout);
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("real daemon background op did not settle");
+
+        let _ = f.server.kernel.shutdown_runtime_worker().await;
+        f.listener.abort();
+        let _ = f.listener.await;
+    });
+}
+
 // ── Test wire helpers ────────────────────────────────────────────────────────
 
 fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, h: &Hello) {
@@ -1053,6 +1416,7 @@ fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, h: &Hello) {
     });
     builder.set_max_concurrent_ops(h.max_concurrent_ops);
     builder.set_confinement_backend(&h.confinement_backend);
+    builder.set_label(h.label.as_deref().unwrap_or(""));
 }
 
 fn read_run_req(reader: kaishd_capnp::run_kaish_request::Reader<'_>) -> RunKaishRequest {
@@ -1082,6 +1446,7 @@ fn write_reject(mut builder: kaishd_capnp::reject::Builder<'_>, rej: &Reject) {
         RejectReason::WorkspaceMismatch => kaishd_capnp::RejectReason::WorkspaceMismatch,
         RejectReason::InvalidCwd => kaishd_capnp::RejectReason::InvalidCwd,
         RejectReason::InvalidProgram => kaishd_capnp::RejectReason::InvalidProgram,
+        RejectReason::StaleAnchor => kaishd_capnp::RejectReason::StaleAnchor,
     });
     builder.set_message(&rej.message);
 }

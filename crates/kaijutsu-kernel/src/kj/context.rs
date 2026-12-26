@@ -6445,6 +6445,7 @@ pub(crate) mod tests {
             profile: kaijutsu_types::kaishd::Profile::ReadOnly,
             max_concurrent_ops: 4,
             confinement_backend: s("none"),
+            label: None,
         }).await.unwrap();
         let binding = info.binding;
         let args = [s("context"), s("create"), s("kohai-tester"), s("--name"), s("remote"),

@@ -11,8 +11,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use kaijutsu_confinement::ConfinementHandle;
 use kaijutsu_types::kaishd::{
-    OpStatus, OpStatusState, Profile, Reject, RejectReason, RunKaishReply, RunKaishRequest,
+    FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
+    FileWriteRequest, OpStatus, OpStatusState, Profile, Reject, RejectReason, RunKaishReply,
+    RunKaishRequest,
 };
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -37,6 +40,7 @@ struct TableInner {
 
 pub(crate) struct OpTable {
     workspace: Arc<Workspace>,
+    confinement: ConfinementHandle,
     workspace_label: String,
     generation: String,
     profile: Profile,
@@ -54,6 +58,7 @@ pub(crate) enum StartOutcome {
 impl OpTable {
     pub(crate) fn new(
         workspace: Arc<Workspace>,
+        confinement: ConfinementHandle,
         workspace_label: String,
         generation: String,
         profile: Profile,
@@ -62,6 +67,7 @@ impl OpTable {
     ) -> Self {
         Self {
             workspace,
+            confinement,
             workspace_label,
             generation,
             profile,
@@ -93,7 +99,6 @@ impl OpTable {
 
         {
             let mut inner = self.inner.lock();
-            // Idempotent re-attach if already finished or active with same op_id.
             if let Some(reply) = inner.finished.get(&op_id) {
                 return StartOutcome::Immediate(reply.clone());
             }
@@ -123,6 +128,7 @@ impl OpTable {
 
         let table = Arc::clone(self);
         let workspace = Arc::clone(&self.workspace);
+        let confinement = self.confinement.clone();
         let profile = self.profile;
         let audit = self.audit.clone();
 
@@ -136,7 +142,13 @@ impl OpTable {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(execute_kaish(workspace, profile, req, cancel)),
+                    Ok(rt) => rt.block_on(execute_kaish(
+                        workspace,
+                        confinement,
+                        profile,
+                        req,
+                        cancel,
+                    )),
                     Err(e) => RunKaishReply::Rejected(Reject {
                         reason: RejectReason::PolicyDenied,
                         message: format!("failed to build worker runtime: {e}"),
@@ -162,6 +174,48 @@ impl OpTable {
         }
 
         StartOutcome::Running(done_rx)
+    }
+
+    pub(crate) fn file_read(&self, req: &FileReadRequest) -> FileReadReply {
+        if req.workspace != self.workspace_label || req.generation != self.generation {
+            return FileReadReply::Rejected(Reject {
+                reason: RejectReason::WorkspaceMismatch,
+                message: "workspace or generation mismatch".into(),
+            });
+        }
+        self.workspace.file_read_hashline(req)
+    }
+
+    pub(crate) fn file_edit(&self, req: &FileEditRequest) -> FileEditReply {
+        if req.workspace != self.workspace_label || req.generation != self.generation {
+            return FileEditReply::Rejected(Reject {
+                reason: RejectReason::WorkspaceMismatch,
+                message: "workspace or generation mismatch".into(),
+            });
+        }
+        if self.profile == Profile::ReadOnly {
+            return FileEditReply::Rejected(Reject {
+                reason: RejectReason::PolicyDenied,
+                message: "file_edit is refused on a read-only workspace provider".into(),
+            });
+        }
+        self.workspace.file_edit_confined(req)
+    }
+
+    pub(crate) fn file_write(&self, req: &FileWriteRequest) -> FileWriteReply {
+        if req.workspace != self.workspace_label || req.generation != self.generation {
+            return FileWriteReply::Rejected(Reject {
+                reason: RejectReason::WorkspaceMismatch,
+                message: "workspace or generation mismatch".into(),
+            });
+        }
+        if self.profile == Profile::ReadOnly {
+            return FileWriteReply::Rejected(Reject {
+                reason: RejectReason::PolicyDenied,
+                message: "file_write is refused on a read-only workspace provider".into(),
+            });
+        }
+        self.workspace.file_write_confined(req)
     }
 
     fn finish(

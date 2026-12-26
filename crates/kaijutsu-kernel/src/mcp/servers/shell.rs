@@ -140,6 +140,7 @@ async fn run_bound_shell(
     server: &ShellServer,
     dispatcher: &Arc<crate::kj::KjDispatcher>,
     binding: crate::execution::Binding,
+    params: &KernelCallParams,
     parsed: ShellParams,
     ctx: &CallContext,
     cancel: CancellationToken,
@@ -243,11 +244,6 @@ async fn run_bound_shell(
             Ok(envelope_result(env))
         }
         crate::execution::ProgramTarget::Workspace => {
-            if parsed.run_in_background {
-                return Ok(rejected(
-                    "background remote execution is not supported in Wave 2",
-                ));
-            }
             let Some(info) = kernel.execution().info_for_binding(&binding) else {
                 return Ok(rejected(
                     "execution environment unavailable or generation mismatch",
@@ -268,6 +264,169 @@ async fn run_bound_shell(
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
                 (rel_cwd, vars)
             };
+
+            if parsed.run_in_background {
+                let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(
+                    &params.arguments,
+                );
+                let deliver_notice =
+                    wake != crate::runtime::completion_notice::WakeOnCompletion::False;
+                let receipt = crate::runtime::tool_command::create_background_operation_with(
+                    kernel,
+                    ctx,
+                    &parsed.command,
+                    wake,
+                )
+                .map_err(McpError::Protocol)?;
+
+                let op_id = receipt.operation_id.clone();
+                let req = kaijutsu_types::kaishd::RunKaishRequest {
+                    op_id: op_id.clone(),
+                    workspace: binding.workspace.clone(),
+                    generation: binding.generation.clone(),
+                    cwd: prev_rel_cwd.clone(),
+                    program: parsed.command,
+                    stdin: parsed.stdin.map(String::into_bytes),
+                    env: env_vars
+                        .into_iter()
+                        .map(|row| kaijutsu_types::kaishd::EnvVar {
+                            name: row.key,
+                            value: row.value,
+                        })
+                        .collect(),
+                    timeout_ms: 0,
+                    output_limit_bytes: kaijutsu_types::kaishd::DEFAULT_OUTPUT_LIMIT_BYTES,
+                    read_only: server.read_only
+                        || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
+                    background: true,
+                };
+
+                let task_cancel = CancellationToken::new();
+                let cancel_trigger = task_cancel.clone();
+                let exec_for_cancel = kernel.execution_arc();
+                let binding_for_cancel = binding.clone();
+                let op_id_for_cancel = op_id.clone();
+                kernel.shell_operations().attach_remote_cancel(
+                    &op_id,
+                    Box::new(move || {
+                        cancel_trigger.cancel();
+                        tokio::spawn(async move {
+                            let _ = exec_for_cancel
+                                .cancel(&binding_for_cancel, &op_id_for_cancel)
+                                .await;
+                        });
+                    }),
+                );
+
+                let bg_kernel = Arc::clone(kernel);
+                let bg_binding = binding.clone();
+                let bg_receipt = receipt.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            let _ = bg_kernel.execution().cancel(&bg_binding, &bg_receipt.operation_id).await;
+                            Err(crate::execution::RunError::StreamClosed("canceled by caller".into()))
+                        }
+                        res = bg_kernel.execution().run_kaish(&bg_binding, req) => res,
+                    };
+
+                    let mut env = match result {
+                        Err(crate::execution::RunError::Unavailable(msg)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+                            e.error = Some(msg);
+                            e
+                        }
+                        Err(crate::execution::RunError::StreamClosed(msg)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::StreamClosed);
+                            e.error = Some(msg);
+                            e
+                        }
+                        Ok(kaijutsu_types::kaishd::RunKaishReply::Rejected(rej)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+                            e.error = Some(rej.message);
+                            e
+                        }
+                        Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => {
+                            let status = match outcome.termination {
+                                kaijutsu_types::kaishd::Termination::Normal => {
+                                    ShellEnvelope::status_for_exit(outcome.exit_code as i64)
+                                }
+                                kaijutsu_types::kaishd::Termination::TimedOut => {
+                                    ShellStatus::Timeout
+                                }
+                                kaijutsu_types::kaishd::Termination::Canceled => ShellStatus::Error,
+                            };
+                            let mut e = ShellEnvelope::new(status);
+                            e.exit_code = Some(outcome.exit_code as i64);
+                            e.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+                            e.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+                            e.data = outcome
+                                .data_json
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str(s).ok());
+                            e.content_type = outcome.content_type;
+                            e.did_spill = Some(outcome.truncated);
+                            e.elapsed_ms = Some(outcome.duration_us / 1000);
+                            e
+                        }
+                    };
+                    env.operation_id = Some(bg_receipt.operation_id.clone());
+                    env.block_id = Some(bg_receipt.output_block_id.to_key());
+
+                    let rendered = kaijutsu_types::shell_envelope::join_streams(
+                        &env.stdout,
+                        &env.stderr,
+                    );
+                    let block_status = if env.status == ShellStatus::Done {
+                        kaijutsu_types::Status::Done
+                    } else {
+                        kaijutsu_types::Status::Error
+                    };
+                    let _ = bg_kernel.blocks().edit_text(
+                        bg_receipt.context_id,
+                        &bg_receipt.output_block_id,
+                        0,
+                        &rendered,
+                        0,
+                    );
+                    let _ = bg_kernel.blocks().set_status(
+                        bg_receipt.context_id,
+                        &bg_receipt.output_block_id,
+                        block_status,
+                    );
+                    if let Err(err) = bg_kernel
+                        .shell_operations()
+                        .complete_remote(&bg_receipt.operation_id, env)
+                    {
+                        tracing::error!(
+                            "remote background shell operation {} settlement failed: {err}",
+                            bg_receipt.operation_id
+                        );
+                    } else if deliver_notice {
+                        let shutdown = CancellationToken::new();
+                        if let Err(err) = crate::runtime::completion_notice::deliver(
+                            &bg_kernel,
+                            &crate::runtime::completion_notice::Source::Shell(
+                                bg_receipt.operation_id.clone(),
+                            ),
+                            &shutdown,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                "remote shell completion notification failed: {err}"
+                            );
+                        }
+                    }
+                });
+
+                let mut running_env = ShellEnvelope::new(ShellStatus::Running);
+                running_env.operation_id = Some(receipt.operation_id);
+                running_env.block_id = Some(receipt.output_block_id.to_key());
+                return Ok(envelope_result(running_env));
+            }
+
             let req = kaijutsu_types::kaishd::RunKaishRequest {
                 op_id: uuid::Uuid::now_v7().to_string(),
                 workspace: binding.workspace.clone(),
@@ -591,7 +750,7 @@ impl McpServerLike for ShellServer {
             .execution_binding(context)
             .map_err(|e| McpError::Protocol(e.to_string()))?;
         if let Some(binding) = execution_binding {
-            return run_bound_shell(self, &dispatcher, binding, parsed, ctx, cancel).await;
+            return run_bound_shell(self, &dispatcher, binding, &params, parsed, ctx, cancel).await;
         }
 
         // Refuse a yield that could not end this turn before the gate, so it
@@ -2594,6 +2753,7 @@ mod tests {
             profile: kaijutsu_types::kaishd::Profile::ReadOnly,
             max_concurrent_ops: 4,
             confinement_backend: "none".into(),
+            label: None,
         }).await.unwrap();
         d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let bound = list().await;
@@ -2623,6 +2783,7 @@ mod tests {
             profile: kaijutsu_types::kaishd::Profile::ReadOnly,
             max_concurrent_ops: 4,
             confinement_backend: "none".into(),
+            label: None,
         }).await.unwrap();
         d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let mut binding = ContextToolBinding::new();
@@ -2709,6 +2870,7 @@ mod tests {
             profile: kaijutsu_types::kaishd::Profile::ReadOnly,
             max_concurrent_ops: 4,
             confinement_backend: "none".into(),
+            label: None,
         }).await.unwrap();
         d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let mut binding = ContextToolBinding::new();
@@ -2716,13 +2878,12 @@ mod tests {
         // No Capability::Exec needed for kaibo-style Profile::ReadOnly!
         broker.set_binding(context, binding).await.unwrap();
         let run = |params| broker.call_tool(params, &cc, CancellationToken::new());
-        // Mixed programs, unsafe kj redirects, and Wave 2 background calls are rejected before dispatch.
+        // Mixed programs and unsafe kj redirects are rejected before dispatch.
         for params in [
             call_write("pwd; kj context list"),
             call_write("kj context info . | cat"),
             call_write("kj context info $(cat .kaishd-sentinel)"),
             call_write("kj context info . > /tmp/pwn"),
-            call_write_async("pwd"),
         ] {
             assert!(run(params).await.unwrap().is_error);
         }

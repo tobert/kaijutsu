@@ -6,9 +6,10 @@ use std::sync::Arc;
 use capnp::capability::Promise;
 use capnp::message::ReaderOptions;
 use kaijutsu_types::kaishd::{
-    EnvVar, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, Profile, READER_NESTING_LIMIT,
-    READER_TRAVERSAL_LIMIT_WORDS, Reject, RejectReason, RunKaishReply, RunKaishRequest, RunOutcome,
-    Termination,
+    EnvVar, FileEditMode, FileEditReply, FileEditRequest, FileReadReply, FileReadRequest,
+    FileWriteReply, FileWriteRequest, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState,
+    Profile, READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, Reject, RejectReason,
+    RunKaishReply, RunKaishRequest, RunOutcome, Termination,
 };
 
 use crate::kaishd_capnp::{self, kaishd_provider};
@@ -45,8 +46,6 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Err(e) => return Promise::err(e),
         };
         let ops = Arc::clone(&self.ops);
-        // Start op immediately on the detached worker table BEFORE returning the Promise,
-        // so dropping this Promise on a socket bounce never aborts the running op.
         match ops.start(req) {
             StartOutcome::Immediate(reply) => {
                 write_run_reply(results.get().init_res(), &reply);
@@ -132,6 +131,60 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(())
         })
     }
+
+    fn file_read(
+        self: Rc<Self>,
+        params: kaishd_provider::FileReadParams,
+        mut results: kaishd_provider::FileReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = match params
+            .get()
+            .and_then(|p| p.get_req())
+            .and_then(read_file_read_req)
+        {
+            Ok(r) => r,
+            Err(e) => return Promise::err(e),
+        };
+        let reply = self.ops.file_read(&req);
+        write_file_read_reply(results.get().init_res(), &reply);
+        Promise::ok(())
+    }
+
+    fn file_edit(
+        self: Rc<Self>,
+        params: kaishd_provider::FileEditParams,
+        mut results: kaishd_provider::FileEditResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = match params
+            .get()
+            .and_then(|p| p.get_req())
+            .and_then(read_file_edit_req)
+        {
+            Ok(r) => r,
+            Err(e) => return Promise::err(e),
+        };
+        let reply = self.ops.file_edit(&req);
+        write_file_edit_reply(results.get().init_res(), &reply);
+        Promise::ok(())
+    }
+
+    fn file_write(
+        self: Rc<Self>,
+        params: kaishd_provider::FileWriteParams,
+        mut results: kaishd_provider::FileWriteResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = match params
+            .get()
+            .and_then(|p| p.get_req())
+            .and_then(read_file_write_req)
+        {
+            Ok(r) => r,
+            Err(e) => return Promise::err(e),
+        };
+        let reply = self.ops.file_write(&req);
+        write_file_write_reply(results.get().init_res(), &reply);
+        Promise::ok(())
+    }
 }
 
 pub(crate) fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, hello: &Hello) {
@@ -148,6 +201,7 @@ pub(crate) fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, hello: 
     });
     builder.set_max_concurrent_ops(hello.max_concurrent_ops);
     builder.set_confinement_backend(&hello.confinement_backend);
+    builder.set_label(hello.label.as_deref().unwrap_or(""));
 }
 
 fn read_run_req(
@@ -180,6 +234,56 @@ fn read_run_req(
     })
 }
 
+fn read_file_read_req(
+    reader: kaishd_capnp::file_read_request::Reader<'_>,
+) -> capnp::Result<FileReadRequest> {
+    Ok(FileReadRequest {
+        workspace: reader.get_workspace()?.to_str()?.to_string(),
+        generation: reader.get_generation()?.to_str()?.to_string(),
+        cwd: reader.get_cwd()?.to_str()?.to_string(),
+        path: reader.get_path()?.to_str()?.to_string(),
+        offset: reader.get_offset(),
+        limit: reader.get_limit(),
+    })
+}
+
+fn read_file_edit_req(
+    reader: kaishd_capnp::file_edit_request::Reader<'_>,
+) -> capnp::Result<FileEditRequest> {
+    let mode = match reader.get_mode().which()? {
+        kaishd_capnp::file_edit_request::mode::OldString(o) => {
+            let o = o?;
+            FileEditMode::OldString {
+                old_string: o.get_old_string()?.to_str()?.to_string(),
+                replace_all: o.get_replace_all(),
+            }
+        }
+        kaishd_capnp::file_edit_request::mode::Anchor(a) => FileEditMode::Anchor {
+            anchor: a?.get_anchor()?.to_str()?.to_string(),
+        },
+    };
+    Ok(FileEditRequest {
+        workspace: reader.get_workspace()?.to_str()?.to_string(),
+        generation: reader.get_generation()?.to_str()?.to_string(),
+        cwd: reader.get_cwd()?.to_str()?.to_string(),
+        path: reader.get_path()?.to_str()?.to_string(),
+        mode,
+        new_string: reader.get_new_string()?.to_str()?.to_string(),
+    })
+}
+
+fn read_file_write_req(
+    reader: kaishd_capnp::file_write_request::Reader<'_>,
+) -> capnp::Result<FileWriteRequest> {
+    Ok(FileWriteRequest {
+        workspace: reader.get_workspace()?.to_str()?.to_string(),
+        generation: reader.get_generation()?.to_str()?.to_string(),
+        cwd: reader.get_cwd()?.to_str()?.to_string(),
+        path: reader.get_path()?.to_str()?.to_string(),
+        content: reader.get_content()?.to_vec(),
+    })
+}
+
 fn write_reject(mut builder: kaishd_capnp::reject::Builder<'_>, rej: &Reject) {
     builder.set_reason(match rej.reason {
         RejectReason::Busy => kaishd_capnp::RejectReason::Busy,
@@ -187,6 +291,7 @@ fn write_reject(mut builder: kaishd_capnp::reject::Builder<'_>, rej: &Reject) {
         RejectReason::WorkspaceMismatch => kaishd_capnp::RejectReason::WorkspaceMismatch,
         RejectReason::InvalidCwd => kaishd_capnp::RejectReason::InvalidCwd,
         RejectReason::InvalidProgram => kaishd_capnp::RejectReason::InvalidProgram,
+        RejectReason::StaleAnchor => kaishd_capnp::RejectReason::StaleAnchor,
     });
     builder.set_message(&rej.message);
 }
@@ -208,10 +313,7 @@ fn write_outcome(mut builder: kaishd_capnp::run_outcome::Builder<'_>, o: &RunOut
     builder.set_source_head(o.source_head.as_deref().unwrap_or(""));
 }
 
-fn write_run_reply(
-    builder: kaishd_capnp::run_kaish_reply::Builder<'_>,
-    reply: &RunKaishReply,
-) {
+fn write_run_reply(builder: kaishd_capnp::run_kaish_reply::Builder<'_>, reply: &RunKaishReply) {
     match reply {
         RunKaishReply::Completed(o) => write_outcome(builder.init_completed(), o),
         RunKaishReply::Rejected(r) => write_reject(builder.init_rejected(), r),
@@ -226,5 +328,52 @@ fn write_op_status(mut builder: kaishd_capnp::op_status::Builder<'_>, st: &OpSta
         OpStatusState::Completed(o) => write_outcome(state.init_completed(), o),
         OpStatusState::Rejected(r) => write_reject(state.init_rejected(), r),
         OpStatusState::Unknown => state.set_unknown(()),
+    }
+}
+
+fn write_file_read_reply(
+    builder: kaishd_capnp::file_read_reply::Builder<'_>,
+    reply: &FileReadReply,
+) {
+    match reply {
+        FileReadReply::Ok(o) => {
+            let mut b = builder.init_ok();
+            b.set_content(&o.content);
+            b.set_total_lines(o.total_lines);
+            b.set_shown_from(o.shown_from);
+            b.set_shown_to(o.shown_to);
+            b.set_truncated(o.truncated);
+            b.set_path(&o.path);
+        }
+        FileReadReply::Rejected(r) => write_reject(builder.init_rejected(), r),
+    }
+}
+
+fn write_file_edit_reply(
+    builder: kaishd_capnp::file_edit_reply::Builder<'_>,
+    reply: &FileEditReply,
+) {
+    match reply {
+        FileEditReply::Ok(o) => {
+            let mut b = builder.init_ok();
+            b.set_message(&o.message);
+            b.set_path(&o.path);
+            b.set_lines_changed(o.lines_changed);
+        }
+        FileEditReply::Rejected(r) => write_reject(builder.init_rejected(), r),
+    }
+}
+
+fn write_file_write_reply(
+    builder: kaishd_capnp::file_write_reply::Builder<'_>,
+    reply: &FileWriteReply,
+) {
+    match reply {
+        FileWriteReply::Ok(o) => {
+            let mut b = builder.init_ok();
+            b.set_bytes_written(o.bytes_written);
+            b.set_path(&o.path);
+        }
+        FileWriteReply::Rejected(r) => write_reject(builder.init_rejected(), r),
     }
 }

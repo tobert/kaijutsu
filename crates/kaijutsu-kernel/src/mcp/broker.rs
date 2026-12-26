@@ -1630,12 +1630,21 @@ impl Broker {
         for server in servers {
             let instance = server.instance_id().as_str();
             if bound
-                && !matches!(instance, "builtin.shell" | "builtin.shell_readonly")
+                && !matches!(
+                    instance,
+                    "builtin.shell" | "builtin.shell_readonly" | "builtin.file"
+                )
                 && !Self::bound_control(instance)
             {
                 continue;
             }
             let mut tools = server.list_tools(ctx).await?;
+            if bound && instance == "builtin.file" {
+                let is_exec = bound_profile == Some(kaijutsu_types::kaishd::Profile::Exec);
+                tools.retain(|t| {
+                    t.name == "read" || (is_exec && matches!(t.name.as_str(), "edit" | "write"))
+                });
+            }
             if bound && matches!(instance, "builtin.shell" | "builtin.shell_readonly") {
                 let is_ro_provider = bound_profile != Some(kaijutsu_types::kaishd::Profile::Exec)
                     || instance == "builtin.shell_readonly";
@@ -1845,6 +1854,37 @@ impl Broker {
         if let Some(binding) = self.execution_binding(context).await? {
             match (params.instance.as_str(), params.tool.as_str()) {
                 (instance, _) if Self::bound_control(instance) => {}
+                ("builtin.file", "read") => {
+                    let effective = self.binding_checked(&context).await?;
+                    if !effective.allows_tool(&params.instance, &params.tool) {
+                        return Err(McpError::CapabilityDenied {
+                            instance: params.instance,
+                            tool: params.tool,
+                        });
+                    }
+                }
+                ("builtin.file", "edit" | "write") => {
+                    let effective = self.binding_checked(&context).await?;
+                    if !effective.allows_tool(&params.instance, &params.tool) {
+                        return Err(McpError::CapabilityDenied {
+                            instance: params.instance,
+                            tool: params.tool,
+                        });
+                    }
+                    let is_exec = match self.kj_dispatcher().await {
+                        Some(d) => d
+                            .kernel()
+                            .execution()
+                            .info_for_binding(&binding)
+                            .is_some_and(|i| i.profile == kaijutsu_types::kaishd::Profile::Exec),
+                        None => false,
+                    };
+                    if !is_exec {
+                        return Err(McpError::Protocol(
+                            "remote file edits require an online `exec` execution provider".into(),
+                        ));
+                    }
+                }
                 ("builtin.shell", "shell") | ("builtin.shell_readonly", "shell_readonly") => {
                     let effective = self.binding_checked(&context).await?;
                     if !effective.allows_tool(&params.instance, &params.tool) {

@@ -16,7 +16,9 @@ use futures::AsyncReadExt;
 use kaijutsu_kernel::execution::{ProviderCommand, ProviderInfo};
 use kaijutsu_types::PrincipalId;
 use kaijutsu_types::kaishd::{
-    Hello, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, OpStatus, OpStatusState, Profile,
+    FileEditMode, FileEditOutcome, FileEditReply, FileEditRequest, FileReadOutcome, FileReadReply,
+    FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, Hello,
+    KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, OpStatus, OpStatusState, Profile,
     READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, Reject, RejectReason, RunKaishReply,
     RunKaishRequest, RunOutcome, Termination,
 };
@@ -380,6 +382,78 @@ async fn run_provider_pump(
                             let _ = reply.send(res);
                         });
                     }
+                    ProviderCommand::FileRead { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            drop(reply);
+                            break;
+                        }
+                        let provider_clone = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut call = provider_clone.file_read_request();
+                            write_file_read_request(call.get().init_req(), &request);
+                            let res = match call.send().promise.await {
+                                Ok(resp) => resp
+                                    .get()
+                                    .and_then(|r| r.get_res())
+                                    .and_then(read_file_read_reply)
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = reply.send(res);
+                        });
+                    }
+                    ProviderCommand::FileEdit { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            drop(reply);
+                            break;
+                        }
+                        let provider_clone = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut call = provider_clone.file_edit_request();
+                            write_file_edit_request(call.get().init_req(), &request);
+                            let res = match call.send().promise.await {
+                                Ok(resp) => resp
+                                    .get()
+                                    .and_then(|r| r.get_res())
+                                    .and_then(read_file_edit_reply)
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = reply.send(res);
+                        });
+                    }
+                    ProviderCommand::FileWrite { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            drop(reply);
+                            break;
+                        }
+                        let provider_clone = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut call = provider_clone.file_write_request();
+                            write_file_write_request(call.get().init_req(), &request);
+                            let res = match call.send().promise.await {
+                                Ok(resp) => resp
+                                    .get()
+                                    .and_then(|r| r.get_res())
+                                    .and_then(read_file_write_reply)
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = reply.send(res);
+                        });
+                    }
                 }
             }
         }
@@ -420,6 +494,7 @@ fn read_hello(reader: kaishd_capnp::hello::Reader<'_>) -> capnp::Result<Hello> {
             return Err(capnp::Error::failed(format!("unsupported profile enum {v}")));
         }
     };
+    let label_str = reader.get_label()?.to_str()?;
     Ok(Hello {
         protocol_version: reader.get_protocol_version(),
         provider: reader.get_provider()?.to_str()?.to_string(),
@@ -431,6 +506,7 @@ fn read_hello(reader: kaishd_capnp::hello::Reader<'_>) -> capnp::Result<Hello> {
         profile,
         max_concurrent_ops: reader.get_max_concurrent_ops(),
         confinement_backend: reader.get_confinement_backend()?.to_str()?.to_string(),
+        label: (!label_str.is_empty()).then(|| label_str.to_string()),
     })
 }
 
@@ -466,6 +542,7 @@ fn read_reject(reader: kaishd_capnp::reject::Reader<'_>) -> capnp::Result<Reject
         Ok(kaishd_capnp::RejectReason::WorkspaceMismatch) => RejectReason::WorkspaceMismatch,
         Ok(kaishd_capnp::RejectReason::InvalidCwd) => RejectReason::InvalidCwd,
         Ok(kaishd_capnp::RejectReason::InvalidProgram) => RejectReason::InvalidProgram,
+        Ok(kaishd_capnp::RejectReason::StaleAnchor) => RejectReason::StaleAnchor,
         // Forward-compat fallback for newer enum variants.
         Err(capnp::NotInSchema(_)) => RejectReason::PolicyDenied,
     };
@@ -525,4 +602,108 @@ fn read_op_status(reader: kaishd_capnp::op_status::Reader<'_>) -> capnp::Result<
         kaishd_capnp::op_status::state::Unknown(()) => OpStatusState::Unknown,
     };
     Ok(OpStatus { op_id, state })
+}
+
+fn write_file_read_request(
+    mut builder: kaishd_capnp::file_read_request::Builder<'_>,
+    req: &FileReadRequest,
+) {
+    builder.set_workspace(&req.workspace);
+    builder.set_generation(&req.generation);
+    builder.set_cwd(&req.cwd);
+    builder.set_path(&req.path);
+    builder.set_offset(req.offset);
+    builder.set_limit(req.limit);
+}
+
+fn read_file_read_reply(
+    reader: kaishd_capnp::file_read_reply::Reader<'_>,
+) -> capnp::Result<FileReadReply> {
+    match reader.which()? {
+        kaishd_capnp::file_read_reply::Ok(res) => {
+            let r = res?;
+            Ok(FileReadReply::Ok(FileReadOutcome {
+                content: r.get_content()?.to_str()?.to_string(),
+                total_lines: r.get_total_lines(),
+                shown_from: r.get_shown_from(),
+                shown_to: r.get_shown_to(),
+                truncated: r.get_truncated(),
+                path: r.get_path()?.to_str()?.to_string(),
+            }))
+        }
+        kaishd_capnp::file_read_reply::Rejected(res) => {
+            Ok(FileReadReply::Rejected(read_reject(res?)?))
+        }
+    }
+}
+
+fn write_file_edit_request(
+    mut builder: kaishd_capnp::file_edit_request::Builder<'_>,
+    req: &FileEditRequest,
+) {
+    builder.set_workspace(&req.workspace);
+    builder.set_generation(&req.generation);
+    builder.set_cwd(&req.cwd);
+    builder.set_path(&req.path);
+    match &req.mode {
+        FileEditMode::OldString {
+            old_string,
+            replace_all,
+        } => {
+            let mut m = builder.reborrow().get_mode().init_old_string();
+            m.set_old_string(old_string);
+            m.set_replace_all(*replace_all);
+        }
+        FileEditMode::Anchor { anchor } => {
+            let mut m = builder.reborrow().get_mode().init_anchor();
+            m.set_anchor(anchor);
+        }
+    }
+    builder.set_new_string(&req.new_string);
+}
+
+fn read_file_edit_reply(
+    reader: kaishd_capnp::file_edit_reply::Reader<'_>,
+) -> capnp::Result<FileEditReply> {
+    match reader.which()? {
+        kaishd_capnp::file_edit_reply::Ok(res) => {
+            let r = res?;
+            Ok(FileEditReply::Ok(FileEditOutcome {
+                message: r.get_message()?.to_str()?.to_string(),
+                path: r.get_path()?.to_str()?.to_string(),
+                lines_changed: r.get_lines_changed(),
+            }))
+        }
+        kaishd_capnp::file_edit_reply::Rejected(res) => {
+            Ok(FileEditReply::Rejected(read_reject(res?)?))
+        }
+    }
+}
+
+fn write_file_write_request(
+    mut builder: kaishd_capnp::file_write_request::Builder<'_>,
+    req: &FileWriteRequest,
+) {
+    builder.set_workspace(&req.workspace);
+    builder.set_generation(&req.generation);
+    builder.set_cwd(&req.cwd);
+    builder.set_path(&req.path);
+    builder.set_content(&req.content);
+}
+
+fn read_file_write_reply(
+    reader: kaishd_capnp::file_write_reply::Reader<'_>,
+) -> capnp::Result<FileWriteReply> {
+    match reader.which()? {
+        kaishd_capnp::file_write_reply::Ok(res) => {
+            let r = res?;
+            Ok(FileWriteReply::Ok(FileWriteOutcome {
+                bytes_written: r.get_bytes_written(),
+                path: r.get_path()?.to_str()?.to_string(),
+            }))
+        }
+        kaishd_capnp::file_write_reply::Rejected(res) => {
+            Ok(FileWriteReply::Rejected(read_reject(res?)?))
+        }
+    }
 }

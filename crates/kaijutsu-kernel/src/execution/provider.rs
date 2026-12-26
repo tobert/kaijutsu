@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use kaijutsu_types::kaishd::{
-    Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, PROTOCOL_VERSION, Profile,
-    RunKaishReply, RunKaishRequest, valid_label,
+    FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
+    FileWriteRequest, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, PROTOCOL_VERSION,
+    Profile, RunKaishReply, RunKaishRequest, valid_label, valid_provider_label,
 };
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -38,6 +39,7 @@ pub struct ProviderInfo {
     pub profile: Profile,
     pub max_concurrent_ops: u32,
     pub confinement_backend: String,
+    pub label: Option<String>,
     pub attach_id: u64,
 }
 
@@ -63,6 +65,18 @@ pub enum ProviderCommand {
     AwaitOp {
         op_id: String,
         reply: oneshot::Sender<Result<OpStatus, String>>,
+    },
+    FileRead {
+        request: FileReadRequest,
+        reply: oneshot::Sender<Result<FileReadReply, String>>,
+    },
+    FileEdit {
+        request: FileEditRequest,
+        reply: oneshot::Sender<Result<FileEditReply, String>>,
+    },
+    FileWrite {
+        request: FileWriteRequest,
+        reply: oneshot::Sender<Result<FileWriteReply, String>>,
     },
 }
 
@@ -384,11 +398,34 @@ impl Registry {
         true
     }
 
-    /// Resolve a connected provider by provider fingerprint and workspace label.
-    pub fn resolve(&self, provider: &str, workspace: &str) -> Result<Binding, String> {
-        self.info_for(provider, workspace)
-            .map(|info| info.binding)
-            .ok_or_else(|| "execution environment unavailable".into())
+    /// Resolve a connected provider by exact fingerprint OR unique friendly operator
+    /// label (e.g. `build/linux`) plus workspace label. Always returns a durable
+    /// `Binding` storing the stable provider fingerprint.
+    pub fn resolve(&self, provider_or_label: &str, workspace: &str) -> Result<Binding, String> {
+        let inner = self.inner.lock();
+        if let Some(e) = inner
+            .sessions
+            .get(provider_or_label)
+            .filter(|e| e.info.binding.workspace == workspace && !e.tx.is_closed())
+        {
+            return Ok(e.info.binding.clone());
+        }
+        let matches: Vec<&SessionEntry> = inner
+            .sessions
+            .values()
+            .filter(|e| {
+                !e.tx.is_closed()
+                    && e.info.binding.workspace == workspace
+                    && e.info.label.as_deref() == Some(provider_or_label)
+            })
+            .collect();
+        match matches.as_slice() {
+            [only] => Ok(only.info.binding.clone()),
+            [] => Err("execution environment unavailable".into()),
+            _ => Err(format!(
+                "provider label '{provider_or_label}' is ambiguous across multiple connected providers; pass the SSH key fingerprint"
+            )),
+        }
     }
 
     /// Full live metadata for a connected provider matching `(provider, workspace)`.
@@ -659,6 +696,69 @@ impl Registry {
             .map_err(|_| "execution provider disconnected".to_string())?
     }
 
+    /// Typed host-local file read on the bound provider (never falls back locally).
+    pub async fn file_read(
+        &self,
+        binding: &Binding,
+        request: FileReadRequest,
+    ) -> Result<FileReadReply, String> {
+        let (_, tx) = self
+            .lookup_sender(binding)
+            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ProviderCommand::FileRead {
+            request,
+            reply: reply_tx,
+        })
+        .map_err(|_| "execution provider unavailable or busy".to_string())?;
+        tokio::time::timeout(Duration::from_secs(15), reply_rx)
+            .await
+            .map_err(|_| "remote file read timed out".to_string())?
+            .map_err(|_| "execution provider disconnected".to_string())?
+    }
+
+    /// Typed host-local anchored/substring file edit on the bound provider.
+    pub async fn file_edit(
+        &self,
+        binding: &Binding,
+        request: FileEditRequest,
+    ) -> Result<FileEditReply, String> {
+        let (_, tx) = self
+            .lookup_sender(binding)
+            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ProviderCommand::FileEdit {
+            request,
+            reply: reply_tx,
+        })
+        .map_err(|_| "execution provider unavailable or busy".to_string())?;
+        tokio::time::timeout(Duration::from_secs(15), reply_rx)
+            .await
+            .map_err(|_| "remote file edit timed out".to_string())?
+            .map_err(|_| "execution provider disconnected".to_string())?
+    }
+
+    /// Typed host-local file write on the bound provider.
+    pub async fn file_write(
+        &self,
+        binding: &Binding,
+        request: FileWriteRequest,
+    ) -> Result<FileWriteReply, String> {
+        let (_, tx) = self
+            .lookup_sender(binding)
+            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ProviderCommand::FileWrite {
+            request,
+            reply: reply_tx,
+        })
+        .map_err(|_| "execution provider unavailable or busy".to_string())?;
+        tokio::time::timeout(Duration::from_secs(15), reply_rx)
+            .await
+            .map_err(|_| "remote file write timed out".to_string())?
+            .map_err(|_| "execution provider disconnected".to_string())?
+    }
+
     /// Non-blocking fire-and-forget cancel used by `CancelOnDrop`.
     fn try_cancel_fire_and_forget(&self, binding: &Binding, op_id: String) {
         if let Some((_, tx)) = self.lookup_sender(binding) {
@@ -715,6 +815,11 @@ fn validate_hello(fingerprint: &str, hello: &Hello) -> Result<(), String> {
     if hello.max_concurrent_ops == 0 {
         return Err("max_concurrent_ops must be >= 1".into());
     }
+    if let Some(label) = &hello.label
+        && !valid_provider_label(label)
+    {
+        return Err(format!("invalid provider label '{label}'"));
+    }
     Ok(())
 }
 
@@ -733,6 +838,7 @@ fn insert_session(
         profile: hello.profile,
         max_concurrent_ops: hello.max_concurrent_ops,
         confinement_backend: hello.confinement_backend.clone(),
+        label: hello.label.clone(),
         attach_id,
     };
     let (tx, rx) = mpsc::channel(64);
@@ -784,6 +890,7 @@ mod tests {
             profile: Profile::ReadOnly,
             max_concurrent_ops: 4,
             confinement_backend: "none".into(),
+            label: None,
         }
     }
 

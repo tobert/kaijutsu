@@ -40,6 +40,31 @@ pub fn valid_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Valid optional operator-friendly provider label (e.g. `build/linux`):
+/// 1..=128 ASCII chars of `[A-Za-z0-9_/-]`, no leading/trailing `/`, no `//`, no `SHA256:`.
+pub fn valid_provider_label(label: &str) -> bool {
+    (1..=128).contains(&label.len())
+        && !label.starts_with('/')
+        && !label.ends_with('/')
+        && !label.contains("//")
+        && !label.starts_with("SHA256:")
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+}
+
+/// Deterministic 4-hex FNV-1a line hash matching `kaijutsu-kernel::file_tools::hashline::line_hash`.
+pub fn fnv1a_line_hash(line: &str) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for b in line.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    format!("{:04x}", h & 0xffff)
+}
+
 /// Validate and normalize a workspace-relative cwd (`""` = workspace root).
 /// Rejects absolute paths, NUL bytes, backslashes, `.` and `..` segments.
 pub fn normalize_rel_cwd(raw: &str) -> Result<String, String> {
@@ -97,6 +122,7 @@ pub enum RejectReason {
     WorkspaceMismatch,
     InvalidCwd,
     InvalidProgram,
+    StaleAnchor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +143,8 @@ pub struct Hello {
     pub profile: Profile,
     pub max_concurrent_ops: u32,
     pub confinement_backend: String,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +202,84 @@ pub struct OpStatus {
     pub state: OpStatusState,
 }
 
+// ── Typed host-local file operation DTOs (Wave 3) ────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadRequest {
+    pub workspace: String,
+    pub generation: String,
+    pub cwd: String,
+    pub path: String,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadOutcome {
+    pub content: String,
+    pub total_lines: u32,
+    pub shown_from: u32,
+    pub shown_to: u32,
+    pub truncated: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileReadReply {
+    Ok(FileReadOutcome),
+    Rejected(Reject),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileEditMode {
+    OldString { old_string: String, replace_all: bool },
+    Anchor { anchor: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEditRequest {
+    pub workspace: String,
+    pub generation: String,
+    pub cwd: String,
+    pub path: String,
+    pub mode: FileEditMode,
+    pub new_string: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEditOutcome {
+    pub message: String,
+    pub path: String,
+    pub lines_changed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileEditReply {
+    Ok(FileEditOutcome),
+    Rejected(Reject),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteRequest {
+    pub workspace: String,
+    pub generation: String,
+    pub cwd: String,
+    pub path: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteOutcome {
+    pub bytes_written: u64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileWriteReply {
+    Ok(FileWriteOutcome),
+    Rejected(Reject),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +294,17 @@ mod tests {
         assert!(normalize_rel_cwd("../secret").is_err());
         assert!(normalize_rel_cwd("a/../b").is_err());
         assert!(normalize_rel_cwd("a\0b").is_err());
+    }
+
+    #[test]
+    fn provider_label_and_hashline_match_reference() {
+        assert!(valid_provider_label("build/linux"));
+        assert!(valid_provider_label("laptop-dev_1"));
+        assert!(!valid_provider_label("/leading"));
+        assert!(!valid_provider_label("trailing/"));
+        assert!(!valid_provider_label("a//b"));
+        assert!(!valid_provider_label("SHA256:abc"));
+        // Matches kaijutsu-kernel::file_tools::hashline::line_hash reference test!
+        assert_eq!(fnv1a_line_hash("alpha"), "202b");
     }
 }

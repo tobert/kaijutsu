@@ -21,6 +21,7 @@ enum RejectReason {
   workspaceMismatch @2;
   invalidCwd @3;
   invalidProgram @4;
+  staleAnchor @5;
 }
 
 struct EnvVar {
@@ -39,6 +40,7 @@ struct Hello {
   profile @7 :Profile;            # Provider execution profile
   maxConcurrentOps @8 :UInt32;    # Fixed concurrency ceiling (>= 1)
   confinementBackend @9 :Text;    # e.g. "cgroup_v2", "process_priority", "none"
+  label @10 :Text;                # Optional operator-friendly provider label (e.g. "build/linux")
 }
 
 struct RunKaishRequest {
@@ -55,7 +57,7 @@ struct RunKaishRequest {
   timeoutMs @8 :UInt64;           # Execution deadline in ms (0 = daemon default)
   outputLimitBytes @9 :UInt32;    # Max combined stdout/stderr bytes
   readOnly @10 :Bool;             # Caller-requested read-only mode
-  background @11 :Bool;           # Reserved for Wave 3 durable background ops
+  background @11 :Bool;           # True for durable background ops (must not mutate foreground cwd)
 }
 
 struct Reject {
@@ -93,6 +95,87 @@ struct OpStatus {
   }
 }
 
+# ── Typed host-local file operations (Wave 3) ────────────────────────────────
+
+struct FileReadRequest {
+  workspace @0 :Text;
+  generation @1 :Text;
+  cwd @2 :Text;                   # Workspace-relative base cwd
+  path @3 :Text;                  # Relative to cwd or workspace-absolute path
+  offset @4 :UInt32;              # 1-indexed start line (0 = 1)
+  limit @5 :UInt32;               # Max lines (0 = default 2000)
+}
+
+struct FileReadOutcome {
+  content @0 :Text;               # Annotated with `N:hash→ line` anchors
+  totalLines @1 :UInt32;
+  shownFrom @2 :UInt32;
+  shownTo @3 :UInt32;
+  truncated @4 :Bool;
+  path @5 :Text;                  # Normalized workspace-relative path
+}
+
+struct FileReadReply {
+  union {
+    ok @0 :FileReadOutcome;
+    rejected @1 :Reject;
+  }
+}
+
+struct OldStringEdit {
+  oldString @0 :Text;
+  replaceAll @1 :Bool;
+}
+
+struct AnchorEdit {
+  anchor @0 :Text;                # `N:hash` or `N:hash..M:hash`
+}
+
+struct FileEditRequest {
+  workspace @0 :Text;
+  generation @1 :Text;
+  cwd @2 :Text;
+  path @3 :Text;
+  mode :union {
+    oldString @4 :OldStringEdit;
+    anchor @5 :AnchorEdit;
+  }
+  newString @6 :Text;
+}
+
+struct FileEditOutcome {
+  message @0 :Text;
+  path @1 :Text;
+  linesChanged @2 :UInt32;
+}
+
+struct FileEditReply {
+  union {
+    ok @0 :FileEditOutcome;
+    rejected @1 :Reject;
+  }
+}
+
+struct FileWriteRequest {
+  workspace @0 :Text;
+  generation @1 :Text;
+  cwd @2 :Text;
+  path @3 :Text;
+  content @4 :Data;
+}
+
+struct FileWriteOutcome {
+  bytesWritten @0 :UInt64;
+  path @1 :Text;
+}
+
+struct FileWriteReply {
+  union {
+    ok @0 :FileWriteOutcome;
+    rejected @1 :Reject;
+  }
+}
+
 # Server bootstrap interface on `kaijutsu-kaishd`.
 # Latched to at most one `register` call per SSH channel.
 interface KaishdHost {
@@ -106,6 +189,9 @@ interface KaishdProvider {
   queryStatus @2 (opIds :List(Text)) -> (statuses :List(OpStatus));
   cancel @3 (opId :Text) -> (cancelled :Bool);
   awaitOp @4 (opId :Text) -> (status :OpStatus);
+  fileRead @5 (req :FileReadRequest) -> (res :FileReadReply);
+  fileEdit @6 (req :FileEditRequest) -> (res :FileEditReply);
+  fileWrite @7 (req :FileWriteRequest) -> (res :FileWriteReply);
 }
 
 # Server handle returned to the daemon on accepted registration.

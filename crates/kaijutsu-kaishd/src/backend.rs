@@ -5,7 +5,10 @@
 //! - Replaces writable `/v/blobs` and `/v/jobs` with `ReadOnlyEmptyFs`.
 //! - Pins `HOME` to the workspace root and overrides `cd` with `ConfinedCdBuiltin`
 //!   so `cd /`, `cd /v`, `cd /dev`, and `cd ..` out of root fail closed.
-//! - Registers `kaish-tools-git` (`GitConfig::read_only()`) unless `--deny-git`.
+//! - In `Profile::ReadOnly`, disables external commands (`with_allow_unwrapped_commands(false)`)
+//!   and embeds `kaish-tools-git` (`GitConfig::read_only()`, gated by `--deny-git`).
+//! - In `Profile::Exec`, attaches `ChildLaunchPolicy` from `kaijutsu-confinement`,
+//!   scrubs inherited host secrets from child env, and refuses in-place `exec`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,6 +24,7 @@ use kaish_kernel::{
     BackendError, BackendResult, Kernel as KaishKernel, KernelBackend, KernelConfig,
     OutputLimitConfig, PatchOp, ReadRange, ToolInfo, ToolResult, WriteMode,
 };
+use kaijutsu_confinement::ConfinementHandle;
 use kaijutsu_types::kaishd::{
     DEFAULT_OUTPUT_LIMIT_BYTES, MAX_OUTCOME_PAYLOAD_BYTES, Profile, Reject, RejectReason,
     RunKaishReply, RunKaishRequest, RunOutcome, Termination, normalize_rel_cwd,
@@ -30,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::workspace::Workspace;
 
 /// Read-only empty `Filesystem` mounted over `/v/blobs` and `/v/jobs` so a
-/// read-only kaishd session cannot mutate virtual scratch mounts.
+/// kaishd session cannot mutate virtual scratch mounts.
 struct ReadOnlyEmptyFs;
 
 #[async_trait]
@@ -70,28 +74,28 @@ impl Filesystem for ReadOnlyEmptyFs {
     async fn write(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("write {}: read-only workspace provider (no writes)", path.display()),
+            format!("write {}: virtual mount is read-only in kaishd", path.display()),
         ))
     }
 
     async fn mkdir(&self, path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("mkdir {}: read-only workspace provider (no writes)", path.display()),
+            format!("mkdir {}: virtual mount is read-only in kaishd", path.display()),
         ))
     }
 
     async fn remove(&self, path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("remove {}: read-only workspace provider (no writes)", path.display()),
+            format!("remove {}: virtual mount is read-only in kaishd", path.display()),
         ))
     }
 
     async fn rename(&self, from: &Path, _to: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("rename {}: read-only workspace provider (no writes)", from.display()),
+            format!("rename {}: virtual mount is read-only in kaishd", from.display()),
         ))
     }
 }
@@ -113,6 +117,7 @@ impl ConfinedWorkspaceBackend {
     fn map_io_err(path: &Path, err: io::Error) -> BackendError {
         match err.kind() {
             io::ErrorKind::NotFound => BackendError::NotFound(path.display().to_string()),
+            io::ErrorKind::AlreadyExists => BackendError::AlreadyExists(path.display().to_string()),
             io::ErrorKind::PermissionDenied => {
                 BackendError::PermissionDenied(format!("{}: {err}", path.display()))
             }
@@ -126,11 +131,14 @@ impl ConfinedWorkspaceBackend {
         }
     }
 
-    fn deny_write(&self, op: &str, path: &Path) -> BackendError {
-        BackendError::PermissionDenied(format!(
-            "{op} {}: read-only workspace provider (no writes)",
-            path.display()
-        ))
+    fn check_writable(&self, op: &str, path: &Path) -> BackendResult<()> {
+        if self.read_only {
+            return Err(BackendError::PermissionDenied(format!(
+                "{op} {}: read-only workspace provider (no writes)",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -158,16 +166,35 @@ impl KernelBackend for ConfinedWorkspaceBackend {
         })
     }
 
-    async fn write(&self, path: &Path, _content: &[u8], _mode: WriteMode) -> BackendResult<()> {
-        Err(self.deny_write("write", path))
+    async fn write(&self, path: &Path, content: &[u8], mode: WriteMode) -> BackendResult<()> {
+        self.check_writable("write", path)?;
+        let rel = self
+            .workspace
+            .resolve_to_rel(path)
+            .map_err(BackendError::PermissionDenied)?;
+        let create_new = matches!(mode, WriteMode::CreateNew);
+        self.workspace
+            .write_bytes_confined(&rel, content, create_new, false)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
-    async fn append(&self, path: &Path, _content: &[u8]) -> BackendResult<()> {
-        Err(self.deny_write("append", path))
+    async fn append(&self, path: &Path, content: &[u8]) -> BackendResult<()> {
+        self.check_writable("append", path)?;
+        let rel = self
+            .workspace
+            .resolve_to_rel(path)
+            .map_err(BackendError::PermissionDenied)?;
+        self.workspace
+            .write_bytes_confined(&rel, content, false, true)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
     async fn patch(&self, path: &Path, _ops: &[PatchOp]) -> BackendResult<()> {
-        Err(self.deny_write("patch", path))
+        self.check_writable("patch", path)?;
+        Err(BackendError::PermissionDenied(format!(
+            "patch {}: use typed `file_edit` for anchored edits",
+            path.display()
+        )))
     }
 
     async fn list(&self, path: &Path) -> BackendResult<Vec<DirEntry>> {
@@ -195,23 +222,49 @@ impl KernelBackend for ConfinedWorkspaceBackend {
     }
 
     async fn mkdir(&self, path: &Path) -> BackendResult<()> {
-        Err(self.deny_write("mkdir", path))
+        self.check_writable("mkdir", path)?;
+        let rel = self
+            .workspace
+            .resolve_to_rel(path)
+            .map_err(BackendError::PermissionDenied)?;
+        self.workspace
+            .mkdir_all_confined(&rel)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
     async fn set_mtime(&self, path: &Path, _mtime: SystemTime) -> BackendResult<()> {
-        Err(self.deny_write("set_mtime", path))
+        self.check_writable("set_mtime", path)?;
+        Ok(())
     }
 
-    async fn remove(&self, path: &Path, _recursive: bool) -> BackendResult<()> {
-        Err(self.deny_write("remove", path))
+    async fn remove(&self, path: &Path, recursive: bool) -> BackendResult<()> {
+        self.check_writable("remove", path)?;
+        let rel = self
+            .workspace
+            .resolve_to_rel(path)
+            .map_err(BackendError::PermissionDenied)?;
+        self.workspace
+            .remove_confined(&rel, recursive)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
     async fn exists(&self, path: &Path) -> bool {
         self.stat(path).await.is_ok()
     }
 
-    async fn rename(&self, from: &Path, _to: &Path) -> BackendResult<()> {
-        Err(self.deny_write("rename", from))
+    async fn rename(&self, from: &Path, to: &Path) -> BackendResult<()> {
+        self.check_writable("rename", from)?;
+        let from_rel = self
+            .workspace
+            .resolve_to_rel(from)
+            .map_err(BackendError::PermissionDenied)?;
+        let to_rel = self
+            .workspace
+            .resolve_to_rel(to)
+            .map_err(BackendError::PermissionDenied)?;
+        self.workspace
+            .rename_confined(&from_rel, &to_rel)
+            .map_err(|e| Self::map_io_err(from, e))
     }
 
     async fn read_link(&self, path: &Path) -> BackendResult<PathBuf> {
@@ -222,7 +275,10 @@ impl KernelBackend for ConfinedWorkspaceBackend {
     }
 
     async fn symlink(&self, _target: &Path, link: &Path) -> BackendResult<()> {
-        Err(self.deny_write("symlink", link))
+        Err(BackendError::PermissionDenied(format!(
+            "symlink {}: symlinks are refused by workspace confinement",
+            link.display()
+        )))
     }
 
     async fn call_tool(
@@ -263,7 +319,6 @@ impl KernelBackend for ConfinedWorkspaceBackend {
     }
 
     fn resolve_real_path(&self, path: &Path) -> Option<PathBuf> {
-        // Used by `kaish-tools-git` to find the ceilinged repository root.
         let rel = self.workspace.resolve_to_rel(path).ok()?;
         self.workspace.rel_to_abs(&rel).ok()
     }
@@ -354,30 +409,43 @@ impl Tool for DeniedBuiltin {
     }
 }
 
+/// Scrubbed minimal environment for `Profile::Exec` child processes:
+/// never inherits `KAIJUTSU_*`, SSH agent sockets, or host secrets.
+fn scrubbed_initial_vars(workspace_root: &Path, is_exec: bool) -> std::collections::HashMap<String, Value> {
+    let mut vars = std::collections::HashMap::new();
+    vars.insert(
+        "HOME".into(),
+        Value::String(workspace_root.display().to_string()),
+    );
+    if is_exec {
+        // Provide minimal standard PATH (plus user cargo bin if present) without host secrets.
+        let mut path = "/usr/local/bin:/usr/bin:/bin".to_string();
+        if let Some(home) = std::env::var_os("HOME") {
+            let cargo_bin = PathBuf::from(home).join(".cargo/bin");
+            if cargo_bin.is_dir() {
+                path = format!("{}:{path}", cargo_bin.display());
+            }
+        }
+        vars.insert("PATH".into(), Value::String(path));
+    }
+    vars
+}
+
 /// Execute one `RunKaishRequest` against the confined workspace.
 ///
 /// Designed to run inside a dedicated 16 MiB worker thread with its own
-/// `current_thread` Tokio runtime so heavy inspection never starves RPC keepalives.
+/// `current_thread` Tokio runtime so heavy inspection or builds never starve RPC keepalives.
 pub(crate) async fn execute_kaish(
     workspace: Arc<Workspace>,
+    confinement: ConfinementHandle,
     profile: Profile,
     req: RunKaishRequest,
     cancel: CancellationToken,
 ) -> RunKaishReply {
     let start = Instant::now();
+    let is_exec = profile == Profile::Exec && !req.read_only;
 
-    // 1. Validate request bounds and policy before launching kaish.
-    if req.background {
-        return RunKaishReply::Rejected(Reject {
-            reason: RejectReason::PolicyDenied,
-            message: "background execution is not supported in Wave 2".into(),
-        });
-    }
-    if profile == Profile::ReadOnly && !req.read_only {
-        // A ReadOnly provider still runs read-only inspection when a context's `shell`
-        // tool targets it; mutations fail closed at ConfinedWorkspaceBackend.
-    }
-
+    // 1. Validate request cwd before launching kaish.
     let initial_rel = match normalize_rel_cwd(&req.cwd) {
         Ok(r) => r,
         Err(msg) => {
@@ -425,7 +493,7 @@ pub(crate) async fn execute_kaish(
         });
     }
 
-    // 2. Build confined kaish-kernel (no external commands for ReadOnly profile).
+    // 2. Build confined kaish-kernel.
     let output_cap = if req.output_limit_bytes == 0 {
         DEFAULT_OUTPUT_LIMIT_BYTES
     } else {
@@ -436,19 +504,44 @@ pub(crate) async fn execute_kaish(
     limit_cfg.set_limit(Some(output_cap));
 
     let mut config = KernelConfig::named("kaishd")
+        .with_kill_children_on_parent_death(true)
         .with_allow_in_place_exec(false)
+        .with_allow_unwrapped_commands(is_exec)
         .with_cwd(initial_abs.clone())
         .with_output_limit(limit_cfg);
+    config.initial_vars = scrubbed_initial_vars(workspace.root_path(), is_exec);
+
     let timeout_dur = if req.timeout_ms == 0 {
-        Duration::from_secs(60)
+        Duration::from_secs(if req.background { 1800 } else { 60 })
     } else {
         Duration::from_millis(req.timeout_ms.min(3_600_000))
     };
     config = config.with_request_timeout(timeout_dur);
 
+    if is_exec {
+        match confinement.prepare_launch() {
+            Ok(spec) => {
+                let policy = kaish_kernel::ChildLaunchPolicy {
+                    #[cfg(target_os = "linux")]
+                    cgroup_procs_fd: spec.cgroup_procs_fd,
+                    #[cfg(unix)]
+                    nice: spec.nice,
+                    concurrency_limit: Some(spec.concurrency_limit),
+                };
+                config = config.with_child_launch_policy(policy);
+            }
+            Err(e) => {
+                return RunKaishReply::Rejected(Reject {
+                    reason: RejectReason::PolicyDenied,
+                    message: format!("confinement launch preparation failed: {e}"),
+                });
+            }
+        }
+    }
+
     let backend = Arc::new(ConfinedWorkspaceBackend::new(
         Arc::clone(&workspace),
-        true, // Wave 2 is strictly Profile::ReadOnly
+        !is_exec,
     ));
     let ws_for_cd = Arc::clone(&workspace);
     let deny_git = workspace.deny_git;
@@ -457,7 +550,6 @@ pub(crate) async fn execute_kaish(
         backend,
         config,
         |vfs| {
-            // Replace writable /v/blobs and /v/jobs with read-only empty filesystems.
             vfs.mount_arc("/v/blobs", Arc::new(ReadOnlyEmptyFs));
             vfs.mount_arc("/v/jobs", Arc::new(ReadOnlyEmptyFs));
         },
@@ -465,18 +557,21 @@ pub(crate) async fn execute_kaish(
             tools.register(ConfinedCdBuiltin {
                 workspace: ws_for_cd,
             });
-            for name in ["vi", "edit", "curl", "kill", "bg", "fg", "jobs"] {
-                tools.register(DeniedBuiltin {
-                    name,
-                    reason: "unavailable on a read-only workspace provider (no system commands or writes)",
-                });
+            if !is_exec {
+                for name in ["vi", "edit", "curl", "kill", "bg", "fg", "jobs"] {
+                    tools.register(DeniedBuiltin {
+                        name,
+                        reason: "unavailable on a read-only workspace provider (no system commands or writes)",
+                    });
+                }
             }
             if deny_git {
                 tools.register(DeniedBuiltin {
                     name: "git",
                     reason: "disabled by provider policy (--deny-git)",
                 });
-            } else {
+            } else if !is_exec {
+                // Read-only profile embeds kaish-tools-git; exec profile reaches host git via PATH.
                 tools.register(
                     kaish_tools_git::tool(kaish_tools_git::GitConfig::read_only())
                         .expect("GitConfig::read_only() is always valid"),
@@ -493,16 +588,9 @@ pub(crate) async fn execute_kaish(
         }
     };
 
-    // Pin HOME to workspace root so bare `cd` never targets `/`.
-    kernel
-        .set_var(
-            "HOME",
-            Value::String(workspace.root_path().display().to_string()),
-        )
-        .await;
     for ev in &req.env {
-        // Never allow env overrides of HOME to escape workspace root.
-        if ev.name == "HOME" {
+        // Never allow env overrides of HOME to escape workspace root, or PATH override in ReadOnly.
+        if ev.name == "HOME" || (!is_exec && ev.name == "PATH") {
             continue;
         }
         kernel
@@ -537,7 +625,10 @@ pub(crate) async fn execute_kaish(
         res = tokio::time::timeout(timeout_dur + Duration::from_millis(250), exec_fut) => res,
     };
 
-    let final_cwd = {
+    // Background jobs MUST NOT change the foreground cwd (`docs/kaishd.md`).
+    let final_cwd = if req.background {
+        initial_rel.clone()
+    } else {
         let abs = kernel.cwd().await;
         workspace
             .resolve_to_rel(&abs)
@@ -580,7 +671,6 @@ pub(crate) async fn execute_kaish(
             }
         }
         Ok(Ok(exec_res)) => {
-            // Preserve the real exit code on output spill (`original_code.unwrap_or(code)`).
             let exit_code = exec_res.original_code.unwrap_or(exec_res.code) as i32;
             let termination = if exit_code == 124 && exec_res.err.contains("timed out") {
                 Termination::TimedOut
@@ -591,7 +681,6 @@ pub(crate) async fn execute_kaish(
             let mut stderr = exec_res.err.into_bytes();
             let mut truncated = exec_res.did_spill;
 
-            // Enforce hard wire payload cap across stdout + stderr + data_json.
             let max_stream = output_cap.min(MAX_OUTCOME_PAYLOAD_BYTES / 2);
             if stdout.len() > max_stream {
                 stdout.truncate(max_stream);
@@ -601,8 +690,6 @@ pub(crate) async fn execute_kaish(
                 stderr.truncate(max_stream);
                 truncated = true;
             }
-            // Clear structured data when output was truncated/spilled so partial output
-            // does not carry an unbounded JSON payload alongside it.
             let data_json = if truncated {
                 None
             } else {

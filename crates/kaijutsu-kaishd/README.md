@@ -1,24 +1,39 @@
 # kaijutsu-kaishd
 
-Expose one read-only checkout on Linux with `openat2`. Enroll a dedicated provider key first. Verify the server host key fingerprint out of band. Keep the private key outside the checkout.
+Execution environment provider daemon for Kaijutsu. Exposes one confined checkout on Linux with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)` over the dedicated `kaijutsu-kaishd` SSH subsystem speaking standalone `kaishd.capnp`.
+
+Enroll a dedicated `Kaishd` provider key first. Verify the server host key fingerprint out of band. Keep the private key outside the checkout.
 
 ```sh
+# Kaibo-style read-only inspection (default: no system commands, no writes):
 kaijutsu-kaishd --host kernel.example --port 2222 \
   --server-fingerprint 'SHA256:REPLACE_WITH_SERVER_FINGERPRINT' \
   --key-file /work/keys/provider --root /work/project \
-  --workspace project --generation g1
+  --workspace project --generation g1 --label 'inspect/linux'
+
+# Writable + build profile (requires delegated cgroup v2 confinement unless
+# --allow-unconfined-exec is explicitly passed):
+kaijutsu-kaishd --host kernel.example --port 2222 \
+  --server-fingerprint 'SHA256:REPLACE_WITH_SERVER_FINGERPRINT' \
+  --key-file /work/keys/provider --root /work/project \
+  --workspace project --generation g1 --label 'build/linux' \
+  --profile exec --exec-memory-max 34359738368 --exec-pids-max 512
 ```
 
-The provider uses the key fingerprint as its identity and opens the `kaijutsu-kaishd` SSH subsystem. Workspace and generation labels each contain 1–128 ASCII letters, digits, underscores or hyphens. The provider exits with an error unless the server answers its hello with `ready-v1` and a newline within ten seconds. It serves one connection. Restart it after disconnect. Requests must match both the workspace and generation. Only these exact strings are accepted:
+## Protocol and lifecycle
 
-- `pwd` reports the canonical root selected at startup.
-- `cat .kaishd-sentinel` reads up to 8192 bytes of UTF-8. Larger files fail.
-- `git rev-parse HEAD` reads a detached ID or a simple branch ref in `.git` (loose or packed, with a 1 MiB packed file limit). It does not check object existence, follow linked worktrees, or interpret Git config. Pass `--deny-git` to refuse this request locally.
+- Connects strictly over the `kaijutsu-kaishd` SSH subsystem using standalone `kaishd.capnp` (never `kaijutsu-rpc` or `kaijutsu.capnp`).
+- Mints a random 16-byte `boot_id` at startup and increments `conn_seq` on each reconnect. Reconnects automatically on transport drops while exiting cleanly (status 0) when its key is revoked or registration is explicitly refused.
+- Runs bidirectional 5 s / 15 s `ping` keepalives and executes admitted operations on detached 16 MiB worker threads bounded by `--max-concurrent-ops` (returning `Rejected(Busy)` immediately when full), with a bounded in-memory recently-finished cache for bounce recovery (`queryStatus` / `awaitOp`).
+- Workspace and generation labels each match `[A-Za-z0-9_-]{1,128}`. Optional `--label` matches `[A-Za-z0-9_/-]{1,128}` (resolved at context creation time to the provider's stable SSH key fingerprint).
 
-No subprocess runs. Reads reject symlinks, mount crossings, multiply linked files and nonregular files. Use a trusted root and a dedicated account. A request taking over three seconds ends the session. JSON lines including the newline must fit in 65536 bytes. Partial frames and writes have a ten-second deadline.
+## Profiles and confinement
+
+- `--profile read-only` (default): kaibo-style read-only inspection (`ExternalExec::Deny`, `with_allow_in_place_exec(false)`). Runs in-process kaish builtins (`pwd`, `cat`, `grep`, `find`, `glob`, `jq`, `cd`, etc.) and embedded read-only `kaish-tools-git` (`git info`, `git status`, `git log`, `git show`, `git diff`; pass `--deny-git` to disable Git completely). All writes and system commands fail closed.
+- `--profile exec`: enables confined external commands with `kaijutsu-confinement` `ChildLaunchPolicy`, scrubbed child environment (no inherited host secrets), in-place `exec` refusal, and typed anchored file read/edit/write RPCs (`fileRead`, `fileEdit`, `fileWrite`). Requires delegated cgroup v2 confinement by default (`--allow-unconfined-exec` opts out explicitly on non-delegated hosts).
 
 ## Optional local telemetry
 
-Set `KAIJUTSU_OTEL_FILE_DIR` to a trusted, private directory outside the checkout to append OpenTelemetry JSON lines to `logs.jsonl`. Leave it unset or set `OTEL_SDK_DISABLED=true` to disable collection. The daemon never configures network export, even when OTLP endpoints are set. It collects no dependency logs or environment resource attributes.
+Set `KAIJUTSU_OTEL_FILE_DIR` to a trusted, private directory outside the checkout to append OpenTelemetry JSON lines to `logs.jsonl`. Leave it unset or set `OTEL_SDK_DISABLED=true` to disable collection. The daemon never configures network export, even when OTLP endpoints are set.
 
-`kaishd.registration` records the hello exchange as successful only after the exact acknowledgement. `kaishd.request` records `admission` (`admitted` or `refused`) and includes `request.id` only for a 32-digit hexadecimal ID. Both record `outcome` (`success` or `failed`) and `duration_us`. No commands, paths, keys, output or error text enter the records. Collection is best effort: a full queue or failed sink drops records without stopping service. Shutdown allows one second to drain the queue.
+`kaishd.registration` records the registration handshake. `kaishd.request` records `admission` (`admitted` or `refused`) and `request.id` (32-hex or UUIDv7). Both record `outcome` (`success` or `failed`) and `duration_us`. No commands, paths, keys, output or error text enter the records.

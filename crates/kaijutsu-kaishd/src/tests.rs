@@ -3,8 +3,11 @@ use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kaijutsu_confinement::ConfinementHandle;
 use kaijutsu_types::kaishd::{
-    OpStatusState, Profile, RejectReason, RunKaishReply, RunKaishRequest, Termination,
+    FileEditMode, FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
+    FileWriteRequest, OpStatusState, Profile, RejectReason, RunKaishReply, RunKaishRequest,
+    Termination,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -33,39 +36,28 @@ fn setup_repo() -> (tempfile::TempDir, Arc<Workspace>) {
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join(".kaishd-sentinel"), "provider-only\n").unwrap();
-    fs::write(root.join("src/hello.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    fs::write(
+        root.join("src/hello.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n",
+    )
+    .unwrap();
 
-    // Initialize a real minimal git repo using gix-compatible layout or gitdir for kaish-tools-git.
-    let status = std::process::Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = std::process::Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = std::process::Command::new("git")
-        .args(["config", "user.name", "Test"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = std::process::Command::new("git")
-        .args(["add", "."])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = std::process::Command::new("git")
-        .args(["commit", "-q", "-m", "init"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test"],
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "init"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 
     let ws = Arc::new(Workspace::open(root, false).unwrap());
     (dir, ws)
@@ -74,51 +66,74 @@ fn setup_repo() -> (tempfile::TempDir, Arc<Workspace>) {
 #[tokio::test]
 async fn confined_kaish_runs_readonly_pipelines_git_info_and_blocks_escapes_and_writes() {
     let (_dir, ws) = setup_repo();
+    let conf = ConfinementHandle::noop_for_tests();
 
-    // 1. Read-only pipelines: pwd, cat, grep, find, jq, stdin, cd subdir && pwd
-    let reply = execute_kaish(
+    let RunKaishReply::Completed(o) = execute_kaish(
         Arc::clone(&ws),
+        conf.clone(),
         Profile::ReadOnly,
         make_req("op1", "", "grep -n 'println' src/hello.rs"),
         CancellationToken::new(),
     )
-    .await;
-    let RunKaishReply::Completed(o) = reply else {
-        panic!("expected Completed, got {reply:?}");
+    .await
+    else {
+        panic!("expected Completed");
     };
     assert_eq!(o.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert!(String::from_utf8_lossy(&o.stdout).contains("println"));
     assert!(o.source_head.is_some());
 
-    // 2. Per-request cwd + cd inside workspace updates returned rel cwd
-    let reply = execute_kaish(
+    // External binaries must be refused in ReadOnly even by absolute path!
+    let RunKaishReply::Completed(o) = execute_kaish(
         Arc::clone(&ws),
+        conf.clone(),
+        Profile::ReadOnly,
+        make_req("ext-ro", "", "/usr/bin/id"),
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("expected Completed");
+    };
+    assert_ne!(o.exit_code, 0, "ReadOnly must refuse /usr/bin/id");
+
+    // Per-request cwd + cd inside workspace updates returned rel cwd
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws),
+        conf.clone(),
         Profile::ReadOnly,
         make_req("op2", "", "cd src && pwd"),
         CancellationToken::new(),
     )
-    .await;
-    let RunKaishReply::Completed(o) = reply else {
-        panic!("{reply:?}");
+    .await
+    else {
+        panic!("expected Completed");
     };
-    assert_eq!(o.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.exit_code, 0);
     assert_eq!(o.cwd, "src");
     assert!(String::from_utf8_lossy(&o.stdout).trim().ends_with("/src"));
 
-    // 3. Stdin piping works
+    // Stdin piping works
     let mut stdin_req = make_req("op3", "", "jq -r '.name'");
     stdin_req.stdin = Some(br#"{"name":"kaishd"}"#.to_vec());
-    let RunKaishReply::Completed(o) =
-        execute_kaish(Arc::clone(&ws), Profile::ReadOnly, stdin_req, CancellationToken::new()).await
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws),
+        conf.clone(),
+        Profile::ReadOnly,
+        stdin_req,
+        CancellationToken::new(),
+    )
+    .await
     else {
         panic!("expected Completed");
     };
     assert_eq!(o.exit_code, 0);
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "kaishd");
 
-    // 4. kaish-tools-git works under ExternalExec::Deny (`git info` and `git log`)
+    // kaish-tools-git works under ExternalExec::Deny (`git info`)
     let RunKaishReply::Completed(o) = execute_kaish(
         Arc::clone(&ws),
+        conf.clone(),
         Profile::ReadOnly,
         make_req("op4", "", "git info"),
         CancellationToken::new(),
@@ -130,28 +145,30 @@ async fn confined_kaish_runs_readonly_pipelines_git_info_and_blocks_escapes_and_
     assert_eq!(o.exit_code, 0, "git info failed: {}", String::from_utf8_lossy(&o.stderr));
     assert!(String::from_utf8_lossy(&o.stdout).contains("main"));
 
-    // 5. Path escapes fail closed: cd /, cd /v, cd /dev, cd .., cat /etc/passwd
+    // Path escapes fail closed
     for escape in ["cd /", "cd /v", "cd /dev", "cd ..", "cat /etc/passwd"] {
         let RunKaishReply::Completed(o) = execute_kaish(
             Arc::clone(&ws),
+            conf.clone(),
             Profile::ReadOnly,
             make_req("escape", "", escape),
             CancellationToken::new(),
         )
         .await
         else {
-            panic!("expected Completed with non-zero exit for {escape}");
+            panic!("expected Completed for {escape}");
         };
         assert_ne!(o.exit_code, 0, "escape `{escape}` must fail closed!");
         assert_eq!(o.cwd, "", "escape `{escape}` must not mutate cwd");
     }
 
-    // 6. Symlink outside root fails closed
+    // Symlink outside root fails closed
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("secret"), "nope").unwrap();
     symlink(outside.path().join("secret"), ws.root_path().join("link-out")).unwrap();
     let RunKaishReply::Completed(o) = execute_kaish(
         Arc::clone(&ws),
+        conf.clone(),
         Profile::ReadOnly,
         make_req("sym", "", "cat link-out"),
         CancellationToken::new(),
@@ -162,10 +179,11 @@ async fn confined_kaish_runs_readonly_pipelines_git_info_and_blocks_escapes_and_
     };
     assert_ne!(o.exit_code, 0, "symlink escape must fail closed");
 
-    // 7. Writes fail closed (both workspace file and /v/blobs)
+    // Writes fail closed (both workspace file and /v/blobs)
     for write_cmd in ["echo pwn > pwn.txt", "echo pwn > /v/blobs/pwn.txt"] {
         let RunKaishReply::Completed(o) = execute_kaish(
             Arc::clone(&ws),
+            conf.clone(),
             Profile::ReadOnly,
             make_req("write", "", write_cmd),
             CancellationToken::new(),
@@ -185,6 +203,7 @@ async fn deny_git_omits_git_tool() {
     let ws = Arc::new(Workspace::open(dir.path(), true).unwrap());
     let RunKaishReply::Completed(o) = execute_kaish(
         ws,
+        ConfinementHandle::noop_for_tests(),
         Profile::ReadOnly,
         make_req("no-git", "", "git info"),
         CancellationToken::new(),
@@ -202,6 +221,7 @@ async fn op_table_enforces_max_concurrent_ops_and_caches_finished_for_await_op()
     let (_dir, ws) = setup_repo();
     let table = Arc::new(OpTable::new(
         ws,
+        ConfinementHandle::noop_for_tests(),
         "checkout".into(),
         "g1".into(),
         Profile::ReadOnly,
@@ -209,13 +229,10 @@ async fn op_table_enforces_max_concurrent_ops_and_caches_finished_for_await_op()
         None,
     ));
 
-    // Start a sleep-like op (using kaish's builtin sleep or a slow loop) and saturate concurrency=1.
-    let StartOutcome::Running(rx1) = table.start(make_req("op-slow", "", "sleep 0.2; pwd"))
-    else {
+    let StartOutcome::Running(rx1) = table.start(make_req("op-slow", "", "sleep 0.2; pwd")) else {
         panic!("expected op-slow to run");
     };
 
-    // Second concurrent op must fail fast with Rejected(Busy).
     match table.start(make_req("op-busy", "", "pwd")) {
         StartOutcome::Immediate(RunKaishReply::Rejected(rej)) => {
             assert_eq!(rej.reason, RejectReason::Busy);
@@ -223,7 +240,6 @@ async fn op_table_enforces_max_concurrent_ops_and_caches_finished_for_await_op()
         _ => panic!("expected immediate Rejected(Busy)"),
     }
 
-    // Even if we drop rx1 (simulating socket bounce!), op-slow finishes and `await_op` recovers it.
     drop(rx1);
     let status = table.await_op("op-slow").await;
     assert_eq!(status.op_id, "op-slow");
@@ -235,14 +251,11 @@ async fn op_table_enforces_max_concurrent_ops_and_caches_finished_for_await_op()
         other => panic!("expected Completed from await_op, got {other:?}"),
     }
 
-    // Subsequent `query_status` also sees it in the recently-finished cache.
     let statuses = table.query_status(&["op-slow".into(), "op-missing".into()]);
     assert!(matches!(statuses[0].state, OpStatusState::Completed(_)));
     assert!(matches!(statuses[1].state, OpStatusState::Unknown));
 
-    // Cancellation works cleanly.
-    let StartOutcome::Running(mut rx_cancel) =
-        table.start(make_req("op-cancel", "", "sleep 5"))
+    let StartOutcome::Running(mut rx_cancel) = table.start(make_req("op-cancel", "", "sleep 5"))
     else {
         panic!("expected Running");
     };
@@ -253,4 +266,171 @@ async fn op_table_enforces_max_concurrent_ops_and_caches_finished_for_await_op()
     };
     assert_eq!(o.termination, Termination::Canceled);
     assert_eq!(o.exit_code, 130);
+}
+
+#[tokio::test]
+async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_anchors_edits() {
+    let (_dir, ws) = setup_repo();
+    let table = Arc::new(OpTable::new(
+        Arc::clone(&ws),
+        ConfinementHandle::noop_for_tests(),
+        "checkout".into(),
+        "g1".into(),
+        Profile::Exec,
+        4,
+        None,
+    ));
+
+    // 1. External command runs in Profile::Exec, and in-place `exec` is refused cleanly!
+    let mut exec_req = make_req("exec-id", "", "/usr/bin/id");
+    exec_req.read_only = false;
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws),
+        ConfinementHandle::noop_for_tests(),
+        Profile::Exec,
+        exec_req,
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(o.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("uid="));
+
+    let mut in_place = make_req("in-place", "", "exec /bin/true");
+    in_place.read_only = false;
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws),
+        ConfinementHandle::noop_for_tests(),
+        Profile::Exec,
+        in_place,
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("expected Completed");
+    };
+    assert_ne!(o.exit_code, 0, "in-place exec must be refused in kaishd");
+
+    // 2. Background job must NOT mutate foreground cwd.
+    let mut bg_req = make_req("bg-cd", "", "cd src && pwd");
+    bg_req.read_only = false;
+    bg_req.background = true;
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws),
+        ConfinementHandle::noop_for_tests(),
+        Profile::Exec,
+        bg_req,
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(o.exit_code, 0);
+    assert_eq!(o.cwd, "", "background job must not change foreground cwd");
+
+    // 3. Typed anchored fileRead + concurrent modification -> stale anchor refused -> re-read -> edit succeeds!
+    let FileReadReply::Ok(read1) = table.file_read(&FileReadRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "src/hello.rs".into(),
+        offset: 1,
+        limit: 100,
+    }) else {
+        panic!("expected file_read Ok");
+    };
+    let line2_anchor = read1
+        .content
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('→')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(line2_anchor.starts_with("2:"), "{line2_anchor}");
+
+    // Concurrent external modification invalidates the old line-2 anchor.
+    fs::write(
+        ws.root_path().join("src/hello.rs"),
+        "fn main() {\n    println!(\"concurrent\");\n}\n",
+    )
+    .unwrap();
+    let stale = table.file_edit(&FileEditRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "src/hello.rs".into(),
+        mode: FileEditMode::Anchor {
+            anchor: line2_anchor,
+        },
+        new_string: "    println!(\"stale\");".into(),
+    });
+    match stale {
+        FileEditReply::Rejected(rej) => assert_eq!(rej.reason, RejectReason::StaleAnchor),
+        other => panic!("expected StaleAnchor refusal, got {other:?}"),
+    }
+
+    // Re-read fresh anchor and apply edit cleanly.
+    let FileReadReply::Ok(read2) = table.file_read(&FileReadRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "src/hello.rs".into(),
+        offset: 1,
+        limit: 100,
+    }) else {
+        panic!("expected file_read Ok");
+    };
+    let fresh_anchor = read2
+        .content
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('→')
+        .next()
+        .unwrap()
+        .to_string();
+    let FileEditReply::Ok(_) = table.file_edit(&FileEditRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "src/hello.rs".into(),
+        mode: FileEditMode::Anchor {
+            anchor: fresh_anchor,
+        },
+        new_string: "    println!(\"updated\");".into(),
+    }) else {
+        panic!("expected fresh anchored edit to succeed");
+    };
+    assert!(
+        fs::read_to_string(ws.root_path().join("src/hello.rs"))
+            .unwrap()
+            .contains("updated")
+    );
+
+    // 4. Confined file_write succeeds inside root and refuses root escapes.
+    let FileWriteReply::Ok(w) = table.file_write(&FileWriteRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: "src".into(),
+        path: "new_mod.rs".into(),
+        content: b"pub const X: u32 = 7;\n".to_vec(),
+    }) else {
+        panic!("expected file_write Ok");
+    };
+    assert_eq!(w.path, "src/new_mod.rs");
+    assert!(matches!(
+        table.file_write(&FileWriteRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "../escape.rs".into(),
+            content: b"nope".to_vec(),
+        }),
+        FileWriteReply::Rejected(_)
+    ));
 }

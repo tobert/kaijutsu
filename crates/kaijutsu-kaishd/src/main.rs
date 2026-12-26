@@ -11,6 +11,7 @@ use kaijutsu_confinement::{ConfinementHandle, ConfinementMode, ExecLimits};
 use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
 use kaijutsu_types::kaishd::{
     Hello, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, PROTOCOL_VERSION, Profile, valid_label,
+    valid_provider_label,
 };
 use russh::keys::{HashAlg, PrivateKey, load_secret_key};
 use tokio::time::timeout;
@@ -59,6 +60,13 @@ struct Args {
     /// Local checkout exposed to the kernel.
     #[arg(long)]
     root: PathBuf,
+    /// Optional operator-friendly provider label (e.g. `build/linux`).
+    #[arg(long)]
+    label: Option<String>,
+    /// Execution profile (`read-only` or `exec`). `exec` requires cgroup v2 confinement
+    /// unless `--allow-unconfined-exec` is explicitly set.
+    #[arg(long, default_value = "read-only")]
+    profile: String,
     /// Refuse Git reads even when the kernel admits them.
     #[arg(long)]
     deny_git: bool,
@@ -68,17 +76,30 @@ struct Args {
     /// Confinement startup mode (`auto` or `required`).
     #[arg(long, default_value = "auto")]
     confinement: String,
-    /// Exit instead of reconnecting after the first connection ends (useful in one-shot tests).
+    /// Explicitly allow `--profile exec` without delegated cgroup v2 confinement
+    /// (for non-delegated dev hosts or loopback test fixtures).
+    #[arg(long)]
+    allow_unconfined_exec: bool,
+    /// Hard memory cap (bytes) for the `exec/` cgroup leaf.
+    #[arg(long)]
+    exec_memory_max: Option<u64>,
+    /// Throttle memory threshold (bytes) for the `exec/` cgroup leaf.
+    #[arg(long)]
+    exec_memory_high: Option<u64>,
+    /// CPU weight for the `exec/` cgroup leaf.
+    #[arg(long)]
+    exec_cpu_weight: Option<u16>,
+    /// PID limit for the `exec/` cgroup leaf.
+    #[arg(long)]
+    exec_pids_max: Option<u64>,
+    /// Exit instead of reconnecting after the first connection ends.
     #[arg(long)]
     no_reconnect: bool,
 }
 
 enum SessionEnd {
-    /// Transport dropped after successful registration; eligible for same-boot_id reconnect.
     TransportLost,
-    /// Authentication, subsystem admission, or registration explicitly refused; exit cleanly.
     TerminalRefused,
-    /// Initial connect failed before any session was established.
     ConnectFailed(anyhow::Error),
 }
 
@@ -88,19 +109,54 @@ fn main() -> Result<()> {
         valid_label(&args.workspace) && valid_label(&args.generation),
         "workspace and generation must each match [A-Za-z0-9_-]{{1,128}}"
     );
+    if let Some(label) = &args.label {
+        ensure!(
+            valid_provider_label(label),
+            "label must match [A-Za-z0-9_/-]{{1,128}} without leading/trailing `/` or `SHA256:`"
+        );
+    }
     ensure!(
         args.max_concurrent_ops >= 1,
         "max-concurrent-ops must be at least 1"
     );
 
-    // Initialize confinement BEFORE building the Tokio runtime so cgroup v2 self-migration
-    // observes an exclusive single-process anchor when delegated.
+    let profile = match args.profile.as_str() {
+        "read-only" | "readonly" | "read_only" => Profile::ReadOnly,
+        "exec" => Profile::Exec,
+        other => anyhow::bail!("invalid --profile '{other}' (expected 'read-only' or 'exec')"),
+    };
+
+    // Wave 3 contract: admitting builds (`--profile exec`) requires operator-configured
+    // cgroup v2 confinement unless explicitly opted out via `--allow-unconfined-exec`.
     let confinement_mode = match args.confinement.as_str() {
-        "auto" => ConfinementMode::Auto,
         "required" => ConfinementMode::Required,
+        "auto" => {
+            if profile == Profile::Exec && !args.allow_unconfined_exec {
+                ConfinementMode::Required
+            } else {
+                ConfinementMode::Auto
+            }
+        }
         other => anyhow::bail!("invalid --confinement '{other}' (expected 'auto' or 'required')"),
     };
-    let confinement = ConfinementHandle::init(confinement_mode, ExecLimits::default())?;
+    let mut limits = ExecLimits::default();
+    if let Some(v) = args.exec_memory_max {
+        limits.exec_memory_max_bytes = Some(v);
+    }
+    if let Some(v) = args.exec_memory_high {
+        limits.exec_memory_high_bytes = Some(v);
+    }
+    if let Some(v) = args.exec_cpu_weight {
+        limits.exec_cpu_weight = v;
+    }
+    if let Some(v) = args.exec_pids_max {
+        limits.exec_pids_max = Some(v);
+    }
+    limits.max_concurrent_launches = args.max_concurrent_ops as usize;
+
+    // Initialize confinement BEFORE building the Tokio runtime so cgroup v2 self-migration
+    // observes an exclusive single-process anchor when delegated.
+    let confinement = ConfinementHandle::init(confinement_mode, limits)?;
     let confinement_backend = format!("{:?}", confinement.backend_status().kind).to_lowercase();
 
     let workspace = Arc::new(Workspace::open(&args.root, args.deny_git)?);
@@ -111,9 +167,10 @@ fn main() -> Result<()> {
 
     let ops = Arc::new(OpTable::new(
         Arc::clone(&workspace),
+        confinement,
         args.workspace.clone(),
         args.generation.clone(),
-        Profile::ReadOnly,
+        profile,
         args.max_concurrent_ops,
         audit.clone(),
     ));
@@ -122,9 +179,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let local = tokio::task::LocalSet::new();
-    let result = local.block_on(&rt, async move {
+    local.block_on(&rt, async move {
         run_loop(
             &args,
+            profile,
             key,
             provider_fp,
             boot_id,
@@ -134,13 +192,13 @@ fn main() -> Result<()> {
             audit,
         )
         .await
-    });
-    result
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     args: &Args,
+    profile: Profile,
     key: Arc<PrivateKey>,
     provider_fp: String,
     boot_id: [u8; 16],
@@ -163,9 +221,10 @@ async fn run_loop(
             generation: args.generation.clone(),
             boot_id,
             conn_seq,
-            profile: Profile::ReadOnly,
+            profile,
             max_concurrent_ops: args.max_concurrent_ops,
             confinement_backend: confinement_backend.clone(),
+            label: args.label.clone(),
         };
 
         let outcome = tokio::select! {
@@ -176,9 +235,6 @@ async fn run_loop(
 
         match outcome {
             SessionEnd::TerminalRefused => {
-                // Key revoked, subsystem refused, or registration explicitly rejected.
-                // Exit cleanly if we were previously registered (revocation teardown);
-                // exit with error if initial startup registration failed.
                 if ever_registered {
                     return Ok(());
                 }
@@ -290,7 +346,6 @@ async fn run_one_session(
         }
     };
 
-    // Session registered: run client-side keepalive pings alongside RpcSystem.
     let mut keepalive = tokio::time::interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await;
