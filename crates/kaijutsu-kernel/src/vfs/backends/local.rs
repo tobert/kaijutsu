@@ -893,7 +893,16 @@ impl VfsOps for LocalBackend {
 
     async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<FileAttr> {
         self.check_writable()?;
-        let old_full = self.resolve(oldpath).await?;
+        // A hard link gives a file a second name, and callers judge the
+        // source by the name they were given: following a link here would
+        // name a file they never judged.
+        let old_full = self.resolve_nofollow(oldpath).await?;
+        if fs::symlink_metadata(&old_full).await.map_err(VfsError::from)?.file_type().is_symlink() {
+            return Err(VfsError::permission_denied(format!(
+                "{}: a symbolic link cannot be hard linked; link the file it names",
+                oldpath.display()
+            )));
+        }
         let new_full = self.resolve(newpath).await?;
         let _guards = self.lock_rename(&old_full, &new_full).await;
 
