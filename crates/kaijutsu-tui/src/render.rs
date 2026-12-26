@@ -293,8 +293,8 @@ fn measure_block_rows(
         }
     }
     let view = block_view(item, performer, block);
-    let lineage = app.lineage_for(block);
     let revision = app.revision_for(block);
+    let lineage = crate::app::lineage_in(&app.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
     app.wrap.lines(block, &view, width, &palette).len()
 }
@@ -314,8 +314,8 @@ fn render_block_window_slice(
 ) -> (Vec<Line<'static>>, bool) {
     let palette = app.palette;
     let view = block_view(item, performer, block);
-    let lineage = app.lineage_for(block);
     let revision = app.revision_for(block);
+    let lineage = crate::app::lineage_in(&app.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
     if !item.collapsed && app.kitty.enabled && is_settled(block) {
         let ver = crate::present::block_version(block, view.revision, item.collapsed);
@@ -370,8 +370,8 @@ fn render_block_plain_lines(
 ) -> Vec<Line<'static>> {
     let palette = app.palette;
     let view = block_view(item, performer, block);
-    let lineage = app.lineage_for(block);
     let revision = app.revision_for(block);
+    let lineage = crate::app::lineage_in(&app.views, block);
     let view = crate::present::BlockView { lineage, revision, ..view };
     if !item.collapsed && app.kitty.enabled && is_settled(block) {
         let ver = crate::present::block_version(block, view.revision, item.collapsed);
@@ -1094,6 +1094,24 @@ mod tests {
             version,
         };
         app.views.get_mut(&id).expect("a view").mirror.receive(delivery).expect("delivery applies");
+    }
+
+    /// The cache key covers both hops the provenance line reads.
+    #[test]
+    fn a_change_to_a_grandparent_moves_an_error_blocks_revision() {
+        let (mut app, id) = fixture();
+        let call = block(id, 3, BlockKind::ToolCall, Role::Model, Status::Done, "{}");
+        let mut result = block(id, 4, BlockKind::ToolResult, Role::Tool, Status::Error, "");
+        result.parent_id = Some(call.id);
+        let mut error = block(id, 5, BlockKind::Error, Role::System, Status::Done, "failed");
+        error.parent_id = Some(result.id);
+        snapshot(&mut app, id, vec![call.clone(), result, error.clone()]);
+        let before = app.revision_for(&error);
+        feed(&mut app, id, 2, kaijutsu_client::ContextChange::TextReplaced {
+            block_id: call.id,
+            content: "[]".into(),
+        });
+        assert_ne!(app.revision_for(&error), before);
     }
 
     /// A replacement of the same length still redraws the block.

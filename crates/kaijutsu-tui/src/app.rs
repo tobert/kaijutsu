@@ -327,6 +327,31 @@ pub struct App {
     pub inline_scores: crate::score::InlineScoreCache,
 }
 
+/// The block's parent and grandparent from its context's mirror — the two hops
+/// an error's provenance line walks (`present::BlockView::lineage`). Stops at
+/// the first hop the mirror does not hold.
+///
+/// Borrowed, and taking the views rather than the [`App`], so a frame copies no
+/// parent body while it holds the render caches mutably.
+pub fn lineage_in<'a>(
+    views: &'a HashMap<ContextId, ContextView>,
+    block: &BlockSnapshot,
+) -> Vec<&'a BlockSnapshot> {
+    let Some(view) = views.get(&block.id.context_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut next = block.parent_id;
+    while let Some(id) = next
+        && out.len() < 2
+        && let Some(parent) = view.mirror.block(&id)
+    {
+        next = parent.parent_id;
+        out.push(parent);
+    }
+    out
+}
+
 impl App {
     pub fn new(identity: impl Into<String>) -> Self {
         Self {
@@ -701,32 +726,13 @@ impl App {
         info.map(|c| model_leaf(&c.model)).filter(|s| !s.is_empty())
     }
 
-    /// The block's parent and grandparent from its context's mirror — the
-    /// two hops an error's provenance line walks (`present::BlockView::
-    /// lineage`). Stops at the first hop the mirror does not hold.
-    pub fn lineage_for(&self, block: &BlockSnapshot) -> Vec<BlockSnapshot> {
-        let Some(view) = self.views.get(&block.id.context_id) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mut next = block.parent_id;
-        while let Some(id) = next
-            && out.len() < 2
-            && let Some(parent) = view.mirror.block(&id)
-        {
-            next = parent.parent_id;
-            out.push(parent.clone());
-        }
-        out
-    }
-
-    /// The mirror revisions of everything [`Self::lineage_for`] and the block
-    /// itself draw from, folded into one number for the render caches.
+    /// The mirror revisions of the block and of everything [`lineage_in`]
+    /// finds for it, folded into one number for the render caches.
     pub fn revision_for(&self, block: &BlockSnapshot) -> u64 {
         let Some(view) = self.views.get(&block.id.context_id) else {
             return 0;
         };
-        self.lineage_for(block)
+        lineage_in(&self.views, block)
             .iter()
             .fold(view.mirror.revision(&block.id), |acc, parent| {
                 acc.wrapping_mul(31).wrapping_add(view.mirror.revision(&parent.id))
