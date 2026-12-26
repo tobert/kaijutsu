@@ -1052,6 +1052,29 @@ impl BlockStore {
         filter: &ForkBlockFilter,
         expected_version: Option<u64>,
     ) -> BlockStoreResult<crate::blocks::DropReport> {
+        self.fork_document_filtered_inner(source_id, new_id, before_timestamp, filter, expected_version, None)
+    }
+
+    pub(crate) fn fork_document_slimmed(
+        &self,
+        source_id: ContextId,
+        new_id: ContextId,
+        before_timestamp: u64,
+        filter: &ForkBlockFilter,
+        cas: &kaijutsu_cas::FileStore,
+    ) -> BlockStoreResult<crate::blocks::DropReport> {
+        self.fork_document_filtered_inner(source_id, new_id, before_timestamp, filter, None, Some(cas))
+    }
+
+    fn fork_document_filtered_inner(
+        &self,
+        source_id: ContextId,
+        new_id: ContextId,
+        before_timestamp: u64,
+        filter: &ForkBlockFilter,
+        expected_version: Option<u64>,
+        cas: Option<&kaijutsu_cas::FileStore>,
+    ) -> BlockStoreResult<crate::blocks::DropReport> {
         if self.documents.contains_key(&new_id) {
             return Err(BlockStoreError::DocumentAlreadyExists(new_id));
         }
@@ -1091,7 +1114,7 @@ impl BlockStore {
         let (forked_store, report) =
             source_entry
                 .doc
-                .fork_filtered_reporting(new_id, principal_id, before_timestamp, filter);
+                .fork_filtered_with_media(new_id, principal_id, before_timestamp, filter, cas);
         let kind = source_entry.kind;
         let language = source_entry.language.clone();
         drop(source_entry);
@@ -1112,6 +1135,34 @@ impl BlockStore {
         };
         self.publish_fork(new_id, entry)?;
         Ok(report)
+    }
+
+    /// Read the visible source and the snapshots a filtered copy would carry
+    /// from the same version, without constructing or publishing a document.
+    pub(crate) fn preview_fork_filtered(
+        &self,
+        source_id: ContextId,
+        cas: &kaijutsu_cas::FileStore,
+        filter: impl FnOnce(&[BlockSnapshot]) -> ForkBlockFilter,
+    ) -> BlockStoreResult<(Vec<BlockSnapshot>, Vec<BlockSnapshot>)> {
+        let (version, mut source) = {
+            let entry = self.get(source_id).ok_or(BlockStoreError::DocumentNotFound(source_id))?;
+            (entry.doc.version(), entry.doc.blocks_ordered())
+        };
+        // Consult the database without a document guard. If the log moved,
+        // don't preview a copy whose privacy exclusions were checked on an older log.
+        let held = self.held_private_keys_in(source_id, &source);
+        if !held.is_empty() {
+            source.retain(|b| !held.contains(&b.id.to_key()));
+        }
+        let mut filter = filter(&source);
+        filter.exclude_block_ids.extend(held);
+        let entry = self.get(source_id).ok_or(BlockStoreError::DocumentNotFound(source_id))?;
+        if entry.doc.version() != version {
+            return Err(BlockStoreError::Validation("the source changed during the estimate; run the command again".to_string()));
+        }
+        let carried = entry.doc.preview_fork_blocks(kaijutsu_types::now_millis(), &filter, cas);
+        Ok((source, carried))
     }
 
     /// Get the number of documents.
@@ -3394,6 +3445,10 @@ impl BlockStore {
     /// The keys of the held console drifts in `context_id` that no copy may carry.
     fn held_private_keys(&self, context_id: ContextId) -> HashSet<String> {
         let Ok(blocks) = self.block_snapshots(context_id) else { return HashSet::new() };
+        self.held_private_keys_in(context_id, &blocks)
+    }
+
+    fn held_private_keys_in(&self, context_id: ContextId, blocks: &[BlockSnapshot]) -> HashSet<String> {
         if !blocks.iter().any(crate::runtime::console_assist::is_held_candidate) {
             return HashSet::new();
         }

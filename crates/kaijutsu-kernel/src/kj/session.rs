@@ -70,6 +70,81 @@ enum SessionCommand {
         /// Hostname recorded as a new context's origin
         #[arg(long)]
         host: Option<String>,
+        /// Explicit label for a new context; must not be in use by another live
+        /// context, and must match on reattach
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Claim the active turn waiting on this sidecar context, if any.
+    ClaimTurn,
+    /// Wait for an interrupt or settlement on an active sidecar turn.
+    WaitInterrupt {
+        /// Turn UUID returned by `claim-turn`
+        #[arg(long)]
+        turn_id: String,
+        /// Wait timeout in milliseconds (1..=300000, default 30000)
+        #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=300_000))]
+        timeout_ms: u64,
+    },
+    /// Settle an active sidecar turn and optionally record its token usage.
+    SettleTurn {
+        /// Turn UUID returned by `claim-turn`
+        #[arg(long)]
+        turn_id: String,
+        /// Terminal stop reason for the turn
+        #[arg(long, value_parser = ["end-turn", "cancelled-soft", "cancelled-immediate", "max-tokens", "max-iterations", "failed"])]
+        stop_reason: String,
+        /// Key of the final output block produced by the turn
+        #[arg(long)]
+        output_block: Option<String>,
+        /// Failure detail recorded when `--stop-reason failed`
+        #[arg(long)]
+        error: Option<String>,
+        /// Provider name recorded in context usage (default `agy-acp`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Model name recorded in context usage (default `agy`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Total input tokens on the turn's last call
+        #[arg(long)]
+        input_tokens: Option<u64>,
+        /// Output tokens on the turn's last call
+        #[arg(long)]
+        output_tokens: Option<u64>,
+        /// Cache-read tokens included in `input_tokens`
+        #[arg(long)]
+        cache_read_tokens: Option<u64>,
+        /// Cache-write tokens included in `input_tokens`
+        #[arg(long)]
+        cache_write_tokens: Option<u64>,
+        /// Reasoning tokens billed separately from `output_tokens`
+        #[arg(long)]
+        reasoning_tokens: Option<u64>,
+        /// Prompt-cache TTL in seconds (default 300 for `*-acp` providers with input tokens > 0)
+        #[arg(long)]
+        cache_ttl_secs: Option<i64>,
+    },
+    /// Evaluate an external sidecar tool request through the approval ledger.
+    GateTool {
+        /// Backend instance prefix used to namespace the ask (default `agy`)
+        #[arg(long, default_value = "agy")]
+        instance: String,
+        /// Tool name reported by the external agent
+        #[arg(long)]
+        tool: String,
+        /// Tool arguments encoded as a JSON value
+        #[arg(long)]
+        args_json: String,
+        /// Human-readable description shown to reviewers
+        #[arg(long)]
+        description: String,
+    },
+    /// Abandon an open hook ask owned by this sidecar context.
+    AbandonAsk {
+        /// Approval ask ID to abandon
+        #[arg(long)]
+        ask_id: String,
     },
     /// List the bound sessions, each with its subagents beneath it.
     List {
@@ -88,9 +163,38 @@ enum SessionCommand {
 impl Classify for SessionArgs {
     fn effect(&self) -> Effect {
         match self.command {
-            SessionCommand::Attach { .. } => Effect::Write,
-            SessionCommand::List { .. } | SessionCommand::Show { .. } => Effect::Read,
+            SessionCommand::Attach { .. }
+            | SessionCommand::SettleTurn { .. }
+            | SessionCommand::GateTool { .. }
+            | SessionCommand::AbandonAsk { .. } => Effect::Write,
+            SessionCommand::List { .. }
+            | SessionCommand::Show { .. }
+            | SessionCommand::ClaimTurn
+            | SessionCommand::WaitInterrupt { .. } => Effect::Read,
         }
+    }
+}
+
+/// Sort JSON object keys recursively so rule digests do not depend on key
+/// insertion order when `serde_json/preserve_order` is enabled transitively.
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k, canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())
+        }
+        other => other,
     }
 }
 
@@ -280,11 +384,11 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
         match parsed.command {
-            SessionCommand::Attach { agent, session, subagent, subagent_type, character, cwd, host } => {
+            SessionCommand::Attach { agent, session, subagent, subagent_type, character, cwd, host, label } => {
                 let _serialized = self.session_attach_lock().lock().await;
                 match super::boxed(|| self.session_attach(
                     &agent, &session, subagent.as_deref().unwrap_or(""), subagent_type.as_deref(),
-                    character.as_deref(), cwd.as_deref(), host.as_deref(), caller,
+                    character.as_deref(), cwd.as_deref(), host.as_deref(), label.as_deref(), caller,
                 ))
                 .await
                 {
@@ -292,9 +396,372 @@ impl KjDispatcher {
                     Err(e) => KjResult::Err(format!("kj session attach: {e}")),
                 }
             }
+            SessionCommand::ClaimTurn => self.session_claim_turn(caller),
+            SessionCommand::WaitInterrupt { turn_id, timeout_ms } => {
+                self.session_wait_interrupt(&turn_id, timeout_ms, caller).await
+            }
+            SessionCommand::SettleTurn {
+                turn_id, stop_reason, output_block, error, provider, model,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                reasoning_tokens, cache_ttl_secs,
+            } => self.session_settle_turn(
+                &turn_id, &stop_reason, output_block.as_deref(), error.as_deref(),
+                provider, model, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, reasoning_tokens, cache_ttl_secs, caller,
+            ),
+            SessionCommand::GateTool { instance, tool, args_json, description } => {
+                self.session_gate_tool(&instance, &tool, &args_json, &description, caller).await
+            }
+            SessionCommand::AbandonAsk { ask_id } => self.session_abandon_ask(&ask_id, caller),
             SessionCommand::List { agent } => self.session_list(agent.as_deref(), caller),
             SessionCommand::Show { target } => self.session_show(&target, caller),
         }
+    }
+
+    fn require_sidecar_caller(&self, caller: &KjCaller, verb: &str) -> Result<ContextId, KjResult> {
+        let ctx = caller.inv.context_id.ok_or_else(|| {
+            KjResult::Err(format!("kj session {verb}: caller has no current context"))
+        })?;
+        let db = self.kernel_db().lock();
+        match db.context_placement(ctx) {
+            Ok(ContextPlacement::Client) => {}
+            Ok(ContextPlacement::Kernel) => {
+                return Err(KjResult::Err(format!(
+                    "kj session {verb}: context {} is not client-placed",
+                    ctx.short()
+                )));
+            }
+            Err(e) => {
+                return Err(KjResult::Err(format!(
+                    "kj session {verb}: could not read context placement: {e}"
+                )));
+            }
+        }
+        if !self.kernel().sidecars().is_driver_principal(&db, ctx, caller.inv.principal_id) {
+            return Err(KjResult::Err(format!(
+                "kj session {verb}: principal is not the driver or lineage root for context {}",
+                ctx.short()
+            )));
+        }
+        Ok(ctx)
+    }
+
+    fn session_claim_turn(&self, caller: &KjCaller) -> KjResult {
+        let ctx = match self.require_sidecar_caller(caller, "claim-turn") {
+            Ok(ctx) => ctx,
+            Err(e) => return e,
+        };
+        let Some(turn) = self.kernel().sidecars().claim_turn(ctx) else {
+            return KjResult::ok_with_data("no active turn", serde_json::json!({ "active": false }));
+        };
+        let data = serde_json::json!({
+            "active": true,
+            "turn_id": turn.turn_id.to_string(),
+            "after_block_key": turn.after_block_key,
+            "origin": turn.origin.as_str(),
+            "effort": turn.effort,
+            "reset_effort": turn.reset_effort,
+        });
+        KjResult::ok_with_data(format!("claimed turn {}", turn.turn_id), data)
+    }
+
+    async fn session_wait_interrupt(&self, raw_turn_id: &str, timeout_ms: u64, caller: &KjCaller) -> KjResult {
+        let ctx = match self.require_sidecar_caller(caller, "wait-interrupt") {
+            Ok(ctx) => ctx,
+            Err(e) => return e,
+        };
+        let turn_id = match kaijutsu_types::TurnId::parse(raw_turn_id) {
+            Ok(id) => id,
+            Err(e) => return KjResult::Err(format!("kj session wait-interrupt: invalid --turn-id '{raw_turn_id}': {e}")),
+        };
+        let outcome = self
+            .kernel()
+            .sidecars()
+            .wait_interrupt(ctx, turn_id, std::time::Duration::from_millis(timeout_ms))
+            .await;
+        let data = serde_json::json!({
+            "interrupted": outcome.interrupted,
+            "immediate": outcome.immediate,
+            "keep_held_asks": outcome.keep_held_asks,
+            "settled": outcome.settled,
+        });
+        let msg = if outcome.interrupted {
+            if outcome.immediate { "interrupted (immediate)" } else { "interrupted (soft)" }
+        } else if outcome.settled {
+            "settled"
+        } else {
+            "timeout"
+        };
+        KjResult::ok_with_data(msg, data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_settle_turn(
+        &self,
+        raw_turn_id: &str,
+        stop_reason: &str,
+        output_block: Option<&str>,
+        error: Option<&str>,
+        provider: Option<String>,
+        model: Option<String>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+        cache_ttl_secs: Option<i64>,
+        caller: &KjCaller,
+    ) -> KjResult {
+        let ctx = match self.require_sidecar_caller(caller, "settle-turn") {
+            Ok(ctx) => ctx,
+            Err(e) => return e,
+        };
+        let turn_id = match kaijutsu_types::TurnId::parse(raw_turn_id) {
+            Ok(id) => id,
+            Err(e) => return KjResult::Err(format!("kj session settle-turn: invalid --turn-id '{raw_turn_id}': {e}")),
+        };
+        let output_block_id = match output_block {
+            None => None,
+            Some(key) => match kaijutsu_types::BlockId::from_key(key) {
+                Some(id) if id.context_id == ctx => Some(id),
+                Some(_) => {
+                    return KjResult::Err(format!(
+                        "kj session settle-turn: --output-block '{key}' does not belong to context {}",
+                        ctx.short()
+                    ));
+                }
+                None => return KjResult::Err(format!("kj session settle-turn: invalid --output-block '{key}'")),
+            },
+        };
+        let settled = match self.kernel().sidecars().take_turn_for_settle(ctx, turn_id) {
+            Ok(settled) => settled,
+            Err(e) => return KjResult::Err(format!("kj session settle-turn: {e}")),
+        };
+        let has_usage = input_tokens.is_some()
+            || output_tokens.is_some()
+            || cache_read_tokens.is_some()
+            || cache_write_tokens.is_some()
+            || reasoning_tokens.is_some();
+        if has_usage {
+            let provider = provider.unwrap_or_else(|| "agy-acp".to_string());
+            let model = model.unwrap_or_else(|| "agy".to_string());
+            let input_i64 = i64::try_from(input_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let output_i64 = i64::try_from(output_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let cache_read_i64 = i64::try_from(cache_read_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let cache_write_i64 = i64::try_from(cache_write_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let reasoning_i64 = i64::try_from(reasoning_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let ttl = cache_ttl_secs.unwrap_or_else(|| {
+                if provider.ends_with("-acp") && input_i64 > 0 { 300 } else { 0 }
+            });
+            let row = crate::kernel_db::ContextUsageRow {
+                context_id: ctx,
+                provider,
+                model,
+                input_tokens: input_i64,
+                output_tokens: output_i64,
+                cache_read_tokens: cache_read_i64,
+                cache_write_tokens: cache_write_i64,
+                reasoning_tokens: reasoning_i64,
+                cache_ttl_secs: ttl,
+                updated_at: now_millis() as i64,
+            };
+            if let Err(e) = self.kernel_db().lock().set_context_usage(&row) {
+                tracing::warn!(context.id = %ctx, "failed to record sidecar context usage: {e}");
+            }
+        }
+        let crate::runtime::sidecar::SettledTurn { lease, admission, request, origin } = settled;
+        drop(admission);
+        drop(lease);
+        if stop_reason == "failed" {
+            crate::runtime::turn_request::report_failure(
+                self.kernel(),
+                turn_id,
+                &request,
+                origin,
+                error.unwrap_or("sidecar turn failed").to_string(),
+            );
+        } else {
+            let reason = match stop_reason {
+                "end-turn" => crate::flows::TurnStopReason::EndTurn,
+                "cancelled-soft" => crate::flows::TurnStopReason::Cancelled { immediate: false },
+                "cancelled-immediate" => crate::flows::TurnStopReason::Cancelled { immediate: true },
+                "max-tokens" => crate::flows::TurnStopReason::MaxTokens,
+                "max-iterations" => crate::flows::TurnStopReason::MaxIterations,
+                other => return KjResult::Err(format!("kj session settle-turn: unknown stop reason '{other}'")),
+            };
+            self.kernel().turn_flows().publish(crate::flows::TurnFlow::Completed {
+                turn_id,
+                context_id: ctx,
+                principal_id: request.principal_id,
+                output_block_id,
+                reason,
+                origin,
+            });
+        }
+        KjResult::ok_with_data(
+            format!("settled turn {turn_id} ({stop_reason})"),
+            serde_json::json!({
+                "settled": true,
+                "turn_id": turn_id.to_string(),
+                "stop_reason": stop_reason,
+            }),
+        )
+    }
+
+    async fn session_gate_tool(
+        &self,
+        instance: &str,
+        tool: &str,
+        args_json: &str,
+        description: &str,
+        caller: &KjCaller,
+    ) -> KjResult {
+        let ctx = match self.require_sidecar_caller(caller, "gate-tool") {
+            Ok(ctx) => ctx,
+            Err(e) => return e,
+        };
+        if instance.is_empty()
+            || !instance
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return KjResult::Err(format!(
+                "kj session gate-tool: invalid --instance '{instance}' (use non-empty lowercase ASCII letters, digits, '-', or '_')"
+            ));
+        }
+        let parsed_args: serde_json::Value = match serde_json::from_str(args_json) {
+            Ok(val) => val,
+            Err(e) => return KjResult::Err(format!("kj session gate-tool: invalid --args-json: {e}")),
+        };
+        let canonical_args = match serde_json::to_string(&canonicalize_json(parsed_args)) {
+            Ok(s) => s,
+            Err(e) => return KjResult::Err(format!("kj session gate-tool: could not serialize --args-json: {e}")),
+        };
+        // A sidecar may connect under the owning person's SSH key rather than
+        // the performer's own key. Attribute the gated ask to the context's
+        // performer (`actor_id`) while keeping `principal_id` as the requesting
+        // connection so `--remember session`/`character` and reviewer resolution
+        // match the context that actually executes the tool.
+        let gate_caller = {
+            let performer = self
+                .kernel_db()
+                .lock()
+                .get_context(ctx)
+                .ok()
+                .flatten()
+                .and_then(|row| row.performer);
+            match performer {
+                Some(actor_id) if actor_id != caller.inv.actor_id => KjCaller {
+                    inv: crate::invocation::Invocation {
+                        actor_id,
+                        ..caller.inv.clone()
+                    },
+                    ..caller.clone()
+                },
+                _ => caller.clone(),
+            }
+        };
+        let authorized_label = format!("{instance}.{tool}");
+        let rendered = format!("{instance}.{tool} {canonical_args}");
+        let spec = super::gate::GateSpec {
+            publishes_pair: false,
+            tool_call: None,
+            origin: approval_ledger::types::Origin::Hook,
+            instance: instance.to_string(),
+            tool: tool.to_string(),
+            hook_id: Some(format!("{instance}-acp")),
+            description: description.to_string(),
+            authorized_label,
+            statements: vec![super::gate::GatedStatement {
+                rendered,
+                statement_kind: "hook".to_string(),
+                vars: vec![],
+                source_index: None,
+            }],
+            exec_source: None,
+            exec_stdin: None,
+            planned: vec![],
+        };
+        let gate_config = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await;
+        let council = match crate::council::gate::consult(self.kernel(), &gate_caller, &spec, &gate_config).await {
+            Ok(council) => council,
+            Err(reason) => {
+                return KjResult::ok_with_data(
+                    reason.clone(),
+                    serde_json::json!({
+                        "verdict": "unavailable",
+                        "ask_id": null,
+                        "reason": reason,
+                    }),
+                );
+            }
+        };
+        let outcome = super::gate::run_gate_recorded(
+            self.kernel(),
+            &gate_caller,
+            spec,
+            self.kernel().ledger_flows(),
+            &gate_config,
+            council,
+            &|_, _| Ok(()),
+        )
+        .await;
+        let verdict = match outcome.verdict {
+            super::gate::GateVerdict::Allowed => "allowed",
+            super::gate::GateVerdict::Denied => "denied",
+            super::gate::GateVerdict::Pending => "pending",
+            super::gate::GateVerdict::Unavailable => "unavailable",
+        };
+        let ask_id = outcome.ask.as_ref().map(|a| a.request_id.clone());
+        KjResult::ok_with_data(
+            format!("{verdict}: {}", outcome.reason),
+            serde_json::json!({
+                "verdict": verdict,
+                "ask_id": ask_id,
+                "reason": outcome.reason,
+            }),
+        )
+    }
+
+    fn session_abandon_ask(&self, ask_id: &str, caller: &KjCaller) -> KjResult {
+        let ctx = match self.require_sidecar_caller(caller, "abandon-ask") {
+            Ok(ctx) => ctx,
+            Err(e) => return e,
+        };
+        let abandoned = {
+            let db = self.kernel_db().lock();
+            let conn = db.conn_for_ledger();
+            let row = match approval_ledger::ask::get_approval(conn, ask_id) {
+                Ok(Some(row)) => row,
+                Ok(None) => return KjResult::Err(format!("kj session abandon-ask: no ask with id '{ask_id}'")),
+                Err(e) => return KjResult::Err(format!("kj session abandon-ask: {e}")),
+            };
+            if row.context_id != ctx.as_bytes() {
+                return KjResult::Err(format!("kj session abandon-ask: ask '{ask_id}' does not belong to context {}", ctx.short()));
+            }
+            if row.origin != approval_ledger::types::Origin::Hook {
+                return KjResult::Err(format!("kj session abandon-ask: ask '{ask_id}' is not a hook ask"));
+            }
+            if matches!(
+                row.status,
+                approval_ledger::types::ApprovalStatus::Pending
+                    | approval_ledger::types::ApprovalStatus::Claimed
+            ) {
+                if let Err(e) = approval_ledger::decide::abandon(conn, ask_id, Some("sidecar turn ended")) {
+                    return KjResult::Err(format!("kj session abandon-ask: {e}"));
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if abandoned {
+            super::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
+        }
+        KjResult::ok_with_data(
+            if abandoned { format!("abandoned ask {ask_id}") } else { format!("ask {ask_id} was already resolved") },
+            serde_json::json!({ "abandoned": abandoned }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -307,10 +774,16 @@ impl KjDispatcher {
         character: Option<&str>,
         cwd: Option<&str>,
         host: Option<&str>,
+        label: Option<&str>,
         caller: &KjCaller,
     ) -> Result<Attached, String> {
         if agent.is_empty() || session.is_empty() {
             return Err("--agent and --session must not be empty".into());
+        }
+        if let Some(raw_label) = label
+            && raw_label.trim().is_empty()
+        {
+            return Err("--label must not be empty".into());
         }
         let caller_ctx = caller.inv.context_id.ok_or("the caller has no current context to place the session under")?;
 
@@ -321,9 +794,18 @@ impl KjDispatcher {
                 && let Some(ctx) = db.get_context(row.context_id).map_err(|e| e.to_string())?
                 && is_live(&ctx)
             {
+                let current_label = ctx.label.clone().unwrap_or_else(|| row.context_id.short());
+                if let Some(want) = label
+                    && ctx.label.as_deref() != Some(want)
+                {
+                    return Err(format!(
+                        "session is already bound to context '{current_label}' ({}); cannot reattach with --label '{want}'",
+                        row.context_id.short()
+                    ));
+                }
                 return Ok(Attached {
                     context: row.context_id,
-                    label: ctx.label.clone().unwrap_or_else(|| row.context_id.short()),
+                    label: current_label,
                     created: false,
                     previous: None,
                     parent: ctx.forked_from,
@@ -332,10 +814,19 @@ impl KjDispatcher {
                     create_lifecycle: create_lifecycle_report(&db, row.context_id)?,
                 });
             }
+            if let Some(want) = label
+                && let Some(other) = db.find_context_by_label(want).map_err(|e| e.to_string())?
+                && is_live(&other)
+            {
+                return Err(format!(
+                    "label '{want}' is already used by live context {}",
+                    other.context_id.short()
+                ));
+            }
             let placement = if subagent.is_empty() {
-                place_session(&db, agent, session, cwd, character, caller, caller_ctx)?
+                place_session(&db, agent, session, cwd, character, label, caller, caller_ctx)?
             } else {
-                place_subagent(&db, agent, session, subagent, subagent_type, character, caller, caller_ctx)?
+                place_subagent(&db, agent, session, subagent, subagent_type, character, label, caller, caller_ctx)?
             };
             (existing, placement)
         };
@@ -626,18 +1117,23 @@ pub(super) fn live_hub_of_console(db: &KernelDb, console: ContextId) -> Result<O
     Ok(db.get_context(hub).map_err(|e| e.to_string())?.filter(is_live).map(|_| hub))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_session(
     db: &KernelDb,
     agent: &str,
     session: &str,
     cwd: Option<&str>,
     character: Option<&str>,
+    label_override: Option<&str>,
     caller: &KjCaller,
     caller_ctx: ContextId,
 ) -> Result<Placement, String> {
     let character = performer_name(db, character, caller)?;
     let parent = live_hub_of_console(db, caller_ctx)?.unwrap_or(caller_ctx);
-    let label = free_label(db, &session_label(agent, session, cwd))?;
+    let label = match label_override {
+        Some(want) => want.to_string(),
+        None => free_label(db, &session_label(agent, session, cwd))?,
+    };
     Ok(Placement { parent, supervisor: None, supervisor_ctx: caller_ctx, label, character, inherited: None })
 }
 
@@ -649,6 +1145,7 @@ fn place_subagent(
     subagent: &str,
     subagent_type: Option<&str>,
     character: Option<&str>,
+    label_override: Option<&str>,
     caller: &KjCaller,
     caller_ctx: ContextId,
 ) -> Result<Placement, String> {
@@ -671,7 +1168,10 @@ fn place_subagent(
         _ => performer_name(db, character, caller)?,
     };
     let parent_label = parent_row.label.clone().unwrap_or_else(|| parent.short());
-    let label = free_label(db, &subagent_label(&parent_label, subagent_type, subagent))?;
+    let label = match label_override {
+        Some(want) => want.to_string(),
+        None => free_label(db, &subagent_label(&parent_label, subagent_type, subagent))?,
+    };
     let supervisor = (caller_ctx != parent).then_some(parent);
     let inherited = Some(db.context_placement(parent).map_err(|e| e.to_string())?);
     Ok(Placement { parent, supervisor, supervisor_ctx: parent, label, character, inherited })
@@ -1980,5 +2480,331 @@ mod tests {
             assert!(!result.is_ok() && result.message().contains("not part of this context's work"), "{words:?}: {}", result.message());
         }
         assert!(e.d.dispatch(&argv(&["character", "list"]), &e.ann).await.is_ok(), "the person's own view is whole");
+    }
+
+    /// Set up a client-placed context under ann with an attached sidecar peer.
+    async fn setup_sidecar(d: &KjDispatcher, label: &str) -> (ContextId, KjCaller, KjCaller, kaijutsu_types::BlockId) {
+        let (root_ctx, ann_caller) = console(d);
+        let agent = PrincipalId::new();
+        let ctx = register_context(d, Some(label), Some(root_ctx), agent);
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                created_at: kaijutsu_types::now_millis() as i64,
+                ..character_row(agent, format!("{label}-agent"))
+            })
+            .unwrap();
+            db.write_context_character_client(ctx, agent, Some(root_ctx)).unwrap();
+        }
+        let blocks = d.block_store();
+        blocks.create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        let seed = blocks
+            .insert_block_as(
+                ctx,
+                None,
+                None,
+                kaijutsu_types::Role::User,
+                kaijutsu_types::BlockKind::Text,
+                "seed",
+                kaijutsu_types::Status::Done,
+                kaijutsu_types::ContentType::Plain,
+                Some(ann_caller.inv.principal_id),
+            )
+            .unwrap();
+        d.kernel()
+            .attach_peer(crate::peers::PeerConfig {
+                nick: format!("{}{}", crate::peers::DRIVER_NICK_PREFIX, ctx.to_hex()),
+                instance: format!("sidecar-{label}"),
+                principal: Some(agent),
+            })
+            .await
+            .unwrap();
+        let base = caller_with_context(ctx);
+        let sidecar_caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: agent, actor_id: agent, ..base.inv.clone() },
+            ..base
+        };
+        (ctx, ann_caller, sidecar_caller, seed)
+    }
+
+    #[tokio::test]
+    async fn attach_label_creates_matches_and_refuses_conflicts() {
+        let d = test_dispatcher().await;
+        let (_console, caller) = console(&d);
+
+        // Empty/whitespace label refused.
+        let bad = attach(&d, &caller, &["--character", "kohai-tester", "--label", "   "]).await;
+        assert!(!bad.is_ok() && bad.message().contains("--label"), "{}", bad.message());
+
+        // Explicit label applied on create.
+        let first = attach_ok(&d, &caller, &["--character", "kohai-tester", "--label", "custom-agy"]).await;
+        assert_eq!(first["label"], "custom-agy");
+
+        // Reattach with matching label succeeds.
+        let again = attach_ok(&d, &caller, &["--character", "kohai-tester", "--label", "custom-agy"]).await;
+        assert_eq!(again["created"], false);
+        assert_eq!(again["label"], "custom-agy");
+
+        // Reattach with mismatched label is refused.
+        let mismatch = attach(&d, &caller, &["--character", "kohai-tester", "--label", "other-name"]).await;
+        assert!(!mismatch.is_ok() && mismatch.message().contains("other-name"), "{}", mismatch.message());
+
+        // Second session claiming the live label is refused.
+        let conflict = d
+            .dispatch(
+                &argv(&[
+                    "session", "attach", "--agent", "agy-acp", "--session", "sess-conflict",
+                    "--character", "kohai-tester", "--label", "custom-agy",
+                ]),
+                &caller,
+            )
+            .await;
+        assert!(!conflict.is_ok() && conflict.message().contains("already used"), "{}", conflict.message());
+    }
+
+    #[tokio::test]
+    async fn sidecar_verbs_refuse_unauthorized_and_kernel_callers() {
+        let d = test_dispatcher().await;
+        let (ctx, _ann, _sidecar, _seed) = setup_sidecar(&d, "auth-check").await;
+        let stranger = PrincipalId::new();
+        let base = caller_with_context(ctx);
+        let stranger_caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: stranger, actor_id: stranger, ..base.inv.clone() },
+            ..base
+        };
+        let kernel_ctx = register_context(&d, Some("kernel-only"), None, stranger);
+        let kernel_base = caller_with_context(kernel_ctx);
+        let kernel_caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: stranger, actor_id: stranger, ..kernel_base.inv.clone() },
+            ..kernel_base
+        };
+
+        for args in [
+            vec!["session", "claim-turn"],
+            vec!["session", "wait-interrupt", "--turn-id", "00000000-0000-0000-0000-000000000001"],
+            vec!["session", "settle-turn", "--turn-id", "00000000-0000-0000-0000-000000000001", "--stop-reason", "end-turn"],
+            vec!["session", "gate-tool", "--tool", "Bash", "--args-json", "{}", "--description", "d"],
+            vec!["session", "abandon-ask", "--ask-id", "missing"],
+        ] {
+            assert!(!d.dispatch(&argv(&args), &stranger_caller).await.is_ok(), "stranger: {args:?}");
+            assert!(!d.dispatch(&argv(&args), &kernel_caller).await.is_ok(), "kernel ctx: {args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_drive_effort_wait_interrupt_and_settle_roundtrip() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        let (ctx, ann, sidecar, _seed) = setup_sidecar(&d, "roundtrip").await;
+
+        // Idle claim returns active=false.
+        let idle = data(&d.dispatch(&argv(&["session", "claim-turn"]), &sidecar).await);
+        assert_eq!(idle, serde_json::json!({ "active": false }));
+
+        // `persistent` effort is refused on sidecar contexts.
+        let bad_effort = d
+            .dispatch(&argv(&["drive", &ctx.to_hex(), "--prompt", "hi", "--effort", "persistent"]), &ann)
+            .await;
+        assert!(!bad_effort.is_ok() && bad_effort.message().contains("low, medium, high, or max"), "{}", bad_effort.message());
+
+        // Drive with --effort max and verify no provider_payload was written on the seed block.
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        let drive_res = d
+            .dispatch(&argv(&["drive", &ctx.to_hex(), "--prompt", "think hard", "--effort", "max"]), &ann)
+            .await;
+        assert!(drive_res.is_ok(), "{}", drive_res.message());
+        let seed_block = d.block_store().block_snapshots(ctx).unwrap().pop().unwrap();
+        assert!(seed_block.provider_payload.is_none(), "client context must not store provider_payload");
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), requested.recv()).await.unwrap().unwrap();
+        let claimed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let res = data(&d.dispatch(&argv(&["session", "claim-turn"]), &sidecar).await);
+                if res["active"] == true {
+                    return res;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(claimed["origin"], "autonomous");
+        assert_eq!(claimed["effort"], "max");
+        assert_eq!(claimed["reset_effort"], false);
+        assert_eq!(claimed["after_block_key"], seed_block.id.to_key());
+        let turn_id = claimed["turn_id"].as_str().unwrap().to_string();
+
+        // Wait-interrupt wakes on soft interrupt keeping held asks.
+        let d_wait = d.clone();
+        let sidecar_wait = sidecar.clone();
+        let tid_wait = turn_id.clone();
+        let waiter = tokio::spawn(async move {
+            data(&d_wait.dispatch(&argv(&["session", "wait-interrupt", "--turn-id", &tid_wait, "--timeout-ms", "5000"]), &sidecar_wait).await)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(d.kernel().turns().interrupt_keeping_asks(ctx));
+        let waited = waiter.await.unwrap();
+        assert_eq!(waited["interrupted"], true);
+        assert_eq!(waited["immediate"], false);
+        assert_eq!(waited["keep_held_asks"], true);
+
+        // Settle with token usage defaults cache_ttl_secs=300 for agy-acp.
+        let mut completed = d.kernel().turn_flows().subscribe("turn.completed");
+        let settled = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "settle-turn", "--turn-id", &turn_id, "--stop-reason", "cancelled-soft",
+                    "--output-block", &seed_block.id.to_key(),
+                    "--input-tokens", "1200", "--output-tokens", "300", "--cache-read-tokens", "400",
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(settled["settled"], true);
+        assert_eq!(settled["turn_id"], turn_id);
+        assert_eq!(settled["stop_reason"], "cancelled-soft");
+        assert!(!d.kernel().turn_in_flight(ctx));
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), completed.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev.payload, crate::flows::TurnFlow::Completed {
+            reason: crate::flows::TurnStopReason::Cancelled { immediate: false },
+            output_block_id: Some(_),
+            ..
+        }), "{ev:?}");
+
+        let usage = d.kernel_db().lock().get_context_usage(ctx).unwrap().unwrap();
+        assert_eq!(usage.provider, "agy-acp");
+        assert_eq!(usage.model, "agy");
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.cache_read_tokens, 400);
+        assert_eq!(usage.cache_ttl_secs, 300);
+
+        // --reset-effort clears the override and reports reset_effort=true.
+        let reset_res = d
+            .dispatch(&argv(&["drive", &ctx.to_hex(), "--prompt", "normal", "--reset-effort"]), &ann)
+            .await;
+        assert!(reset_res.is_ok(), "{}", reset_res.message());
+        let claimed2 = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let res = data(&d.dispatch(&argv(&["session", "claim-turn"]), &sidecar).await);
+                if res["active"] == true {
+                    return res;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(claimed2["reset_effort"], true);
+        assert!(claimed2["effort"].is_null());
+        let tid2 = claimed2["turn_id"].as_str().unwrap();
+        let failed = data(
+            &d.dispatch(
+                &argv(&["session", "settle-turn", "--turn-id", tid2, "--stop-reason", "failed", "--error", "boom"]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(failed["stop_reason"], "failed");
+        assert!(!d.kernel().turn_in_flight(ctx));
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gate_tool_bridges_to_ledger_and_abandon_ask_closes_pending_ask() {
+        let d = test_dispatcher().await;
+        let (ctx, ann, sidecar, _seed) = setup_sidecar(&d, "gate").await;
+
+        // First call opens a pending Origin::Hook ask and returns exit 0.
+        let first_res = d
+            .dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"b":2,"a":1}"#,
+                    "--description", "run a check",
+                ]),
+                &sidecar,
+            )
+            .await;
+        assert!(first_res.is_ok(), "{}", first_res.message());
+        let first = data(&first_res);
+        assert_eq!(first["verdict"], "pending");
+        let ask_id = first["ask_id"].as_str().unwrap().to_string();
+        {
+            let db = d.kernel_db().lock();
+            let row = approval_ledger::ask::get_approval(db.conn_for_ledger(), &ask_id).unwrap().unwrap();
+            assert_eq!(row.origin, approval_ledger::types::Origin::Hook);
+            assert_eq!(row.instance.as_deref(), Some("agy"));
+            assert_eq!(row.hook_id.as_deref(), Some("agy-acp"));
+            assert_eq!(row.authorized_label.as_deref(), Some("agy.run_command"));
+            assert_eq!(row.context_id, ctx.as_bytes());
+        }
+
+        // Reviewer allows with --remember always; identical canonical args now allow automatically.
+        let allow = d.dispatch(&argv(&["ledger", "allow", &ask_id, "--remember", "always"]), &ann).await;
+        assert!(allow.is_ok(), "{}", allow.message());
+        let second = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"a":1,"b":2}"#,
+                    "--description", "run a check again",
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(second["verdict"], "allowed", "{second}");
+
+        // Abandoning an already-resolved ask reports abandoned=false.
+        let resolved = data(&d.dispatch(&argv(&["session", "abandon-ask", "--ask-id", &ask_id]), &sidecar).await);
+        assert_eq!(resolved["abandoned"], false);
+
+        // Open a second pending ask and abandon it.
+        let third = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "write_file",
+                    "--args-json", r#"{"path":"/work/out.txt"}"#,
+                    "--description", "write output",
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(third["verdict"], "pending");
+        let ask2 = third["ask_id"].as_str().unwrap().to_string();
+        let mut ledger_sub = d.kernel().ledger_flows().subscribe("ledger.changed");
+        let abandoned = data(&d.dispatch(&argv(&["session", "abandon-ask", "--ask-id", &ask2]), &sidecar).await);
+        assert_eq!(abandoned["abandoned"], true);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), ledger_sub.recv()).await.is_ok());
+        let row2 = approval_ledger::ask::get_approval(d.kernel_db().lock().conn_for_ledger(), &ask2).unwrap().unwrap();
+        assert_eq!(row2.status, approval_ledger::types::ApprovalStatus::Abandoned);
+
+        // --instance namespaces asks per backend without colliding with agy.
+        let claude_gate = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--instance", "claude",
+                    "--tool", "Bash",
+                    "--args-json", r#"{"command":"ls"}"#,
+                    "--description", "list files",
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(claude_gate["verdict"], "pending");
+        let claude_ask = claude_gate["ask_id"].as_str().unwrap();
+        let claude_row = approval_ledger::ask::get_approval(d.kernel_db().lock().conn_for_ledger(), claude_ask).unwrap().unwrap();
+        assert_eq!(claude_row.instance.as_deref(), Some("claude"));
+        assert_eq!(claude_row.hook_id.as_deref(), Some("claude-acp"));
+        assert_eq!(claude_row.authorized_label.as_deref(), Some("claude.Bash"));
     }
 }

@@ -9,7 +9,7 @@
 //!   drift-a-summary-back). Preserves DTE history (the plain `fork_document`).
 //! - **Filtered fork** — any narrowing selection (`--preset window|spawn`, a
 //!   user patch, or ad-hoc `--include`/`--exclude` ranges; `--exclude <block>`
-//!   exact-key drops still ride here). Routes through `fork_document_filtered`.
+//!   exact-key drops and `--drop` still ride here). Uses `fork_document_slimmed`.
 //!   Last-N is spelled `--include end-N:` (the retired `--shallow`/`--depth`).
 //! - **Compact fork** (`--compact`) — distill a summary seed (`fork_compact`).
 
@@ -54,7 +54,7 @@ pub(crate) struct ForkArgs {
     /// Exclude from the fork (repeatable): a range or an exact block key.
     #[arg(long)]
     exclude: Vec<String>,
-    /// Drop bulk from the child: images, thinking, tool_results, or mcp:<server>.
+    /// Drop bulk from the child: media (image, audio, video; alias images), thinking, tool_results, or mcp:<server>.
     #[arg(long, value_delimiter = ',', conflicts_with = "compact")]
     drop: Vec<String>,
 }
@@ -63,7 +63,7 @@ pub(crate) struct ForkArgs {
 const DROP_LIMIT: usize = 1024;
 
 /// What `kj context rotate --migrate` drops when no `--drop` is given.
-pub(super) const MIGRATE_DROP: &[&str] = &["images", "tool_results", "thinking"];
+pub(super) const MIGRATE_DROP: &[&str] = &["media", "tool_results", "thinking"];
 
 /// The fork-time interval selection, resolved at the fork instant from the
 /// recalled preset patch (`base` + stored include/exclude rows) composed with
@@ -139,13 +139,13 @@ impl KjDispatcher {
         let mut spec = crate::blocks::DropSpec { limit: DROP_LIMIT, ..Default::default() };
         for entry in entries {
             match entry.trim() {
-                "images" => spec.images = true,
+                "media" | "images" => spec.images = true,
                 "thinking" => spec.thinking = true,
                 "tool_results" => spec.tool_results = true,
                 other => {
                     let Some(server) = other.strip_prefix("mcp:").filter(|s| !s.is_empty()) else {
                         return Err(format!(
-                            "--drop {other}: expected images, thinking, tool_results, mcp:<server>, or none alone"
+                            "--drop {other}: expected media (alias images), thinking, tool_results, mcp:<server>, or none alone"
                         ));
                     };
                     let binding = self.kernel_db().lock().get_context_binding(source).map_err(|e| e.to_string())?;
@@ -597,7 +597,7 @@ impl KjDispatcher {
                 ..Default::default()
             };
             self.block_store()
-                .fork_document_filtered(source_id, new_id, fork_ts, &filter)
+                .fork_document_slimmed(source_id, new_id, fork_ts, &filter, self.kernel().cas())
         } else {
             self.block_store().fork_document(source_id, new_id).map(|()| Default::default())
         };
@@ -1282,7 +1282,7 @@ mod tests {
         (call, insert_snapshot(d, ctx, result))
     }
 
-    /// `kj fork --drop` keeps every turn's shape and drops the bulk: images
+    /// `kj fork --drop` keeps every turn's shape and drops the bulk: media
     /// and thinking leave, a big result keeps its small fields and names the
     /// rest, a small result stays whole, and the marker says what was dropped.
     #[tokio::test]
@@ -1307,14 +1307,19 @@ mod tests {
             Some(serde_json::to_string(&envelope).unwrap()),
         );
         let (_, small_result) = insert_tool_pair(&d, source, model, "shell", "tiny", Some(r#"{"stdout":"tiny","exit_code":0}"#));
-        let mut image = BlockSnapshot::text(BlockId::new(source, model, 200), None, Role::Asset, "cafebeef");
-        image.content_type = ContentType::Media;
-        insert_snapshot(&d, source, image);
+        use kaijutsu_cas::ContentStore;
+        for (i, mime) in ["image/png", "audio/wav", "video/mp4"].into_iter().enumerate() {
+            let hash = d.kernel().cas().store(&vec![0; 4 + i], mime).unwrap();
+            let mut asset = BlockSnapshot::text(BlockId::new(source, model, 200 + i as u64), None, Role::Asset, hash.to_string());
+            asset.content_type = ContentType::Media;
+            insert_snapshot(&d, source, asset);
+        }
         insert_text(&d, source, model, "the file is all Bs");
 
         let c = performer_caller(&d, source);
+        assert_eq!(d.resolve_drop(source, &[s("media")]).unwrap(), d.resolve_drop(source, &[s("images")]).unwrap());
         let result = d
-            .dispatch(&[s("fork"), s("--name"), s("lean"), s("--drop"), s("images,tool_results,thinking")], &c)
+            .dispatch(&[s("fork"), s("--name"), s("lean"), s("--drop"), s("media,tool_results,thinking")], &c)
             .await;
         assert!(result.is_ok(), "fork --drop failed: {}", result.message());
 
@@ -1363,7 +1368,7 @@ mod tests {
         let marker = blocks.iter().find(|b| b.kind == BlockKind::Drift).expect("a fork marker");
         assert!(
             marker.content.contains("dropped 1 tool result bodies")
-                && marker.content.contains("1 images")
+                && marker.content.contains("3 media blocks")
                 && marker.content.contains("1 thinking blocks"),
             "the marker says what was dropped: {}",
             marker.content

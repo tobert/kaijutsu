@@ -26,6 +26,7 @@ mod refusal_ask;
 pub mod held_asks;
 pub(crate) mod remote_run;
 pub(crate) mod completion_notice;
+pub mod sidecar;
 pub mod turn_state;
 pub mod interrupt;
 pub mod llm_stream;

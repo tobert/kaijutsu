@@ -17,6 +17,8 @@ pub struct SessionAttach<'a> {
     pub agent: &'a str,
     /// The agent's id for the session.
     pub session: &'a str,
+    /// An explicit label for a new context.
+    pub label: Option<&'a str>,
     /// A subagent's id and type. A subagent inherits cwd and host from its
     /// session, so a subagent attach carries neither.
     pub subagent: Option<(&'a str, Option<&'a str>)>,
@@ -47,6 +49,9 @@ impl SessionAttach<'_> {
                 }
             }
             None => {
+                if let Some(label) = self.label.filter(|label| !label.is_empty()) {
+                    flag("--label", label);
+                }
                 if let Some(cwd) = self.cwd {
                     flag("--cwd", cwd);
                 }
@@ -188,6 +193,42 @@ mod tests {
         assert_eq!(attach.argv(), ["session", "attach", "--agent", "claude-code", "--session", "s1", "--subagent", "a1", "--type", "Explore"]);
         let bare = SessionAttach { agent: "kjc", session: "kjc", ..Default::default() };
         assert_eq!(bare.argv(), ["session", "attach", "--agent", "kjc", "--session", "kjc"]);
+    }
+
+    #[test]
+    fn a_top_level_attach_emits_label_only_when_non_empty_and_not_a_subagent() {
+        let labeled = SessionAttach {
+            agent: "agy-acp",
+            session: "s1",
+            label: Some("worker-1"),
+            ..Default::default()
+        };
+        assert_eq!(labeled.argv(), ["session", "attach", "--agent", "agy-acp", "--session", "s1", "--label", "worker-1"]);
+
+        let empty = SessionAttach {
+            agent: "agy-acp",
+            session: "s1",
+            label: Some(""),
+            ..Default::default()
+        };
+        assert_eq!(empty.argv(), ["session", "attach", "--agent", "agy-acp", "--session", "s1"]);
+
+        let unlabeled = SessionAttach {
+            agent: "agy-acp",
+            session: "s1",
+            label: None,
+            ..Default::default()
+        };
+        assert_eq!(unlabeled.argv(), ["session", "attach", "--agent", "agy-acp", "--session", "s1"]);
+
+        let subagent = SessionAttach {
+            agent: "agy-acp",
+            session: "s1",
+            label: Some("worker-1"),
+            subagent: Some(("a1", None)),
+            ..Default::default()
+        };
+        assert_eq!(subagent.argv(), ["session", "attach", "--agent", "agy-acp", "--session", "s1", "--subagent", "a1"]);
     }
 
     #[test]

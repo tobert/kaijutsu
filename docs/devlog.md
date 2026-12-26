@@ -1439,3 +1439,41 @@ final argv, and a caller who is not a person gets an ask only a person answers.
 One table holds every writing verb's decision, and a test fails when a new one
 has none. A person's allow of a shell ask still covers the literal calls in its
 text, so the old keys do not ask twice.
+## Managed 1:1 ACP sidecars (`kaijutsu-acp sidecar`) (December 26)
+
+Added a 1:1 managed ACP sidecar runner so Kaijutsu can drive stock coding
+agents signed into subscription plans (`agy acp` on Google AI Ultra,
+`@agentclientprotocol/claude-agent-acp` on Claude Pro/Max, or custom ACP v1
+agents) without changing `kaijutsu.capnp` or spawning agent processes inside
+`kaijutsu-server`.
+
+- **Kernel turn seam (`SidecarRegistry`, `driver/<context_id>` peer).** A
+  sidecar connects over SSH via `ActorHandle`, attaches a `ContextPlacement::Client`
+  context with `kj session attach --label`, and binds `driver/<full-32-hex-ctx>`.
+  While attached, `kj drive` (`--effort low|medium|high|max`, `--for`,
+  `--reset-effort`), `kj ping` and `kj board post --ping`, `kj drift push`,
+  `kj interrupt`, `kj context status`, and TUI submissions drive turns through
+  `kj session claim-turn`, `wait-interrupt`, `settle-turn` (defaulting
+  `cache_ttl_secs = 300` for `*-acp` providers with `input_tokens > 0`),
+  `gate-tool --instance`, and `abandon-ask`. Disconnecting the driver faults
+  any in-flight `TurnLease` and restores passive `client` hold behavior.
+- **Permission ledger bridge and session mirroring.** ACP
+  `session/request_permission` routes through `kj session gate-tool` to open
+  real `Origin::Hook` asks (`<instance>.<tool>`) attributed to the context's
+  performer, supporting `kj ledger allow --remember`, `kj ledger deny`, and
+  abandonment on `kj interrupt`. `gate_session_mirror` permits authoring
+  `PrincipalId::for_agent_session` blocks from the context's own seat or from
+  the owning person's verified `user` key while actively holding `driver/<ctx>`.
+- **Subscription safety and multi-host readiness.** `kaijutsu-acp sidecar`
+  scrubs `GEMINI_API_KEY`/`GOOGLE_API_KEY` (`agy`), `ANTHROPIC_API_KEY`
+  (`claude`), or all three (`custom`) unless `--allow-api-key-env` is passed;
+  requires `_meta.antigravity.tier` for Antigravity; disables Claude hook
+  settings via `_meta.claudeCode.options.settingSources = []`; suppresses
+  duplicate `kaijutsu` MCP `shell` blocks; derives default session IDs as
+  `<host>:<label>` for running sidecars across multiple hosts (`host-a`,
+  `host-b`); and adds `assets/defaults/skills/antigravity-sidecar/SKILL.md`
+  and `docs/acp-sidecar.md`.
+- **Ouroboros validation.** Alongside `acp-agent-fixture` (`--flavor agy|claude`),
+  `sidecar_e2e` drives a real child `kaijutsu-acp` across two kernels, checking
+  drift+drive prompt delivery, two-hop `Origin::Hook` ledger allow/deny and
+  rule audit rows, and two-hop cancel with ask abandonment.

@@ -81,6 +81,10 @@ fn list_contexts_reports_effort_copied_into_each_model_slot() {
         let result = kj.execute_kj_quiet(root, &config).await.unwrap();
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
         let explicit = create_context(&kj, "explicit").await.unwrap();
+        let copy = ["character", "create", "--from", PERFORMER, "second-reader"].map(String::from);
+        let result = kj.execute_kj_quiet(root, &copy).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let copied = create_context_as(&kj, "copied", "second-reader").await.unwrap();
 
         let contexts = kj.list_contexts().await.unwrap();
         let effort = |id| contexts.iter().find(|c| c.id == id).unwrap().hud.model_effort.as_deref();
@@ -88,6 +92,8 @@ fn list_contexts_reports_effort_copied_into_each_model_slot() {
         assert_eq!(effort(unset), None);
         assert_eq!(effort(inherited), Some("low"));
         assert_eq!(effort(explicit), Some("high"));
+        assert_eq!(effort(copied), Some("high"));
+        assert_eq!(contexts.iter().find(|c| c.id == copied).unwrap().performer.as_deref(), Some("second-reader"));
     });
 }
 

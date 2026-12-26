@@ -133,16 +133,19 @@ pub fn parse(text: &str) -> Result<AuthorityFile, AuthorityParseError> {
     Ok(AuthorityFile { native: placement("native", raw.native)?, client: placement("client", raw.client)? })
 }
 
-/// Read `<root>/<character>/<file>` (`authority.toml` or `config-writes.toml`)
+fn valid_character_path(character: &str) -> bool {
+    !character.contains('\\') && character.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+}
+
+/// Open `<root>/<character>/<file>` (`authority.toml` or `config-writes.toml`)
 /// without following a symlink at any component below `root`: each directory is opened with `O_NOFOLLOW` relative
 /// to its parent's descriptor, so nothing can be swapped in between a check and
 /// the read. `Ok(None)` only when a component is absent. A link, or a non-file
 /// where the file belongs, is an error: a path a context could have steered
 /// outside the rc tree must never be loaded.
-fn read_beneath(root: &Path, character: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+fn open_beneath(root: &Path, character: &str, file: &str) -> Result<Option<std::fs::File>, String> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
     use rustix::io::Errno;
-    use std::io::Read;
 
     let denied = |component: &str, errno: Errno| match errno {
         Errno::NOENT => None,
@@ -187,8 +190,14 @@ fn read_beneath(root: &Path, character: &str, file: &str) -> Result<Option<Vec<u
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(format!("{file} is not a regular file"));
     }
+    Ok(Some(std::fs::File::from(fd)))
+}
+
+fn read_beneath(root: &Path, character: &str, file: &str) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let Some(mut handle) = open_beneath(root, character, file)? else { return Ok(None) };
     let mut bytes = Vec::new();
-    std::fs::File::from(fd).read_to_end(&mut bytes).map_err(|e| format!("{file}: {e}"))?;
+    handle.read_to_end(&mut bytes).map_err(|e| format!("{file}: {e}"))?;
     Ok(Some(bytes))
 }
 
@@ -248,6 +257,14 @@ impl AuthorityService {
         Some(self.root.get_or_init(|| resolved))
     }
 
+    /// Check presence without reading the file or consuming a change that the
+    /// next authority check must observe to prune stale grants.
+    pub(crate) fn file_present(&self, character: &str) -> Result<bool, String> {
+        if !valid_character_path(character) { return Ok(false); }
+        let Some(root) = self.rc_root() else { return Ok(false) };
+        Ok(open_beneath(root, character, AUTHORITY_FILE)?.is_some())
+    }
+
     /// The character's current authority file: `None` when absent or when the
     /// name cannot map to a file (an empty, `.` or `..` segment, or a
     /// backslash), `Err` for an unreadable file or a parse error. A name's
@@ -264,10 +281,7 @@ impl AuthorityService {
     pub fn load_config_writes(&self, character: &str) -> Result<Vec<PathBuf>, String> {
         use crate::vfs::CONFIG_WRITES_FILE;
         let shown = format!("rc/{character}/{CONFIG_WRITES_FILE}");
-        if character.is_empty()
-            || character.contains('\\')
-            || character.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+        if !valid_character_path(character) {
             return Err(format!("{shown}: the character name maps to no file"));
         }
         let root = self.rc_root().ok_or_else(|| format!("{shown}: the rc root has no host directory"))?;
@@ -283,10 +297,7 @@ impl AuthorityService {
     /// [`Self::load`] that also reports whether the bytes differ from the
     /// cache (the first load counts) and the cache key.
     fn load_tracked(&self, character: &str) -> Result<Option<(Arc<AuthorityFile>, bool, PathBuf)>, String> {
-        if character.is_empty()
-            || character.contains('\\')
-            || character.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+        if !valid_character_path(character) {
             return Ok(None);
         }
         let root = self.rc_root().ok_or_else(|| "the rc root has no host directory".to_string())?;

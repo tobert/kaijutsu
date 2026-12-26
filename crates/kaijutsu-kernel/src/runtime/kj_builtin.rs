@@ -50,6 +50,11 @@ pub struct KjBuiltin {
     /// by `EmbeddedKaish::for_context_with_origin` for the real writable
     /// foreground model shell; absent everywhere else.
     shell_origin: Option<crate::invocation::ShellOrigin>,
+    /// Execution-start deadline cell of the enclosing shell tool call, when
+    /// the shell was built for a foreground call with a finite timeout. `kj
+    /// wait` clamps its own deadline below it so it returns its status instead
+    /// of being killed.
+    shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
 }
 
 /// The `kj` statements an approval confirms: each planned `kj` command of the
@@ -123,6 +128,7 @@ impl KjBuiltin {
         Self {
             dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved,
             shell_origin: None,
+            shell_deadline: None,
         }
     }
 
@@ -130,6 +136,16 @@ impl KjBuiltin {
     /// Only that builder calls this, and only for a foreground `Agent` shell.
     pub(crate) fn with_origin(mut self, origin: Option<crate::invocation::ShellOrigin>) -> Self {
         self.shell_origin = origin;
+        self
+    }
+
+    /// Attach the enclosing shell call's deadline cell. Only that builder
+    /// calls this.
+    pub(crate) fn with_shell_deadline(
+        mut self,
+        deadline: Option<crate::invocation::ShellDeadlineCell>,
+    ) -> Self {
+        self.shell_deadline = deadline;
         self
     }
 
@@ -533,7 +549,9 @@ impl Tool for KjBuiltin {
             Ok(inv) => inv,
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
-        let inv = inv.with_shell_origin(self.shell_origin.clone());
+        let shell_deadline = self.shell_deadline.as_ref().and_then(|cell| cell.get().copied());
+        let inv = inv.with_shell_origin(self.shell_origin.clone())
+            .with_shell_deadline(shell_deadline);
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;

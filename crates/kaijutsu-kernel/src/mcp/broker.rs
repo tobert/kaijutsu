@@ -4861,6 +4861,7 @@ mod tests {
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
             check: Default::default(),
+            shell_deadline: None,
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);
         assert!(futures::poll!(&mut call).is_pending());
@@ -4907,6 +4908,7 @@ mod tests {
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
             check: Default::default(),
+            shell_deadline: None,
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);
         assert!(futures::poll!(&mut call).is_pending());

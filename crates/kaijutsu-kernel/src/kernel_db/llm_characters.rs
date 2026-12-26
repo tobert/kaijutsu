@@ -504,6 +504,11 @@ impl KernelDb {
         self.set_character_column("accepts_pings", principal_id, Some(i64::from(accepts)))
     }
 
+    /// The current host file, independent of the character's durable latch.
+    pub(crate) fn character_authority_file_present(&self, name: &str) -> Result<bool, String> {
+        self.authority.as_ref().map_or(Ok(false), |service| service.file_present(name))
+    }
+
     /// Whether the kernel has loaded this character's authority file.
     pub fn character_authority_latched(&self, principal_id: PrincipalId) -> KernelDbResult<bool> {
         let flag: Option<i64> = self

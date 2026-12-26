@@ -148,7 +148,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
-        Self::for_context_with_origin(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None).await
+        Self::for_context_with_origin(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None).await
     }
 
     /// [`Self::for_context`] carrying the model shell's bound request origin.
@@ -165,6 +165,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
         origin: Option<crate::invocation::ShellOrigin>,
+        shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
     ) -> Result<Self> {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
@@ -244,7 +245,7 @@ impl EmbeddedKaish {
                     block_source,
                     privileged, read_only, approved,
                 );
-                let kj = kj.with_origin(origin);
+                let kj = kj.with_origin(origin).with_shell_deadline(shell_deadline);
                 tools.register(kj);
                 // The read-only interpreter replaces curl with an explicit
                 // refusal after tool registration.

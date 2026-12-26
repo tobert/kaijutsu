@@ -89,12 +89,19 @@ struct ServeArgs {
     kernel: String,
 
     /// Name this bridge's session yourself, for a script with no agent host
-    /// to name one: the context binds as agent `script`, and the same name
-    /// binds the same context on the next run. Falls back to
-    /// `KAIJUTSU_SESSION`. Without it, a hook event or Claude Code's session
-    /// file names the session.
+    /// to name one: the context binds as agent `script` unless `--agent` or
+    /// `KAIJUTSU_AGENT` overrides it, and the same name binds the same context
+    /// on the next run. Falls back to `KAIJUTSU_SESSION`. Without it, a hook
+    /// event or Claude Code's session file names the session.
     #[arg(long)]
     session: Option<String>,
+
+    /// Agent host name recorded when `--session` binds a context. Falls back
+    /// to `KAIJUTSU_AGENT`; a flag wins over its variable. Defaults to `script`
+    /// when `--session` is set, which returns structured tool envelopes; any
+    /// other agent name returns model-facing text. Ignored without `--session`.
+    #[arg(long)]
+    agent: Option<String>,
 
     /// Unix socket path for the hook listener.
     /// Default: $XDG_RUNTIME_DIR/kaijutsu/hook-{ppid}.sock
@@ -205,7 +212,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             let session = args.session.clone().or_else(|| {
                 std::env::var("KAIJUTSU_SESSION").ok().filter(|value| !value.trim().is_empty())
             });
-            let agent_name = if session.is_some() { Some("script") } else { detected_agent_name };
+            let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
+            let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
+            let (agent_name, structured_output) =
+                resolve_session_agent(session.as_deref(), explicit_agent, detected_agent_name);
             KaijutsuMcp::connect(
                 &args.host,
                 args.port,
@@ -221,7 +231,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
             }))
             // A script reads the envelope; an agent host's model reads text.
-            .with_structured_output(session.is_some())
+            .with_structured_output(structured_output)
         } else {
             tracing::info!("Starting with in-memory store");
             KaijutsuMcp::new()
@@ -264,6 +274,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // was recorded and never cleared; see
         // `HookListener::archive_if_session_ended`.
         if let Some(listener) = hook_listener.lock().ok().and_then(|g| g.clone()) {
+            listener.finish_subagent_mirrors().await;
             listener.archive_if_session_ended().await;
         }
 
@@ -468,6 +479,31 @@ async fn run_hook_client(args: HookArgs) -> Result<()> {
     Ok(())
 }
 
+/// Pick the explicit agent host from `--agent`, falling back to a non-empty
+/// `KAIJUTSU_AGENT`. Whitespace-only values count as unset.
+fn resolve_explicit_agent<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
+    flag.filter(|value| !value.trim().is_empty())
+        .or_else(|| env.filter(|value| !value.trim().is_empty()))
+}
+
+/// Resolve `(agent_name, structured_output)` for `KaijutsuMcp::connect`.
+/// With `--session`, the default agent is `script` (which receives structured
+/// envelopes); naming any other agent returns model-facing text. Without
+/// `--session`, the detected hosting agent is used with text output.
+fn resolve_session_agent<'a>(
+    session: Option<&str>,
+    explicit_agent: Option<&'a str>,
+    detected_agent_name: Option<&'a str>,
+) -> (Option<&'a str>, bool) {
+    if session.is_some() {
+        let agent = explicit_agent.filter(|value| !value.trim().is_empty()).or(Some("script"));
+        let structured_output = agent == Some("script");
+        (agent, structured_output)
+    } else {
+        (detected_agent_name, false)
+    }
+}
+
 /// Basenames `ssh` itself tries automatically when no `-i` is given — the
 /// files a human's own login almost certainly uses. A `--key-file` naming
 /// one of these under the user's `~/.ssh` is a personal key pressed into
@@ -573,6 +609,53 @@ mod tests {
     fn known_hosts_verification_is_on_unless_asked_otherwise() {
         let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect"]).expect("bare --connect parses");
         assert!(!cli.serve.insecure, "skipping verification must be opt-in");
+    }
+
+    #[test]
+    fn session_agent_resolution_handles_default_flag_env_and_detected_host() {
+        assert_eq!(resolve_session_agent(Some("s1"), None, Some("claude-code")), (Some("script"), true));
+        assert_eq!(resolve_session_agent(Some("s1"), Some("agy-acp"), Some("claude-code")), (Some("agy-acp"), false));
+        assert_eq!(resolve_session_agent(Some("s1"), Some("script"), None), (Some("script"), true));
+        assert_eq!(resolve_session_agent(Some("s1"), Some("   "), None), (Some("script"), true));
+        assert_eq!(resolve_session_agent(None, Some("agy-acp"), Some("claude-code")), (Some("claude-code"), false));
+        assert_eq!(resolve_session_agent(None, None, None), (None, false));
+    }
+
+    #[test]
+    fn explicit_agent_prefers_flag_over_env_and_ignores_blanks() {
+        assert_eq!(resolve_explicit_agent(Some("agy-acp"), Some("env-agent")), Some("agy-acp"));
+        assert_eq!(resolve_explicit_agent(None, Some("agy-acp")), Some("agy-acp"));
+        assert_eq!(resolve_explicit_agent(Some("  "), Some("agy-acp")), Some("agy-acp"));
+        assert_eq!(resolve_explicit_agent(None, Some("")), None);
+        assert_eq!(resolve_explicit_agent(None, None), None);
+    }
+
+    #[test]
+    fn agent_flag_parses_with_session_and_defaults_to_none() {
+        let with_agent = Cli::try_parse_from(["kaijutsu-mcp", "--connect", "--session", "s1", "--agent", "agy-acp"])
+            .expect("--agent parses alongside --session");
+        assert_eq!(with_agent.serve.session.as_deref(), Some("s1"));
+        assert_eq!(with_agent.serve.agent.as_deref(), Some("agy-acp"));
+        assert_eq!(
+            resolve_session_agent(
+                with_agent.serve.session.as_deref(),
+                resolve_explicit_agent(with_agent.serve.agent.as_deref(), None),
+                None,
+            ),
+            (Some("agy-acp"), false),
+        );
+
+        let without_agent = Cli::try_parse_from(["kaijutsu-mcp", "--connect", "--session", "s1"])
+            .expect("--session parses without --agent");
+        assert_eq!(without_agent.serve.agent, None);
+        assert_eq!(
+            resolve_session_agent(
+                without_agent.serve.session.as_deref(),
+                resolve_explicit_agent(without_agent.serve.agent.as_deref(), Some("agy-acp")),
+                None,
+            ),
+            (Some("agy-acp"), false),
+        );
     }
 
     // -- is_default_personal_key_path / personal_key_warning --

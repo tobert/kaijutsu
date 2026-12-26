@@ -17,6 +17,13 @@ name = "mcp-fixture"
 path = "src/bin/mcp_fixture.rs"
 required-features = ["test-fixtures"]
 
+[[bin]]
+# A scriptable ACP v1 agent fixture for `tests/sidecar_e2e.rs`
+# (`CARGO_BIN_EXE_acp-agent-fixture`). Not part of a release build.
+name = "acp-agent-fixture"
+path = "src/bin/acp_agent_fixture.rs"
+required-features = ["test-fixtures"]
+
 [features]
 # Builds `mcp-fixture`, which the client-declared MCP server test in
 # `tests/kernel_e2e.rs` launches. Without it that test is ignored and says why.
@@ -34,12 +41,13 @@ kaijutsu-telemetry.workspace = true
 # behind `unstable_protocol_v2`, which we deliberately leave OFF (docs/acp.md,
 # "Version stance"). Default features only: every `unstable_*` schema type is
 # off-limits here.
-agent-client-protocol = { version = "5.5", features = ["stdio"] }
+agent-client-protocol = { version = "5.5", features = ["stdio", "process"] }
 
 # `time` on top of the workspace set: the connect wait is bounded by a
 # timeout, and relying on another crate's feature unification for that would
 # be a build that breaks the day this crate is compiled alone.
 tokio = { workspace = true, features = ["time"] }
+tokio-util = { workspace = true }
 parking_lot = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -59,6 +67,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # `tests/kernel_e2e.rs` stands up a real kernel with the server's bootstrap,
 # scripts its model with the kernel's mock backend, and drives the
 # `kaijutsu-acp` binary over stdio.
+approval-ledger.workspace = true
 kaijutsu-server.workspace = true
 kaijutsu-kernel = { workspace = true, features = ["test-mock", "test-util"] }
 russh.workspace = true

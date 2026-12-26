@@ -5664,6 +5664,7 @@ async fn everyday_submissions_are_judged_not_held() {
         ("kj drift push review-lane 'Status: the parser tests pass.'", 1),
         ("kj drift push review-lane 'Please review the parser change when you are free.'", 1),
         ("kj board post . --title 'Parser' 'The parser fix is ready for review.'", 1),
+        ("kj board post . --title 'Parser' --ping review-lane 'Please take a look.'", 1),
         ("kj handoff note done", 1),
         ("for f in a b c; do echo $f; done", 1),
         ("X=$(pwd); echo \"$X\"", 1),

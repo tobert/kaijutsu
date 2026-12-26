@@ -194,9 +194,21 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj drive: {why}"));
         }
 
-        let record = match self.effort_record(target, &parsed) {
-            Ok(record) => record,
-            Err(why) => return KjResult::Err(format!("kj drive: {why}")),
+        let is_client = self.kernel_db().lock().context_placement(target)
+            .is_ok_and(|p| p == crate::kernel_db::ContextPlacement::Client);
+        if is_client && score.is_some() {
+            return KjResult::Err("kj drive: --score-at is not supported on client-placed contexts".into());
+        }
+        let (record, sidecar_effort) = if is_client {
+            match self.sidecar_effort(target, &parsed) {
+                Ok(effort) => (None, effort),
+                Err(why) => return KjResult::Err(format!("kj drive: {why}")),
+            }
+        } else {
+            match self.effort_record(target, &parsed) {
+                Ok(record) => (record, None),
+                Err(why) => return KjResult::Err(format!("kj drive: {why}")),
+            }
         };
 
         // A wake leaves a busy context alone before it writes anything. The
@@ -287,7 +299,8 @@ impl KjDispatcher {
                     caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
                 ) {
                     Ok(id) => {
-                        if record.is_some()
+                        if !is_client
+                            && record.is_some()
                             && let Err(e) = self.block_store().set_provider_payload(target, &id, record)
                         {
                             return KjResult::Err(format!(
@@ -306,6 +319,14 @@ impl KjDispatcher {
             None => tail,
         };
 
+        let prev_effort = if let Some(effort) = sidecar_effort.clone() {
+            match self.kernel().sidecars().swap_pending_effort(target, Some(effort)) {
+                Ok(prev) => Some(prev),
+                Err(error) => return KjResult::Err(format!("kj drive: turn was not admitted: {error}")),
+            }
+        } else {
+            None
+        };
         let request = crate::runtime::turn_request::TurnRequest {
             score,
             context_id: target, after_block_id: after, content: seed,
@@ -318,9 +339,19 @@ impl KjDispatcher {
         };
         let (turn_id, work_id) = match admitted {
             Ok(crate::runtime::turn_request::TurnAdmission::Accepted { turn_id, work_id }) => (turn_id, work_id),
-            Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) if parsed.if_idle => return Self::drive_busy(target),
+            Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) if parsed.if_idle => {
+                if let Some(prev) = prev_effort {
+                    let _ = self.kernel().sidecars().swap_pending_effort(target, prev);
+                }
+                return Self::drive_busy(target);
+            }
             Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => unreachable!("explicit drive admits a turn"),
-            Err(error) => return KjResult::Err(format!("kj drive: turn was not admitted: {error}")),
+            Err(error) => {
+                if let Some(prev) = prev_effort {
+                    let _ = self.kernel().sidecars().swap_pending_effort(target, prev);
+                }
+                return KjResult::Err(format!("kj drive: turn was not admitted: {error}"));
+            }
         };
 
         // Identify the driven context by a compact handle in the message.
@@ -336,6 +367,37 @@ impl KjDispatcher {
                 "work_id": work_id,
             })),
         }
+    }
+
+    /// Effort instruction for a driver-attached client context.
+    fn sidecar_effort(
+        &self,
+        _target: kaijutsu_types::ContextId,
+        args: &DriveArgs,
+    ) -> Result<Option<crate::runtime::sidecar::SidecarEffort>, String> {
+        use crate::llm::effort;
+        use crate::runtime::sidecar::SidecarEffort;
+        if args.reset_effort {
+            return Ok(Some(SidecarEffort::Reset));
+        }
+        let Some(level) = &args.effort else { return Ok(None) };
+        if !matches!(level.as_str(), "low" | "medium" | "high" | "max") {
+            return Err("--effort: sidecar contexts support low, medium, high, or max".into());
+        }
+        let expires_at_ms = match &args.span {
+            None => None,
+            Some(span) => {
+                let ms = super::ledger::parse_since_duration_ms(span)
+                    .ok()
+                    .filter(|ms| (1..=effort::LONGEST_SPAN_MS).contains(ms))
+                    .ok_or_else(|| format!("--for: '{span}' is not a length up to 24h, such as `90m` or `8h`"))?;
+                Some(kaijutsu_types::now_millis() as i64 + ms)
+            }
+        };
+        Ok(Some(SidecarEffort::Set {
+            level: level.clone(),
+            expires_at_ms,
+        }))
     }
 
     /// What the seed asks for with `--effort`, `--for` and `--reset-effort`.

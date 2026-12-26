@@ -18,6 +18,7 @@ use kaijutsu_types::PrincipalId;
 use tokio_util::sync::CancellationToken;
 
 use super::{effect, KjCaller, KjDispatcher, KjResult};
+use crate::kernel_db::{CharacterRow, KernelDb, KernelDbError, KernelDbResult};
 use crate::mcp::{Capability, InstanceId};
 
 /// The `tool` an ask raised here records. With `Origin::KjVerb` it marks an
@@ -61,7 +62,8 @@ const VERBS: &[(&str, Rule)] = &[
         open: &["context", "egress_deny", "cwd", "env"],
     }),
     ("character create", Rule::Flags {
-        person: &["root", "model", "rc_dir", "guardian"],
+        // A copy takes the template's model, guardian and rc directory.
+        person: &["root", "model", "rc_dir", "guardian", "from"],
         open: &["name", "max_tokens"],
     }),
     ("character set", Rule::Flags {
@@ -220,6 +222,10 @@ const VERBS: &[(&str, Rule)] = &[
     ("drive", Rule::Open),
     ("ping", Rule::Open),
     ("session attach", Rule::Open),
+    // A sidecar's own turn and its tools' asks, in its own context.
+    ("session settle-turn", Rule::Open),
+    ("session gate-tool", Rule::Open),
+    ("session abandon-ask", Rule::Open),
     ("interrupt", Rule::Open),
     ("xr whisper", Rule::Open),
     ("xr choices", Rule::Open),
@@ -374,6 +380,27 @@ fn moves_with_a_label(gated: &Gated) -> bool {
     })
 }
 
+/// What `kj character create --from` would copy from `template`, one line each.
+fn template_lines(db: &KernelDb, template: &CharacterRow) -> KernelDbResult<Vec<String>> {
+    let backend = |id| Ok::<_, KernelDbError>(db.get_backend(id)?.map_or_else(|| "a removed backend".to_string(), |row| row.name));
+    let mut lines = vec![
+        format!("from: character {} = {}", template.name, template.principal_id.to_hex()),
+        format!("  rc directory: {}", template.rc_dir.as_deref().unwrap_or("none")),
+    ];
+    lines.push(match db.get_character_guardian(template.principal_id)? {
+        Some(id) => format!("  guardian: {} = {}", db.get_character(id)?.map_or_else(String::new, |row| row.name), id.to_hex()),
+        None => "  guardian: none".to_string(),
+    });
+    // The rows whole: any of their settings is copied, so any change asks again.
+    if let Some(row) = db.get_character_model(template.principal_id)? {
+        lines.push(format!("  model: {}/{} {row:?}", backend(row.backend_id)?, row.model));
+    }
+    for row in db.list_character_slots(template.principal_id)? {
+        lines.push(format!("  slot {}: {}/{} {row:?}", row.role, backend(row.backend_id)?, row.model));
+    }
+    Ok(lines)
+}
+
 /// The action word and path of a `hook add` whose body is a file.
 fn hook_file(gated: &Gated) -> Option<(String, String)> {
     if gated.leaf != "hook add" {
@@ -475,9 +502,10 @@ impl KjDispatcher {
         }
         let file = hook_file(&gated);
         // A person who allowed the command text saw a path, not the file; a
-        // label, not the context it names when the command runs; and an ask
-        // id, not what a rule would be learned from.
-        if person_allowed && file.is_none() && !moves_with_a_label(&gated) && gated.leaf != "ledger allow" {
+        // label, not the context it names when the command runs; a template,
+        // not what it holds; and an ask id, not what a rule would be learned
+        // from.
+        if person_allowed && file.is_none() && !moves_with_a_label(&gated) && !gated.given("from") && gated.leaf != "ledger allow" {
             return Hold::Run;
         }
         match self.refusal_before_the_ask(&gated, argv, caller).await {
@@ -601,6 +629,11 @@ impl KjDispatcher {
                 lines.push(format!("{arg}: character {word} = {}", sheet.principal_id.to_hex()));
             }
         }
+        if gated.leaf == "character create" && let Some(query) = gated.value("from") {
+            let template = super::character::resolve_template(&db, query)
+                .map_err(|e| KjResult::Err(format!("{name}: --from: {e}")))?;
+            lines.extend(template_lines(&db, &template).map_err(|e| KjResult::Err(format!("{name}: --from: {e}")))?);
+        }
         Ok(lines)
     }
 
@@ -681,7 +714,7 @@ impl KjDispatcher {
             }
             "character create" => {
                 cap(Capability::ConfigWrite, "character")?;
-                if !["root", "model", "rc_dir", "guardian"].iter().any(|flag| gated.given(flag)) {
+                if !["root", "model", "rc_dir", "guardian", "from"].iter().any(|flag| gated.given(flag)) {
                     // The directory defaults to the name, so that name picks
                     // it as `--rc` would. An existing character is returned
                     // unchanged, and a name with no directory is refused.
@@ -895,6 +928,11 @@ mod tests {
 
     /// Open verbs that take an argument named like a covered one.
     const OPEN_EXCEPTIONS: &[(&str, &str)] = &[
+        // When a price takes effect.
+        ("price set", "from"),
+        ("price set-tool", "from"),
+        // The label on a sidecar's own usage report.
+        ("session settle-turn", "model"),
         // Names the model or judge that one call asks; nothing is bound.
         ("backend decide", "model"),
         ("decide ask", "model"),

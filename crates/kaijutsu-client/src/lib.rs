@@ -52,7 +52,7 @@ pub use context_feed::{
     ContextChange, ContextDelivery, ContextMirror, FeedEvent, HydrateError, MAX_BUFFERED_DELIVERIES, MirrorError,
     VersionedChange, context_feed_channel,
 };
-pub use context_create::{CreateContextError, CreatedContext, ParentChoice, ParentSource, archive_runs_from, choose_parent, context_archive_argv, context_create_argv, context_id_from_create_result};
+pub use context_create::{ArchiveError, CreateContextError, CreatedContext, ParentChoice, ParentSource, archive_runs_from, choose_parent, context_archive_argv, context_create_argv, context_id_from_create_result};
 pub use session_attach::{AttachError, AttachedSession, SessionAttach};
 pub use document_store::{DocumentEntry, DocumentStore, FeedSignal};
 pub use rehydrate::{RehydrateKind, RehydrateRequest, RehydrateTracker};

@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use kaijutsu_types::{ContextId, ContextState, PrincipalId, SessionId};
 
 use super::{KjCaller, KjDispatcher, KjResult};
-use crate::kernel_db::{CharacterRow, ContextRow};
+use crate::kernel_db::{CharacterRow, ContextRow, KernelDb, KernelDbError, KernelDbResult};
 
 /// The label of a root's MCP hub is this prefix and the root's name.
 pub const MCP_HUB_LABEL_PREFIX: &str = "mcp/";
@@ -30,13 +30,17 @@ pub(crate) struct CharacterArgs {
 
 #[derive(Subcommand, Debug)]
 enum CharacterCommand {
-    /// Create a character: mint a fresh principal id and write its sheet
-    /// row. Idempotent on the name — creating an existing name returns the
-    /// existing row rather than erroring or minting a second principal for
-    /// the same name.
+    /// Create a character with a fresh principal id. An existing name returns
+    /// its sheet unchanged.
     Create {
         /// The character's kernel-owned given name.
         name: String,
+        /// Copy a live, non-root character's rc directory, model and settings,
+        /// secondary slots and default guardian. Use the full name or a unique
+        /// prefix of the name or short id. History, character gate rules and
+        /// host-only authority.toml stay with the template. Conflicts with --root.
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "root")]
+        from: Option<String>,
         /// Create a person: a root character, with a root console and an MCP
         /// hub. Its contexts run no model turns.
         #[arg(long)]
@@ -44,21 +48,23 @@ enum CharacterCommand {
         /// The character's model as `<backend>/<model>`, split at the first
         /// `/`, as `kj character show` prints it (for example
         /// `deepseek/deepseek-flash`). `kj backend list` names the backends
-        /// and `kj models` lists their models. A root runs no model.
+        /// and `kj models` lists their models. Replaces the template's entire
+        /// primary model, including its settings. A root runs no model.
         #[arg(long, value_name = "BACKEND/MODEL")]
         model: Option<String>,
-        /// Maximum RESPONSE tokens of the character's model. Needs --model.
-        /// Omit to read it from the model's `kj backend model set` row.
+        /// Maximum response tokens. Requires --model. Omit to use the
+        /// backend model's limit.
         #[arg(long = "max-tokens", requires = "model")]
         max_tokens: Option<u64>,
         /// The directory under `/config/rc/` whose lifecycle scripts this
         /// character's contexts run. It needs a runnable `create` script; `lib`
-        /// is reserved, and `person` is for a root only. Default: the
-        /// character's name, or `person` for a root, checked the same way.
+        /// is reserved, and `person` is for a root only. Defaults to the
+        /// template's directory with --from, `person` for a root, otherwise
+        /// the character's name.
         #[arg(long = "rc", value_name = "DIR")]
         rc_dir: Option<String>,
-        /// Default guardian character that judges this character's gated shell
-        /// submissions. Takes effect immediately on live contexts.
+        /// Default guardian for gated shell submissions. Overrides the
+        /// template's guardian.
         #[arg(long, value_name = "CHARACTER")]
         guardian: Option<String>,
     },
@@ -158,6 +164,54 @@ enum CharacterCommand {
     },
 }
 
+pub(super) fn resolve_template(db: &KernelDb, query: &str) -> Result<CharacterRow, String> {
+    if query.is_empty() {
+        return Err("name a template character".to_string());
+    }
+    let rows = db.list_characters(true).map_err(|e| e.to_string())?;
+    let items = rows.iter().map(|row| (row.principal_id, Some(row.name.as_str())));
+    let id = kaijutsu_types::resolve_prefix(items, query).map_err(|e| match e {
+        kaijutsu_types::PrefixError::NoMatch(_) => format!("no character matches '{query}'; see `kj character list`"),
+        other => other.to_string(),
+    })?;
+    let row = rows.into_iter().find(|row| row.principal_id == id).expect("resolved from these rows");
+    if row.retired_at.is_some() {
+        return Err(format!("'{}' is retired; choose a live character", row.name));
+    }
+    if row.root {
+        return Err(format!("'{}' is a root character; a person cannot be a template", row.name));
+    }
+    Ok(row)
+}
+
+fn copy_template_bindings(
+    db: &KernelDb,
+    template: &CharacterRow,
+    principal_id: PrincipalId,
+    inherit_model: bool,
+    inherit_guardian: bool,
+) -> KernelDbResult<()> {
+    // Rc validation awaited outside the lock. Don't mix a checked directory
+    // with bindings from a different, retired or newly promoted character.
+    if !db.get_character(template.principal_id)?.is_some_and(|now| {
+        !now.root && now.retired_at.is_none() && now.name == template.name && now.rc_dir == template.rc_dir
+    }) {
+        return Err(KernelDbError::Validation(format!("template '{}' changed during creation; retry", template.name)));
+    }
+    if inherit_model && let Some(mut model) = db.get_character_model(template.principal_id)? {
+        model.principal_id = principal_id;
+        db.set_character_model(&model)?;
+    }
+    if inherit_guardian && let Some(guardian) = db.get_character_guardian(template.principal_id)? {
+        db.set_character_guardian(principal_id, Some(guardian))?;
+    }
+    for mut slot in db.list_character_slots(template.principal_id)? {
+        slot.principal_id = principal_id;
+        db.set_character_slot(&slot)?;
+    }
+    Ok(())
+}
+
 fn root_lifecycle_caller(
     caller: &KjCaller,
     character: PrincipalId,
@@ -204,8 +258,8 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            CharacterCommand::Create { name, root, model, max_tokens, rc_dir, guardian } => {
-                self.character_create(&name, root, model.as_deref(), max_tokens, rc_dir.as_deref(), guardian.as_deref(), caller).await
+            CharacterCommand::Create { name, root, model, max_tokens, rc_dir, guardian, from } => {
+                self.character_create(&name, root, model.as_deref(), max_tokens, rc_dir.as_deref(), guardian.as_deref(), from.as_deref(), caller).await
             }
             CharacterCommand::List { all, json } => self.character_list(all, json),
             CharacterCommand::Show { name } => self.character_show(&name),
@@ -290,18 +344,34 @@ impl KjDispatcher {
         max_tokens: Option<u64>,
         rc_dir: Option<&str>,
         guardian: Option<&str>,
+        from: Option<&str>,
         caller: &KjCaller,
     ) -> KjResult {
         let model = match model.map(super::slot::split_backend_model).transpose() {
             Ok(m) => m,
             Err(e) => return KjResult::Err(format!("kj character create: --model: {e}")),
         };
-        // An existing name returns unchanged below, so its directory is not
-        // checked.
+        // An existing name returns unchanged below, without applying a template
+        // or checking its directory. Check the name again after rc validation.
         let exists = matches!(self.kernel_db().lock().get_character_by_name(name), Ok(Some(_)));
-        // A new character's directory, named or defaulted, must be one a
-        // context can run.
-        let default_rc_dir = if root { kaijutsu_types::paths::PERSON_RC_DIR } else { name };
+        let template = if !exists && let Some(query) = from {
+            match resolve_template(&self.kernel_db().lock(), query) {
+                Ok(template) => Some(template),
+                Err(e) => return KjResult::Err(format!("kj character create: --from: {e}")),
+            }
+        } else {
+            None
+        };
+        let default_rc_dir = match &template {
+            Some(t) if rc_dir.is_none() => match t.rc_dir.as_deref().filter(|dir| !dir.is_empty()) {
+                Some(dir) => dir,
+                None => return KjResult::Err(format!(
+                    "kj character create: --from: '{}' has no rc directory; name one with --rc '<dir>'", t.name
+                )),
+            },
+            _ if root => kaijutsu_types::paths::PERSON_RC_DIR,
+            _ => name,
+        };
         if !exists
             && let Err(e) = self.check_rc_dir(rc_dir.unwrap_or(default_rc_dir), root).await
         {
@@ -322,12 +392,14 @@ impl KjDispatcher {
             let db = self.kernel_db().lock();
             match db.get_character_by_name(name) {
                 Ok(Some(existing)) => {
-                    let mut note = if model.is_some() {
+                    let mut note = if from.is_some() {
+                        "; its configuration is unchanged (--from only applies to new characters)".to_string()
+                    } else if model.is_some() {
                         format!("; its model is unchanged (`kj character model set '{name}' BACKEND/MODEL` changes it)")
                     } else {
                         String::new()
                     };
-                    if rc_dir.is_some() {
+                    if rc_dir.is_some() && from.is_none() {
                         note.push_str(&format!("; its rc directory is unchanged (`kj character set '{name}' --rc DIR` changes it)"));
                     }
                     return KjResult::ok_with_data(
@@ -385,48 +457,54 @@ impl KjDispatcher {
                 root,
                 rc_dir: Some(rc_dir.unwrap_or(default_rc_dir).to_string()),
             };
-            if let Err(e) = db.insert_character(&row) {
-                return KjResult::Err(format!("kj character create: {e}"));
-            }
-            if let Some(gid) = guardian_id
-                && let Err(e) = db.set_character_guardian(row.principal_id, Some(gid))
-            {
-                return KjResult::Err(format!(
-                    "kj character create: created {name} ({}) but could not bind guardian: {e}",
-                    row.principal_id.short()
-                ));
-            }
-            if let Some((backend_id, model_id)) = model_row
-                && let Err(e) = db.set_character_model(&crate::kernel_db::CharacterModelRow {
-                    principal_id: row.principal_id,
-                    backend_id,
-                    model: model_id,
-                    max_tokens: max_tokens.map(|v| v as i64),
-                    temperature: None,
-                    top_p: None,
-                    effort: None,
-                    thinking_budget: None,
-                    thinking_style: None,
-                    decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
-                })
-            {
-                return KjResult::Err(format!(
-                    "kj character create: created {name} ({}) but could not set its model: {e}; \
-                     `kj character model set '{name}' BACKEND/MODEL` sets it",
-                    row.principal_id.short()
-                ));
+            if let Err(e) = db.in_transaction(|db| {
+                db.insert_character(&row)?;
+                if let Some(template) = &template {
+                    copy_template_bindings(db, template, row.principal_id, model_row.is_none(), guardian_id.is_none())?;
+                }
+                if let Some(gid) = guardian_id {
+                    db.set_character_guardian(row.principal_id, Some(gid))?;
+                }
+                if let Some((backend_id, model_id)) = model_row {
+                    db.set_character_model(&crate::kernel_db::CharacterModelRow {
+                        principal_id: row.principal_id,
+                        backend_id,
+                        model: model_id,
+                        max_tokens: max_tokens.map(|v| v as i64),
+                        temperature: None,
+                        top_p: None,
+                        effort: None,
+                        thinking_budget: None,
+                        thinking_style: None,
+                        decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
+                    })?;
+                }
+                Ok(())
+            }) {
+                return KjResult::Err(format!("kj character create: {e}; nothing was created"));
             }
             row
         };
         if !root {
-            let with_model = match &model {
-                Some((backend, model_id)) => format!(" with model {backend}/{model_id}"),
-                None => String::new(),
-            };
-            return KjResult::ok_with_data(
-                format!("created {name} ({}){with_model}", row.principal_id.short()),
-                character_to_json(&row),
-            );
+            let mut message = format!("created {name} ({})", row.principal_id.short());
+            if let Some(template) = &template {
+                message.push_str(&format!(" from '{}'", template.name));
+            }
+            if let Some((backend, model_id)) = &model {
+                message.push_str(&format!(" with model {backend}/{model_id}"));
+            }
+            if let Some(template) = &template {
+                match self.kernel_db().lock().character_authority_file_present(&template.name) {
+                    Ok(true) => message.push_str(&format!(
+                        "\nnote: host-only authority.toml on {:?} was not copied", template.name
+                    )),
+                    Ok(false) => {}
+                    Err(_) => message.push_str(&format!(
+                        "\nnote: could not check host-only authority.toml on {:?}; no authority file was copied", template.name
+                    )),
+                }
+            }
+            return KjResult::ok_with_data(message, character_to_json(&row));
         }
         let root_ctx = match self.ensure_root_context(row.principal_id, caller).await {
             Ok(ctx) => ctx,
@@ -1576,8 +1654,7 @@ mod tests {
     use super::super::KjResult;
     use crate::mcp::ContextToolBinding;
     use kaijutsu_types::PrincipalId;
-    use crate::kj::test_helpers::s;
-    use crate::kj::test_helpers::character_row;
+    use crate::kj::test_helpers::{argv, character_row, s, TEST_PERFORMER};
 
     /// `test_dispatcher()` lacks `self_arc` and the broker's db handle, so
     /// tests needing a root context's rc `create` lifecycle to persist bindings
@@ -1710,6 +1787,190 @@ mod tests {
 
         let all = d.kernel_db().lock().list_characters(true).unwrap();
         assert_eq!(all.iter().filter(|sheet| sheet.name == "hajime").count(), 1, "only one row must exist for the name");
+    }
+
+    async fn template_dispatcher() -> super::super::KjDispatcher {
+        let d = test_dispatcher().await;
+        for name in ["original", "other"] {
+            crate::test_backends::backend(&d.kernel_db().lock(), name, "openai", None, None, None, true);
+        }
+        for args in [
+            &["character", "create", "watch", "--rc", "actor"][..],
+            &["character", "create", "backup", "--rc", "actor"],
+            &["character", "create", "reader", "--rc", "actor", "--guardian", "watch"],
+            &["character", "model", "set", "reader", "original/chat", "--max-tokens", "4096",
+              "--effort", "high", "--temperature", "0.3", "--top-p", "0.9", "--thinking-budget", "1024",
+              "--thinking-style", "budget", "--context-cap", "32000", "--preview-kib", "12",
+              "--verbosity", "low", "--reasoning-summary", "concise", "--replay-phase", "off"],
+            &["character", "slot", "set", "reader", "distill", "other/summary", "--max-tokens", "512", "--effort", "low"],
+            &["character", "slot", "set", "reader", "audio", "original/listen", "--temperature", "0.2"],
+        ] {
+            let result = d.dispatch(&argv(args), &test_caller()).await;
+            assert!(result.is_ok(), "{args:?}: {result:?}");
+        }
+        d
+    }
+
+    #[tokio::test]
+    async fn create_from_copies_configuration_but_starts_a_new_history() {
+        let d = template_dispatcher().await;
+        d.kernel_db().lock().seed_test_root_console().unwrap();
+        let mut caller = person_caller();
+        caller.inv.context_id = None;
+        let note = d.dispatch(&argv(&["handoff", "note", "--for", "reader", "original history"]), &caller).await;
+        assert!(note.is_ok(), "{note:?}");
+        let source = sheet(&d, "reader");
+        let result = d.dispatch(&argv(&["character", "create", "--from", "read", "copy"]), &caller).await;
+        assert!(result.is_ok(), "{result:?}");
+        let copy = sheet(&d, "copy");
+        assert_ne!(source.principal_id, copy.principal_id);
+        assert_eq!(copy.rc_dir.as_deref(), Some("actor"));
+        assert!(!copy.root);
+        assert_eq!((copy.handoff_ctx, copy.root_ctx, copy.console_ctx, copy.mcp_hub_ctx), (None, None, None, None));
+        {
+            let db = d.kernel_db().lock();
+            let mut model = db.get_character_model(source.principal_id).unwrap().unwrap();
+            model.principal_id = copy.principal_id;
+            assert_eq!(db.get_character_model(copy.principal_id).unwrap(), Some(model));
+            let mut slots = db.list_character_slots(source.principal_id).unwrap();
+            assert_eq!(slots.len(), 2);
+            for slot in &mut slots { slot.principal_id = copy.principal_id; }
+            assert_eq!(db.list_character_slots(copy.principal_id).unwrap(), slots);
+            let watch = db.get_character_by_name("watch").unwrap().unwrap();
+            assert_eq!(db.get_character_guardian(copy.principal_id).unwrap(), Some(watch.principal_id));
+        }
+        let note = d.dispatch(&argv(&["handoff", "note", "--for", "copy", "new history"]), &caller).await;
+        assert!(note.is_ok(), "{note:?}");
+        assert_ne!(source.handoff_ctx.unwrap(), sheet(&d, "copy").handoff_ctx.unwrap());
+        let tail = d.dispatch(&argv(&["handoff", "tail", "copy"]), &caller).await;
+        assert!(tail.message().contains("new history") && !tail.message().contains("original history"), "{tail:?}");
+    }
+
+    #[tokio::test]
+    async fn create_from_replaces_the_whole_model_and_keeps_secondary_slots() {
+        let d = template_dispatcher().await;
+        let backup = sheet(&d, "backup").principal_id;
+        for (name, limit) in [("default-limit", None), ("explicit-limit", Some(2048))] {
+            let mut args = argv(&["character", "create", name, "--from", "reader", "--rc", "supervisor",
+                "--model", "other/new", "--guardian", "backup"]);
+            if let Some(limit) = limit { args.extend([s("--max-tokens"), limit.to_string()]); }
+            let result = d.dispatch(&args, &test_caller()).await;
+            assert!(result.is_ok(), "{result:?}");
+            let copy = sheet(&d, name);
+            assert_eq!(copy.rc_dir.as_deref(), Some("supervisor"));
+            let db = d.kernel_db().lock();
+            let id = copy.principal_id;
+            assert_eq!(db.get_character_guardian(id).unwrap(), Some(backup));
+            let model = db.get_character_model(id).unwrap().unwrap();
+            assert_eq!(model.backend_id, db.get_backend_by_name("other").unwrap().unwrap().backend_id);
+            assert_eq!(model.model, "new");
+            assert_eq!(model.max_tokens, limit);
+            assert_eq!((model.effort, model.temperature, model.top_p, model.thinking_budget, model.thinking_style),
+                (None, None, None, None, None));
+            assert_eq!((model.context_cap, model.preview_kib, model.verbosity, model.reasoning_summary, model.replay_phase, model.decide),
+                (None, None, None, None, None, None));
+            assert_eq!(db.list_character_slots(id).unwrap().len(), 2);
+            assert_eq!(db.get_character_slot(id, "distill").unwrap().unwrap().max_tokens, Some(512));
+        }
+    }
+
+    #[tokio::test]
+    async fn create_from_refuses_invalid_templates_and_root_creation() {
+        let d = test_dispatcher().await;
+        let old = PrincipalId::new();
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&character_row(old, "prior")).unwrap();
+            db.retire_character(old, 1).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(s("actor")), ..character_row(PrincipalId::new(), "reader")
+            }).unwrap();
+            db.insert_character(&character_row(PrincipalId::new(), "reader-two")).unwrap();
+        }
+        for (template, why) in [
+            ("ann", "root"), ("prior", "retired"), ("missing", "no character"), ("read", "ambiguous"), ("reader-two", "--rc"),
+        ] {
+            let result = d.dispatch(&argv(&["character", "create", "--from", template, "copy"]), &test_caller()).await;
+            let KjResult::Err(message) = result else { panic!("{template}: {result:?}") };
+            assert!(message.contains(template) && message.contains(why), "{template}: {message}");
+            assert!(d.kernel_db().lock().get_character_by_name("copy").unwrap().is_none());
+        }
+        let root = d.dispatch(&argv(&["character", "create", "--from", "reader", "copy", "--root"]), &test_caller()).await;
+        assert!(!root.is_ok() && root.message().contains("--root"), "{root:?}");
+        let exact = d.dispatch(&argv(&["character", "create", "--from", "reader", "copy"]), &test_caller()).await;
+        assert!(exact.is_ok(), "{exact:?}");
+    }
+
+    #[tokio::test]
+    async fn create_from_leaves_an_existing_character_unchanged() {
+        let d = template_dispatcher().await;
+        let before = sheet(&d, "backup");
+        let result = d.dispatch(&argv(&["character", "create", "--from", "reader", "backup", "--rc", "missing"]), &test_caller()).await;
+        let KjResult::Ok { message, data: Some(data), .. } = result else { panic!("{result:?}") };
+        assert!(message.contains("already exists") && message.contains("unchanged"), "{message}");
+        assert_eq!(data["principal_id"], before.principal_id.to_hex());
+        assert_eq!(sheet(&d, "backup"), before);
+        let db = d.kernel_db().lock();
+        assert!(db.get_character_model(before.principal_id).unwrap().is_none());
+        assert!(db.list_character_slots(before.principal_id).unwrap().is_empty());
+        assert!(db.get_character_guardian(before.principal_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn create_from_leaves_no_partial_sheet_if_a_slot_fails() {
+        let d = template_dispatcher().await;
+        d.kernel_db().lock().conn_for_ledger().execute_batch(
+            "CREATE TEMP TRIGGER fail_slot BEFORE INSERT ON character_slots WHEN NEW.role = 'distill'
+             BEGIN SELECT RAISE(ABORT, 'slot refused'); END;"
+        ).unwrap();
+        let result = d.dispatch(&argv(&["character", "create", "--from", "reader", "copy"]), &test_caller()).await;
+        assert!(!result.is_ok() && result.message().contains("slot refused"), "{result:?}");
+        assert!(d.kernel_db().lock().get_character_by_name("copy").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn create_from_notes_only_the_templates_current_host_file() {
+        use crate::kj::authority_tests::{FILE, Rig};
+        let rig = Rig::new(None).await;
+        let note = format!("note: host-only authority.toml on \"{TEST_PERFORMER}\" was not copied");
+        for (name, contents) in [("copy", FILE), ("other", "not valid toml")] {
+            rig.write(contents);
+            let result = rig.run(&["character", "create", "--from", &rig.performer.short(), name], &test_caller()).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(result.message().lines().nth(1), Some(note.as_str()));
+            assert!(!rig.root.path().join(name).join("authority.toml").exists());
+            let copy = sheet(&rig.d, name);
+            assert!(!rig.d.kernel_db().lock().character_authority_latched(copy.principal_id).unwrap());
+        }
+        assert!(!rig.d.kernel_db().lock().character_authority_latched(rig.performer).unwrap());
+        rig.d.kernel_db().lock().latch_character_authority(rig.performer).unwrap();
+        std::fs::remove_file(rig.root.path().join(TEST_PERFORMER).join("authority.toml")).unwrap();
+        let result = rig.run(&["character", "create", "--from", TEST_PERFORMER, "another"], &test_caller()).await;
+        assert!(result.is_ok() && !result.message().contains("authority.toml"), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn create_from_json_is_the_new_sheet_through_kaish() {
+        use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+        use crate::runtime::embedded_kaish::EmbeddedKaish;
+        let d = rc_capable_dispatcher().await;
+        let context = super::super::test_helpers::register_root_context(&d);
+        let caller = person_caller();
+        let shell = EmbeddedKaish::for_context(
+            &d, "create-from", ShellIdentity { requester: caller.inv.principal_id, performer: caller.inv.actor_id,
+                reviewer: None, context, session: caller.inv.session_id },
+            ShellPolicy::Agent, ShellCwd::Context, None, std::sync::Arc::new(crate::runtime::synthesis::NoopBlockSource),
+        ).await.unwrap();
+        let result = shell.execute_with_options(&format!("kj character create --from '{TEST_PERFORMER}' 'copy' --json"),
+            kaish_kernel::ExecuteOptions::default()).await.unwrap();
+        assert!(result.ok(), "{result:?}");
+        let json: serde_json::Value = serde_json::from_str(&result.text_out()).unwrap();
+        let copy = sheet(&d, "copy");
+        assert_eq!(json, serde_json::json!({
+            "principal_id": copy.principal_id.to_hex(), "name": "copy", "created_at": copy.created_at,
+            "root": false, "rc_dir": "actor", "retired_at": null, "root_ctx": null,
+            "handoff_ctx": null, "console_ctx": null, "mcp_hub_ctx": null,
+        }));
     }
 
     /// Characters have no type: `--type` and `--no-type` are rejected, and
@@ -2880,6 +3141,8 @@ mod tests {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
         for (argv, needle) in [
+            (vec!["character", "create", "--help"], "--from <TEMPLATE>"),
+            (vec!["character", "create", "--help"], "host-only authority.toml"),
             (vec!["character", "create", "--help"], "--model <BACKEND/MODEL>"),
             (vec!["character", "create", "--help"], "--rc <DIR>"),
             (vec!["character", "set", "--help"], "--console <CONTEXT>"),

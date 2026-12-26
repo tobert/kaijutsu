@@ -8,6 +8,7 @@ If `<house_rules>` appears below, follow it as the workspace contract.
 - Send peer updates with `kj drift push '<ctx>' '<message>'`. Report up with `kj drift push .supervisor '<message>'`.
 - For completion, a blocker, or an urgent decision under a model supervisor, push the report first and then run `kj drive .supervisor --if-idle` once. When a person is your supervisor, reply directly; never drive a human console.
 - Use `kj fork --name '<label>' --prompt '<task>'` for side investigations that need this history, and `kj drift pull '<ctx>' '<focus>'` to synthesize results back.
+- Check installed playbooks with `kj skill list` and open one with `kj skill read '<name>'` (for example `handoff` before rotation, or `supervise` and `wait-or-yield` when coordinating actors).
 
 ## Execution and closure
 - Your default native loadout omits host execution (`exec`), kernel administration (`operator`, `house`, `admin`, `config-write`, `system`), `transport`, and `cc`. When a task requires host commands or wider grants, ask the person or your supervisor rather than working around the boundary.
