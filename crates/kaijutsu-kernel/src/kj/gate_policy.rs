@@ -1551,9 +1551,21 @@ impl GateConfig {
         out
     }
 
-    /// Every key with a verdict, for inspection: `(section, key, verdict)`,
-    /// the section as the file spells it.
-    #[cfg(test)]
+    /// The keys of this file that equal one in a `gate.toml` an earlier
+    /// kernel shipped, each as `[section] verdict "key"`. Seeding does not
+    /// replace an installed file, so these stay until a person removes them.
+    pub(crate) fn earlier_default_keys(&self) -> Vec<String> {
+        const SHIPPED_EARLIER: &str = include_str!("gate_shipped_keys.tsv");
+        let earlier: std::collections::HashSet<&str> = SHIPPED_EARLIER.lines().collect();
+        self.entries()
+            .into_iter()
+            .filter(|(section, key, verdict)| earlier.contains(format!("{section}\t{verdict}\t{key}").as_str()))
+            .map(|(section, key, verdict)| format!("{section} {verdict} \"{key}\""))
+            .collect()
+    }
+
+    /// Every key with a verdict: `(section, key, verdict)`, the section as
+    /// the file spells it.
     pub(crate) fn entries(&self) -> Vec<(String, String, &'static str)> {
         let sections = [Section::Global, Section::Root]
             .into_iter()

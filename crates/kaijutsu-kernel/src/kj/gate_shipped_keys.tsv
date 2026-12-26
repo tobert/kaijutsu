@@ -1,0 +1,103 @@
+[global]	allow	kj block append
+[global]	allow	kj block create
+[global]	allow	kj board edit
+[global]	allow	kj board post
+[global]	allow	kj board reopen
+[global]	allow	kj board reply
+[global]	allow	kj board resolve
+[global]	allow	kj handoff note
+[global]	allow	kj ping
+[global]	allow	kj stage exclude
+[global]	allow	kj stage include
+[global]	allow	kj yield
+[global]	allow	rg
+[global]	allow	wc
+[global]	ask	git push
+[global]	ask	kj config reset
+[global]	ask	kj rc add
+[global]	ask	kj rc rm
+[global]	deny	dd
+[rc.actor]	allow	kj drift push
+[rc.astra]	allow	kj board archive
+[rc.astra]	allow	kj board create
+[rc.astra]	allow	kj board pin
+[rc.astra]	allow	kj board promote
+[rc.astra]	allow	kj board unpin
+[rc.astra]	allow	kj context create
+[rc.astra]	allow	kj context rotate
+[rc.astra]	allow	kj drift push
+[rc.astra]	allow	kj drive
+[rc.astra]	allow	kj fork
+[rc.banto]	allow	kj board archive
+[rc.banto]	allow	kj board create
+[rc.banto]	allow	kj board pin
+[rc.banto]	allow	kj board promote
+[rc.banto]	allow	kj board set
+[rc.banto]	allow	kj board unpin
+[rc.banto]	allow	kj context create
+[rc.banto]	allow	kj context rotate
+[rc.banto]	allow	kj drift push
+[rc.banto]	allow	kj drive
+[rc.banto]	allow	kj fork
+[rc.banto]	allow	kj price set
+[rc.banto]	allow	kj price set-tool
+[rc.claude]	allow	kj drift push
+[rc.coder]	allow	git branch
+[rc.coder]	allow	git diff
+[rc.coder]	allow	git log
+[rc.coder]	allow	git rev-parse
+[rc.coder]	allow	git show
+[rc.coder]	allow	git status
+[rc.coder]	allow	kj drift push
+[rc.companion]	allow	shell
+[rc.companion]	allow	shell_write
+[rc.director]	allow	kj context create
+[rc.director]	allow	kj drive
+[rc.director]	allow	kj fork
+[rc.director]	allow	kj price set
+[rc.gemini]	allow	kj drift push
+[rc.mcp]	allow	kj context archive
+[rc.mcp]	allow	kj context create
+[rc.mcp]	allow	kj drive
+[rc.mcp]	allow	kj session attach
+[rc.reviewer]	allow	cargo check
+[rc.reviewer]	allow	cargo test
+[rc.reviewer]	allow	git blame
+[rc.reviewer]	allow	git diff
+[rc.reviewer]	allow	git log
+[rc.reviewer]	allow	git rev-parse
+[rc.reviewer]	allow	git show
+[rc.reviewer]	allow	git status
+[rc.reviewer]	allow	kj drift push
+[rc.reviewer]	ask	cargo clippy
+[rc.senpai]	allow	kj board archive
+[rc.senpai]	allow	kj board create
+[rc.senpai]	allow	kj board pin
+[rc.senpai]	allow	kj board promote
+[rc.senpai]	allow	kj board unpin
+[rc.senpai]	allow	kj context create
+[rc.senpai]	allow	kj context rotate
+[rc.senpai]	allow	kj drift push
+[rc.senpai]	allow	kj drive
+[rc.senpai]	allow	kj fork
+[rc.senpai]	allow	kj price set
+[rc.senpai]	allow	kj price set-tool
+[rc.supervisor]	allow	kj board archive
+[rc.supervisor]	allow	kj board create
+[rc.supervisor]	allow	kj board pin
+[rc.supervisor]	allow	kj board promote
+[rc.supervisor]	allow	kj board unpin
+[rc.supervisor]	allow	kj context create
+[rc.supervisor]	allow	kj context rotate
+[rc.supervisor]	allow	kj drift push
+[rc.supervisor]	allow	kj drive
+[rc.supervisor]	allow	kj fork
+[rc.toolie]	deny	kj context create
+[root]	allow	kj board archive
+[root]	allow	kj board create
+[root]	allow	kj board pin
+[root]	allow	kj board promote
+[root]	allow	kj board set
+[root]	allow	kj board unpin
+[root]	allow	kj price set
+[root]	allow	kj price set-tool

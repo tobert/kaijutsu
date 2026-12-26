@@ -485,6 +485,17 @@ impl KjDispatcher {
                 "[guardian] house_rules_tokens no longer does anything: a judge is not shown AGENTS.md".to_string(),
             );
         }
+        let old = cfg.earlier_default_keys();
+        if !old.is_empty() {
+            guardian_warnings.push(format!(
+                "{} key(s) equal a default an earlier kernel shipped, and still decide without a judge: {}. \
+                 `kj config reset '{}'` removes them, together with your own keys and settings in this file, \
+                 so copy those out first",
+                old.len(),
+                old.join(", "),
+                gate_policy::GATE_CONFIG_FILE
+            ));
+        }
         if cfg.sets_ignored_allow_at() {
             guardian_warnings.push(
                 "allow_at no longer does anything: a decisions judge is judged by [guardian] likely_at, unlikely_at, \
@@ -1144,6 +1155,34 @@ mod tests {
             assert!(checked.is_ok(), "{}", checked.message());
             assert!(checked.message().contains("house_rules_tokens no longer does anything"), "{}", checked.message());
         }
+    }
+
+    /// The keys a file holds that equal a default shipped earlier are named
+    /// with the command that removes them, and the file is left as it was.
+    #[tokio::test]
+    async fn gate_check_names_the_keys_an_earlier_default_left() {
+        let d = test_dispatcher_rc().await;
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        let gate_path = std::path::PathBuf::from(kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE));
+        let file = "[global]\nallow = [\"kj yield\", \"mine\"]\n[rc.coder]\nallow = [\"cargo test\"]\ndeny = [\"kj yield\"]\n";
+        d.kernel().vfs().write_all(&gate_path, file.as_bytes()).await.unwrap();
+        let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(checked.is_ok(), "{}", checked.message());
+        let message = checked.message();
+        assert!(message.contains("[global] allow \"kj yield\""), "{message}");
+        assert!(message.contains("kj config reset 'gate.toml'") && message.contains("your own"), "{message}");
+        assert!(!message.contains("\"mine\"") && !message.contains("deny \"kj yield\""), "{message}");
+        assert_eq!(d.kernel().vfs().read_all(&gate_path).await.unwrap(), file.as_bytes(), "nothing changes by itself");
+
+        let shipped = crate::config_seed::DEFAULT_GATE_CONFIG;
+        d.kernel().vfs().write_all(&gate_path, shipped.as_bytes()).await.unwrap();
+        let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(!checked.message().contains("earlier kernel"), "{}", checked.message());
     }
 
     /// A guardian whose model row cannot be read is reported, not passed over.

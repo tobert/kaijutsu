@@ -38,7 +38,7 @@ The shipped file has no `allow`, `ask` or `deny` key, so whatever the built-in
 rules and learned rules do not decide goes to the judge, which reads what the
 command will do. The keys keep
 working for an operator who writes them. A file an earlier kernel seeded keeps
-its keys until it is reset (`kj config reset gate.toml`).
+its keys until it is reset (`kj config reset gate.toml`). `kj gate check` names the keys that equal an earlier default.
 
 **A kernel with no guardian asks a person about every shell command that the
 built-in rules, a learned rule or an operator's key does not decide**, which is
