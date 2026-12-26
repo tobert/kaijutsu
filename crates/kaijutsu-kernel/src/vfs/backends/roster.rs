@@ -58,11 +58,12 @@
 //! the directory listing).
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::segments;
 use crate::roster::{RosterRow, RosterStore};
 use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
 
@@ -135,22 +136,8 @@ impl RosterFs {
         Self { roster }
     }
 
-    fn segments(path: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for c in path.components() {
-            match c {
-                Component::Normal(s) => out.push(s.to_string_lossy().to_string()),
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            }
-        }
-        out
-    }
-
     fn resolve(&self, path: &Path) -> VfsResult<Resolved> {
-        let segs = Self::segments(path);
+        let segs = segments(path);
         match segs.as_slice() {
             [] => Ok(Resolved::Root),
             [s] if s == INDEX_NAME => Ok(Resolved::Index(false)),
@@ -319,7 +306,7 @@ impl VfsOps for RosterFs {
     }
 
     async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
-        Err(VfsError::NotASymlink(Self::segments(path).join("/")))
+        Err(VfsError::NotASymlink(segments(path).join("/")))
     }
 
     // ── writes: read-only by construction ──────────────────────────────────

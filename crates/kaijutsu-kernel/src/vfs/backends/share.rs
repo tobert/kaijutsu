@@ -17,7 +17,7 @@
 //! this registry's sessions ride.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -34,6 +34,7 @@ use kaijutsu_types::share::{GENERATION_EXTENSION, GenerationReply, GenerationReq
 use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 
+use super::segments;
 use crate::vfs::{
     DirEntry, FileAttr, FileType, STREAM_CHUNK_SIZE, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
 };
@@ -720,25 +721,8 @@ enum Route {
 /// collides in practice.
 const INDEX_NAME: &str = "index";
 
-/// Lexically clean a mount-relative path into `Normal` components — same
-/// discipline as every other backend's path resolution in this crate
-/// (`CasFs::segments`, the forward SFTP adapter's `canonicalize`).
-fn clean_components(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-        }
-    }
-    out
-}
-
 fn route(path: &Path) -> Route {
-    let comps = clean_components(path);
+    let comps = segments(path);
     match comps.as_slice() {
         [] => Route::Root,
         [name] if name == INDEX_NAME => Route::Index,

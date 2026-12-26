@@ -10,11 +10,12 @@
 //! that price a turn. The columns are `crate::price_csv`'s. Prices change
 //! through `kj price`, which checks authority; this view refuses writes.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::segments;
 use crate::kernel_db::KernelDb;
 use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
 
@@ -42,16 +43,7 @@ impl PricesFs {
 
     /// The file `path` names, or `None` for the directory itself.
     fn resolve(path: &Path) -> VfsResult<Option<View>> {
-        let mut names = Vec::new();
-        for c in path.components() {
-            match c {
-                Component::Normal(s) => names.push(s.to_string_lossy()),
-                Component::ParentDir => {
-                    names.pop();
-                }
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            }
-        }
+        let names = segments(path);
         match names.as_slice() {
             [] => Ok(None),
             [name] if name == CURRENT => Ok(Some(View::Current)),

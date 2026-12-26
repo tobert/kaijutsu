@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::SystemTime;
 
+use super::clamp;
 use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::VfsOps;
 use crate::vfs::types::{DirEntry, FileAttr, FileType, MountKind, SetAttr, StatFs};
@@ -81,25 +82,6 @@ impl MemoryBackend {
         }
     }
 
-    /// Normalize a path: remove leading `/`, resolve `.` and `..`.
-    fn normalize(path: &Path) -> PathBuf {
-        let mut result = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::RootDir => {}
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    result.pop();
-                }
-                std::path::Component::Normal(s) => {
-                    result.push(s);
-                }
-                std::path::Component::Prefix(_) => {}
-            }
-        }
-        result
-    }
-
     /// Ensure all parent directories exist.
     fn ensure_parents(&self, path: &Path) -> VfsResult<()> {
         let mut entries = self
@@ -128,7 +110,7 @@ impl MemoryBackend {
 #[async_trait]
 impl VfsOps for MemoryBackend {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
         let entries = self
             .entries
             .read()
@@ -146,7 +128,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn readdir(&self, path: &Path) -> VfsResult<Vec<DirEntry>> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
         let entries = self
             .entries
             .read()
@@ -197,7 +179,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn read(&self, path: &Path, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
         let entries = self
             .entries
             .read()
@@ -221,7 +203,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
         let entries = self
             .entries
             .read()
@@ -235,7 +217,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> VfsResult<u32> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         let mut entries = self
             .entries
@@ -271,7 +253,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn create(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         // Ensure parent directories exist
         self.ensure_parents(&normalized)?;
@@ -300,7 +282,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn mkdir(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         // Ensure parent directories exist
         self.ensure_parents(&normalized)?;
@@ -324,7 +306,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn unlink(&self, path: &Path) -> VfsResult<()> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         if normalized.as_os_str().is_empty() {
             return Err(VfsError::permission_denied("cannot remove root"));
@@ -348,7 +330,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn rmdir(&self, path: &Path) -> VfsResult<()> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         if normalized.as_os_str().is_empty() {
             return Err(VfsError::permission_denied("cannot remove root"));
@@ -384,8 +366,8 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> VfsResult<()> {
-        let from_normalized = Self::normalize(from);
-        let to_normalized = Self::normalize(to);
+        let from_normalized = clamp(from);
+        let to_normalized = clamp(to);
 
         // Ensure parent of destination exists
         self.ensure_parents(&to_normalized)?;
@@ -433,7 +415,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         let mut entries = self
             .entries
@@ -457,7 +439,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn setattr(&self, path: &Path, set: SetAttr) -> VfsResult<FileAttr> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         let mut entries = self
             .entries
@@ -510,7 +492,7 @@ impl VfsOps for MemoryBackend {
     }
 
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
-        let normalized = Self::normalize(path);
+        let normalized = clamp(path);
 
         // Ensure parent directories exist
         self.ensure_parents(&normalized)?;
