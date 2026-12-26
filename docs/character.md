@@ -118,6 +118,8 @@ model assignments. Ask for the proposed diff before authorizing changes.
   by a guardian or council judge. Only `--context-window`, `--max-tokens`, `--effort`,
   `--thinking-budget` and `--thinking-style` are available. `--clear` may
   unset the last four. No provider extras, embeddings or connection changes.
+  Each edit waits for a person, like any other `kj backend` write
+  ([the rule](approval-identity.md)).
 - `kj character list|show`, `kj rc list|show|plan`, `kj config list|show`
   and `kj gate status|check`.
 

@@ -647,6 +647,11 @@ impl KjDispatcher {
             self.kernel_db().lock().is_live_person(caller.inv.actor_id)
                 .map_err(|e| KjResult::Err(format!("kj {}: {e}", gated.leaf)))
         };
+        // `catalog` opens these verbs for reading; a write is refused, and not
+        // asked about. `kj backend` has one write it does open.
+        if let Some(verb @ ("rc" | "config" | "character")) = gated.leaf.split(' ').next() {
+            self.require_non_catalog_entry(caller, verb)?;
+        }
         match gated.leaf.as_str() {
             "rc add" | "rc rm" => {
                 // A path the verb would refuse writes nothing.
@@ -673,7 +678,7 @@ impl KjDispatcher {
             "hook add" | "hook remove" => cap(Capability::ConfigWrite, "hook")?,
             "backend set" | "backend remove" | "backend model set" | "backend model remove"
             | "backend login" | "backend logout" => {
-                cap(Capability::ConfigWrite, "backend")?;
+                self.backend_write_refusal(&argv[1..], caller).await?;
                 if self.is_catalog_keeper(caller) && self.is_catalog_edit(gated).await? {
                     return Ok(Before::Run);
                 }

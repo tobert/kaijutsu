@@ -88,7 +88,9 @@ set`; an ask for a tool call allows that tool call only.
 - **The catalog keeper.** Prepared, and nobody holds it yet: `backend model
   set` that changes only `context_window`, `max_tokens`, `effort`,
   `thinking_budget` or `thinking_style` on an existing row no guardian or judge
-  runs would open no ask for the human-only config agent.
+  runs would open no ask for the human-only config agent. Until then a caller
+  with only `catalog` is asked about such an edit and refused any other
+  `kj backend` write.
 - **Written grants.** `kj rc add` and `rm` under a path the character's
   `config-writes.toml` lists open no ask.
 - **Standing rules.** By the RPC that answers asks, only a person with a `user`

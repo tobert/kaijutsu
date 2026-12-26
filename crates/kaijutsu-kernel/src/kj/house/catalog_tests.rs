@@ -27,6 +27,13 @@ async fn ok(d: &KjDispatcher, caller: &KjCaller, cmd: &[&str]) -> String {
     result.message().to_string()
 }
 
+/// A catalog edit of a model row: held for a person, and run once allowed.
+async fn ok_when_allowed(d: &KjDispatcher, caller: &KjCaller, cmd: &[&str]) {
+    denied(d, caller, cmd, "a person's approval").await;
+    let result = d.dispatch_allowed(&argv(cmd), caller, true).await;
+    assert!(result.is_ok(), "{cmd:?}: {result:?}");
+}
+
 async fn denied(d: &KjDispatcher, caller: &KjCaller, cmd: &[&str], reason: &str) {
     let result = d.dispatch(&argv(cmd), caller).await;
     assert!(matches!(&result, KjResult::Err(msg) if msg.contains(reason)), "{cmd:?}: {result:?}");
@@ -115,7 +122,7 @@ async fn catalog_updates_only_inert_metadata_on_existing_models() {
     }
     denied(&d, &caller, &["backend", "model", "set", "local", "new", "--max-tokens", "16"], "existing").await;
     let flags = &["--context-window", "16384", "--max-tokens", "2048", "--effort", "high", "--thinking-style", "budget", "--thinking-budget", "512"];
-    ok(&d, &caller, &[MODEL_SET, flags].concat()).await;
+    ok_when_allowed(&d, &caller, &[MODEL_SET, flags].concat()).await;
     assert_eq!(d.kernel().llm().read().await.context_window_for("local", "small"), Some(16384));
     {
         let db = d.kernel_db().lock();
@@ -125,7 +132,7 @@ async fn catalog_updates_only_inert_metadata_on_existing_models() {
         assert_eq!((t.max_tokens, t.effort.as_deref(), t.thinking_budget, t.thinking_style.as_deref()), (Some(2048), Some("high"), Some(512), Some("budget")));
         assert_eq!((t.temperature, rows[0].extra.as_deref()), (Some(1.0), Some("{}")));
     }
-    ok(&d, &caller, &[MODEL_SET, &["--clear", "effort"]].concat()).await;
+    ok_when_allowed(&d, &caller, &[MODEL_SET, &["--clear", "effort"]].concat()).await;
 }
 
 #[tokio::test]
@@ -165,7 +172,7 @@ async fn catalog_refuses_guardians_by_rc_context_character_or_gate_file() {
     denied(&d, &caller, &set, "gate.toml").await;
     assert_eq!(d.kernel().llm().read().await.context_window_for("local", "small"), Some(8192));
     install_rc_script_file(&d, "/config/kernel/gate.toml", "").await;
-    ok(&d, &caller, &set).await;
+    ok_when_allowed(&d, &caller, &set).await;
 }
 
 #[tokio::test]
@@ -193,5 +200,5 @@ async fn catalog_refuses_council_judges_even_without_a_guardian_binding() {
     }
     assert_eq!(d.kernel().llm().read().await.context_window_for("local", "small"), Some(8192));
     install_rc_script_file(&d, path, council).await;
-    ok(&d, &caller, &set).await;
+    ok_when_allowed(&d, &caller, &set).await;
 }

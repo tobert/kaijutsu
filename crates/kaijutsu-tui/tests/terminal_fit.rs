@@ -1961,7 +1961,11 @@ fn ctrl_a_r_rotates_the_seat_and_follows_its_successor() {
     );
     session.send("\r");
     let followed = session.wait_until(Duration::from_secs(20), |screen| {
-        screen_contains_str(screen, "Rotated probe") && !screen_contains_str(screen, "predecessor-draft")
+        // The successor's transcript excerpt may quote the draft; its input
+        // line must not hold it.
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        screen_contains_str(screen, "Rotated probe")
+            && compose_row(&rows).is_some_and(|row| !rows[row].contains("predecessor-draft"))
     });
     assert!(followed, "the client did not follow the successor: {}", session.dump("after rotate"));
     let after = support::live_context_ids(&server, "probe");
