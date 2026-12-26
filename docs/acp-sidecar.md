@@ -34,14 +34,27 @@ approval ledger.
   behavior.
 - **Driver principal sharing.** Forwarding `kaijutsu-mcp` with the same SSH
   key shares the sidecar's driver principal. Prefer a dedicated `--character`
-  enrolled key over a root `user` key for unattended runs.
+  enrolled key over a root `user` key for unattended runs. Unless `--no-mcp`
+  is set, the sidecar exports `KAIJUTSU_SESSION` and `KAIJUTSU_AGENT` — and
+  sets or clears `KAIJUTSU_CHARACTER` and `KAIJUTSU_PARENT` to match its flags —
+  on the child agent process as fallback pinning for any user-configured
+  `kaijutsu-mcp` spawned alongside `session/new` `mcpServers` without explicit
+  `--session`/`--agent` flags. Note that those environment variables are names
+  (not credentials) inherited by child processes; `--no-mcp` clears inherited
+  `KAIJUTSU_*` variables but does not disable servers configured in the agent's
+  own global settings. Any `kaijutsu-mcp --connect` pinned via `--session` or
+  `KAIJUTSU_SESSION` skips the default PPID hook socket unless `--hook-socket`
+  is passed explicitly.
 - **Two execution hosts.** The child ACP agent runs workspace reads, edits, and
   builds on the sidecar host in `--cwd`. The attached `kaijutsu` MCP `shell`
   tool executes kaish and `kj` commands on the Kaijutsu kernel.
 - **No duplicate shell blocks.** The sidecar suppresses mirrored `ToolCall` /
   `ToolResult` blocks for `mcp__kaijutsu__shell`, `kaijutsu:shell`,
-  `kaijutsu/shell`, or `shell` carrying `_meta` server `"kaijutsu"`, because
-  `kaijutsu-mcp` already authors them in the context.
+  `kaijutsu/shell`, `shell` carrying `_meta` server `"kaijutsu"`, or lazy
+  `call_mcp_tool` wrappers whose `raw_input` names server `"kaijutsu"`
+  (`ServerName`/`serverName`/`server_name`/`server`) and tool `"shell"`
+  (`ToolName`/`toolName`/`tool_name`/`tool`), because `kaijutsu-mcp` already
+  authors them in the context.
 - **Ledger bridge.** ACP `session/request_permission` requests call
   `kj session gate-tool --instance <backend>` (`agy`, `claude`, or `acp`).
   Pending asks appear in `kj ledger list` as `<instance>.<tool>` and are
@@ -61,8 +74,14 @@ tmux new-session -d -s agy-work \
     --character gemini \
     --backend agy \
     --label agy-work \
-    --cwd /work/project
+    --cwd /work/project \
+    --add-dir /work/wt
 ```
+
+Repeatable `--add-dir <path>` mounts extra directories (such as a worktree root
+or shared notes directory) into the agent's workspace and sandbox: forwarded as
+`--add-dir` to `agy acp` and as `_meta.claudeCode.options.additionalDirectories`
+to `claude-agent-acp`. It cannot be combined with an explicit `-- <agent_cmd>`.
 
 Default child command:
 `agy acp --sandbox --disable-telemetry --include-default-customizations=false`

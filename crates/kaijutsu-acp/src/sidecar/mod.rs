@@ -105,6 +105,10 @@ pub struct SidecarArgs {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
+    /// Extra directory to add to the ACP agent workspace and sandbox (repeatable).
+    #[arg(long = "add-dir")]
+    pub add_dirs: Vec<PathBuf>,
+
     /// Optional model ID to select when the agent advertises a `model` config option.
     #[arg(long)]
     pub model: Option<String>,
@@ -226,7 +230,6 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     }
 
     let backend = args.backend.spec();
-    let agent_cmd = backend.resolve_command(&args.agent_cmd)?;
     let cwd_raw = match &args.cwd {
         Some(path) => path.clone(),
         None => std::env::current_dir().context("resolve current directory")?,
@@ -235,6 +238,29 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     let cwd_str = cwd
         .to_str()
         .with_context(|| format!("--cwd is not valid UTF-8: {}", cwd.display()))?;
+
+    let mut add_dirs: Vec<String> = Vec::with_capacity(args.add_dirs.len());
+    for raw in &args.add_dirs {
+        let candidate = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            cwd.join(raw)
+        };
+        let resolved = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("--add-dir does not exist or is inaccessible: {}", candidate.display()))?;
+        if !resolved.is_dir() {
+            bail!("--add-dir is not a directory: {}", resolved.display());
+        }
+        let s = resolved
+            .to_str()
+            .with_context(|| format!("--add-dir is not valid UTF-8: {}", resolved.display()))?
+            .to_string();
+        if !add_dirs.contains(&s) {
+            add_dirs.push(s);
+        }
+    }
+
+    let agent_cmd = backend.resolve_command(&args.agent_cmd, &add_dirs)?;
 
     let key_source = args.key.key_source()?;
     let ssh_config = SshConfig {
@@ -302,6 +328,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         backend = backend.agent,
         host = ?host,
         cwd = %cwd.display(),
+        add_dirs = ?add_dirs,
         "sidecar driver attached"
     );
 
@@ -324,6 +351,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         host.as_deref(),
         &cwd,
         &backend,
+        &add_dirs,
         prior_tail.as_deref(),
     );
 
@@ -338,6 +366,29 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     if !args.allow_api_key_env {
         for var in backend.scrub_env {
             cmd.env_remove(var);
+        }
+    }
+    if args.no_mcp {
+        for var in [
+            "KAIJUTSU_SESSION",
+            "KAIJUTSU_AGENT",
+            "KAIJUTSU_CHARACTER",
+            "KAIJUTSU_PARENT",
+        ] {
+            cmd.env_remove(var);
+        }
+    } else {
+        cmd.env("KAIJUTSU_SESSION", &session_id)
+            .env("KAIJUTSU_AGENT", backend.agent);
+        if let Some(character) = &args.character {
+            cmd.env("KAIJUTSU_CHARACTER", character);
+        } else {
+            cmd.env_remove("KAIJUTSU_CHARACTER");
+        }
+        if let Some(parent) = &args.parent {
+            cmd.env("KAIJUTSU_PARENT", parent);
+        } else {
+            cmd.env_remove("KAIJUTSU_PARENT");
         }
     }
     let mut child = cmd
@@ -389,6 +440,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
     let args_for_loop = args.clone();
+    let add_dirs_for_loop = add_dirs.clone();
     let session_for_loop = session_id.clone();
     let actor_for_loop = actor.clone();
     let shutdown_for_loop = shutdown.clone();
@@ -494,7 +546,9 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
             ))]
         };
         let mut new_req = NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers);
-        if let Some(meta) = backend.build_new_session_meta(&init_resp, &seat_card) {
+        if let Some(meta) =
+            backend.build_new_session_meta(&init_resp, &seat_card, &add_dirs_for_loop)
+        {
             new_req = new_req.meta(meta);
         }
         let new_resp = cx

@@ -197,6 +197,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     // Cap'n Proto RPC requires LocalSet for !Send types
     let local_set = tokio::task::LocalSet::new();
     local_set.run_until(async {
+        let mut pinned_session = false;
         let mcp = if args.connect {
             let ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
             if let Some(warning) = personal_key_warning(&key_source, ssh_dir.as_deref()) {
@@ -209,9 +210,19 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 kernel = %args.kernel,
                 "Connecting via SSH"
             );
-            let session = args.session.clone().or_else(|| {
-                std::env::var("KAIJUTSU_SESSION").ok().filter(|value| !value.trim().is_empty())
-            });
+            let session = args
+                .session
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    std::env::var("KAIJUTSU_SESSION")
+                        .ok()
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                });
+            pinned_session = session.is_some();
             let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
             let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
             let (agent_name, structured_output) =
@@ -248,12 +259,19 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // The hook socket starts behind the MCP handshake, never before it: a
         // host gives a stdio server a short window to answer its first
         // message, and a hook socket a predecessor still holds may not spend it.
-        let startup = tokio::task::spawn_local(start_hook_socket(
-            mcp.clone(),
-            socket_path.clone(),
-            Arc::clone(&owns_socket),
-            Arc::clone(&hook_listener),
-        ));
+        // Pinned sessions (`--session` / `KAIJUTSU_SESSION`) skip the default
+        // PPID socket unless `--hook-socket` was explicitly requested.
+        let startup = if should_bind_hook_socket(pinned_session, args.hook_socket.as_deref()) {
+            Some(tokio::task::spawn_local(start_hook_socket(
+                mcp.clone(),
+                socket_path.clone(),
+                Arc::clone(&owns_socket),
+                Arc::clone(&hook_listener),
+            )))
+        } else {
+            tracing::info!("Session pinned via --session/KAIJUTSU_SESSION; skipping default hook socket");
+            None
+        };
 
         let service = mcp
             .serve(stdio())
@@ -266,7 +284,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
         // Wait for the service to complete
         service.waiting().await?;
-        startup.abort();
+        if let Some(startup) = startup {
+            startup.abort();
+        }
 
         // Stdio just closed — the one signal that the hosting session is
         // really gone, not merely a `session.end` hook event (which can fire
@@ -479,6 +499,16 @@ async fn run_hook_client(args: HookArgs) -> Result<()> {
     Ok(())
 }
 
+/// Whether `run_serve` should bind a hook listener socket.
+///
+/// When a session is explicitly pinned via `--session` or `KAIJUTSU_SESSION`,
+/// the caller (a script or an ACP sidecar) owns session identity and mirroring
+/// directly, so the default PPID hook socket is skipped unless `--hook-socket`
+/// was explicitly requested.
+fn should_bind_hook_socket(pinned_session: bool, explicit_hook_socket: Option<&Path>) -> bool {
+    explicit_hook_socket.is_some() || !pinned_session
+}
+
 /// Pick the explicit agent host from `--agent`, falling back to a non-empty
 /// `KAIJUTSU_AGENT`. Whitespace-only values count as unset.
 fn resolve_explicit_agent<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
@@ -609,6 +639,13 @@ mod tests {
     fn known_hosts_verification_is_on_unless_asked_otherwise() {
         let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect"]).expect("bare --connect parses");
         assert!(!cli.serve.insecure, "skipping verification must be opt-in");
+    }
+
+    #[test]
+    fn pinned_session_skips_default_hook_socket() {
+        assert!(should_bind_hook_socket(false, None));
+        assert!(!should_bind_hook_socket(true, None));
+        assert!(should_bind_hook_socket(true, Some(Path::new("/tmp/h.sock"))));
     }
 
     #[test]
