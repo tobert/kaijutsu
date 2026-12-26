@@ -30,9 +30,10 @@ mod otel;
 
 pub use file_export::file_logger_provider;
 pub use metrics::{
-    TokenCounts, record_beat_fired, record_beat_sync_published, record_clock_offset,
-    record_cwd_restore_failed, record_dj_clock_transition, record_dj_cue_dropped,
-    record_failure_feedback_lost, record_future_stamp, record_grid_reseed, record_llm_reported_cost, record_llm_usage,
+    ConfinementMetrics, TokenCounts, record_beat_fired, record_beat_sync_published,
+    record_clock_offset, record_confinement_telemetry, record_cwd_restore_failed,
+    record_dj_clock_transition, record_dj_cue_dropped, record_failure_feedback_lost,
+    record_future_stamp, record_grid_reseed, record_llm_reported_cost, record_llm_usage,
     record_metronome_click, record_phasor_slew, record_roster_transition,
     record_stale_cue_dropped,
 };

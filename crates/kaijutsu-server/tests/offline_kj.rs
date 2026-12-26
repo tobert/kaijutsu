@@ -377,6 +377,10 @@ fn a_destroy_verb_without_confirm_exits_2() {
         stderr(&archive)
     );
     assert!(stderr(&archive).contains("--confirm"), "{}", stderr(&archive));
+
+    let flag = home.run(&["kj", "--", "context", "retag", "--", "--confirm", "lane"]);
+    assert_eq!(flag.status.code(), Some(2), "{}", stderr(&flag));
+    assert!(stderr(&flag).contains("kj context retag --confirm -- --confirm lane"), "{}", stderr(&flag));
 }
 
 #[test]

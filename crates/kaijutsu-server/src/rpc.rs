@@ -1442,6 +1442,30 @@ pub async fn create_shared_kernel_in(
     rw_mounts: &[std::path::PathBuf],
     unlisted: &[std::path::PathBuf],
 ) -> Result<SharedKernel, capnp::Error> {
+    create_shared_kernel_with_confinement(
+        mode,
+        kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
+        config_dir,
+        config_mounts,
+        data_dir,
+        rw_mounts,
+        unlisted,
+    )
+    .await
+}
+
+/// Like [`create_shared_kernel_in`], attaching the startup-initialized
+/// [`kaijutsu_confinement::ConfinementHandle`].
+pub async fn create_shared_kernel_with_confinement(
+    mode: KernelMode,
+    confinement: kaijutsu_confinement::ConfinementHandle,
+    // One-time config seed override dir (None in production; tests pass a tempdir).
+    config_dir: Option<&Path>,
+    config_mounts: &crate::config_mounts::ConfigMounts,
+    data_dir: Option<&Path>,
+    rw_mounts: &[std::path::PathBuf],
+    unlisted: &[std::path::PathBuf],
+) -> Result<SharedKernel, capnp::Error> {
     let flow_depth = kaijutsu_kernel::flows::configured_queue_depth();
     let block_flows = shared_block_flow_bus(flow_depth);
 
@@ -1520,7 +1544,8 @@ pub async fn create_shared_kernel_in(
     )
     .await
     .map_err(|e| capnp::Error::failed(format!("cannot start the file buffers: {e}")))?
-    .with_mode(mode);
+    .with_mode(mode)
+    .with_confinement(confinement);
 
     // Every host mount goes through `AuthorityGuard`: character authority files
     // under the rc host root are host-only, whichever mount reaches them.
@@ -7384,8 +7409,7 @@ mod kj_rpc_tests {
             &["context", "create", "--help"][..], &["context", "create", "x", "help"][..],
             &["context", "archive", "abc", "--confirm", "--help"][..], &["cas", "ls", "-h"][..],
             &["drive", ".", "--prompt", "p", "--help"][..],
-            // A trailing bare `help` is rewritten to `--help` by the dispatcher too.
-            &["context", "rename", "help"][..],
+            &["context", "help"][..],
         ] {
             assert!(is_help_request(&argv(helped)), "{helped:?}");
             assert!(needs_no_context_authority(&argv(helped)), "{helped:?}");
@@ -7393,6 +7417,7 @@ mod kj_rpc_tests {
         for ran in [
             &[][..], &["context", "create", "x", "--name", "help"][..], &["context", "rename", "help", "--context", "abc"][..],
             &["context", "archive", "abc", "--confirm"][..], &["cas", "ls"][..], &["nonsense", "--help"][..],
+            &["context", "rename", "help"][..], &["drift", "push", "dest", "please", "help"][..],
         ] {
             assert!(!is_help_request(&argv(ran)), "{ran:?}");
         }

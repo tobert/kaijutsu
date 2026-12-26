@@ -15,6 +15,7 @@ kaijutsu-kernel.workspace = true
 kaijutsu-types.workspace = true
 kaijutsu-ansi.workspace = true
 kaijutsu-index = { path = "../kaijutsu-index" }
+kaijutsu-confinement.workspace = true
 kaijutsu-telemetry.workspace = true
 kaijutsu-present.workspace = true
 kaijutsu-abc.workspace = true

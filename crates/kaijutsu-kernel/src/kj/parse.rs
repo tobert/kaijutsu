@@ -27,9 +27,9 @@ pub fn strip_named_arg(argv: &mut Vec<String>, names: &[&str]) {
     }
 }
 
-/// Check if a boolean flag is present in argv.
+/// Options end at `--`. The remaining words are operands, even on replay.
 pub fn has_flag(argv: &[String], names: &[&str]) -> bool {
-    argv.iter().any(|a| names.contains(&a.as_str()))
+    argv.iter().take_while(|a| *a != "--").any(|a| names.contains(&a.as_str()))
 }
 
 /// Remove every occurrence of a **bare** boolean flag from argv in-place.
@@ -38,7 +38,11 @@ pub fn has_flag(argv: &[String], names: &[&str]) -> bool {
 /// the argument that follows it — so `kj context archive --confirm doomed`
 /// keeps `doomed` as a positional.
 pub fn strip_flag(argv: &mut Vec<String>, names: &[&str]) {
-    argv.retain(|a| !names.contains(&a.as_str()));
+    let mut operands = false;
+    argv.retain(|a| {
+        operands |= a == "--";
+        operands || !names.contains(&a.as_str())
+    });
 }
 
 /// Whether the verb `argv` reaches declares its own `--json` flag (the root's
@@ -75,32 +79,19 @@ pub fn extract_all_named_args(argv: &[String], names: &[&str]) -> Vec<String> {
     values
 }
 
-/// Rewrite a trailing bare `help` token to `--help` so clap renders the leaf
-/// subcommand's help instead of binding `help` as a positional value.
-///
-/// Guards the footgun where `kj context create help` is read as the character
-/// named "help" (the verb's positional `character` swallows the bare token,
-/// since the clap structs `disable_help_subcommand`). We only touch a `help`
-/// that is **last** and **not the value of a preceding flag** — so
-/// `kj context create --name help` (a deliberate "help" label via `--name`)
-/// and `kj context retag help target` (help as a non-trailing positional) are
-/// left untouched. Returns the argv unchanged when no rewrite applies.
+/// Keep `kj help`, `kj context help` and an extra `help` after a complete
+/// command as shortcuts. Give clap first choice: a positional, flag value
+/// or trailing message that accepts `help` must reach its handler unchanged.
 pub fn normalize_trailing_help(argv: &[String]) -> Vec<String> {
+    use clap::error::ErrorKind;
     let mut out = argv.to_vec();
-    if let Some(last) = out.last()
+    if let Some(last) = out.last_mut()
         && last == "help"
+        && !argv.iter().any(|word| word == "--")
+        && let Err(error) = super::kj_command().try_get_matches_from(argv)
+        && matches!(error.kind(), ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument)
     {
-        // A `help` riding behind a flag (`--name help`, `-m help`) is that
-        // flag's value, not a help request — leave it alone.
-        let after_flag = out
-            .len()
-            .checked_sub(2)
-            .and_then(|i| out.get(i))
-            .is_some_and(|prev| prev.starts_with('-'));
-        if !after_flag {
-            let idx = out.len() - 1;
-            out[idx] = "--help".to_string();
-        }
+        *last = "--help".into();
     }
     out
 }
@@ -147,14 +138,38 @@ mod tests {
     }
 
     #[test]
-    fn normalize_trailing_help_rewrites_bare_positional() {
-        // The footgun: `kj context create help` — without rewrite, `help` is the
-        // positional character.
-        let argv = vec![s("context"), s("create"), s("help")];
-        assert_eq!(
-            normalize_trailing_help(&argv),
-            vec![s("context"), s("create"), s("--help")]
-        );
+    fn root_flags_stop_at_the_option_terminator() {
+        let mut argv = ["context", "archive", "--confirm", "--", "--confirm", "--json"].map(s).to_vec();
+        assert!(has_flag(&argv, &["--confirm"]));
+        strip_flag(&mut argv, &["--confirm", "--json"]);
+        assert_eq!(argv, ["context", "archive", "--", "--confirm", "--json"]);
+        assert!(!has_flag(&argv, &["--confirm", "--json"]));
+    }
+
+    #[test]
+    fn normalize_trailing_help_preserves_operands_and_prose() {
+        for words in [
+            &["context", "create", "help"][..], &["context", "info", "help"],
+            &["context", "retag", "old", "help"], &["context", "archive", "--", "help"],
+            &["drift", "push", "--stage", "dest", "please", "help"],
+            &["drift", "push", "dest", "--", "please", "help"],
+        ] {
+            let argv = words.iter().copied().map(s).collect::<Vec<_>>();
+            assert_eq!(normalize_trailing_help(&argv), argv);
+            assert!(!super::super::effect::is_help_request(&argv), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_extra_help_word_requests_leaf_help() {
+        for words in [
+            &["context", "list", "help"][..], &["context", "create", "worker", "help"],
+            &["context", "create", "worker", "help", "--confirm"],
+        ] {
+            let argv = words.iter().copied().map(s).collect::<Vec<_>>();
+            assert!(super::super::effect::is_help_request(&argv), "{words:?}");
+            assert!(super::super::effect::render_help(&argv).unwrap().contains("Usage"));
+        }
     }
 
     #[test]

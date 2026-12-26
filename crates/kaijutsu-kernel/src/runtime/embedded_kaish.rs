@@ -627,9 +627,23 @@ impl EmbeddedKaish {
             // On Linux, tie direct external children to their spawning OS
             // thread so abrupt server death does not leave them running.
             .with_kill_children_on_parent_death(true)
+            // Refuse POSIX in-place `exec` so a shell cannot replace the server image.
+            .with_allow_in_place_exec(false)
             // Output cap by consumer, not by trust — see `OutputProfile`.
             .with_output_limit(output.to_config());
         config = config.with_cwd(project_root.unwrap_or_else(super::shell_state::no_cwd_dir));
+
+        if matches!(external_exec, ExternalExec::Allow { .. }) {
+            let spec = kernel.confinement().prepare_launch()?;
+            let policy = kaish_kernel::ChildLaunchPolicy {
+                #[cfg(target_os = "linux")]
+                cgroup_procs_fd: spec.cgroup_procs_fd,
+                #[cfg(unix)]
+                nice: spec.nice,
+                concurrency_limit: Some(spec.concurrency_limit),
+            };
+            config = config.with_child_launch_policy(policy);
+        }
 
         // Apply kernel-wide kaish-script default timeout. Per-call sites
         // (rc lifecycle, hook bodies, init scripts) can override via
@@ -1678,6 +1692,176 @@ mod tests {
             .unwrap();
         assert!(!r.ok(), "Deny must refuse external exec");
         assert_eq!(r.code, 127, "fail-fast command-not-found: {}", r.err);
+    }
+
+    /// In-place `exec` must refuse cleanly in embedded mode even when
+    /// `ExternalExec::Allow` is active, leaving the test process and kernel responsive.
+    #[tokio::test]
+    async fn embedded_kaish_refuses_in_place_exec_and_stays_responsive() {
+        let principal = kaijutsu_types::PrincipalId::system();
+        let blocks = shared_block_store(principal);
+        let kernel = test_kernel("test-no-in-place-exec").await;
+        kernel
+            .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
+            .await;
+
+        let shell = EmbeddedKaish::with_identity(
+            "test-exec-refuse",
+            blocks,
+            kernel.clone(),
+            Some(std::env::temp_dir()),
+            crate::runtime::context_shell::ShellIdentity {
+                requester: principal,
+                performer: principal,
+                reviewer: None,
+                context: ContextId::new(),
+                session: SessionId::new(),
+            },
+            crate::runtime::context_engine::session_context_map(),
+            ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) },
+            OutputProfile::AGENT,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let refused = shell
+            .execute_with_options("exec /bin/true", ExecuteOptions::default())
+            .await
+            .unwrap();
+        assert!(!refused.ok(), "in-place exec must be refused");
+        assert_eq!(refused.code, 126, "expected exit 126, got {}: {}", refused.code, refused.err);
+        assert!(refused.err.contains("in-place exec"), "unexpected stderr: {}", refused.err);
+
+        // Both the shell and kernel remain alive and responsive afterwards.
+        let after = shell
+            .execute_with_options("echo alive", ExecuteOptions::default())
+            .await
+            .unwrap();
+        assert!(after.ok(), "shell must remain responsive: {}", after.err);
+        assert_eq!(after.text_out().trim(), "alive");
+        assert_eq!(kernel.turns_in_flight().len(), 0);
+    }
+
+    /// End-to-end Linux delegated-scope verification for Wave 1 confinement.
+    /// Run inside a fresh exclusive delegated scope:
+    ///   systemd-run --user --scope -p Delegate=yes -- <test-bin> delegated_cgroup_routes --ignored --test-threads=1
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore]
+    async fn delegated_cgroup_routes_external_env_and_python_to_exec_and_fails_on_deleted_target() {
+        let confinement = kaijutsu_confinement::ConfinementHandle::init(
+            kaijutsu_confinement::ConfinementMode::Required,
+            kaijutsu_confinement::ExecLimits::default(),
+        )
+        .expect("init required cgroup v2 confinement in delegated scope");
+        let status = confinement.backend_status().clone();
+        assert_eq!(status.kind, kaijutsu_confinement::BackendKind::CgroupV2);
+        let anchor = std::path::PathBuf::from(status.anchor_path.expect("anchor path"));
+
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").expect("read self cgroup");
+        assert!(
+            self_cgroup.trim().ends_with("/service"),
+            "server/test process must sit in service/, got: {self_cgroup}"
+        );
+
+        let principal = kaijutsu_types::PrincipalId::system();
+        let blocks = shared_block_store(principal);
+        let kernel = Arc::new(
+            crate::Kernel::new_ephemeral("test-delegated-confinement")
+                .await
+                .with_confinement(confinement),
+        );
+        kernel
+            .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
+            .await;
+
+        let mk = |name: &str| {
+            EmbeddedKaish::with_identity(
+                name,
+                blocks.clone(),
+                kernel.clone(),
+                Some(std::env::temp_dir()),
+                crate::runtime::context_shell::ShellIdentity {
+                    requester: principal,
+                    performer: principal,
+                    reviewer: None,
+                    context: ContextId::new(),
+                    session: SessionId::new(),
+                },
+                crate::runtime::context_engine::session_context_map(),
+                ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) },
+                OutputProfile::AGENT,
+                |_, _, _| {},
+            )
+        };
+
+        let shell = mk("test-delegated-shell").expect("materialize confined shell");
+
+        // Builtin `cat` runs in-process and observes the server's `service/` cgroup.
+        let builtin_cat = shell
+            .execute_with_options("cat /proc/self/cgroup", ExecuteOptions::default())
+            .await
+            .unwrap();
+        assert!(builtin_cat.ok(), "builtin cat failed: {}", builtin_cat.err);
+        assert!(
+            builtin_cat.text_out().trim().ends_with("/service"),
+            "in-process builtin cat must observe service/, got: {}",
+            builtin_cat.text_out()
+        );
+
+        // External binaries (`cat` via absolute path, `env`, and wrapped `python3`)
+        // must migrate into `exec/`.
+        for cmd in [
+            "/usr/bin/cat /proc/self/cgroup",
+            "env /usr/bin/cat /proc/self/cgroup",
+        ] {
+            let r = shell
+                .execute_with_options(cmd, ExecuteOptions::default())
+                .await
+                .unwrap();
+            assert!(r.ok(), "{cmd} failed: {}", r.err);
+            assert!(
+                r.text_out().trim().ends_with("/exec"),
+                "{cmd} must run in exec/, got: {}",
+                r.text_out()
+            );
+        }
+
+        if std::path::Path::new("/usr/bin/python3").exists() {
+            let r = shell
+                .execute_with_options(
+                    "python3 -c 'print(open(\"/proc/self/cgroup\").read().strip())'",
+                    ExecuteOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(r.ok(), "python3 failed: {}", r.err);
+            assert!(
+                r.text_out().trim().ends_with("/exec"),
+                "wrapped python3 must run in exec/, got: {}",
+                r.text_out()
+            );
+        }
+
+        let self_cgroup_after = std::fs::read_to_string("/proc/self/cgroup").expect("re-read self cgroup");
+        assert!(
+            self_cgroup_after.trim().ends_with("/service"),
+            "parent must remain in service/, got: {self_cgroup_after}"
+        );
+
+        // Removing the empty exec/ leaf must make the next launch fail loudly,
+        // never falling back unconfined.
+        let exec_dir = anchor.join("exec");
+        std::fs::remove_dir(&exec_dir).expect("remove empty exec/ leaf");
+        let err = match mk("test-deleted-exec-leaf") {
+            Ok(_) => panic!("deleted exec/cgroup.procs must fail shell launch loudly"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cgroup.procs") || msg.contains("exec"),
+            "unexpected error for deleted exec leaf: {msg}"
+        );
     }
 
     /// A model shell that prints a lot keeps the real `$?`, reads a head and

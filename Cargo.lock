@@ -4105,6 +4105,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-confinement"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix 1.1.6",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kaijutsu-council"
 version = "0.1.0"
 dependencies = [
@@ -4239,6 +4251,7 @@ dependencies = [
  "kaijutsu-ansi",
  "kaijutsu-audio",
  "kaijutsu-cas",
+ "kaijutsu-confinement",
  "kaijutsu-council",
  "kaijutsu-diff",
  "kaijutsu-editor",
@@ -4385,6 +4398,7 @@ dependencies = [
  "kaijutsu-audio",
  "kaijutsu-cas",
  "kaijutsu-client",
+ "kaijutsu-confinement",
  "kaijutsu-council",
  "kaijutsu-hyoushigi",
  "kaijutsu-index",
@@ -4419,6 +4433,7 @@ dependencies = [
 name = "kaijutsu-telemetry"
 version = "0.1.0"
 dependencies = [
+ "kaijutsu-confinement",
  "opentelemetry 0.33.1",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -4528,7 +4543,7 @@ dependencies = [
 [[package]]
 name = "kaish-glob"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "async-trait",
  "ignore",
@@ -4539,7 +4554,7 @@ dependencies = [
 [[package]]
 name = "kaish-help"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "kaish-types",
 ]
@@ -4547,7 +4562,7 @@ dependencies = [
 [[package]]
 name = "kaish-kernel"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -4599,7 +4614,7 @@ dependencies = [
 [[package]]
 name = "kaish-tool-api"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "async-trait",
  "clap",
@@ -4664,7 +4679,7 @@ dependencies = [
 [[package]]
 name = "kaish-types"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4677,7 +4692,7 @@ dependencies = [
 [[package]]
 name = "kaish-vfs"
 version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=c7e71b3096d40f9bb01bcc88768f5b04b5901113#c7e71b3096d40f9bb01bcc88768f5b04b5901113"
+source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",

@@ -338,6 +338,18 @@ mod tests {
         assert_eq!(stored_performer, performer.as_bytes());
     }
 
+    #[tokio::test]
+    async fn structured_drift_preserves_trailing_help_and_flag_operands() {
+        let (dispatcher, identity) = fixture().await;
+        let kernel = dispatcher.kernel();
+        let dst = crate::kj::test_helpers::register_context(&dispatcher, Some("recipient"), None, identity.performer);
+        let argv = ["drift", "push", "--stage", &dst.to_hex(), "--", "--confirm", "please", "help"].map(String::from);
+        let sent = execute_kj(kernel, identity, &argv, false).await.unwrap().unwrap();
+        assert_eq!(sent.exit_code, 0, "{}{}", sent.stdout, sent.stderr);
+        let queue = execute_kj(kernel, identity, &["drift".into(), "queue".into()], true).await.unwrap().unwrap();
+        assert!(queue.stdout.contains("--confirm please help"), "{}{}", queue.stdout, queue.stderr);
+    }
+
     /// A structured run stays pinned to its addressed context, so a switch
     /// names its target in `data` for the client to act on.
     #[tokio::test]

@@ -129,7 +129,7 @@ child without them.
 
 Avoid incorrect examples. When one is necessary, put the correct form first and
 mark the error inline:
-`kj block read 'abc12345#7'`; `kj block read abc12345#7 # error: kaish treats # as a comment`.
+`kj block read 'abc12345#7'`; `kj block read 'abc12345' # error: missing sequence number`.
 
 ### Commands in examples
 
@@ -138,11 +138,12 @@ id, label, path, literal argument, and placeholder in single quotes:
 
 `kj block read -c '9d9b3c0b' 'abc12345#7'` and `kj drive '<ctx>' --prompt '<brief>'`.
 
-An unquoted hex id with a leading zero is rejected as an octal/padded number in
-kaish, and `#` starts a comment, so quote ids and placeholders every time. Flags
-and `.`, `.parent`, `.supervisor`, `.reply-to` need no quotes. Use double quotes only when a
-variable or command substitution must expand. Runtime hints printed for the next
-step follow the same quoting rule.
+Quote ids and placeholders consistently, including leading zeros and `#` in
+short block ids. Single quotes keep spaces, `$`, and other shell syntax literal
+when someone substitutes a real value. Flags and `.`, `.parent`, `.supervisor`,
+`.reply-to` need no quotes. Use double quotes only when a variable or command
+substitution must expand. Runtime hints follow the same rule. For `kjc`, quote
+for the host shell: separate arguments for `kjc kj`, one kaish string for `kjc sh`.
 
 ### Comments vs. published text
 

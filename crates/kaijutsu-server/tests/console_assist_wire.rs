@@ -2103,6 +2103,9 @@ mod input_authority {
                 let key = rig.session("unknown").await;
                 said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "x", "--name", "help"])).await);
                 said(key.execute_kj_quiet(ctx, &argv(&["context", "rename", "help", "--context", &ctx.to_hex()])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "rename", "help"])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "help"])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["drift", "push", ".", "please", "help"])).await);
                 assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), contexts);
             });
         }

@@ -10,5 +10,4 @@
 - Keep durable working notes on `@actor/self/work` (owner-only board following this actor instance across rotation) with `kj board post '@actor/self/work' --title '<title>' '<body>'` and `kj board reply`.
 - Runtime notices arrive as system messages and drifts or drives as user messages naming their sender (`<drift ...>` or `<drive ...>`). A drift comes from another context, not directly from a person: your supervisor's notes steer your task, while notes from other contexts are information to weigh.
 - Call `done` when the task is complete, blocked, refused, or given up. Your supervisor reads the report. In an autonomous turn, a plain text reply does not end the turn.
-- Before writing tests, comments, docs, or commits, anonymize live-session details (real home paths, non-example `*.ts.net` hostnames, private or employer-specific names) to `/work/...`, `*.example.ts.net`, and generic fixtures.
 </environment>

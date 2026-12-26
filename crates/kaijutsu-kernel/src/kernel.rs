@@ -278,6 +278,8 @@ pub struct Kernel {
     summarizer: crate::runtime::summarizer::SummarizerState,
     /// Ephemeral status baselines and membership wake signal for `kj context status`.
     context_status: ContextStatusState,
+    /// Startup confinement decision and launch policy provider.
+    confinement: kaijutsu_confinement::ConfinementHandle,
 }
 
 /// Removes its directory on drop.
@@ -550,6 +552,7 @@ impl Kernel {
             hud: Default::default(),
             summarizer: Default::default(),
             context_status: Default::default(),
+            confinement: kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
         };
         crate::runtime::command::recover_settlements(&kernel).expect("recover shell command projections");
         kernel.rc_settlements.recover().expect("recover rc lifecycle settlements");
@@ -878,6 +881,17 @@ impl Kernel {
     /// Pre-`Arc` builder override for [`Self::mode`].
     pub fn with_mode(mut self, mode: KernelMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Startup confinement decision and child-launch policy provider.
+    pub fn confinement(&self) -> &kaijutsu_confinement::ConfinementHandle {
+        &self.confinement
+    }
+
+    /// Pre-`Arc` builder override for [`Self::confinement`].
+    pub fn with_confinement(mut self, confinement: kaijutsu_confinement::ConfinementHandle) -> Self {
+        self.confinement = confinement;
         self
     }
 
