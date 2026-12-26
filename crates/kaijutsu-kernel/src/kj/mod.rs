@@ -1016,22 +1016,15 @@ fn command_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::a
 /// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
 /// one unoptimized frame) on the caller's stack puts that frame under every rc
 /// nest, so each one is built on a thread of its own, once.
-const COMMAND_BUILD_STACK: usize = 4 * 1024 * 1024;
-
 fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
     let id = std::any::TypeId::of::<T>();
     if let Some(cmd) = command_cache().lock().unwrap().get(&id) {
         return cmd.clone();
     }
-    let cmd = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("kj-clap-build".to_string())
-            .stack_size(COMMAND_BUILD_STACK)
-            .spawn_scoped(scope, T::command)
-            .expect("spawn the clap build thread")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    });
+    let cmd = crate::spawn_kaish_thread("kj-clap-build", T::command)
+        .expect("spawn the clap build thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     command_cache().lock().unwrap().insert(id, cmd.clone());
     cmd
 }
