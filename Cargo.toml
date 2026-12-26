@@ -31,6 +31,7 @@ members = [
     "crates/kaijutsu-council",
     "crates/kaijutsu-android-core",
     "crates/kaijutsu-notify",
+    "crates/kaijutsu-confinement",
 ]
 
 [workspace.package]
@@ -70,6 +71,7 @@ kaijutsu-agent-tools = { path = "crates/kaijutsu-agent-tools" }
 approval-ledger = { path = "crates/approval-ledger" }
 claude-code-peer = { path = "crates/claude-code-peer" }
 kaijutsu-council = { path = "crates/kaijutsu-council" }
+kaijutsu-confinement = { path = "crates/kaijutsu-confinement" }
 
 # Nagaya API contract, typed client, and fake test server (github.com/tobert/nagaya).
 nagaya-api = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d9f0c5b85a0ee22eb3f76fecc54a48" }

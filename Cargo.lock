@@ -4105,6 +4105,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-confinement"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix 1.1.6",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kaijutsu-council"
 version = "0.1.0"
 dependencies = [
