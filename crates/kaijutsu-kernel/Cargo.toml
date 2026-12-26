@@ -73,9 +73,6 @@ nagaya-api.workspace = true
 # only — session↔context mapping and gating stay here in the kernel.
 claude-code-peer.workspace = true
 
-# Enum string conversion
-strum = { workspace = true }
-
 # File watching
 notify = "7"
 
@@ -91,7 +88,7 @@ kaijutsu-abc.workspace = true
 kaijutsu-diff.workspace = true
 
 # SVG validation (kernel-side)
-usvg = "0.46"
+usvg = "0.47"
 
 # File pattern matching
 kaish-glob.workspace = true
@@ -138,9 +135,6 @@ futures = { workspace = true }
 # and yield through them, without hand-rolled unsafe self-referential Stream
 # state (docs/slash-r.md slice 0).
 async-stream = "0.3"
-
-# Topic-partitioned pub/sub
-async-broadcast = "0.7"
 
 # MCP.
 rmcp = { workspace = true, features = ["server", "macros"] }

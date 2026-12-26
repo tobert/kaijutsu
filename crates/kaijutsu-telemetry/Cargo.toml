@@ -13,7 +13,6 @@ test-util = []
 
 [dependencies]
 tracing = { workspace = true }
-tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 
 opentelemetry.workspace = true

@@ -17,7 +17,6 @@ skrifa = "0.42"
 kurbo.workspace = true
 
 [dev-dependencies]
-pretty_assertions = "1"
 
 [[test]]
 name = "it"
