@@ -104,8 +104,7 @@ impl VfsError {
     /// VFS's own [`VfsError::PermissionDenied`] or a host-backend
     /// [`VfsError::Io`] carrying `EACCES`/`EPERM`. The snapshot walker
     /// (`MountTable::snapshot`) branches on this: an unreadable directory is
-    /// real information to *render* (a denied seam, 
-    /// "truth seams"), not a reason to fail a whole walk — host `/etc` alone
+    /// real information to *render* (a denied seam), not a reason to fail a whole walk — host `/etc` alone
     /// carries a dozen root-only directories.
     pub fn is_permission_denied(&self) -> bool {
         match self {

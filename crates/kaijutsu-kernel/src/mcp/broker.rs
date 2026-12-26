@@ -10958,7 +10958,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         broker
             .set_binding(ctx, ContextToolBinding::with_instances(vec![InstanceId::new("b")]))
             .await.unwrap();
-        // Cumulative blocks across both set_binding calls (Coalesced —
+        // Cumulative blocks across both set_binding calls (coalesced —
         // one block per instance per mutation, not one block per tool):
         //   first bind  → 1 ToolAdded(a, [alpha])
         //   swap to b   → 1 ToolAdded(b, [beta, gamma]) + 1 ToolRemoved(a, [alpha])

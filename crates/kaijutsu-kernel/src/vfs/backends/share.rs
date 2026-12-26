@@ -59,10 +59,9 @@ struct ClientEntry {
     principal: PrincipalId,
     nick: String,
     shares: Vec<ShareRow>,
-    /// `RawSftpSession` is not internally serialized against OUR usage
-    /// discipline : the session is a serialization point, so every op against one client's session
-    /// takes this lock first, which doubles as the natural per-client
-    /// throttle.
+    /// One op at a time per client: `RawSftpSession` does not serialize them
+    /// the way this backend needs, so every op takes this lock first. It is
+    /// also the per-client throttle.
     session: Arc<Mutex<RawSftpSession>>,
     /// Compared on unregister so a fast reconnect's NEW registration can't be
     /// clobbered by the OLD connection's delayed cleanup task.
