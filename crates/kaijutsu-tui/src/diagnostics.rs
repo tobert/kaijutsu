@@ -733,6 +733,17 @@ pub fn draw_fullscreen(
     if body_area.height > 0 {
         if log.lines.is_empty() {
             let view_h = usize::from(body_area.height);
+            // Settle queued navigation at the zero extent of an empty frame:
+            // a relative key (e.g. PageDown) must not replay on the first
+            // trace that arrives later, while `G` keeps its bottom pin for it.
+            let pending = std::mem::take(&mut model.pending);
+            for nav in pending {
+                match nav {
+                    DiagnosticNav::Top => model.follow_bottom = false,
+                    DiagnosticNav::Bottom => model.follow_bottom = true,
+                    DiagnosticNav::Lines(_) | DiagnosticNav::Pages(_) => model.follow_bottom = false,
+                }
+            }
             model.page = view_h.max(1);
             model.max_scroll = 0;
             model.scroll = 0;
@@ -1252,9 +1263,18 @@ mod tests {
         let lines = |prefix: &str, n: usize| {
             (0..n).map(|i| format!("{prefix}-{i:02}")).collect::<Vec<_>>().join("\n")
         };
-        let a = block(id, 1, BlockKind::Trace, 0, &lines("a", 10));
-        let b = block(id, 2, BlockKind::Trace, 0, &lines("b", 10));
-        let two = vec![a.clone(), b.clone()];
+        let principal = PrincipalId::new();
+        let mk = |seq: u64, text: &str| {
+            BlockSnapshotBuilder::new(BlockId::new(id, principal, seq), BlockKind::Trace)
+                .role(Role::System)
+                .status(Status::Done)
+                .created_at(0)
+                .content(text)
+                .build()
+        };
+        let a = mk(1, &lines("a", 10));
+        let b = mk(2, &lines("b", 10));
+        let two = vec![a.clone(), b];
         let mut model = DiagnosticsModel::new();
         render(&mut model, None, Some(id), &two, 10_000, 80, 14);
         model.handle_key(press(crossterm::event::KeyCode::Char('G')));
@@ -1284,11 +1304,44 @@ mod tests {
         render(&mut model, None, Some(id), &two, 10_000, 80, 14);
         assert!(!model.follow_bottom);
         let before = model.scroll;
-        let shortened = vec![a, block(id, 2, BlockKind::Trace, 0, &lines("b", 7))];
+        // Same principal + seq as `b`, so its BlockId survives and the anchor
+        // resolves to the surviving line before clamping.
+        let shortened = vec![a, mk(2, &lines("b", 7))];
         let clamped = render(&mut model, None, Some(id), &shortened, 10_000, 80, 14);
         assert!(model.max_scroll < before);
         assert_eq!(model.scroll, model.max_scroll, "clamped to the shrunken tail: {clamped:?}");
         assert!(model.scroll <= model.max_scroll);
+    }
+
+    #[test]
+    fn queued_navigation_does_not_survive_an_empty_frame() {
+        let id = ContextId::new();
+        let body = (0..40).map(|i| format!("trace-line-{i:02}")).collect::<Vec<_>>().join("\n");
+        let trace = block(id, 1, BlockKind::Trace, 0, &body);
+        let empty = Vec::new();
+        let one = vec![trace];
+
+        // Wide empty context on the fixed band: PageDown is settled at zero
+        // extent and must not replay once the first trace arrives.
+        let mut model = DiagnosticsModel::new();
+        render(&mut model, None, Some(id), &empty, 10_000, 80, 24);
+        model.handle_key(press(crossterm::event::KeyCode::PageDown));
+        let frame = render(&mut model, None, Some(id), &empty, 10_000, 80, 24);
+        assert!(screen_has(&frame, "No rc traces"), "{frame:?}");
+        let after = render(&mut model, None, Some(id), &one, 10_000, 80, 24);
+        assert_eq!(model.scroll, 0, "stale PageDown replayed on the new trace: {after:?}");
+        assert!(screen_has(&after, "trace-line-00"), "{after:?}");
+
+        // `G` on the empty frame still pins the new trace to the bottom.
+        let mut pinned = DiagnosticsModel::new();
+        render(&mut pinned, None, Some(id), &empty, 10_000, 80, 24);
+        pinned.handle_key(press(crossterm::event::KeyCode::Char('G')));
+        render(&mut pinned, None, Some(id), &empty, 10_000, 80, 24);
+        assert!(pinned.follow_bottom);
+        let bottom = render(&mut pinned, None, Some(id), &one, 10_000, 80, 24);
+        assert!(pinned.scroll > 0);
+        assert_eq!(pinned.scroll, pinned.max_scroll);
+        assert!(screen_has(&bottom, "trace-line-39"), "{bottom:?}");
     }
 
     #[test]
