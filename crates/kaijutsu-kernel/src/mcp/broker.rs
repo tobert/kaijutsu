@@ -2642,7 +2642,7 @@ impl Broker {
                 requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
                 context: context, session: ctx.inv.session_id,
             },
-            ShellPolicy::Internal, ShellCwd::Context,
+            ShellPolicy::Hook, ShellCwd::Context,
             None,
             Arc::new(crate::runtime::synthesis::NoopBlockSource),
         );

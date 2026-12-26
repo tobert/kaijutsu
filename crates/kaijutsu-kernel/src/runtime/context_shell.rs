@@ -33,8 +33,11 @@ pub enum ShellPolicy {
     /// statement its plan contained runs as confirmed: an approval is a
     /// stronger confirmation than `--confirm` (`docs/character.md`, "Gate").
     Approved(crate::runtime::kj_builtin::ApprovedKj),
-    /// Hook and editor output uses the internal limit, without rc authority.
+    /// Editor and kernel probe output uses the internal limit, without rc authority.
     Internal,
+    /// [`Self::Internal`] for a hook body. A hook guards the call it runs
+    /// in, so the context's stored variables choose none of its programs.
+    Hook,
     /// Shared file/state writes, host execution, MCP calls, and network tools
     /// are refused. Only classified `kj` reads and local shell operations run.
     ReadOnly,
@@ -177,10 +180,12 @@ impl EmbeddedKaish {
             _ => None,
         };
         let carries_model_origin = matches!(&policy, ShellPolicy::Agent);
+        // Work a person installed: what the context stores is data to it.
+        let installed_script = matches!(&policy, ShellPolicy::Rc(_) | ShellPolicy::Hook);
         // A model-facing shell cuts output at the context's preview limit.
         let (privileged, read_only, model_facing) = match policy {
             ShellPolicy::Agent | ShellPolicy::Approved(_) => (false, false, true),
-            ShellPolicy::Internal => (false, false, false),
+            ShellPolicy::Internal | ShellPolicy::Hook => (false, false, false),
             ShellPolicy::ReadOnly => (false, true, true),
             ShellPolicy::Rc(_) => (true, false, false),
         };
@@ -278,7 +283,7 @@ impl EmbeddedKaish {
         if bound_rc {
             kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
         }
-        if privileged {
+        if installed_script {
             kaish.set_stored_vars(&inputs.exports).await?;
         } else {
             kaish.export_env_vars(&inputs.exports).await?;

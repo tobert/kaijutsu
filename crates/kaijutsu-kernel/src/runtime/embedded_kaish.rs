@@ -858,9 +858,9 @@ impl EmbeddedKaish {
 }
 
 impl EmbeddedKaish {
-    /// A context's stored variables as the rc lifecycle reads them. The
-    /// lifecycle writes as a person, and the context stores what its own seat
-    /// chose, so none is exported to a program a script starts, and the ones
+    /// A context's stored variables as rc scripts and hook bodies read them.
+    /// The lifecycle writes as a person and a hook guards a call, while the
+    /// context stores what its own seat chose, so none is exported to a program a script starts, and the ones
     /// that pick programs and their configuration keep the host's values.
     pub(crate) async fn set_stored_vars(&self, vars: &[crate::kernel_db::ContextEnvRow]) -> Result<()> {
         const HOSTS_OWN: [&str; 5] = ["PATH", "HOME", "PWD", "OLDPWD", "IFS"];

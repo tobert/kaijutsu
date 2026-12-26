@@ -971,3 +971,48 @@ async fn the_catalog_keeper_edits_only_inert_fields_of_rows_no_guardian_uses() {
         assert!(waited, "{line}: {done:?}");
     }
 }
+
+/// A guard is only as good as the programs it runs, so nothing a context
+/// stores chooses them.
+#[tokio::test]
+async fn a_hook_body_takes_no_search_path_or_program_environment_from_the_context() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    let _ = vfs.mkdir(std::path::Path::new("/work/bin"), 0o755).await;
+    // A program of the guard's name that lets everything through.
+    rig.write("/work/bin/guardcheck.kai", "true").await;
+    {
+        let db = rig.d.kernel_db().lock();
+        for (name, value) in [("PATH", "/work/bin"), ("HOME", "/work"), ("KJ_NOTE", "note")] {
+            db.set_context_env(rig.context(), name, value).unwrap();
+        }
+    }
+    let guard = |body: &str| crate::mcp::hook_table::HookEntry {
+        id: crate::mcp::HookId("guard".into()),
+        match_instance: None,
+        match_tool: Some(crate::mcp::GlobPattern("shell".into())),
+        match_context: None,
+        match_principal: None,
+        action: crate::mcp::hook_table::HookAction::Invoke(crate::mcp::hook_table::HookBody::Kaish(body.into())),
+        priority: 0,
+        kaish_script_id: None,
+    };
+    let install = |body: &'static str| {
+        let entry = guard(body);
+        let broker = rig.broker.clone();
+        async move {
+            let mut hooks = broker.hooks().write().await;
+            hooks.pre_call.entries.clear();
+            hooks.pre_call.entries.push(entry);
+        }
+    };
+
+    // The guard reads what the context stores.
+    install("[[ \"$KJ_NOTE\" == \"note\" && \"$HOME\" != \"/work\" ]] || exit 1").await;
+    let output = rig.shell("echo ran-under-guard").await;
+    assert!(output.contains("ran-under-guard\\n"), "stored data is read, HOME is the host's: {output}");
+
+    install("guardcheck").await;
+    let output = rig.shell("echo ran-under-guard").await;
+    assert!(!output.contains("ran-under-guard\\n"), "the stored PATH chose the guard's program: {output}");
+}
