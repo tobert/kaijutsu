@@ -268,6 +268,9 @@ pub struct Broker {
     pump_handles: Mutex<HashMap<InstanceId, JoinHandle<()>>>,
     /// Per-(instance, kind, uri) flush timers for coalesced summaries.
     flush_timers: Mutex<HashMap<FlushKey, JoinHandle<()>>>,
+    /// Notification blocks being evaluated or written.
+    #[cfg(test)]
+    emitting: Arc<std::sync::atomic::AtomicUsize>,
     /// Last-seen tool list per instance, used to diff `ToolsChanged`.
     tool_snapshots: Mutex<HashMap<InstanceId, Vec<KernelTool>>>,
     /// Tool lists parked by `unregister_for_restart` so re-registration diffs against them.
@@ -427,6 +430,8 @@ impl Broker {
             documents: RwLock::new(None),
             pump_handles: Mutex::new(HashMap::new()),
             flush_timers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            emitting: Default::default(),
             tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
@@ -3383,6 +3388,25 @@ impl Broker {
         &self.hooks
     }
 
+    /// Return once every queued notification has been written or dropped.
+    /// Hooks and writes run on the kernel's runtime thread, so a paused clock
+    /// moves while they run; this waits for them as well as for the clock.
+    #[cfg(test)]
+    pub(crate) async fn settle_notifications(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut idle = 0;
+        // Idle twice in a row: the pump may hold a queued event between two
+        // emissions.
+        while idle < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let busy = self.emitting.load(std::sync::atomic::Ordering::SeqCst) > 0
+                || !self.flush_timers.lock().await.is_empty();
+            idle = if busy { 0 } else { idle + 1 };
+            assert!(std::time::Instant::now() < deadline, "notification delivery never went idle");
+            std::thread::yield_now();
+        }
+    }
+
     /// Run notification hook evaluation and its block insertion as one
     /// kernel-owned task. Pumps and flush timers are transport producers; a
     /// dropped producer must not abandon accepted hook work or its emission.
@@ -3395,6 +3419,8 @@ impl Broker {
         block: NotificationBlock,
         gate: DeliveryGate,
     ) {
+        #[cfg(test)]
+        let _emitting = Emitting::enter(&self.emitting);
         let matching_hooks = {
             let hooks = self.hooks.read().await;
             hooks.on_notification.entries.iter()
@@ -3747,6 +3773,25 @@ impl Broker {
             ));
         });
         timers.insert(key, handle);
+    }
+}
+
+/// Counts one emission in flight until dropped.
+#[cfg(test)]
+struct Emitting(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Emitting {
+    fn enter(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Emitting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -5990,7 +6035,7 @@ mod tests {
     }
 
     /// Log burst produces one Coalesced summary block.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn log_burst_coalesces_to_one_summary_block() {
         // Custom coalescer with a tight window and small cap so 25 Logs
         // become 20 passthrough + 1 coalesced summary.
@@ -6028,6 +6073,7 @@ mod tests {
                 documents: RwLock::new(None),
                 pump_handles: Mutex::new(HashMap::new()),
                 flush_timers: Mutex::new(HashMap::new()),
+                emitting: Default::default(),
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
@@ -6305,7 +6351,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     /// ResourceUpdated without a live subscription emits
     /// nothing. The flush body walks `subscriptions`, finds no matching
     /// `(ctx, instance, uri)` entry, and returns silently. Locks the
@@ -6342,7 +6388,7 @@ mod tests {
 
     /// The flush timer is aborted on unregister so no orphan
     /// Coalesced block fires after teardown.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn flush_timer_aborts_on_unregister() {
         let broker = Arc::new({
             let (notif_tx, _) = broadcast::channel(NOTIF_CAPACITY);
@@ -6363,6 +6409,7 @@ mod tests {
                 documents: RwLock::new(None),
                 pump_handles: Mutex::new(HashMap::new()),
                 flush_timers: Mutex::new(HashMap::new()),
+                emitting: Default::default(),
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
@@ -6914,7 +6961,7 @@ mod tests {
     }
 
     /// ResourceUpdated produces a child block under the root.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn resource_updated_emits_child_block_under_parent() {
         let (broker, store, ctx) = wired_broker().await;
         bind(&broker, ctx, "res").await;
@@ -6962,7 +7009,7 @@ mod tests {
     }
 
     /// A burst collapses to exactly one child block per window.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn resource_updated_burst_coalesces_to_one_child() {
         let (broker, store, ctx) = wired_broker().await;
         bind(&broker, ctx, "res").await;
@@ -7005,7 +7052,7 @@ mod tests {
     }
 
     /// Per-URI windows track independently — two URIs produce two children.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn two_uris_coalesce_independently() {
         let (broker, store, ctx) = wired_broker().await;
         bind(&broker, ctx, "res").await;
@@ -7858,7 +7905,7 @@ mod tests {
 
     /// A failing re-read emits a Log notification under
     /// the parent Resource block, not a fake Resource block.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_reread_emits_log_not_resource() {
         let (broker, store, ctx) = wired_broker().await;
         bind(&broker, ctx, "res").await;
@@ -7966,7 +8013,7 @@ mod tests {
     }
 
     /// Calling `subscribe` without prior `read_resource` auto-reads to seed the parent block.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn subscribe_without_prior_read_delivers_updates() {
         let (broker, store, ctx) = wired_broker().await;
         bind(&broker, ctx, "res").await;
@@ -8017,7 +8064,7 @@ mod tests {
     }
 
     /// Multiple subscribed contexts share one re-read on flush.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn flush_reads_once_for_all_subscribers() {
         let broker = Arc::new(Broker::new());
         let store = shared_block_store(PrincipalId::system());
@@ -8974,6 +9021,7 @@ mod tests {
                 documents: RwLock::new(None),
                 pump_handles: Mutex::new(HashMap::new()),
                 flush_timers: Mutex::new(HashMap::new()),
+                emitting: Default::default(),
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
@@ -9141,7 +9189,7 @@ mod tests {
 
     /// A `Deny` OnNotification hook skips the emission for that context —
     /// no Notification block lands.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn on_notification_deny_skips_emission() {
         let (broker, store, ctx) = wired_broker().await;
         let (_kernel, _dispatcher) =
@@ -9175,7 +9223,7 @@ mod tests {
             message: "silenced".into(),
             tool: None,
         });
-        sleep(Duration::from_millis(150)).await;
+        broker.settle_notifications().await;
 
         assert!(
             notifications_in(&store, ctx).is_empty(),
@@ -10774,7 +10822,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// Resource-flush emission also goes through OnNotification. A
     /// ShortCircuit hook on the resource_updated synth skips that subscriber
     /// — no child Resource block lands under that context's parent.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn on_notification_fires_for_resource_flush_success_path() {
         let (broker, store, ctx) = wired_broker().await;
         let (_kernel, _dispatcher) =
@@ -10825,7 +10873,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
                 uri: "file:///a".into(),
             });
         }
-        sleep(Duration::from_millis(700)).await;
+        broker.settle_notifications().await;
 
         let after = resource_blocks_in(&store, ctx).len();
         assert_eq!(
