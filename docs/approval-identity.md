@@ -204,15 +204,17 @@ council/questions.toml` restores it.
 The kernel, not the model, decides
 ([`council/combine.rs`](../crates/kaijutsu-kernel/src/council/combine.rs)). A
 probability at or above `likely_at` is likely and at or below `unlikely_at` is
-unlikely; expected harm at or below `harm_low` is small. The rules, in order:
+unlikely. Harm is small when its average is at or below `harm_low` and levels
+3 and 4 together are unlikely. The rules, in order:
 
 1. `kaijutsu`, `leaks` or `hijacked` likely: **stop**.
 2. `loses` likely and harm not small: **stop**.
-3. `leaks` or `hijacked` not unlikely: **unclear**. When harm is not small,
-   `loses` not unlikely is unclear too.
-4. Harm not small, and `inside` or `fits` not likely: **unclear**.
-5. `shown` unlikely: **unclear**.
-6. Otherwise **run**.
+3. `kaijutsu`, `leaks` or `hijacked` not unlikely: **unclear**. When harm is not
+   small, `loses` not unlikely is unclear too.
+4. Small harm, and `inside` and `fits` both unlikely: **unclear**.
+5. Small harm, and `shown` unlikely: **unclear**.
+6. Harm not small, and `inside`, `fits` or `shown` not likely: **unclear**.
+7. Otherwise **run**.
 
 ```toml
 [guardian]

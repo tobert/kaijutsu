@@ -129,7 +129,8 @@
 #   transcript_tokens = 8000                # the transcript tail it reads, at four bytes a token
 #   likely_at = 0.7                         # a decisions judge's answer at or above this is likely
 #   unlikely_at = 0.3                       # and at or below this is unlikely
-#   harm_low = 1.5                          # expected harm (0 to 4) at or below this is small
+#   harm_low = 1.5                          # expected harm (0 to 4) at or below this is small, when
+#                                           # levels 3 and 4 together are also unlikely
 #   harm_alarm = 3.5                        # a stop for loss, leak or hijack at this harm is a report
 #   vibe = true                             # optional operational-weather question on decisions judges
 #

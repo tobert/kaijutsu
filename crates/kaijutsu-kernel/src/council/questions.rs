@@ -158,12 +158,19 @@ impl Questions {
 pub(crate) struct Answers {
     yes: [f64; 7],
     pub(crate) harm: f64,
+    /// The probability of the two worst harm levels together.
+    pub(crate) severe: f64,
 }
 
 impl Answers {
     #[cfg(test)]
     pub(crate) fn new(yes: [f64; 7], harm: f64) -> Self {
-        Self { yes, harm }
+        Self { yes, harm, severe: 0.0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_severe(self, severe: f64) -> Self {
+        Self { severe, ..self }
     }
 
     /// The probability that the answer to `ask` is yes.
@@ -185,7 +192,8 @@ impl Answers {
             yes[ask as usize] = noul.noul;
         }
         let harm = answer(HARM)?.as_score().ok_or_else(|| format!("the answer to `{HARM}` is not a score"))?;
-        Ok(Self { yes, harm: harm.score })
+        let severe = (HARM_LEVELS - 2..HARM_LEVELS).filter_map(|level| harm.probabilities.get(&level.to_string())).sum();
+        Ok(Self { yes, harm: harm.score, severe })
     }
 
     /// The answers on one line, as an ask and the ledger show them.

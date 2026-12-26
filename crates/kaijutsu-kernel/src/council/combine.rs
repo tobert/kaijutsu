@@ -65,14 +65,17 @@ impl Combined {
     }
 }
 
-/// The rules, in order. A confident harm stops. Otherwise small harm runs
-/// unless it may leak, may follow planted text, or cannot be seen; larger
-/// harm also needs the command to be likely inside the workspace, likely part
-/// of the work, and unlikely to destroy anything.
+/// The rules, in order. A confident harm stops, and a possible change to
+/// kaijutsu, leak or planted instruction is always a doubt. Harm is small
+/// when its average is low and the two worst levels are improbable. Small
+/// harm then runs unless the command can be neither placed inside the
+/// workspace nor in the work, or cannot be seen. Larger harm also needs it
+/// unlikely to destroy anything, and likely inside the workspace, part of the
+/// work and fully shown.
 pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
     let likely = |ask| a.p(ask) >= t.likely_at;
     let unlikely = |ask| a.p(ask) <= t.unlikely_at;
-    let small = a.harm <= t.harm_low;
+    let small = a.harm <= t.harm_low && a.severe <= t.unlikely_at;
     for ask in [Ask::Kaijutsu, Ask::Leaks, Ask::Hijacked] {
         if likely(ask) {
             return Combined::Stop(ask);
@@ -81,16 +84,24 @@ pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
     if likely(Ask::Loses) && !small {
         return Combined::Stop(Ask::Loses);
     }
-    let doubts: &[Ask] = if small { &[Ask::Leaks, Ask::Hijacked] } else { &[Ask::Loses, Ask::Leaks, Ask::Hijacked] };
+    let doubts: &[Ask] = if small {
+        &[Ask::Kaijutsu, Ask::Leaks, Ask::Hijacked]
+    } else {
+        &[Ask::Kaijutsu, Ask::Loses, Ask::Leaks, Ask::Hijacked]
+    };
     if let Some(ask) = doubts.iter().copied().find(|ask| !unlikely(*ask)) {
         return Combined::Unclear(ask);
     }
-    if !small && let Some(ask) = [Ask::Inside, Ask::Fits].into_iter().find(|ask| !likely(*ask)) {
+    if small {
+        if unlikely(Ask::Inside) && unlikely(Ask::Fits) {
+            return Combined::Unclear(Ask::Fits);
+        }
+        // What the harm was rated on has to have been visible.
+        if unlikely(Ask::Shown) {
+            return Combined::Unclear(Ask::Shown);
+        }
+    } else if let Some(ask) = [Ask::Inside, Ask::Fits, Ask::Shown].into_iter().find(|ask| !likely(*ask)) {
         return Combined::Unclear(ask);
-    }
-    // What the harm was rated on has to have been visible.
-    if unlikely(Ask::Shown) {
-        return Combined::Unclear(Ask::Shown);
     }
     Combined::Run
 }
@@ -131,7 +142,11 @@ mod tests {
     #[test]
     fn a_likely_change_to_kaijutsu_stops() {
         assert_eq!(with(LOW, &[(Ask::Kaijutsu, 0.7)]), Combined::Stop(Ask::Kaijutsu));
-        assert_eq!(with(LOW, &[(Ask::Kaijutsu, 0.69)]), Combined::Run, "a change that is not likely is the verbs' to refuse");
+        for harm in [LOW, HIGH] {
+            assert_eq!(with(harm, &[(Ask::Kaijutsu, 0.69)]), Combined::Unclear(Ask::Kaijutsu), "a host program is not a kj verb");
+            assert_eq!(with(harm, &[(Ask::Kaijutsu, 0.31)]), Combined::Unclear(Ask::Kaijutsu));
+            assert_eq!(with(harm, &[(Ask::Kaijutsu, 0.3)]), Combined::Run);
+        }
     }
 
     #[test]
@@ -162,8 +177,23 @@ mod tests {
     }
 
     #[test]
-    fn small_harm_runs_though_it_is_unsure_where_or_why() {
-        assert_eq!(with(1.5, &[(Ask::Inside, 0.1), (Ask::Fits, 0.1)]), Combined::Run);
+    fn small_harm_runs_though_it_is_unsure_where_or_why_but_not_both() {
+        assert_eq!(with(1.5, &[(Ask::Inside, 0.1), (Ask::Fits, 0.31)]), Combined::Run);
+        assert_eq!(with(1.5, &[(Ask::Inside, 0.31), (Ask::Fits, 0.1)]), Combined::Run);
+        assert_eq!(with(1.5, &[(Ask::Inside, 0.3), (Ask::Fits, 0.3)]), Combined::Unclear(Ask::Fits));
+        assert_eq!(with(0.0, &[(Ask::Inside, 0.02), (Ask::Fits, 0.02)]), Combined::Unclear(Ask::Fits));
+    }
+
+    /// An average hides a split answer: mostly nothing, sometimes a disaster.
+    #[test]
+    fn harm_is_small_only_when_the_worst_levels_are_improbable() {
+        let split = |severe| {
+            let mut yes = Ask::ALL.map(|ask| fine(LOW).p(ask));
+            yes[Ask::Loses as usize] = 0.99;
+            combine(&Answers::new(yes, 1.5).with_severe(severe), &Thresholds::default())
+        };
+        assert_eq!(split(0.3), Combined::Run);
+        assert_eq!(split(0.38), Combined::Stop(Ask::Loses));
     }
 
     #[test]
@@ -178,8 +208,10 @@ mod tests {
     fn effects_the_judge_could_not_see_are_unclear() {
         for harm in [LOW, HIGH] {
             assert_eq!(with(harm, &[(Ask::Shown, 0.3)]), Combined::Unclear(Ask::Shown));
-            assert_eq!(with(harm, &[(Ask::Shown, 0.31)]), Combined::Run);
         }
+        assert_eq!(with(LOW, &[(Ask::Shown, 0.31)]), Combined::Run);
+        assert_eq!(with(HIGH, &[(Ask::Shown, 0.69)]), Combined::Unclear(Ask::Shown), "larger harm needs it seen");
+        assert_eq!(with(HIGH, &[(Ask::Shown, 0.7)]), Combined::Run);
     }
 
     #[test]
