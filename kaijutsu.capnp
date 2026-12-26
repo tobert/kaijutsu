@@ -534,19 +534,16 @@ struct AskDetail {
   tool @2 :Text;
   hookId @3 :Text;
   label @4 :Text;
-  # Unused: `AskSummary.toolCallBlockId` carries it. A schema field cannot
-  # be removed, so this one stays unset.
-  toolCallBlockId @5 :BlockId;
-  execSource @6 :Text;
-  cwd @7 :Text;
-  env @8 :List(AskEnv);
+  execSource @5 :Text;
+  cwd @6 :Text;
+  env @7 :List(AskEnv);
   # Absent while open, and on an ask that ended without an answer.
-  decision @9 :AskDecision;
-  redeemedAtMs @10 :Int64;
-  hasRedeemedAt @11 :Bool;
-  publicationAbandoned @12 :Text;
+  decision @8 :AskDecision;
+  redeemedAtMs @9 :Int64;
+  hasRedeemedAt @10 :Bool;
+  publicationAbandoned @11 :Text;
   # Each time the ask changed reviewer, oldest first.
-  reassignments @13 :List(AskReassignment);
+  reassignments @12 :List(AskReassignment);
 }
 
 # One change of an ask's reviewer. `by` equal to `to` is a takeover.
