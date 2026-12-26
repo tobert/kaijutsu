@@ -27,6 +27,11 @@ impl Secret {
         Self(key.into())
     }
 
+    /// The key itself, for the request's auth header.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
     /// `text` with every copy of the key replaced. A key shorter than
     /// [`SHORTEST_SECRET`] is a placeholder for a server that checks none,
     /// and replacing it would cut words out of the error.
