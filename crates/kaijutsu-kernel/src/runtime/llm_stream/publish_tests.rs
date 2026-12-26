@@ -4,10 +4,7 @@ use crate::block_store::{BlockStore, DocumentKind};
 use crate::flows::{FlowBus, SharedBlockFlowBus};
 use crate::kernel_db::KernelDb;
 use crate::llm::{MockClient, Provider};
-use kaijutsu_types::SessionId;
 
-use crate::runtime::interrupt::ContextInterruptState;
-use crate::runtime::turn_state::ConversationCache;
 
 /// Build the args and run one `process_llm_stream` against a Mock provider.
 /// Returns the documents store and the principal so the caller can inspect
@@ -110,44 +107,11 @@ async fn drive_turn_offering(
 
     documents.arm_accept_fault(rejected_write);
 
-    let provider = Arc::new(provider);
-    let kernel_db = kernel.kernel_db().clone();
-    let conversation_cache = Arc::new(ConversationCache::new(8));
-    let interrupt = ContextInterruptState::new();
-    arm_interrupt(&interrupt);
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"));
-
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
-    let turn = process_llm_stream(
-        provider,
-        documents.clone(),
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db,
-        tools,
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        None,
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        origin,
-        None,
-        false,
-    );
+    let mut params = TurnParams::for_test(&kernel, provider, ctx, after, player);
+    params.tools = tools;
+    params.origin = origin;
+    arm_interrupt(&params.interrupt);
+    let turn = params.run();
     let size = std::mem::size_of_val(&turn);
     assert!(
         size <= TURN_FUTURE_MAX_BYTES,
@@ -1162,16 +1126,19 @@ async fn yield_turn_in_epoch(
     documents.set_summary(ctx, &after, "review this".into()).unwrap();
     let interrupt = ContextInterruptState::new();
     let lease = kernel.turns().begin_with_interrupt(ctx, interrupt.clone());
-    let call = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id())
+    let call = crate::mcp::CallContext::new(player, ctx, kaijutsu_types::SessionId::new(), kernel.id())
         .with_actor(player, Some(test_reviewer_principal()));
     let now = kaijutsu_types::now_millis() as i64;
     let epoch = kernel.kernel_db().lock().begin_continuation(ctx, now).unwrap().epoch;
     // A second explicit drive may open its epoch before this turn gets the mailbox.
     let newer = superseded.then(|| kernel.kernel_db().lock().begin_continuation(ctx, now).unwrap().epoch);
-    let turn = process_llm_stream(Arc::new(Provider::Mock(mock)), documents.clone(), ctx,
-        "mock-model".into(), kernel.clone(), kernel.kernel_db().clone(), tools, after, "system".into(),
-        Some(1024), None, StreamTimeouts::from_policy(kernel.timeouts()), SlotTunables::default(),
-        Arc::new(ConversationCache::new(8)), player, None, call, interrupt, lease, origin, Some(epoch), false);
+    let mut params = TurnParams::for_test(&kernel, Provider::Mock(mock), ctx, after, player);
+    params.tools = tools;
+    params.tool_ctx = call;
+    params.interrupt = interrupt;
+    params.origin = origin;
+    params.continuation_epoch = Some(epoch);
+    let turn = process_llm_stream(params, lease);
     if matches!(gate, YieldGate::NarrowAllowOrdinary | YieldGate::PlainAskOrdinary) {
         // The turn waits on its ask, so stop at the ask and drop the turn.
         let asks = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2733,44 +2700,12 @@ async fn drive_failed_hydration(origin: TurnOrigin, kernel: Arc<Kernel>) -> Cont
     let player = PrincipalId::new();
     let after = kaijutsu_types::BlockId::new(ctx, player, 0);
 
-    let provider = Arc::new(Provider::Mock(MockClient::new("X:1\nK:C\nCDEF|\n")));
-    let kernel_db = Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
-    let conversation_cache = Arc::new(ConversationCache::new(8));
-    let interrupt = ContextInterruptState::new();
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"));
-
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
-    process_llm_stream(
-        provider,
-        documents,
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db,
-        vec![],
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        None,
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        origin,
-        None,
-        false,
-    )
-    .await;
+    let provider = Provider::Mock(MockClient::new("X:1\nK:C\nCDEF|\n"));
+    let mut turn = TurnParams::for_test(&kernel, provider, ctx, after, player);
+    turn.documents = documents;
+    turn.kernel_db = Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
+    turn.origin = origin;
+    turn.run().await;
     ctx
 }
 

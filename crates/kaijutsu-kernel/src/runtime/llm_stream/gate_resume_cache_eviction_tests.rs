@@ -4,18 +4,11 @@ use crate::block_store::{BlockStore, DocumentKind};
 use crate::flows::{FlowBus, SharedBlockFlowBus};
 use crate::kernel_db::KernelDb;
 use crate::llm::{MockClient, Provider};
-use kaijutsu_types::{BlockId, SessionId};
+use kaijutsu_types::BlockId;
 
-use crate::runtime::interrupt::ContextInterruptState;
-use crate::runtime::turn_state::ConversationCache;
 
-/// Drive one scripted turn against a caller-owned `documents` /
-/// `conversation_cache`, so a test can inspect what a *later* turn
-/// hydrates. Same shape as `usage_tests::drive_turn_with`, minus the
-/// kernel_db context/document seeding neither this test nor
-/// `error_child_anchor_tests::drive_turn_with` needs
-/// (`get_hydration_policy` returns `Ok(None)` for an unknown context,
-/// not an error).
+/// Drive one scripted turn with caller-owned `documents` and
+/// `conversation_cache`, so a test can inspect what a *later* turn hydrates.
 #[allow(clippy::too_many_arguments)]
 async fn drive_turn(
     provider: Provider,
@@ -27,41 +20,11 @@ async fn drive_turn(
     conversation_cache: Arc<ConversationCache>,
     after: BlockId,
 ) {
-    let provider = Arc::new(provider);
-    let interrupt = ContextInterruptState::new();
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"));
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
-    process_llm_stream(
-        provider,
-        documents.clone(),
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db,
-        vec![],
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        None,
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        TurnOrigin::Autonomous,
-        None,
-        false,
-    )
-    .await;
+    let mut turn = TurnParams::for_test(kernel, provider, ctx, after, player);
+    turn.documents = documents.clone();
+    turn.kernel_db = kernel_db;
+    turn.conversation_cache = conversation_cache;
+    turn.run().await;
 }
 
 fn text_reply(text: &str) -> Vec<StreamEvent> {
