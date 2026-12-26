@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use super::types::{
-    BlockBinding, CacheControl, ImageSource, MessageContent, MessageRole, MessagesRequest, OutputConfig, RequestContent,
+    family_version, BlockBinding, CacheControl, ImageSource, MessageContent, MessageRole, MessagesRequest, OutputConfig, RequestContent,
     PrefixMismatchBehavior, RequestMessage, RequestTool, SystemBlock, SystemPrompt, Thinking,
 };
 use super::stream::REDACTED_THINKING_PREFIX;
@@ -25,31 +25,12 @@ pub(crate) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-0
 /// and Mythos, Opus 4.8 and later, Sonnet 5.5 and later, Haiku 5.5 and later.
 /// Claude Sonnet 5 does not, and older models predate the feature.
 pub(crate) fn takes_system_messages(model: &str) -> bool {
-    let mut parts = model.split('-');
-    if parts.next() != Some("claude") {
-        return false;
+    match family_version(model) {
+        Some(("fable" | "mythos", _)) => true,
+        Some(("opus", Some(version))) => version >= (4, 8),
+        Some(("sonnet" | "haiku", Some(version))) => version >= (5, 5),
+        _ => false,
     }
-    let Some(family) = parts.next() else {
-        return false;
-    };
-    if matches!(family, "fable" | "mythos") {
-        return true;
-    }
-    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
-        return false;
-    };
-    // A date suffix on a pinned id reads as minor 0, as in
-    // `Thinking::default_for_model`.
-    let minor = parts
-        .next()
-        .and_then(|p| if p.len() <= 2 { p.parse::<u32>().ok() } else { None })
-        .unwrap_or(0);
-    let first = match family {
-        "opus" => (4, 8),
-        "sonnet" | "haiku" => (5, 5),
-        _ => return false,
-    };
-    (major, minor) >= first
 }
 
 /// Which messages go as the API's own `role: "system"`. The API takes one
@@ -659,6 +640,27 @@ fn build_reasoning(text: &str, signature: Option<&str>) -> Option<RequestContent
 mod tests {
     use super::*;
     use crate::llm::ToolDefinition;
+
+    #[test]
+    fn mid_conversation_system_messages_by_family_and_version() {
+        for (model, takes) in [
+            ("claude-fable-5-1", true),
+            ("claude-mythos", true),
+            ("claude-opus-4-8", true),
+            ("claude-opus-4-7", false),
+            ("claude-opus-5-5", true),
+            ("claude-sonnet-5", false),
+            ("claude-sonnet-5-20260203", false),
+            ("claude-sonnet-5-5", true),
+            ("claude-haiku-4-5", false),
+            ("claude-haiku-5-5", true),
+            ("claude-opus", false),
+            ("claude-nova-9-9", false),
+            ("gpt-6-2", false),
+        ] {
+            assert_eq!(takes_system_messages(model), takes, "{model}");
+        }
+    }
 
     fn opts(model: &str) -> BuildOpts {
         BuildOpts::new(model, 4096)
