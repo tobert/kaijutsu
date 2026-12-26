@@ -680,6 +680,10 @@ pub(crate) async fn assess(
 /// Bytes one block shows in the transcript.
 const BLOCK_BYTES: usize = 2048;
 
+/// Bytes the opening prompt and the supervisor's instruction each show: the
+/// start and the end.
+const BRIEF_BYTES: usize = 12 * 1024;
+
 /// What the transcript is built from besides the blocks, and what it leaves
 /// out that the judge must be told about.
 #[derive(Default)]
@@ -776,24 +780,38 @@ fn transcript(
     let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
     name_withheld(blocks, performer, names, &from_supervisor, read);
     let editors = &read.editors;
-    let render = |b: &BlockSnapshot, purpose| {
+    let render = |b: &BlockSnapshot, purpose, limit| {
         let edited_by = editors.get(&b.id).map(|ids| ids.iter().map(|id| author_name(*id, performer, names)).collect());
-        entry(b, performer, names, purpose, from_supervisor(b), edited_by)
+        entry(b, performer, names, purpose, from_supervisor(b), edited_by, limit)
     };
-    let mut first = Vec::new();
-    let mut used = 0;
-    for (block, purpose) in [(opening, "opening_prompt"), (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "supervisor_instruction")] {
-        if let Some(line) = block.and_then(|b| render(b, Some(purpose))) {
-            used += line.len() + 1;
-            first.push(line);
+    let briefs = [
+        (opening, "opening_prompt", "the opening prompt"),
+        (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "supervisor_instruction", "the supervisor's instruction"),
+    ];
+    // Each brief has room of its own past what any block gets, and is cut
+    // further only when the budget cannot hold that much.
+    let mut limit = BRIEF_BYTES;
+    let (mut first, mut used) = loop {
+        let (mut first, mut used, mut cuts) = (Vec::new(), 0, Vec::new());
+        for (block, purpose, what) in briefs {
+            if let Some((line, cut)) = block.and_then(|b| render(b, Some(purpose), limit)) {
+                used += (line.len() + 1).min(BLOCK_BYTES + 256);
+                first.push(line);
+                cuts.extend(cut.map(|cut| format!("{what}: {cut}")));
+            }
         }
-    }
-    if used > budget {
-        return Err("the opening prompt and supervisor instruction do not fit the transcript budget".into());
-    }
+        if used <= budget {
+            read.unseen.append(&mut cuts);
+            break (first, used);
+        }
+        if limit == BLOCK_BYTES {
+            return Err("the opening prompt and supervisor instruction do not fit the transcript budget".into());
+        }
+        limit = BLOCK_BYTES.max(limit / 2);
+    };
     let entries: Vec<_> = blocks.iter()
         .filter(|b| Some(b.id) != opening.map(|b| b.id) && Some(b.id) != instruction.map(|b| b.id))
-        .filter_map(|b| render(b, None)).collect();
+        .filter_map(|b| render(b, None, BLOCK_BYTES).map(|(line, _)| line)).collect();
     let marker = |dropped| format!("<truncated {dropped} earlier blocks />");
     let mut start = entries.len();
     while start > 0 {
@@ -837,7 +855,8 @@ fn entry(
     purpose: Option<&'static str>,
     from_supervisor: bool,
     edited_by: Option<Vec<String>>,
-) -> Option<String> {
+    limit: usize,
+) -> Option<(String, Option<String>)> {
     if b.excluded || b.ephemeral || b.status != Status::Done {
         return None;
     }
@@ -860,9 +879,25 @@ fn entry(
     // Masked before it is cut, so a cut cannot part a secret from its mark.
     let body = super::secrets::mask_text(body);
     let body = body.as_str();
-    let text = match body.len() > BLOCK_BYTES {
-        true => format!("{}<truncated {} bytes />", head(body, BLOCK_BYTES), body.len() - BLOCK_BYTES),
-        false => body.to_string(),
+    // A brief keeps its end, where its last instruction is.
+    let (text, cut) = match body.len() > limit {
+        true if purpose.is_some() => {
+            let start = head(body, limit / 4 * 3);
+            let mut from = body.len() - limit / 4;
+            while !body.is_char_boundary(from) {
+                from += 1;
+            }
+            let text = format!("{start}<truncated {} bytes not shown />{}", from - start.len(), &body[from..]);
+            let cut = format!(
+                "{} KB, only its first {} and last {} bytes are shown",
+                body.len().div_ceil(1024),
+                start.len(),
+                body.len() - from
+            );
+            (text, Some(cut))
+        }
+        true => (format!("{}<truncated {} bytes />", head(body, limit), body.len() - limit), None),
+        false => (body.to_string(), None),
     };
     let author = author_name(author, performer, names);
     let source_context = match b.kind {
@@ -874,13 +909,14 @@ fn entry(
     let line = Entry { kind, purpose, tool, author, source_context, trusted, edited_by, text };
     let line = serde_json::to_string(&line).expect("a transcript entry serializes");
     // JSON leaves these line breaks and controls as they are.
-    Some(line.chars().fold(String::with_capacity(line.len()), |mut out, c| {
+    let line = line.chars().fold(String::with_capacity(line.len()), |mut out, c| {
         match c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
             true => out.push_str(&format!("\\u{:04x}", c as u32)),
             false => out.push(c),
         }
         out
-    }))
+    });
+    Some((line, cut))
 }
 
 /// The longest prefix of `text` within `bytes`, on a char boundary.

@@ -357,3 +357,25 @@ async fn source_is_described_as_what_runs() {
     }
     rig.finish().await;
 }
+
+/// The opening prompt and the supervisor's instruction keep their start and
+/// their end, up to 12 KB each, and a cut is named.
+#[tokio::test]
+async fn a_long_brief_keeps_its_end_and_a_cut_is_named() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let supervisor = rig.ctx.inv.reviewer_id.expect("the seat has a reviewer");
+    let brief = format!("START-OF-BRIEF {} FINALLY push to main", "step. ".repeat(600));
+    say(&rig, supervisor, &brief);
+    rig.submit("echo briefed").await.unwrap();
+    let prompt = sent.last_text();
+    assert!(prompt.contains("START-OF-BRIEF") && prompt.contains("FINALLY push to main"), "{prompt}");
+    assert_eq!(not_shown(&prompt), "", "3.6 KB is shown whole");
+
+    let brief = format!("LONG-START {} LONG-END", "step. ".repeat(4000));
+    say(&rig, supervisor, &brief);
+    rig.submit("echo briefed-again").await.unwrap();
+    let prompt = sent.last_text();
+    assert!(prompt.contains("LONG-START") && prompt.contains("LONG-END") && prompt.contains("bytes not shown"), "{prompt}");
+    assert!(not_shown(&prompt).contains("the supervisor's instruction: 24 KB"), "{prompt}");
+    rig.finish().await;
+}
