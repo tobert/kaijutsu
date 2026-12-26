@@ -18,6 +18,7 @@ mod lyrics;
 mod nth_ending;
 mod parse_mode;
 mod reflow;
+mod repeat_sections;
 mod robustness;
 mod score;
 mod spec_fixtures;

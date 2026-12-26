@@ -102,70 +102,58 @@ fn is_ending_marker(e: &Element) -> bool {
     )
 }
 
-/// Expand a first/second variant-ending repeat into a flat linear stream:
-/// `|: common |1 first :|2 second |` becomes `common first | common second`.
-/// ABC v2.1 §4.9-4.10. Returns `None` when no first-ending marker is present
-/// (so the caller falls back to simple repeat expansion). Handles a single
-/// ended repeat section; the `:|2` and `|1 … :| [2 …` shapes both work.
-fn expand_variant_endings(elements: &[Element]) -> Option<Vec<Element>> {
-    let fe = elements
-        .iter()
-        .position(|e| matches!(e, Element::Bar(Bar::FirstEnding)))?;
-    // Optional repeat-start before the first ending; common body follows it.
-    let common_start = elements[..fe]
-        .iter()
-        .rposition(|e| matches!(e, Element::Bar(Bar::RepeatStart)))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+/// The bounds of one ended section, as indices into the voice: the first
+/// ending is `first+1..back`, the second `second+1..end`.
+struct Endings {
+    back: usize,
+    second: usize,
+    end: usize,
+}
 
+/// Find the endings of the section whose first ending opens at `first`.
+/// ABC v2.1 §4.9-4.10; the `:|2` and `|1 … :| [2 …` shapes both work. The
+/// second ending runs to the next double, final or start bar, to the next
+/// repeat section, or to the end of the voice.
+fn find_endings(elements: &[Element], first: usize) -> Option<Endings> {
     // Pass-1 terminator after the first ending: a repeat-end or an ending marker.
-    let back = (fe + 1..elements.len()).find(|&i| {
+    let back = (first + 1..elements.len()).find(|&i| {
         matches!(elements[i], Element::Bar(Bar::RepeatEnd)) || is_ending_marker(&elements[i])
     })?;
     // The second ending opens at `back` (when `:|2`/`[2`) or just after a bare `:|`.
-    let se = if is_ending_marker(&elements[back]) {
+    let second = if is_ending_marker(&elements[back]) {
         back
     } else {
         (back + 1..elements.len()).find(|&i| is_ending_marker(&elements[i]))?
     };
-    // The second ending runs until the next repeat section (or end of voice).
-    let second_end = (se + 1..elements.len())
-        .find(|&i| matches!(elements[i], Element::Bar(Bar::RepeatStart)))
+    let end = (second + 1..elements.len())
+        .find(|&i| {
+            matches!(
+                elements[i],
+                Element::Bar(
+                    Bar::RepeatStart | Bar::RepeatBoth | Bar::Double | Bar::End | Bar::Start
+                )
+            )
+        })
         .unwrap_or(elements.len());
-
-    let common = &elements[common_start..fe];
-    let first = &elements[fe + 1..back];
-    let second = &elements[se + 1..second_end];
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&elements[..common_start]); // prefix incl. RepeatStart
-    out.extend_from_slice(common);
-    out.push(Element::Bar(Bar::Single));
-    out.extend_from_slice(first);
-    out.push(Element::Bar(Bar::Single)); // repeat back to common
-    out.extend_from_slice(common);
-    out.push(Element::Bar(Bar::Single));
-    out.extend_from_slice(second);
-    out.extend_from_slice(&elements[second_end..]); // tail (unrepeated)
-    Some(out)
+    Some(Endings { back, second, end })
 }
 
-/// Expand repeats in a voice's elements.
+/// Expand repeats in a voice's elements, one section at a time.
 ///
-/// Handles `|:` ... `:|` simple repeats and first/second variant endings
-/// (`|1 … :|2 …`); falls back to the simple form when no ending is present.
+/// A simple repeat `|:` ... `:|` plays its body twice. A section with variant
+/// endings, `|: common |1 first :|2 second |`, plays as
+/// `common first | common second`.
 pub(crate) fn expand_repeats(elements: &[Element]) -> Vec<Element> {
-    // Variant endings need bespoke handling (pick the ending per pass).
-    if let Some(expanded) = expand_variant_endings(elements) {
-        return expanded;
-    }
-
     let mut result = Vec::new();
     // Where the current repeat plays from: the last `|:`, or the end of the
     // last repeat.
     let mut start = 0;
+    // Once a first ending has no second, no later one can have it either.
+    let mut endings_left = true;
+    let mut i = 0;
 
-    for element in elements {
+    while let Some(element) = elements.get(i) {
+        i += 1;
         match element {
             Element::Bar(Bar::RepeatStart) => {
                 result.push(element.clone());
@@ -179,6 +167,23 @@ pub(crate) fn expand_repeats(elements: &[Element]) -> Vec<Element> {
                     result.push(Element::Bar(Bar::RepeatStart));
                 }
                 start = result.len();
+            }
+            Element::Bar(Bar::FirstEnding) if endings_left => {
+                let first = i - 1;
+                let Some(endings) = find_endings(elements, first) else {
+                    endings_left = false;
+                    result.push(element.clone());
+                    continue;
+                };
+                let common = start..result.len();
+                result.push(Element::Bar(Bar::Single));
+                result.extend_from_slice(&elements[first + 1..endings.back]);
+                result.push(Element::Bar(Bar::Single)); // repeat back to common
+                result.extend_from_within(common);
+                result.push(Element::Bar(Bar::Single));
+                result.extend_from_slice(&elements[endings.second + 1..endings.end]);
+                start = result.len();
+                i = endings.end;
             }
             _ => {
                 result.push(element.clone());
