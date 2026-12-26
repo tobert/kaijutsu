@@ -1076,14 +1076,6 @@ impl Status {
         matches!(self, Status::Done | Status::Error)
     }
 
-    /// Check if this status indicates active work.
-    ///
-    /// `Waiting` is not active — nothing is executing. It is still *live*
-    /// work, which is a different question and `is_idle` answers it.
-    pub fn is_active(&self) -> bool {
-        matches!(self, Status::Running)
-    }
-
     /// Whether this status means the context has nothing of its own in
     /// flight. `Waiting` is not idle: the work stopped on an open question
     /// rather than finishing.
@@ -1236,21 +1228,6 @@ impl BlockKind {
     /// Check if this is an error block.
     pub fn is_error(&self) -> bool {
         matches!(self, BlockKind::Error)
-    }
-
-    /// Check if this is a notification block.
-    pub fn is_notification(&self) -> bool {
-        matches!(self, BlockKind::Notification)
-    }
-
-    /// Check if this is a resource block.
-    pub fn is_resource(&self) -> bool {
-        matches!(self, BlockKind::Resource)
-    }
-
-    /// Check if this is a task block.
-    pub fn is_task(&self) -> bool {
-        matches!(self, BlockKind::Task)
     }
 }
 
@@ -3342,7 +3319,6 @@ mod tests {
         assert!(Status::Done.is_terminal());
         assert!(Status::Error.is_terminal());
         assert!(!Status::Pending.is_terminal());
-        assert!(Status::Running.is_active());
         assert_eq!(Status::from_str("active"), Some(Status::Running));
         assert_eq!(Status::from_str("complete"), Some(Status::Done));
         assert_eq!(Status::from_str("completed"), Some(Status::Done));
@@ -3360,7 +3336,6 @@ mod tests {
         assert_eq!(Status::Waiting.as_str(), "waiting");
 
         assert!(!Status::Waiting.is_terminal(), "the question is still open");
-        assert!(!Status::Waiting.is_active(), "nothing is executing");
         assert!(!Status::Waiting.is_idle(), "the context is not idle either");
 
         // The three statuses it is most likely to be confused with, so a
@@ -5192,8 +5167,6 @@ mod tests {
             Some(BlockKind::Notification)
         );
         assert_eq!(BlockKind::Notification.as_str(), "notification");
-        assert!(BlockKind::Notification.is_notification());
-        assert!(!BlockKind::Text.is_notification());
     }
 
     #[test]
@@ -5462,8 +5435,6 @@ mod tests {
             Some(BlockKind::Resource),
         );
         assert_eq!(BlockKind::Resource.as_str(), "resource");
-        assert!(BlockKind::Resource.is_resource());
-        assert!(!BlockKind::Text.is_resource());
     }
 
     #[test]
@@ -5721,8 +5692,6 @@ mod tests {
         assert_eq!(BlockKind::from_str("task"), Some(BlockKind::Task));
         assert_eq!(BlockKind::from_str("TASK"), Some(BlockKind::Task));
         assert_eq!(BlockKind::Task.as_str(), "task");
-        assert!(BlockKind::Task.is_task());
-        assert!(!BlockKind::Text.is_task());
     }
 
     #[test]

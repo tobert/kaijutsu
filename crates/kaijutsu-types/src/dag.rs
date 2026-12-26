@@ -4,7 +4,7 @@
 //! fresh from a `Vec<BlockSnapshot>` each time it needs tree traversal, then discards it.
 //!
 //! Traversal methods cap depth at `MAX_DAG_DEPTH` (512) — a cyclic parent chain would
-//! otherwise loop forever, so `depth`, `ancestors`, `subtree`, `iter_dfs`, and `iter_bfs`
+//! otherwise loop forever, so `depth`, `ancestors`, and `subtree`
 //! all stop there and return a truncated result instead.
 
 use std::collections::{HashMap, HashSet};
@@ -55,20 +55,6 @@ impl ConversationDAG {
     /// Get children of a block.
     pub fn get_children(&self, id: &BlockId) -> &[BlockId] {
         self.children.get(id).map(|v| v.as_slice()).unwrap_or(&[])
-    }
-
-    /// Iterate blocks in depth-first order.
-    ///
-    /// Returns (depth, block) pairs where depth is 0 for roots.
-    pub fn iter_dfs(&self) -> impl Iterator<Item = (usize, &BlockSnapshot)> {
-        DfsIterator::new(self)
-    }
-
-    /// Iterate blocks in breadth-first order.
-    ///
-    /// Returns (depth, block) pairs where depth is 0 for roots.
-    pub fn iter_bfs(&self) -> impl Iterator<Item = (usize, &BlockSnapshot)> {
-        BfsIterator::new(self)
     }
 
     /// Get all blocks in a subtree rooted at the given block.
@@ -165,101 +151,6 @@ impl ConversationDAG {
     }
 }
 
-/// Depth-first iterator over DAG blocks.
-///
-/// Tracks visited nodes to protect against cycles. Circuit-breaks at
-/// `MAX_DAG_DEPTH` total visited nodes.
-struct DfsIterator<'a> {
-    dag: &'a ConversationDAG,
-    stack: Vec<(usize, BlockId)>,
-    visited: HashSet<BlockId>,
-}
-
-impl<'a> DfsIterator<'a> {
-    fn new(dag: &'a ConversationDAG) -> Self {
-        // Push roots in reverse order to process first root first
-        let stack: Vec<_> = dag.roots.iter().rev().map(|id| (0, *id)).collect();
-        Self {
-            dag,
-            stack,
-            visited: HashSet::new(),
-        }
-    }
-}
-
-impl<'a> Iterator for DfsIterator<'a> {
-    type Item = (usize, &'a BlockSnapshot);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((depth, id)) = self.stack.pop() {
-            if !self.visited.insert(id) {
-                continue; // already visited (cycle)
-            }
-            if self.visited.len() > MAX_DAG_DEPTH {
-                tracing::warn!("DFS iterator hit MAX_DAG_DEPTH ({MAX_DAG_DEPTH}), stopping");
-                return None;
-            }
-            if let Some(block) = self.dag.blocks.get(&id) {
-                // Push children in reverse order
-                if let Some(children) = self.dag.children.get(&id) {
-                    for child in children.iter().rev() {
-                        self.stack.push((depth + 1, *child));
-                    }
-                }
-                return Some((depth, block));
-            }
-        }
-        None
-    }
-}
-
-/// Breadth-first iterator over DAG blocks.
-///
-/// Tracks visited nodes to protect against cycles. Circuit-breaks at
-/// `MAX_DAG_DEPTH` total visited nodes.
-struct BfsIterator<'a> {
-    dag: &'a ConversationDAG,
-    queue: std::collections::VecDeque<(usize, BlockId)>,
-    visited: HashSet<BlockId>,
-}
-
-impl<'a> BfsIterator<'a> {
-    fn new(dag: &'a ConversationDAG) -> Self {
-        let queue: std::collections::VecDeque<_> = dag.roots.iter().map(|id| (0, *id)).collect();
-        Self {
-            dag,
-            queue,
-            visited: HashSet::new(),
-        }
-    }
-}
-
-impl<'a> Iterator for BfsIterator<'a> {
-    type Item = (usize, &'a BlockSnapshot);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((depth, id)) = self.queue.pop_front() {
-            if !self.visited.insert(id) {
-                continue; // already visited (cycle)
-            }
-            if self.visited.len() > MAX_DAG_DEPTH {
-                tracing::warn!("BFS iterator hit MAX_DAG_DEPTH ({MAX_DAG_DEPTH}), stopping");
-                return None;
-            }
-            if let Some(block) = self.dag.blocks.get(&id) {
-                // Queue children
-                if let Some(children) = self.dag.children.get(&id) {
-                    for child in children {
-                        self.queue.push_back((depth + 1, *child));
-                    }
-                }
-                return Some((depth, block));
-            }
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,33 +226,6 @@ mod tests {
         assert_eq!(dag.depth(&parent), 0);
         assert_eq!(dag.depth(&child1), 1);
         assert_eq!(dag.depth(&child2), 1);
-    }
-
-    #[test]
-    fn test_dfs_iteration() {
-        let ctx = ContextId::new();
-        let principal = PrincipalId::new();
-        let mut next_id = ids(ctx, principal);
-
-        let root = next_id();
-        let child1 = next_id();
-        let grandchild = next_id();
-        let snapshots = vec![
-            snap(root, BlockKind::Text, Role::User, None),
-            snap(child1, BlockKind::Text, Role::Model, Some(root)),
-            snap(grandchild, BlockKind::Text, Role::Model, Some(child1)),
-        ];
-
-        let dag = ConversationDAG::from_snapshots(snapshots);
-
-        let dfs: Vec<_> = dag.iter_dfs().collect();
-        assert_eq!(dfs.len(), 3);
-        assert_eq!(dfs[0].0, 0);
-        assert_eq!(dfs[0].1.id, root);
-        assert_eq!(dfs[1].0, 1);
-        assert_eq!(dfs[1].1.id, child1);
-        assert_eq!(dfs[2].0, 2);
-        assert_eq!(dfs[2].1.id, grandchild);
     }
 
     #[test]
@@ -496,12 +360,6 @@ mod tests {
             subtree.len() <= MAX_DAG_DEPTH + 1,
             "subtree should be bounded"
         );
-
-        let dfs: Vec<_> = dag.iter_dfs().collect();
-        assert!(dfs.len() <= MAX_DAG_DEPTH + 1, "DFS should be bounded");
-
-        let bfs: Vec<_> = dag.iter_bfs().collect();
-        assert!(bfs.len() <= MAX_DAG_DEPTH + 1, "BFS should be bounded");
     }
 
     #[test]

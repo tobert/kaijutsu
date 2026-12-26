@@ -170,17 +170,6 @@ impl PcmTimeMap {
         }
     }
 
-    /// Frame containing `epoch_ns` when it is at or after this anchor. Returns
-    /// `None` for times before the anchor instead of guessing an earlier frame.
-    pub fn frame_at_epoch_ns(&self, epoch_ns: u64) -> Option<u64> {
-        if epoch_ns < self.anchor.epoch_ns {
-            return None;
-        }
-        let delta_ns = u128::from(epoch_ns - self.anchor.epoch_ns);
-        let frames = delta_ns * self.rate_nano_hz() / 1_000_000_000_000_000_000;
-        Some(self.anchor.frame.saturating_add(frames as u64))
-    }
-
     pub fn rebase(&self, frame: u64) -> Self {
         Self {
             sample_rate: self.sample_rate,
@@ -809,11 +798,6 @@ impl PcmRing {
         Ok(())
     }
 
-    /// Drop the oldest frames until retained bytes fit `limit`.
-    pub fn trim_to_bytes(&mut self, limit: usize) -> Result<(), PcmError> {
-        self.evict_to_bytes(limit.min(self.max_bytes))
-    }
-
     fn evict_to_bytes(&mut self, limit: usize) -> Result<(), PcmError> {
         let channels = usize::from(self.format.channels);
         loop {
@@ -1237,8 +1221,6 @@ mod tests {
         let map = PcmTimeMap::new(48_000, 0, 1_000_000_000).unwrap();
         assert_eq!(map.epoch_ns_at_frame(0), 1_000_000_000);
         assert_eq!(map.epoch_ns_at_frame(48_000), 2_000_000_000);
-        assert_eq!(map.frame_at_epoch_ns(2_000_000_000), Some(48_000));
-        assert_eq!(map.frame_at_epoch_ns(999_999_999), None);
         let rebased = map.rebase(48_000);
         assert_eq!(rebased.anchor.frame, 48_000);
         assert_eq!(rebased.anchor.epoch_ns, 2_000_000_000);
@@ -1254,7 +1236,6 @@ mod tests {
             .unwrap();
         assert_eq!(map.epoch_ns_at_frame(48_000), 1_000_000_000 + 999_900_009);
         assert_eq!(map.epoch_ns_at_frame(4_800_000), 1_000_000_000 + 99_990_000_999);
-        assert_eq!(map.frame_at_epoch_ns(1_000_000_000 + 999_900_010), Some(48_000));
         let rebased = map.rebase(48_000);
         assert_eq!(rebased.drift_ppb, 100_000);
         assert_eq!(rebased.epoch_ns_at_frame(0), 1_000_000_000);

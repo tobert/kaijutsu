@@ -41,15 +41,6 @@ use std::sync::RwLock;
 /// Errors from the semantic index subsystem.
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
-    #[error("Model not found: {0}")]
-    ModelNotFound(String),
-
-    #[error("Inference error: {0}")]
-    Inference(String),
-
-    #[error("Tokenizer error: {0}")]
-    Tokenizer(String),
-
     #[error("Embedding error: {0}")]
     Embedding(String),
 
@@ -728,11 +719,6 @@ impl SemanticIndex {
     /// Access the embedder (for external use, e.g. reranking).
     pub fn embedder(&self) -> &dyn Embedder {
         &*self.embedder
-    }
-
-    /// Access the embedder as an Arc (for Rhai registration).
-    pub fn embedder_arc(&self) -> Arc<dyn Embedder> {
-        self.embedder.clone()
     }
 
     /// Access the synthesis cache.

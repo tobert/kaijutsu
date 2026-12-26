@@ -140,59 +140,6 @@ pub struct SealResult {
     pub size_bytes: u64,
 }
 
-/// Address that can refer to either sealed content or staging.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "type", content = "id")]
-pub enum CasAddress {
-    Content(ContentHash),
-    Staging(StagingId),
-}
-
-impl CasAddress {
-    pub fn prefix(&self) -> &str {
-        match self {
-            CasAddress::Content(hash) => hash.prefix(),
-            CasAddress::Staging(id) => id.prefix(),
-        }
-    }
-
-    pub fn remainder(&self) -> &str {
-        match self {
-            CasAddress::Content(hash) => hash.remainder(),
-            CasAddress::Staging(id) => id.remainder(),
-        }
-    }
-
-    pub fn is_content(&self) -> bool {
-        matches!(self, CasAddress::Content(_))
-    }
-
-    pub fn is_staging(&self) -> bool {
-        matches!(self, CasAddress::Staging(_))
-    }
-}
-
-impl std::fmt::Display for CasAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CasAddress::Content(hash) => write!(f, "content:{}", hash),
-            CasAddress::Staging(id) => write!(f, "staging:{}", id),
-        }
-    }
-}
-
-impl From<ContentHash> for CasAddress {
-    fn from(hash: ContentHash) -> Self {
-        CasAddress::Content(hash)
-    }
-}
-
-impl From<StagingId> for CasAddress {
-    fn from(id: StagingId) -> Self {
-        CasAddress::Staging(id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,13 +167,5 @@ mod tests {
             format!("{}{}", id.prefix(), id.remainder()),
             id.as_str()
         );
-    }
-
-    #[test]
-    fn test_cas_address_display() {
-        let content = CasAddress::Content(ContentHash::from_data(b"test"));
-        let staging = CasAddress::Staging(StagingId::new());
-        assert!(content.to_string().starts_with("content:"));
-        assert!(staging.to_string().starts_with("staging:"));
     }
 }
