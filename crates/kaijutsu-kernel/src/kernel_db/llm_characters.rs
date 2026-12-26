@@ -1,6 +1,7 @@
 //! Characters, their slots, and their models.
 
 use super::*;
+use super::contexts::CONTEXT_COLS;
 
 /// Names starting with this prefix are reserved for internal actors
 /// (`console_assist`); `insert_character` refuses them.
@@ -726,16 +727,9 @@ impl KernelDb {
     /// Every live (non-archived) context `principal_id` performs — the set
     /// `kj character retire` archives.
     pub fn contexts_played_by(&self, principal_id: PrincipalId) -> KernelDbResult<Vec<ContextRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at,
-             origin_host, performer, senpai_ctx, persona, board_id
-             FROM contexts
-             WHERE performer = ?1 AND archived_at IS NULL",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CONTEXT_COLS} FROM contexts WHERE performer = ?1 AND archived_at IS NULL"
+        ))?;
         let rows = stmt.query_map(params![blob_param(principal_id.as_bytes())], row_to_context_row)?;
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
