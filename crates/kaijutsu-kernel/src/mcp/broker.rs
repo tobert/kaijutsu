@@ -240,6 +240,17 @@ struct CachedBinding {
     binding: ContextToolBinding,
 }
 
+/// How often a binding read-modify-write is retried when another write lands
+/// between its read and its write.
+pub(crate) const BINDING_WRITE_ATTEMPTS: usize = 8;
+
+pub(crate) fn binding_kept_changing(context: ContextId) -> McpError {
+    McpError::BindingNotPersisted {
+        context,
+        reason: "other writes kept landing first; nothing was written. Try again".into(),
+    }
+}
+
 pub struct Broker {
     instances: RwLock<HashMap<InstanceId, Arc<dyn McpServerLike>>>,
     bindings: RwLock<HashMap<ContextId, CachedBinding>>,
@@ -270,6 +281,10 @@ pub struct Broker {
     /// Fails the next binding read once, as a transient database error would.
     #[cfg(test)]
     fail_next_binding_read: std::sync::atomic::AtomicBool,
+    /// Runs once before the next binding write: the point where another writer
+    /// can land after the binding was read.
+    #[cfg(test)]
+    before_binding_write: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Kernel DB handle for persisting bindings and hooks (`None` = in-memory only).
     db: RwLock<Option<DbHandle>>,
     /// Weak handle to owning kernel (`Weak` breaks `Kernel -> Broker -> Kernel` cycle).
@@ -417,6 +432,8 @@ impl Broker {
             builtin_hooks: BuiltinHookRegistry::new(),
             #[cfg(test)]
             fail_next_binding_read: Default::default(),
+            #[cfg(test)]
+            before_binding_write: Default::default(),
             db: RwLock::new(None),
             kernel: RwLock::new(None),
             kj_dispatcher: RwLock::new(None),
@@ -855,7 +872,7 @@ impl Broker {
         context_id: ContextId,
         binding: ContextToolBinding,
     ) -> McpResult<()> {
-        self.set_binding_inner(context_id, binding, None).await
+        self.set_binding_inner(context_id, binding, None, None).await.map(drop)
     }
 
     /// [`Self::set_binding`] that also replaces the context's grant basis, in
@@ -866,7 +883,36 @@ impl Broker {
         binding: ContextToolBinding,
         basis: &ContextToolBinding,
     ) -> McpResult<()> {
-        self.set_binding_inner(context_id, binding, Some(basis)).await
+        self.set_binding_inner(context_id, binding, Some(basis), None).await.map(drop)
+    }
+
+    /// The stored binding with its checks attached, and the generation it was
+    /// read at, for a caller that will write a changed copy back with
+    /// [`Self::set_binding_if_unchanged`].
+    pub(crate) async fn binding_for_update(&self, context_id: &ContextId) -> McpResult<(ContextToolBinding, u64)> {
+        #[cfg(test)]
+        self.injected_read_failure(context_id)?;
+        let Some(db) = self.db.read().await.clone() else {
+            let cached = self.bindings.read().await.get(context_id).map(|c| c.binding.clone());
+            return Ok((cached.unwrap_or_default(), 0));
+        };
+        let read = db
+            .lock()
+            .binding_read(*context_id)
+            .map_err(|e| McpError::BindingUnavailable { context: *context_id, reason: e.to_string() })?;
+        Ok((read.binding.unwrap_or_default(), read.generation))
+    }
+
+    /// [`Self::set_binding`], only if the binding is still at `read_at`.
+    /// `false` means another write landed and nothing was written: read again,
+    /// repeat the checks, and retry.
+    pub(crate) async fn set_binding_if_unchanged(
+        self: &Arc<Self>,
+        context_id: ContextId,
+        binding: ContextToolBinding,
+        read_at: u64,
+    ) -> McpResult<bool> {
+        self.set_binding_inner(context_id, binding, None, Some(read_at)).await
     }
 
     async fn set_binding_inner(
@@ -874,7 +920,16 @@ impl Broker {
         context_id: ContextId,
         binding: ContextToolBinding,
         basis: Option<&ContextToolBinding>,
-    ) -> McpResult<()> {
+        expected: Option<u64>,
+    ) -> McpResult<bool> {
+        #[cfg(test)]
+        {
+            let write = self.before_binding_write.lock().unwrap().take();
+            if let Some(write) = write {
+                write();
+            }
+        }
+
         let old = self
             .bindings
             .read()
@@ -895,7 +950,9 @@ impl Broker {
             .collect();
 
         // Persist first so `Ok` guarantees durability across restarts.
-        let generation = self.persist_binding(context_id, &binding, basis).await?;
+        let Some(generation) = self.persist_binding_at(context_id, &binding, basis, expected).await? else {
+            return Ok(false);
+        };
 
         self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await;
 
@@ -904,7 +961,7 @@ impl Broker {
 
         // Tear down subscriptions after updating the binding map.
         self.teardown_subscriptions_for_context(context_id, &departed).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Drop one context's resource subscriptions to `departed` instances, unsubscribing
@@ -1033,16 +1090,21 @@ impl Broker {
 
     /// Add an instance to a context's binding (idempotent).
     pub async fn bind(self: &Arc<Self>, context_id: ContextId, instance: InstanceId) -> McpResult<()> {
-        let mut binding = self.binding_checked(&context_id).await?;
-        // The write check only sees entries new to the stored rows. A revoked
-        // instance whose row is still stored (a `context-servers` revocation
-        // keeps its rows) must not report success while every tool is denied.
-        let cap = Capability::Instance(instance.clone());
-        if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
-            return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(&cap, revoked) });
+        for _ in 0..BINDING_WRITE_ATTEMPTS {
+            let (mut binding, read_at) = self.binding_for_update(&context_id).await?;
+            // The write check only sees entries new to the stored rows. A revoked
+            // instance whose row is still stored (a `context-servers` revocation
+            // keeps its rows) must not report success while every tool is denied.
+            let cap = Capability::Instance(instance.clone());
+            if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
+                return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(&cap, revoked) });
+            }
+            binding.allow(instance.clone());
+            if self.set_binding_if_unchanged(context_id, binding, read_at).await? {
+                return Ok(());
+            }
         }
-        binding.allow(instance);
-        self.set_binding(context_id, binding).await
+        Err(binding_kept_changing(context_id))
     }
 
     /// Remove an instance from a context's binding (idempotent) and evict its `name_map` entries.
@@ -1064,36 +1126,43 @@ impl Broker {
         instance: &InstanceId,
         record_revocation: bool,
     ) -> McpResult<()> {
-        let mut binding = self.binding_checked(&context_id).await?;
-        let cap = Capability::Instance(instance.clone());
-        let held = binding.allows(&cap);
-        binding.revoke(instance);
-        // A converted context keeps what was taken from it, as `kj binding
-        // revoke` does; a revoke that changes nothing effective is not recorded.
-        let mut undo = None;
-        if record_revocation && held && !binding.allows(&cap) {
-            if let Some(db) = self.db.read().await.clone() {
-                let guard = db.lock();
-                let recorded = guard.context_is_converted(context_id).and_then(|converted| {
-                    if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
-                });
-                undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+        for _ in 0..BINDING_WRITE_ATTEMPTS {
+            let (mut binding, read_at) = self.binding_for_update(&context_id).await?;
+            let cap = Capability::Instance(instance.clone());
+            let held = binding.allows(&cap);
+            binding.revoke(instance);
+            // A converted context keeps what was taken from it, as `kj binding
+            // revoke` does; a revoke that changes nothing effective is not recorded.
+            let mut undo = None;
+            if record_revocation && held && !binding.allows(&cap) {
+                if let Some(db) = self.db.read().await.clone() {
+                    let guard = db.lock();
+                    let recorded = guard.context_is_converted(context_id).and_then(|converted| {
+                        if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
+                    });
+                    undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+                }
             }
+            let result = self.set_binding_if_unchanged(context_id, binding, read_at).await;
+            if matches!(result, Ok(true)) {
+                return Ok(());
+            }
+            // Nothing was written, so take the recorded revocation back.
+            if let Some(undo) = &undo
+                && let Some(db) = self.db.read().await.clone()
+                && let Err(undo_error) = db.lock().undo_binding_revocation(context_id, undo)
+            {
+                tracing::error!(context_id = %context_id, instance = %instance, error = %undo_error,
+                    "an unwritten unbind left its revocation recorded");
+                let cause = result.err().unwrap_or_else(|| binding_kept_changing(context_id));
+                return Err(McpError::BindingNotPersisted {
+                    context: context_id,
+                    reason: format!("{cause}. The revocation is still recorded because it could not be removed: {undo_error}"),
+                });
+            }
+            result?;
         }
-        let result = self.set_binding(context_id, binding).await;
-        if result.is_err()
-            && let Some(undo) = &undo
-            && let Some(db) = self.db.read().await.clone()
-            && let Err(undo_error) = db.lock().undo_binding_revocation(context_id, undo)
-        {
-            tracing::error!(context_id = %context_id, instance = %instance, error = %undo_error,
-                "a refused unbind left its revocation recorded");
-            return result.map_err(|error| McpError::BindingNotPersisted {
-                context: context_id,
-                reason: format!("{error}. The revocation is still recorded because it could not be removed: {undo_error}"),
-            });
-        }
-        result
+        Err(binding_kept_changing(context_id))
     }
 
     /// Expand a binding into `(instance, tool_name)` pairs using `tool_snapshots`.
@@ -1268,19 +1337,9 @@ impl Broker {
         });
     }
 
-    /// Persist a binding to the kernel DB (no-op without DB; cache updates only on `Ok`).
-    /// Returns the context's binding generation after the write.
-    async fn persist_binding(
-        &self,
-        context_id: ContextId,
-        binding: &ContextToolBinding,
-        basis: Option<&ContextToolBinding>,
-    ) -> McpResult<u64> {
-        Ok(self.persist_binding_at(context_id, binding, basis, None).await?.unwrap_or(0))
-    }
-
-    /// [`Self::persist_binding`] as a compare-and-set: with `expected`, the
-    /// write happens only when the context's binding generation is still that
+    /// Persist a binding to the kernel DB (no-op without DB) and return the
+    /// context's binding generation after the write. With `expected`, this is a
+    /// compare-and-set: the write happens only when the context's binding generation is still that
     /// value, else nothing is written and the result is `None`. A caller that
     /// derived `binding` from a read at `expected` cannot then undo a write or
     /// reset that landed after the read.
@@ -1379,6 +1438,19 @@ impl Broker {
                 context: *context_id,
                 reason: e.to_string(),
             })
+    }
+
+    #[cfg(test)]
+    fn injected_read_failure(&self, context_id: &ContextId) -> McpResult<()> {
+        if self.fail_next_binding_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(McpError::BindingUnavailable { context: *context_id, reason: "injected read failure".into() });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_binding_write(&self, write: impl FnOnce() + Send + 'static) {
+        *self.before_binding_write.lock().unwrap() = Some(Box::new(write));
     }
 
     #[cfg(test)]
@@ -1493,9 +1565,7 @@ impl Broker {
     /// at. Never older than a committed prune or binding write.
     async fn binding_with_generation(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
         #[cfg(test)]
-        if self.fail_next_binding_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Err(McpError::BindingUnavailable { context: *context_id, reason: "injected read failure".into() });
-        }
+        self.injected_read_failure(context_id)?;
         if let Some(found) = self.cached_binding(context_id).await? {
             return Ok(Some(found));
         }
@@ -6250,6 +6320,7 @@ mod tests {
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -6452,6 +6523,36 @@ mod tests {
         assert_eq!(kept, ["a", "b"]);
     }
 
+    /// `bind` and `unbind` write the whole binding back. A write that lands
+    /// between their read and their write is kept.
+    #[tokio::test]
+    async fn bind_and_unbind_keep_a_concurrent_write() {
+        for bind_it in [true, false] {
+            let (broker, _kernel, kj) = wired_kaish_broker("raced-binding").await;
+            broker.set_db(kj.kernel_db().clone()).await;
+            let ctx = approval_call_context(&kj, "raced-binding").inv.context_id.unwrap();
+            let binding = ContextToolBinding::with_instances(vec![InstanceId::new("kept"), InstanceId::new("target")]);
+            broker.set_binding(ctx, binding.clone()).await.unwrap();
+
+            let db = kj.kernel_db().clone();
+            broker.before_next_binding_write(move || {
+                let mut other = binding;
+                other.allow(InstanceId::new("other"));
+                db.lock().upsert_context_binding(ctx, &other).unwrap();
+            });
+            if bind_it {
+                broker.bind(ctx, InstanceId::new("new")).await.unwrap();
+            } else {
+                broker.unbind(ctx, &InstanceId::new("target")).await.unwrap();
+            }
+
+            let stored = kj.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
+            let names: Vec<&str> = stored.allowed_instances.iter().map(|i| i.as_str()).collect();
+            let expected: &[&str] = if bind_it { &["kept", "target", "other", "new"] } else { &["kept", "other"] };
+            assert_eq!(names, expected, "bind: {bind_it}");
+        }
+    }
+
     /// A restart reports only what differs: added, removed, and changed tools.
     #[tokio::test]
     async fn restart_reports_only_the_delta() {
@@ -6553,6 +6654,7 @@ mod tests {
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -9038,6 +9140,7 @@ mod tests {
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),

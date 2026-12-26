@@ -365,13 +365,33 @@ impl KjDispatcher {
             }
         };
 
+        // The whole binding is written back, so a write that lands after the
+        // read sends this around again, checks and all.
+        for _ in 0..crate::mcp::broker::BINDING_WRITE_ATTEMPTS {
+            if let Some(result) = self.binding_mutate_once(&cap, ctx_id, caller, allow).await {
+                return result;
+            }
+        }
+        KjResult::Err(format!("kj binding: {}", crate::mcp::broker::binding_kept_changing(ctx_id)))
+    }
+
+    /// One attempt at `allow` or `revoke`; `None` when another write landed
+    /// first and nothing was written.
+    async fn binding_mutate_once(
+        &self,
+        cap: &Capability,
+        ctx_id: ContextId,
+        caller: &KjCaller,
+        allow: bool,
+    ) -> Option<KjResult> {
+        let cap = cap.clone();
         // `allow` widens the loadout; `revoke` narrows it. Only the rc
         // lifecycle or a binding-admin context may widen / touch another
         // context — everyone else may only attenuate their own.
         let converted = if allow {
             match self.converted_widening(caller, ctx_id, &cap) {
                 Ok(gate) => gate,
-                Err(e) => return KjResult::Err(e),
+                Err(e) => return Some(KjResult::Err(e)),
             }
         } else {
             None
@@ -379,28 +399,28 @@ impl KjDispatcher {
         if converted.is_none()
             && let Err(e) = self.authorize_binding_write(caller, ctx_id, allow).await
         {
-            return KjResult::Err(e);
+            return Some(KjResult::Err(e));
         }
         if let Some(gate) = &converted {
             if (gate.revoked || gate.blocked_by.is_some()) && caller.privileged {
-                return KjResult::ok(format!(
+                return Some(KjResult::ok(format!(
                     "{} stays revoked on context {}; the authority file grants it but this context gave it up",
                     cap_label(&cap),
                     ctx_id.short()
-                ));
+                )));
             }
         }
 
         let broker = self.kernel().broker();
         // The whole binding is written back, so a failed read must not stand in
         // for an empty one.
-        let mut binding = match broker.binding_checked(&ctx_id).await {
-            Ok(binding) => binding,
+        let (mut binding, read_at) = match broker.binding_for_update(&ctx_id).await {
+            Ok(read) => read,
             Err(e) => {
-                return KjResult::Err(format!(
+                return Some(KjResult::Err(format!(
                     "kj binding: nothing changed. The binding of context {} could not be read: {e}",
                     ctx_id.short()
-                ));
+                )));
             }
         };
         let mut revocation_undo = None;
@@ -411,13 +431,13 @@ impl KjDispatcher {
             // broad flag out-ranks every granular entry, so clearing the
             // entry leaves the capability allowed.
             if let Some(broad) = binding.revoke_cover(&cap) {
-                return KjResult::Err(format!(
+                return Some(KjResult::Err(format!(
                     "kj binding revoke: nothing revoked — context {} holds '{broad}', \
                      which allows '{}' regardless of this grant. Revoke '{broad}' first, \
                      then allow back only what the context should keep.",
                     ctx_id.short(),
                     cap_label(&cap),
-                ));
+                )));
             }
             // On a converted context the revocation is stored, so one for an
             // entry the effective binding does not allow, and no activation
@@ -429,7 +449,7 @@ impl KjDispatcher {
                     Ok((c, activated))
                 }) {
                     Ok(v) => v,
-                    Err(e) => return KjResult::Err(format!("kj binding: could not read the context's authority state: {e}")),
+                    Err(e) => return Some(KjResult::Err(format!("kj binding: could not read the context's authority state: {e}"))),
                 }
             };
             // With a missing or broken file the ceiling denies everything,
@@ -443,11 +463,11 @@ impl KjDispatcher {
                 stored.allows(&cap)
             };
             if is_converted && !activated && !holds {
-                return KjResult::Err(format!(
+                return Some(KjResult::Err(format!(
                     "kj binding revoke: nothing revoked — context {} does not hold '{}'",
                     ctx_id.short(),
                     cap_label(&cap),
-                ));
+                )));
             }
             binding.revoke_cap(&cap);
             // A converted context keeps what was taken from it across refresh,
@@ -461,7 +481,7 @@ impl KjDispatcher {
             };
             match recorded {
                 Ok(undo) => revocation_undo = undo,
-                Err(e) => return KjResult::Err(format!("kj binding: could not record the revocation: {e}")),
+                Err(e) => return Some(KjResult::Err(format!("kj binding: could not record the revocation: {e}"))),
             }
             // The write below diffs this binding against the cached one to
             // announce removed tools, so it carries the revocation just
@@ -496,10 +516,11 @@ impl KjDispatcher {
                 if lifted {
                     let _ = db.add_binding_revocation(ctx_id, &label);
                 }
-                return KjResult::Err(format!("kj binding: {e}"));
+                return Some(KjResult::Err(format!("kj binding: {e}")));
             }
         }
-        if let Err(e) = broker.set_binding(ctx_id, binding).await {
+        let written = broker.set_binding_if_unchanged(ctx_id, binding, read_at).await;
+        if !matches!(written, Ok(true)) {
             if let Some(undo) = &revocation_undo {
                 let _ = self.kernel_db().lock().undo_binding_revocation(ctx_id, undo);
             }
@@ -512,11 +533,14 @@ impl KjDispatcher {
                     let _ = db.add_binding_revocation(ctx_id, &label);
                 }
             }
-            return KjResult::Err(format!("kj binding: {e}"));
+            return match written {
+                Err(e) => Some(KjResult::Err(format!("kj binding: {e}"))),
+                Ok(_) => None,
+            };
         }
 
         let verb = if allow { "allowed" } else { "revoked" };
-        KjResult::ok(format!("{verb} {} on context {}", cap_label(&cap), ctx_id.short()))
+        Some(KjResult::ok(format!("{verb} {} on context {}", cap_label(&cap), ctx_id.short())))
     }
 
     /// `kj binding refresh`: rewrite a converted context's stored binding
@@ -862,6 +886,45 @@ mod tests {
             );
             let stored = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
             assert_eq!(stored.capabilities(), vec![file], "{verb} must not rewrite the stored binding");
+        }
+    }
+
+    /// `allow` and `revoke` write the whole binding back. A write that lands
+    /// between their read and their write is kept.
+    #[tokio::test]
+    async fn allow_and_revoke_keep_a_concurrent_write() {
+        let instance = |name: &str| Capability::Instance(crate::mcp::InstanceId::new(name));
+        for (verb, target, other_adds, other_removes, expected) in [
+            ("allow", "builtin.tasks", Some("builtin.shared"), None, vec!["builtin.file", "builtin.block", "builtin.shared", "builtin.tasks"]),
+            ("allow", "builtin.tasks", None, Some("builtin.block"), vec!["builtin.file", "builtin.tasks"]),
+            ("revoke", "builtin.file", Some("builtin.shared"), None, vec!["builtin.block", "builtin.shared"]),
+        ] {
+            let d = test_dispatcher().await;
+            let broker = d.kernel().broker();
+            broker.set_db(d.kernel_db().clone()).await;
+            let ctx = register_context(&d, Some("raced"), None, PrincipalId::system());
+            let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
+            let mut binding = crate::mcp::ContextToolBinding::new();
+            binding.grant(instance("builtin.file"));
+            binding.grant(instance("builtin.block"));
+            broker.set_binding(ctx, binding.clone()).await.unwrap();
+
+            let db = d.kernel_db().clone();
+            broker.before_next_binding_write(move || {
+                if let Some(name) = other_adds {
+                    binding.grant(Capability::Instance(crate::mcp::InstanceId::new(name)));
+                }
+                if let Some(name) = other_removes {
+                    binding.revoke_cap(&Capability::Instance(crate::mcp::InstanceId::new(name)));
+                }
+                db.lock().upsert_context_binding(ctx, &binding).unwrap();
+            });
+            let out = d.dispatch(&argv(&["binding", verb, target]), &caller).await;
+            assert!(out.is_ok(), "{verb}: {}", out.message());
+
+            let stored = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
+            let expected: Vec<Capability> = expected.iter().map(|name| instance(name)).collect();
+            assert_eq!(stored.capabilities(), expected, "{verb} {target}");
         }
     }
 
