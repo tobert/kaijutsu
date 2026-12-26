@@ -15,13 +15,23 @@ approval ledger.
 - **One context, one driver.** The kernel enforces a single active
   `driver/<full-32-hex-context-id>` peer per client-placed context.
 - **Turn sequencing stays in the kernel.** `kj drive`, `kj ping`,
-  `kj board post --ping`, `kj interrupt`, and TUI prompt submission admit turns
-  on the context as usual. `kj drift push` queues unread context blocks for the
-  next admitted turn (it does not start a turn on its own). The sidecar claims
-  admitted turns with `kj session claim-turn`, watches for interrupts with
+  `kj board post --ping`, `kj interrupt`, and TUI prompt submission coordinate
+  through the kernel as usual. `kj drive` and TUI prompt submissions arriving
+  while a sidecar turn is already running queue in FIFO order (and unclaimed
+  queued turns auto-cancel if `kj interrupt` fires before they are claimed).
+  `kj ping` and `kj board post --ping` leave their notification block in the
+  log without starting a second turn while one is already in flight.
+  `kj drift push` queues unread context blocks for the next admitted turn (it
+  does not start a turn on its own). The sidecar claims admitted turns with
+  `kj session claim-turn`, watches for interrupts with
   `kj session wait-interrupt`, and settles them with `kj session settle-turn`.
-  A mid-turn driver disconnect faults the in-flight `TurnLease` with an error
-  block and restores passive `client` hold behavior.
+  On restart/re-attach, the sidecar seeds its cursor from the kernel's last
+  settled turn anchor (falling back to the last mirrored output across server
+  restarts), delivers any trailing offline or mid-turn drifts and prompts on
+  the next turn, and includes a compact `<prior_context_tail>` in
+  `<kaijutsu_sidecar>`. A mid-turn driver disconnect faults in-flight and
+  queued `TurnLease`s with error blocks and restores passive `client` hold
+  behavior.
 - **Driver principal sharing.** Forwarding `kaijutsu-mcp` with the same SSH
   key shares the sidecar's driver principal. Prefer a dedicated `--character`
   enrolled key over a root `user` key for unattended runs.
@@ -88,8 +98,9 @@ kaijutsu-acp sidecar \
   -- /work/my-acp-agent
 ```
 
-`--backend custom` requires an explicit command after `--` and leaves the
-agent's default mode unchanged unless `--mode` is passed.
+`--backend custom` requires an explicit command after `--`, leaves the
+agent's default mode unchanged unless `--mode` is passed, and does not inject a
+vendor-specific `_meta` system-prompt card.
 
 ## Multi-host naming
 
@@ -139,7 +150,8 @@ among `xhigh`, `max`, and `high`.
 ## Cache warmth heuristics
 
 When the agent emits ACP `UsageUpdate` notifications, the sidecar records
-`used` as `input_tokens` plus any `_meta.antigravity.turnUsage` breakdown
+`used` as `input_tokens` (overridden by `_meta.antigravity.turnUsage.inputTokens`
+when present) plus any `_meta.antigravity.turnUsage` breakdown
 (`outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` /
 `thoughtTokens`) via `kj session settle-turn`.
 

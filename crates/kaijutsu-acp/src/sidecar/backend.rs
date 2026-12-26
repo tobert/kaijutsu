@@ -115,14 +115,15 @@ impl BackendSpec {
     ) -> Option<Meta> {
         let value = match self.kind {
             BackendKind::Agy => {
-                let supports_append = init_resp
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("antigravity"))
-                    .and_then(|agy| agy.get("systemPrompt"))
-                    .and_then(|sp| sp.get("append"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let has_append = |meta: Option<&Meta>| {
+                    meta.and_then(|m| m.get("antigravity"))
+                        .and_then(|agy| agy.get("systemPrompt"))
+                        .and_then(|sp| sp.get("append"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                };
+                let supports_append = has_append(init_resp.agent_capabilities.meta.as_ref())
+                    || has_append(init_resp.meta.as_ref());
                 if !supports_append {
                     return None;
                 }
@@ -206,9 +207,19 @@ pub fn seat_orientation_card(
     host: Option<&str>,
     cwd: &Path,
     backend: &BackendSpec,
+    prior_tail: Option<&str>,
 ) -> String {
     let performer = character.unwrap_or("connection default");
     let host_name = host.unwrap_or("unknown");
+    let tail_section = match prior_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tail) => format!(
+            "\n<prior_context_tail>\n\
+             Recent context exchanges before this sidecar process attached (use `kj block list` / `kj block cat` in `kaijutsu` MCP `shell` for older history):\n\
+             {tail}\n\
+             </prior_context_tail>"
+        ),
+        None => String::new(),
+    };
     format!(
         "<kaijutsu_sidecar>\n\
          context_id: {}\n\
@@ -222,7 +233,7 @@ pub fn seat_orientation_card(
          Workspace edits, reads, and builds run on the sidecar host `{host_name}` in `{}`.\n\
          The `kaijutsu` MCP `shell` tool executes kaish and `kj` on the Kaijutsu kernel.\n\
          Use `kaijutsu` MCP `shell` for `kj` coordination (`kj context status`, `kj drift`, `kj ledger`, `kj board`).\n\
-         Do not rely on interactive hook scripts; tool escalations route through Kaijutsu's approval ledger as `{}.<tool>`.\n\
+         Do not rely on interactive hook scripts; tool escalations route through Kaijutsu's approval ledger as `{}.<tool>`.{tail_section}\n\
          </kaijutsu_sidecar>",
         context_id.to_hex(),
         backend.agent,
@@ -347,6 +358,31 @@ mod tests {
         let init_no_append = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(Implementation::new("Antigravity ACP Server", "1.0"));
         assert!(spec.build_new_session_meta(&init_no_append, "card text").is_none());
+
+        let caps = agent_client_protocol::v1::schema::AgentCapabilities::default().meta(
+            json!({"antigravity": {"systemPrompt": {"append": true}}})
+                .as_object()
+                .cloned(),
+        );
+        let init_caps_append = InitializeResponse::new(ProtocolVersion::V1)
+            .agent_info(Implementation::new("Antigravity ACP Server", "1.6.4"))
+            .agent_capabilities(caps);
+        let caps_meta = spec
+            .build_new_session_meta(&init_caps_append, "card via caps")
+            .expect("agy agentCapabilities.meta append");
+        assert_eq!(caps_meta["antigravity"]["systemPrompt"]["append"], "card via caps");
+
+        let card_with_tail = seat_orientation_card(
+            ContextId::new(),
+            "agy-test",
+            Some("gemini"),
+            Some("host-a"),
+            Path::new("/work/repo"),
+            &spec,
+            Some("[user] hi\n\n[model] hello"),
+        );
+        assert!(card_with_tail.contains("<prior_context_tail>"));
+        assert!(card_with_tail.contains("[model] hello"));
 
         let resp_no_tier = NewSessionResponse::new(SessionId::new("s1"));
         assert!(spec.verify_subscription_tier(&init_with_append, &resp_no_tier, false).is_err());

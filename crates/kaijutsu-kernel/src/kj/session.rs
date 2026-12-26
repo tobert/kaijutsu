@@ -451,10 +451,19 @@ impl KjDispatcher {
             Ok(ctx) => ctx,
             Err(e) => return e,
         };
+        let last_settled = self
+            .kernel()
+            .sidecars()
+            .last_settled_after_block(ctx)
+            .map(|id| id.to_key());
         let Some(turn) = self.kernel().sidecars().claim_turn(ctx) else {
-            return KjResult::ok_with_data("no active turn", serde_json::json!({ "active": false }));
+            let mut data = serde_json::json!({ "active": false });
+            if let Some(key) = last_settled {
+                data["last_settled_block_key"] = serde_json::Value::String(key);
+            }
+            return KjResult::ok_with_data("no active turn", data);
         };
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "active": true,
             "turn_id": turn.turn_id.to_string(),
             "after_block_key": turn.after_block_key,
@@ -462,6 +471,9 @@ impl KjDispatcher {
             "effort": turn.effort,
             "reset_effort": turn.reset_effort,
         });
+        if let Some(key) = last_settled {
+            data["last_settled_block_key"] = serde_json::Value::String(key);
+        }
         KjResult::ok_with_data(format!("claimed turn {}", turn.turn_id), data)
     }
 
@@ -589,6 +601,7 @@ impl KjDispatcher {
                 "max-iterations" => crate::flows::TurnStopReason::MaxIterations,
                 other => return KjResult::Err(format!("kj session settle-turn: unknown stop reason '{other}'")),
             };
+            self.kernel().sidecars().record_settled_anchor(ctx, request.after_block_id);
             self.kernel().turn_flows().publish(crate::flows::TurnFlow::Completed {
                 turn_id,
                 context_id: ctx,
@@ -2717,6 +2730,7 @@ mod tests {
         .unwrap();
         assert_eq!(claimed2["reset_effort"], true);
         assert!(claimed2["effort"].is_null());
+        assert_eq!(claimed2["last_settled_block_key"], seed_block.id.to_key());
         let tid2 = claimed2["turn_id"].as_str().unwrap();
         let failed = data(
             &d.dispatch(

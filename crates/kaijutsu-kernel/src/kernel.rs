@@ -2986,7 +2986,7 @@ impl Kernel {
             let removed = peers.detach_owned(nick, principal)?;
             let orphaned: Vec<_> = removed
                 .iter()
-                .filter_map(|info| {
+                .flat_map(|info| {
                     let key = peer_key(&info.nick, &info.instance);
                     self.sidecars.on_peer_detached(&key, info.attach_id)
                 })
@@ -3007,11 +3007,11 @@ impl Kernel {
             let orphaned = if removed {
                 self.sidecars.on_peer_detached(key, attach_id)
             } else {
-                None
+                Vec::new()
             };
             (removed, orphaned)
         };
-        if let Some(turn) = orphaned {
+        for turn in orphaned {
             turn.report_disconnect();
         }
         removed
