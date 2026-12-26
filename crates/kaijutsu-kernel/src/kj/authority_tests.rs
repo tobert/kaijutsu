@@ -3136,3 +3136,25 @@ async fn mutating_verbs_refuse_a_context_without_their_capability() {
         d.kernel_db().lock().get_workspace(id).unwrap().unwrap().label != "kept"
     }));
 }
+
+/// `unbind` records the revocation before the write. When the write fails and
+/// the record cannot be taken back, the error says the revocation stands.
+#[test]
+fn a_failed_unbind_that_leaves_its_revocation_says_so() {
+    crate::on_rc_thread(a_failed_unbind_that_leaves_its_revocation_says_so_body);
+}
+
+async fn a_failed_unbind_that_leaves_its_revocation_says_so_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    {
+        let db = rig.d.kernel_db().lock();
+        db.fail_context_binding_writes_for_test().unwrap();
+        db.conn_for_ledger()
+            .execute_batch("CREATE TRIGGER keep_revocation BEFORE DELETE ON context_binding_revocations \
+                BEGIN SELECT RAISE(ABORT, 'simulated undo failure'); END")
+            .unwrap();
+    }
+    let error = rig.d.kernel().broker().unbind(ctx, &InstanceId::new("builtin.file")).await.unwrap_err();
+    assert!(error.to_string().contains("revocation is still recorded"), "{error}");
+}

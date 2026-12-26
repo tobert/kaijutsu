@@ -635,36 +635,44 @@ impl Broker {
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
 
-        // Snapshot the initial tool list for future diffs.
-        let initial_tools = server
-            .list_tools(&CallContext::system())
-            .await
-            .unwrap_or_default();
-        self.tool_snapshots
-            .lock()
-            .await
-            .insert(id.clone(), initial_tools.clone());
-
+        // Snapshot the initial tool list for future diffs. A list that cannot be
+        // fetched is unknown, not empty: announce nothing, and keep what a
+        // restarting instance last listed for the next diff.
+        let listed = server.list_tools(&CallContext::system()).await;
         // Restarting instances emit only their tool delta; fresh ones emit one coalesced ToolAdded block.
         let parked = self.parked_snapshots.lock().await.remove(&id);
-        if let Some(before) = parked {
-            if emit_tool_added {
-                let delta = tool_delta(&before, &initial_tools);
-                self.emit_restart_notice(&id, &delta, initial_tools.len()).await;
-                self.emit_tool_delta(&id, delta).await;
+        match listed {
+            Err(e) => {
+                tracing::warn!(instance = %id, error = ?e, "could not fetch the tool list at registration");
+                if let Some(before) = parked {
+                    self.tool_snapshots.lock().await.insert(id.clone(), before);
+                }
             }
-        } else if emit_tool_added && !initial_tools.is_empty() {
-            let names: Vec<String> = initial_tools.iter().map(|t| t.name.clone()).collect();
-            let count = names.len();
-            let payload = NotificationPayload {
-                instance: id.as_str().to_string(),
-                kind: kaijutsu_types::NotificationKind::ToolAdded,
-                level: None,
-                tools: names,
-                count: Some(count),
-                detail: None,
-            };
-            self.emit_for_bindings(&id, payload).await;
+            Ok(initial_tools) => {
+                self.tool_snapshots
+                    .lock()
+                    .await
+                    .insert(id.clone(), initial_tools.clone());
+                if let Some(before) = parked {
+                    if emit_tool_added {
+                        let delta = tool_delta(&before, &initial_tools);
+                        self.emit_restart_notice(&id, &delta, initial_tools.len()).await;
+                        self.emit_tool_delta(&id, delta).await;
+                    }
+                } else if emit_tool_added && !initial_tools.is_empty() {
+                    let names: Vec<String> = initial_tools.iter().map(|t| t.name.clone()).collect();
+                    let count = names.len();
+                    let payload = NotificationPayload {
+                        instance: id.as_str().to_string(),
+                        kind: kaijutsu_types::NotificationKind::ToolAdded,
+                        level: None,
+                        tools: names,
+                        count: Some(count),
+                        detail: None,
+                    };
+                    self.emit_for_bindings(&id, payload).await;
+                }
+            }
         }
 
         // Abort any displaced pump so re-registering the same id stops polling the old stream.
@@ -1076,8 +1084,14 @@ impl Broker {
         if result.is_err()
             && let Some(undo) = &undo
             && let Some(db) = self.db.read().await.clone()
+            && let Err(undo_error) = db.lock().undo_binding_revocation(context_id, undo)
         {
-            let _ = db.lock().undo_binding_revocation(context_id, undo);
+            tracing::error!(context_id = %context_id, instance = %instance, error = %undo_error,
+                "a refused unbind left its revocation recorded");
+            return result.map_err(|error| McpError::BindingNotPersisted {
+                context: context_id,
+                reason: format!("{error}. The revocation is still recorded because it could not be removed: {undo_error}"),
+            });
         }
         result
     }
@@ -4860,6 +4874,8 @@ mod tests {
         /// a test can keep observing it after the server itself is moved
         /// into the broker (and, on `unregister`, dropped).
         shutdown_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// `list_tools` errors, as a server that is up but not answering does.
+        fail_list: bool,
     }
 
     impl MockServer {
@@ -4871,7 +4887,13 @@ mod tests {
                 on_call: Arc::new(|_p| Box::pin(async { Ok(KernelToolResult::text("ok")) })),
                 notif_tx,
                 shutdown_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_list: false,
             }
+        }
+
+        fn failing_list(mut self) -> Self {
+            self.fail_list = true;
+            self
         }
 
         /// A handle a test can keep past the point where the server itself
@@ -4933,6 +4955,9 @@ mod tests {
         }
 
         async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
+            if self.fail_list {
+                return Err(McpError::Protocol("tools/list failed".into()));
+            }
             Ok(self.tools.lock().unwrap().clone())
         }
 
@@ -6400,6 +6425,27 @@ mod tests {
         let detail = notifs[0].detail.as_deref().unwrap_or_default();
         assert!(detail.contains("restarted"), "{detail}");
         assert!(detail.contains("unchanged"), "{detail}");
+    }
+
+    /// A restarted server whose tool list cannot be fetched has not dropped its
+    /// tools: nothing is announced, and the next list is compared with the last
+    /// one that was read.
+    #[tokio::test]
+    async fn a_restart_that_cannot_list_tools_announces_no_removal() {
+        let (broker, store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "svc").await;
+        let first = Arc::new(MockServer::new("svc").with_tool("a").with_tool("b"));
+        broker.register_silently(first, InstancePolicy::default()).await.unwrap();
+
+        let id = InstanceId::new("svc");
+        broker.unregister_for_restart(&id).await.unwrap();
+        let second = Arc::new(MockServer::new("svc").failing_list());
+        broker.register(second, InstancePolicy::default()).await.unwrap();
+
+        let notifs = notifications_in(&store, ctx);
+        assert!(notifs.is_empty(), "nothing is known to have changed: {notifs:?}");
+        let kept: Vec<String> = broker.tool_snapshots.lock().await[&id].iter().map(|t| t.name.clone()).collect();
+        assert_eq!(kept, ["a", "b"]);
     }
 
     /// A restart reports only what differs: added, removed, and changed tools.
