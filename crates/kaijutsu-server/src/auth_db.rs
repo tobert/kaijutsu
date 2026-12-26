@@ -809,6 +809,11 @@ mod tests {
             ("no role", without(ROLE_COLUMN)),
             ("a role with no kaishd", without("'kaishd', ")),
             ("no enrolled role", without(ENROLLED_ROLE_COLUMN)),
+            // The schema would add the missing table if it ran first.
+            ("no role and no enrollments", {
+                let (keys_only, _) = SCHEMA.split_once("-- An agent key").expect("the enrollments comment");
+                keys_only.replace(ROLE_COLUMN, "")
+            }),
         ];
         for (name, sql) in shapes {
             let dir = tempfile::tempdir().unwrap();
@@ -817,14 +822,18 @@ mod tests {
             conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
             conn.execute_batch(&sql).unwrap();
             drop(conn);
-            let before = std::fs::read(&path).unwrap();
+            // The file and, where there is one, its write-ahead log.
+            let bytes = || {
+                (std::fs::read(&path).unwrap(), std::fs::read(path.with_file_name("auth.db-wal")).unwrap_or_default())
+            };
+            let before = bytes();
             let error = match AuthDb::open(&path) {
                 Ok(_) => panic!("opened an auth.db with {name}"),
                 Err(e) => e.to_string(),
             };
             assert!(error.contains("nothing was written") && error.contains("`last-migrations`"), "{name}: {error}");
             assert!(error.contains("docs/operating.md, \"A database too old to open\""), "{name}: {error}");
-            assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
+            assert!(bytes() == before, "{name}: the refused file changed");
         }
     }
 

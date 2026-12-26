@@ -68,7 +68,9 @@ The kernel refuses a `kernel.db` below its schema floor, and the server an
 `auth.db` in an old shape, before writing anything. Always work on a copy,
 with the service stopped, and keep the originals.
 
-**With the last build that could migrate, tagged `last-migrations`:**
+**With the last build that could migrate.** The tag `last-migrations` marks a
+commit whose build still migrates and writes the floor marker,
+`schema-floor-v1`.
 
 ```bash
 systemctl --user stop kaijutsu-server.service
@@ -91,26 +93,42 @@ copies:
 
 ```bash
 keep="$data/before-migration"
-mkdir -p "$keep/kernel"
-mv "$data"/auth.db* "$keep/" && mv "$data"/kernel/kernel.db* "$keep/kernel/"
-cp -p "$work"/kaijutsu/auth.db* "$data/"
+# One chain: nothing is copied over a file that was not moved aside first.
+# `mkdir` fails if an earlier attempt's originals are still in "$keep".
+mkdir "$keep" "$keep/kernel" &&
+mv "$data"/auth.db* "$keep/" &&
+mv "$data"/kernel/kernel.db* "$keep/kernel/" &&
+cp -p "$work"/kaijutsu/auth.db* "$data/" &&
 cp -p "$work"/kaijutsu/kernel/kernel.db* "$data/kernel/"
 ```
 
-**By hand, if that build no longer works.** The target for `kernel.db` is
-`crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql` without its `INSERT`
-rows, which are test filler. Compare it with the copy:
+**By hand, if that build no longer works.** The target for `kernel.db` is one
+of two files in `crates/kaijutsu-kernel/src/kernel_db/floor/`, without their
+`INSERT` rows:
+
+- `floor.sql` is a database created at the floor.
+- `floor_upgraded.sql` is a migrated one. It keeps what a migrated database may
+  keep and a new one lacks: the tables `input_doc_snapshots` and `input_oplog`,
+  and the column `context_bindings.binding_rc_write`.
+
+Drop nothing from the copy. Add and rewrite only what a migration would have.
+Compare the copy with both targets:
 
 ```bash
-grep -v '^INSERT' crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql | sqlite3 /tmp/floor.db
+floor=crates/kaijutsu-kernel/src/kernel_db/floor
 q="SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
-diff <(sqlite3 /tmp/floor.db "$q") <(sqlite3 "$work/kaijutsu/kernel/kernel.db" "$q")
+for target in floor floor_upgraded; do
+  rm -f "/tmp/$target.db"
+  grep -v '^INSERT' "$floor/$target.sql" | sqlite3 "/tmp/$target.db"
+  echo "== $target"
+  diff <(sqlite3 "/tmp/$target.db" "$q") <(sqlite3 "$work/kaijutsu/kernel/kernel.db" "$q")
+done
 ```
 
 Column order and SQL layout may differ; tables, columns, constraints, indexes
-and triggers may not. Several migrations also moved or rewrote rows. Read them
-with `git show last-migrations:<path>` under
-`crates/kaijutsu-kernel/src/kernel_db/`:
+and triggers may not. Several migrations also moved or rewrote rows. That code
+is gone from this checkout: read each file with `git show
+last-migrations:<path>`, under `crates/kaijutsu-kernel/src/kernel_db/`:
 
 | File | Beyond adding columns |
 |---|---|
@@ -122,10 +140,12 @@ with `git show last-migrations:<path>` under
 | `migrate_shell_facade.rs` | swaps the `shell` and `shell_readonly` grants; applying it twice swaps them back |
 | `migrate.rs` | rebuilds tables to drop `CHECK` constraints and to reshape `embedding_config`; grants `house` and `supervise`; rewrites old values |
 
-`crates/approval-ledger/src/schema.rs` renames ledger columns, fills
-`seat_bump`, rebuilds tables and replaces triggers. For `auth.db` read
-`crates/kaijutsu-server/src/auth_db.rs` and `migrate_keyring.rs` at the same
-tag: usernames become characters in `kernel.db` before their columns go.
+The ledger's steps (column renames, the `seat_bump` fill, table rebuilds,
+replaced triggers) are in `git show
+last-migrations:crates/approval-ledger/src/schema.rs`. For `auth.db` read `git
+show last-migrations:crates/kaijutsu-server/src/auth_db.rs` and `git show
+last-migrations:crates/kaijutsu-server/src/migrate_keyring.rs`: usernames
+become characters in `kernel.db` before their columns go.
 
 Write the marker **last**, then run the check:
 

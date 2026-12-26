@@ -228,9 +228,14 @@ fn the_section_the_refusals_name_exists() {
     let (_, section) = operating.split_once("\n## A database too old to open\n").expect("the section");
     let section = section.split("\n## ").next().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for path in ["contrib/check-schema-floor.sh", "crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql"] {
-        assert!(section.contains(path), "{path}");
-        assert!(root.join(path).is_file(), "{path}");
+    let floor = "crates/kaijutsu-kernel/src/kernel_db/floor";
+    for (named, path) in [
+        ("contrib/check-schema-floor.sh", "contrib/check-schema-floor.sh".to_string()),
+        (floor, format!("{floor}/floor.sql")),
+        ("floor_upgraded.sql", format!("{floor}/floor_upgraded.sql")),
+    ] {
+        assert!(section.contains(named), "{named}");
+        assert!(root.join(&path).is_file(), "{path}");
     }
     assert!(section.contains("last-migrations") && section.contains(super::FLOOR_MARKER));
     let script = include_str!("../../../../../contrib/check-schema-floor.sh");

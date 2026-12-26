@@ -5,7 +5,8 @@
 #
 #   sh check-schema-floor.sh <path/to/kernel.db> <path/to/auth.db>
 #
-# Prints PASS or FAIL with each reason for every path; exits 1 on any FAIL.
+# Prints PASS or FAIL with each reason for every path; exits 1 on any FAIL. An
+# empty file passes, as the kernel accepts it, and says that it is empty.
 # The rules are the kernel's and the server's own; buffers.db has none.
 
 marker='schema-floor-v1'
@@ -56,10 +57,11 @@ for db in "$@"; do
     bad=0
     if [ ! -f "$db" ]; then
         fail "no such file"
-    elif ! tables=$(query "SELECT name FROM sqlite_master WHERE type = 'table'"); then
+    elif ! tables=$(query "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"); then
         fail "cannot read it: $tables"
     elif [ -z "$tables" ]; then
-        :
+        echo "PASS $db: it holds no tables, so there is nothing to convert; check that the path is the one you meant"
+        continue
     elif ! has contexts && { has principals || has credentials; }; then
         check_auth
     else

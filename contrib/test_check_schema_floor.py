@@ -73,6 +73,14 @@ class CheckSchemaFloor(unittest.TestCase):
             with self.subTest(reason):
                 self.assertFails(self.check(AUTH.format(**{**CURRENT, **change})), reason)
 
+    def test_an_empty_database_does_not_pass_in_silence(self):
+        # A table made and dropped leaves a database with pages and no table.
+        for sql in ("", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE t;"):
+            with self.subTest(sql):
+                code, output = self.check(sql)
+                self.assertEqual(code, 0, output)
+                self.assertTrue(output.startswith("PASS DB: it holds no tables"), output)
+
     def test_every_reason_names_its_database(self):
         code, output = self.check(AUTH.format(username=", username TEXT", role="", enrolled=""))
         self.assertEqual(code, 1, output)
