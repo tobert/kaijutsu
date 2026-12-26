@@ -46,6 +46,16 @@ impl Secret {
     }
 }
 
+/// The status that tells an endpoint it is busy, for the stream error kinds
+/// that mean "too much load": the limiter cools down on 429 and 503 only.
+pub(crate) fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
+    match kind {
+        StreamErrorKind::RateLimited => Some(429),
+        StreamErrorKind::Overloaded => Some(503),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,16 +15,13 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use crate::llm::http::Secret;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
-use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::endpoint::Endpoint;
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::Secret;
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::sse::decode_event;
@@ -183,14 +180,6 @@ fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
     LlmError::from_http_status(status.as_u16(), detail)
 }
 
-fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
-    match kind {
-        StreamErrorKind::RateLimited => Some(429),
-        StreamErrorKind::Overloaded => Some(503),
-        _ => None,
-    }
-}
-
 fn http_error(err: reqwest::Error, key: &Secret) -> LlmError {
     let text = if err.is_timeout() {
         format!("timeout: {err}")
@@ -203,135 +192,20 @@ fn http_error(err: reqwest::Error, key: &Secret) -> LlmError {
 }
 
 /// Streaming Gemini response, emitting kaijutsu [`StreamEvent`]s.
-pub struct Stream {
-    inner: Option<
-        eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>,
-    >,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    slot: Option<Slot>,
-    /// Removed from every error this stream emits.
-    key: Secret,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>, key: Secret) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-            key,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        let typed = decode_event(event).map_err(|e| e.to_string())?;
+        Ok(typed.map(|typed| self.step(typed)).unwrap_or_default())
     }
 
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        let mut event = self.next_decoded().await?;
-        if let StreamEvent::Error(error) = &mut event {
-            self.key.redact_error(error);
-        }
-        Some(event)
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        self.finish()
     }
 
-    async fn next_decoded(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(Some(typed)) => {
-                                let events = self.state.step(typed);
-                                self.take(events);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
-                        }
-                        None => {
-                            self.inner = None;
-                            let tail = self.state.finish();
-                            self.take(tail);
-                            self.finished = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn take(&mut self, events: Vec<StreamEvent>) {
-        for ev in events {
-            match &ev {
-                StreamEvent::Done { .. } => {
-                    if let Some(slot) = &self.slot {
-                        slot.completed();
-                    }
-                    self.finished = true;
-                }
-                StreamEvent::Error(e) => {
-                    if let (Some(slot), Some(status)) = (&self.slot, busy_status(&e.kind)) {
-                        slot.answered_with(status, None);
-                    }
-                    self.finished = true;
-                }
-                _ => {}
-            }
-            self.pending.push_back(ev);
-        }
-    }
-
-    fn failure(&mut self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let mut err = StreamError::new(kind, message);
-        if let Some(spent) = self.state.spent_usage() {
-            err = err.with_usage(spent);
-        }
-        if let (Some(slot), Some(status)) = (&self.slot, busy_status(&err.kind)) {
-            slot.answered_with(status, None);
-        }
-        StreamEvent::Error(err)
-    }
-
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        self.spent_usage()
     }
 }
 

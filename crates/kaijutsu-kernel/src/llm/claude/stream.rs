@@ -200,6 +200,24 @@ impl StateMachine {
         out
     }
 
+    /// The source closed before `message_stop`: the reply may be cut
+    /// anywhere, so it ends in an error.
+    pub(crate) fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        if self.failed {
+            return Vec::new();
+        }
+        self.failed = true;
+        let mut error = StreamError::new(
+            StreamErrorKind::Truncated("no_message_stop".into()),
+            "the stream ended before message_stop",
+        )
+        .with_transport_eof();
+        if let Some(spent) = self.spent() {
+            error = error.with_usage(spent);
+        }
+        vec![StreamEvent::Error(error)]
+    }
+
     /// What the call has spent so far, as the provider reported it; `None`
     /// before any count arrived.
     pub(crate) fn spent(&self) -> Option<crate::llm::SpentUsage> {

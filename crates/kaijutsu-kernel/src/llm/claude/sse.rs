@@ -271,17 +271,6 @@ impl ApiErrorKind {
             Self::Other(kind) => StreamErrorKind::Unknown(kind.clone()),
         }
     }
-
-    /// The status that tells an endpoint it is busy, for the kinds that mean
-    /// "too much load": the limiter cools down on 429 and 503 only, so an
-    /// overloaded 529 is reported as 503.
-    pub fn busy_status(&self) -> Option<u16> {
-        match self {
-            Self::Overloaded => Some(503),
-            Self::RateLimit => Some(429),
-            _ => None,
-        }
-    }
 }
 
 impl SseErrorBody {
@@ -747,7 +736,7 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
                 transient,
                 "{wire}"
             );
-            assert_eq!(parsed.busy_status(), busy, "{wire}");
+            assert_eq!(crate::llm::http::busy_status(&parsed.stream_kind()), busy, "{wire}");
         }
         let other = ApiErrorKind::parse("brand_new_error");
         assert_eq!(other, ApiErrorKind::Other("brand_new_error".into()));

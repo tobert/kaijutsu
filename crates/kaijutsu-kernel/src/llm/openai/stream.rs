@@ -92,11 +92,6 @@ impl StateMachine {
         Self::default()
     }
 
-    /// Whether a `finish_reason` or an error chunk ended the reply in an error.
-    pub(crate) fn failed(&self) -> bool {
-        self.failed
-    }
-
     /// The `ThinkingEnd` signature: the rehydration nonce, so a model's own
     /// reasoning goes back to it on the next request. See
     /// [`kaijutsu_types::BlockSnapshot::signature`].
@@ -126,10 +121,22 @@ impl StateMachine {
         out
     }
 
-    /// Whether the reply has yet to say how it finished: no `finish_reason`
-    /// and no error.
-    pub(crate) fn unfinished(&self) -> bool {
-        !self.ended && self.stop_reason.is_none() && self.failure.is_none()
+    /// The source closed without `[DONE]`. It ends the reply as `[DONE]`
+    /// would: a seen `finish_reason` ends it whole, a failing one in its
+    /// error, and a reply that never said it finished is truncated, marked
+    /// `transport_eof`. The SSE parser also drops a final `data: [DONE]` that
+    /// lacks its blank line, which lands here.
+    pub(crate) fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        let unfinished = !self.ended && self.stop_reason.is_none() && self.failure.is_none();
+        let mut out = self.step(OpenAiSseEvent::Done);
+        if unfinished {
+            for event in &mut out {
+                if let StreamEvent::Error(error) = event {
+                    error.transport_eof = true;
+                }
+            }
+        }
+        out
     }
 
     /// What the call has spent so far, as the provider reported it; `None`

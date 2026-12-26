@@ -106,7 +106,7 @@ impl StateMachine {
         }))
     }
 
-    pub(crate) fn spent_usage(&self) -> Option<SpentUsage> {
+    pub(super) fn spent_usage(&self) -> Option<SpentUsage> {
         if self.usage.prompt_token_count.is_none() && self.usage.candidates_token_count.is_none() {
             return None;
         }

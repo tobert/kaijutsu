@@ -9,19 +9,17 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
-use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::endpoint::Endpoint;
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::Secret;
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::build::Dialect;
-use self::sse::{OpenAiSseEvent, decode_event};
+use self::sse::decode_event;
 use self::stream::StateMachine;
 use self::types::ApiError;
 
@@ -214,7 +212,8 @@ impl Client {
 
         let response = self.error_for_status(response).await?;
 
-        Ok(Stream::from_response(response, slot))
+        let key = self.api_key.as_deref().map(Secret::new).unwrap_or_default();
+        Ok(Stream::from_response(response, slot, key))
     }
 
     /// Refuse an effort name the request cannot carry. `persistent` needs the
@@ -373,16 +372,6 @@ fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
     LlmError::from_http_status(status.as_u16(), detail)
 }
 
-/// The status that tells an endpoint it is busy, for the stream error kinds
-/// that mean "too much load": the limiter cools down on 429 and 503 only.
-fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
-    match kind {
-        StreamErrorKind::RateLimited => Some(429),
-        StreamErrorKind::Overloaded => Some(503),
-        _ => None,
-    }
-}
-
 fn http_error(e: reqwest::Error) -> LlmError {
     if e.is_timeout() {
         LlmError::NetworkError(format!("timeout: {e}"))
@@ -394,193 +383,26 @@ fn http_error(e: reqwest::Error) -> LlmError {
 }
 
 /// Streaming response from an OpenAI-compatible server.
-///
-/// Wraps the reqwest byte-stream in an `eventsource-stream` parser,
-/// decodes each `data:` payload into a [`OpenAiSseEvent`], and drives
-/// the [`StateMachine`] to produce kaijutsu [`StreamEvent`]s. Multiple
-/// kaijutsu events per chunk are buffered in `pending`.
-///
-/// Cancellation mirrors the Claude path: [`Self::cancel`] fires a
-/// [`CancellationToken`] observed by the next [`Self::next_event`] poll,
-/// dropping the inner stream and emitting `Done { stop_reason: None }` —
-/// the cancel-confirm contract the server expects.
-pub struct Stream {
-    inner: Option<
-        eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>,
-    >,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    /// Released once the stream finishes. A `[DONE]` that ends the reply
-    /// whole tells it the reply completed; one the state machine turns into
-    /// an error does not.
-    slot: Option<Slot>,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        decode_event(event).map(|typed| self.step(typed)).map_err(|e| e.to_string())
     }
 
-    /// Test constructor: drive a fixed byte payload through the same
-    /// pipeline as the live wire path.
-    #[cfg(test)]
-    pub(crate) fn for_test_bytes(payload: &'static str) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            futures::stream::iter(std::iter::once(Ok::<_, std::convert::Infallible>(
-                bytes::Bytes::from(payload),
-            )))
-            .map(|r| r.map_err(|_: std::convert::Infallible| unreachable!()))
-            .boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot: None,
-        }
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        StateMachine::end_of_stream(self)
     }
 
-    /// Poll for the next event. Returns `None` once exhausted.
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(typed) => self.take(typed),
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
-                        }
-                        None => {
-                            // The source closed without `[DONE]`. It ends the
-                            // reply as `[DONE]` would: a seen `finish_reason`
-                            // ends it whole, a failing one in its error, and a
-                            // reply that never said it finished is truncated.
-                            // The SSE parser also drops a final `data: [DONE]`
-                            // that lacks its blank line, which lands here.
-                            self.inner = None;
-                            let unfinished = self.state.unfinished();
-                            self.take(OpenAiSseEvent::Done);
-                            if unfinished {
-                                for event in &mut self.pending {
-                                    if let StreamEvent::Error(error) = event {
-                                        error.transport_eof = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Step the state machine with `typed`, tell the slot how the answer
-    /// went, and queue what it emits.
-    fn take(&mut self, typed: OpenAiSseEvent) {
-        let ends = matches!(&typed, OpenAiSseEvent::Done | OpenAiSseEvent::Error(_));
-        let busy = match &typed {
-            OpenAiSseEvent::Error(e) => busy_status(&e.kind),
-            _ => None,
-        };
-        let completes = matches!(&typed, OpenAiSseEvent::Done);
-        let emitted = self.state.step(typed);
-        if ends {
-            self.finished = true;
-        }
-        // Only a `[DONE]` the state machine did not turn into an error
-        // completes the answer.
-        if completes
-            && !self.state.failed()
-            && let Some(slot) = &self.slot
-        {
-            slot.completed();
-        }
-        // An error that means "too much load" cools the endpoint as the same
-        // answer on the HTTP status would.
-        if let (Some(slot), Some(status)) = (&self.slot, busy) {
-            slot.answered_with(status, None);
-        }
-        self.cut_on_capacity(&emitted);
-        self.pending.extend(emitted);
-    }
-
-    /// The error for a stream that broke below the state machine, carrying
-    /// what the call had spent.
-    fn failure(&self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let error = StreamError::new(kind, message);
-        StreamEvent::Error(match self.state.spent() {
-            Some(spent) => error.with_usage(spent),
-            None => error,
-        })
-    }
-
-    /// A capacity cut tells the endpoint it is overloaded, so other callers
-    /// wait with this one.
-    fn cut_on_capacity(&self, emitted: &[StreamEvent]) {
-        let cut = emitted
-            .iter()
-            .any(|ev| matches!(ev, StreamEvent::Error(e) if e.kind == StreamErrorKind::CapacityCut));
-        if let (true, Some(slot)) = (cut, &self.slot) {
-            slot.cut();
-        }
-    }
-
-    /// Abort the underlying HTTP stream. Idempotent.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        StateMachine::spent(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::stream::StreamErrorKind;
     use crate::llm::stream::{OpenAiCompatUsageExtra, UsageExtra};
 
     mod map_status_tests {
@@ -1377,6 +1199,21 @@ data: [DONE]
             assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
             assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
         }
+    }
+
+    /// An API key echoed in an error chunk stays out of the error.
+    ///
+    /// Falsified by the key appearing in it.
+    #[tokio::test]
+    async fn an_api_key_echoed_in_an_error_chunk_is_redacted() {
+        use kaijutsu_council::test_server::{serve, sse};
+        const KEY: &str = "sk-echoed-4411";
+        let body = format!("data: {{\"error\":{{\"message\":\"echo {KEY}\",\"type\":\"server_error\"}}}}\n\n");
+        let (base, _) = serve(vec![sse(body)]).await;
+        let client = Client::new("local").with_base_url(&base).with_api_key(KEY);
+        let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
+        let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("expected an error") };
+        assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{error}");
     }
 
 }

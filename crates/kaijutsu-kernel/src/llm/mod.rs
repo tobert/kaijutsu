@@ -25,6 +25,7 @@ pub mod openai;
 pub mod request_dump;
 pub mod session;
 pub(crate) mod splice;
+pub mod sse_stream;
 pub mod stream;
 pub mod system_prompt;
 

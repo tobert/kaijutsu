@@ -7,19 +7,16 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use crate::llm::http::Secret;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
 use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::Secret;
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
-use self::sse::{ClaudeSseEvent, decode_event};
+use self::sse::decode_event;
 use self::stream::StateMachine;
 
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -312,190 +309,26 @@ pub(crate) fn http_error(e: reqwest::Error, key: &Secret) -> LlmError {
 }
 
 /// Streaming response from Claude.
-///
-/// Wraps the reqwest byte-stream in an `eventsource-stream` parser,
-/// decodes each SSE event into a [`ClaudeSseEvent`], and drives the
-/// [`StateMachine`] to produce kaijutsu [`StreamEvent`]s. Multiple
-/// kaijutsu events per SSE event are buffered in `pending`.
-///
-/// Cancellation: [`Self::cancel`] fires a [`CancellationToken`] that
-/// the next [`Self::next_event`] poll observes via `tokio::select!`,
-/// dropping the inner stream and emitting a `Done { stop_reason: None }`
-/// — matching the rig-era contract the server's cancel-confirm path
-/// expects.
-pub struct Stream {
-    inner: Option<eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>>,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    /// Released once the stream finishes. `message_stop` tells it the reply
-    /// completed.
-    slot: Option<Slot>,
-    /// Removed from every error this stream emits.
-    key: Secret,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>, key: Secret) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-            key,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        decode_event(event).map(|typed| self.step(typed)).map_err(|e| e.to_string())
     }
 
-    /// Test constructor: drive a fixed byte payload through the same
-    /// pipeline as the live wire path. Useful for end-to-end tests
-    /// that exercise both the SSE parser and the state machine
-    /// together with explicit chunk boundaries.
-    #[cfg(test)]
-    pub(crate) fn for_test_bytes(payload: &'static str) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> = futures::stream::iter(
-            std::iter::once(Ok::<_, std::convert::Infallible>(bytes::Bytes::from(payload))),
-        )
-        // Map Infallible → reqwest::Error via never-occurring conversion.
-        .map(|r| r.map_err(|_: std::convert::Infallible| unreachable!()))
-        .boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot: None,
-            key: Secret::default(),
-        }
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        StateMachine::end_of_stream(self)
     }
 
-    /// Poll for the next event. Returns `None` once the stream is
-    /// exhausted, after a `Done` or `Error` event.
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        let mut event = self.next_decoded().await?;
-        if let StreamEvent::Error(error) = &mut event {
-            self.key.redact_error(error);
-        }
-        Some(event)
-    }
-
-    async fn next_decoded(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            // Bias the select toward cancel so a hard-interrupt is
-            // observed even when the upstream is mid-burst.
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(typed) => {
-                                let ends = matches!(&typed, ClaudeSseEvent::MessageStop);
-                                let busy = match &typed {
-                                    ClaudeSseEvent::Error(e) => e.error.class().busy_status(),
-                                    _ => None,
-                                };
-                                let emitted = self.state.step(typed);
-                                // Any error ends the stream, and no completed
-                                // answer follows it. An error that means "too
-                                // much load" cools the endpoint as the same
-                                // answer on the HTTP status would.
-                                if self.state.failed() {
-                                    self.finished = true;
-                                    if let (Some(slot), Some(status)) = (&self.slot, busy) {
-                                        slot.answered_with(status, None);
-                                    }
-                                } else if ends {
-                                    self.finished = true;
-                                    if let Some(slot) = &self.slot {
-                                        slot.completed();
-                                    }
-                                }
-                                for ev in emitted {
-                                    self.pending.push_back(ev);
-                                }
-                            }
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamError::new(StreamErrorKind::Protocol, format!("SSE decode: {e}"))));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamError::new(StreamErrorKind::Transport, format!("SSE transport: {e}"))));
-                        }
-                        None => {
-                            // The source closed without `message_stop`: the
-                            // reply may be cut anywhere, so it is no `Done`.
-                            self.finished = true;
-                            self.inner = None;
-                            return Some(self.failure(
-                                StreamError::new(
-                                    StreamErrorKind::Truncated("no_message_stop".into()),
-                                    "the stream ended before message_stop",
-                                )
-                                .with_transport_eof(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The error for a stream that broke below the state machine, carrying
-    /// what the call had spent.
-    fn failure(&self, error: StreamError) -> StreamEvent {
-        StreamEvent::Error(match self.state.spent() {
-            Some(spent) => error.with_usage(spent),
-            None => error,
-        })
-    }
-
-    /// Abort the underlying HTTP stream.
-    ///
-    /// Idempotent. Multiple callers can share a `Stream` reference via
-    /// `&Stream`; the [`CancellationToken`] handles concurrent cancel
-    /// safely.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        StateMachine::spent(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::stream::StreamErrorKind;
 
     const SIMPLE_COMPLETION: &str = "\
 event: message_start
