@@ -5897,16 +5897,46 @@ async fn a_script_rewritten_during_the_run_does_not_run() {
     rig.finish().await;
 }
 
-/// A script the judge was not shown does not run, whatever route reaches it.
+/// `PATH` set to a literal value in the submission is the `PATH` a name is
+/// resolved on from that statement, so the script is read, shown and run.
+#[tokio::test]
+async fn a_path_set_in_the_submission_finds_the_script() {
+    for command in [
+        "export PATH=/work/bin; zz",
+        "PATH=/work/bin; zz",
+        "PATH=/work/bin zz",
+        "export PATH=/work/bin && zz",
+        "export PATH=/work/other; zz; export PATH=/work/bin; zz",
+    ] {
+        let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+        rig.mkdir("/work/bin").await;
+        rig.mkdir("/work/other").await;
+        rig.write("/work/other/zz.kai", "echo other > /work/first\n").await;
+        rig.write("/work/bin/zz.kai", "echo MARK7F3A > /work/ran\n").await;
+        let text = rig.run_text(command).await;
+        assert!(sent.last_text().contains("| echo MARK7F3A > /work/ran"), "{command}: {}", sent.last_text());
+        assert!(rig.read("/work/ran").await.is_some(), "{command}: {text}");
+        rig.finish().await;
+    }
+}
+
+/// A script the judge was not shown does not run, whatever route reaches it,
+/// and the refusal says what to do when `PATH` could not be known.
 #[tokio::test]
 async fn a_script_nobody_read_does_not_run() {
-    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
-    rig.mkdir("/work/bin").await;
-    rig.write("/work/bin/zz.kai", "echo ran > /work/ran\n").await;
-    let text = rig.run_text("export PATH=/work/bin; zz").await;
-    assert!(text.contains("was not read when the command was judged"), "{text}");
-    assert_eq!(rig.read("/work/ran").await, None);
-    rig.finish().await;
+    for command in [
+        "if true; then export PATH=/work/bin; fi; zz",
+        "B=/work/bin; export PATH=\"$B\"; zz",
+    ] {
+        let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+        rig.mkdir("/work/bin").await;
+        rig.write("/work/bin/zz.kai", "echo ran > /work/ran\n").await;
+        let text = rig.run_text(command).await;
+        assert!(text.contains("was not read when the command was judged"), "{command}: {text}");
+        assert!(text.contains("set PATH in its own call") && text.contains("by its path"), "{command}: {text}");
+        assert_eq!(rig.read("/work/ran").await, None, "{command}");
+        rig.finish().await;
+    }
 }
 
 async fn change_after_asking(rig: &Rig, change: &str) {

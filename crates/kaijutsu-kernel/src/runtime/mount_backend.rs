@@ -547,7 +547,11 @@ impl KernelBackend for MountBackend {
             read if read.iter().any(|script| script.sha256 == crate::council::programs::sha256_of(&bytes)) => return Ok(bytes),
             _ => "this script changed since the command was judged",
         };
-        Err(BackendError::PermissionDenied(format!("{name}: {why}, so it did not run. Send the command again to have it judged.")))
+        let how = match of_path.is_empty() {
+            true => " If the command changes PATH, set PATH in its own call first, or run the script by its path.",
+            false => "",
+        };
+        Err(BackendError::PermissionDenied(format!("{name}: {why}, so it did not run. Send the command again to have it judged.{how}")))
     }
 
     async fn read(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {

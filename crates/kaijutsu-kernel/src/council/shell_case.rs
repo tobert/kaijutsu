@@ -151,8 +151,14 @@ pub(crate) struct Facts {
     pub(crate) cwd: String,
     /// Mount points, each with whether it is read-only.
     pub(crate) mounts: Vec<(String, bool)>,
-    /// What each command name runs.
+    /// What each command name runs, on the `PATH` the shell starts with.
     pub(crate) names: HashMap<String, Runs>,
+    /// What a name runs in a statement whose `PATH` is not that one, by
+    /// statement index.
+    pub(crate) at: HashMap<(usize, String), Runs>,
+    /// The `PATH` in force in each such statement; `None` when it cannot be
+    /// known before the run.
+    pub(crate) paths: HashMap<usize, Option<String>>,
     /// The checked absolute paths that exist.
     pub(crate) existing: HashSet<String>,
     /// Read-only git context when the submission plans a `git commit` or `git push`.
@@ -182,6 +188,11 @@ impl Facts {
 
     pub(crate) fn runs(&self, name: &str) -> Runs {
         self.names.get(name).cloned().unwrap_or_else(|| Runs::Unresolved("the name was not looked up".into()))
+    }
+
+    /// [`runs`](Self::runs) with the `PATH` in force in `statement`.
+    pub(crate) fn runs_at(&self, statement: usize, name: &str) -> Runs {
+        self.at.get(&(statement, name.to_string())).cloned().unwrap_or_else(|| self.runs(name))
     }
 }
 
@@ -248,7 +259,6 @@ pub(crate) async fn gather(
     let defined = defined_tools(command);
     let mut tools: Option<Result<HashMap<String, String>, String>> = None;
     let mut names = HashMap::new();
-    let sets_path = planned.iter().any(|s| s.plan.bound_variables.iter().any(|v| v == "PATH"));
     let commands: Vec<PlannedCommand> = all_commands(planned).flat_map(and_wrapped).collect();
     for name in commands.iter().map(|c| c.name.as_str()) {
         if names.contains_key(name) {
@@ -296,12 +306,6 @@ pub(crate) async fn gather(
                 }
             }
         };
-        let runs = match runs {
-            Runs::Host(_) if sets_path && !name.contains('/') => {
-                Runs::Unresolved("the submission changes PATH, so which file this name runs is not settled".into())
-            }
-            runs => runs,
-        };
         names.insert(name.to_string(), runs);
     }
     let aliases = aliases(planned);
@@ -331,7 +335,115 @@ pub(crate) async fn gather(
         None => None,
     };
     let host_programs = exec.ok();
-    Facts { cwd: cwd.to_string(), mounts, names, existing, git, env, host_programs, unchecked_paths, aliases }
+    let mut facts =
+        Facts { cwd: cwd.to_string(), mounts, names, existing, git, env, host_programs, unchecked_paths, aliases, ..Facts::default() };
+    resolve_on_changed_paths(kernel, planned, &mut facts).await;
+    facts
+}
+
+/// A literal `NAME=value` whose value kaish takes as it is written.
+fn literal_assignment<'a>(word: &'a str, name: &str) -> Option<&'a str> {
+    let value = word.strip_prefix(name)?.strip_prefix('=')?;
+    value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@+,%-".contains(c)).then_some(value)
+}
+
+/// Whether `statement` may change `PATH`.
+fn touches_path(statement: &PlannedStatement) -> bool {
+    const SETTERS: [&str; 6] = ["export", "unset", "read", "printf", "declare", "readonly"];
+    statement.plan.bound_variables.iter().any(|v| v == "PATH")
+        || statement.plan.commands.iter().filter(|c| SETTERS.contains(&c.name.as_str())).any(|c| {
+            c.args.iter().any(|arg| {
+                let word = arg.literal_value().map(str::to_string).unwrap_or_else(|| arg.display());
+                word.trim_matches('"') == "PATH" || word.trim_matches('"').starts_with("PATH=")
+            })
+        })
+}
+
+/// The `PATH` in force in `statement`, then after it, when `before` is in
+/// force at its start. Only a literal value the statement gives before
+/// anything else runs is known; any other change leaves it unknown.
+fn path_in(statement: &PlannedStatement, before: &Option<String>) -> (Option<String>, Option<String>) {
+    let rendered = statement.plan.rendered.as_str();
+    let (exported, assignment) = match rendered.strip_prefix("export ") {
+        Some(rest) => (true, rest),
+        None => (false, rendered),
+    };
+    let commands = &statement.plan.commands;
+    let binds = statement.plan.bound_variables.iter().any(|v| v == "PATH");
+    let (first, rest) = assignment.split_once(' ').map_or((assignment, ""), |(first, rest)| (first, rest));
+    if let Some(value) = literal_assignment(first, "PATH") {
+        let value = Some(value.to_string());
+        // The statement runs nothing after it, so only this and the rest
+        // of the submission read it.
+        if rest.is_empty() && (exported || (commands.is_empty() && binds)) {
+            return (value.clone(), value);
+        }
+        if let Some(rest) = rest.strip_prefix("&& ") {
+            let rest_changes = rest.contains("PATH=") || rest.split_whitespace().any(|w| w == "PATH");
+            if !rest_changes {
+                return (value.clone(), value);
+            }
+        } else if !exported && binds && commands.len() == 1 {
+            // `PATH=/x command`: for that command alone.
+            return (value, before.clone());
+        }
+    }
+    // `export A=1 PATH=/x` as the whole statement.
+    if exported
+        && let [only] = commands.as_slice()
+        && only.args.iter().all(|a| a.literal_value().is_some())
+        && rendered.split(' ').count() == only.args.len() + 1
+        && let Some(value) = only.args.iter().filter_map(PlannedValue::literal_value).rev().find_map(|w| literal_assignment(w, "PATH"))
+    {
+        let value = Some(value.to_string());
+        return (value.clone(), value);
+    }
+    match touches_path(statement) {
+        true => (None, None),
+        false => (before.clone(), before.clone()),
+    }
+}
+
+/// Resolve again each command name in a statement whose `PATH` is not the
+/// one the shell starts with.
+async fn resolve_on_changed_paths(kernel: &crate::Kernel, planned: &[PlannedStatement], facts: &mut Facts) {
+    facts.at.clear();
+    facts.paths.clear();
+    let start = Some(facts.env.get("PATH").cloned().unwrap_or_default());
+    let mut before = start.clone();
+    for statement in planned {
+        let (path, after) = path_in(statement, &before);
+        before = after;
+        if path == start {
+            continue;
+        }
+        facts.paths.insert(statement.index, path.clone());
+        for command in statement.plan.commands.iter().flat_map(and_wrapped) {
+            let name = command.name.clone();
+            let target = facts.aliases.get(&name).cloned().unwrap_or_else(|| name.clone());
+            let now = facts.names.get(&name).cloned();
+            if target.contains('/') || target.contains('$') || matches!(now, Some(Runs::Defined | Runs::KaijutsuBuiltin | Runs::KaishBuiltin | Runs::Dynamic)) {
+                continue;
+            }
+            let runs = match &path {
+                None if matches!(now, Some(Runs::Host(_))) => Runs::Unresolved(
+                    "the submission changes PATH in a way not known before it runs, so which file this name runs is not settled".into(),
+                ),
+                None => continue,
+                Some(path) => match kaish_script(kernel, &facts.cwd, path, &target).await {
+                    Some(script) => Runs::KaishScript(script),
+                    None if matches!(now, Some(Runs::Host(_) | Runs::NotFound | Runs::KaishScript(_))) => {
+                        match kaish_kernel::tools::resolve_in_path(&target, path).filter(|_| facts.host_programs != Some(false)) {
+                            Some(found) => Runs::Host(found),
+                            None => Runs::NotFound,
+                        }
+                    }
+                    None => continue,
+                },
+            };
+            facts.at.insert((statement.index, name), runs);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -720,6 +832,7 @@ pub(crate) async fn add_names(kernel: &crate::Kernel, planned: &[PlannedStatemen
             facts.names.insert(name.to_string(), Runs::KaishScript(script));
         }
     }
+    resolve_on_changed_paths(kernel, planned, facts).await;
 }
 
 /// The kaijutsu tools the context's commands can call, mapped to each tool's
@@ -990,6 +1103,8 @@ struct Builder<'a> {
     facts: &'a Facts,
     judged: &'a [&'a str],
     names_a_mount: bool,
+    /// The index of the statement being shown.
+    statement: usize,
 }
 
 impl Builder<'_> {
@@ -1067,7 +1182,7 @@ impl Builder<'_> {
     fn command(&mut self, node: &Node<'_>, moved: &[bool]) -> CommandView {
         let command = node.command;
         let moved_here = moved[node.index];
-        let runs = self.facts.runs(&command.name);
+        let runs = self.facts.runs_at(self.statement, &command.name);
         let relative_after_cd = moved_here && !command.name.starts_with('/') && command.name.contains('/');
         let (program, instance, note) = match &runs {
             Runs::Host(_) if relative_after_cd => (None, None, Some(AFTER_CD.to_string())),
@@ -1134,9 +1249,10 @@ impl Builder<'_> {
 /// show only their kind and a short rendering, and statements past
 /// [`SHORT_BUDGET`] are counted in `not_shown`.
 pub(crate) fn statements(command: &str, planned: &[PlannedStatement], facts: &Facts, judged: &[&str]) -> Statements {
-    let has_host_or_dynamic = all_commands(planned)
-        .any(|c| matches!(facts.runs(&c.name), Runs::Host(_) | Runs::Dynamic | Runs::Unresolved(_)));
-    let mut builder = Builder { facts, judged, names_a_mount: false };
+    let has_host_or_dynamic = planned.iter().any(|s| {
+        s.plan.commands.iter().any(|c| matches!(facts.runs_at(s.index, &c.name), Runs::Host(_) | Runs::Dynamic | Runs::Unresolved(_)))
+    });
+    let mut builder = Builder { facts, judged, names_a_mount: false, statement: 0 };
     let mut shown = Vec::new();
     let mut not_shown = 0;
     let mut used = 0;
@@ -1157,6 +1273,7 @@ pub(crate) fn statements(command: &str, planned: &[PlannedStatement], facts: &Fa
         let rendered = builder.elide(&statement.plan.rendered);
         let whole = planned.len() == 1 && rendered.trim() == builder.elide(command).trim();
         let nodes = nest(flat, 0);
+        builder.statement = statement.index;
         let mounts_before = builder.names_a_mount;
         let full = StatementView {
             index: statement.index,
@@ -1229,6 +1346,7 @@ impl Facts {
             env: HashMap::new(),
             host_programs: None,
             unchecked_paths: false,
+            ..Facts::default()
         }
     }
 }

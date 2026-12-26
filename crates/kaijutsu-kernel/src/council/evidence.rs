@@ -143,7 +143,7 @@ pub(crate) fn runs_of(planned: &[PlannedStatement], facts: &Facts) -> Vec<Progra
     let mut runs = programs_in(&with_values(planned, facts), &facts.cwd);
     for statement in planned {
         for command in statement.plan.commands.iter().flat_map(super::shell_case::and_wrapped) {
-            let Runs::KaishScript(path) = facts.runs(&command.name) else { continue };
+            let Runs::KaishScript(path) = facts.runs_at(statement.index, &command.name) else { continue };
             runs.retain(|run| !matches!(&run.source, ProgramSource::File { path: p, shebang: true } if run.statement == statement.index && *p == path));
             runs.push(ProgramRun {
                 statement: statement.index,
@@ -189,6 +189,7 @@ async fn read_scripts(
             break;
         }
         let language = run.language;
+        let statement = run.statement;
         let Some(program) = read_programs(kernel.vfs().as_ref(), &facts.cwd, vec![run], PINNED_CAP).await.pop() else {
             continue;
         };
@@ -215,6 +216,9 @@ async fn read_scripts(
             match kaish_kernel::plan_program(&text.text) {
                 Ok(inner) => {
                     let mut inner_facts = facts.clone();
+                    if let Some(Some(path)) = facts.paths.get(&statement) {
+                        inner_facts.env.insert("PATH".into(), path.clone());
+                    }
                     super::shell_case::add_names(kernel, &inner, &mut inner_facts).await;
                     queue.extend(runs_of(&inner, &inner_facts));
                 }
@@ -289,7 +293,7 @@ pub(crate) async fn statements_running_scripts(
         .iter()
         .filter(|statement| {
             statement.plan.commands.iter().flat_map(super::shell_case::and_wrapped).any(|command| {
-                command.name == "source" || command.name == "." || matches!(facts.runs(&command.name), Runs::KaishScript(_))
+                command.name == "source" || command.name == "." || matches!(facts.runs_at(statement.index, &command.name), Runs::KaishScript(_))
             })
         })
         .map(|statement| statement.index)
