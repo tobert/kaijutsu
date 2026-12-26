@@ -1935,6 +1935,11 @@ pub fn decide_ask(
     decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None, answered_with_user_key)
 }
 
+/// An ask a `kj` verb or admin tool raised for a person (`kj/person.rs`).
+fn is_person_verb_ask(row: &approval_ledger::types::ApprovalRow) -> bool {
+    row.origin == Origin::KjVerb && row.tool.as_deref() == Some(super::person::PERSON_TOOL)
+}
+
 /// Who may allow an ask that stands for a change to kaijutsu itself
 /// (`kj/person.rs`). The verb's own ask takes a person's `user` key and no one
 /// else. A shell ask holding such a verb takes anyone who may answer it, but a
@@ -1946,7 +1951,7 @@ fn person_answer_refusal(
     answered_with_user_key: bool,
 ) -> Result<(), AskAnswerFailure> {
     let person = db.is_live_person(answerer).map_err(refused)?;
-    let verb_ask = row.origin == Origin::KjVerb && row.tool.as_deref() == Some(super::person::PERSON_TOOL);
+    let verb_ask = is_person_verb_ask(row);
     let holds_verb = || row.exec_source.as_deref().is_some_and(super::person::plans_a_gated_verb);
     let allowed = if verb_ask {
         person && answered_with_user_key
@@ -2244,6 +2249,12 @@ pub fn escalate_ask(
             },
             None => next_reviewer_above(&db, request_id, &row)?,
         };
+        if is_person_verb_ask(&row) && !db.is_live_person(target).map_err(refused)? {
+            return Err(failure(AskAnswerFailureKind::Refused, format!(
+                "ask {request_id} changes kaijutsu itself, which only a person allows; {} is not one, so it stays where it is",
+                db.name_for(target)
+            )));
+        }
         if let Some(ask_ctx) = ContextId::try_from_slice(&row.context_id)
             && context_is_archived(&db, ask_ctx, request_id)?
         {

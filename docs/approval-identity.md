@@ -64,7 +64,7 @@ set`; an ask for a tool call allows that tool call only.
 - **Who is asked.** The person at the top of the context's supervisor chain.
   The ask records the exact argv and content. No rule, gate key, uncovered
   tier, guardian or model supervisor answers it, and the answer needs the
-  person's `user` key.
+  person's `user` key, and it can be handed only to another person.
 - **What an allow does.** The same call, made again, runs once. The ask records the id of
   each context and character the call names, so a moved label asks again. An
   allow of command text does not cover a call that names a context by label. It does

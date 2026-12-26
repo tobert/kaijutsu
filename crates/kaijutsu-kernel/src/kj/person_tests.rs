@@ -887,3 +887,20 @@ impl crate::mcp::McpServerLike for Running {
         crate::mcp::Health::Ready
     }
 }
+
+#[tokio::test]
+async fn a_persons_ask_is_handed_only_to_a_person() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    let output = rig.shell(HOOK).await;
+    let ask = rig.person_ask("hook", &output);
+    let person = test_reviewer_principal();
+    let to = |target| crate::kj::ledger::escalate_ask(rig.d.kernel(), person, &ask.request_id, Some(target), true);
+    let refused = to(rig.reviewer);
+    assert!(matches!(&refused, Err(failure) if failure.to_string().contains("person")), "{refused:?}");
+    let held = rig.d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
+    assert_eq!(held.reviewer_id.as_deref(), Some(person.as_bytes().as_slice()));
+
+    let other = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { root: true, ..character_row(other, "bea") }).unwrap();
+    to(other).unwrap();
+}
