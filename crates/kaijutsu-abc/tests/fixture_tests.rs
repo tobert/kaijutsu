@@ -6,7 +6,14 @@ use kaijutsu_abc::{parse, to_midi, MidiParams, Mode};
 use std::fs;
 use std::path::Path;
 
-fn test_fixture(name: &str) {
+/// Ticks in a quarter note, set explicitly so expected times are readable.
+const Q: u32 = 480;
+
+/// A sounding note: channel, MIDI pitch, start tick, length in ticks.
+type Sounding = (u8, u8, u32, u32);
+
+/// Parse a fixture, render it, and return its notes by channel, start and pitch.
+fn fixture_notes(name: &str) -> Vec<Sounding> {
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
@@ -15,7 +22,6 @@ fn test_fixture(name: &str) {
     let abc_content = fs::read_to_string(&fixture_path)
         .unwrap_or_else(|e| panic!("Failed to read fixture {}: {}", name, e));
 
-    // Parse should succeed without errors
     let result = parse(&abc_content);
     assert!(
         !result.has_errors(),
@@ -24,36 +30,46 @@ fn test_fixture(name: &str) {
         result.feedback
     );
 
-    // MIDI generation should produce valid output
-    let midi = to_midi(&result.value[0],&MidiParams::default());
+    let params = MidiParams { ticks_per_beat: Q as u16, ..MidiParams::default() };
+    let midi = to_midi(&result.value[0], &params);
+    assert_eq!(&midi[0..4], b"MThd");
+    assert_eq!(u16::from_be_bytes([midi[12], midi[13]]), Q as u16);
 
-    // Valid MIDI starts with MThd
-    assert_eq!(
-        &midi[0..4],
-        b"MThd",
-        "Fixture {} produced invalid MIDI header",
-        name
-    );
-
-    // Should have reasonable length
-    assert!(
-        midi.len() > 20,
-        "Fixture {} produced suspiciously short MIDI: {} bytes",
-        name,
-        midi.len()
-    );
-
-    println!(
-        "Fixture {}: {} bytes MIDI, {} warnings",
-        name,
-        midi.len(),
-        result.feedback.len()
-    );
+    let mut notes = Vec::new();
+    for track in parse_midi_tracks(&midi) {
+        let mut open: Vec<MidiNoteEvent> = Vec::new();
+        for event in track {
+            let at = open.iter().position(|o| o.channel == event.channel && o.pitch == event.pitch);
+            match (event.is_note_on, at) {
+                (true, None) => open.push(event),
+                (false, Some(at)) => {
+                    let on = open.remove(at);
+                    notes.push((on.channel, on.pitch, on.tick, event.tick - on.tick));
+                }
+                _ => panic!("{name}: a note starts twice or ends unstarted: {event:?}"),
+            }
+        }
+        assert!(open.is_empty(), "{name}: notes left sounding: {open:?}");
+    }
+    notes.sort_by_key(|&(channel, pitch, start, _)| (channel, start, pitch));
+    notes
 }
+
+/// One voice on `channel` playing `pitches` in turn, `each` ticks apiece.
+fn run_of(channel: u8, pitches: &[u8], each: u32) -> Vec<Sounding> {
+    pitches.iter().zip(0..).map(|(&p, i)| (channel, p, i * each, each)).collect()
+}
+
+// Expected notes are read from each fixture's ABC text under ABC 2.1: `C` is
+// middle C (MIDI 60), a lower-case letter or `'` is an octave up, `,` an
+// octave down, and lengths multiply the `L:` unit.
 
 #[test]
 fn test_fixture_simple_melody() {
-    test_fixture("simple_melody");
+    // `L:1/8`: each note is half a quarter. C major up two bars and back.
+    let up = [60, 62, 64, 65, 67, 69, 71, 72];
+    let pitches: Vec<u8> = up.iter().chain(up.iter().rev()).copied().collect();
+    assert_eq!(fixture_notes("simple_melody"), run_of(0, &pitches, Q / 2));
 }
 
 /// Canonical Chameleon vamp fixture: must parse in Dorian with zero errors
@@ -89,42 +105,80 @@ fn chameleon_vamp_fixture_parses_and_renders_midi() {
 
 #[test]
 fn test_fixture_accidentals() {
-    test_fixture("accidentals");
+    // `^C _D =E ^^F|__G ^A _B =c`: each sign is semitones from the plain note
+    // (+1, -1, 0, +2, -2, +1, -1, 0).
+    let pitches = [61, 61, 64, 67, 65, 70, 70, 72];
+    assert_eq!(fixture_notes("accidentals"), run_of(0, &pitches, Q));
 }
 
 #[test]
 fn test_fixture_durations() {
-    test_fixture("durations");
+    // `L:1/8` (240 ticks), times 1, 2, 4, 1/2 | 3/2, 1/2, 1, 1.
+    let lengths = [240, 480, 960, 120, 360, 120, 240, 240];
+    let mut start = 0;
+    let expected: Vec<Sounding> = lengths
+        .iter()
+        .map(|&len| {
+            start += len;
+            (0, 60, start - len, len)
+        })
+        .collect();
+    assert_eq!(fixture_notes("durations"), expected);
 }
 
 #[test]
 fn test_fixture_chords() {
-    test_fixture("chords");
+    // Four quarter triads, then two half-note triads. Chord tones share a start.
+    let chords: [([u8; 3], u32, u32); 6] = [
+        ([60, 64, 67], 0, Q),
+        ([62, 65, 69], Q, Q),
+        ([64, 67, 71], 2 * Q, Q),
+        ([65, 69, 72], 3 * Q, Q),
+        ([67, 71, 74], 4 * Q, 2 * Q),
+        ([72, 76, 79], 6 * Q, 2 * Q),
+    ];
+    let expected: Vec<Sounding> = chords
+        .iter()
+        .flat_map(|&(tones, start, len)| tones.map(|p| (0, p, start, len)))
+        .collect();
+    assert_eq!(fixture_notes("chords"), expected);
 }
 
 #[test]
 fn test_fixture_repeats() {
-    test_fixture("repeats");
+    // `|:GABc|dcBA:|` plays both bars twice. G major has no F here to sharpen.
+    let once = [67, 69, 71, 72, 74, 72, 71, 69];
+    assert_eq!(fixture_notes("repeats"), run_of(0, &once.repeat(2), Q));
 }
 
 #[test]
 fn test_fixture_ties() {
-    test_fixture("ties");
+    // `c-c c-|c c2`: each tie joins two quarters into one half note, one of
+    // them across the bar line.
+    assert_eq!(fixture_notes("ties"), run_of(0, &[72, 72, 72], 2 * Q));
 }
 
 #[test]
 fn test_fixture_triplets() {
-    test_fixture("triplets");
+    // `L:1/8`: `(3` puts three eighths in the time of two, 160 ticks each.
+    // Then a half note; the rest after it sounds nothing.
+    let mut expected = run_of(0, &[72, 74, 76, 77, 79, 81], Q / 3);
+    expected.push((0, 72, 2 * Q, 2 * Q));
+    assert_eq!(fixture_notes("triplets"), expected);
 }
 
 #[test]
 fn test_fixture_keys() {
-    test_fixture("keys");
+    // `K:D` sharpens F and C.
+    let pitches = [62, 64, 66, 67, 69, 71, 73, 74];
+    assert_eq!(fixture_notes("keys"), run_of(0, &pitches, Q));
 }
 
 #[test]
 fn test_fixture_two_voices() {
-    test_fixture("two_voices");
+    let mut expected = run_of(0, &[72, 74, 76, 77, 79, 81, 83, 84], Q);
+    expected.extend(run_of(1, &[48, 55].repeat(4), Q));
+    assert_eq!(fixture_notes("two_voices"), expected);
 }
 
 #[test]
@@ -487,7 +541,12 @@ K:C
 /// Test 3: Three voice fixture
 #[test]
 fn test_fixture_three_voices() {
-    test_fixture("three_voices");
+    // Voices sound together, one channel each. A clef alone moves no pitch, and
+    // the bass line's last `C` has no comma, so it is middle C.
+    let mut expected = run_of(0, &[84, 86, 88, 89, 91, 93, 95, 96], Q);
+    expected.extend(run_of(1, &[72, 74, 76, 77, 79, 81, 83, 84], Q));
+    expected.extend(run_of(2, &[48, 50, 52, 53, 55, 57, 59, 60], Q));
+    assert_eq!(fixture_notes("three_voices"), expected);
 }
 
 /// Test 4: Voice transpose property - WILL FAIL until midi.rs is fixed
