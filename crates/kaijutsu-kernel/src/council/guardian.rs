@@ -869,7 +869,15 @@ fn entry(
     .map(|id| id.to_hex());
     let trusted = trusted(b, performer, from_supervisor) && edited_by.is_none();
     let line = Entry { kind, purpose, tool, author, source_context, trusted, edited_by, text };
-    Some(serde_json::to_string(&line).expect("a transcript entry serializes"))
+    let line = serde_json::to_string(&line).expect("a transcript entry serializes");
+    // JSON leaves these line breaks and controls as they are.
+    Some(line.chars().fold(String::with_capacity(line.len()), |mut out, c| {
+        match c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            true => out.push_str(&format!("\\u{:04x}", c as u32)),
+            false => out.push(c),
+        }
+        out
+    }))
 }
 
 /// The longest prefix of `text` within `bytes`, on a char boundary.

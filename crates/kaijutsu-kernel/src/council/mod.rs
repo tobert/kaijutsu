@@ -27,6 +27,7 @@ pub(crate) mod reviewer_contexts;
 mod seat;
 pub(crate) mod shadow;
 pub(crate) mod evidence;
+mod quote;
 mod secrets;
 mod shell_case;
 mod unseen;

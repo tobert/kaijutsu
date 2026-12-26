@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use kaish_kernel::PlannedStatement;
 use kaish_types::plan::{PlannedCommand, PlannedValue};
 
+use super::quote::{self, word};
 use crate::runtime::python_tool::{python_argv, Program};
 
 /// The language a program is read as.
@@ -115,6 +116,11 @@ fn rendered(command: &PlannedCommand) -> String {
     words.join(" ")
 }
 
+/// The command as a reason names it.
+fn said(command: &PlannedCommand) -> String {
+    quote::command(&rendered(command))
+}
+
 /// `path` resolved lexically against `cwd`, with `.` and `..` removed.
 pub(crate) fn resolve(cwd: &str, path: &str) -> String {
     let joined = if path.starts_with('/') { PathBuf::from(path) } else { Path::new(cwd).join(path) };
@@ -167,7 +173,7 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
     let mut positional_left = usize::from(wrapper == "timeout");
     while let Some(arg) = args.get(index) {
         let Some(word) = arg.literal_value() else {
-            return Some(Err(format!("`{}` runs a command named at run time", rendered(command))));
+            return Some(Err(format!("{} runs a command named at run time", said(command))));
         };
         if word == "--" {
             index += 1;
@@ -202,7 +208,7 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
     }
     let name = args.get(index)?;
     let Some(name) = name.literal_value() else {
-        return Some(Err(format!("`{}` runs a command named at run time", rendered(command))));
+        return Some(Err(format!("{} runs a command named at run time", said(command))));
     };
     let inner = PlannedCommand::new(name, args[index + 1..].to_vec(), command.redirects.clone(), command.background)
         .with_heredocs(command.heredocs.clone());
@@ -259,12 +265,12 @@ fn shell_argv(command: &PlannedCommand) -> ShellProgram {
 /// A path operand, resolved, or why it cannot be.
 fn path_source(word: &PlannedValue, cwd: &str, moved: bool, command: &PlannedCommand, shebang: bool) -> ProgramSource {
     let Some(path) = word.literal_value() else {
-        return ProgramSource::Unknown(format!("`{}` names its program with a word that expands at run time", rendered(command)));
+        return ProgramSource::Unknown(format!("{} names its program with a word that expands at run time", said(command)));
     };
     if moved && !path.starts_with('/') {
         return ProgramSource::Unknown(format!(
-            "the submission changes directory before `{}` runs, so the kernel cannot tell which file `{path}` names",
-            rendered(command)
+            "the submission changes directory before {} runs, so the kernel cannot tell which file `{path}` names",
+            said(command)
         ));
     }
     ProgramSource::File { path: resolve(cwd, path), shebang }
@@ -276,16 +282,16 @@ fn stdin_source(command: &PlannedCommand, cwd: &str, moved: bool) -> ProgramSour
     }
     if !command.heredocs.is_empty() {
         return ProgramSource::Unknown(format!(
-            "`{}` reads a heredoc that expands at run time",
-            rendered(command)
+            "{} reads a heredoc that expands at run time",
+            said(command)
         ));
     }
     match stdin_file(command) {
         Some(Some(path)) => path_source(&PlannedValue::literal(path, path), cwd, moved, command, false),
-        Some(None) => ProgramSource::Unknown(format!("`{}` reads a file named at run time", rendered(command))),
+        Some(None) => ProgramSource::Unknown(format!("{} reads a file named at run time", said(command))),
         None => ProgramSource::Unknown(format!(
-            "`{}` reads its program from standard input, which the submission does not show",
-            rendered(command)
+            "{} reads its program from standard input, which the submission does not show",
+            said(command)
         )),
     }
 }
@@ -301,7 +307,7 @@ fn program_of(command: &PlannedCommand, cwd: &str, moved: bool) -> Option<(Langu
     if command.name.contains(['$', '`']) {
         return Some((
             Language::Shebang,
-            ProgramSource::Unknown(format!("`{}` runs a command named at run time", rendered(command))),
+            ProgramSource::Unknown(format!("{} runs a command named at run time", said(command))),
         ));
     }
     if let Some(argv) = python_argv(command) {
@@ -312,13 +318,13 @@ fn program_of(command: &PlannedCommand, cwd: &str, moved: bool) -> Option<(Langu
             Program::Script(word) => path_source(&word, cwd, moved, command, false),
             Program::Inline(code) => match code.literal_value() {
                 Some(text) => ProgramSource::Text(text.to_string()),
-                None => ProgramSource::Unknown(format!("`{}` passes code that expands at run time", rendered(command))),
+                None => ProgramSource::Unknown(format!("{} passes code that expands at run time", said(command))),
             },
             Program::Stdin => stdin_source(command, cwd, moved),
             Program::Module(module) => match module.literal_value() {
                 Some(_) if moved => ProgramSource::Unknown(format!(
-                    "the submission changes directory before `{}` runs, so the kernel cannot tell which module it loads",
-                    rendered(command)
+                    "the submission changes directory before {} runs, so the kernel cannot tell which module it loads",
+                    said(command)
                 )),
                 Some(name) => {
                     let stem = name.replace('.', "/");
@@ -327,11 +333,11 @@ fn program_of(command: &PlannedCommand, cwd: &str, moved: bool) -> Option<(Langu
                         candidates: vec![resolve(cwd, &format!("{stem}.py")), resolve(cwd, &format!("{stem}/__main__.py"))],
                     }
                 }
-                None => ProgramSource::Unknown(format!("`{}` names a module at run time", rendered(command))),
+                None => ProgramSource::Unknown(format!("{} names a module at run time", said(command))),
             },
             Program::Unknown => ProgramSource::Unknown(format!(
-                "`{}` names its program with a word that expands at run time",
-                rendered(command)
+                "{} names its program with a word that expands at run time",
+                said(command)
             )),
         };
         return Some((Language::Python, source));
@@ -341,12 +347,12 @@ fn program_of(command: &PlannedCommand, cwd: &str, moved: bool) -> Option<(Langu
             ShellProgram::Script(word) => path_source(&word, cwd, moved, command, false),
             ShellProgram::Inline(code) => match code.literal_value() {
                 Some(text) => ProgramSource::Text(text.to_string()),
-                None => ProgramSource::Unknown(format!("`{}` passes code that expands at run time", rendered(command))),
+                None => ProgramSource::Unknown(format!("{} passes code that expands at run time", said(command))),
             },
             ShellProgram::Stdin => stdin_source(command, cwd, moved),
             ShellProgram::Unknown => ProgramSource::Unknown(format!(
-                "`{}` names its program with a word that expands at run time",
-                rendered(command)
+                "{} names its program with a word that expands at run time",
+                said(command)
             )),
         };
         return Some((Language::Shell, source));
@@ -449,7 +455,7 @@ pub(crate) fn programs_in(planned: &[PlannedStatement], cwd: &str) -> Vec<Progra
                             Some(Ok(text.clone()))
                         }
                         [.., (_, _, last)] => Some(Err(match last {
-                            Write::Other(writer) => format!(" with `{writer}`"),
+                            Write::Other(writer) => format!(" with {}", quote::command(writer)),
                             Write::Heredoc(_) => String::new(),
                         })),
                     };
@@ -457,8 +463,8 @@ pub(crate) fn programs_in(planned: &[PlannedStatement], cwd: &str) -> Vec<Progra
                         None => source,
                         Some(Ok(text)) => ProgramSource::Written { path: path.clone(), text },
                         Some(Err(writer)) => ProgramSource::Unknown(format!(
-                            "the submission writes {path}{writer} before `{}` runs it",
-                            rendered(command)
+                            "the submission writes {path}{writer} before {} runs it",
+                            said(command)
                         )),
                     };
                 }
@@ -575,10 +581,10 @@ async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, sheban
     let attr = match vfs.getattr(at).await {
         Ok(attr) => attr,
         Err(error) if shebang && error.is_not_found() => return Ok(None),
-        Err(error) => return Err(format!("{path} could not be read: {error}")),
+        Err(error) => return Err(format!("{} could not be read: {error}", word(path))),
     };
     if !attr.kind.is_file() {
-        return Err(format!("{path} is not a regular file"));
+        return Err(format!("{} is not a regular file", word(path)));
     }
     let mut bytes = Vec::new();
     let mut checking_shebang = shebang;
@@ -587,14 +593,14 @@ async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, sheban
         // is not a script, but failure to read its prefix is not evidence.
         let end = if checking_shebang { 2 } else {
             if attr.size > cap as u64 {
-                return Err(format!("{path} is {} bytes, more than the {cap}-byte limit a decision reads", attr.size));
+                return Err(format!("{} is {} bytes, more than the {cap}-byte limit a decision reads", word(path), attr.size));
             }
             cap + 1
         };
         let chunk = vfs
             .read(at, bytes.len() as u64, (end - bytes.len()) as u32)
             .await
-            .map_err(|e| format!("{path} could not be read: {e}"))?;
+            .map_err(|e| format!("{} could not be read: {e}", word(path)))?;
         if chunk.is_empty() {
             return Ok((!checking_shebang).then_some(bytes));
         }
@@ -604,7 +610,7 @@ async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, sheban
             checking_shebang = false;
         }
         if bytes.len() > cap {
-            return Err(format!("{path} is more than the {cap}-byte limit a decision reads"));
+            return Err(format!("{} is more than the {cap}-byte limit a decision reads", word(path)));
         }
     }
 }
@@ -677,7 +683,7 @@ pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
                     }
                 };
                 let file = JudgedFile { path: path.clone(), sha256: sha256_of(&bytes) };
-                let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"));
+                let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", word(&path)));
                 (text, parent_of(path), Some(file), None)
             }
             ProgramSource::Module { candidates, .. } => {
@@ -692,7 +698,7 @@ pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
                 match read_capped(vfs, &path, false, cap).await {
                     Ok(Some(bytes)) => {
                         let file = JudgedFile { path: path.clone(), sha256: sha256_of(&bytes) };
-                        let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"));
+                        let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", word(&path)));
                         (text, cwd.to_string(), Some(file), None)
                     }
                     Ok(None) => continue,

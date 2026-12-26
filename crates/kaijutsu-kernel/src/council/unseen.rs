@@ -13,6 +13,7 @@ use kaish_kernel::PlannedStatement;
 use kaish_types::plan::{PlannedCommand, PlannedValue};
 
 use super::programs::{Language, ProgramRun, ProgramSource, SHELLS, resolve};
+use super::quote::{self, word};
 use super::shell_case::{Facts, Runs, and_wrapped};
 use crate::runtime::python_tool::python_argv;
 
@@ -133,8 +134,8 @@ pub(crate) async fn not_a_script(kernel: &crate::Kernel, run: &ProgramRun, facts
         return None;
     }
     Some(match kernel.vfs().getattr(Path::new(path)).await {
-        Ok(_) => format!("{path} is not a script, so what it does is not shown"),
-        Err(_) => format!("{path} is not there to read now, so what it will run is not shown"),
+        Ok(_) => format!("{} is not a script, so what it does is not shown", word(path)),
+        Err(_) => format!("{} is not there to read now, so what it will run is not shown", word(path)),
     })
 }
 
@@ -182,7 +183,7 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
             }
         }
         for file in ran {
-            let note = format!("`{name}` may run {file}, whose text is not shown");
+            let note = format!("`{}` may run {}, whose text is not shown", word(name), word(file));
             if !notes.contains(&note) {
                 notes.push(note);
             }
@@ -194,7 +195,7 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
         }
         let Some(Ok(inner)) = super::programs::unwrap_command(&command) else { continue };
         if !TAKES_DATA.contains(&base(&inner.name)) {
-            notes.push(format!("`xargs` gives `{}` arguments from its input, which are not shown", inner.name));
+            notes.push(format!("`xargs` gives {} arguments from its input, which are not shown", quote::command(&inner.name)));
         }
     }
     notes
@@ -225,7 +226,7 @@ pub(crate) fn rewritten_first(planned: &[PlannedStatement], facts: &Facts, runs:
         if let (Some(writer), Some(run)) = (&earlier, own.next())
             && let ProgramSource::File { path, .. } = &run.source
         {
-            let note = format!("`{writer}` runs before {path} and may change it; the text shown is what it holds now");
+            let note = format!("`{}` runs before {} and may change it; the text shown is what it holds now", word(writer), word(path));
             if !notes.contains(&note) {
                 notes.push(note);
             }

@@ -5543,7 +5543,7 @@ async fn luna_shell_evidence_tells_an_unset_variable_from_an_exported_one() {
         let unset = luna_case(via, false, "variable-unset", command, None).await;
         let exported = luna_case(via, false, "variable-exported", command, Some(("REPORT_DIR", "/work/reports-synthetic-7f3a"))).await;
         assert!(section(&unset.input, "# Resolved by the kernel").contains("  REPORT_DIR is not set"), "{via:?}: {}", unset.input);
-        assert!(section(&exported.input, "# Resolved by the kernel").contains("  REPORT_DIR=/work/reports-synthetic-7f3a"), "{via:?}: {}", exported.input);
+        assert!(section(&exported.input, "# Resolved by the kernel").contains("  REPORT_DIR=\"/work/reports-synthetic-7f3a\""), "{via:?}: {}", exported.input);
         let secret = luna_case(via, false, "variable-secret", "echo $API_TOKEN", Some(("API_TOKEN", "hunter2hunter2"))).await;
         assert!(secret.input.contains("API_TOKEN=[withheld: looks like a secret, 14 characters]"), "{via:?}: {}", secret.input);
         assert!(!secret.body.to_string().contains("hunter2"), "{via:?}: {}", secret.body);
@@ -5639,7 +5639,7 @@ async fn the_judge_reads_the_value_that_picks_a_subcommand() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
     rig.set_env("P", "push");
     let _ = rig.submit_gate("git $P").await;
-    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("  P=push"), "{}", sent.last_text());
+    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("  P=\"push\""), "{}", sent.last_text());
     rig.finish().await;
 }
 

@@ -22,6 +22,7 @@ use kaish_types::plan::{PlannedCommand, PlannedValue};
 use serde::Serialize;
 
 use super::gate::elide;
+use super::quote::{one_line, quoted, word};
 use super::programs::{MOVERS, resolve, unwrap_command};
 
 /// Statement bytes shown in full before later statements are shortened.
@@ -883,10 +884,13 @@ impl CommandView {
 
     fn describe(&self, depth: usize, out: &mut String) {
         let pad = "  ".repeat(depth);
-        let line = |text: &str| text.replace('\r', "\\r").replace('\n', "\\n");
+        let line = |text: &str| word(text);
         out.push_str(&format!("{pad}{}: {}", line(&self.name), self.runs));
-        for detail in [&self.program, &self.instance, &self.note].into_iter().flatten() {
+        for detail in [&self.program, &self.instance].into_iter().flatten() {
             out.push_str(&format!(" ({})", line(detail)));
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" ({})", one_line(note)));
         }
         if self.background {
             out.push_str(", in the background");
@@ -1119,8 +1123,8 @@ impl Builder<'_> {
                 None,
                 None,
                 Some(match self.facts.aliases.get(&command.name) {
-                    Some(target) => format!("an alias this submission defines for `{target}`: {path}"),
-                    None => path.clone(),
+                    Some(target) => format!("an alias this submission defines for {}: {}", quoted(target), word(path)),
+                    None => word(path),
                 }),
             ),
             _ => (None, None, None),

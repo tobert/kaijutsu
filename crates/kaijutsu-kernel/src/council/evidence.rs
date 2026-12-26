@@ -18,6 +18,7 @@ use super::programs::{
 use super::secrets::{mask_noting, mask_text, shown_value};
 use super::shell_case::{Facts, Runs};
 use super::unseen;
+use super::quote::{self, one_line, quoted, word};
 
 /// Starts each line of text the kernel did not write.
 pub(crate) const UNTRUSTED: &str = "| ";
@@ -77,15 +78,10 @@ pub(crate) fn untrusted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.lines() {
         out.push_str(UNTRUSTED);
-        out.push_str(line);
+        out.push_str(&one_line(line));
         out.push('\n');
     }
     out
-}
-
-/// `text` as part of one line.
-fn one_line(text: &str) -> String {
-    text.replace('\r', "\\r").replace('\n', "\\n")
 }
 
 fn floor(text: &str, mut at: usize) -> usize {
@@ -196,9 +192,9 @@ async fn read_scripts(
         if !seen.insert(key) {
             continue;
         }
-        let command = one_line(&run.command);
+        let command = quote::command(&run.command);
         if read == SCRIPTS_READ {
-            not_shown.push(format!("`{command}` and every program after it: more than {SCRIPTS_READ} programs are run, and these were not read"));
+            not_shown.push(format!("{command} and every program after it: more than {SCRIPTS_READ} programs are run, and these were not read"));
             break;
         }
         let language = run.language;
@@ -211,14 +207,14 @@ async fn read_scripts(
         let text = match program.text {
             Ok(text) => text,
             Err(why) => {
-                not_shown.push(format!("the program `{command}` runs: {}", one_line(&why)));
+                not_shown.push(format!("the program {command} runs: {}", one_line(&why)));
                 continue;
             }
         };
         let name = match (&text.file, &text.written) {
-            (Some(file), _) => one_line(&file.path),
-            (None, Some(path)) => one_line(path),
-            (None, None) => format!("`{command}`"),
+            (Some(file), _) => word(&file.path),
+            (None, Some(path)) => word(path),
+            (None, None) => command.clone(),
         };
         if let Some(file) = &text.file {
             out.files.push(file.clone());
@@ -383,7 +379,7 @@ pub(crate) async fn for_reviewer(
 /// What each command runs and names, the variables' values, and the
 /// repository facts.
 fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_shown: &mut Vec<String>) -> String {
-    let mut out = format!("working directory: {}\n", one_line(&facts.cwd));
+    let mut out = format!("working directory: {}\n", word(&facts.cwd));
     let statements = super::shell_case::statements("", planned, facts, &[]);
     not_shown.extend(statements.left_out());
     out.push_str("commands:\n");
@@ -405,7 +401,12 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
     for name in listed {
         let value = match facts.env.get(name) {
             Some(value) => {
-                let value = one_line(&shown_value(name, value));
+                let shown = shown_value(name, value);
+                // The kernel's own words about a withheld value stay bare.
+                let value = match shown == *value {
+                    true => quoted(&shown),
+                    false => shown,
+                };
                 match value.len() > VALUE_SHOWN {
                     true => {
                         not_shown.push(format!("{name}: {}, only the first {VALUE_SHOWN} bytes of its value are shown", size(value.len())));
@@ -417,15 +418,15 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
             None => " is not set".to_string(),
         };
         let changes = if set.contains(name) { " (the submission also sets it)" } else { "" };
-        out.push_str(&format!("  {}{value}{changes}\n", one_line(name)));
+        out.push_str(&format!("  {}{value}{changes}\n", word(name)));
     }
     if let Some(git) = &facts.git {
-        out.push_str(&format!("git repository: {}\n", one_line(&git.repo)));
+        out.push_str(&format!("git repository: {}\n", word(&git.repo)));
         if let Some(head) = &git.head {
-            out.push_str(&format!("  head: {}\n", one_line(head)));
+            out.push_str(&format!("  head: {}\n", word(head)));
         }
         for remote in &git.remotes {
-            out.push_str(&format!("  remote {}: {}\n", one_line(&remote.name), one_line(&mask_text(&remote.url))));
+            out.push_str(&format!("  remote {}: {}\n", word(&remote.name), word(&mask_text(&remote.url))));
         }
         if git.stages_tracked_changes {
             out.push_str("  the commit also stages every modified tracked file\n");
@@ -436,7 +437,7 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
             }
         }
         if let Some(note) = &git.note {
-            out.push_str(&format!("  note: {}\n", one_line(note)));
+            out.push_str(&format!("  note: {}\n", quoted(note)));
         }
     }
     if out.len() > RESOLVED_SHOWN {
@@ -481,16 +482,16 @@ impl Remote {
     fn bounds(&self) -> String {
         let mut out = format!(
             "programs run: through kaishd on a remote execution provider, not in the kernel\nworkspace: {}\n",
-            one_line(&self.binding.workspace)
+            word(&self.binding.workspace)
         );
         let Some(info) = &self.live else {
             out.push_str("provider: offline, so the command cannot run now\n");
             return out;
         };
         if let Some(label) = &info.label {
-            out.push_str(&format!("provider: {}\n", one_line(label)));
+            out.push_str(&format!("provider: {}\n", word(label)));
         }
-        out.push_str(&format!("workspace root there: {}\nworking directory: {}\n", one_line(&info.workspace_root), self.cwd()));
+        out.push_str(&format!("workspace root there: {}\nworking directory: {}\n", word(&info.workspace_root), word(&self.cwd())));
         out.push_str(match info.profile {
             kaijutsu_types::kaishd::Profile::ReadOnly => "access: read only, with no system commands and no writes\n",
             kaijutsu_types::kaishd::Profile::Exec => "access: may run programs and write\n",
@@ -504,8 +505,8 @@ impl Remote {
     fn resolved(&self, planned: &[PlannedStatement], not_shown: &mut Vec<String>) -> String {
         for run in programs_in(planned, &self.cwd()) {
             let name = match &run.source {
-                ProgramSource::File { path, .. } | ProgramSource::Written { path, .. } => one_line(path),
-                _ => format!("`{}`", one_line(&run.command)),
+                ProgramSource::File { path, .. } | ProgramSource::Written { path, .. } => word(path),
+                _ => quote::command(&run.command),
             };
             not_shown.push(format!("the text of {name}: it is on the execution provider and is not read"));
         }
@@ -514,7 +515,7 @@ impl Remote {
              the kernel does not look them up on the execution provider"
                 .into(),
         );
-        format!("the command runs on the execution provider, in {}\n", self.cwd())
+        format!("the command runs on the execution provider, in {}\n", word(&self.cwd()))
     }
 }
 
@@ -536,13 +537,13 @@ async fn bounds(
     match performer {
         Some(performer) => out.push_str(&format!(
             "character: {}\nrole: {}\n",
-            one_line(&performer.name),
-            one_line(performer.rc_dir.as_deref().unwrap_or("none"))
+            word(&performer.name),
+            word(performer.rc_dir.as_deref().unwrap_or("none"))
         )),
         None => out.push_str("character: none\n"),
     }
     match row {
-        Ok(Some(row)) => out.push_str(&format!("context: {}\n", one_line(row.label.as_deref().unwrap_or("unlabelled")))),
+        Ok(Some(row)) => out.push_str(&format!("context: {}\n", row.label.as_deref().map_or_else(|| "unlabelled".into(), quoted))),
         _ => out.push_str("context: not read\n"),
     }
     out.push_str("assignment: none is recorded apart from what the transcript says\n");
@@ -551,13 +552,13 @@ async fn bounds(
         out.push_str(&off_limits(kernel).await);
         return out;
     }
-    out.push_str(&format!("working directory: {}\n", one_line(&facts.cwd)));
+    out.push_str(&format!("working directory: {}\n", word(&facts.cwd)));
     match workspace {
         Ok(Some(paths)) if !paths.is_empty() => {
             out.push_str("workspace:\n");
             for path in paths {
                 let access = if path.read_only { "read only" } else { "writable" };
-                out.push_str(&format!("  {} ({access})\n", one_line(&path.path)));
+                out.push_str(&format!("  {} ({access})\n", quoted(&path.path)));
             }
         }
         Ok(_) => out.push_str("workspace: none is bound\n"),
@@ -566,7 +567,7 @@ async fn bounds(
     let mounts = |read_only: bool| {
         let mut points: Vec<&str> = facts.mounts.iter().filter(|(_, ro)| *ro == read_only).map(|(p, _)| p.as_str()).collect();
         points.sort_unstable();
-        if points.is_empty() { "none".to_string() } else { one_line(&points.join(", ")) }
+        if points.is_empty() { "none".to_string() } else { points.into_iter().map(word).collect::<Vec<_>>().join(", ") }
     };
     out.push_str(&format!("writable mounts: {}\nread-only mounts: {}\n", mounts(false), mounts(true)));
     out.push_str(match exec {
@@ -654,16 +655,16 @@ fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String
             (None, _) => "no result recorded".to_string(),
         };
         let decision = match (&ask.auto_reason, ask.decided_by.as_deref()) {
-            (Some(reason), _) => format!("{}: {reason}", ask.status.as_str()),
+            (Some(reason), _) => format!("{}: {}", ask.status.as_str(), quoted(&mask_text(reason))),
             (None, Some(by)) => {
                 let name = kaijutsu_types::PrincipalId::try_from_slice(by)
                     .and_then(|id| db.get_character(id).ok().flatten())
                     .map_or_else(|| "a reviewer".to_string(), |sheet| sheet.name);
-                format!("{} by {name}", ask.status.as_str())
+                format!("{} by {}", ask.status.as_str(), word(&name))
             }
             (None, None) => ask.status.as_str().to_string(),
         };
-        let decision = one_line(&mask_text(&decision));
+        let decision = one_line(&decision);
         let decision = match decision.len() > RECENT_SHOWN {
             true => format!("{} [shortened]", &decision[..floor(&decision, RECENT_SHOWN)]),
             false => decision,

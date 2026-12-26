@@ -289,7 +289,7 @@ Not covered: a script under a mount only the shell has (`/v/...`) is read by kai
 
 ### What a model judge is shown
 
-One user message of named sections, in this order, the ones that change least first. Text the agent wrote or that was read from a file has every line prefixed `| `. A chat guardian gets its policy as the system text; a decisions judge gets no policy.
+One user message of named sections, in this order, the ones that change least first. Text the agent wrote or that was read from a file has every line prefixed `| `. Where such text sits in the kernel's own lines (a label, a variable's value, a workspace path, a command named under `# Not shown`, which is also shortened) it is between quotes; names and paths are bare only when they can be read as nothing else. Carriage returns, U+2028, U+2029 and other control characters are written as escapes everywhere. A chat guardian gets its policy as the system text; a decisions judge gets no policy.
 
 | Section | What it holds |
 |---|---|
