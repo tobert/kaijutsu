@@ -57,11 +57,9 @@ the ignored `audio keep` authority test (AUD-7).
 
 ## A. Bugs found on the way
 
-B1 to B16 and the "nothing there" group are fixed (wave 1). Found while fixing
+B1 to B16 and the "nothing there" group are fixed. Found while fixing
 them, and still open:
 
-- `glob` with a literal prefix (`ro/*.txt`) finds nothing: the prefix is applied
-  to the root and matched again by the walker (`mcp/servers/file.rs`).
 - `kj audio render` spaces cells by the current tempo, while each cell's stored
   MIDI keeps the tempo it was written at.
 - `abc/performance.rs` counts notes itself and skips nested tuplets and the
@@ -69,33 +67,11 @@ them, and still open:
 - A transient error event or the idle timeout can still resend a step whose
   hosted search had started. A plain early close no longer does.
 - A full context reported inside a stream still reads as an invalid request.
-- `kj preset remove` and `kj workspace remove` show the confirm latch before
-  they check the capability.
-- `beat.rs` drops a read error when it restores autostart tracks; `gate check`
-  drops one when it reads a guardian's model; `parse_block_metadata` reads a
-  corrupt `stderr` as absent.
+- `beat.rs` drops a read error when it restores autostart tracks;
+  `parse_block_metadata` reads a corrupt `stderr` as absent.
 - `console_assist::assist_hold` returns the same error for "held" and "could not
   read".
 - The TUI's `transcript_plan` clones every block, body included, once per frame.
-
-## B. Dead code
-
-| Item | Lines | Source |
-|---|---|---|
-| `kaijutsu-viz` `fsn`, `scales`, and `voronator` (D7) | 2,000 | UI-1 ✔ |
-| 41 unread app theme fields (43 less the two the TUI reads) | 250 | UI-2 |
-| Unreachable border modes in `block_fx.wesl`, two components never inserted | 250 | UI-3 |
-| `to_abc` and unused ABC and PCM helpers | 350 | AUD-13 |
-| Never-called store and database methods; `CasAddress` and staging API | 400 | DB-6, DB-7 |
-| `image/` backends; `ResponseBlock` and `llm::Usage` | 225 | RUN-3, LLM-4 |
-| `kj/parse.rs` named-argument helpers, most of `plan_clauses`, an empty fork hook | 200 | KJA-15, KJB-5, KJB-6 |
-| Unconstructed broker and block-tool errors | 100 | MCPV-10 |
-| `ensure_not_self_approval`: a second copy of the check that `decide` makes, reached only by its tests, with a comment that calls it necessary ✔ | 50 | census |
-| Unused dependencies: about 20 candidates; six spot-checked by name ✔ | | DOC-8, RUN-4 |
-| `assets/test/` (1.3 MB) and unreferenced one-off scripts | 600 | DOC-5 |
-
-Start from `DEAD.txt` and `TESTONLY.txt` beside the lane reports. They come from
-a name search, so the compiler has the last word.
 
 ## C. Duplication and structure
 
@@ -121,19 +97,16 @@ safe and removes most of the bulk. Rename `blocks/block_store.rs` to
 
 ## D. Tests
 
-- **Cannot fail, or test themselves:** `kaijutsu-types` DAG tests that walk with
-  a function defined in the test (CLI-7, about 700 lines); sparkline goldens for
-  a test-only renderer, and shader formulas retyped in Rust (UI-4); "removed verb
-  stays removed" (KJB-10); clap aliases (KJA-9); constants and getters (LLM-12,
-  RUN-14, DB-7, AUD-15).
 - **Claim more than they check:** three "concurrent" block-store tests whose
   tasks never overlap ✔; one passes with every append lost (DB-3). Ten ABC
   fixtures check only the MIDI header and a length (AUD-15).
 - **Sleep, then assert nothing happened:** gate (one waits 8 s), console assist,
   refusal asks, summarizer, broker, drift, beat (SRV-10, RUN-10, MCPV-15,
   KJA-10). These pass when the machine is slow. Wait on a later observable event.
-- **Missing:** capability refusal on `policy set`, `preset`, `workspace`,
-  `embedding set` and `stage commit` (KJB-7); kaishd probe timeouts and stale
+- **Fail only under load:** three `session_mirror_e2e` tests, `terminal_fit` prefix
+  tests, `test_execute_returns_immediately`, and `acp` tests that find `kernel.lock`
+  held.
+- **Missing:** kaishd probe timeouts and stale
   replies (RUN-15); opening a real old schema (DB-12).
 - **Repeated setup:** 58 copies of `s`/`argv`, 112 `CharacterRow` literals, 89
   wrapper pairs in `authority_tests`, seven `wait_for` loops, council mock
@@ -174,9 +147,17 @@ before editing in that area.
   (AUD-4), and D3, D9 and D11. DeepSeek reviewed three lanes and Opus the authority
   lane. The reviews found one crash and one lost protection that wave 1 itself had
   introduced; both were fixed before the merge.
-- **Wave 2: running.** Lanes `debt-w2-wire` (D2, D4, D7), `debt-w2-floor` (D1, waits
-  for the database check) and `debt-w2-dead` (section B, D6, D7, D12). Left for a
-  fourth lane: D8, D10, and the hook scripts, which nothing can create since D3.
+- **Wave 2: done, except that the floor waits for a deploy.** The wire went from
+  version 5 to 6 without `execute`, `KernelOutput`, about 40 uncalled methods and
+  the inert MCP and activity chains (D2, D4, D7). The dead code, the odd `kj`
+  spellings and `--system-prompt` (D10), the DeepSeek dialect (D6), personal
+  material (D12) and tests that could not fail are gone, and D8 is corrected. About
+  19,000 lines net. Branch `debt-w2-floor` holds D1 and D14: another 9,000. It
+  merges after the live database has been opened by the build tagged
+  `last-migrations`.
+- Left from wave 2, for wave 3 or 4: the `contexts.system_prompt` column; LLM-5,
+  LLM-11 and LLM-14; CLI-8; UI-7's age formats; semantic search over contexts, which
+  is indexed and has no way in; test-only leftovers in `kaijutsu-present`.
 - The Bevy app was removed upstream during wave 1, so its items are void.
   `kaijutsu-xr` replaced it. Its headset code needs `--features openxr` to build.
 - The brief for lanes is `~/src/wt/DEBT-LANE-BRIEF.md`; the suite runner is
@@ -196,8 +177,7 @@ before editing in that area.
 **Done when**
 
 1. The open list in section A is fixed or moved to `issues.md`.
-2. Section B is deleted, and the workspace has no `allow(dead_code)` without a
-   reason beside it.
+2. The workspace has no `allow(dead_code)` without a reason beside it.
 3. D2–D12 have landed. D1 has landed, or is complete on its branch and waiting
    for Amy to report the database check.
 4. The section C helpers exist and the old copies are gone. No file in the split
@@ -213,7 +193,7 @@ before editing in that area.
 | Wave | Work | Why here |
 |---|---|---|
 | 0, 1 | Done: see Progress. |  |
-| 2 | Deletions: section B, tests that cannot fail, D1–D7, D10, D12. D2 is one lane, alone on the wire. | Less to move and rewrite afterwards. |
+| 2 | Done, see Progress. |  |
 | 3 | Section C helpers, one lane per crate area. `kaijutsu-wire` after D2; `actor.rs` after `kaijutsu-wire`. | Needs the deletions done. |
 | 4 | Weak and missing tests. Then sample test strength: in the gate, ledger, binding, block store, hydration and beat code, break 10 behaviors each by hand and record which breaks no test notices. | The scan did not measure this. |
 | 5 | File splits, one file at a time, nothing else in the commit. Then `run_llm_stream`. | Conflicts with every other lane. |
