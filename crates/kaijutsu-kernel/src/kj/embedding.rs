@@ -11,11 +11,10 @@
 //! when the attached index differs from it.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use crate::kernel_db::EmbeddingConfigRow;
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -68,21 +67,9 @@ enum EmbeddingCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_embedding(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<EmbeddingArgs>();
-        }
-        let parsed = match super::try_parse_cached::<EmbeddingArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj embedding: {e}"));
-            }
+        let parsed = match super::parse_or_help::<EmbeddingArgs>("embedding", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         if !matches!(parsed.command, EmbeddingCommand::Show)
             && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "embedding")

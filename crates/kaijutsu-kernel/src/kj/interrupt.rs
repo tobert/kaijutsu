@@ -47,18 +47,9 @@ pub(crate) struct InterruptArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_interrupt(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match super::try_parse_cached::<InterruptArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj interrupt: {e}"));
-            }
+        let parsed = match super::parse_args::<InterruptArgs>("interrupt", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Whoever can drive a context can stop it too — same gate and target scope as `kj drive`.

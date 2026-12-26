@@ -9,13 +9,13 @@ use approval_ledger::error::LedgerError;
 use approval_ledger::types::{ApprovalStatus, NewAsk, NewSignal, Origin, RuleScope, SignalSourceKind, SignalVerdict};
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{
-    AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskFilter, AskOrigin, AskStatus, AskVerdict, AskView, ContentType, ContextId, PrincipalId, Remember,
+    AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskFilter, AskOrigin, AskStatus, AskVerdict, AskView, ContextId, PrincipalId, Remember,
     RememberResult, RememberScope,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, refs, KjCaller, KjDispatcher, KjResult};
+use super::{refs, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -598,21 +598,9 @@ enum SignalCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_ledger(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<LedgerArgs>();
-        }
-        let parsed = match super::try_parse_cached::<LedgerArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj ledger: {e}"));
-            }
+        let parsed = match super::parse_or_help::<LedgerArgs>("ledger", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             LedgerCommand::List { history, limit, since, origin, status, signals, answerable } => {

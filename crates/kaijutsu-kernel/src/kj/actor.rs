@@ -3,7 +3,7 @@
 
 use clap::{Parser, Subcommand};
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::kernel_db::{KernelDb, KernelDbError, actor_instance::{ActorInstance, ActorInstanceId, ActorRequestId, ActorSummary}};
 use kaijutsu_types::ContextId;
 
@@ -124,13 +124,9 @@ impl Classify for ActorArgs {
 
 impl KjDispatcher {
     pub(super) async fn dispatch_actor(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() { return clap_help_for::<ActorArgs>(); }
-        let parsed = match super::try_parse_cached::<ActorArgs, _, _>(argv) {
+        let parsed = match super::parse_or_help::<ActorArgs>("actor", argv) {
             Ok(parsed) => parsed,
-            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
-                return KjResult::ok_ephemeral(e.to_string(), kaijutsu_types::ContentType::Plain);
-            }
-            Err(e) => return KjResult::Err(format!("kj actor: {e}")),
+            Err(answer) => return answer,
         };
         self.actor_command(parsed.command, caller).await.unwrap_or_else(|e| KjResult::Err(format!("kj actor: {e}")))
     }

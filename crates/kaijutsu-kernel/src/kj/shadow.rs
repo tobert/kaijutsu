@@ -23,7 +23,7 @@ use crate::llm::{ContentBlock, Message, MessageContent};
 
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 /// How long `kj shadow describe` waits for the model's description. A request
 /// that has not answered by then is an error and writes no rendition.
@@ -108,20 +108,9 @@ struct Described {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_shadow(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<ShadowArgs>();
-        }
-        let parsed = match super::try_parse_cached::<ShadowArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj shadow: {e}"));
-            }
+        let parsed = match super::parse_or_help::<ShadowArgs>("shadow", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             ShadowCommand::List { context } => self.shadow_list(context.as_deref(), caller),

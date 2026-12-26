@@ -1,7 +1,7 @@
 //! Context subcommands: list, info, switch, create, set, log, archive, retag.
 
 use clap::{Args, Parser, Subcommand};
-use kaijutsu_types::{BlockId, ContentType, ContextId, ContextState, PrincipalId};
+use kaijutsu_types::{BlockId, ContextId, ContextState, PrincipalId};
 
 use crate::kernel_db::{ContextRow, ContextShellRow, DemoteOutcome, GovernedAct, PromoteOutcome, KernelDb, KernelDbError, KernelDbResult};
 
@@ -10,7 +10,7 @@ use super::format::{
 };
 use super::refs::{parse_context_ref, resolve_context_ref};
 use super::context_status::parse_status_timeout;
-use super::{boxed, clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{boxed, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -751,21 +751,9 @@ impl KjDispatcher {
     }
 
     pub(crate) async fn dispatch_context(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<ContextArgs>();
-        }
-        let parsed = match super::try_parse_cached::<ContextArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj context: {e}"));
-            }
+        let parsed = match super::parse_or_help::<ContextArgs>("context", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         if let Err(refused) = self.require_context_mutation(&parsed.command, caller) {

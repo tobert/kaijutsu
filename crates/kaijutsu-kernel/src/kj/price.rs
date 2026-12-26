@@ -20,12 +20,11 @@
 //! appends the prices in such a file that differ from the ones in force.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use crate::kernel_db::{ModelPriceRow, NewModelPrice, NewToolPrice, ToolPriceRow};
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -142,21 +141,9 @@ enum PriceCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_price(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<PriceArgs>();
-        }
-        let parsed = match super::try_parse_cached::<PriceArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj price: {e}"));
-            }
+        let parsed = match super::parse_or_help::<PriceArgs>("price", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             PriceCommand::List => self.price_list(),

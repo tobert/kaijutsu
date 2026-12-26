@@ -416,18 +416,9 @@ impl KjDispatcher {
     }
 
     pub(crate) async fn dispatch_fork(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let args = match super::try_parse_cached::<ForkArgs, _, _>(argv) {
-            Ok(a) => a,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj fork: {e}"));
-            }
+        let args = match super::parse_args::<ForkArgs>("fork", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // All fork variants snapshot a context into a child — gated on `fork`.

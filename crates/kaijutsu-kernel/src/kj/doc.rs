@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{BlockId, BlockKind as BlockKind, ConversationDAG};
-use kaijutsu_types::{ContentType, ContextId, DocKind};
+use kaijutsu_types::{ContextId, DocKind};
 use serde::Serialize;
 
 use super::effect::{Classify, Effect};
@@ -94,22 +94,9 @@ struct DocContextSummary {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_doc(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            let mut cmd = <DocArgs as clap::CommandFactory>::command();
-            return KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain);
-        }
-        let parsed = match super::try_parse_cached::<DocArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj doc: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DocArgs>("doc", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // Document lifecycle (create/delete) is operator authority; list/tree read.
         if matches!(parsed.command, DocCommand::Create { .. } | DocCommand::Delete { .. })

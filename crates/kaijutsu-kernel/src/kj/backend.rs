@@ -18,12 +18,12 @@
 //! backend change takes effect on the next turn with no kernel restart.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{BackendId, ContentType};
+use kaijutsu_types::BackendId;
 
 use crate::kernel_db::{BackendModelRow, BackendRow};
 use crate::llm::BackendKind;
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -346,21 +346,9 @@ pub(crate) const NO_BACKEND_HINT: &str = "No LLM backend is configured: add one 
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_backend(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<BackendArgs>();
-        }
-        let parsed = match super::try_parse_cached::<BackendArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj backend: {e}"));
-            }
+        let parsed = match super::parse_or_help::<BackendArgs>("backend", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Which model runs every turn is exactly what `config-write` exists to

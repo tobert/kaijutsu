@@ -17,7 +17,7 @@ use regex::Regex;
 
 use super::effect::{Classify, Effect};
 use super::rate_limit::{RateExceeded, RateLimiter};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::kernel_db::{BoardRow, BoardTopicRow, CharacterRow, KernelDb};
 
 mod moderation;
@@ -396,21 +396,9 @@ enum ReadBoard {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_board(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<BoardArgs>();
-        }
-        let parsed = match super::try_parse_cached::<BoardArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj board: {e}"));
-            }
+        let parsed = match super::parse_or_help::<BoardArgs>("board", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         match parsed.command {

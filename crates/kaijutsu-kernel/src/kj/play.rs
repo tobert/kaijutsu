@@ -70,21 +70,9 @@ pub(crate) struct PlayArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_play(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<PlayArgs>();
-        }
-        let parsed = match super::try_parse_cached::<PlayArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj play: {e}"));
-            }
+        let parsed = match super::parse_or_help::<PlayArgs>("play", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // A path is a host file read without the VFS, and `--track` stores its

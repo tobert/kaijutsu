@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{KjDispatcher, KjResult, clap_help_for};
+use super::{KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -63,21 +63,9 @@ impl KjDispatcher {
     /// `kj kaish <primer>` — no active context required; the primer is
     /// audience-general content, not per-context state.
     pub(crate) fn dispatch_kaish(&self, argv: &[String]) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<KaishArgs>();
-        }
-        let parsed = match super::try_parse_cached::<KaishArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj kaish: {e}"));
-            }
+        let parsed = match super::parse_or_help::<KaishArgs>("kaish", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         match parsed.command {

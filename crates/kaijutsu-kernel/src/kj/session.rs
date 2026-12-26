@@ -15,7 +15,7 @@
 //! span.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{ContentType, ContextId, ContextState, now_millis};
+use kaijutsu_types::{ContextId, ContextState, now_millis};
 
 use super::context::{ClientSession, ContextConfigArgs, first_free_label};
 use super::effect::{Classify, Effect};
@@ -275,20 +275,9 @@ pub(crate) fn authority_denial_lines(report: &serde_json::Value) -> String {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_session(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return super::clap_help_for::<SessionArgs>();
-        }
-        let parsed = match super::try_parse_cached::<SessionArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj session: {e}"));
-            }
+        let parsed = match super::parse_or_help::<SessionArgs>("session", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             SessionCommand::Attach { agent, session, subagent, subagent_type, character, cwd, host } => {

@@ -24,7 +24,7 @@ use kaijutsu_cas::ContentStore;
 use kaijutsu_types::{BlockSnapshot, ContentType};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::kernel_db::CasReadRoute;
 use crate::mcp::Capability;
 
@@ -986,25 +986,11 @@ impl KjDispatcher {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_audio(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            let help = match clap_help_for::<AudioArgs>() {
-                KjResult::Ok { message, .. } => message,
-                other => return other,
-            };
-            return self.audio_help_result(caller, help);
-        }
-        let parsed = match super::try_parse_cached::<AudioArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return self.audio_help_result(caller, e.to_string());
-                }
-                return KjResult::Err(format!("kj audio: {e}"));
-            }
+        // Help, bare or asked for, lists only what this caller's loadout opens.
+        let parsed = match super::parse_or_help::<AudioArgs>("audio", argv) {
+            Ok(parsed) => parsed,
+            Err(KjResult::Ok { message, .. }) => return self.audio_help_result(caller, message),
+            Err(refused) => return refused,
         };
 
         // Every parsed verb is gated before it reads a node, a file or the

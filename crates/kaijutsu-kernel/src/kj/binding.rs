@@ -38,7 +38,7 @@
 //! loadout — it cannot self-escalate even though `kj` bypasses `call_tool`.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{ContentType, ContextId};
+use kaijutsu_types::ContextId;
 
 use crate::mcp::{Capability, InstanceId};
 
@@ -165,18 +165,9 @@ impl KjDispatcher {
                 command: BindingCommand::Show { ctx: None },
             }
         } else {
-            match super::try_parse_cached::<BindingArgs, _, _>(argv) {
+            match super::parse_args::<BindingArgs>("binding", argv) {
                 Ok(p) => p,
-                Err(e) => {
-                    if matches!(
-                        e.kind(),
-                        clap::error::ErrorKind::DisplayHelp
-                            | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                    ) {
-                        return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                    }
-                    return KjResult::Err(format!("kj binding: {e}"));
-                }
+                Err(answer) => return answer,
             }
         };
 

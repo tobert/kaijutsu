@@ -1,21 +1,16 @@
 //! Drift subcommands: push, flush, queue, cancel.
 //!
-//! Migrated to clap_derive following the `block`/`cas` template. One
-//! `DriftArgs` struct + `DriftCommand` enum at the top; `dispatch_drift`
-//! parses argv via `try_parse_from`, routes DisplayHelp to ok-ephemeral,
-//! real errors to `KjResult::Err`, and empty argv to `clap_help_for`. The
-//! per-verb async handler bodies are unchanged — only argv extraction moved
-//! into the derive. Capability gating (push/pull/merge/flush/cancel on the
-//! `Drift` cap) is preserved against the matched variant.
+//! One `DriftArgs` struct and `DriftCommand` enum; `dispatch_drift` checks the
+//! `Drift` capability on push, pull, merge, flush and cancel.
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::DriftKind;
-use kaijutsu_types::{ContentType, ContextId, PrincipalId};
+use kaijutsu_types::{ContextId, PrincipalId};
 
 use super::effect::{Classify, Effect};
 use super::format::format_drift_queue;
 use super::refs;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 mod actor;
 pub(crate) use actor::ActorPlan;
@@ -254,21 +249,9 @@ enum EdgeCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_drift(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<DriftArgs>();
-        }
-        let parsed = match super::try_parse_cached::<DriftArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj drift: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DriftArgs>("drift", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // The cross-context write surface (push/pull/merge/flush/cancel) is

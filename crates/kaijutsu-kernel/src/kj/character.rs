@@ -8,9 +8,9 @@
 //! `set` refuses one).
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{ContentType, ContextId, ContextState, PrincipalId, SessionId};
+use kaijutsu_types::{ContextId, ContextState, PrincipalId, SessionId};
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::kernel_db::{CharacterRow, ContextRow};
 
 /// The label of a root's MCP hub is this prefix and the root's name.
@@ -176,21 +176,9 @@ fn root_lifecycle_caller(
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_character(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<CharacterArgs>();
-        }
-        let parsed = match super::try_parse_cached::<CharacterArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj character: {e}"));
-            }
+        let parsed = match super::parse_or_help::<CharacterArgs>("character", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Mutating verbs need the same admin-shaped gate the model

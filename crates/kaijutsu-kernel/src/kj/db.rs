@@ -11,10 +11,9 @@
 //! means stop kernel → replace kernel.db (+ drop -wal/-shm) → start kernel.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -52,21 +51,9 @@ enum DbCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_db(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<DbArgs>();
-        }
-        let parsed = match super::try_parse_cached::<DbArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj db: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DbArgs>("db", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Both leaves touch the on-disk database directly — operator

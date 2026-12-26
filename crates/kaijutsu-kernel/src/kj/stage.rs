@@ -58,20 +58,9 @@ impl KjDispatcher {
         let command = if argv.is_empty() {
             StageCommand::Status
         } else {
-            match super::try_parse_cached::<StageArgs, _, _>(argv) {
+            match super::parse_args::<StageArgs>("stage", argv) {
                 Ok(p) => p.command,
-                Err(e) => {
-                    // `--help` / `-h` requests come through as DisplayHelp
-                    // errors; route them to ok-ephemeral so kaish prints them.
-                    if matches!(
-                        e.kind(),
-                        clap::error::ErrorKind::DisplayHelp
-                            | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                    ) {
-                        return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                    }
-                    return KjResult::Err(format!("kj stage: {e}"));
-                }
+                Err(answer) => return answer,
             }
         };
 

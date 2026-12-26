@@ -298,18 +298,9 @@ impl KjDispatcher {
         if argv.is_empty() {
             return self.transport_list(true, false).await;
         }
-        let parsed = match super::try_parse_cached::<TransportArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj transport: {e}"));
-            }
+        let parsed = match super::parse_args::<TransportArgs>("transport", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         let command = parsed.command;
 

@@ -18,7 +18,7 @@ use crate::mcp::{
 use kaijutsu_types::{ContextId, PrincipalId};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -84,21 +84,9 @@ struct HookAddMatch {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_hook(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<HookArgs>();
-        }
-        let parsed = match super::try_parse_cached::<HookArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), kaijutsu_types::ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj hook: {e}"));
-            }
+        let parsed = match super::parse_or_help::<HookArgs>("hook", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // `add`/`remove` mutate broker-wide hook tables — the same authority

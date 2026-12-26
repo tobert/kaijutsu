@@ -2,11 +2,11 @@
 //! (`kj fork --preset`); it names no model.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{ContentType, PresetId};
+use kaijutsu_types::PresetId;
 
 use crate::kernel_db::PresetRow;
 
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,21 +51,9 @@ enum PresetCommand {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_preset(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<PresetArgs>();
-        }
-        let parsed = match super::try_parse_cached::<PresetArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj preset: {e}"));
-            }
+        let parsed = match super::parse_or_help::<PresetArgs>("preset", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Preset mutation is operator authority; list/show stay ungated.

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use crate::rc::{RcPathParts, parse_rc_path};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -224,21 +224,9 @@ pub fn parse_rc_entry(path: &str) -> Result<RcEntry, String> {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_rc(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<RcArgs>();
-        }
-        let parsed = match super::try_parse_cached::<RcArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj rc: {e}"));
-            }
+        let parsed = match super::parse_or_help::<RcArgs>("rc", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // `add` and `rm` are the sanctioned route for rc scripts: whoever
         // holds the verb writes `/config/rc` past the performer's `/config`

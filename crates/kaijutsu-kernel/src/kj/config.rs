@@ -25,7 +25,7 @@ use kaijutsu_types::ContentType;
 use kaijutsu_types::paths::{CLIENT_DEFAULT_DIR, CLIENT_ROOT, CONFIG_ROOT};
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -119,21 +119,9 @@ pub fn config_canonical(path: &str) -> Result<String, String> {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_config(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<ConfigArgs>();
-        }
-        let parsed = match super::try_parse_cached::<ConfigArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj config: {e}"));
-            }
+        let parsed = match super::parse_or_help::<ConfigArgs>("config", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // A `reset` meets the caller's `/config` reach (`vfs::config_writes`)
         // like any other write: a person's, a granted path or the rc

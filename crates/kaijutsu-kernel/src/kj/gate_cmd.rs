@@ -3,11 +3,11 @@
 
 use clap::{Parser, Subcommand};
 use kaijutsu_cas::ContentStore;
-use kaijutsu_types::{ContentType, ContextId};
+use kaijutsu_types::ContextId;
 
 use super::effect::{Classify, Effect};
 use super::gate_policy::{self, GateConfig, JudgeMode};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::model_resolution::{self, GuardianLookup, GuardianSource, ResolvedGuardian};
 use crate::vfs::VfsOps;
 
@@ -106,21 +106,9 @@ impl Classify for GateArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_gate(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<GateArgs>();
-        }
-        let parsed = match super::try_parse_cached::<GateArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj gate: {e}"));
-            }
+        let parsed = match super::parse_or_help::<GateArgs>("gate", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             GateCommand::Status { context, character } => {

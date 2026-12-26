@@ -11,10 +11,9 @@ use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::vfs::{FileType, VfsOps, VfsSink, pump_stream};
 
 #[derive(Parser, Debug)]
@@ -37,21 +36,9 @@ pub(crate) struct CpArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_cp(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<CpArgs>();
-        }
-        let parsed = match super::try_parse_cached::<CpArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj cp: {e}"));
-            }
+        let parsed = match super::parse_or_help::<CpArgs>("cp", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Writing a destination is kernel-authoritative and bypasses the

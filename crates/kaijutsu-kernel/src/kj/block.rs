@@ -7,7 +7,7 @@ use kaijutsu_types::{BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAME
 use crate::block_tools::{CommitEditError, EditError, EditOp as LineEdit, commit_block_edit};
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -269,23 +269,9 @@ impl KjDispatcher {
     pub(crate) async fn dispatch_block(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // No argv → render help (clap reports DisplayHelp from `--help`; this
         // covers bare `kj block` for parity with the old hand-rolled path).
-        if argv.is_empty() {
-            return clap_help_for::<BlockArgs>();
-        }
-        let parsed = match super::try_parse_cached::<BlockArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                // `--help` / `-h` requests come through as DisplayHelp errors;
-                // route them to ok-ephemeral so kaish prints them and exits 0.
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj block: {e}"));
-            }
+        let parsed = match super::parse_or_help::<BlockArgs>("block", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // Block mutations are gated on the matching `builtin.block` tool cap —
         // the kj surface checks the same capability the MCP tool would, so a
