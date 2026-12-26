@@ -21,68 +21,15 @@ use crate::ui::screen::Screen;
 
 pub mod render;
 
+pub use kaijutsu_present::diff::{OpenAs, diff_body, is_patch};
+use kaijutsu_present::diff::openable_diff;
+
 /// `DefaultHasher` fingerprint for freeze-on-open staleness detection.
 pub(super) fn content_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
-}
-
-/// The source to parse when a block can contain a diff. Only an explicit
-/// diff fence opts a Markdown block into the diff viewer.
-pub(super) fn diff_body(kind: BlockKind, content_type: ContentType, text: &str) -> Option<&str> {
-    if content_type == ContentType::Diff {
-        return Some(text);
-    }
-    if !matches!(content_type, ContentType::Plain | ContentType::Markdown) {
-        return None;
-    }
-    if text.trim_start().starts_with("```diff") {
-        return crate::text::rich::extract_fenced_block(text, "diff");
-    }
-    if content_type != ContentType::Plain || !(text.starts_with("diff --git ")
-        || text.starts_with("--- ") || text.starts_with(kaijutsu_diff::TRUNCATION_MARKER_PREFIX))
-    {
-        return None;
-    }
-
-    // A shell result can print an exit marker after its last hunk. A line
-    // inside a hunk has a prefix, including a space for unchanged text.
-    if kind == BlockKind::ToolResult
-        && let Some((patch, last)) = text.trim_end_matches(['\r', '\n']).rsplit_once('\n')
-        && let Some(code) = last.strip_prefix("[exit ").and_then(|s| s.strip_suffix(']'))
-        && code.parse::<i32>().is_ok()
-    {
-        return Some(patch);
-    }
-    Some(text)
-}
-
-pub(super) fn is_patch(body: &str) -> bool {
-    kaijutsu_diff::parse(body).is_ok_and(|model| !model.files.is_empty())
-}
-
-/// Declared diffs open even when malformed. Inferred diffs must parse.
-fn openable_diff(kind: BlockKind, content_type: ContentType, text: &str) -> Option<OpenAs<'_>> {
-    if content_type == ContentType::Diff {
-        return Some(OpenAs::Declared);
-    }
-    let inner = diff_body(kind, content_type, text)?;
-    is_patch(inner).then_some(OpenAs::Sniffed { inner })
-}
-
-/// How a block earned the viewer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenAs<'a> {
-    /// `content_type == Diff` — authoritative; opens even if it won't parse.
-    Declared,
-    /// Plain text that sniffed as a diff. Carries the diff body actually
-    /// found, so a fenced block is viewed without its fence.
-    Sniffed {
-        /// The diff body itself.
-        inner: &'a str,
-    },
 }
 
 /// The viewer's whole state. `None` when no viewer is open.
@@ -150,15 +97,11 @@ pub fn open_session(
     content: &str,
     how: &OpenAs<'_>,
 ) -> DiffViewSession {
-    let (body, declared) = match how {
-        OpenAs::Declared => (content, ContentType::Diff),
-        OpenAs::Sniffed { inner, .. } => (*inner, ContentType::Plain),
+    let body = match how {
+        OpenAs::Declared => content,
+        OpenAs::Sniffed { inner, .. } => *inner,
     };
-    let options = kaijutsu_diff::DiffOptions {
-        profile: crate::text::diff::diff_profile_for(declared),
-        ..Default::default()
-    };
-    let parsed = match kaijutsu_diff::parse_with(body, &options) {
+    let parsed = match kaijutsu_diff::parse(body) {
         Ok(model) => {
             let bounded = kaijutsu_diff::truncate_to_bytes(&model, MAX_RENDER_BYTES);
             DiffViewContent::Ready(Box::new(DiffCore::new(bounded)))

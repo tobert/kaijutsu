@@ -534,7 +534,7 @@ mod tests {
         ], 8).unwrap();
         let mut ws = Workspace::default();
         ws.reconcile(Some(context), Some(Records::from_mirror(&mirror, &default(), &mut DetectedDiffs::default())));
-        let diff = crate::text::diff::build_diff_preview(body, ContentType::Diff);
+        let diff = crate::text::diff::build_diff_preview(body);
         let render = |workspace: &Workspace, section, height| panel_rows(workspace, section, 42, height, Some(&diff), Some(&mirror), &mut default());
         assert!(render(&ws, Section::Workbench, 8).iter().any(|r| r.text.contains("No linked result")));
         assert!(!render(&ws, Section::History, 8)[0].text.contains("Linked"));
@@ -572,7 +572,7 @@ mod tests {
         let mut ws = Workspace::default();
         ws.reconcile(Some(context), Some(Records::from_mirror(&mirror, &default(), &mut DetectedDiffs::default())));
         ws.step(true);
-        let preview = crate::text::diff::build_diff_preview(&mirror.blocks()[1].content, ContentType::Diff);
+        let preview = crate::text::diff::build_diff_preview(&mirror.blocks()[1].content);
         let render = |height| panel_rows(&ws, Section::Workbench, 42, height, Some(&preview), Some(&mirror), &mut default());
         let wide = render(20);
         assert!(wide.iter().any(|r| r.text == "[ orchard"));

@@ -49,7 +49,7 @@ fn sync_workbench_diff(
         {
             let key = (id, crate::view::diff_view::content_hash(body));
             if diff.source != Some(key) {
-                diff.preview = Some(crate::text::diff::build_diff_preview(body, ContentType::Diff));
+                diff.preview = Some(crate::text::diff::build_diff_preview(body));
                 diff.source = Some(key);
             }
             return;

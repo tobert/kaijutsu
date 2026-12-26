@@ -4,6 +4,7 @@
 //! previews, structured `OutputData`, and CAS Media hashes. Detection runs in
 //! `detect_rich_content_typed()`.
 
+use kaijutsu_present::diff::extract_fenced_block;
 use bevy::prelude::*;
 use peniko::Brush;
 
@@ -318,23 +319,6 @@ fn try_parse_svg(
     }
 }
 
-pub(crate) fn extract_fenced_block<'a>(text: &'a str, lang: &str) -> Option<&'a str> {
-    let fence_start = format!("```{}", lang);
-    let trimmed = text.trim();
-    if !trimmed.starts_with(&fence_start) {
-        return None;
-    }
-    let after_fence = &trimmed[fence_start.len()..];
-    let content_start = after_fence.find('\n')? + 1;
-    let content = &after_fence[content_start..];
-    let end_idx = content.rfind("```")?;
-    let inner = content[..end_idx].trim();
-    if inner.is_empty() {
-        return None;
-    }
-    Some(inner)
-}
-
 /// Per-block fingerprint of every input read by `detect_rich_content_typed` /
 /// `detect_output_content` (note: omits `OutputData::rich_json`).
 pub fn rich_input_fingerprint(text: &str, block: &BlockSnapshot) -> u64 {
@@ -436,7 +420,6 @@ pub fn detect_rich_content_typed(
             return Some(RichContent {
                 kind: RichContentKind::Diff(Box::new(crate::text::diff::build_diff_preview(
                     text,
-                    ContentType::Diff,
                 ))),
             });
         }
@@ -459,7 +442,7 @@ pub fn detect_rich_content_typed(
 
     // Must precede markdown fallback so ```diff fences aren't consumed as code blocks.
     if let Some(inner) = extract_fenced_block(text, "diff")
-        && let Some(preview) = crate::text::diff::try_build_diff_preview(inner, ContentType::Plain)
+        && let Some(preview) = crate::text::diff::try_build_diff_preview(inner)
     {
         return Some(RichContent {
             kind: RichContentKind::Diff(Box::new(preview)),
@@ -679,7 +662,6 @@ mod tests {
     fn word_diff_preview() -> crate::text::diff::DiffPreview {
         crate::text::diff::build_diff_preview(
             "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-the quick brown fox\n+the quick red fox\n",
-            ContentType::Diff,
         )
     }
 

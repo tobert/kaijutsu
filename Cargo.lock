@@ -6997,6 +6997,7 @@ version = "0.1.0"
 dependencies = [
  "bevy_reflect",
  "kaijutsu-audio",
+ "kaijutsu-diff",
  "kaijutsu-hyoushigi",
  "kaijutsu-types",
  "kaish-kernel",

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use kaijutsu_client::ContextMirror;
-use kaijutsu_types::{BlockId, ContentType};
+use kaijutsu_types::BlockId;
 use crate::view::diff_view::{content_hash, diff_body};
 use crate::text::diff::{DiffLineClass, DiffPreview, PreviewLine, build_diff_preview};
 use crate::ui::msdf_panel::truncate;
@@ -16,9 +16,9 @@ pub(super) fn preview<'a>(mirror: &ContextMirror, id: BlockId, cache: &'a mut Pr
     let entry = cache.entry(id).and_modify(|(old, preview)| {
         if *old != hash {
             *old = hash;
-            *preview = build_diff_preview(body, ContentType::Diff);
+            *preview = build_diff_preview(body);
         }
-    }).or_insert_with(|| (hash, build_diff_preview(body, ContentType::Diff)));
+    }).or_insert_with(|| (hash, build_diff_preview(body)));
     Some(&entry.1)
 }
 
@@ -71,12 +71,11 @@ pub(super) fn rows(preview: &DiffPreview, columns: usize, budget: usize) -> Vec<
 mod tests {
     use super::*;
     use crate::text::diff::build_diff_preview;
-    use kaijutsu_types::ContentType;
 
     #[test]
     fn rows_keep_file_changes_and_omission_with_small_budget() {
         let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n";
-        let preview = build_diff_preview(diff, ContentType::Diff);
+        let preview = build_diff_preview(diff);
         let lines = rows(&preview, 80, 4);
         assert_eq!(lines.len(), 4);
         assert!(lines.iter().any(|line| line.text.contains("src/a.rs")));
@@ -88,7 +87,7 @@ mod tests {
     #[test]
     fn compact_rows_do_not_mix_files_or_hunks() {
         let diff = "--- a/a\n+++ b/a\n@@ -1 +0,0 @@\n-first\n@@ -8 +8 @@\n-second\n+two\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-third\n+three\n";
-        let preview = build_diff_preview(diff, ContentType::Diff);
+        let preview = build_diff_preview(diff);
         let compact = rows(&preview, 80, 6);
         assert!(compact.iter().any(|line| line.text == "-first"));
         assert!(!compact.iter().any(|line| line.text == "-second" || line.text == "+two" || line.text == "-third" || line.text == "+three"));
@@ -101,7 +100,7 @@ mod tests {
     #[test]
     fn compact_excerpt_does_not_join_changes_separated_by_context() {
         let diff = "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n-removed\n same\n context\n+later";
-        let preview = build_diff_preview(diff, ContentType::Diff);
+        let preview = build_diff_preview(diff);
         let compact = rows(&preview, 80, 4);
         assert!(compact.iter().any(|line| line.text == "-removed"));
         assert!(!compact.iter().any(|line| line.text == "+later"));
@@ -109,7 +108,7 @@ mod tests {
 
     #[test]
     fn rows_obey_budget_and_width() {
-        let preview = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-long old line\n+long new line\n", ContentType::Diff);
+        let preview = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-long old line\n+long new line\n");
         assert!(rows(&preview, 10, 0).is_empty());
         for budget in 1..8 {
             let lines = rows(&preview, 10, budget);

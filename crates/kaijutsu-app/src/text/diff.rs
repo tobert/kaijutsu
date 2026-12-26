@@ -9,9 +9,7 @@
 use kaijutsu_diff::{
     DiffModel, DiffStat, FileChange, LineKind,
     limits::{DEFAULT_PREVIEW_LINES, MAX_RENDER_BYTES},
-    parse_with,
 };
-use kaijutsu_types::ContentType;
 
 use crate::text::msdf::geometry::{GeometryVertex, stroke_line_quad};
 
@@ -71,36 +69,17 @@ impl DiffPreview {
     }
 }
 
-/// Exhaustive mapping from [`ContentType`] to [`kaijutsu_diff::DiffProfile`].
-pub fn diff_profile_for(content_type: ContentType) -> kaijutsu_diff::DiffProfile {
-    use kaijutsu_diff::DiffProfile;
-    match content_type {
-        ContentType::Diff | ContentType::Plain => DiffProfile::LineWord,
-        ContentType::Markdown => DiffProfile::LineWord,
-        ContentType::Abc => DiffProfile::LineWord,
-        ContentType::Svg | ContentType::Media => DiffProfile::LineWord,
-    }
-}
-
 /// Parses `text` as a unified diff, returning an error preview if unparseable.
-pub fn build_diff_preview(text: &str, content_type: ContentType) -> DiffPreview {
-    let options = kaijutsu_diff::DiffOptions {
-        profile: diff_profile_for(content_type),
-        ..Default::default()
-    };
-    match parse_with(text, &options) {
+pub fn build_diff_preview(text: &str) -> DiffPreview {
+    match kaijutsu_diff::parse(text) {
         Ok(model) => preview_from_model(&model),
         Err(e) => error_preview(text, &e.to_string()),
     }
 }
 
 /// Parses `text` as a diff for heuristic sniffing (`None` on failure or empty parse).
-pub fn try_build_diff_preview(text: &str, content_type: ContentType) -> Option<DiffPreview> {
-    let options = kaijutsu_diff::DiffOptions {
-        profile: diff_profile_for(content_type),
-        ..Default::default()
-    };
-    let model = parse_with(text, &options).ok()?;
+pub fn try_build_diff_preview(text: &str) -> Option<DiffPreview> {
+    let model = kaijutsu_diff::parse(text).ok()?;
     if model.files.is_empty() {
         return None;
     }
@@ -948,7 +927,7 @@ mod tests {
     use kaijutsu_diff::fixtures;
 
     fn preview(relative: &str) -> DiffPreview {
-        build_diff_preview(&fixtures::read(relative), ContentType::Diff)
+        build_diff_preview(&fixtures::read(relative))
     }
 
     /// The invariant every other lookup depends on: line ranges tile
@@ -1028,7 +1007,7 @@ mod tests {
     #[test]
     fn text_start_skips_exactly_the_prefix_even_with_multibyte_text() {
         let raw = "--- a/日本.txt\n+++ b/日本.txt\n@@ -1 +1 @@\n-こんにちは\n+こんばんは\n";
-        let p = build_diff_preview(raw, ContentType::Diff);
+        let p = build_diff_preview(raw);
         let insert = p
             .lines
             .iter()
@@ -1057,7 +1036,6 @@ mod tests {
     fn word_spans_cover_the_changed_words_inside_a_changed_line() {
         let p = build_diff_preview(
             "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-the quick brown fox\n+the quick red fox\n",
-            ContentType::Diff,
         );
         assert_eq!(
             highlighted(&p),
@@ -1083,7 +1061,6 @@ mod tests {
     fn a_pure_insertion_has_no_word_spans() {
         let p = build_diff_preview(
             "--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+brand new line\n",
-            ContentType::Diff,
         );
         assert!(highlighted(&p).is_empty(), "{:?}", highlighted(&p));
     }
@@ -1094,7 +1071,7 @@ mod tests {
     #[test]
     fn word_spans_are_byte_exact_on_multibyte_text() {
         let raw = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-日本語 は たのしい\n+日本語 は むずかしい\n";
-        let p = build_diff_preview(raw, ContentType::Diff);
+        let p = build_diff_preview(raw);
         assert_eq!(
             highlighted(&p),
             vec![
@@ -1113,7 +1090,7 @@ mod tests {
         let raw = format!(
             "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-{head} alpha\n+{head} omega\n",
         );
-        let p = build_diff_preview(&raw, ContentType::Diff);
+        let p = build_diff_preview(&raw);
         for w in &p.words {
             assert!(w.end <= p.plain_text.len(), "span ran off the end");
             // Every span must still slice on a char boundary of the *shown*
@@ -1144,7 +1121,7 @@ mod tests {
         let before = format!("head {}", "a".repeat(MAX_PREVIEW_LINE_CHARS));
         let after = format!("head {}", "b".repeat(MAX_PREVIEW_LINE_CHARS));
         let raw = format!("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-{before}\n+{after}\n");
-        let p = build_diff_preview(&raw, ContentType::Diff);
+        let p = build_diff_preview(&raw);
         for w in &p.words {
             let line = p
                 .lines
@@ -1203,7 +1180,7 @@ mod tests {
         }
         let model = DiffModel::new(files);
         let text = kaijutsu_diff::format(&model);
-        let p = build_diff_preview(&text, ContentType::Diff);
+        let p = build_diff_preview(&text);
 
         let body = p
             .lines
@@ -1238,7 +1215,7 @@ mod tests {
     fn an_enormous_single_line_is_elided() {
         let long = "x".repeat(50_000);
         let raw = format!("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-short\n+{long}\n");
-        let p = build_diff_preview(&raw, ContentType::Diff);
+        let p = build_diff_preview(&raw);
         assert!(
             p.plain_text.len() < 5_000,
             "a 50k-char line reached the layout text ({} bytes)",
@@ -1250,7 +1227,7 @@ mod tests {
 
     #[test]
     fn unparseable_content_declared_as_a_diff_renders_as_a_visible_error() {
-        let p = build_diff_preview("just some prose, honestly\nnot a diff\n", ContentType::Diff);
+        let p = build_diff_preview("just some prose, honestly\nnot a diff\n");
         assert!(p.is_error);
         assert_eq!(p.lines[0].class, DiffLineClass::Error);
         assert!(
@@ -1269,7 +1246,7 @@ mod tests {
     #[test]
     fn every_invalid_fixture_previews_as_an_error_never_empty() {
         for (relative, _variant) in fixtures::INVALID {
-            let p = build_diff_preview(&fixtures::read(relative), ContentType::Diff);
+            let p = build_diff_preview(&fixtures::read(relative));
             assert!(p.is_error, "{relative} should be an error preview");
             assert!(!p.plain_text.is_empty(), "{relative} previewed as nothing");
             assert_contiguous(&p);
@@ -1279,13 +1256,11 @@ mod tests {
     /// The sniffing path must not hijack a fenced block that isn't a diff.
     #[test]
     fn try_build_returns_none_for_content_that_is_not_a_diff() {
-        assert!(try_build_diff_preview("hello\nworld\n", ContentType::Plain).is_none());
-        assert!(try_build_diff_preview("", ContentType::Plain).is_none());
+        assert!(try_build_diff_preview("hello\nworld\n").is_none());
+        assert!(try_build_diff_preview("").is_none());
         assert!(
             try_build_diff_preview(
-                &fixtures::read("canonical/single_file_modify.diff"),
-                ContentType::Plain
-            )
+                &fixtures::read("canonical/single_file_modify.diff"))
             .is_some()
         );
     }
@@ -1602,7 +1577,7 @@ mod tests {
         .expect("diffs");
         let text = kaijutsu_diff::format(&DiffModel::new(vec![file]));
 
-        let p = build_diff_preview(&text, ContentType::Diff);
+        let p = build_diff_preview(&text);
         assert!(!p.words.is_empty(), "premise: the refinement found words");
         for w in &p.words {
             assert!(w.end > w.start, "an empty span survived the clip");
@@ -1923,7 +1898,6 @@ mod tests {
     fn bands_cover_every_visual_row_of_a_wrapped_changed_line() {
         let p = build_diff_preview(
             "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new and rather long\n",
-            ContentType::Diff,
         );
         let insert = p
             .lines
@@ -1971,7 +1945,6 @@ mod tests {
     fn a_band_quad_matches_the_row_box() {
         let p = build_diff_preview(
             "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n",
-            ContentType::Diff,
         );
         let insert = p
             .lines
@@ -1994,7 +1967,7 @@ mod tests {
     /// nothing rather than a zero-area or inverted quad.
     #[test]
     fn a_degenerate_box_draws_no_bands() {
-        let p = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n", ContentType::Diff);
+        let p = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n");
         let insert = p.lines.iter().find(|l| l.class == DiffLineClass::Insert).unwrap();
         let rows = vec![PreviewRow { text_offset: insert.start, top: 0.0, bottom: 10.0 }];
         assert!(build_diff_band_geometry(&p, &rows, 0.0, (0.0, 0.0), &test_colors()).is_empty());
@@ -2081,7 +2054,7 @@ mod tests {
     /// rather than panic or index out of bounds.
     #[test]
     fn a_row_past_the_end_of_the_text_is_classless() {
-        let p = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n", ContentType::Diff);
+        let p = build_diff_preview("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n");
         assert_eq!(p.class_at(p.plain_text.len()), None);
         let rows = vec![PreviewRow {
             text_offset: p.plain_text.len(),

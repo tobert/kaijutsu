@@ -20,7 +20,7 @@
 
 use kaijutsu_diff::model::{DiffModel, LineKind};
 use kaijutsu_diff::{DiffOptions, parse_with};
-use kaijutsu_types::ContentType;
+use kaijutsu_present::diff::OpenAs;
 use ratatui::text::{Line, Span};
 
 use crate::present::Palette;
@@ -341,60 +341,12 @@ fn diff_line(
     Line::from(spans)
 }
 
-/// How a block earns the diff viewer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenAs {
-    /// `ContentType::Diff` — authoritative. It opens even when it will not
-    /// parse; the block asked to be a diff and is wrong about it.
-    Declared,
-    /// `ContentType::Plain` whose text really is a diff, with the fence (if
-    /// any) already stripped. Sniffing may enrich, never accuse.
-    Sniffed { inner: String },
-}
-
-/// Does this block's content mean the viewer should open on it?
-///
-/// The same two mechanisms and the same two failure policies the app's
-/// `openable_diff` carries, so the two clients never disagree about what is a
-/// diff.
-pub fn openable_diff(content_type: ContentType, text: &str) -> Option<OpenAs> {
-    match content_type {
-        ContentType::Diff => Some(OpenAs::Declared),
-        ContentType::Plain => {
-            let inner = leading_fenced_block(text, "diff").unwrap_or(text);
-            let model = parse_with(inner, &DiffOptions::default()).ok()?;
-            // `parse` accepts empty input; an empty parse is not a diff.
-            (!model.files.is_empty()).then(|| OpenAs::Sniffed {
-                inner: inner.to_string(),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// The body of a ```` ```<lang> ```` fence that **leads** the text, or `None`.
-///
-/// The fence must lead — the same rule the app's sniff uses, so a diff quoted
-/// halfway down a paragraph of prose is prose, not a diff block.
-fn leading_fenced_block<'a>(text: &'a str, lang: &str) -> Option<&'a str> {
-    let rest = text.trim_start();
-    let rest = rest.strip_prefix("```")?;
-    let (tag, body) = rest.split_once('\n')?;
-    if tag.trim() != lang {
-        return None;
-    }
-    match body.rfind("```") {
-        Some(end) => Some(&body[..end]),
-        None => Some(body),
-    }
-}
-
 /// Parse the text a block or a `kj diff` run produced, honoring the declared /
 /// sniffed split.
-pub fn parse_open(how: &OpenAs, text: &str) -> Result<DiffModel, kaijutsu_diff::DiffError> {
+pub fn parse_open(how: &OpenAs<'_>, text: &str) -> Result<DiffModel, kaijutsu_diff::DiffError> {
     let source = match how {
         OpenAs::Declared => text,
-        OpenAs::Sniffed { inner } => inner.as_str(),
+        OpenAs::Sniffed { inner } => inner,
     };
     parse_with(source, &DiffOptions::default())
 }
@@ -572,38 +524,6 @@ mod tests {
             ),
             DiffKey::Scrolled
         );
-    }
-
-    // ── what opens ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn a_declared_diff_opens_even_when_it_does_not_parse() {
-        assert_eq!(
-            openable_diff(ContentType::Diff, "not a diff at all\n"),
-            Some(OpenAs::Declared)
-        );
-    }
-
-    #[test]
-    fn plain_text_opens_only_when_it_really_is_a_diff() {
-        assert_eq!(openable_diff(ContentType::Plain, "hello\nworld\n"), None);
-        assert_eq!(openable_diff(ContentType::Plain, ""), None);
-    }
-
-    #[test]
-    fn a_leading_diff_fence_is_stripped_before_the_sniff() {
-        let text = "```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n```\n";
-        let Some(OpenAs::Sniffed { inner }) = openable_diff(ContentType::Plain, text) else {
-            panic!("a fenced diff should sniff");
-        };
-        assert!(inner.starts_with("--- a/x"), "{inner:?}");
-    }
-
-    /// The fence must lead the block, so prose that quotes a diff halfway down
-    /// is prose.
-    #[test]
-    fn a_fence_that_does_not_lead_is_not_stripped() {
-        assert_eq!(leading_fenced_block("words\n```diff\n-a\n+b\n```", "diff"), None);
     }
 
     #[test]
