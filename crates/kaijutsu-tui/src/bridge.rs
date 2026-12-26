@@ -266,7 +266,7 @@ impl KernelBridge {
         let Some(first) = seats.first() else {
             bail!(
                 "no live context to attach to. Pass --context <label> to create one, or make \
-                 one with `kj context new`."
+                 one with `kj context create '<character>'`."
             );
         };
         let info = contexts

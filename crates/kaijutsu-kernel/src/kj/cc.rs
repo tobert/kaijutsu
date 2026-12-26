@@ -88,7 +88,7 @@ impl KjDispatcher {
         };
 
         // `List` is read-only host introspection, same ungated rationale as
-        // `kj cas ls`/`kj mcp list`/`kj midi list`. `Send` writes into
+        // `kj cas list`/`kj mcp list`/`kj midi list`. `Send` writes into
         // another agent's session, so the real path goes through the
         // approval ledger first (module docs).
         match parsed.command {

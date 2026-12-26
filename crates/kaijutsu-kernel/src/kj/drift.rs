@@ -224,7 +224,6 @@ enum DriftCommand {
     /// Deliver all staged drifts.
     Flush,
     /// Show the staged drifts, each with its queue id.
-    #[command(alias = "q")]
     Queue,
     /// Remove a staged drift before it is flushed.
     Cancel {
