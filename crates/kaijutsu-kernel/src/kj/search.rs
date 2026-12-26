@@ -12,7 +12,7 @@
 //! ```
 
 use clap::Parser;
-use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, Role};
+use kaijutsu_types::{BlockId, BlockKind, ContextId, Role};
 use regex::Regex;
 
 use super::effect::{Classify, Effect};
@@ -63,22 +63,9 @@ impl KjDispatcher {
     pub(crate) fn dispatch_search(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // Empty argv → render help. clap's missing-required-arg message names
         // <pattern>; the explicit empty case keeps the bare invocation friendly.
-        if argv.is_empty() {
-            let mut cmd = <SearchArgs as clap::CommandFactory>::command();
-            return KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain);
-        }
-        let parsed = match super::try_parse_cached::<SearchArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj search: {e}"));
-            }
+        let parsed = match super::parse_or_help::<SearchArgs>("search", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         let regex = match Regex::new(&parsed.pattern) {
@@ -279,27 +266,12 @@ impl Classify for SearchArgs {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::register_context_with_doc;
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{
-        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId, DocKind,
+        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId,
         PrincipalId, Role as TypesRole, Status as TypesStatus,
     };
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
 
     fn insert_text_block(
         d: &crate::kj::KjDispatcher,

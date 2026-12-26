@@ -9,13 +9,13 @@ use approval_ledger::error::LedgerError;
 use approval_ledger::types::{ApprovalStatus, NewAsk, NewSignal, Origin, RuleScope, SignalSourceKind, SignalVerdict};
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{
-    AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskFilter, AskOrigin, AskStatus, AskVerdict, AskView, ContentType, ContextId, PrincipalId, Remember,
+    AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskFilter, AskOrigin, AskStatus, AskVerdict, AskView, ContextId, PrincipalId, Remember,
     RememberResult, RememberScope,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, refs, KjCaller, KjDispatcher, KjResult};
+use super::{refs, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -598,21 +598,9 @@ enum SignalCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_ledger(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<LedgerArgs>();
-        }
-        let parsed = match super::try_parse_cached::<LedgerArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj ledger: {e}"));
-            }
+        let parsed = match super::parse_or_help::<LedgerArgs>("ledger", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             LedgerCommand::List { history, limit, since, origin, status, signals, answerable } => {
@@ -2522,15 +2510,14 @@ pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller)
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::SpanCapture;
     use super::*;
     use crate::kj::gate::{run_gate, GateSpec};
     use crate::kj::test_helpers::{register_context, registered_caller, test_caller, test_dispatcher};
     use approval_ledger::types::VarBinding;
     use std::time::Duration;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
+    use crate::kj::test_helpers::s;
+    use crate::kj::test_helpers::character_row;
 
     fn spec() -> GateSpec {
         GateSpec {
@@ -2683,39 +2670,10 @@ mod tests {
 
     #[tokio::test]
     async fn decision_span_keeps_the_ask_and_deciding_actor_separate() {
-        use std::sync::{Arc, Mutex};
         use tracing::instrument::WithSubscriber;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
         use tracing_subscriber::layer::SubscriberExt;
 
-        #[derive(Clone, Default)]
-        struct Spans(Arc<Mutex<std::collections::HashMap<u64, std::collections::HashMap<String, String>>>>);
-        struct Fields(std::collections::HashMap<String, String>);
-        impl Visit for Fields {
-            fn record_str(&mut self, field: &Field, value: &str) { self.0.insert(field.name().to_string(), value.to_string()); }
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) { self.0.insert(field.name().to_string(), format!("{value:?}")); }
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Spans {
-            fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-                tracing::subscriber::Interest::sometimes()
-            }
-            fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                if attrs.metadata().name() != "approval.decision" { return; }
-                let mut fields = Fields(std::collections::HashMap::new());
-                attrs.record(&mut fields);
-                self.0.lock().unwrap().insert(id.into_u64(), fields.0);
-            }
-            fn on_record(&self, id: &Id, values: &Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut spans = self.0.lock().unwrap();
-                let Some(fields) = spans.get_mut(&id.into_u64()) else { return };
-                let mut recorded = Fields(std::collections::HashMap::new());
-                values.record(&mut recorded);
-                fields.extend(recorded.0);
-            }
-        }
-
-        let spans = Spans::default();
+        let spans = SpanCapture::named("approval.decision");
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
         // While tracing knows one dispatcher it reads a callsite's interest
         // from the registering thread's default alone, so a callsite another
@@ -2730,8 +2688,9 @@ mod tests {
         let context = register_context(&d, Some("decision-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: reviewer, name: "decision-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(reviewer, "decision-reviewer")
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
         }
@@ -2746,8 +2705,8 @@ mod tests {
         let decision = d.dispatch(&[s("ledger"), s("allow"), s(&request_id)], &director).with_subscriber(dispatch).await;
         assert!(decision.is_ok(), "{decision:?}");
 
-        let spans = spans.0.lock().unwrap();
-        let fields = spans.values().find(|fields| fields.get("ask.id") == Some(&request_id)).expect("decision span");
+        let spans = spans.fields();
+        let fields = spans.iter().find(|fields| fields.get("ask.id") == Some(&request_id)).expect("decision span");
         assert_eq!(fields.get("decision.actor.id"), Some(&reviewer.to_string()));
         assert_eq!(fields.get("principal.id"), Some(&requester.to_string()));
         assert_eq!(fields.get("actor.id"), Some(&actor.to_string()));
@@ -4085,9 +4044,9 @@ mod tests {
         let root = register_root_context(d);
         let character = |name: &str| {
             let id = PrincipalId::new();
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: id, name: name.into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(id, name)
             }).unwrap();
             id
         };
@@ -5164,9 +5123,9 @@ mod tests {
     fn console_caller(d: &KjDispatcher) -> KjCaller {
         let principal_id = kaijutsu_types::PrincipalId::new();
         // A person at a console is a live character, which `kj context create` needs.
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id, name: format!("console-{}", principal_id.short()), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("kohai".into()),
+            ..character_row(principal_id, format!("console-{}", principal_id.short()))
         }).unwrap();
         let console = register_context(d, None, None, principal_id);
         d.kernel_db().lock().update_performer(console, Some(principal_id)).unwrap();
@@ -5868,7 +5827,10 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(principal_id, name)
+                }).unwrap();
             }
             db.update_performer(seat, Some(banto)).unwrap();
             db.update_performer(lane, Some(coder)).unwrap();
@@ -5912,7 +5874,11 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name, root) in [(lead, "lead", false), (bob, "bob", true)] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(if root { "person" } else { "actor" }.into()),
+                    root,
+                    ..character_row(principal_id, name)
+                }).unwrap();
             }
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
@@ -5939,8 +5905,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(principal_id, name)
                 }).unwrap();
             }
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
@@ -5975,8 +5942,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(principal_id, name)
                 }).unwrap();
             }
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
@@ -6010,8 +5978,9 @@ mod tests {
         caller.inv.context_id = Some(lane);
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: banto, name: "banto".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("banto".into()),
+                ..character_row(banto, "banto")
             }).unwrap();
             db.update_performer(root, Some(ann)).unwrap();
             db.assign_test_review(lane, None, Some(banto)).unwrap();
@@ -6058,6 +6027,7 @@ mod tests {
 
     mod dispatch_wiring {
         use super::*;
+        use crate::kj::test_helpers::s;
 
         /// `kj ledger` reads the kernel DB, not a context — it must work
         /// from a shell with no context joined (the place a human goes to

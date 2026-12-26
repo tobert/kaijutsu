@@ -759,6 +759,8 @@ impl Classify for CharacterModelCommand {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::{character_row, context_row};
     #[test]
     fn split_backend_model_trims_both_halves() {
         assert_eq!(super::split_backend_model(" deepseek/x ").unwrap(), ("deepseek".to_string(), "x".to_string()));
@@ -769,10 +771,6 @@ mod tests {
 
     use super::super::test_helpers::{test_caller, test_dispatcher};
     use super::*;
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;
@@ -1160,14 +1158,10 @@ mod tests {
 
         d.kernel_db()
             .lock()
-            .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "boss".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
+            .insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("person".into()),
                 root: true,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "boss")
             })
             .unwrap();
         let refused = d
@@ -1564,16 +1558,8 @@ mod tests {
             let b_id = db.get_backend_by_name("nagaya").unwrap().unwrap().backend_id;
             let char_id = kaijutsu_types::PrincipalId::new();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: char_id,
-                name: "omni-bass".into(),
                 rc_dir: Some("musician".into()),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                root: false,
+                ..character_row(char_id, "omni-bass")
             })
             .unwrap();
             db.set_character_model(&CharacterModelRow {
@@ -1594,27 +1580,9 @@ mod tests {
             let ws = db.get_or_create_default_workspace(char_id).unwrap();
             db.insert_context_with_document(
                 &crate::ContextRow {
-                    context_id: ctx,
                     label: Some("omni-test".into()),
-                    system_prompt: None,
-                    context_state: kaijutsu_types::ContextState::Live,
                     created_at: 0,
-                    created_by: char_id,
-                    forked_from: None,
-                    fork_kind: None,
-                    archived_at: None,
-                    workspace_id: None,
-                    preset_id: None,
-                    concluded_at: None,
-                    last_activity_at: None,
-                    promoted_at: None,
-                    pinned_slot: None,
-                    demoted_at: None,
-                    paused_at: None,
-                    origin_host: None,
-                    performer: None,
-                    supervisor_ctx: None,
-                    persona: None, board_id: None,
+                    ..context_row(ctx, char_id)
                 },
                 ws,
             )

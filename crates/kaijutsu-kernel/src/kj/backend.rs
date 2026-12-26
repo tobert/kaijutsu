@@ -18,12 +18,12 @@
 //! backend change takes effect on the next turn with no kernel restart.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{BackendId, ContentType};
+use kaijutsu_types::BackendId;
 
 use crate::kernel_db::{BackendModelRow, BackendRow};
 use crate::llm::BackendKind;
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -346,21 +346,9 @@ pub(crate) const NO_BACKEND_HINT: &str = "No LLM backend is configured: add one 
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_backend(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<BackendArgs>();
-        }
-        let parsed = match super::try_parse_cached::<BackendArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj backend: {e}"));
-            }
+        let parsed = match super::parse_or_help::<BackendArgs>("backend", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Which model runs every turn is exactly what `config-write` exists to
@@ -1146,6 +1134,8 @@ fn unaddressable_backend_names<'a>(names: impl IntoIterator<Item = &'a str>) -> 
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
     #[test]
     fn unaddressable_backend_names_finds_slashes() {
         let found = super::unaddressable_backend_names(["deepseek", "old/name", "ok-2", "a/b/c"]);
@@ -1155,14 +1145,6 @@ mod tests {
 
     use super::super::test_helpers::{test_caller, test_dispatcher};
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| s(p)).collect()
-    }
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;
@@ -1748,9 +1730,9 @@ mod tests {
         let principal = kaijutsu_types::PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: principal, name: "bound".into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(principal, "bound")
             }).unwrap();
             db.seed_test_slots(principal, "deepseek", "deepseek-flash", &["model"]).unwrap();
         }

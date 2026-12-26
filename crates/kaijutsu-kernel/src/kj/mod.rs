@@ -41,6 +41,7 @@ pub mod watch;
 pub mod db;
 pub mod decide;
 pub mod diff;
+mod distill;
 pub mod doc;
 pub mod drift;
 pub mod drive;
@@ -102,116 +103,9 @@ use tokio_util::sync::CancellationToken;
 use kaijutsu_types::{ContentType, ContextId, KernelId, PrincipalId};
 
 use crate::block_store::SharedBlockStore;
-use crate::drift::{DEFAULT_DISTILL_INPUT_BYTES, SharedDriftRouter};
+use crate::drift::SharedDriftRouter;
 use crate::kernel::Kernel;
-use crate::kernel_db::{ContextEnvRow, KernelDb};
-
-const DRIFT_WORD_TARGET_ENV: &str = "KJ_DRIFT_WORD_TARGET";
-const CONTINUATION_WORD_TARGET_ENV: &str = "KJ_CONTINUATION_WORD_TARGET";
-const DISTILL_INPUT_BYTES_ENV: &str = "KJ_DISTILL_INPUT_BYTES";
-const DEFAULT_DRIFT_WORD_TARGET: usize = 750;
-const DEFAULT_CONTINUATION_WORD_TARGET: usize = 1_500;
-
-#[derive(Clone, Copy)]
-enum DistillationPurpose {
-    DriftBrief,
-    Continuation,
-    /// The earlier conversation of a context being rotated with `--compact`.
-    /// Its instruction is chosen by the rotation, which passes it in.
-    Rotation,
-    /// A board topic distilled for `kj board promote --summarize`.
-    BoardPromote,
-}
-
-/// A one-shot call's open `turns` row. Dropped before [`Self::finish`] (the
-/// caller dropped the call, or it panicked), it closes the row as cancelled,
-/// as a cancelled turn's row is closed, so no row stays running.
-struct OpenTurnRow {
-    db: Arc<parking_lot::Mutex<KernelDb>>,
-    turn_id: kaijutsu_types::TurnId,
-    open: bool,
-}
-
-impl OpenTurnRow {
-    fn finish(mut self, stop_reason: &str) -> crate::kernel_db::KernelDbResult<()> {
-        self.open = false;
-        self.db.lock().finish_turn(self.turn_id, kaijutsu_types::now_millis() as i64, stop_reason)
-    }
-}
-
-impl Drop for OpenTurnRow {
-    fn drop(&mut self) {
-        if !self.open {
-            return;
-        }
-        let cancelled = crate::flows::TurnStopReason::Cancelled { immediate: true }.as_str();
-        if let Err(error) = self.db.lock().finish_turn(self.turn_id, kaijutsu_types::now_millis() as i64, cancelled) {
-            tracing::error!(turn = %self.turn_id, "a dropped one-shot's turn record could not be closed: {error}");
-        }
-    }
-}
-
-impl DistillationPurpose {
-    /// The role the call's `turns` row records.
-    fn turn_role(self) -> &'static str {
-        match self {
-            Self::DriftBrief => crate::model_resolution::DISTILL,
-            Self::Continuation => "continuation",
-            Self::Rotation => "rotation",
-            Self::BoardPromote => "board_promote",
-        }
-    }
-
-    fn word_target_key(self) -> &'static str {
-        match self {
-            Self::DriftBrief | Self::BoardPromote => DRIFT_WORD_TARGET_ENV,
-            Self::Continuation | Self::Rotation => CONTINUATION_WORD_TARGET_ENV,
-        }
-    }
-
-    fn default_word_target(self) -> usize {
-        match self {
-            Self::DriftBrief | Self::BoardPromote => DEFAULT_DRIFT_WORD_TARGET,
-            Self::Continuation | Self::Rotation => DEFAULT_CONTINUATION_WORD_TARGET,
-        }
-    }
-
-    async fn load_system_prompt(self, kernel: &Kernel) -> Result<String, String> {
-        match self {
-            Self::DriftBrief => crate::config_seed::load_distillation_prompt(kernel.vfs().as_ref())
-                .await
-                .map_err(|e| format!("drift briefing prompt: {e}")),
-            Self::Continuation => crate::config_seed::load_continuation_prompt(kernel.vfs().as_ref())
-                .await
-                .map_err(|e| format!("continuation prompt: {e}")),
-            Self::Rotation => Err("a rotation summary runs under an instruction its caller chose".into()),
-            Self::BoardPromote => Ok(
-                "You are distilling a board topic into a concise, durable markdown knowledge entry. \
-                 Preserve concrete decisions, findings, file paths, symbol names, and open questions. \
-                 Omit chatter and repetition. Output markdown directly with no preamble."
-                    .to_string(),
-            ),
-        }
-    }
-}
-
-fn parse_positive_context_env(
-    env: &[ContextEnvRow],
-    key: &str,
-    default: usize,
-    context_id: ContextId,
-) -> Result<usize, String> {
-    let Some(value) = env.iter().find(|row| row.key == key).map(|row| &row.value) else {
-        return Ok(default);
-    };
-    let parsed = value.parse::<usize>().ok().filter(|value| *value > 0);
-    parsed.ok_or_else(|| {
-        format!(
-            "{key}={value:?} in source context {} must be a positive integer",
-            context_id.short()
-        )
-    })
-}
+use crate::kernel_db::KernelDb;
 
 /// Per-invocation caller identity (constructed per call; `.` resolves to
 /// `inv.context_id`).
@@ -429,60 +323,6 @@ impl KjDispatcher {
             .kernel_id()
             .expect("KernelDb singleton row must exist");
         drop(effect::cached_kj_args_command());
-        warm_command::<context::ContextArgs>();
-        warm_command::<alias::AliasArgs>();
-        warm_command::<attach::AttachArgs>();
-        warm_command::<config::ConfigArgs>();
-        warm_command::<kaish::KaishArgs>();
-        warm_command::<price::PriceArgs>();
-        warm_command::<block::BlockArgs>();
-        warm_command::<swap::SwapArgs>();
-        warm_command::<cc::CcArgs>();
-        warm_command::<cas::CasArgs>();
-        warm_command::<backend::BackendArgs>();
-        warm_command::<decide::DecideArgs>();
-        warm_command::<drive::DriveArgs>();
-        warm_command::<council::CouncilArgs>();
-        warm_command::<db::DbArgs>();
-        warm_command::<cp::CpArgs>();
-        warm_command::<binding::BindingArgs>();
-        warm_command::<tool::ToolArgs>();
-        warm_command::<policy::PolicyArgs>();
-        warm_command::<diff::DiffArgs>();
-        warm_command::<embedding::EmbeddingArgs>();
-        warm_command::<handoff::HandoffArgs>();
-        warm_command::<cache::CacheArgs>();
-        warm_command::<doc::DocArgs>();
-        warm_command::<character::CharacterArgs>();
-        warm_command::<actor::ActorArgs>();
-        warm_command::<board::BoardArgs>();
-        warm_command::<roster::RosterArgs>();
-        warm_command::<interrupt::InterruptArgs>();
-        warm_command::<xr::XrArgs>();
-        warm_command::<watch::WatchArgs>();
-        warm_command::<midi::MidiArgs>();
-        warm_command::<mcp::McpArgs>();
-        warm_command::<ledger::LedgerArgs>();
-        warm_command::<ping::PingArgs>();
-        warm_command::<session::SessionArgs>();
-        warm_command::<skill::SkillArgs>();
-        warm_command::<whoami::WhoamiArgs>();
-        warm_command::<drift::DriftArgs>();
-        warm_command::<preset::PresetArgs>();
-        warm_command::<audio::AudioArgs>();
-        warm_command::<rc::RcArgs>();
-        warm_command::<stage::StageArgs>();
-        warm_command::<vi::EditorArgs>();
-        warm_command::<system::SystemArgs>();
-        warm_command::<hook::HookArgs>();
-        warm_command::<search::SearchArgs>();
-        warm_command::<play::PlayArgs>();
-        warm_command::<workspace::WorkspaceArgs>();
-        warm_command::<fork::ForkArgs>();
-        warm_command::<shadow::ShadowArgs>();
-        warm_command::<transport::TransportArgs>();
-        warm_command::<vfs::VfsArgs>();
-        warm_command::<wait::WaitArgs>();
         Self {
             audio_keeps: Arc::new(audio_capture::KeepJobs::default()),
             drift,
@@ -1100,270 +940,6 @@ impl KjDispatcher {
         }
     }
 
-    /// Summarize a context's blocks via LLM, on the `distill` slot of the
-    /// binding the context itself runs on.
-    ///
-    /// Used by `drift push --summarize`. A binding with no `distill` slot
-    /// refuses, naming the character and the fix.
-    pub(crate) async fn summarize(
-        &self,
-        context_id: ContextId,
-        directed_prompt: Option<&str>,
-    ) -> Result<String, String> {
-        self.summarize_for_caller_purpose(
-            context_id,
-            directed_prompt,
-            Some(context_id),
-            DistillationPurpose::DriftBrief,
-        )
-        .await
-    }
-
-    /// Summarize a context for compact-fork continuation.
-    ///
-    /// This is deliberately separate from drift briefing: continuation has a
-    /// structured handoff instruction and its own source-context word target.
-    /// The forking context's instance pays: its `distill` slot runs it.
-    pub(crate) async fn summarize_for_continuation(
-        &self,
-        context_id: ContextId,
-    ) -> Result<String, String> {
-        self.summarize_for_caller_purpose(
-            context_id,
-            None,
-            Some(context_id),
-            DistillationPurpose::Continuation,
-        )
-        .await
-    }
-
-    /// Summarize `context_id` on the `distill` slot of the CALLER's binding,
-    /// which differs from the source for `drift pull`: the caller asked for
-    /// the summary and pays for it, so a cheap caller can pull from an
-    /// expensive context.
-    pub(crate) async fn summarize_for_caller(
-        &self,
-        context_id: ContextId,
-        directed_prompt: Option<&str>,
-        caller_context_id: Option<ContextId>,
-    ) -> Result<String, String> {
-        self.summarize_for_caller_purpose(
-            context_id,
-            directed_prompt,
-            caller_context_id,
-            DistillationPurpose::DriftBrief,
-        )
-        .await
-    }
-
-    /// Summarize the earlier conversation of a context being rotated with
-    /// `--compact`: the newest of `blocks` that fit `KJ_DISTILL_INPUT_BYTES`,
-    /// under `instruction`, on the `distill` slot of the rotated context.
-    /// Returns the summary and how many of the oldest turn groups the bound
-    /// left out.
-    pub(crate) async fn summarize_for_rotation(
-        &self,
-        context_id: ContextId,
-        blocks: Vec<kaijutsu_types::BlockSnapshot>,
-        instruction: String,
-    ) -> Result<(String, usize), String> {
-        self.summarize_blocks_for_purpose(
-            context_id,
-            blocks,
-            None,
-            Some(context_id),
-            DistillationPurpose::Rotation,
-            Some(instruction),
-        )
-        .await
-    }
-
-    /// Summarize a board topic's visible blocks on the caller context's `distill`
-    /// slot for `kj board promote --summarize`.
-    pub(crate) async fn summarize_board_topic(
-        &self,
-        caller_context_id: ContextId,
-        blocks: Vec<kaijutsu_types::BlockSnapshot>,
-        topic_title: &str,
-    ) -> Result<String, String> {
-        let directed = format!(
-            "Distill board topic \"{topic_title}\" into a concise, self-contained knowledge entry."
-        );
-        self.summarize_blocks_for_purpose(
-            caller_context_id,
-            blocks,
-            Some(&directed),
-            Some(caller_context_id),
-            DistillationPurpose::BoardPromote,
-            None,
-        )
-        .await
-        .map(|(summary, _)| summary)
-    }
-
-    async fn summarize_for_caller_purpose(
-        &self,
-        context_id: ContextId,
-        directed_prompt: Option<&str>,
-        caller_context_id: Option<ContextId>,
-        purpose: DistillationPurpose,
-    ) -> Result<String, String> {
-        let blocks = self
-            .blocks
-            .block_snapshots(context_id)
-            .map_err(|e| e.to_string())?;
-        self.summarize_blocks_for_purpose(context_id, blocks, directed_prompt, caller_context_id, purpose, None)
-            .await
-            .map(|(summary, _)| summary)
-    }
-
-    /// Distill `blocks`, which come from `context_id`: its env sets the word
-    /// target and input bound. `instruction` replaces the purpose's own
-    /// system instruction. Returns the summary and how many of the oldest
-    /// turn groups the input bound left out.
-    async fn summarize_blocks_for_purpose(
-        &self,
-        context_id: ContextId,
-        blocks: Vec<kaijutsu_types::BlockSnapshot>,
-        directed_prompt: Option<&str>,
-        caller_context_id: Option<ContextId>,
-        purpose: DistillationPurpose,
-        instruction: Option<String>,
-    ) -> Result<(String, usize), String> {
-        if blocks.is_empty() {
-            return Err("context has no blocks to summarize".into());
-        }
-
-        let (word_target, input_bytes) = self.distillation_limits(context_id, purpose)?;
-        let length_guidance = format!("about {word_target} words");
-        let (user_prompt, omitted) = crate::drift::bounded_distillation_prompt(
-            &blocks,
-            directed_prompt,
-            input_bytes,
-            Some(&length_guidance),
-        )?;
-        let system_prompt = match instruction {
-            Some(instruction) => instruction,
-            None => purpose.load_system_prompt(self.kernel()).await?,
-        };
-
-        // The model comes from the `distill` slot of the caller's context and
-        // nowhere else. No registry default or the source's model stands in.
-        let caller = caller_context_id.unwrap_or(context_id);
-        let bound = {
-            let db = self.kernel_db().lock();
-            crate::model_resolution::role_slot(&db, caller, crate::model_resolution::DISTILL)
-                .map_err(|e| format!("could not read the distill slot: {e}"))?
-        };
-        let bound = match bound {
-            crate::model_resolution::RoleSlot::Slot(bound) if bound.is_gate_only() => {
-                return Err(crate::model_resolution::NoModel::no_max_tokens(&bound, crate::model_resolution::DISTILL)
-                    .refusal_as("cannot distill"));
-            }
-            crate::model_resolution::RoleSlot::Slot(bound) => bound,
-            crate::model_resolution::RoleSlot::None(none) => return Err(none.refusal_as("cannot distill")),
-        };
-        let max_tokens = bound.request_max_tokens(crate::model_resolution::DISTILL).map_err(|e| e.to_string())?;
-        let provider_name = bound.backend.clone();
-        let model = bound.slot.model.clone();
-        let provider = self.kernel.llm().read().await.get(&provider_name).ok_or_else(|| {
-            format!(
-                "distillation: backend '{provider_name}' of the distill slot is not registered \
-                 (missing key? see `kj backend show '{provider_name}'`)"
-            )
-        })?;
-
-        // The call is a turn on the caller's context: the caller pays, and a
-        // call that cannot be recorded does not run.
-        let db = self.kernel_db().clone();
-        let performer = db.lock().get_context(caller)
-            .map_err(|e| format!("could not read the context that pays for the distillation: {e}"))?
-            .and_then(|row| row.performer)
-            .ok_or_else(|| format!("cannot distill: context {} has no performer to record the call against", caller.short()))?;
-        let turn_id = kaijutsu_types::TurnId::new();
-        let row = db.lock().begin_turn(&crate::TurnStart {
-            turn_id,
-            context_id: caller,
-            performer,
-            role: purpose.turn_role().to_string(),
-            provider: provider_name.clone(),
-            model: model.clone(),
-            started_at: kaijutsu_types::now_millis() as i64,
-        }).map(|()| OpenTurnRow { db: db.clone(), turn_id, open: true })
-            .map_err(|e| format!("could not write the distillation's turn record: {e}. The call was not made."))?;
-
-        // The slot's tunables ride on the request; with no effort and no
-        // thinking style, the one-shot turns thinking off.
-        let slot = &bound.slot;
-        let tunables = crate::llm::SlotTunables {
-            hosted: Vec::new(),
-            max_tokens: None,
-            temperature: slot.temperature,
-            top_p: slot.top_p,
-            effort: slot.effort.clone(),
-            thinking_budget: slot.thinking_budget.and_then(|v| u64::try_from(v).ok()),
-            thinking_style: slot.thinking_style.clone(),
-            verbosity: None,
-            reasoning_summary: None, replay_phase: None,
-            decide: None,
-        };
-        let opts = crate::llm::apply_tunables(
-            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
-                .with_system(&system_prompt)
-                .with_origin(crate::llm::session::Origin::turn(caller, turn_id)),
-            &tunables,
-        );
-        let reply = provider.prompt_with_system(opts, &user_prompt).await;
-        // A failed call that reported counts still spent them.
-        let (usage, stop_reason) = match &reply {
-            Ok(reply) => (
-                Some(&reply.usage),
-                crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref()).as_str(),
-            ),
-            Err(failed) => (failed.usage.as_ref(), "failed"),
-        };
-        let recorded = usage.map_or(Ok(()), |usage| {
-            crate::runtime::llm_stream::record_turn_spend(
-                &db, Some(turn_id), "distill", provider.name(), &model,
-                usage.input_tokens, usage.output_tokens, &usage.extra,
-            ).map(|_| ())
-        });
-        let finished = row.finish(stop_reason);
-        let record = recorded
-            .and(finished)
-            .map_err(|e| format!("could not write the distillation's turn record: {e}"));
-        if let Err(error) = &record {
-            tracing::error!(context = %caller, turn = %turn_id, "{error}");
-        }
-        let reply = reply.map_err(|e| format!("LLM summarization failed on {provider_name}/{model}: {e}"))?;
-        record?;
-        Ok((reply.text, omitted))
-    }
-
-    fn distillation_limits(
-        &self,
-        context_id: ContextId,
-        purpose: DistillationPurpose,
-    ) -> Result<(usize, usize), String> {
-        let env = self
-            .kernel_db()
-            .lock()
-            .get_context_env(context_id)
-            .map_err(|e| format!("read distillation context_env for {}: {e}", context_id.short()))?;
-        let word_target = parse_positive_context_env(
-            &env,
-            purpose.word_target_key(),
-            purpose.default_word_target(),
-            context_id,
-        )?;
-        let input_bytes = parse_positive_context_env(
-            &env,
-            DISTILL_INPUT_BYTES_ENV,
-            DEFAULT_DISTILL_INPUT_BYTES,
-            context_id,
-        )?;
-        Ok((word_target, input_bytes))
-    }
 }
 
 /// Denial message for an unbound context (cannot widen itself; points at ungated exits).
@@ -1380,10 +956,31 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
     ))
 }
 
-/// Render clap help text for a parser when `argv` is empty.
-pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
-    let mut cmd = T::command();
+/// Render `T`'s help, the answer to a bare verb or subcommand.
+pub(crate) fn clap_help_for<T: clap::CommandFactory + 'static>() -> KjResult {
+    let mut cmd = cached_command::<T>();
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
+}
+
+/// `argv` parsed by `T`, or what to answer instead: `T`'s help, or the parse
+/// error under `kj {verb}`. A verb whose bare form is its help calls
+/// [`parse_or_help`].
+pub(crate) fn parse_args<T: clap::Parser + 'static>(verb: &str, argv: &[String]) -> Result<T, KjResult> {
+    use clap::error::ErrorKind::{DisplayHelp, DisplayHelpOnMissingArgumentOrSubcommand};
+    try_parse_cached::<T, _, _>(argv).map_err(|e| match e.kind() {
+        DisplayHelp | DisplayHelpOnMissingArgumentOrSubcommand => {
+            KjResult::ok_ephemeral(e.to_string(), ContentType::Plain)
+        }
+        _ => KjResult::Err(format!("kj {verb}: {e}")),
+    })
+}
+
+/// [`parse_args`], answering an empty `argv` with `T`'s help.
+pub(crate) fn parse_or_help<T: clap::Parser + 'static>(verb: &str, argv: &[String]) -> Result<T, KjResult> {
+    if argv.is_empty() {
+        return Err(clap_help_for::<T>());
+    }
+    parse_args(verb, argv)
 }
 
 /// Build and box the future in this frame. In debug builds this keeps
@@ -1396,11 +993,6 @@ pub(crate) fn boxed<'a, F: std::future::Future + Send + 'a>(
 }
 
 /// `T::try_parse_from(argv)` over a clap `Command` built once per parser type.
-///
-/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
-/// one unoptimized frame) on every parse stacks that frame under every rc nest.
-/// Build it once, clone it per parse; [`warm_command`] builds it ahead of time
-/// from a shallow stack.
 pub(crate) fn try_parse_cached<T, I, A>(argv: I) -> Result<T, clap::Error>
 where
     T: clap::Parser + 'static,
@@ -1421,20 +1013,97 @@ fn command_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::a
     CACHE.get_or_init(Default::default)
 }
 
+/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
+/// one unoptimized frame) on the caller's stack puts that frame under every rc
+/// nest, so each one is built on a thread of its own, once.
+const COMMAND_BUILD_STACK: usize = 4 * 1024 * 1024;
+
 fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
     let id = std::any::TypeId::of::<T>();
     if let Some(cmd) = command_cache().lock().unwrap().get(&id) {
         return cmd.clone();
     }
-    let cmd = T::command();
+    let cmd = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("kj-clap-build".to_string())
+            .stack_size(COMMAND_BUILD_STACK)
+            .spawn_scoped(scope, T::command)
+            .expect("spawn the clap build thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
     command_cache().lock().unwrap().insert(id, cmd.clone());
     cmd
 }
 
-/// Build the cached `Command` for `T` now, so the first parse does not.
-pub(crate) fn warm_command<T: clap::CommandFactory + 'static>() {
-    if !command_cache().lock().unwrap().contains_key(&std::any::TypeId::of::<T>()) {
-        drop(cached_command::<T>());
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+    use crate::kj::test_helpers::argv;
+
+    /// Records the thread its `Command` was built on.
+    struct StackProbe;
+    static BUILT_ON: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+    impl clap::CommandFactory for StackProbe {
+        fn command() -> clap::Command {
+            *BUILT_ON.lock().unwrap() = Some(std::thread::current().id());
+            clap::Command::new("probe")
+        }
+        fn command_for_update() -> clap::Command {
+            Self::command()
+        }
+    }
+
+    /// Deriving a large `Command` takes more stack than a nested rc lifecycle
+    /// has left, so no caller's stack ever pays for it.
+    #[test]
+    fn a_command_is_built_off_the_callers_stack() {
+        drop(cached_command::<StackProbe>());
+        let built_on = BUILT_ON.lock().unwrap().expect("the command was built");
+        assert_ne!(built_on, std::thread::current().id());
+    }
+
+    #[derive(clap::Parser, Debug)]
+    #[command(name = "flat", no_binary_name = true)]
+    struct FlatArgs {
+        target: String,
+    }
+
+    #[derive(clap::Parser, Debug)]
+    #[command(name = "nested", no_binary_name = true)]
+    struct NestedArgs {
+        #[command(subcommand)]
+        _command: NestedCommand,
+    }
+
+    #[derive(clap::Subcommand, Debug)]
+    enum NestedCommand {
+        Go,
+    }
+
+    fn assert_help<T: std::fmt::Debug>(answer: Result<T, KjResult>) {
+        match answer {
+            Err(KjResult::Ok { message, ephemeral: true, content_type: ContentType::Plain, .. }) => {
+                assert!(message.contains("Usage:"), "{message}")
+            }
+            other => panic!("expected help, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_parse_answers_help_or_names_its_verb_in_the_error() {
+        assert_eq!(parse_args::<FlatArgs>("flat", &argv(&["x"])).unwrap().target, "x");
+        assert_help(parse_args::<FlatArgs>("flat", &argv(&["--help"])));
+        assert_help(parse_or_help::<FlatArgs>("flat", &[]));
+        // A missing subcommand is help; a missing argument is an error.
+        assert_help(parse_args::<NestedArgs>("nested", &[]));
+        for answer in [parse_args::<FlatArgs>("flat", &[]), parse_or_help::<FlatArgs>("flat", &argv(&["--nope"]))] {
+            match answer {
+                Err(KjResult::Err(message)) => assert!(message.starts_with("kj flat: error:"), "{message}"),
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
     }
 }
 
@@ -1444,60 +1113,181 @@ pub fn kj_command() -> clap::Command {
 }
 
 #[cfg(test)]
-mod distillation_tests {
-    use super::*;
-    use crate::kj::test_helpers::{register_context, test_dispatcher};
-
-    #[tokio::test]
-    async fn invalid_distillation_budget_fails_before_provider_selection() {
-        let d = test_dispatcher().await;
-        let context_id = register_context(&d, Some("budget-source"), None, PrincipalId::new());
-        d.kernel_db()
-            .lock()
-            .set_context_env(context_id, DRIFT_WORD_TARGET_ENV, "not-a-number")
-            .unwrap();
-
-        let err = d
-            .distillation_limits(context_id, DistillationPurpose::DriftBrief)
-            .unwrap_err();
-        assert!(err.contains(DRIFT_WORD_TARGET_ENV));
-        assert!(err.contains("not-a-number"));
-        assert!(err.contains(&context_id.short()));
-    }
-
-    #[test]
-    fn absent_distillation_settings_use_the_operation_defaults() {
-        let context_id = ContextId::new();
-        assert_eq!(
-            parse_positive_context_env(
-                &[],
-                DRIFT_WORD_TARGET_ENV,
-                DEFAULT_DRIFT_WORD_TARGET,
-                context_id,
-            )
-            .unwrap(),
-            750
-        );
-        assert_eq!(
-            parse_positive_context_env(
-                &[],
-                CONTINUATION_WORD_TARGET_ENV,
-                DEFAULT_CONTINUATION_WORD_TARGET,
-                context_id,
-            )
-            .unwrap(),
-            1_500
-        );
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
     use crate::block_store::shared_block_store_with_db;
     use crate::drift::shared_drift_router;
     use crate::kernel_db::KernelDb;
     use kaijutsu_types::paths::{CLIENT_ROOT, CONFIG_ROOT, MIDI_ROOT, MIDI_RUN_ROOT, RC_ROOT};
+
+    /// One `kj` argument.
+    pub fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    /// The argv of one `kj` command.
+    pub fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    /// A live character: no rc directory, no contexts, created at 0.
+    pub fn character_row(principal_id: PrincipalId, name: impl Into<String>) -> crate::kernel_db::CharacterRow {
+        crate::kernel_db::CharacterRow {
+            principal_id,
+            name: name.into(),
+            rc_dir: None,
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            created_at: 0,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            root: false,
+        }
+    }
+
+    /// A live, unlabelled context row with no lineage, created now.
+    pub fn context_row(context_id: ContextId, created_by: PrincipalId) -> crate::kernel_db::ContextRow {
+        crate::kernel_db::ContextRow {
+            context_id,
+            label: None,
+            system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live,
+            created_at: kaijutsu_types::now_millis() as i64,
+            created_by,
+            forked_from: None,
+            fork_kind: None,
+            archived_at: None,
+            workspace_id: None,
+            preset_id: None,
+            concluded_at: None,
+            last_activity_at: None,
+            promoted_at: None,
+            pinned_slot: None,
+            demoted_at: None,
+            paused_at: None,
+            origin_host: None,
+            performer: None,
+            supervisor_ctx: None,
+            persona: None,
+            board_id: None,
+        }
+    }
+
+    /// A hook ask for one `test` statement, described and labelled "pending".
+    pub fn pending_spec() -> crate::kj::gate::GateSpec {
+        crate::kj::gate::GateSpec {
+            publishes_pair: false,
+            tool_call: None,
+            origin: approval_ledger::types::Origin::Hook,
+            instance: "test".into(),
+            tool: "test".into(),
+            hook_id: None,
+            description: "pending".into(),
+            authorized_label: "pending".into(),
+            statements: vec![crate::kj::gate::GatedStatement {
+                rendered: "pending".into(),
+                statement_kind: "test".into(),
+                vars: vec![],
+                source_index: None,
+            }],
+            exec_source: None,
+            exec_stdin: None,
+            planned: vec![],
+        }
+    }
+
+    /// [`register_context`] with an empty conversation document.
+    pub fn register_context_with_doc(dispatcher: &KjDispatcher, label: Option<&str>, principal: PrincipalId) -> ContextId {
+        let ctx = register_context(dispatcher, label, None, principal);
+        dispatcher
+            .block_store()
+            .create_document(ctx, kaijutsu_types::DocKind::Conversation, None)
+            .expect("create_document");
+        ctx
+    }
+
+    /// Append a finished user text block to `ctx`.
+    pub fn insert_text_block(dispatcher: &KjDispatcher, ctx: ContextId, content: &str) -> kaijutsu_types::BlockId {
+        dispatcher
+            .block_store()
+            .insert_block_as(
+                ctx,
+                None,
+                None,
+                kaijutsu_types::Role::User,
+                kaijutsu_types::BlockKind::Text,
+                content,
+                kaijutsu_types::Status::Done,
+                kaijutsu_types::ContentType::Plain,
+                None,
+            )
+            .expect("insert_block_as")
+    }
+
+    /// A tracing layer that keeps the fields of every span of one name, as
+    /// they are created and recorded.
+    #[derive(Clone)]
+    pub struct SpanCapture {
+        name: &'static str,
+        spans: Arc<std::sync::Mutex<std::collections::HashMap<u64, SpanFields>>>,
+    }
+
+    #[derive(Default)]
+    pub struct SpanFields(std::collections::HashMap<String, String>);
+
+    impl SpanCapture {
+        pub fn named(name: &'static str) -> Self {
+            Self { name, spans: Arc::default() }
+        }
+
+        pub fn clear(&self) {
+            self.spans.lock().unwrap().clear();
+        }
+
+        /// The fields of each captured span.
+        pub fn fields(&self) -> Vec<std::collections::HashMap<String, String>> {
+            self.spans.lock().unwrap().values().map(|fields| fields.0.clone()).collect()
+        }
+    }
+
+    impl tracing::field::Visit for SpanFields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanCapture {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() != self.name {
+                return;
+            }
+            let mut fields = SpanFields::default();
+            attrs.record(&mut fields);
+            self.spans.lock().unwrap().insert(id.into_u64(), fields);
+        }
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(fields) = self.spans.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(fields);
+            }
+        }
+    }
 
     /// Create a KjDispatcher with a temporary database and journaled blocks.
     ///
@@ -1582,12 +1372,10 @@ pub(crate) mod test_helpers {
             db.get_or_create_default_workspace(PrincipalId::system())
                 .unwrap();
             let reviewer = test_reviewer_principal();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: reviewer,
-                name: "ann".to_string(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: true,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("person".into()),
+                root: true,
+                ..character_row(reviewer, "ann")
             })
             .unwrap();
             seed_test_performer(&db);
@@ -1792,9 +1580,9 @@ pub(crate) mod test_helpers {
             return sheet.principal_id;
         }
         let principal_id = PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".to_string()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id, name: TEST_PERFORMER.to_string(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".to_string()),
+            ..character_row(principal_id, TEST_PERFORMER.to_string())
         }).unwrap();
         principal_id
     }
@@ -1805,9 +1593,9 @@ pub(crate) mod test_helpers {
     pub fn rc_dir_performer(db: &KernelDb, dir: &str) -> String {
         let name = format!("rc-{dir}");
         if db.get_character_by_name(&name).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.to_string()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: name.clone(), created_at: 0,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(dir.to_string()),
+                ..character_row(PrincipalId::new(), name.clone())
             }).unwrap();
         }
         name
@@ -1826,9 +1614,9 @@ pub(crate) mod test_helpers {
         match db.get_context(ctx).unwrap().expect("perform_with_rc_dir: the context exists").performer {
             Some(performer) => match db.get_character(performer).unwrap() {
                 Some(_) => db.set_character_rc_dir(performer, Some(dir)).unwrap(),
-                None => db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.to_string()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: performer, name: format!("performer-{}", performer.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                None => db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(dir.to_string()),
+                    ..character_row(performer, format!("performer-{}", performer.short()))
                 }).unwrap(),
             },
             None => {
@@ -1865,9 +1653,9 @@ pub(crate) mod test_helpers {
         {
             let db = dispatcher.kernel_db().lock();
             if db.get_character(created_by).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: created_by, name: format!("model-{}", created_by.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(created_by, format!("model-{}", created_by.short()))
                 }).unwrap();
             }
             db.seed_test_slot_entries(created_by, entries).unwrap();
@@ -1976,9 +1764,9 @@ pub(crate) mod test_helpers {
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
         if db.get_character(caller.inv.actor_id).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: caller.inv.actor_id, name: format!("caller-{}", caller.inv.actor_id.short()), created_at: 0,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(caller.inv.actor_id, format!("caller-{}", caller.inv.actor_id.short()))
             }).unwrap();
         }
         if let Some(context) = caller.inv.context_id
@@ -1993,9 +1781,9 @@ pub(crate) mod test_helpers {
     pub fn confirmed_holder_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.actor_id, name: format!("holder-{}", caller.inv.actor_id.short()), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(caller.inv.actor_id, format!("holder-{}", caller.inv.actor_id.short()))
         }).unwrap();
         db.update_performer(context, Some(caller.inv.actor_id)).unwrap();
         // Contexts registered under `context` are its actor, each run by a
@@ -2016,9 +1804,10 @@ pub(crate) mod test_helpers {
     /// statements run without an ask. For tests that are not about the ask.
     pub fn root_character(dispatcher: &KjDispatcher) -> PrincipalId {
         let principal = PrincipalId::new();
-        dispatcher.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: principal, name: format!("root-{principal}"), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: true,
+        dispatcher.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(principal, format!("root-{principal}"))
         }).unwrap();
         principal
     }
@@ -2053,26 +1842,10 @@ pub(crate) mod test_helpers {
             .unwrap();
 
             let row = crate::kernel_db::ContextRow {
-                context_id: id,
                 label: label.map(|s| s.to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by,
                 forked_from,
                 fork_kind: forked_from.map(|_| kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
-                // A context registered under a parent answers to it, as a create or a fork would.
+                ..context_row(id, created_by)
             };
             db.insert_context(&row).unwrap();
             // A context registered under a parent answers to it once both
@@ -2121,10 +1894,6 @@ mod unjoined_context_tests {
 
     use super::test_helpers::*;
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     /// A caller with no joined context — the state the kernel sees when the
     /// shell dispatches `kj <cmd>` before the user has run `kj context switch`.
@@ -2196,10 +1965,6 @@ mod help_footgun_tests {
 
     use super::test_helpers::*;
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[tokio::test]
     async fn context_create_help_shows_help_and_creates_nothing() {
@@ -2737,10 +2502,6 @@ mod house_verb_tests {
         b
     }
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[test]
     fn every_top_level_verb_is_classified_exactly_once() {
         let mut missing = Vec::new();
@@ -2795,14 +2556,10 @@ mod house_verb_tests {
             let principal_id = PrincipalId::new();
             d.kernel_db()
                 .lock()
-                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id,
-                    name: name.to_string(),
-                    created_at: 0,
-                    retired_at: None,
-                    handoff_ctx: None,
-                    root_ctx: None,
+                .insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(if root { "person" } else { "actor" }.into()),
                     root,
+                    ..character_row(principal_id, name.to_string())
                 })
                 .expect("insert character");
             principal_id
@@ -3121,7 +2878,7 @@ mod verb_help_table_tests {
 
     /// Bare `kj <verb>` does something other than print help.
     const BARE_ACTS: &[&str] = &[
-        "binding", "decide", "drive", "fork", "interrupt", "models", "ping", "skill", "stage",
+        "binding", "decide", "drive", "fork", "interrupt", "models", "ping", "stage",
         "synth", "transport", "wait", "whoami",
     ];
     /// `kj <verb> --help` is refused in a shell that has joined no context.

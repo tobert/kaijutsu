@@ -56,10 +56,7 @@ pub fn normalize_trailing_help(argv: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     #[test]
     fn has_flag_works() {

@@ -11,10 +11,9 @@
 //! lifecycles of the gated rc directories call it.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -40,20 +39,9 @@ enum CouncilCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_council(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<CouncilArgs>();
-        }
-        let parsed = match super::try_parse_cached::<CouncilArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj council: {e}"));
-            }
+        let parsed = match super::parse_or_help::<CouncilArgs>("council", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             CouncilCommand::Build => self.council_build(caller).await,

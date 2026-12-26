@@ -111,6 +111,23 @@ fn fmt_runs(runs: &[std::ops::Range<usize>]) -> String {
         .join(", ")
 }
 
+/// What a fork's document copy leaves for [`KjDispatcher::commit_child`].
+struct ForkedChild {
+    id: ContextId,
+    source: ContextId,
+    kind: ForkKind,
+    cwd: Option<String>,
+    /// The parent's window, remapped, when its marker survived the copy.
+    window: Option<(kaijutsu_types::BlockId, u32)>,
+    /// What the fork marker reports after its counts.
+    notes: Vec<String>,
+}
+
+/// The marker's line for blocks left open in the parent and closed in the child.
+fn closed_note(closed: usize) -> Option<String> {
+    (closed > 0).then(|| format!("{closed} block(s) left open in the parent were closed here"))
+}
+
 impl KjDispatcher {
     /// Resolve `--drop` against `source`. An `mcp:<server>` entry names the
     /// tools the source's binding resolved for that server, and fails when
@@ -416,18 +433,9 @@ impl KjDispatcher {
     }
 
     pub(crate) async fn dispatch_fork(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let args = match super::try_parse_cached::<ForkArgs, _, _>(argv) {
-            Ok(a) => a,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj fork: {e}"));
-            }
+        let args = match super::parse_args::<ForkArgs>("fork", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // All fork variants snapshot a context into a child — gated on `fork`.
@@ -522,10 +530,8 @@ impl KjDispatcher {
 
     async fn fork_full(&self, args: &ForkArgs, caller: &KjCaller) -> KjResult {
         let label = args.name.clone();
-        let prompt = args.prompt.clone();
         let preset_label = args.preset.clone();
         let pwd_override = args.pwd.clone();
-        let staging = args.stage;
 
         let source_id = match caller.require_context() {
             Ok(id) => id,
@@ -648,211 +654,24 @@ impl KjDispatcher {
                 .is_some()
         });
 
-        // The child's own tail block — read from the block store now, OUTSIDE
-        // the `kernel_db` lock taken below, so the two locks are never held at
-        // once (block_store then kernel_db, same order as everywhere else in
-        // this file). Only consumed by the hydration backstop further down:
-        // when no policy travels for a beat-attached child, its default window
-        // anchors at ITS OWN tail, not the parent's marker.
-        let child_tail = self.block_store().last_block_id(new_id);
-
-        // Write-through: KernelDb then DriftRouter
-        let admission = {
-            let mut db = self.kernel_db().lock();
-
-            // Inherit the workspace from the source. The child copies the
-            // source's context character, so it runs on the source's model
-            // slots and answers to the source.
-            let source_row = db.get_context(source_id).ok().flatten();
-            let source_ws = source_row.as_ref().and_then(|r| r.workspace_id);
-
-            let row = ContextRow {
-                context_id: new_id,
-                label: label.clone(),
-                system_prompt: None,
-                context_state: if staging {
-                    ContextState::Staging
-                } else {
-                    ContextState::Live
-                },
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.inv.principal_id,
-                forked_from: Some(source_id),
-                fork_kind: Some(fork_kind),
-                archived_at: None,
-                workspace_id: source_ws,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
-            };
-            let default_ws =
-                match db.get_or_create_default_workspace(caller.inv.principal_id) {
-                    Ok(id) => id,
-                    Err(e) => return KjResult::Err(format!("kj fork: {e}")),
-                };
-            // Context row, cwd, and env/binding copy land in one transaction, so
-            // a failure can't strand a committed-but-misconfigured context.
-            if let Err(e) = db.insert_forked_context(&row, default_ws, source_id, child_cwd.as_deref()) {
-                return KjResult::Err(format!("kj fork: {e}"));
-            }
-
-            // Carry the hydration policy when its marker survived (3d). The
-            // child row exists now, so the `context_hydration` FK is satisfied.
-            if policy_travels
-                && let (Some((_, window)), Some(cm)) = (&parent_policy, &child_marker)
-                && let Err(e) = db.set_hydration_policy(new_id, *cm, *window)
-            {
-                return KjResult::Err(format!("kj fork: failed to carry hydration policy: {e}"));
-            }
-
-            // Backstop half of the hydration invariant (docs/chameleon.md): a
-            // context that HAS (or gains) a beat-track attachment must carry a
-            // hydration-window policy, or an at-tempo driver hydrates the full,
-            // ever-growing history every turn until the model's context window
-            // overflows — the exact crash-loop this guards (an unwindowed gemma
-            // player hit 70k tokens against a 32k window, retrying every beat).
-            // The carry above already moved a *surviving* parent policy; this
-            // covers the gap it leaves open: a full fork whose PARENT itself had
-            // no policy. Keys on attachment PRESENCE
-            // (`list_attachments_for_context`): the attachment copy (inside
-            // `insert_forked_context`, just above) is the one signal that
-            // tells a beat-driven fork from a plain one.
-            match db.get_hydration_policy(new_id) {
-                // A policy already landed — the carry above, or (in principle)
-                // anything upstream. Never override: an operator's explicit
-                // `kj context hydrate` or a create-rc window must win over this
-                // backstop default.
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let has_attachment = match db.list_attachments_for_context(new_id) {
-                        Ok(rows) => !rows.is_empty(),
-                        Err(e) => {
-                            return KjResult::Err(format!(
-                                "kj fork: failed to check attachments for hydration backstop: {e}"
-                            ));
-                        }
-                    };
-                    if has_attachment
-                        && let Some(marker) = child_tail
-                        && let Err(e) = db.set_hydration_policy(
-                            new_id,
-                            marker,
-                            crate::kernel_db::DEFAULT_HYDRATION_WINDOW,
-                        )
-                    {
-                        return KjResult::Err(format!(
-                            "kj fork: failed to set default hydration window: {e}"
-                        ));
-                    }
-                    // else: no attachment → a plain, non-beat fork → leave the
-                    // policy unset, preserving "take it all" full-fork semantics
-                    // for ordinary (non-musician) lineages.
-                }
-                Err(e) => return KjResult::Err(format!("kj fork: {e}")),
-            }
-            crate::runtime::admission::ContextAdmission::for_inserted(&row)
-        };
-        self.membership_changed();
-
-        // Register in DriftRouter
-        {
-            let mut drift = self.drift_router().write();
-            if let Err(e) =
-                drift.register_fork(new_id, label.as_deref(), source_id, caller.inv.principal_id)
-            {
-                return KjResult::Err(format!("kj fork: parent context not in router: {e}"));
-            }
-            // Set staging state if --stage flag was given
-            if staging
-                && let Err(e) = drift.set_state(new_id, ContextState::Staging)
-            {
-                return KjResult::Err(format!("kj fork: failed to set staging state: {e}"));
-            }
-        }
-
-        // If --prompt given, inject a Drift block
-        if let Some(note) = &prompt
-            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.inv.actor_id)
-        {
-            return KjResult::Err(format!("kj fork: failed to inject fork note: {e}"));
-        }
-
-        // Fork marker: get source label + block count for the summary
-        let source_label = {
-            let db = self.kernel_db().lock();
-            db.get_context(source_id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.label)
-        };
-        let block_count = self
-            .block_store()
-            .block_snapshots(new_id)
-            .map(|b| b.len())
-            .unwrap_or(0);
         // When the parent had a policy but the marker fell outside the
-        // selection, the drop is visible in the marker (not silent) — softer
-        // than the hydrate-side fail-loud, because a fresh fork's rc lifecycle
-        // re-marks downstream.
+        // selection, the drop is visible in the marker rather than silent.
         let mut notes: Vec<String> = Vec::new();
         if parent_policy.is_some() && !policy_travels {
             notes.push("hydration policy not carried (marker fell outside the selection or was an unsent draft)".to_string());
         }
-        if closed_at_fork > 0 {
-            notes.push(format!(
-                "{closed_at_fork} block(s) left open in the parent were closed here"
-            ));
-        }
+        notes.extend(closed_note(closed_at_fork));
         notes.extend(dropped.note());
-        let marker_note = (!notes.is_empty()).then(|| notes.join(" — "));
-        if let Err(e) = self.inject_fork_marker(
-            new_id,
-            source_id,
-            fork_kind,
-            block_count,
-            source_label.as_deref(),
-            staging,
-            marker_note.as_deref(),
-            caller.inv.actor_id,
-        ) {
-            tracing::warn!("kj fork: failed to inject fork marker: {e}");
-        }
-
-        // Run rc fork-lifecycle scripts. Script failures surface as Error
-        // blocks; a lifecycle bookkeeping fault stops later child admission.
-        let lifecycle = crate::rc::run(
-            self,
-            crate::rc::RcInvocation {
-                parent: Some(source_id),
-                fork_kind: Some(fork_kind),
-                ..crate::rc::RcInvocation::new("fork", &admission, &caller.cancel)
-            },
-            caller,
-        )
-            .await;
-
-        if caller.cancel.is_cancelled() {
-            return KjResult::Err(format!(
-                "kj fork: child {} was committed, but its rc lifecycle was cancelled; \
-                 no child turn was admitted",
-                new_id.short()
-            ));
-        }
-        if let Err(e) = lifecycle {
-            return KjResult::Err(format!(
-                "kj fork: child {} was committed, but its rc lifecycle could not settle: {e}; no child turn was admitted",
-                new_id.short()
-            ));
+        let window = parent_policy
+            .filter(|_| policy_travels)
+            .zip(child_marker)
+            .map(|((_, size), marker)| (marker, size));
+        let child = ForkedChild { id: new_id, source: source_id, kind: fork_kind, cwd: child_cwd.clone(), window, notes };
+        if let Err(e) = self.commit_child(child, args, caller).await {
+            return KjResult::Err(format!("kj fork: {e}"));
         }
 
         let switch = args.switch;
-        self.request_child_turn(new_id, prompt.as_deref(), staging, caller);
         let short = new_id.short();
         let display = label.as_deref().unwrap_or(&short);
         let mut message = format!("forked to '{}' ({})", display, short);
@@ -872,9 +691,7 @@ impl KjDispatcher {
 
     async fn fork_compact(&self, args: &ForkArgs, caller: &KjCaller) -> KjResult {
         let label = args.name.clone();
-        let prompt = args.prompt.clone();
         let pwd_override = args.pwd.clone();
-        let staging = args.stage;
 
         let source_id = match caller.require_context() {
             Ok(id) => id,
@@ -896,11 +713,6 @@ impl KjDispatcher {
 
         let new_id = ContextId::new();
 
-        let source_row = match self.kernel_db().lock().get_context(source_id) {
-            Ok(Some(row)) => row,
-            Ok(None) => return KjResult::Err("kj fork --compact: source context is missing".into()),
-            Err(e) => return KjResult::Err(format!("kj fork --compact: {e}")),
-        };
         let (source_version, source_blocks) = {
             let Some(entry) = self.block_store().get(source_id) else {
                 return KjResult::Err("kj fork --compact: source document is missing".into());
@@ -930,12 +742,15 @@ impl KjDispatcher {
         ) {
             return KjResult::Err(format!("kj fork --compact: failed to retain working state: {e}"));
         }
-        if let Err(error) = self.block_store().abandon_open_blocks(
+        let closed_at_fork = match self.block_store().abandon_open_blocks(
             new_id,
             "left open in the parent when this context was forked; nothing is being retried here",
         ) {
-            return KjResult::Err(format!("kj fork --compact: child {new_id} could not close interrupted work: {error}"));
-        }
+            Ok(closed) => closed,
+            Err(error) => {
+                return KjResult::Err(format!("kj fork --compact: child {new_id} could not close interrupted work: {error}"));
+            }
+        };
         if let Err(e) = self.carry_tool_loads(source_id, new_id, |_| false, caller.inv.principal_id) {
             return KjResult::Err(format!("kj fork --compact: child {new_id} could not carry its loaded tools: {e}"));
         }
@@ -968,126 +783,20 @@ impl KjDispatcher {
             }
         }
 
-        // If --prompt given, inject a fork note after the summary
-        if let Some(note) = &prompt
-            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.inv.actor_id)
-        {
-            tracing::warn!("failed to inject fork note: {e}");
-        }
-
-        // Write-through: KernelDb then DriftRouter
-        let admission = {
-            let mut db = self.kernel_db().lock();
-
-            let source_ws = source_row.workspace_id;
-
-            let row = ContextRow {
-                context_id: new_id,
-                label: label.clone(),
-                system_prompt: None,
-                context_state: if staging { ContextState::Staging } else { ContextState::Live },
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.inv.principal_id,
-                forked_from: Some(source_id),
-                fork_kind: Some(ForkKind::Compact),
-                archived_at: None,
-                workspace_id: source_ws,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
-            };
-            let default_ws =
-                match db.get_or_create_default_workspace(caller.inv.principal_id) {
-                    Ok(id) => id,
-                    Err(e) => return KjResult::Err(format!("kj fork --compact: {e}")),
-                };
-            // Context row, cwd, and env/binding copy land in one transaction, so
-            // a failure can't strand a committed-but-misconfigured context.
-            if let Err(e) = db.insert_forked_context(&row, default_ws, source_id, child_cwd.as_deref()) {
-                return KjResult::Err(format!("kj fork --compact: {e}"));
-            }
-
-            crate::runtime::admission::ContextAdmission::for_inserted(&row)
+        let child = ForkedChild {
+            id: new_id,
+            source: source_id,
+            kind: ForkKind::Compact,
+            cwd: child_cwd.clone(),
+            // The parent's window marks a prefix the summary replaced.
+            window: None,
+            notes: closed_note(closed_at_fork).into_iter().collect(),
         };
-        self.membership_changed();
-
-        {
-            let mut drift = self.drift_router().write();
-            if let Err(e) =
-                drift.register_fork(new_id, label.as_deref(), source_id, caller.inv.principal_id)
-            {
-                return KjResult::Err(format!(
-                    "kj fork --compact: parent context not in router: {e}"
-                ));
-            }
-            if staging
-                && let Err(e) = drift.set_state(new_id, ContextState::Staging)
-            {
-                return KjResult::Err(format!("kj fork --compact: failed to set staging state: {e}"));
-            }
+        if let Err(e) = self.commit_child(child, args, caller).await {
+            return KjResult::Err(format!("kj fork --compact: {e}"));
         }
 
-        let source_label = {
-            let db = self.kernel_db().lock();
-            db.get_context(source_id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.label)
-        };
-        let block_count = self
-            .block_store()
-            .block_snapshots(new_id)
-            .map(|b| b.len())
-            .unwrap_or(0);
-        if let Err(e) = self.inject_fork_marker(
-            new_id,
-            source_id,
-            ForkKind::Compact,
-            block_count,
-            source_label.as_deref(),
-            staging,
-            None,
-            caller.inv.actor_id,
-        ) {
-            tracing::warn!("kj fork --compact: failed to inject fork marker: {e}");
-        }
-
-        let lifecycle = crate::rc::run(
-            self,
-            crate::rc::RcInvocation {
-                parent: Some(source_id),
-                fork_kind: Some(ForkKind::Compact),
-                ..crate::rc::RcInvocation::new("fork", &admission, &caller.cancel)
-            },
-            caller,
-        )
-            .await;
-
-        if caller.cancel.is_cancelled() {
-            return KjResult::Err(format!(
-                "kj fork --compact: child {} was committed, but its rc lifecycle was \
-                 cancelled; no child turn was admitted",
-                new_id.short()
-            ));
-        }
-        if let Err(e) = lifecycle {
-            return KjResult::Err(format!(
-                "kj fork --compact: child {} was committed, but its rc lifecycle could not settle: {e}; no child turn was admitted",
-                new_id.short()
-            ));
-        }
-
-        // POSIX-style: drive the child's autonomous turn (if --prompt) after all
-        // fork-time block injections + rc lifecycle, then honor stay-on-parent
-        // default / --switch via fork_outcome.
         let switch = args.switch;
-        self.request_child_turn(new_id, prompt.as_deref(), staging, caller);
         let short = new_id.short();
         let display = label.as_deref().unwrap_or(&short);
         let mut message = format!("compact-forked to '{}' ({})", display, new_id.short());
@@ -1098,6 +807,133 @@ impl KjDispatcher {
         self.fork_outcome(new_id, label.as_deref(), switch, message)
     }
 
+    /// Everything a fork does once the child's document holds its blocks:
+    /// commit the row, its cwd and copied settings, give a track-attached child
+    /// a hydration window, register it, add the `--prompt` note and the fork
+    /// marker, run the fork lifecycle and admit the child's turn.
+    async fn commit_child(&self, child: ForkedChild, args: &ForkArgs, caller: &KjCaller) -> Result<(), String> {
+        let ForkedChild { id, source, kind, cwd, window, notes } = child;
+        let staging = args.stage;
+        // Read before the note and marker land, and before the `kernel_db`
+        // lock below, so the two locks are never held at once.
+        let child_tail = self.block_store().last_block_id(id);
+
+        let (admission, source_label) = {
+            let mut db = self.kernel_db().lock();
+            // The child takes the source's workspace, and its context character.
+            let source_row = db
+                .get_context(source)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "source context is missing".to_string())?;
+            let row = ContextRow {
+                context_id: id,
+                label: args.name.clone(),
+                system_prompt: None,
+                context_state: if staging { ContextState::Staging } else { ContextState::Live },
+                created_at: kaijutsu_types::now_millis() as i64,
+                created_by: caller.inv.principal_id,
+                forked_from: Some(source),
+                fork_kind: Some(kind),
+                archived_at: None,
+                workspace_id: source_row.workspace_id,
+                preset_id: None,
+                concluded_at: None,
+                last_activity_at: None,
+                promoted_at: None,
+                pinned_slot: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            };
+            let default_ws = db
+                .get_or_create_default_workspace(caller.inv.principal_id)
+                .map_err(|e| e.to_string())?;
+            // Context row, cwd, and env/binding copy land in one transaction, so
+            // a failure can't strand a committed-but-misconfigured context.
+            db.insert_forked_context(&row, default_ws, source, cwd.as_deref())
+                .map_err(|e| e.to_string())?;
+            if let Some((marker, size)) = window {
+                db.set_hydration_policy(id, marker, size)
+                    .map_err(|e| format!("failed to carry hydration policy: {e}"))?;
+            }
+            // A context attached to a beat track must carry a hydration window
+            // (docs/chameleon.md), or a driver at tempo hydrates its whole
+            // growing history until the model's context window overflows. A
+            // policy already there wins, and the fork lifecycle may still
+            // replace this one.
+            if db.get_hydration_policy(id).map_err(|e| e.to_string())?.is_none()
+                && !db
+                    .list_attachments_for_context(id)
+                    .map_err(|e| format!("failed to check attachments for hydration backstop: {e}"))?
+                    .is_empty()
+                && let Some(marker) = child_tail
+            {
+                db.set_hydration_policy(id, marker, crate::kernel_db::DEFAULT_HYDRATION_WINDOW)
+                    .map_err(|e| format!("failed to set default hydration window: {e}"))?;
+            }
+            (crate::runtime::admission::ContextAdmission::for_inserted(&row), source_row.label)
+        };
+        self.membership_changed();
+
+        {
+            let mut drift = self.drift_router().write();
+            drift
+                .register_fork(id, args.name.as_deref(), source, caller.inv.principal_id)
+                .map_err(|e| format!("parent context not in router: {e}"))?;
+            if staging {
+                drift.set_state(id, ContextState::Staging).map_err(|e| format!("failed to set staging state: {e}"))?;
+            }
+        }
+
+        if let Some(note) = &args.prompt {
+            self.inject_fork_note(id, source, note, caller.inv.actor_id)
+                .map_err(|e| format!("failed to inject fork note: {e}"))?;
+        }
+
+        let block_count = self.block_store().block_snapshots(id).map(|b| b.len()).unwrap_or(0);
+        let marker_note = (!notes.is_empty()).then(|| notes.join(" — "));
+        if let Err(e) = self.inject_fork_marker(
+            id,
+            source,
+            kind,
+            block_count,
+            source_label.as_deref(),
+            staging,
+            marker_note.as_deref(),
+            caller.inv.actor_id,
+        ) {
+            tracing::warn!(context = %id, "failed to inject fork marker: {e}");
+        }
+
+        // Script failures surface as Error blocks; a lifecycle bookkeeping
+        // fault stops child admission.
+        let lifecycle = crate::rc::run(
+            self,
+            crate::rc::RcInvocation {
+                parent: Some(source),
+                fork_kind: Some(kind),
+                ..crate::rc::RcInvocation::new("fork", &admission, &caller.cancel)
+            },
+            caller,
+        )
+        .await;
+        if caller.cancel.is_cancelled() {
+            return Err(format!(
+                "child {} was committed, but its rc lifecycle was cancelled; no child turn was admitted",
+                id.short()
+            ));
+        }
+        if let Err(e) = lifecycle {
+            return Err(format!(
+                "child {} was committed, but its rc lifecycle could not settle: {e}; no child turn was admitted",
+                id.short()
+            ));
+        }
+
+        self.request_child_turn(id, args.prompt.as_deref(), staging, caller);
+        Ok(())
+    }
 
     /// Build the terminal result for a completed fork.
     ///
@@ -1296,10 +1132,6 @@ impl Classify for ForkArgs {
 mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{ForkKind, PrincipalId};
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[tokio::test]
     async fn fork_basic() {
@@ -2550,9 +2382,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             let performer = PrincipalId::new();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: performer, name: "compactor".into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(performer, "compactor")
             }).unwrap();
             db.seed_test_slots(performer, "mock", "mock-model", &["model", "distill"]).unwrap();
             db.assign_stand_in_character(source, performer).unwrap();
@@ -3189,9 +3021,9 @@ mod tests {
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: character_id, name: "binder".into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(character_id, "binder")
             }).unwrap();
             db.seed_test_slots(character_id, "mock", "mock-model", &["distill"]).unwrap();
             db.update_performer(source, Some(character_id)).unwrap();
@@ -3270,9 +3102,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             if db.get_character(principal).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: principal, name: format!("compact-{}", principal.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("coder".into()),
+                    ..character_row(principal, format!("compact-{}", principal.short()))
                 }).unwrap();
             }
             if db.context_character(source).unwrap().is_none() {
@@ -3295,6 +3127,66 @@ mod tests {
                 Some(principal),
             )
             .unwrap();
+    }
+
+    /// A compact source in a context of its own, ready to fork.
+    async fn compact_ready(d: &super::super::KjDispatcher, label: &str) -> (kaijutsu_types::ContextId, PrincipalId) {
+        let principal = PrincipalId::new();
+        let source = register_context(d, Some(label), None, principal);
+        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        setup_compact_source(d, source, principal).await;
+        (source, principal)
+    }
+
+    /// A compact child keeps its parent's track, so it needs a hydration
+    /// window as a full one does.
+    #[tokio::test]
+    async fn compact_fork_of_a_beat_attached_parent_gets_the_default_window() {
+        let d = test_dispatcher().await;
+        let (source, _) = compact_ready(&d, "beat-compact").await;
+        {
+            let db = d.kernel_db().lock();
+            db.upsert_track(&crate::kernel_db::PersistedTrack {
+                track_id: "bass".to_string(), period_ms: 250, beats_per_phrase: 16, playhead_tick: None,
+                playing: false, score_context_id: None, clock_kind: "system".to_string(),
+            }).unwrap();
+            db.upsert_attachment(&crate::kernel_db::PersistedAttachment {
+                track_id: "bass".to_string(), context_id: source, wakeup_every: 1,
+                rotate_every_phrases: None, ooda_armed: false,
+            }).unwrap();
+        }
+        let c = performer_caller(&d, source);
+        let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("kid")], &c).await;
+        assert!(result.is_ok(), "fork failed: {}", result.message());
+
+        let child = child_id(&d, "kid");
+        let (marker, window) = child_policy(&d, child).expect("a beat-attached child needs a window");
+        assert_eq!(window, crate::kernel_db::DEFAULT_HYDRATION_WINDOW);
+        assert!(d.block_store().get_block_snapshot(child, &marker).unwrap().is_some());
+    }
+
+    /// The fork marker counts the blocks closed in a compact child, as in a
+    /// full one. The forking call itself is one such block.
+    #[tokio::test]
+    async fn compact_fork_marker_reports_the_blocks_it_closed() {
+        let d = test_dispatcher().await;
+        let (source, principal) = compact_ready(&d, "open-compact").await;
+        d.block_store()
+            .insert_block_as(
+                source, None, d.block_store().last_block_id(source).as_ref(), kaijutsu_types::Role::Model,
+                kaijutsu_types::BlockKind::Text, "still streaming".to_string(), kaijutsu_types::Status::Running,
+                kaijutsu_types::ContentType::Plain, Some(principal),
+            )
+            .unwrap();
+        let c = performer_caller(&d, source);
+        let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("kid")], &c).await;
+        assert!(result.is_ok(), "fork failed: {}", result.message());
+
+        let blocks = d.block_store().block_snapshots(child_id(&d, "kid")).unwrap();
+        assert!(
+            blocks.iter().any(|b| b.content.contains("1 block(s) left open in the parent were closed here")),
+            "{:?}", blocks.iter().map(|b| &b.content).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

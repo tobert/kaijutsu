@@ -21,7 +21,7 @@ use kaijutsu_types::{
     BlockKind, ContentType, ContextId, ContextState, Role, Status,
 };
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::block_store::BlockStoreError;
 use crate::kernel_db::{CharacterRow, ContextRow};
 
@@ -87,21 +87,9 @@ impl KjDispatcher {
     /// gates either. Gating it would make leaving a note for the next
     /// session a privileged act, which the design never asks for.
     pub(crate) async fn dispatch_handoff(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<HandoffArgs>();
-        }
-        let parsed = match super::try_parse_cached::<HandoffArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj handoff: {e}"));
-            }
+        let parsed = match super::parse_or_help::<HandoffArgs>("handoff", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         match parsed.command {
@@ -436,10 +424,7 @@ mod tests {
     use super::super::test_helpers::{register_context, test_dispatcher};
     use super::super::KjResult;
     use kaijutsu_types::{PrincipalId, SessionId};
-
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     /// A caller carrying `principal_id`, no active context — `note`/`tail`
     /// resolve entirely from identity and a target name, never from

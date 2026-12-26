@@ -191,6 +191,7 @@ pub fn resolve_context_arg_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kj::test_helpers::context_row;
 
     #[test]
     fn parse_current() {
@@ -269,25 +270,8 @@ mod tests {
 
         // Insert context with no parent
         let row = crate::kernel_db::ContextRow {
-            context_id: ctx_id,
             label: Some("root".to_string()),
-            system_prompt: None,
-            context_state: kaijutsu_types::ContextState::Live,
-            created_at: kaijutsu_types::now_millis() as i64,
-            created_by: principal,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
-            performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            ..context_row(ctx_id, principal)
         };
         let ws_id = db.get_or_create_default_workspace(principal).unwrap();
         db.insert_context_with_document(&row, ws_id).unwrap();
@@ -312,25 +296,9 @@ mod tests {
         // Insert grandparent
         db.insert_context_with_document(
             &crate::kernel_db::ContextRow {
-                context_id: grandparent_id,
                 label: Some("grandparent".to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
                 created_at: 1000,
-                created_by: principal,
-                forked_from: None,
-                fork_kind: None,
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                ..context_row(grandparent_id, principal)
             },
             ws_id,
         )
@@ -339,25 +307,11 @@ mod tests {
         // Insert parent
         db.insert_context_with_document(
             &crate::kernel_db::ContextRow {
-                context_id: parent_id,
                 label: Some("parent".to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
                 created_at: 2000,
-                created_by: principal,
                 forked_from: Some(grandparent_id),
                 fork_kind: Some(kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                ..context_row(parent_id, principal)
             },
             ws_id,
         )
@@ -366,25 +320,11 @@ mod tests {
         // Insert child
         db.insert_context_with_document(
             &crate::kernel_db::ContextRow {
-                context_id: child_id,
                 label: Some("child".to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
                 created_at: 3000,
-                created_by: principal,
                 forked_from: Some(parent_id),
                 fork_kind: Some(kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                ..context_row(child_id, principal)
             },
             ws_id,
         )

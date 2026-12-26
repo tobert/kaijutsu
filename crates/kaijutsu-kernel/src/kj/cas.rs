@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use kaijutsu_cas::ContentStore;
 use kaijutsu_types::ContentType;
 
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::kernel_db::{CasRead, CasReadRoute};
 
 #[derive(Parser, Debug)]
@@ -69,21 +69,9 @@ enum CasCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_cas(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<CasArgs>();
-        }
-        let parsed = match super::try_parse_cached::<CasArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj cas: {e}"));
-            }
+        let parsed = match super::parse_or_help::<CasArgs>("cas", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Writing/removing blobs is operator authority. Reads take no
@@ -632,6 +620,8 @@ mod tests {
         mime_from_extension, sniff_image_format, validate_image_bytes, validate_midi_smf_bytes,
         SniffedImageFormat,
     };
+    use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
 
     fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
         let size = (16 + 4 * compatible.len()) as u32;
@@ -774,17 +764,10 @@ mod tests {
     use crate::kernel_db::{CasReadRoute, CasReadRow, CharacterRow};
     use kaijutsu_types::{ContextId, PrincipalId};
 
-    fn words(argv: &[&str]) -> Vec<String> {
-        argv.iter().map(|w| (*w).to_string()).collect()
-    }
-
     /// A model character that is not a person.
     fn seed_character(d: &super::KjDispatcher, name: &str) -> PrincipalId {
         let principal_id = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&CharacterRow {
-            principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
-            root: false, root_ctx: None, rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-        }).unwrap();
+        d.kernel_db().lock().insert_character(&CharacterRow { rc_dir: Some("kohai".into()), ..character_row(principal_id, name) }).unwrap();
         principal_id
     }
 
@@ -805,7 +788,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("object.bin");
         std::fs::write(&src, text).unwrap();
-        let put = d.dispatch_cas(&words(&["put", &src.to_string_lossy()]), &test_caller()).await;
+        let put = d.dispatch_cas(&argv(&["put", &src.to_string_lossy()]), &test_caller()).await;
         assert!(put.is_ok(), "{put:?}");
         put.message().to_string()
     }
@@ -841,26 +824,26 @@ mod tests {
         ];
         for caller in [&agent, &rc_lifecycle] {
             for out in &state_spellings {
-                let got = d.dispatch_cas(&words(&["get", &hash, "--out", &out.to_string_lossy()]), caller).await;
+                let got = d.dispatch_cas(&argv(&["get", &hash, "--out", &out.to_string_lossy()]), caller).await;
                 assert!(!got.is_ok() && got.message().contains("kernel's own state"), "{out:?}: {got:?}");
             }
         }
         assert!(!data_dir.join("stolen.bin").exists());
 
         let in_config = config.join("dropped.toml");
-        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &in_config.to_string_lossy()]), &agent).await;
+        let got = d.dispatch_cas(&argv(&["get", &hash, "--out", &in_config.to_string_lossy()]), &agent).await;
         assert!(!got.is_ok() && got.message().contains("read-only for cas-out-tester"), "{got:?}");
         assert!(!in_config.exists());
-        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &in_config.to_string_lossy()]), &rc_lifecycle).await;
+        let got = d.dispatch_cas(&argv(&["get", &hash, "--out", &in_config.to_string_lossy()]), &rc_lifecycle).await;
         assert!(got.is_ok(), "the rc lifecycle writes config: {got:?}");
         let out = elsewhere.path().join("plain.bin");
-        let got = d.dispatch_cas(&words(&["get", &hash, "--out", &out.to_string_lossy()]), &agent).await;
+        let got = d.dispatch_cas(&argv(&["get", &hash, "--out", &out.to_string_lossy()]), &agent).await;
         assert!(got.is_ok(), "outside every tree: {got:?}");
 
         std::fs::write(data_dir.join("secret.bin"), "kernel").unwrap();
         d.kernel().vfs().write_all(std::path::Path::new("/config/rc/kohai/config-writes.toml"), b"version = 1\n").await.unwrap();
         for source in [data_dir.join("secret.bin"), rc.join("kohai").join("config-writes.toml"), rc.join("kohai").join("AUTHORITY.toml")] {
-            let put = d.dispatch_cas(&words(&["put", &source.to_string_lossy()]), &rc_lifecycle).await;
+            let put = d.dispatch_cas(&argv(&["put", &source.to_string_lossy()]), &rc_lifecycle).await;
             assert!(!put.is_ok(), "{source:?}: {put:?}");
         }
     }
@@ -887,7 +870,7 @@ mod tests {
         let parsed: kaijutsu_cas::ContentHash = hash.parse().unwrap();
         let on_disk = d.kernel().cas().inspect(&parsed).unwrap().unwrap().local_path.expect("a file store records its path");
         for caller in [acting_as(seed_character(&d, "reader"), ContextId::new()), person()] {
-            let info = d.dispatch(&words(&["cas", "info", &hash]), &caller).await;
+            let info = d.dispatch(&argv(&["cas", "info", &hash]), &caller).await;
             assert!(info.is_ok(), "{info:?}");
             assert!(info.message().contains(&hash) && !format!("{info:?}").contains(&on_disk), "{info:?}");
         }
@@ -904,10 +887,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.bin");
         for argv in [
-            words(&["cas", "get", &hash]),
-            words(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
-            words(&["cas", "info", &hash]),
-            words(&["cas", "ls"]),
+            argv(&["cas", "get", &hash]),
+            argv(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
+            argv(&["cas", "info", &hash]),
+            argv(&["cas", "ls"]),
         ] {
             let res = d.dispatch(&argv, &caller).await;
             assert!(res.is_ok(), "{argv:?}: {res:?}");
@@ -935,14 +918,14 @@ mod tests {
         let reader = seed_character(&d, "reader");
         let other = seed_character(&d, "other");
         let hash = stored(&d, "private media").await;
-        let off = d.dispatch(&words(&["character", "set", "reader", "--no-cas"]), &person()).await;
+        let off = d.dispatch(&argv(&["character", "set", "reader", "--no-cas"]), &person()).await;
         assert!(off.is_ok(), "{off:?}");
-        let shown = d.dispatch(&words(&["character", "show", "reader"]), &person()).await;
+        let shown = d.dispatch(&argv(&["character", "show", "reader"]), &person()).await;
         assert_eq!(data(&shown)["reads_cas"], serde_json::json!(false), "{shown:?}");
         assert!(shown.message().contains("CAS reads:       no"), "{}", shown.message());
 
         let ctx = ContextId::new();
-        for argv in [words(&["cas", "get", &hash]), words(&["cas", "info", &hash]), words(&["cas", "ls"])] {
+        for argv in [argv(&["cas", "get", &hash]), argv(&["cas", "info", &hash]), argv(&["cas", "ls"])] {
             let res = d.dispatch(&argv, &acting_as(reader, ctx)).await;
             assert!(!res.is_ok(), "{argv:?} read with reads off: {res:?}");
             assert!(res.message().contains("'reader' does not read stored objects"), "{}", res.message());
@@ -953,12 +936,12 @@ mod tests {
         assert!(refused.iter().all(|r| !r.allowed && r.context == Some(ctx)), "{refused:?}");
         assert_eq!(refused[2].hash.as_deref(), Some(hash.as_str()));
 
-        let unaffected = d.dispatch(&words(&["cas", "get", &hash]), &acting_as(other, ctx)).await;
+        let unaffected = d.dispatch(&argv(&["cas", "get", &hash]), &acting_as(other, ctx)).await;
         assert!(unaffected.is_ok(), "another character still reads: {unaffected:?}");
 
-        let on = d.dispatch(&words(&["character", "set", "reader", "--cas"]), &person()).await;
+        let on = d.dispatch(&argv(&["character", "set", "reader", "--cas"]), &person()).await;
         assert!(on.is_ok(), "{on:?}");
-        let res = d.dispatch(&words(&["cas", "get", &hash]), &acting_as(reader, ctx)).await;
+        let res = d.dispatch(&argv(&["cas", "get", &hash]), &acting_as(reader, ctx)).await;
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(reads_of(&d, reader).len(), 4);
     }
@@ -972,7 +955,7 @@ mod tests {
         let reader = seed_character(&d, "reader");
         seed_character(&d, "other");
         d.kernel_db().lock().set_character_reads_cas(reader, false).unwrap();
-        for argv in [words(&["character", "set", "reader", "--cas"]), words(&["character", "set", "other", "--no-cas"])] {
+        for argv in [argv(&["character", "set", "reader", "--cas"]), argv(&["character", "set", "other", "--no-cas"])] {
             let res = d.dispatch(&argv, &acting_as(reader, ContextId::new())).await;
             assert!(!res.is_ok(), "{argv:?}: {res:?}");
             assert!(res.message().contains("only a person"), "{}", res.message());
@@ -995,13 +978,13 @@ mod tests {
         let second = stored(&d, "second").await;
         let ctx = ContextId::new();
         for (who, argv) in [
-            (reader, words(&["cas", "get", &first])),
-            (reader, words(&["cas", "info", &second])),
-            (other, words(&["cas", "get", &first])),
+            (reader, argv(&["cas", "get", &first])),
+            (reader, argv(&["cas", "info", &second])),
+            (other, argv(&["cas", "get", &first])),
         ] {
             assert!(d.dispatch(&argv, &acting_as(who, ctx)).await.is_ok());
         }
-        let all = d.dispatch(&words(&["cas", "log"]), &acting_as(reader, ctx)).await;
+        let all = d.dispatch(&argv(&["cas", "log"]), &acting_as(reader, ctx)).await;
         let rows = data(&all);
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 3, "{all:?}");
@@ -1015,19 +998,19 @@ mod tests {
         assert!(rows[0]["at"].is_i64(), "{}", rows[0]);
         assert!(all.message().contains("other") && all.message().contains(&first), "{}", all.message());
 
-        let by_reader = data(&d.dispatch(&words(&["cas", "log", "--character", "reader"]), &person()).await);
+        let by_reader = data(&d.dispatch(&argv(&["cas", "log", "--character", "reader"]), &person()).await);
         let by_reader = by_reader.as_array().unwrap();
         assert_eq!(by_reader.len(), 2);
         assert!(by_reader.iter().all(|r| r["character"] == "reader"), "{by_reader:?}");
-        let of_first = data(&d.dispatch(&words(&["cas", "log", "--hash", &first]), &person()).await);
+        let of_first = data(&d.dispatch(&argv(&["cas", "log", "--hash", &first]), &person()).await);
         let of_first = of_first.as_array().unwrap();
         assert_eq!(of_first.iter().map(|r| r["character"].as_str().unwrap()).collect::<Vec<_>>(), ["other", "reader"]);
-        let limited = data(&d.dispatch(&words(&["cas", "log", "--limit", "1"]), &person()).await);
+        let limited = data(&d.dispatch(&argv(&["cas", "log", "--limit", "1"]), &person()).await);
         assert_eq!(limited.as_array().unwrap().len(), 1);
 
-        let nobody = d.dispatch(&words(&["cas", "log", "--character", "nobody"]), &person()).await;
+        let nobody = d.dispatch(&argv(&["cas", "log", "--character", "nobody"]), &person()).await;
         assert!(!nobody.is_ok() && nobody.message().contains("no character named 'nobody'"), "{nobody:?}");
-        let bad = d.dispatch(&words(&["cas", "log", "--hash", "zz"]), &person()).await;
+        let bad = d.dispatch(&argv(&["cas", "log", "--hash", "zz"]), &person()).await;
         assert!(!bad.is_ok() && bad.message().contains("invalid hash"), "{bad:?}");
         assert_eq!(d.kernel_db().lock().cas_reads(None, None, 100).unwrap().len(), 3, "reading the log records nothing");
     }
@@ -1044,9 +1027,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.bin");
         for argv in [
-            words(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
-            words(&["cas", "info", &hash]),
-            words(&["cas", "ls"]),
+            argv(&["cas", "get", &hash, "--out", &out.to_string_lossy()]),
+            argv(&["cas", "info", &hash]),
+            argv(&["cas", "ls"]),
         ] {
             let res = d.dispatch(&argv, &acting_as(reader, ContextId::new())).await;
             assert!(!res.is_ok(), "{argv:?} read without a record: {res:?}");
@@ -1063,10 +1046,10 @@ mod tests {
     fn cas_reads_are_quiet_reads() {
         use crate::kj::effect::needs_no_context_authority;
         for argv in [&["cas", "ls"][..], &["cas", "info", "h"][..], &["cas", "get", "h"][..], &["cas", "log"][..]] {
-            assert!(needs_no_context_authority(&words(argv)), "{argv:?}");
+            assert!(needs_no_context_authority(&super::super::test_helpers::argv(argv)), "{argv:?}");
         }
         for argv in [&["cas", "get", "h", "--out", "/work/x"][..], &["cas", "put", "/work/x"][..], &["cas", "rm", "h"][..]] {
-            assert!(!needs_no_context_authority(&words(argv)), "{argv:?}");
+            assert!(!needs_no_context_authority(&super::super::test_helpers::argv(argv)), "{argv:?}");
         }
     }
 

@@ -13,10 +13,9 @@
 //! status for an identity it doesn't hold.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::roster::{Availability, RosterEntity};
 
 #[derive(Parser, Debug)]
@@ -56,21 +55,9 @@ enum RosterCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_roster(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<RosterArgs>();
-        }
-        let parsed = match super::try_parse_cached::<RosterArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj roster: {e}"));
-            }
+        let parsed = match super::parse_or_help::<RosterArgs>("roster", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             RosterCommand::Status { text, availability } => {
@@ -313,13 +300,10 @@ mod tests {
     use super::super::{KjCaller, KjResult};
     use crate::roster::RosterEntity;
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
+    use crate::kj::test_helpers::s;
 
     fn caller_with_context(principal: PrincipalId, ctx: Option<ContextId>) -> KjCaller {
         KjCaller::new(crate::invocation::Invocation::new(principal, ctx, SessionId::new()))
-    }
-
-    fn s(x: &str) -> String {
-        x.to_string()
     }
 
     /// A caller with no active context posts under its OWN principal — never

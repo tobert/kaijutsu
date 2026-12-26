@@ -11,7 +11,7 @@
 use clap::{Parser, Subcommand};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::editor::{EditorSessionId, EditorState};
 use crate::mcp::Capability;
 
@@ -123,24 +123,9 @@ fn write_cap() -> Capability {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_vi(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<EditorArgs>();
-        }
-        let parsed = match super::try_parse_cached::<EditorArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(
-                        e.to_string(),
-                        kaijutsu_types::ContentType::Plain,
-                    );
-                }
-                return KjResult::Err(format!("kj vi: {e}"));
-            }
+        let parsed = match super::parse_or_help::<EditorArgs>("vi", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         let kernel = self.kernel();
@@ -542,9 +527,10 @@ mod tests {
     async fn kj_editor_edits_the_rc_doc_and_quit_rolls_back() {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: c.inv.principal_id, name: "vi-person".into(),
-            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(c.inv.principal_id, "vi-person")
         }).unwrap();
         let s = |v: &str| v.to_string();
 

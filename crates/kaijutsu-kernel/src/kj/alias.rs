@@ -16,11 +16,10 @@
 //! alias change is live on the next lookup (`kj price`).
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use crate::kernel_db::ModelAliasRow;
 
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,21 +59,9 @@ enum AliasCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_alias(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<AliasArgs>();
-        }
-        let parsed = match super::try_parse_cached::<AliasArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj alias: {e}"));
-            }
+        let parsed = match super::parse_or_help::<AliasArgs>("alias", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         let mutating = !matches!(parsed.command, AliasCommand::List);
@@ -191,10 +178,7 @@ impl Classify for AliasCommand {
 mod tests {
     use super::super::test_helpers::{test_caller, test_dispatcher};
     use super::*;
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;

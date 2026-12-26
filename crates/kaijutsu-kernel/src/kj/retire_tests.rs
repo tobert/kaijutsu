@@ -10,10 +10,6 @@ use crate::kernel_db::CharacterRow;
 use crate::kj::test_helpers::*;
 use crate::kj::{KjCaller, KjDispatcher, KjResult};
 
-fn s(v: &str) -> String {
-    v.to_string()
-}
-
 /// Two persons, ann and bob, each with a root console. banto performs ann's
 /// console; ann performs a Ctrl+Z context under her root console; ann's MCP
 /// hub has one session, performed by an MCP connection's character; coder
@@ -50,9 +46,11 @@ async fn house() -> House {
             (ann, "ret-ann", true, "person"), (bob, "ret-bob", true, "person"), (banto, "ret-banto", false, "banto"),
             (coder, "ret-coder", false, "coder"), (mcp, "ret-mcp", false, "mcp"),
         ] {
-            db.insert_character(&CharacterRow { rc_dir: Some(rc_dir.into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None,
-                root_ctx: None, root,
+            db.insert_character(&CharacterRow {
+                rc_dir: Some(rc_dir.into()),
+                created_at: 1,
+                root,
+                ..character_row(principal_id, s(name))
             }).unwrap();
         }
         for (context, performer, supervisor) in [

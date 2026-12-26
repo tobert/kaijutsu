@@ -25,7 +25,7 @@ use clap::{Parser, Subcommand};
 use crate::mcp::{Capability, Health, external_instance_id};
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -83,21 +83,9 @@ enum McpCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_mcp(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<McpArgs>();
-        }
-        let parsed = match super::try_parse_cached::<McpArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), kaijutsu_types::ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj mcp: {e}"));
-            }
+        let parsed = match super::parse_or_help::<McpArgs>("mcp", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // `reload` re-reads mcp.toml and materializes it as running
@@ -519,6 +507,7 @@ mod tests {
     use crate::mcp::servers::external::oauth_test_server::OAuthMcpServer;
     use crate::vfs::VfsOps;
     use kaijutsu_types::paths;
+    use crate::kj::test_helpers::s;
 
     /// A dispatcher whose `/config/kernel` is the real host-file backend
     /// (`test_dispatcher_rc` seeds every config file including
@@ -875,9 +864,5 @@ url = "http://127.0.0.1:9/mcp"
         );
         let listed = run(&d, &["list"]).await;
         assert!(listed.contains("[oauth: signed in ("), "{listed}");
-    }
-
-    fn s(x: &str) -> String {
-        x.to_string()
     }
 }

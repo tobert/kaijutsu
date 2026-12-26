@@ -108,25 +108,8 @@ pub(crate) fn live_root(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
 
 fn new_row(label: &str) -> ContextRow {
     ContextRow {
-        context_id: ContextId::new(),
         label: Some(label.into()),
-        system_prompt: None,
-        context_state: kaijutsu_types::ContextState::Live,
-        created_at: kaijutsu_types::now_millis() as i64,
-        created_by: PrincipalId::system(),
-        forked_from: None,
-        fork_kind: None,
-        archived_at: None,
-        workspace_id: None,
-        preset_id: None,
-        concluded_at: None,
-        last_activity_at: None,
-        promoted_at: None,
-        pinned_slot: None,
-        demoted_at: None,
-        paused_at: None,
-        origin_host: None,
-        performer: None, supervisor_ctx: None, persona: None, board_id: None,
+        ..context_row(ContextId::new(), PrincipalId::system())
     }
 }
 
@@ -2908,15 +2891,7 @@ async fn music_broker_shell_matrix_allow_deny_body() {
         let db = rig.d.kernel_db().lock();
         db.insert_character(&crate::kernel_db::CharacterRow {
             rc_dir: Some("kohai".into()),
-            console_ctx: None,
-            mcp_hub_ctx: None,
-            principal_id: plain_principal,
-            name: "music-plain".into(),
-            created_at: 0,
-            retired_at: None,
-            handoff_ctx: None,
-            root_ctx: None,
-            root: false,
+            ..character_row(plain_principal, "music-plain")
         })
         .unwrap();
     }

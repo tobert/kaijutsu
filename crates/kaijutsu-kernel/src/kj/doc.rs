@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{BlockId, BlockKind as BlockKind, ConversationDAG};
-use kaijutsu_types::{ContentType, ContextId, DocKind};
+use kaijutsu_types::{ContextId, DocKind};
 use serde::Serialize;
 
 use super::effect::{Classify, Effect};
@@ -94,22 +94,9 @@ struct DocContextSummary {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_doc(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            let mut cmd = <DocArgs as clap::CommandFactory>::command();
-            return KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain);
-        }
-        let parsed = match super::try_parse_cached::<DocArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj doc: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DocArgs>("doc", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // Document lifecycle (create/delete) is operator authority; list/tree read.
         if matches!(parsed.command, DocCommand::Create { .. } | DocCommand::Delete { .. })
@@ -552,33 +539,13 @@ fn summarize(content: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::{insert_text_block, register_context_with_doc};
     use crate::kj::test_helpers::*;
     use crate::kj::KjResult;
     use kaijutsu_types::{
-        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId, DocKind,
-        PrincipalId, Role as TypesRole, Status as TypesStatus,
+        ContextId, DocKind,
+        PrincipalId,
     };
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    /// Register a context AND its document — matches production
-    /// `kj context create` behavior. `register_context` already writes
-    /// the documents + contexts rows to KernelDb (the storage of record
-    /// `kj doc list` reads from); `block_store.create_document` adds the
-    /// in-memory store entry that backs block_count + block snapshots.
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
 
     /// Insert a non-conversation document directly into KernelDb (matching
     /// what `block_store.create_document` would do when wired to a DB,
@@ -610,26 +577,6 @@ mod tests {
         d.block_store()
             .create_document(id, kind, language.map(|s| s.to_string()))
             .expect("create_document in store");
-    }
-
-    fn insert_text_block(
-        d: &crate::kj::KjDispatcher,
-        ctx: ContextId,
-        content: &str,
-    ) -> kaijutsu_types::BlockId {
-        d.block_store()
-            .insert_block_as(
-                ctx,
-                None,
-                None,
-                TypesRole::User,
-                TypesBlockKind::Text,
-                content,
-                TypesStatus::Done,
-                TypesContentType::Plain,
-                None,
-            )
-            .expect("insert_block_as")
     }
 
     // ── doc list ───────────────────────────────────────────────────
@@ -730,25 +677,10 @@ mod tests {
             })
             .unwrap();
             db.insert_context(&crate::kernel_db::ContextRow {
-                context_id: child,
                 label: Some("child".to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by: principal,
                 forked_from: Some(parent),
                 fork_kind: Some(kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                ..context_row(child, principal)
             })
             .unwrap();
         }

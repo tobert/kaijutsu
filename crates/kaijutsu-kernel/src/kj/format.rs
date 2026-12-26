@@ -484,6 +484,7 @@ pub fn format_drift_queue(items: &[crate::drift::StagedDrift]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::context_row;
 
     fn work(start: i64, ready_at: Option<i64>, valid: Option<bool>, disposition: Option<kaijutsu_hyoushigi::Disposition>) -> kaijutsu_hyoushigi::WorkStatus {
         use kaijutsu_hyoushigi::{Readiness, WorkId};
@@ -598,30 +599,10 @@ mod tests {
         assert_eq!(format_age_compact(future), "now");
     }
     use super::*;
-    use kaijutsu_types::{ContextState, PrincipalId};
+    use kaijutsu_types::PrincipalId;
 
     fn make_row(label: Option<&str>, id: ContextId) -> ContextRow {
-        ContextRow {
-            context_id: id,
-                        label: label.map(|s| s.to_string()),
-            system_prompt: None,
-            context_state: ContextState::Live,
-            created_at: kaijutsu_types::now_millis() as i64,
-            created_by: PrincipalId::new(),
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
-            performer: None, supervisor_ctx: None, persona: None, board_id: None,
-        }
+        ContextRow { label: label.map(|s| s.to_string()), ..context_row(id, PrincipalId::new()) }
     }
 
     #[test]

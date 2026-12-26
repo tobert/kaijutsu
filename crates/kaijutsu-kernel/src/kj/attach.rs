@@ -5,11 +5,10 @@
 //! the caller applies the context switch, which can refuse invalid shell state.
 
 use clap::Parser;
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
 use super::refs::{parse_context_ref, resolve_context_ref};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -31,21 +30,9 @@ impl KjDispatcher {
     ) -> KjResult {
         // Empty argv returns help: attach requires a target, so there's no
         // valid default action (matches the original's help-on-empty).
-        if argv.is_empty() {
-            return clap_help_for::<AttachArgs>();
-        }
-        let parsed = match super::try_parse_cached::<AttachArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj attach: {e}"));
-            }
+        let parsed = match super::parse_or_help::<AttachArgs>("attach", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Ungated, like `kj context switch`: attach is switch + run the
@@ -108,10 +95,6 @@ mod tests {
     use super::*;
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
-
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
 
     /// Caller with no joined context — kj attach works without one (the user is
     /// attaching FROM nowhere TO something). Non-privileged: attach is ungated,

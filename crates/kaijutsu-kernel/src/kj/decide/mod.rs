@@ -8,10 +8,9 @@ pub mod report;
 pub mod schema;
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 use schema::{
     CellRequest, DECIDE_VERSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, Suite, check_output_cap,
     parse_typed_strict,
@@ -156,21 +155,9 @@ impl KjDispatcher {
         if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::House, "decide") {
             return denied;
         }
-        if argv.is_empty() {
-            return clap_help_for::<DecideArgs>();
-        }
-        let parsed = match super::try_parse_cached::<DecideArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj decide: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DecideArgs>("decide", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         match parsed.command {

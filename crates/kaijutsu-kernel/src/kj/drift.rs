@@ -1,21 +1,16 @@
 //! Drift subcommands: push, flush, queue, cancel.
 //!
-//! Migrated to clap_derive following the `block`/`cas` template. One
-//! `DriftArgs` struct + `DriftCommand` enum at the top; `dispatch_drift`
-//! parses argv via `try_parse_from`, routes DisplayHelp to ok-ephemeral,
-//! real errors to `KjResult::Err`, and empty argv to `clap_help_for`. The
-//! per-verb async handler bodies are unchanged — only argv extraction moved
-//! into the derive. Capability gating (push/pull/merge/flush/cancel on the
-//! `Drift` cap) is preserved against the matched variant.
+//! One `DriftArgs` struct and `DriftCommand` enum; `dispatch_drift` checks the
+//! `Drift` capability on push, pull, merge, flush and cancel.
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::DriftKind;
-use kaijutsu_types::{ContentType, ContextId, PrincipalId};
+use kaijutsu_types::{ContextId, PrincipalId};
 
 use super::effect::{Classify, Effect};
 use super::format::format_drift_queue;
 use super::refs;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 mod actor;
 pub(crate) use actor::ActorPlan;
@@ -254,21 +249,9 @@ enum EdgeCommand {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_drift(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<DriftArgs>();
-        }
-        let parsed = match super::try_parse_cached::<DriftArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj drift: {e}"));
-            }
+        let parsed = match super::parse_or_help::<DriftArgs>("drift", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // The cross-context write surface (push/pull/merge/flush/cancel) is
@@ -1505,10 +1488,6 @@ mod tests {
     use kaijutsu_types::{DriftKind, PrincipalId};
     use super::{reconcile_root_held_drifts, settle_drift_answer};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[tokio::test]
     async fn drift_push_and_queue() {
         let d = test_dispatcher().await;
@@ -1629,8 +1608,11 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name, root) in [(ann, "house-ann", true), (rootbot, "house-rootbot", false), (coder, "house-coder", false)] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(if root { "person" } else { "kohai" }.into()),
+                    created_at: 1,
+                    root,
+                    ..character_row(principal_id, s(name))
                 }).unwrap();
             }
             for model in [rootbot, coder] {
@@ -3798,6 +3780,29 @@ mod tests {
         assert_eq!(turns[0].stop_reason.as_deref(), Some("failed"));
         let err = summary.expect_err("a filtered summary fails");
         assert!(err.contains("content_filter"), "{err}");
+    }
+
+    /// A reply with no text is not a summary: the pull fails, nothing lands in
+    /// the caller's context, and the turn ends `failed` with what it spent.
+    #[tokio::test]
+    async fn an_empty_summary_fails_the_pull_and_its_turn() {
+        let d = test_dispatcher().await;
+        distilling_context(&d, vec![reply_with_usage("  \n")]).await;
+        let dest = register_context_with_models(
+            &d, Some("dest"), None, PrincipalId::new(), &[("distill", "deepseek", "deepseek-flash")],
+        );
+        d.block_store().create_document(dest, crate::DocumentKind::Conversation, None).unwrap();
+
+        let c = performer_caller(&d, dest);
+        let result = d.dispatch(&[s("drift"), s("pull"), s("payer")], &c).await;
+
+        let blocks = d.block_store().block_snapshots(dest).unwrap();
+        assert!(!result.is_ok(), "an empty summary was delivered: {} {blocks:?}", result.message());
+        assert!(result.message().contains("empty"), "{}", result.message());
+        assert!(!blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Drift), "{blocks:?}");
+        let turns = d.kernel_db().lock().list_turns(dest, 10).unwrap();
+        assert_eq!((turns[0].input_tokens, turns[0].output_tokens), (1000, 500), "{turns:?}");
+        assert_eq!(turns[0].stop_reason.as_deref(), Some("failed"), "{turns:?}");
     }
 
     /// A summary whose caller drops it mid-call still closes its turn: the row

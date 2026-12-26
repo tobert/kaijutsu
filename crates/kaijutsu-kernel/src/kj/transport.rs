@@ -298,18 +298,9 @@ impl KjDispatcher {
         if argv.is_empty() {
             return self.transport_list(true, false).await;
         }
-        let parsed = match super::try_parse_cached::<TransportArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj transport: {e}"));
-            }
+        let parsed = match super::parse_args::<TransportArgs>("transport", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         let command = parsed.command;
 
@@ -1043,10 +1034,6 @@ mod tests {
     use crate::hyoushigi::{BeatAck, BeatCommand, BeatRequest, Cadence};
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     /// Stand in for the beat scheduler: ack every request with `ack` and forward
     /// the command on the returned channel for inspection. Dispatch now AWAITS

@@ -115,18 +115,9 @@ fn elapsed(d: std::time::Duration) -> String {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_system(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match super::try_parse_cached::<SystemArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj system: {e}"));
-            }
+        let parsed = match super::parse_args::<SystemArgs>("system", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // The whole noun is gated, `ps` and `status` included. A seat doing

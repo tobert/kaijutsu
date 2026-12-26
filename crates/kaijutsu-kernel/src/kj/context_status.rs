@@ -1381,10 +1381,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
+    use crate::kj::test_helpers::s;
+    use crate::kj::test_helpers::character_row;
 
     fn row(activity: &str) -> StatusRow {
         StatusRow {
@@ -1697,15 +1695,7 @@ mod tests {
             if db.get_character(principal).unwrap().is_none() {
                 db.insert_character(&crate::kernel_db::CharacterRow {
                     rc_dir: Some("actor".into()),
-                    console_ctx: None,
-                    mcp_hub_ctx: None,
-                    principal_id: principal,
-                    name: format!("model-{}", principal.short()),
-                    created_at: 0,
-                    retired_at: None,
-                    handoff_ctx: None,
-                    root_ctx: None,
-                    root: false,
+                    ..character_row(principal, format!("model-{}", principal.short()))
                 })
                 .unwrap();
             }
@@ -2006,16 +1996,9 @@ mod tests {
             let db = d.kernel_db().lock();
             let char_id = PrincipalId::new();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: char_id,
-                name: "ext-agent".into(),
-                root: false,
                 rc_dir: Some("claude".into()),
-                console_ctx: None,
-                root_ctx: None,
-                handoff_ctx: None,
-                retired_at: None,
                 created_at: kaijutsu_types::now_millis() as i64,
-                mcp_hub_ctx: None,
+                ..character_row(char_id, "ext-agent")
             }).unwrap();
             db.write_context_character_client(ext, char_id, Some(lead)).unwrap();
         }

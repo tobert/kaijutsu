@@ -25,7 +25,7 @@ use kaijutsu_types::ContentType;
 use kaijutsu_types::paths::{CLIENT_DEFAULT_DIR, CLIENT_ROOT, CONFIG_ROOT};
 
 use super::effect::{Classify, Effect};
-use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -119,21 +119,9 @@ pub fn config_canonical(path: &str) -> Result<String, String> {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_config(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<ConfigArgs>();
-        }
-        let parsed = match super::try_parse_cached::<ConfigArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj config: {e}"));
-            }
+        let parsed = match super::parse_or_help::<ConfigArgs>("config", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // A `reset` meets the caller's `/config` reach (`vfs::config_writes`)
         // like any other write: a person's, a granted path or the rc
@@ -345,10 +333,6 @@ mod tests {
     use super::*;
     use crate::kj::KjResult;
     use crate::kj::test_helpers::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[test]
     fn canonical_accepts_bare_full_and_nested_names_and_rejects_escapes() {
@@ -586,9 +570,11 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let actor = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
         let character = KjCaller { privileged: false, ..test_caller().with_actor(actor, Some(test_reviewer_principal())) };
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: test_reviewer_principal(), name: "ann".into(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: true }).unwrap();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(test_reviewer_principal(), "ann")
+        }).unwrap();
         let person = KjCaller { privileged: false, ..test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal())) };
         for path in ["/config/kernel/theme.toml", "/config/kernel/gate.toml"] {
             d.write_config_content(path, "# clobbered").await.unwrap();

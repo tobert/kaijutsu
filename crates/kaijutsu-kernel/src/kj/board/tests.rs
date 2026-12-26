@@ -6,7 +6,7 @@ mod actor_tests;
 use async_trait::async_trait;
 use clap::CommandFactory;
 use kaijutsu_index::{Embedder, EmbeddingPurpose, IndexConfig, IndexError, SemanticIndex};
-use kaijutsu_types::{ContextId, ContextState, PrincipalId, SessionId};
+use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
 use super::super::effect::{Effect, classify};
 use super::super::test_helpers::test_dispatcher;
@@ -14,10 +14,8 @@ use super::super::{KjCaller, KjDispatcher, KjResult};
 use super::*;
 use crate::kernel_db::ContextRow;
 use crate::mcp::{Capability, ContextToolBinding};
-
-fn s(x: &str) -> String {
-    x.to_string()
-}
+use crate::kj::test_helpers::s;
+use crate::kj::test_helpers::{character_row, context_row};
 
 fn caller_as(principal_id: PrincipalId, context_id: Option<ContextId>) -> KjCaller {
     KjCaller::new(crate::invocation::Invocation::new(principal_id, context_id, SessionId::new()))
@@ -55,16 +53,10 @@ async fn create_character(d: &KjDispatcher, name: &str, root: bool) -> Principal
     d.kernel_db()
         .lock()
         .insert_character(&crate::kernel_db::CharacterRow {
-            principal_id,
-            name: name.to_string(),
             created_at: now_millis() as i64,
-            retired_at: None,
-            handoff_ctx: None,
-            root_ctx: None,
             root,
             rc_dir: Some(if root { "person" } else { "coder" }.into()),
-            console_ctx: None,
-            mcp_hub_ctx: None,
+            ..character_row(principal_id, name.to_string())
         })
         .expect("insert character");
     principal_id
@@ -82,28 +74,11 @@ fn register_bound_context(
         let mut db = d.kernel_db().lock();
         let ws = db.get_or_create_default_workspace(performer).unwrap();
         let row = ContextRow {
-            context_id: ctx,
             label: Some(label.to_string()),
-            system_prompt: None,
-            context_state: ContextState::Live,
             created_at: now_millis() as i64,
-            created_by: performer,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
             performer: Some(performer),
             supervisor_ctx,
-            persona: None,
-            board_id: None,
+            ..context_row(ctx, performer)
         };
         db.insert_placed_context(&row, ws).unwrap();
         db.upsert_context_binding(ctx, binding).unwrap();
@@ -1173,28 +1148,10 @@ async fn promote_summarize_uses_caller_distill_slot() {
         let mut db = d.kernel_db().lock();
         let ws = db.get_or_create_default_workspace(dev_id).unwrap();
         let row = ContextRow {
-            context_id: dev_ctx,
             label: Some("dev-ctx".to_string()),
-            system_prompt: None,
-            context_state: ContextState::Live,
             created_at: now_millis() as i64,
-            created_by: dev_id,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
-            performer: None,
             supervisor_ctx: Some(root_ctx),
-            persona: None,
-            board_id: None,
+            ..context_row(dev_ctx, dev_id)
         };
         db.insert_placed_context(&row, ws).unwrap();
         db.upsert_context_binding(dev_ctx, &worker_binding()).unwrap();

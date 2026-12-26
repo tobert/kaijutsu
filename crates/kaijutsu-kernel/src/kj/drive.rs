@@ -105,18 +105,9 @@ impl KjDispatcher {
     pub(crate) async fn dispatch_drive(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // Bare `kj drive` drives this context without a score commitment.
         // Only --help/-h requests help.
-        let parsed = match super::try_parse_cached::<DriveArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj drive: {e}"));
-            }
+        let parsed = match super::parse_args::<DriveArgs>("drive", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         let score = match parsed.score_at {
@@ -414,10 +405,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::kj::KjCaller;
     use kaijutsu_types::PrincipalId;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     /// Seed a context with a document and one block so `last_block_id` resolves
     /// — a turn needs an anchor.
@@ -767,8 +754,10 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(ann, "drive-ann"), (banto, "drive-banto"), (coder, "drive-coder"), (judge, "drive-judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    created_at: 1,
+                    ..character_row(principal_id, s(name))
                 }).unwrap();
             }
         }
@@ -1128,9 +1117,11 @@ mod tests {
         d.kernel().broker().set_kj_dispatcher(&d).await;
         let principal = PrincipalId::new();
         let judge = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: judge, name: s("drive-judge"), created_at: 1, retired_at: None, handoff_ctx: None,
-            root_ctx: None, root: false }).unwrap();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(judge, s("drive-judge"))
+        }).unwrap();
         let ctx = register_context_with_model(&d, Some("worker"), None, principal, &["model"]);
         seed_with_block(&d, ctx, principal);
         d.kernel_db().lock().assign_test_review(ctx, Some(principal), Some(judge)).unwrap();
@@ -1308,8 +1299,10 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(model, "drive-console-model"), (coder, "drive-lane-coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    created_at: 1,
+                    ..character_row(principal_id, s(name))
                 }).unwrap();
             }
         }

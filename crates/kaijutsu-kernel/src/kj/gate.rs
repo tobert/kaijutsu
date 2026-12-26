@@ -1032,6 +1032,8 @@ fn answer_is_held(
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::SpanCapture;
+    use crate::kj::test_helpers::character_row;
 
     /// `AskStatus` mirrors `ApprovalStatus` across a crate boundary, so the
     /// two can drift. Two things stop that, and only one of them is this
@@ -1199,45 +1201,10 @@ mod tests {
 
     #[tokio::test]
     async fn gate_and_replay_spans_use_durable_distinct_identities() {
-        use std::sync::Mutex;
         use tracing::instrument::WithSubscriber;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
         use tracing_subscriber::layer::SubscriberExt;
 
-        #[derive(Clone, Default)]
-        struct Spans(Arc<Mutex<std::collections::HashMap<u64, std::collections::HashMap<String, String>>>>);
-        struct Fields(std::collections::HashMap<String, String>);
-        impl Visit for Fields {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                self.0.insert(field.name().to_string(), value.to_string());
-            }
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0.insert(field.name().to_string(), format!("{value:?}"));
-            }
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Spans {
-            fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-                tracing::subscriber::Interest::sometimes()
-            }
-            fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                if attrs.metadata().name() != "approval.gate" {
-                    return;
-                }
-                let mut fields = Fields(std::collections::HashMap::new());
-                attrs.record(&mut fields);
-                self.0.lock().unwrap().insert(id.into_u64(), fields.0);
-            }
-            fn on_record(&self, id: &Id, values: &Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut spans = self.0.lock().unwrap();
-                let Some(fields) = spans.get_mut(&id.into_u64()) else { return };
-                let mut recorded = Fields(std::collections::HashMap::new());
-                values.record(&mut recorded);
-                fields.extend(recorded.0);
-            }
-        }
-
-        let spans = Spans::default();
+        let spans = SpanCapture::named("approval.gate");
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
         let d = gate_dispatcher().await;
         let requester = PrincipalId::new();
@@ -1246,8 +1213,9 @@ mod tests {
         let context = register_context(&d, Some("trace-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: reviewer, name: "trace-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(reviewer, "trace-reviewer")
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
         }
@@ -1260,7 +1228,7 @@ mod tests {
             run_gate(d.kernel(), &caller, cc_spec("trace"), d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await
         }.with_subscriber(dispatch.clone()).await;
         let request_id = pending.ask.expect("gate asks").request_id;
-        spans.0.lock().unwrap().clear();
+        spans.clear();
         answer(&d, &request_id, true);
 
         let mut changed = caller.clone();
@@ -1272,9 +1240,9 @@ mod tests {
         assert!(replay.allowed());
 
         {
-            let spans = spans.0.lock().unwrap();
+            let spans = spans.fields();
             assert_eq!(spans.len(), 1, "only the replay gate span remains captured");
-            let replay = spans.values().next().expect("replay gate span");
+            let replay = spans.first().expect("replay gate span");
             assert_eq!(replay.get("principal.id"), Some(&requester.to_string()));
             assert_eq!(replay.get("actor.id"), Some(&actor.to_string()));
             assert_eq!(replay.get("reviewer.id"), Some(&reviewer.to_string()));
@@ -1282,7 +1250,7 @@ mod tests {
             assert!(!replay.contains_key("actor.name"));
             assert!(!replay.contains_key("reviewer.name"));
         }
-        spans.0.lock().unwrap().clear();
+        spans.clear();
         let mut unassigned = caller;
         unassigned.inv.reviewer_id = None;
         let unavailable = async {
@@ -1297,8 +1265,8 @@ mod tests {
         .with_subscriber(dispatch)
         .await;
         assert_eq!(unavailable.verdict, GateVerdict::Unavailable);
-        let spans = spans.0.lock().unwrap();
-        let fields = spans.values().next().expect("fault gate span");
+        let spans = spans.fields();
+        let fields = spans.first().expect("fault gate span");
         assert!(!fields.contains_key("reviewer.id"), "unassigned reviewer stays unset");
     }
 
@@ -1501,8 +1469,9 @@ mod tests {
         let context = register_context(&d, Some("lead-coder-gate"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: lead, name: "lead".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(lead, "lead")
             }).unwrap();
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
@@ -1646,12 +1615,9 @@ mod tests {
         direct.inv.reviewer_id = None;
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("judge".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: judge,
-                name: "judge".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("judge".into()),
+                ..character_row(judge, "judge")
             })
             .unwrap();
         }
@@ -2789,9 +2755,9 @@ mod tests {
     /// `claude`, which has no model and runs the `mcp` directory.
     fn mcp_connection(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> KjCaller {
         let caller = crate::kj::test_helpers::caller_with_context(context);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("mcp".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: caller.inv.actor_id, name: "claude".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("mcp".into()),
+            ..character_row(caller.inv.actor_id, "claude")
         }).unwrap();
         caller
     }
@@ -2892,9 +2858,9 @@ mod tests {
             return sheet.principal_id;
         }
         let banto = kaijutsu_types::PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: banto, name: "banto".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("banto".into()),
+            ..character_row(banto, "banto")
         }).unwrap();
         banto
     }
@@ -2980,9 +2946,9 @@ mod tests {
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
         let (ann, _con) = always_ask_fixture(&d);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: kaijutsu_types::PrincipalId::new(),
-            name: "plain".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(kaijutsu_types::PrincipalId::new(), "plain")
         }).unwrap();
         let allow = "[global]\nallow = [\"kj character retire\"]\n";
         for source in ["kj character retire ann --confirm", "kj character retire banto --confirm"] {
@@ -3064,9 +3030,11 @@ mod tests {
         let bea = kaijutsu_types::PrincipalId::new();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let bea_root = crate::kj::test_helpers::register_context(d, Some("bea"), None, bea);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: bea, name: "bea".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: Some(bea_root), root: true,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root_ctx: Some(bea_root),
+            root: true,
+            ..character_row(bea, "bea")
         }).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let con = crate::kj::test_helpers::register_context(d, Some("bea-con"), Some(amy_root), banto);

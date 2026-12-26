@@ -19,12 +19,11 @@
 //! a `tracing::warn!` at stream time.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::ContentType;
 
 use crate::llm::stream::{CacheTarget, CacheTtl};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -62,21 +61,9 @@ enum CacheCommand {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_cache(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<CacheArgs>();
-        }
-        let parsed = match super::try_parse_cached::<CacheArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj cache: {e}"));
-            }
+        let parsed = match super::parse_or_help::<CacheArgs>("cache", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             CacheCommand::List => self.cache_list(caller),
@@ -225,10 +212,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::llm::stream::{CacheTarget, CacheTtl};
     use kaijutsu_types::PrincipalId;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[test]
     fn format_target_tools_ephemeral() {

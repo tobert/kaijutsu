@@ -19,11 +19,8 @@ impl Classify for WhoamiArgs {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_whoami(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if let Err(e) = super::try_parse_cached::<WhoamiArgs, _, _>(argv) {
-            if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp) {
-                return KjResult::ok_ephemeral(e.to_string(), kaijutsu_types::ContentType::Plain);
-            }
-            return KjResult::Err(format!("kj whoami: {e}"));
+        if let Err(answer) = super::parse_args::<WhoamiArgs>("whoami", argv) {
+            return answer;
         }
         let db = self.kernel_db().lock();
         let actor = db.name_for(caller.inv.actor_id);

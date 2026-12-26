@@ -6,10 +6,8 @@ use super::super::test_helpers::{caller_with_context, register_context, test_dis
 use crate::flows::TurnFlow;
 use crate::kernel_db::CharacterRow;
 use crate::kj::KjCaller;
-
-fn s(x: &str) -> String {
-    x.to_string()
-}
+use crate::kj::test_helpers::s;
+use crate::kj::test_helpers::character_row;
 
 fn seed_with_block(d: &crate::kj::KjDispatcher, ctx: ContextId, author: PrincipalId) {
     if !d.block_store().contains(ctx) {
@@ -45,16 +43,10 @@ fn insert_char(
     d.kernel_db()
         .lock()
         .insert_character(&CharacterRow {
-            principal_id,
-            name: name.into(),
             created_at: 1,
-            retired_at: None,
-            handoff_ctx: None,
-            root_ctx: None,
             root,
             rc_dir: Some(if root { "person" } else { "coder" }.into()),
-            console_ctx: None,
-            mcp_hub_ctx: None,
+            ..character_row(principal_id, name)
         })
         .unwrap();
 }

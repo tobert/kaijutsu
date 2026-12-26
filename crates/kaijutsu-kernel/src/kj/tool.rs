@@ -115,18 +115,9 @@ fn bound_instances(bound: &[(String, KernelTool)]) -> String {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_tool(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match super::try_parse_cached::<ToolArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj tool: {e}"));
-            }
+        let parsed = match super::parse_args::<ToolArgs>("tool", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             ToolCommand::List { context, loaded } => self.tool_list(context.as_deref(), loaded, caller).await,
@@ -359,10 +350,7 @@ mod tests {
     use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
     use crate::mcp::{Capability, ContextToolBinding};
     use kaijutsu_types::{DocKind, PrincipalId};
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     async fn dispatcher() -> KjDispatcher {
         let d = test_dispatcher().await;

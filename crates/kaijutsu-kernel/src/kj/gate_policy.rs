@@ -2762,6 +2762,7 @@ fn is_kj_help(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kj::test_helpers::character_row;
 
     fn plan(source: &str) -> Vec<PlannedStatement> {
         kaish_kernel::ast::plan::plan_program(source)
@@ -2951,15 +2952,7 @@ mod tests {
                 .lock()
                 .insert_character(&crate::kernel_db::CharacterRow {
                     rc_dir: Some("coder".into()),
-                    console_ctx: None,
-                    mcp_hub_ctx: None,
-                    principal_id,
-                    name: name.into(),
-                    created_at: 0,
-                    retired_at: None,
-                    handoff_ctx: None,
-                    root_ctx: None,
-                    root: false,
+                    ..character_row(principal_id, name)
                 })
                 .unwrap();
         }
@@ -4022,9 +4015,9 @@ uncovered = "allow"
         let db = KernelDb::open(":memory:").unwrap();
         for (name, retired_at) in live.iter().map(|n| (n, None)).chain(retired.iter().map(|n| (n, Some(1)))) {
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: PrincipalId::new(), name: name.to_string(), created_at: 0, retired_at,
-                handoff_ctx: None, root_ctx: None, root: false, rc_dir: Some(name.to_string()),
-                console_ctx: None, mcp_hub_ctx: None,
+                retired_at,
+                rc_dir: Some(name.to_string()),
+                ..character_row(PrincipalId::new(), name.to_string())
             })
             .unwrap();
         }

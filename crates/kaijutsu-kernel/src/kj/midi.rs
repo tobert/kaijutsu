@@ -439,35 +439,24 @@ impl KjDispatcher {
                 MidiAccess::Closed => unreachable!("closed callers returned above"),
             };
         }
-        let parsed = match super::try_parse_cached::<MidiArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(access, MidiAccess::Inventory) {
-                    let leaf = argv.first().map(String::as_str).unwrap_or("");
-                    if matches!(leaf, "show" | "cat" | "send" | "identify" | "panic") {
-                        let verb = format!("midi {leaf}");
-                        return self.midi_denial(caller, &verb, Capability::House);
+        let parsed = match super::parse_args::<MidiArgs>("midi", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => {
+                if !matches!(access, MidiAccess::Inventory) {
+                    return answer;
+                }
+                // `listen` is refused a house leaf however it parsed, and reads
+                // only the inventory's help.
+                let leaf = argv.first().map(String::as_str).unwrap_or("");
+                if matches!(leaf, "show" | "cat" | "send" | "identify" | "panic") {
+                    return self.midi_denial(caller, &format!("midi {leaf}"), Capability::House);
+                }
+                return match answer {
+                    KjResult::Ok { .. } if !matches!(leaf, "list" | "ls") => {
+                        KjResult::ok_ephemeral(midi_inventory_help(), ContentType::Plain)
                     }
-                }
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return match access {
-                        MidiAccess::Full => KjResult::ok_ephemeral(e.to_string(), ContentType::Plain),
-                        MidiAccess::Inventory => {
-                            let leaf = argv.first().map(String::as_str).unwrap_or("");
-                            if matches!(leaf, "list" | "ls") {
-                                KjResult::ok_ephemeral(e.to_string(), ContentType::Plain)
-                            } else {
-                                KjResult::ok_ephemeral(midi_inventory_help(), ContentType::Plain)
-                            }
-                        }
-                        MidiAccess::Closed => self.midi_denial(caller, "midi", Capability::Listen),
-                    };
-                }
-                return KjResult::Err(format!("kj midi: {e}"));
+                    answer => answer,
+                };
             }
         };
         // Parsed gate: `listen` reaches only the presence-backed inventory and
@@ -939,10 +928,6 @@ mod tests {
     use super::*;
     use crate::kj::KjResult;
     use crate::kj::test_helpers::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[test]
     fn canonical_accepts_bare_and_full_rejects_nesting() {

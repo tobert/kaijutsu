@@ -3,11 +3,11 @@
 
 use clap::{Parser, Subcommand};
 use kaijutsu_cas::ContentStore;
-use kaijutsu_types::{ContentType, ContextId};
+use kaijutsu_types::ContextId;
 
 use super::effect::{Classify, Effect};
 use super::gate_policy::{self, GateConfig, JudgeMode};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::model_resolution::{self, GuardianLookup, GuardianSource, ResolvedGuardian};
 use crate::vfs::VfsOps;
 
@@ -106,21 +106,9 @@ impl Classify for GateArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_gate(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<GateArgs>();
-        }
-        let parsed = match super::try_parse_cached::<GateArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj gate: {e}"));
-            }
+        let parsed = match super::parse_or_help::<GateArgs>("gate", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             GateCommand::Status { context, character } => {
@@ -919,10 +907,8 @@ fn parse_duration_ms(s: &str) -> Result<i64, String> {
 mod tests {
     use super::*;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
-
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|s| (*s).to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
 
     #[tokio::test]
     async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {
@@ -1158,16 +1144,8 @@ mod tests {
         d.kernel_db()
             .lock()
             .insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "sentinel".into(),
                 rc_dir: Some("guardian".into()),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                root: false,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "sentinel")
             })
             .unwrap();
         let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);

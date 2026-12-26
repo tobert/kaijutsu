@@ -1,11 +1,11 @@
 //! Workspace subcommands: list, show, create, add, bind, remove.
 
 use clap::{Parser, Subcommand};
-use kaijutsu_types::{ContentType, WorkspaceId};
+use kaijutsu_types::WorkspaceId;
 
 use crate::kernel_db::{WorkspacePathRow, WorkspaceRow};
 
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -69,21 +69,9 @@ enum WorkspaceCommand {
 
 impl KjDispatcher {
     pub(crate) fn dispatch_workspace(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<WorkspaceArgs>();
-        }
-        let parsed = match super::try_parse_cached::<WorkspaceArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj workspace: {e}"));
-            }
+        let parsed = match super::parse_or_help::<WorkspaceArgs>("workspace", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         // Workspace mutation is operator authority; list/show stay ungated.
@@ -353,10 +341,6 @@ impl Classify for WorkspaceCommand {
 mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[tokio::test]
     async fn workspace_list_empty() {

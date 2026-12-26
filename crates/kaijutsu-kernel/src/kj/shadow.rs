@@ -23,7 +23,8 @@ use crate::llm::{ContentBlock, Message, MessageContent};
 
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::distill::OneShotFailure;
+use super::{KjCaller, KjDispatcher, KjResult};
 
 /// How long `kj shadow describe` waits for the model's description. A request
 /// that has not answered by then is an error and writes no rendition.
@@ -108,20 +109,9 @@ struct Described {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_shadow(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<ShadowArgs>();
-        }
-        let parsed = match super::try_parse_cached::<ShadowArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj shadow: {e}"));
-            }
+        let parsed = match super::parse_or_help::<ShadowArgs>("shadow", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         match parsed.command {
             ShadowCommand::List { context } => self.shadow_list(context.as_deref(), caller),
@@ -556,9 +546,8 @@ impl KjDispatcher {
         Ok((block, indexed.get()))
     }
 
-    /// One model call on the shadow's `model` slot, recorded as a turn of the
-    /// shadow's performer before it is made, and bounded by
-    /// `timeout`. The reply is the description text.
+    /// One model call on the shadow's `model` slot, a turn of the shadow's
+    /// performer bounded by `timeout`. The reply is the description text.
     #[allow(clippy::too_many_arguments)]
     async fn call_describer(
         &self,
@@ -571,74 +560,30 @@ impl KjDispatcher {
         messages: Vec<Message>,
         timeout: Duration,
     ) -> Result<String, String> {
-        let model = bound.slot.model.clone();
-        let db = self.kernel_db().clone();
-        let turn_id = kaijutsu_types::TurnId::new();
-        let row = db
-            .lock()
-            .begin_turn(&crate::TurnStart {
-                turn_id,
-                context_id: shadow,
-                performer,
-                role: crate::model_resolution::IMAGE.to_string(),
-                provider: bound.backend.clone(),
-                model: model.clone(),
-                started_at: kaijutsu_types::now_millis() as i64,
-            })
-            .map(|()| super::OpenTurnRow { db: db.clone(), turn_id, open: true })
-            .map_err(|e| format!("could not write the description's turn record: {e}. The call was not made."))?;
-        let slot = &bound.slot;
-        let tunables = crate::llm::SlotTunables {
-            hosted: Vec::new(),
-            max_tokens: None,
-            temperature: slot.temperature,
-            top_p: slot.top_p,
-            effort: slot.effort.clone(),
-            thinking_budget: slot.thinking_budget.and_then(|v| u64::try_from(v).ok()),
-            thinking_style: slot.thinking_style.clone(),
-            verbosity: None,
-            reasoning_summary: None, replay_phase: None,
-            decide: None,
+        let model = &bound.slot.model;
+        let call = super::distill::OneShot {
+            provider,
+            bound,
+            context: shadow,
+            performer,
+            role: crate::model_resolution::IMAGE,
+            spend: "describe",
+            what: "description",
+            max_tokens,
+            system: instruction,
+            messages,
+            timeout: Some(timeout),
         };
-        let opts = crate::llm::apply_tunables(
-            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
-                .with_system(instruction)
-                .with_origin(crate::llm::session::Origin::turn(shadow, turn_id)),
-            &tunables,
-        );
-        let reply = match tokio::time::timeout(timeout, provider.prompt_messages(opts, messages)).await {
-            Ok(reply) => reply,
-            Err(_) => Err(crate::llm::OneShotError::from(crate::llm::LlmError::NetworkError(format!(
-                "no description within {timeout:?} (DESCRIBE_TIMEOUT)"
-            )))),
-        };
-        let empty = matches!(&reply, Ok(reply) if reply.text.trim().is_empty());
-        let (usage, stop_reason) = match &reply {
-            Ok(reply) if empty => (Some(&reply.usage), "failed"),
-            Ok(reply) => (
-                Some(&reply.usage),
-                crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref()).as_str(),
-            ),
-            Err(failed) => (failed.usage.as_ref(), "failed"),
-        };
-        let recorded = usage.map_or(Ok(()), |usage| {
-            crate::runtime::llm_stream::record_turn_spend(
-                &db, Some(turn_id), "describe", provider.name(), &model,
-                usage.input_tokens, usage.output_tokens, &usage.extra,
-            ).map(|_| ())
-        });
-        let record = recorded
-            .and(row.finish(stop_reason))
-            .map_err(|e| format!("could not write the description's turn record: {e}"));
-        if let Err(error) = &record {
-            tracing::error!(context = %shadow, turn = %turn_id, "{error}");
-        }
-        let reply = reply.map_err(|e| format!("{}/{model} failed: {e}", bound.backend))?;
-        record?;
-        if empty {
-            return Err(format!("{}/{model} returned an empty description; no rendition was written", bound.backend));
-        }
-        Ok(reply.text)
+        self.one_shot_turn(call).await.map_err(|failure| match failure {
+            OneShotFailure::Record(e) => e,
+            OneShotFailure::Call(e) => format!("{}/{model} failed: {e}", bound.backend),
+            OneShotFailure::TimedOut(limit) => {
+                format!("{}/{model} failed: no description within {limit:?} (DESCRIBE_TIMEOUT)", bound.backend)
+            }
+            OneShotFailure::Empty => {
+                format!("{}/{model} returned an empty description; no rendition was written", bound.backend)
+            }
+        })
     }
 }
 
@@ -679,10 +624,6 @@ mod tests {
     use super::*;
     use crate::kj::test_helpers::*;
     use crate::llm::{council, Provider};
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     const PICTURE: &[u8] = b"not really a png";
 
@@ -753,8 +694,8 @@ mod tests {
         let performer = PrincipalId::new();
         let db = d.kernel_db().lock();
         db.insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: performer,
-            name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            rc_dir: Some("kohai".into()),
+            ..character_row(performer, name)
         })
         .unwrap();
         let mut entries = vec![("model", "mock", "mock-model")];
@@ -985,15 +926,7 @@ mod tests {
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
                 rc_dir: Some("kohai".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                principal_id: performer,
-                name: "describer-unreg".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: false,
+                ..character_row(performer, "describer-unreg")
             })
             .unwrap();
             db.seed_test_slot_entries(performer, &[("model", "mock", "mock-model"), ("image", "unreg", "qwen")]).unwrap();
@@ -1014,15 +947,7 @@ mod tests {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
                 rc_dir: Some("kohai".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                principal_id: no_max_performer,
-                name: "describer-nomax".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: false,
+                ..character_row(no_max_performer, "describer-nomax")
             })
             .unwrap();
             db.seed_test_slot_entries(no_max_performer, &[("model", "mock", "mock-model")]).unwrap();

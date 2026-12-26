@@ -13,7 +13,7 @@
 use clap::{Parser, Subcommand};
 
 use super::effect::{Classify, Effect};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 use crate::mcp::{Capability, InstanceId};
 
 #[derive(Parser, Debug)]
@@ -63,24 +63,9 @@ fn write_cap() -> Capability {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_swap(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        if argv.is_empty() {
-            return clap_help_for::<SwapArgs>();
-        }
-        let parsed = match super::try_parse_cached::<SwapArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(
-                        e.to_string(),
-                        kaijutsu_types::ContentType::Plain,
-                    );
-                }
-                return KjResult::Err(format!("kj swap: {e}"));
-            }
+        let parsed = match super::parse_or_help::<SwapArgs>("swap", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
 
         match parsed.command {
@@ -612,9 +597,5 @@ mod tests {
             "unsaved-edit",
             "the ZQ'd-away rollback must be flushable on a config path too"
         );
-    }
-
-    fn s(v: &str) -> String {
-        v.to_string()
     }
 }

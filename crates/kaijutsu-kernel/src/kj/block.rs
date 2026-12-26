@@ -7,7 +7,7 @@ use kaijutsu_types::{BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAME
 use crate::block_tools::{CommitEditError, EditError, EditOp as LineEdit, commit_block_edit};
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -269,23 +269,9 @@ impl KjDispatcher {
     pub(crate) async fn dispatch_block(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // No argv → render help (clap reports DisplayHelp from `--help`; this
         // covers bare `kj block` for parity with the old hand-rolled path).
-        if argv.is_empty() {
-            return clap_help_for::<BlockArgs>();
-        }
-        let parsed = match super::try_parse_cached::<BlockArgs, _, _>(argv) {
-            Ok(p) => p,
-            Err(e) => {
-                // `--help` / `-h` requests come through as DisplayHelp errors;
-                // route them to ok-ephemeral so kaish prints them and exits 0.
-                if matches!(
-                    e.kind(),
-                    clap::error::ErrorKind::DisplayHelp
-                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) {
-                    return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-                }
-                return KjResult::Err(format!("kj block: {e}"));
-            }
+        let parsed = match super::parse_or_help::<BlockArgs>("block", argv) {
+            Ok(parsed) => parsed,
+            Err(answer) => return answer,
         };
         // Block mutations are gated on the matching `builtin.block` tool cap —
         // the kj surface checks the same capability the MCP tool would, so a
@@ -1968,51 +1954,11 @@ impl Classify for EditOp {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::{insert_text_block, register_context_with_doc};
     use super::*;
     use clap::CommandFactory;
     use crate::kj::test_helpers::*;
-    use kaijutsu_types::{BlockKind, ContentType, DocKind, PrincipalId, Role as TypesRole, Status};
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    /// `test_helpers::register_context` only registers in KernelDb. Production
-    /// `create_context` (server/src/rpc.rs) also calls
-    /// `BlockStore::create_document` — block ops need that. Wrap both.
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> kaijutsu_types::ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
-
-    /// Insert a Text block directly via BlockStore so block_read tests have
-    /// real content to slice. Returns the inserted block id.
-    fn insert_text_block(
-        d: &crate::kj::KjDispatcher,
-        ctx: kaijutsu_types::ContextId,
-        content: &str,
-    ) -> kaijutsu_types::BlockId {
-        d.block_store()
-            .insert_block_as(
-                ctx,
-                None,
-                None,
-                TypesRole::User,
-                BlockKind::Text,
-                content,
-                Status::Done,
-                ContentType::Plain,
-                None,
-            )
-            .expect("insert_block_as")
-    }
+    use kaijutsu_types::{BlockKind, ContentType, PrincipalId, Role as TypesRole, Status};
 
     /// Held drifts, planted as the console does: pending, awaiting the person.
     fn plant_held(d: &crate::kj::KjDispatcher, ctx: kaijutsu_types::ContextId, text: &str) {
@@ -2076,8 +2022,9 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("console"), PrincipalId::new());
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: None, console_ctx: Some(ctx), mcp_hub_ctx: None, principal_id: PrincipalId::new(), name: "console-owner".into(),
-            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+            console_ctx: Some(ctx),
+            root: true,
+            ..character_row(PrincipalId::new(), "console-owner")
         }).expect("insert the console's character");
         insert_text_block(&d, ctx, "public one");
         plant_held(&d, ctx, SECRET);
@@ -3322,10 +3269,7 @@ mod tests {
         insert_cas_asset_block(&d, ctx, b"MThd two", "audio/midi", Some(midi));
         let c = caller_with_context(ctx);
         let reader = c.inv.actor_id;
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-            principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
-            root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-        }).unwrap();
+        d.kernel_db().lock().insert_character(&character_row(reader, "reader")).unwrap();
         let list = [s("block"), s("list"), s("--content-type"), s("audio/midi")];
         let latest = [s("block"), s("cat"), s("--latest"), s("audio/midi")];
         let reads = || d.kernel_db().lock().cas_reads(Some(reader), None, 10).unwrap();
