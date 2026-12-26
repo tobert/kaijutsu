@@ -238,11 +238,19 @@ pub enum ClassifyError {
 /// the builtin strips them before dispatch). Runs no handler and touches no
 /// kernel state.
 pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
-    let mut argv = argv.to_vec();
-    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
-    let matches = cached_kj_args_command().try_get_matches_from(argv)?;
+    let matches = cached_kj_args_command().try_get_matches_from(parser_argv(argv))?;
     let parsed = KjArgs::from_arg_matches(&matches)?;
     Ok(parsed.command.effect())
+}
+
+// Match dispatch order: lift the root flags before checking for extra help.
+fn parser_argv(argv: &[String]) -> Vec<String> {
+    let mut argv = argv.to_vec();
+    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
+    if argv.last().is_some_and(|word| word == "help") {
+        return super::parse::normalize_trailing_help(&argv);
+    }
+    argv
 }
 
 /// The reads a caller who does not hold the named context may run quietly.
@@ -282,11 +290,10 @@ const QUIET_READS: &[(&str, &[&str])] = &[
 /// spells `help` (`--name help`) runs as the command it is.
 pub fn is_help_request(argv: &[String]) -> bool {
     // The dispatcher answers these before it looks at any verb, ignoring the rest.
+    let argv = parser_argv(argv);
     if argv.first().is_some_and(|word| matches!(word.as_str(), "help" | "--help" | "-h")) {
         return true;
     }
-    let mut argv = super::parse::normalize_trailing_help(argv);
-    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
     matches!(
         cached_kj_args_command().try_get_matches_from(argv),
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp
@@ -298,11 +305,10 @@ pub fn is_help_request(argv: &[String]) -> bool {
 /// that is not a help request, and for the dispatcher's own `help`, which is
 /// the dispatcher's text to render.
 pub fn render_help(argv: &[String]) -> Option<String> {
+    let argv = parser_argv(argv);
     if argv.first().is_some_and(|word| matches!(word.as_str(), "help" | "--help" | "-h")) {
         return None;
     }
-    let mut argv = super::parse::normalize_trailing_help(argv);
-    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
     match cached_kj_args_command().try_get_matches_from(argv) {
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => Some(error.render().to_string()),
         _ => None,
@@ -424,7 +430,7 @@ pub(crate) fn cached_kj_args_command() -> clap::Command {
 /// current node's subcommands (`Command::find_subcommand`, which checks
 /// name and aliases both). The walk stops at the first token that is not a
 /// subcommand of the current node; the path so far is the leaf, and the
-/// first remaining token that does not start with `-` is the target.
+/// first remaining non-flag word (or first operand after `--`) is the target.
 ///
 /// Returns `None` when no subcommand matches at all — an unrecognized verb.
 pub fn leaf_path(argv: &[String]) -> Option<(String, Option<String>)> {
@@ -447,7 +453,11 @@ pub fn leaf_path(argv: &[String]) -> Option<(String, Option<String>)> {
     if path.is_empty() {
         return None;
     }
-    let target = argv[i..].iter().find(|t| !t.starts_with('-')).cloned();
+    let mut rest = argv[i..].iter();
+    let target = match rest.find(|word| *word == "--" || !word.starts_with('-')) {
+        Some(marker) if marker == "--" => rest.next(),
+        word => word,
+    }.cloned();
     Some((path.join(" "), target))
 }
 

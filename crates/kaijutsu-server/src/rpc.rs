@@ -7384,8 +7384,7 @@ mod kj_rpc_tests {
             &["context", "create", "--help"][..], &["context", "create", "x", "help"][..],
             &["context", "archive", "abc", "--confirm", "--help"][..], &["cas", "ls", "-h"][..],
             &["drive", ".", "--prompt", "p", "--help"][..],
-            // A trailing bare `help` is rewritten to `--help` by the dispatcher too.
-            &["context", "rename", "help"][..],
+            &["context", "help"][..],
         ] {
             assert!(is_help_request(&argv(helped)), "{helped:?}");
             assert!(needs_no_context_authority(&argv(helped)), "{helped:?}");
@@ -7393,6 +7392,7 @@ mod kj_rpc_tests {
         for ran in [
             &[][..], &["context", "create", "x", "--name", "help"][..], &["context", "rename", "help", "--context", "abc"][..],
             &["context", "archive", "abc", "--confirm"][..], &["cas", "ls"][..], &["nonsense", "--help"][..],
+            &["context", "rename", "help"][..], &["drift", "push", "dest", "please", "help"][..],
         ] {
             assert!(!is_help_request(&argv(ran)), "{ran:?}");
         }

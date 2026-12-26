@@ -295,8 +295,8 @@ async fn dispatch_and_report(
         // Direct dispatcher path uses kj's Latch confirmation; exit 2 matches `kj` builtin.
         KjResult::Latch { command, target, message } => {
             let target_line = if target.is_empty() { String::new() } else { format!("\nTarget: {target}") };
-            let hint = format!("kj {} --confirm", argv.join(" "));
-            eprintln!("{command}: confirmation required ({message}){target_line}\nTo confirm, run: {hint}");
+            let hint = kaijutsu_kernel::runtime::kj_builtin::confirm_hint(argv);
+            eprintln!("{command}: confirmation required ({message}){target_line}\nTo confirm, use this kj command (shown in kaish): {hint}");
             ExitCode::from(2)
         }
     }

@@ -594,9 +594,6 @@ impl KjDispatcher {
             return KjResult::Err(self.help_for(caller));
         }
 
-        // Footgun guard: a trailing bare `help` (e.g. `kj context create help`)
-        // would otherwise bind as a positional (the character "help"). Rewrite it to `--help` so clap renders the leaf's help. Flag
-        // values (`--name help`) and non-trailing positionals are left intact.
         let argv_owned = parse::normalize_trailing_help(argv);
         let argv = argv_owned.as_slice();
 
@@ -2171,9 +2168,7 @@ mod unjoined_context_tests {
 
 #[cfg(test)]
 mod help_footgun_tests {
-    //! Regression: a trailing bare `help` after a creative/destructive verb must
-    //! render the leaf's clap help, NOT bind as a positional value (which used to
-    //! silently mint a context named "help").
+    //! Explicit help runs nothing; positional values belong to their verb.
 
     use super::test_helpers::*;
     use super::*;
@@ -2188,7 +2183,7 @@ mod help_footgun_tests {
         let caller = test_caller();
 
         let result = d
-            .dispatch(&[s("context"), s("create"), s("help")], &caller)
+            .dispatch(&[s("context"), s("create"), s("help"), s("--help")], &caller)
             .await;
 
         // It rendered help (ephemeral Ok), not a creation/switch result.
@@ -2215,7 +2210,7 @@ mod help_footgun_tests {
             .expect("db query ok");
         assert!(
             created.is_none(),
-            "`kj context create help` must not mint a context labelled 'help'"
+            "`kj context create 'help' --help` must not create a context"
         );
     }
 
