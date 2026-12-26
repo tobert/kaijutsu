@@ -28,7 +28,11 @@ mod tests {
         let start = Instant::now();
         let result = d.wait_topic_with("./queue", Some(1), schedule(3), &caller, closed).await;
         assert_eq!(start.elapsed(), Duration::from_secs(3));
-        assert!(matches!(result, KjResult::Ok { data: Some(data), .. } if data["reason"] == "timeout"));
+        assert!(matches!(result, KjResult::Ok { data: Some(ref data), .. }
+            if data["reason"] == "timeout" && data["cursor"] == 1), "{:?}", result.message());
+        let message = result.message();
+        assert!(message.contains("[timeout; cursor 1]"), "{message}");
+        assert!(message.contains("Timeout reached."), "{message}");
 
         let mut wait = std::pin::pin!(d.wait_topic_with("./queue", Some(1), schedule(60), &caller, closed));
         assert!(futures::poll!(wait.as_mut()).is_pending());
@@ -96,6 +100,9 @@ impl KjDispatcher {
                 data["cursor"] = cursor.into();
                 data["reason"] = reason.into();
                 message.push_str(&format!("\n[{}; cursor {}]", reason, cursor));
+                if reason == "timeout" {
+                    message.push_str("\nTimeout reached.");
+                }
                 return result;
             };
             // A closed receiver stays ready. Disable it and reread just this

@@ -25,6 +25,11 @@ short peek, or `--timeout 0` to poll once: a wait that reaches its timeout
 reports the operation's status (`running`) and exits 0, not an error.
 `kj wait --ask '<id>'` reports the approval decision, not the command outcome.
 
+That deadline clamp applies to local foreground `shell` calls, where the local
+watchdog enforces `timeout_ms`. On an execution-bound context, `KernelKj`
+commands have no local watchdog; workspace programs are bounded by the remote
+execution provider's own timeout.
+
 ## End a turn with `kj yield`
 
 `kj yield` ends the model's turn. Send it as the only tool call of a reply,

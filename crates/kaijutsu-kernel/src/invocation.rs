@@ -88,6 +88,11 @@ impl ShellOrigin {
     }
 }
 
+/// Execution-start deadline for a foreground shell tool call, shared between
+/// the watchdog that cancels the call and `kj wait` inside it. The cell is
+/// empty until execution starts; a background call never fills it.
+pub(crate) type ShellDeadlineCell = std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>;
+
 #[derive(Clone, Debug)]
 pub struct Invocation {
     /// Authenticated requester: attribution and the redemption identity,

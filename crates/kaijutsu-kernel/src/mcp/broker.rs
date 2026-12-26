@@ -4752,6 +4752,7 @@ mod tests {
             call: CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id()),
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
+            shell_deadline: None,
             judged: Vec::new(),
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);
@@ -4798,6 +4799,7 @@ mod tests {
             call: CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id()),
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
+            shell_deadline: None,
             judged: Vec::new(),
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);

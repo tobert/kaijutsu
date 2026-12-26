@@ -822,6 +822,26 @@ mod tests {
         assert!(parse_timeout_seconds("-1").is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn wait_budget_honors_an_explicit_short_timeout_and_clamps_to_the_shell_deadline() {
+        let inv = crate::invocation::Invocation::new(
+            kaijutsu_types::PrincipalId::new(),
+            Some(kaijutsu_types::ContextId::new()),
+            kaijutsu_types::SessionId::new(),
+        );
+        let now = Instant::now();
+        let far = KjCaller::new(inv.clone().with_shell_deadline(Some(now + Duration::from_secs(10))));
+        assert_eq!(wait_budget(3, &far), Duration::from_secs(3), "an explicit shorter timeout wins");
+        let near = KjCaller::new(inv.clone().with_shell_deadline(Some(now + Duration::from_secs(2))));
+        assert_eq!(
+            wait_budget(120, &near),
+            Duration::from_secs(2) - SHELL_DEADLINE_MARGIN,
+            "a longer request clamps below the shared shell deadline"
+        );
+        let unclamped = KjCaller::new(inv);
+        assert_eq!(wait_budget(120, &unclamped), Duration::from_secs(120));
+    }
+
     /// The actual live bug: `kj wait --timeout 20m` used to be refused with
     /// "invalid digit found in string" because the clap field was a bare
     /// `u64`.

@@ -162,7 +162,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
         origin: Option<crate::invocation::ShellOrigin>,
-        shell_deadline: Option<tokio::time::Instant>,
+        shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
     ) -> Result<Self> {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
