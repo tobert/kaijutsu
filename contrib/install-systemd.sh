@@ -51,6 +51,7 @@ Delegate=cpu io memory pids
 # Size --exec-memory-max strictly below MemoryMax (for example, 32G under 40G)
 # so exec/ hits its own ceiling before ancestor OOM can select service/.
 # MemoryMax=40G
+# Do not set OOMScoreAdjust=-1000: children inherit it and become unkillable under exec/memory.max.
 
 # Environment
 Environment=RUST_LOG=info

@@ -60,8 +60,8 @@ pub(crate) struct SystemArgs {
 #[derive(Subcommand, Debug)]
 enum SystemCommand {
     /// Report whether the kernel is quiesced, how many turns are in flight,
-    /// and how many asks are waiting on their reviewers. Also reports the
-    /// kernel database's file size, freelist and write-ahead log.
+    /// how many asks are waiting on their reviewers, database size, and
+    /// process confinement status (`service/` vs `exec/`).
     Status {
         /// Also list the largest tables, by bytes. Reads every page of the
         /// database file on a separate connection, so it can take seconds
@@ -220,6 +220,8 @@ impl KjDispatcher {
             db_line.push_str(&format!(", wal {}", human_bytes(wal)));
         }
         lines.push(db_line);
+        let confinement = self.kernel().confinement().snapshot_telemetry();
+        lines.extend(format_confinement_lines(&confinement));
         let mut storage_data = serde_json::json!({
             "file_bytes": summary.file_bytes,
             "page_size": summary.page_size,
@@ -256,6 +258,7 @@ impl KjDispatcher {
         }
         let data = serde_json::json!({
             "storage": storage_data,
+            "confinement": confinement,
             "quiesced": quiesced.is_some(),
             "quiesced_by": quiesced.as_ref().map(|q| q.quiesced_by.to_hex()),
             "quiesced_by_name": owner,
@@ -437,6 +440,79 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn format_confinement_lines(telemetry: &kaijutsu_confinement::ConfinementTelemetry) -> Vec<String> {
+    let status = &telemetry.status;
+    let mut lines = Vec::new();
+    match status.kind {
+        kaijutsu_confinement::BackendKind::CgroupV2 => {
+            let ctrls = if status.controllers.is_empty() {
+                "none".to_string()
+            } else {
+                status.controllers.join(", ")
+            };
+            let anchor = status.anchor_path.as_deref().unwrap_or("-");
+            lines.push(format!("confinement: cgroup-v2 (controllers: {ctrls}; anchor: {anchor})"));
+        }
+        kaijutsu_confinement::BackendKind::ProcessPriority => {
+            match status.degraded_reason.as_deref() {
+                Some(reason) => lines.push(format!("confinement: process-priority (degraded: {reason})")),
+                None => lines.push("confinement: process-priority".to_string()),
+            }
+        }
+    }
+    for (name, stats) in [("service", &telemetry.service), ("exec", &telemetry.exec)] {
+        if let Some(s) = stats {
+            let mut parts = Vec::new();
+            if let Some(u) = s.cpu_usage_usec {
+                match (s.cpu_nr_throttled, s.cpu_throttled_usec) {
+                    (Some(nr), Some(tu)) => parts.push(format!("cpu {u}us (throttled {nr}/{tu}us)")),
+                    _ => parts.push(format!("cpu {u}us")),
+                }
+            }
+            if let Some(cur) = s.memory_current {
+                let mut mem = format!("mem {}", human_bytes(cur));
+                let mut details = Vec::new();
+                if let Some(peak) = s.memory_peak {
+                    details.push(format!("peak {}", human_bytes(peak)));
+                }
+                if let Some(kills) = s.memory_oom_kills {
+                    details.push(format!("oom_kill {kills}"));
+                }
+                if !details.is_empty() {
+                    mem.push_str(&format!(" ({})", details.join(", ")));
+                }
+                parts.push(mem);
+            }
+            if let Some(cur) = s.pids_current {
+                match s.pids_peak {
+                    Some(peak) => parts.push(format!("pids {cur}/{peak}")),
+                    None => parts.push(format!("pids {cur}")),
+                }
+            }
+            if s.io_rbytes.is_some() || s.io_wbytes.is_some() {
+                let r = s.io_rbytes.map(human_bytes).unwrap_or_else(|| "-".to_string());
+                let w = s.io_wbytes.map(human_bytes).unwrap_or_else(|| "-".to_string());
+                parts.push(format!("io r={r} w={w}"));
+            }
+            if s.psi_cpu_some_avg10.is_some()
+                || s.psi_memory_some_avg10.is_some()
+                || s.psi_io_some_avg10.is_some()
+            {
+                let cpu = s.psi_cpu_some_avg10.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string());
+                let mem = s.psi_memory_some_avg10.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string());
+                let io = s.psi_io_some_avg10.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string());
+                parts.push(format!("psi cpu={cpu} mem={mem} io={io}"));
+            }
+            if parts.is_empty() {
+                lines.push(format!("  {name}: (no stats)"));
+            } else {
+                lines.push(format!("  {name}: {}", parts.join(", ")));
+            }
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use crate::kj::test_helpers::*;
@@ -501,6 +577,61 @@ mod tests {
     fn status_help_names_the_storage_flag() {
         let help = super::super::effect::render_help(&["system".into(), "status".into(), "--help".into()]).unwrap();
         assert!(help.contains("--storage"), "{help}");
+        assert!(help.contains("confinement"), "{help}");
+    }
+
+    #[tokio::test]
+    async fn status_reports_confinement_in_text_and_json() {
+        let d = test_dispatcher().await;
+        let caller = test_caller();
+        let super::KjResult::Ok { message, data: Some(data), .. } = system(&d, &caller, &["status"]).await else {
+            panic!("status")
+        };
+        assert!(message.contains("confinement: process-priority (degraded: noop for tests)"), "{message}");
+        assert_eq!(data["confinement"]["status"]["kind"], "ProcessPriority");
+        assert_eq!(data["confinement"]["status"]["degraded_reason"], "noop for tests");
+        assert!(data["confinement"]["service"].is_null(), "{data}");
+        assert!(data["confinement"]["exec"].is_null(), "{data}");
+    }
+
+    #[test]
+    fn format_confinement_lines_renders_cgroup_v2_stats() {
+        let telemetry = kaijutsu_confinement::ConfinementTelemetry {
+            status: kaijutsu_confinement::BackendStatus {
+                kind: kaijutsu_confinement::BackendKind::CgroupV2,
+                degraded_reason: None,
+                anchor_path: Some("/sys/fs/cgroup/example.scope".to_string()),
+                controllers: vec!["cpu".into(), "memory".into(), "io".into(), "pids".into()],
+            },
+            service: Some(kaijutsu_confinement::CgroupStats {
+                cpu_usage_usec: Some(5000),
+                memory_current: Some(2 * 1024 * 1024),
+                memory_peak: Some(4 * 1024 * 1024),
+                memory_oom_kills: Some(0),
+                pids_current: Some(5),
+                pids_peak: Some(8),
+                ..Default::default()
+            }),
+            exec: Some(kaijutsu_confinement::CgroupStats {
+                cpu_usage_usec: Some(9000),
+                cpu_nr_throttled: Some(2),
+                cpu_throttled_usec: Some(300),
+                memory_current: Some(16 * 1024 * 1024),
+                memory_peak: Some(32 * 1024 * 1024),
+                memory_oom_kills: Some(1),
+                io_rbytes: Some(4 * 1024 * 1024),
+                io_wbytes: Some(8 * 1024 * 1024),
+                pids_current: Some(3),
+                pids_peak: Some(7),
+                psi_cpu_some_avg10: Some(1.25),
+                psi_memory_some_avg10: Some(0.50),
+                psi_io_some_avg10: Some(0.0),
+            }),
+        };
+        let lines = super::format_confinement_lines(&telemetry).join("\n");
+        assert!(lines.contains("confinement: cgroup-v2 (controllers: cpu, memory, io, pids; anchor: /sys/fs/cgroup/example.scope)"), "{lines}");
+        assert!(lines.contains("  service: cpu 5000us, mem 2.0 MiB (peak 4.0 MiB, oom_kill 0), pids 5/8"), "{lines}");
+        assert!(lines.contains("  exec: cpu 9000us (throttled 2/300us), mem 16.0 MiB (peak 32.0 MiB, oom_kill 1), pids 3/7, io r=4.0 MiB w=8.0 MiB, psi cpu=1.25 mem=0.50 io=0.00"), "{lines}");
     }
 
     #[tokio::test]

@@ -48,6 +48,8 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 struct Cli {
     #[command(flatten)]
     paths: PathArgs,
+    #[command(flatten)]
+    confinement: ConfinementArgs,
     /// Serve a headless kernel: one that runs with little input from people,
     /// as under a harness. A coder's turn runs until it calls `done`, even
     /// when a person prompted it. Only the serving default reads this.
@@ -55,6 +57,150 @@ struct Cli {
     headless: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// Startup confinement mode and limits. Only the serving default reads these;
+/// values may also be set via the corresponding `KAIJUTSU_*` environment variables.
+#[derive(Args)]
+struct ConfinementArgs {
+    /// Process confinement mode: `auto` degrades once at startup to nice
+    /// fallback if no exclusive delegated cgroup v2 anchor exists; `required`
+    /// fails startup loudly. Env: KAIJUTSU_CONFINEMENT. Default: auto.
+    #[arg(long, value_enum, value_name = "MODE")]
+    confinement: Option<ConfinementModeArg>,
+
+    /// Hard memory ceiling (`memory.max`) for external commands in `exec/`,
+    /// in bytes or with K/M/G suffix (for example `32G`). Size strictly below
+    /// the unit's `MemoryMax`. Env: KAIJUTSU_EXEC_MEMORY_MAX.
+    #[arg(long, value_name = "BYTES")]
+    exec_memory_max: Option<String>,
+
+    /// Soft memory throttle threshold (`memory.high`) for `exec/`, in bytes
+    /// or with K/M/G suffix. Env: KAIJUTSU_EXEC_MEMORY_HIGH.
+    #[arg(long, value_name = "BYTES")]
+    exec_memory_high: Option<String>,
+
+    /// `cpu.weight` (1..=10000) for external commands in `exec/`.
+    /// Env: KAIJUTSU_EXEC_CPU_WEIGHT. Default: 50.
+    #[arg(long, value_name = "WEIGHT")]
+    exec_cpu_weight: Option<u16>,
+
+    /// `cpu.weight` (1..=10000) for the server and MCP servers in `service/`.
+    /// Env: KAIJUTSU_SERVICE_CPU_WEIGHT. Default: 200.
+    #[arg(long, value_name = "WEIGHT")]
+    service_cpu_weight: Option<u16>,
+
+    /// Maximum descendant PIDs (`pids.max`) inside `exec/`.
+    /// Env: KAIJUTSU_EXEC_PIDS_MAX. Default: 4096.
+    #[arg(long, value_name = "COUNT")]
+    exec_pids_max: Option<u64>,
+
+    /// Maximum concurrent external command launches admitted above `pre_exec`
+    /// migration. Env: KAIJUTSU_MAX_CONCURRENT_LAUNCHES. Default: 32.
+    #[arg(long, value_name = "COUNT")]
+    max_concurrent_launches: Option<usize>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ConfinementModeArg {
+    Auto,
+    Required,
+}
+
+impl From<ConfinementModeArg> for kaijutsu_confinement::ConfinementMode {
+    fn from(arg: ConfinementModeArg) -> Self {
+        match arg {
+            ConfinementModeArg::Auto => Self::Auto,
+            ConfinementModeArg::Required => Self::Required,
+        }
+    }
+}
+
+fn parse_byte_size(raw: &str, flag: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag}: empty byte size"));
+    }
+    let (digits, mult) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1024u64),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024 * 1024),
+        Some(b't' | b'T') => (&trimmed[..trimmed.len() - 1], 1024u64 * 1024 * 1024 * 1024),
+        _ => (trimmed, 1u64),
+    };
+    let n: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|e| format!("{flag}: invalid byte size '{raw}': {e}"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("{flag}: byte size '{raw}' overflows u64"))
+}
+
+fn env_var_opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_env<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String>
+where
+    T::Err: std::fmt::Display,
+{
+    match env_var_opt(name) {
+        Some(raw) => raw
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|e| format!("{name}: invalid value '{raw}': {e}")),
+        None => Ok(None),
+    }
+}
+
+fn resolve_confinement_config(
+    args: &ConfinementArgs,
+) -> Result<(kaijutsu_confinement::ConfinementMode, kaijutsu_confinement::ExecLimits), String> {
+    let mode = match args.confinement {
+        Some(m) => m.into(),
+        None => match env_var_opt("KAIJUTSU_CONFINEMENT").as_deref().map(str::trim) {
+            None | Some("auto") | Some("Auto") => kaijutsu_confinement::ConfinementMode::Auto,
+            Some("required") | Some("Required") => kaijutsu_confinement::ConfinementMode::Required,
+            Some(other) => {
+                return Err(format!(
+                    "KAIJUTSU_CONFINEMENT: expected 'auto' or 'required', got '{other}'"
+                ));
+            }
+        },
+    };
+    let mut limits = kaijutsu_confinement::ExecLimits::default();
+    if let Some(raw) = args.exec_memory_max.as_deref() {
+        limits.exec_memory_max_bytes = Some(parse_byte_size(raw, "--exec-memory-max")?);
+    } else if let Some(raw) = env_var_opt("KAIJUTSU_EXEC_MEMORY_MAX") {
+        limits.exec_memory_max_bytes = Some(parse_byte_size(&raw, "KAIJUTSU_EXEC_MEMORY_MAX")?);
+    }
+    if let Some(raw) = args.exec_memory_high.as_deref() {
+        limits.exec_memory_high_bytes = Some(parse_byte_size(raw, "--exec-memory-high")?);
+    } else if let Some(raw) = env_var_opt("KAIJUTSU_EXEC_MEMORY_HIGH") {
+        limits.exec_memory_high_bytes = Some(parse_byte_size(&raw, "KAIJUTSU_EXEC_MEMORY_HIGH")?);
+    }
+    if let Some(w) = args.exec_cpu_weight {
+        limits.exec_cpu_weight = w;
+    } else if let Some(w) = parse_env::<u16>("KAIJUTSU_EXEC_CPU_WEIGHT")? {
+        limits.exec_cpu_weight = w;
+    }
+    if let Some(w) = args.service_cpu_weight {
+        limits.service_cpu_weight = w;
+    } else if let Some(w) = parse_env::<u16>("KAIJUTSU_SERVICE_CPU_WEIGHT")? {
+        limits.service_cpu_weight = w;
+    }
+    if let Some(n) = args.exec_pids_max {
+        limits.exec_pids_max = Some(n);
+    } else if let Some(n) = parse_env::<u64>("KAIJUTSU_EXEC_PIDS_MAX")? {
+        limits.exec_pids_max = Some(n);
+    }
+    if let Some(n) = args.max_concurrent_launches {
+        limits.max_concurrent_launches = n;
+    } else if let Some(n) = parse_env::<usize>("KAIJUTSU_MAX_CONCURRENT_LAUNCHES")? {
+        limits.max_concurrent_launches = n;
+    }
+    Ok((mode, limits))
 }
 
 /// Flags every subcommand accepts, but only the serving default, `rc reseed`,
@@ -423,6 +569,29 @@ struct KjCliArgs {
 }
 
 fn main() -> ExitCode {
+    // Parse before configuring tracing or building the Tokio runtime so `kj`
+    // defaults to `warn` and confinement initializes while this process is
+    // still single-threaded.
+    let cli = Cli::parse();
+    let confinement = if cli.command.is_none() {
+        let (mode, limits) = match resolve_confinement_config(&cli.confinement) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("confinement: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match kaijutsu_confinement::ConfinementHandle::init(mode, limits) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eprintln!("confinement: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     // Worker threads need KAISH_RC_THREAD_STACK for the console genesis `create` rc chain.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("kaijutsu-server-worker")
@@ -430,12 +599,13 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("build the server's tokio runtime");
-    runtime.block_on(async_main())
+    runtime.block_on(async_main(cli, confinement))
 }
 
-async fn async_main() -> ExitCode {
-    // Parse before configuring tracing so `kj` defaults to `warn` unless RUST_LOG is set.
-    let cli = Cli::parse();
+async fn async_main(
+    cli: Cli,
+    confinement: Option<kaijutsu_confinement::ConfinementHandle>,
+) -> ExitCode {
     let is_kj = matches!(cli.command, Some(Command::Kj(_) | Command::Bootstrap(_)));
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(kaijutsu_server::offline::default_log_directive(is_kj)));
@@ -453,12 +623,34 @@ async fn async_main() -> ExitCode {
         None
     };
 
+    // `ConfinementHandle::init` ran before the tracing subscriber existed, so
+    // emit the selected backend or degradation reason once now.
+    if let Some(ref handle) = confinement {
+        let status = handle.backend_status();
+        match status.kind {
+            kaijutsu_confinement::BackendKind::CgroupV2 => {
+                tracing::info!(
+                    anchor = ?status.anchor_path,
+                    controllers = ?status.controllers,
+                    "process confinement active: cgroup-v2"
+                );
+            }
+            kaijutsu_confinement::BackendKind::ProcessPriority => {
+                tracing::warn!(
+                    reason = ?status.degraded_reason,
+                    "process confinement degraded once at startup: process-priority"
+                );
+            }
+        }
+    }
+
     let PathArgs { config_root, mount, rw_mount, port } = cli.paths;
 
     match cli.command {
         None => {
             let mode = if cli.headless { KernelMode::Headless } else { KernelMode::Interactive };
-            run_server(port, config_root, mount, rw_mount, mode).await
+            let confinement = confinement.expect("confinement initialized for serving mode");
+            run_server(port, config_root, mount, rw_mount, mode, confinement).await
         }
         Some(Command::Bootstrap(args)) => cmd_bootstrap(args, config_root, &mount, rw_mount).await,
         Some(Command::ConsolidateConsole { owner, replace }) => {
@@ -537,6 +729,7 @@ async fn run_server(
     mount: Vec<String>,
     rw_mount: Vec<PathBuf>,
     mode: KernelMode,
+    confinement: kaijutsu_confinement::ConfinementHandle,
 ) -> ExitCode {
     // Resolve config mounts before announcing startup.
     let mounts = match into_mounts(config_root, &mount) {
@@ -558,6 +751,7 @@ async fn run_server(
     };
     config.config_mounts = mounts;
     config.mode = mode;
+    config.confinement = confinement;
     let server = SshServer::new(config);
 
     if let Err(e) = server.run().await {

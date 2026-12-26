@@ -162,6 +162,7 @@ schemars = { version = "1.0", features = ["chrono04"] }
 tokio-util = { version = "0.7" }
 
 # Telemetry — W3C trace context injection into CallContext
+kaijutsu-confinement.workspace = true
 kaijutsu-telemetry.workspace = true
 kaijutsu-present.workspace = true
 
