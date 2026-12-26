@@ -20,7 +20,7 @@ use kaijutsu_kernel::flows::BlockFlow;
 use kaijutsu_kernel::hyoushigi::{
     Attachment, BeatAck, BeatCommand, BeatPolicy, BeatRequest, Body, Cadence, Cell, ClockKind,
     ContentRef, DeriverRegistry, MaterializeCursor, ResolverId, Span, TickClock, TrackSnapshot,
-    materialize_committed,
+    bpm_for_period, materialize_committed,
 };
 use kaijutsu_kernel::kernel_db::{
     ContextRow, PersistedAttachment, PersistedTrack,
@@ -163,10 +163,7 @@ fn poison_action(failures: u32) -> PoisonAction {
 fn transport_vars(playhead: Tick, beat_count: u64, policy: &BeatPolicy) -> [(String, String); 3] {
     // 0 beats_per_phrase means unphrased -> phrase 0.
     let phrase = beat_count.checked_div(policy.beats_per_phrase).unwrap_or(0);
-    // BPM from the beat period. Tempos are whole numbers in practice (the
-    // `kj transport tempo` verb takes integer BPM); round to the nearest.
-    let secs = policy.period.as_secs_f64();
-    let bpm = if secs > 0.0 { (60.0 / secs).round() as u64 } else { 0 };
+    let bpm = bpm_for_period(policy.period);
     [
         ("KJ_TICK".to_string(), playhead.get().to_string()),
         ("KJ_PHRASE".to_string(), phrase.to_string()),
@@ -442,11 +439,14 @@ impl BeatScheduler {
             let persisted_score = persisted.as_ref().and_then(|t| t.score_context_id);
             let seed = ctx_from_log.max(persisted_playhead.map(Tick::new).unwrap_or(Tick::ZERO));
             // Recover persisted clock/tempo on restart; `policy` only seeds a brand-new track.
-            let active_policy = match persisted.as_ref() {
-                Some(t) => BeatPolicy {
-                    period: Duration::from_millis(t.period_ms),
-                    beats_per_phrase: t.beats_per_phrase,
-                },
+            let persisted_period = match self.documents.db() {
+                Some(db) => db.lock().track_period(track_id.as_str()).map_err(|e| {
+                    format!("beat: attach to {}: reading persisted tempo: {e}", track_id.as_str())
+                })?,
+                None => None,
+            };
+            let active_policy = match persisted.as_ref().zip(persisted_period) {
+                Some((t, period)) => BeatPolicy { period, beats_per_phrase: t.beats_per_phrase },
                 None => policy,
             };
             let active_clock = match persisted.as_ref() {
@@ -592,7 +592,7 @@ impl BeatScheduler {
             score_context_id: Some(track.score_context),
             clock_kind: track.clock.kind_str().to_string(),
         };
-        let saved = db.lock().upsert_track(&row);
+        let saved = db.lock().upsert_track_with_period(&row, track.clock.period());
         if let Err(e) = saved {
             self.note_unsaved(format!("beat: failed to persist track {}: {e}", track_id.as_str()));
         }
@@ -1876,6 +1876,8 @@ impl BeatScheduler {
             if live_attachments.is_empty() {
                 continue;
             }
+            // An attach reads the stored period; this policy only seeds a track
+            // with no row.
             let policy = BeatPolicy {
                 period: Duration::from_millis(row.period_ms),
                 beats_per_phrase: row.beats_per_phrase,
@@ -4726,6 +4728,70 @@ mod tests {
         tokio::select! {
             _ = sched.run(rx) => panic!("the scheduler stopped"),
             _ = commands => {}
+        }
+    }
+
+    /// `kj transport <line>` as the context's own privileged caller.
+    async fn transport(dispatcher: &kaijutsu_kernel::KjDispatcher, ctx: ContextId, line: &str) -> String {
+        let principal = PrincipalId::new();
+        let invocation = kaijutsu_kernel::invocation::Invocation::new(
+            principal, Some(ctx), kaijutsu_types::SessionId::new(),
+        );
+        let mut caller = kaijutsu_kernel::kj::KjCaller::new(invocation);
+        caller.privileged = true;
+        let argv: Vec<String> =
+            std::iter::once("transport").chain(line.split(' ')).map(str::to_string).collect();
+        let result = dispatcher.dispatch(&argv, &caller).await;
+        assert!(result.is_ok(), "{line}: {}", result.message());
+        result.message().to_string()
+    }
+
+    /// The BPM column of the `bass` row of `kj transport list`.
+    fn listed_bpm(table: &str) -> String {
+        let at = table.lines().next().unwrap().split_whitespace().position(|h| h == "BPM").unwrap();
+        let row = table.lines().find(|l| l.starts_with("bass")).expect("a bass row");
+        row.split_whitespace().nth(at).unwrap().to_string()
+    }
+
+    /// The clock, the stored row and `kj transport list` all keep the tempo
+    /// that was set, across a restart too.
+    #[tokio::test]
+    async fn a_tempo_is_played_stored_and_listed_as_set() {
+        let track = TrackId::new("bass").unwrap();
+        for bpm in [130u64, 174] {
+            let exact = Duration::from_nanos((60_000_000_000f64 / bpm as f64).round() as u64);
+            let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+            let dispatcher_for = |kernel: &Arc<Kernel>| {
+                let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+                    kernel.drift().clone(),
+                    documents.clone(),
+                    db.clone(),
+                    kernel.clone(),
+                ));
+                dispatcher.set_self_arc();
+                dispatcher
+            };
+            let dispatcher = dispatcher_for(&kernel);
+            let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+            sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            kernel.set_beat_ingress(tx);
+            let live = tokio::select! {
+                _ = sched.run(rx) => panic!("the scheduler stopped"),
+                table = async {
+                    transport(&dispatcher, ctx, &format!("tempo {bpm} --track bass")).await;
+                    transport(&dispatcher, ctx, "list").await
+                } => table,
+            };
+            assert_eq!(listed_bpm(&live), bpm.to_string(), "{live}");
+
+            // A new kernel holds no live track: it reads the stored row.
+            let cold = Arc::new(Kernel::new_ephemeral("restarted").await);
+            let dormant = transport(&dispatcher_for(&cold), ctx, "list").await;
+            assert_eq!(listed_bpm(&dormant), bpm.to_string(), "{dormant}");
+            let mut restarted = BeatScheduler::new(cold, documents.clone());
+            restarted.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            assert_eq!(restarted.snapshot_tracks()[0].period, exact, "{bpm} BPM");
         }
     }
 

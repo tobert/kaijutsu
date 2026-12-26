@@ -30,6 +30,19 @@ pub use kaijutsu_hyoushigi::{Body, Cell, ContentRef, ResolverId, Span, TickClock
 use crate::block_store::SharedBlockStore;
 use crate::kernel::Kernel;
 
+/// The beat period of `bpm` beats per minute, to the nanosecond. `bpm` must be
+/// positive.
+pub fn period_for_bpm(bpm: u64) -> Duration {
+    Duration::from_nanos((60_000_000_000 + bpm / 2) / bpm)
+}
+
+/// The nearest whole number of beats per minute for a beat `period`; 0 for a
+/// zero period.
+pub fn bpm_for_period(period: Duration) -> u64 {
+    let ns = period.as_nanos();
+    (60_000_000_000 + ns / 2).checked_div(ns).map_or(0, |bpm| bpm as u64)
+}
+
 /// Track-level musical clock parameters (tempo period and phrase length).
 #[derive(Debug, Clone, Copy)]
 pub struct BeatPolicy {

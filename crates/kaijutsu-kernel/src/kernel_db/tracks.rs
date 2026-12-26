@@ -1,5 +1,7 @@
 //! Tracks and their attachments.
 
+use std::time::Duration;
+
 use super::*;
 
 /// Parse a nullable `context_id` BLOB into `Option<ContextId>`, failing loud on a
@@ -105,37 +107,71 @@ pub struct PersistedAttachment {
 }
 
 impl KernelDb {
-    /// Upsert the durable `PersistedTrack` row. Called by the scheduler on every
+    /// [`Self::upsert_track_with_period`] for a period of exactly
+    /// `t.period_ms`.
+    pub fn upsert_track(&self, t: &PersistedTrack) -> KernelDbResult<()> {
+        Self::write_track(&self.conn, t, Duration::from_millis(t.period_ms))
+    }
+
+    /// The beat period of a track, to the nanosecond, or `None` when no such
+    /// track exists. `PersistedTrack::period_ms` is this rounded to whole
+    /// milliseconds.
+    pub fn track_period(&self, track_id: &str) -> KernelDbResult<Option<Duration>> {
+        let ns: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(period_ns, period_ms * 1000000) FROM tracks WHERE track_id = ?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match ns {
+            None => Ok(None),
+            Some(ns) if ns > 0 => Ok(Some(Duration::from_nanos(ns as u64))),
+            Some(ns) => Err(KernelDbError::Validation(format!(
+                "track {track_id} has a period_ns of {ns} — corrupt (a beat that never advances)"
+            ))),
+        }
+    }
+
+    /// Upsert the durable `PersistedTrack` row with its beat period, which
+    /// replaces `t.period_ms`. Called by the scheduler on every
     /// policy mutation (attach, tempo, playhead advance) so the row always
     /// reflects the running state and a cold-start can reconstruct it.
     /// In-place (PK is `track_id`): a tempo change or playhead advance updates
     /// one row without inserting a duplicate.
-    pub fn upsert_track(&self, t: &PersistedTrack) -> KernelDbResult<()> {
-        Self::write_track(&self.conn, t)
+    pub fn upsert_track_with_period(&self, t: &PersistedTrack, period: Duration) -> KernelDbResult<()> {
+        Self::write_track(&self.conn, t, period)
     }
 
     /// Upsert a track row against `conn` (a `&Connection` or `&Transaction` via
     /// deref). Shared by `upsert_track` and transactional callers. Does NOT commit.
-    pub(super) fn write_track(conn: &Connection, t: &PersistedTrack) -> KernelDbResult<()> {
+    pub(super) fn write_track(conn: &Connection, t: &PersistedTrack, period: Duration) -> KernelDbResult<()> {
+        let period_ns = i64::try_from(period.as_nanos()).map_err(|_| {
+            KernelDbError::Validation(format!("track {}: a period of {period:?} is too long", t.track_id))
+        })?;
+        // A sub-millisecond period still reads as one that advances.
+        let period_ms = (period_ns.saturating_add(500_000) / 1_000_000).max(1);
         // `score_context_id` is set-once: written on INSERT, omitted from the
         // ON CONFLICT UPDATE, so the frequent tempo/playhead upserts can't null it.
         // `clock_kind` is the opposite — MUTABLE, in the UPDATE SET, so a driver
         // swap (system → modeled) persists (`docs/tracks.md`, "Clock sources").
         conn.execute(
             "INSERT INTO tracks
-                 (track_id, period_ms, beats_per_phrase, playhead_tick, playing, score_context_id, clock_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (track_id, period_ms, beats_per_phrase, playhead_tick, playing, score_context_id, clock_kind, period_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(track_id) DO UPDATE SET
                  period_ms = ?2, beats_per_phrase = ?3,
-                 playhead_tick = ?4, playing = ?5, clock_kind = ?7",
+                 playhead_tick = ?4, playing = ?5, clock_kind = ?7, period_ns = ?8",
             params![
                 t.track_id,
-                t.period_ms as i64,
+                period_ms,
                 t.beats_per_phrase as i64,
                 t.playhead_tick,
                 t.playing as i64,
                 t.score_context_id.map(|c| c.as_bytes().to_vec()),
                 t.clock_kind,
+                period_ns,
             ],
         )?;
         Ok(())

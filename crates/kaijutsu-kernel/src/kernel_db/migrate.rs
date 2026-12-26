@@ -232,6 +232,19 @@ impl KernelDb {
         Self::migrate_shell_facade_swap(conn)?;
         Self::drop_retired_gate_slots(conn)?;
         Self::ensure_context_guards(conn)?;
+        Self::migrate_track_period_ns(conn)?;
+        Ok(())
+    }
+
+    /// Give every track its beat period in nanoseconds. A row without one gets
+    /// its whole-millisecond period.
+    fn migrate_track_period_ns(conn: &Connection) -> KernelDbResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        if !Self::has_column(&tx, "tracks", "period_ns")? {
+            tx.execute("ALTER TABLE tracks ADD COLUMN period_ns INTEGER", [])?;
+        }
+        tx.execute("UPDATE tracks SET period_ns = period_ms * 1000000 WHERE period_ns IS NULL", [])?;
+        tx.commit()?;
         Ok(())
     }
 
