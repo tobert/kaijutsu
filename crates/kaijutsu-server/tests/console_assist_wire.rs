@@ -811,6 +811,51 @@ mod read_gate {
         });
     }
 
+    /// What reached a [`HeldObserver`].
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Changed,
+        Terminated,
+    }
+
+    /// A feed observer that reports each call and holds its answer to the
+    /// first delivery, so the feed waits on it while the test acts.
+    struct HeldObserver {
+        calls: mpsc::UnboundedSender<Call>,
+        release: std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[allow(refining_impl_trait)]
+    impl kaijutsu_client::kaijutsu_capnp::context_observer::Server for HeldObserver {
+        fn on_context_changed(
+            self: std::rc::Rc<Self>,
+            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnContextChangedParams,
+            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnContextChangedResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let _ = self.calls.send(Call::Changed);
+            let held = self.release.borrow_mut().take();
+            capnp::capability::Promise::from_future(async move {
+                if let Some(release) = held {
+                    release.await.map_err(|_| capnp::Error::failed("the test dropped the release".into()))?;
+                }
+                Ok(())
+            })
+        }
+
+        fn on_terminated(
+            self: std::rc::Rc<Self>,
+            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnTerminatedParams,
+            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnTerminatedResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let _ = self.calls.send(Call::Terminated);
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    async fn next_call(called: &mut mpsc::UnboundedReceiver<Call>) -> Call {
+        tokio::time::timeout(Duration::from_secs(10), called.recv()).await.expect("the feed called").expect("the observer lives")
+    }
+
     /// Events already queued when the key is demoted are not delivered.
     #[test]
     fn no_queued_delivery_after_revoke() {
@@ -818,15 +863,18 @@ mod read_gate {
             let rig = Rig::new(vec![]).await;
             let assist = rig.configure_assist();
             let owner = rig.session("user").await;
-            let (observer, mut rx) = context_feed_channel(64);
-            owner.subscribe_context(assist, observer).await.unwrap();
-            // No await between the append and the demotion: the server task
-            // shares this thread, so the event is published and queued on the
-            // feed but cannot have been delivered yet.
+            let (calls, mut called) = mpsc::unbounded_channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let observer = HeldObserver { calls, release: std::cell::RefCell::new(Some(held)) };
+            owner.subscribe_context(assist, capnp_rpc::new_client(observer)).await.unwrap();
+            rig.plant(assist, "before demotion");
+            assert_eq!(next_call(&mut called).await, Call::Changed, "control: the feed was live");
+            // The feed now waits for that answer. The secret queues behind it,
+            // and the demotion is in place before the feed looks again.
             rig.plant(assist, SECRET);
             rig.set_role("user", KeyRole::Unknown);
-            let seen = drain(&mut rx).await;
-            assert!(!feed_mentions(&seen, SECRET), "a queued event was delivered after the demotion: {seen:?}");
+            release.send(()).unwrap();
+            assert_eq!(next_call(&mut called).await, Call::Terminated, "a queued event was delivered after the demotion");
         });
     }
 
