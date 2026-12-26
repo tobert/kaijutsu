@@ -1,4 +1,5 @@
-//! A memory backend whose writes a test can pause or fail.
+//! A memory backend whose writes a test can pause or fail, and which a test
+//! can make opaque to sweeps.
 //!
 //! Only `write` is intercepted: `write_all` (the file cache's flush path)
 //! reaches it after its truncate or create, so a paused flush holds between
@@ -21,12 +22,18 @@ use crate::vfs::types::{DirEntry, FileAttr, SetAttr, StatFs};
 #[derive(Default)]
 pub(crate) struct Faults {
     fail_writes: AtomicBool,
+    opaque: AtomicBool,
     pause_next_write: AtomicBool,
     paused: Notify,
     release: Notify,
 }
 
 impl Faults {
+    /// Refuse ambient sweeps, as a client share does.
+    pub(crate) fn opaque_to_sweeps(&self, on: bool) {
+        self.opaque.store(on, Ordering::SeqCst);
+    }
+
     /// Fail every `write` with a permission error until turned off.
     pub(crate) fn fail_writes(&self, on: bool) {
         self.fail_writes.store(on, Ordering::SeqCst);
@@ -130,6 +137,10 @@ impl VfsOps for FaultyBackend {
 
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn opaque_to_sweeps(&self) -> bool {
+        self.faults.opaque.load(Ordering::SeqCst)
     }
 
     async fn statfs(&self) -> VfsResult<StatFs> {

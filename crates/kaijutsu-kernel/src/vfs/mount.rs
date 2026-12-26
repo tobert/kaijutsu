@@ -1270,71 +1270,6 @@ impl VfsOps for MountTable {
     }
 }
 
-/// A `MemoryBackend` that opts out of ambient sweeps — the crawl-opacity test
-/// double standing in for `ShareFs` without pulling the
-/// share machinery into this module's tests.
-#[cfg(test)]
-struct OpaqueBackend(crate::vfs::backends::MemoryBackend);
-
-#[cfg(test)]
-#[async_trait]
-impl VfsOps for OpaqueBackend {
-    async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
-        self.0.getattr(path).await
-    }
-    async fn readdir(&self, path: &Path) -> VfsResult<Vec<DirEntry>> {
-        self.0.readdir(path).await
-    }
-    async fn read(&self, path: &Path, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
-        self.0.read(path, offset, size).await
-    }
-    async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
-        self.0.readlink(path).await
-    }
-    async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> VfsResult<u32> {
-        self.0.write(path, offset, data).await
-    }
-    async fn create(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        self.0.create(path, mode).await
-    }
-    async fn mkdir(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        self.0.mkdir(path, mode).await
-    }
-    async fn unlink(&self, path: &Path) -> VfsResult<()> {
-        self.0.unlink(path).await
-    }
-    async fn rmdir(&self, path: &Path) -> VfsResult<()> {
-        self.0.rmdir(path).await
-    }
-    async fn rename(&self, from: &Path, to: &Path) -> VfsResult<()> {
-        self.0.rename(from, to).await
-    }
-    async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
-        self.0.truncate(path, size).await
-    }
-    async fn setattr(&self, path: &Path, attr: SetAttr) -> VfsResult<FileAttr> {
-        self.0.setattr(path, attr).await
-    }
-    async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
-        self.0.symlink(path, target).await
-    }
-    async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<FileAttr> {
-        self.0.link(oldpath, newpath).await
-    }
-    fn read_only(&self) -> bool {
-        self.0.read_only()
-    }
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        self.0.statfs().await
-    }
-    async fn real_path(&self, path: &Path) -> VfsResult<Option<PathBuf>> {
-        self.0.real_path(path).await
-    }
-    fn opaque_to_sweeps(&self) -> bool {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,7 +1301,8 @@ mod tests {
     async fn snapshot_does_not_descend_into_an_opaque_mount() {
         let table = MountTable::new();
         table.mount("/", MemoryBackend::new()).await;
-        let opaque = OpaqueBackend(MemoryBackend::new());
+        let (opaque, faults) = crate::vfs::backends::faulty::FaultyBackend::new();
+        faults.opaque_to_sweeps(true);
         opaque.mkdir(Path::new("laptop-a"), 0o755).await.unwrap();
         opaque
             .write_all(Path::new("laptop-a/secret.txt"), b"never crawled")
