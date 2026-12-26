@@ -79,8 +79,8 @@ enum BackendCommand {
         /// or a workspace endpoint); optional gateway override for anthropic;
         /// unnecessary for deepseek; required for council (the server
         /// address, such as http://nagaya.example.ts.net:8091) and for decisions, as
-        /// the full endpoint, https://openrouter.ai/api/alpha/decisions (key
-        /// defaults to OPENROUTER_API_KEY),
+        /// the full endpoint, https://openrouter.ai/api/alpha/decisions or
+        /// /api/v1/decisions (key defaults to OPENROUTER_API_KEY),
         /// https://generativelanguage.googleapis.com/v1beta/decisions (key
         /// defaults to GEMINI_API_KEY), or https://api.openai.com/v1/decisions
         /// (key defaults to OPENAI_API_KEY). A decisions gateway on a
@@ -140,8 +140,8 @@ enum BackendCommand {
         /// Backend name
         name: String,
     },
-    /// Ask a decisions backend one choice question, and print each option's
-    /// probability.
+    /// Ask a decisions backend one choice, yes/no, or score question, and
+    /// print its probabilities.
     ///
     /// kj backend decide jev typesafe/jev-1.13 --state 'cmd: git push --force'
     /// --question 'Run this without asking a person?' --option 'allow=routine
@@ -163,7 +163,8 @@ enum BackendCommand {
         /// One option, as LABEL=MEANING; repeat it for 2 to 255 options
         #[arg(long = "option", value_name = "LABEL=MEANING")]
         options: Vec<String>,
-        /// Ask a binary yes/no (noul) question instead of a choice (Gemini only)
+        /// Ask a yes/no question (`noul`, OpenAI's `predicate`) instead of a
+        /// choice
         #[arg(long)]
         noul: bool,
         /// Optional description of what true (yes) means for --noul
@@ -172,11 +173,11 @@ enum BackendCommand {
         /// Optional description of what false (no) means for --noul
         #[arg(long)]
         false_criteria: Option<String>,
-        /// One ordered rubric level for a score question; repeat for 2 to 255
-        /// levels (Gemini only)
+        /// One ordered rubric level for a score question; repeat, lowest first,
+        /// for 2 to 255 levels (at most 10 on OpenAI and Jev)
         #[arg(long = "level", value_name = "TEXT")]
         levels: Vec<String>,
-        /// Optional media URI (HTTPS, Files API, or gs://) to attach as a
+        /// Optional media URI (HTTPS or Files API) to attach as a
         /// multimodal content block alongside --state (Gemini only)
         #[arg(long)]
         media_uri: Option<String>,
@@ -707,6 +708,9 @@ impl KjDispatcher {
                     "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
                 });
                 (lines, data)
+            }
+            Answer::Refused => {
+                return KjResult::Err("kj backend decide: the model refused to answer this question".into());
             }
             Answer::Noul(a) => {
                 let lines = vec![format!("noul: {:.3}", a.noul)];
@@ -1571,7 +1575,8 @@ mod tests {
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         let c = super::super::test_helpers::performer_caller(&d, ctx);
         let answer = r#"{"model":"typesafe/jev-1.13-20260917","answers":{"q":{"type":"choice","choice":"ask",
-            "probabilities":{"allow":0.25,"ask":0.75},"confidence":0.75}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.00001}}"#;
+            "probabilities":{"allow":0.25,"ask":0.75},"confidence":0.75}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.00001,
+            "input_tokens_details":{"cached_tokens":8}}}"#;
         let (base, seen) = serve(vec![reply(200, answer)]).await;
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key");
@@ -1610,6 +1615,11 @@ mod tests {
         }
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
         assert_eq!(body["questions"]["q"]["criteria"]["ask"], "needs a person");
+        // The cached count the reply reported is kept with the call's spend.
+        let cached: i64 = d.kernel_db().lock().conn_for_ledger()
+            .query_row("SELECT cache_read_tokens FROM side_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cached, 8);
         // The cost the provider reported is kept on the asking context.
         let info = d.dispatch(&argv(&["context", "info", "."]), &c).await;
         match &info {

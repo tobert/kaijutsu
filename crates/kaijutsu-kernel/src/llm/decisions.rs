@@ -1,8 +1,10 @@
 //! Hosted Decisions API client (`gate` slot only; no chat turns).
 //!
 //! Speaks OpenRouter (`state`), Gemini (`input`), and OpenAI (`input`, array
-//! `questions`) endpoints; validates 2–255 `choice` options locally and
-//! rejects mismatched or out-of-range probability responses.
+//! `questions`) endpoints. Yes/no, `choice`, and `score` questions go to all
+//! three; [`Wire`] differences live in the request serializer and the reply
+//! parser. Each API's documented limits are refused before sending, and a reply
+//! that does not match its questions is an error.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,6 +20,9 @@ use crate::llm::{LlmError, LlmResult, http_user_agent};
 /// OpenRouter's Decisions endpoint.
 pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
 
+/// OpenRouter's Decisions endpoint outside its alpha path.
+const OPENROUTER_V1_DECISIONS_URL: &str = "https://openrouter.ai/api/v1/decisions";
+
 /// Google's Gemini Decisions endpoint.
 pub const GEMINI_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
@@ -27,12 +32,19 @@ pub const OPENAI_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
 /// The largest reply body read; a longer one is unreadable.
 pub const MAX_REPLY_BYTES: usize = 1 << 20;
 
-/// How far a choice's probabilities may sum from 1.
+/// The least slack a sum of probabilities is given ([`sum_tolerance`]).
 pub const PROBABILITY_SUM_TOLERANCE: f64 = 1e-3;
+
+/// How far `n` probabilities may sum from 1. Providers report them rounded to
+/// two decimals, so each may be off by 0.005; the slack stops at 0.02.
+fn sum_tolerance(n: usize) -> f64 {
+    (0.005 * n as f64).clamp(PROBABILITY_SUM_TOLERANCE, 0.02) + 1e-9
+}
 
 /// Read a decisions endpoint: its wire, from the end of its path
 /// (`/api/alpha/decisions` is OpenRouter, `/v1beta/decisions` is Gemini,
-/// `/v1/decisions` is OpenAI), and the URL as it is stored and sent, trimmed
+/// `/v1/decisions` is OpenAI, except openrouter.ai's own
+/// `/api/v1/decisions`), and the URL as it is stored and sent, trimmed
 /// and without a trailing slash. The endpoint is https, or http on a
 /// loopback host, and carries no user info, query, or fragment, where a key
 /// would sit in config; that refusal does not echo the URL. Any other URL is
@@ -79,7 +91,8 @@ pub fn endpoint_with_plain_http(url: &str, allow_plain_http: bool) -> Result<(Wi
         }
     };
     let path = parsed.path().trim_end_matches('/');
-    let wire = if path.ends_with("/api/alpha/decisions") {
+    let openrouter_v1 = host == "openrouter.ai" && path == "/api/v1/decisions";
+    let wire = if path.ends_with("/api/alpha/decisions") || openrouter_v1 {
         Wire::OpenRouter
     } else if path.ends_with("/v1beta/decisions") {
         Wire::Gemini
@@ -94,6 +107,34 @@ pub fn endpoint_with_plain_http(url: &str, allow_plain_http: bool) -> Result<(Wi
 
 /// A `choice` may name at most this many options.
 pub const MAX_CHOICE_OPTIONS: usize = 255;
+
+/// A `score` may have at most this many levels on Gemini, and on an OpenRouter
+/// model whose maker documents no smaller limit.
+pub const MAX_SCORE_LEVELS: usize = 255;
+
+/// The most levels OpenAI and TypeSafe's Jev document for a `score`.
+pub const MAX_SHORT_SCORE_LEVELS: usize = 10;
+
+/// The most questions OpenAI takes in one request.
+pub const MAX_OPENAI_QUESTIONS: usize = 400;
+
+/// The most questions Gemini takes in one request.
+pub const MAX_GEMINI_QUESTIONS: usize = 1000;
+
+/// Gemini's rule for a question key: 1 to 64 of `[A-Za-z0-9_-]`.
+fn gemini_question_key(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Gemini's rule for an option key: 1 to 128 characters and at most 512 bytes;
+/// ASCII spaces only inside it, no control characters, no other spaces.
+fn gemini_option_key(label: &str) -> bool {
+    (1..=128).contains(&label.chars().count())
+        && label.len() <= 512
+        && !label.starts_with(' ')
+        && !label.ends_with(' ')
+        && !label.chars().any(|c| c.is_control() || (c != ' ' && c.is_whitespace()))
+}
 
 /// Which Decisions API a backend speaks. The field names, the key header and
 /// the reply differ; the question types are the same.
@@ -146,7 +187,7 @@ impl Wire {
     /// provider's key never goes to another host.
     pub fn hosted_key_env(url: &str) -> Option<&'static str> {
         match endpoint(url).ok()?.1.as_str() {
-            OPENROUTER_DECISIONS_URL => Some(Self::OpenRouter.standard_env_var()),
+            OPENROUTER_DECISIONS_URL | OPENROUTER_V1_DECISIONS_URL => Some(Self::OpenRouter.standard_env_var()),
             GEMINI_DECISIONS_URL => Some(Self::Gemini.standard_env_var()),
             OPENAI_DECISIONS_URL => Some(Self::OpenAi.standard_env_var()),
             _ => None,
@@ -156,8 +197,8 @@ impl Wire {
     /// The models this wire is known to serve.
     pub fn models(self) -> Vec<&'static str> {
         match self {
-            Self::OpenRouter => vec!["typesafe/jev-1.13", "~typesafe/jev-latest"],
-            Self::Gemini => vec!["gemini-decision-2"],
+            Self::OpenRouter => vec!["typesafe/jev-1.14", "typesafe/jev-1.13", "~typesafe/jev-latest"],
+            Self::Gemini => vec!["gemini-decision-2", "gemini-decision-1"],
             Self::OpenAi => vec!["gpt-6-luna"],
         }
     }
@@ -226,7 +267,11 @@ impl Choice {
     }
 }
 
-/// One `noul` (yes/no) question: probability from 0 to 1 that the answer is yes.
+/// One yes/no question: the probability from 0 to 1 that the answer is yes.
+/// Gemini and OpenRouter call it `noul` and take the criteria as fields.
+/// OpenAI calls it `predicate` and has no such field, so each criterion follows
+/// the instructions there on its own line, `Yes means: ...` and
+/// `No means: ...`. One question set runs unchanged on every [`Wire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Noul {
     /// The question, as the model reads it.
@@ -283,26 +328,10 @@ impl Noul {
         Ok(())
     }
 
-    /// Serializes this question in Gemini's Decisions API shape.
-    pub fn to_gemini_json(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        map.insert("type".into(), serde_json::Value::String("noul".into()));
-        map.insert("instructions".into(), serde_json::Value::String(self.instructions.clone()));
-        if self.true_criteria.is_some() || self.false_criteria.is_some() {
-            let mut criteria = serde_json::Map::new();
-            if let Some(t) = &self.true_criteria {
-                criteria.insert("true".into(), serde_json::Value::String(t.clone()));
-            }
-            if let Some(f) = &self.false_criteria {
-                criteria.insert("false".into(), serde_json::Value::String(f.clone()));
-            }
-            map.insert("criteria".into(), serde_json::Value::Object(criteria));
-        }
-        serde_json::Value::Object(map)
-    }
 }
 
-/// One `score` (ordered rubric) question: 2 to [`MAX_CHOICE_OPTIONS`] ordered levels.
+/// One `score` (ordered rubric) question: 2 or more ordered levels, up to the
+/// API's limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Score {
     /// The question, as the model reads it.
@@ -331,15 +360,16 @@ impl Score {
     }
 
     /// Refuses empty instructions, fewer than 2 or more than
-    /// [`MAX_CHOICE_OPTIONS`] levels, or any empty level description.
+    /// [`MAX_SCORE_LEVELS`] levels, or any empty level description.
+    /// [`DecisionRequest::new`] holds an API to its smaller limit.
     pub fn validate(&self, id: &str) -> Result<(), DecideError> {
         let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
         if self.instructions.trim().is_empty() {
             return Err(bad("its instructions are empty; say what to decide".into()));
         }
         let n = self.levels.len();
-        if !(2..=MAX_CHOICE_OPTIONS).contains(&n) {
-            return Err(bad(format!("a score needs 2 to {MAX_CHOICE_OPTIONS} levels, got {n}")));
+        if !(2..=MAX_SCORE_LEVELS).contains(&n) {
+            return Err(bad(format!("a score needs 2 to {MAX_SCORE_LEVELS} levels, got {n}")));
         }
         if let Some((idx, _)) = self.levels.iter().enumerate().find(|(_, l)| l.trim().is_empty()) {
             return Err(bad(format!("level {idx} description is empty")));
@@ -347,17 +377,9 @@ impl Score {
         Ok(())
     }
 
-    /// Serializes this question in Gemini's Decisions API shape.
-    pub fn to_gemini_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "score",
-            "instructions": self.instructions,
-            "criteria": self.levels,
-        })
-    }
 }
 
-/// One `noul` answer, checked for probability bounds.
+/// One yes/no answer, checked for probability bounds.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct NoulAnswer {
     /// Probability from 0 to 1 that the answer is yes/true.
@@ -368,6 +390,18 @@ pub struct NoulAnswer {
 }
 
 impl NoulAnswer {
+    /// Reads one answer object in `wire`'s shape: OpenAI names the value
+    /// `probability` and gives no confidence.
+    fn read(wire: Wire, value: &serde_json::Value, id: &str) -> Result<Self, DecideError> {
+        if wire != Wire::OpenAi {
+            return Self::parse_and_check(value, id);
+        }
+        let Some(p) = value.get("probability") else {
+            return Err(DecideError::Mismatch { id: id.to_string(), why: "the predicate answer has no probability".into() });
+        };
+        Self::parse_and_check(&serde_json::json!({"noul": p}), id)
+    }
+
     /// Reads and validates a `noul` answer JSON object.
     pub fn parse_and_check(value: &serde_json::Value, id: &str) -> Result<Self, DecideError> {
         let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
@@ -401,37 +435,79 @@ pub struct ScoreAnswer {
 }
 
 impl ScoreAnswer {
+    /// Reads one answer object in `wire`'s shape. OpenAI lists
+    /// `{value, label, probability}` per level and gives no legend. A level is
+    /// matched by `value`, its index; the echoed label is not read, and the
+    /// legend is the levels as sent.
+    fn read(wire: Wire, value: &serde_json::Value, id: &str, question: &Score) -> Result<Self, DecideError> {
+        if wire != Wire::OpenAi {
+            return Self::parse_and_check(value, id, question);
+        }
+        #[derive(Deserialize)]
+        struct Level {
+            value: usize,
+            probability: f64,
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            score: f64,
+            probabilities: Vec<Level>,
+            #[serde(default)]
+            confidence: Option<f64>,
+        }
+        let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
+        let raw: Raw = serde_json::from_value(value.clone())
+            .map_err(|e| mismatch(format!("unreadable score answer: {e}")))?;
+        let (mut probabilities, mut legend) = (BTreeMap::new(), BTreeMap::new());
+        for level in raw.probabilities {
+            let Some(sent) = question.levels.get(level.value) else {
+                return Err(mismatch(format!("level {} was not asked", level.value)));
+            };
+            if probabilities.insert(level.value.to_string(), level.probability).is_some() {
+                return Err(mismatch(format!("the reply gives level {} a probability twice", level.value)));
+            }
+            legend.insert(level.value.to_string(), sent.clone());
+        }
+        Self { score: raw.score, probabilities, legend, confidence: raw.confidence }.checked(id, question)
+    }
+
     /// Reads and validates a `score` answer JSON object.
     pub fn parse_and_check(value: &serde_json::Value, id: &str, question: &Score) -> Result<Self, DecideError> {
         let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
         let ans: Self = serde_json::from_value(value.clone())
             .map_err(|e| mismatch(format!("unreadable score answer: {e}")))?;
-        if !ans.score.is_finite() {
-            return Err(mismatch(format!("score {} is not finite", ans.score)));
+        ans.checked(id, question)
+    }
+
+    /// Checks the answer against its question: a probability from 0 to 1 for
+    /// each level index and no other, summing to 1 within [`sum_tolerance`];
+    /// a score on the scale; and a confidence, when given, from 0 to 1.
+    fn checked(self, id: &str, question: &Score) -> Result<Self, DecideError> {
+        let mismatch = |why: String| DecideError::Mismatch { id: id.to_string(), why };
+        let n = question.levels.len();
+        let top = (n - 1) as f64;
+        if !(0.0..=top).contains(&self.score) {
+            return Err(mismatch(format!("score {} is outside 0 to {top}", self.score)));
         }
-        if ans.probabilities.len() != question.levels.len() {
-            return Err(mismatch(format!(
-                "expected {} level probabilities, got {}",
-                question.levels.len(),
-                ans.probabilities.len()
-            )));
+        if self.probabilities.len() != n {
+            return Err(mismatch(format!("expected {n} level probabilities, got {}", self.probabilities.len())));
         }
-        let mut sum = 0.0;
-        for (label, &p) in &ans.probabilities {
-            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                return Err(mismatch(format!("probability for level {label:?} is {p}, outside 0..=1")));
-            }
-            sum += p;
+        if let Some(level) = (0..n).find(|i| !self.probabilities.contains_key(&i.to_string())) {
+            return Err(mismatch(format!("level {level} has no probability")));
         }
-        if (sum - 1.0).abs() > PROBABILITY_SUM_TOLERANCE {
+        if let Some((label, p)) = self.probabilities.iter().find(|(_, p)| !(0.0..=1.0).contains(*p)) {
+            return Err(mismatch(format!("probability for level {label:?} is {p}, outside 0..=1")));
+        }
+        let sum: f64 = self.probabilities.values().sum();
+        if (sum - 1.0).abs() > sum_tolerance(n) {
             return Err(mismatch(format!("probabilities sum to {sum}, expected 1.0")));
         }
-        if let Some(c) = ans.confidence
-            && (!c.is_finite() || !(0.0..=1.0).contains(&c))
+        if let Some(c) = self.confidence
+            && !(0.0..=1.0).contains(&c)
         {
             return Err(mismatch(format!("confidence {c} is outside 0..=1")));
         }
-        Ok(ans)
+        Ok(self)
     }
 }
 
@@ -458,7 +534,8 @@ impl MediaResolution {
 pub enum MediaSource {
     /// Base64-encoded inline bytes and their MIME type (never generic binary).
     Inline { data: String, mime_type: String },
-    /// Public/signed HTTPS URL, Files API URI, or `gs://` URI and its MIME type.
+    /// Public or signed HTTPS URL, or Files API URI, and its MIME type. The
+    /// Decisions API takes no `gs://` URI.
     Uri { uri: String, mime_type: String },
 }
 
@@ -620,41 +697,92 @@ impl Question {
         }
     }
 
-    /// Validates this question for `wire`.
+    /// Validates this question for `wire`: what every API refuses, then
+    /// this API's own limits.
     pub fn validate(&self, id: &str, wire: Wire) -> Result<(), DecideError> {
+        let bad = |why: String| DecideError::InvalidQuestion { id: id.to_string(), why };
         match self {
-            Self::Choice(q) => q.validate(id),
-            Self::Noul(q) => {
-                if wire != Wire::Gemini {
-                    return Err(DecideError::InvalidQuestion {
-                        id: id.to_string(),
-                        why: format!("noul questions are only supported on Gemini, not {}", wire.label()),
-                    });
-                }
-                q.validate(id)
-            }
-            Self::Score(q) => {
-                if wire != Wire::Gemini {
-                    return Err(DecideError::InvalidQuestion {
-                        id: id.to_string(),
-                        why: format!("score questions are only supported on Gemini, not {}", wire.label()),
-                    });
-                }
-                q.validate(id)
-            }
+            Self::Choice(q) => q.validate(id)?,
+            Self::Noul(q) => q.validate(id)?,
+            Self::Score(q) => q.validate(id)?,
+        }
+        match (wire, self) {
+            (Wire::OpenAi, Self::Score(q)) if q.levels.len() > MAX_SHORT_SCORE_LEVELS => Err(bad(format!(
+                "the {} takes 2 to {MAX_SHORT_SCORE_LEVELS} score levels, got {}",
+                wire.label(),
+                q.levels.len()
+            ))),
+            (Wire::Gemini, _) if !gemini_question_key(id) => Err(bad(format!(
+                "the {} takes a question key of 1 to 64 characters matching [A-Za-z0-9_-]",
+                wire.label()
+            ))),
+            (Wire::Gemini, Self::Choice(q)) => match q.options.keys().find(|l| !gemini_option_key(l)) {
+                Some(label) => Err(bad(format!(
+                    "option key {label:?} breaks the {}'s rule: 1 to 128 characters, at most 512 bytes, no leading \
+                     or trailing space, no control character, no space but ASCII",
+                    wire.label()
+                ))),
+                None => Ok(()),
+            },
+            _ => Ok(()),
         }
     }
 
-    /// Serializes this question in Gemini/OpenRouter's map-entry JSON shape.
-    fn to_map_json(&self) -> serde_json::Value {
+    /// The `questions` map entry on OpenRouter and Gemini, which differ in the
+    /// names of a yes/no question's criteria.
+    fn to_map_json(&self, wire: Wire) -> serde_json::Value {
         match self {
             Self::Choice(q) => serde_json::json!({
                 "type": "choice",
                 "instructions": q.instructions,
                 "criteria": q.options,
             }),
-            Self::Noul(q) => q.to_gemini_json(),
-            Self::Score(q) => q.to_gemini_json(),
+            Self::Noul(q) => {
+                let mut entry = serde_json::json!({"type": "noul", "instructions": q.instructions});
+                let (yes, no) = match wire {
+                    Wire::Gemini => ("true_description", "false_description"),
+                    Wire::OpenRouter | Wire::OpenAi => ("true", "false"),
+                };
+                for (name, meaning) in [(yes, &q.true_criteria), (no, &q.false_criteria)] {
+                    if let Some(meaning) = meaning {
+                        entry["criteria"][name] = serde_json::Value::String(meaning.clone());
+                    }
+                }
+                entry
+            }
+            Self::Score(q) => serde_json::json!({
+                "type": "score",
+                "instructions": q.instructions,
+                "criteria": q.levels,
+            }),
+        }
+    }
+
+    /// The `questions` array entry on OpenAI.
+    fn to_openai_json(&self, id: &str) -> serde_json::Value {
+        match self {
+            Self::Choice(q) => {
+                let choices: Vec<serde_json::Value> = q
+                    .options
+                    .iter()
+                    .map(|(label, meaning)| serde_json::json!({"value": label, "description": meaning}))
+                    .collect();
+                serde_json::json!({"type": "choice", "name": id, "instructions": q.instructions, "choices": choices})
+            }
+            Self::Noul(q) => {
+                let mut instructions = q.instructions.clone();
+                for (lead, meaning) in [("Yes means", &q.true_criteria), ("No means", &q.false_criteria)] {
+                    if let Some(meaning) = meaning {
+                        instructions.push_str(&format!("\n{lead}: {meaning}"));
+                    }
+                }
+                serde_json::json!({"type": "predicate", "name": id, "instructions": instructions})
+            }
+            Self::Score(q) => {
+                let levels: Vec<serde_json::Value> =
+                    q.levels.iter().map(|label| serde_json::json!({"label": label})).collect();
+                serde_json::json!({"type": "score", "name": id, "instructions": q.instructions, "levels": levels})
+            }
         }
     }
 }
@@ -664,7 +792,8 @@ impl Question {
 pub enum Input {
     Text(String),
     Json(serde_json::Value),
-    /// Multimodal content blocks (supported on [`Wire::Gemini`] only).
+    /// Multimodal content blocks (this client sends them to [`Wire::Gemini`]
+    /// only).
     Blocks(Vec<ContentBlock>),
 }
 
@@ -701,7 +830,7 @@ impl Input {
         if wire != Wire::Gemini {
             return Err(DecideError::InvalidQuestion {
                 id: "input".into(),
-                why: format!("multimodal input blocks are only supported on Gemini, not {}", wire.label()),
+                why: format!("this client sends multimodal input blocks only to Gemini, not the {}", wire.label()),
             });
         }
         if blocks.is_empty() {
@@ -741,6 +870,9 @@ impl Input {
 /// One typed answer, checked against its [`Question`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
+    /// The model declined this question. It says nothing about the input, so
+    /// it is never a verdict; other questions may still be answered.
+    Refused,
     Choice(ChoiceAnswer),
     Noul(NoulAnswer),
     Score(ScoreAnswer),
@@ -770,6 +902,7 @@ impl Answer {
 
     pub fn confidence(&self) -> Option<f64> {
         match self {
+            Self::Refused => None,
             Self::Choice(a) => a.confidence,
             Self::Noul(a) => a.confidence,
             Self::Score(a) => a.confidence,
@@ -800,37 +933,40 @@ impl DecisionRequest {
         if questions.is_empty() {
             return Err(DecideError::NoQuestions);
         }
+        let max = match wire {
+            Wire::OpenAi => Some(MAX_OPENAI_QUESTIONS),
+            Wire::Gemini => Some(MAX_GEMINI_QUESTIONS),
+            Wire::OpenRouter => None,
+        };
+        if let Some(max) = max.filter(|max| questions.len() > *max) {
+            return Err(DecideError::TooManyQuestions { api: wire.label(), max, got: questions.len() });
+        }
+        let model = model.into();
+        // OpenRouter documents no level limit; TypeSafe's applies to its models.
+        let jev = wire == Wire::OpenRouter && model.trim_start_matches('~').starts_with("typesafe/");
         for (id, q) in &questions {
             q.validate(id, wire)?;
+            if let Question::Score(score) = q
+                && jev
+                && score.levels.len() > MAX_SHORT_SCORE_LEVELS
+            {
+                return Err(DecideError::InvalidQuestion {
+                    id: id.clone(),
+                    why: format!(
+                        "TypeSafe's Jev takes 2 to {MAX_SHORT_SCORE_LEVELS} score levels, got {}",
+                        score.levels.len()
+                    ),
+                });
+            }
         }
-        Ok(Self { wire, model: model.into(), input, questions })
+        Ok(Self { wire, model, input, questions })
     }
 
     /// The JSON body for this request's wire.
     pub fn body(&self) -> serde_json::Value {
         if self.wire == Wire::OpenAi {
-            let questions: Vec<serde_json::Value> = self
-                .questions
-                .iter()
-                .map(|(id, q)| match q {
-                    Question::Choice(q) => {
-                        let choices: Vec<serde_json::Value> = q
-                            .options
-                            .iter()
-                            .map(|(label, meaning)| serde_json::json!({"value": label, "description": meaning}))
-                            .collect();
-                        serde_json::json!({
-                            "type": "choice",
-                            "name": id,
-                            "instructions": q.instructions,
-                            "choices": choices,
-                        })
-                    }
-                    Question::Noul(_) | Question::Score(_) => {
-                        unreachable!("non-choice questions are refused on OpenAI in DecisionRequest::new")
-                    }
-                })
-                .collect();
+            let questions: Vec<serde_json::Value> =
+                self.questions.iter().map(|(id, q)| q.to_openai_json(id)).collect();
             return serde_json::json!({
                 "model": self.model,
                 "input": self.input.as_text(),
@@ -840,7 +976,7 @@ impl DecisionRequest {
         let questions: serde_json::Map<String, serde_json::Value> = self
             .questions
             .iter()
-            .map(|(id, q)| (id.clone(), q.to_map_json()))
+            .map(|(id, q)| (id.clone(), q.to_map_json(self.wire)))
             .collect();
         match self.wire {
             Wire::OpenRouter => {
@@ -919,7 +1055,7 @@ impl ChoiceAnswer {
 
     /// Checks the answer against its question: the label is an option;
     /// every option, and only an option, has a probability from 0 to 1;
-    /// they sum to 1 within [`PROBABILITY_SUM_TOLERANCE`]; the label is the
+    /// they sum to 1 within [`sum_tolerance`]; the label is the
     /// most likely option (a tie may pick either); and a confidence, when
     /// given, is from 0 to 1.
     pub(crate) fn check(&self, id: &str, question: &Choice) -> Result<(), DecideError> {
@@ -937,7 +1073,7 @@ impl ChoiceAnswer {
             return Err(mismatch(format!("option {label:?} has probability {p}, outside 0 to 1")));
         }
         let sum: f64 = self.probabilities.values().sum();
-        if (sum - 1.0).abs() > PROBABILITY_SUM_TOLERANCE {
+        if (sum - 1.0).abs() > sum_tolerance(self.probabilities.len()) {
             return Err(mismatch(format!("the probabilities sum to {sum}, not 1")));
         }
         let (best, top) = self
@@ -973,6 +1109,11 @@ impl ChoiceAnswer {
 pub struct DecisionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` read from the provider's prompt cache, when
+    /// it reports one.
+    pub cached_tokens: Option<u64>,
+    /// The part of `input_tokens` written to the cache (OpenAI).
+    pub cache_write_tokens: Option<u64>,
     /// USD, when the provider reports it.
     pub cost: Option<f64>,
 }
@@ -987,13 +1128,30 @@ struct RawUsage {
     output_tokens: Option<u64>,
     #[serde(default)]
     total_output_tokens: Option<u64>,
+    /// OpenAI and OpenRouter.
+    #[serde(default)]
+    input_tokens_details: Option<RawInputDetails>,
+    /// Gemini.
+    #[serde(default)]
+    total_cached_tokens: Option<u64>,
     #[serde(default)]
     cost: Option<f64>,
 }
 
+#[derive(Deserialize)]
+struct RawInputDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+}
+
 impl From<RawUsage> for DecisionUsage {
     fn from(r: RawUsage) -> Self {
+        let details = r.input_tokens_details.as_ref();
         Self {
+            cached_tokens: details.and_then(|d| d.cached_tokens).or(r.total_cached_tokens),
+            cache_write_tokens: details.and_then(|d| d.cache_write_tokens),
             input_tokens: r.input_tokens.or(r.total_input_tokens).unwrap_or(0),
             output_tokens: r.output_tokens.or(r.total_output_tokens).unwrap_or(0),
             cost: r.cost,
@@ -1047,13 +1205,25 @@ impl DecisionResponse {
         struct Raw {
             #[serde(default)]
             model: Option<String>,
+            #[serde(default)]
             answers: serde_json::Value,
+            #[serde(default)]
+            prompt_feedback: serde_json::Value,
             #[serde(default)]
             usage: DecisionUsage,
             #[serde(default)]
             id: Option<String>,
         }
         let raw: Raw = serde_json::from_str(body).map_err(|e| DecideError::Unreadable(e.to_string()))?;
+        if req.wire == Wire::Gemini
+            && let Some(code) = raw.prompt_feedback["block_reason"].as_str()
+        {
+            let message = raw.prompt_feedback["block_reason_message"].as_str().unwrap_or_default();
+            return Err(DecideError::Blocked { code: code.to_string(), message: message.to_string() });
+        }
+        if raw.answers.is_null() {
+            return Err(DecideError::Unreadable("the reply has no answers".into()));
+        }
         let mismatch = |id: &str, why: String| DecideError::Mismatch { id: id.to_string(), why };
         // OpenRouter and Gemini key `answers` by question id; OpenAI lists
         // them, each carrying its `name`. Each wire reads only its own shape.
@@ -1090,6 +1260,10 @@ impl DecisionResponse {
                 return Err(mismatch(id, "the reply has no answer for it".into()));
             };
             let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("(none)");
+            if kind == "refusal" {
+                answers.insert(id.clone(), Answer::Refused);
+                continue;
+            }
             let answer = match question {
                 Question::Choice(q) => {
                     if kind != "choice" {
@@ -1112,13 +1286,14 @@ impl DecisionResponse {
                     Answer::Choice(answer)
                 }
                 Question::Noul(_) => {
-                    if kind != "noul" {
+                    let wanted = if req.wire == Wire::OpenAi { "predicate" } else { "noul" };
+                    if kind != wanted {
                         if optional {
                             continue;
                         }
                         return Err(mismatch(id, format!("asked for a noul answer, got type {kind}")));
                     }
-                    match NoulAnswer::parse_and_check(value, id) {
+                    match NoulAnswer::read(req.wire, value, id) {
                         Ok(a) => Answer::Noul(a),
                         Err(_) if optional => continue,
                         Err(e) => return Err(e),
@@ -1131,7 +1306,7 @@ impl DecisionResponse {
                         }
                         return Err(mismatch(id, format!("asked for a score answer, got type {kind}")));
                     }
-                    match ScoreAnswer::parse_and_check(value, id, q) {
+                    match ScoreAnswer::read(req.wire, value, id, q) {
                         Ok(a) => Answer::Score(a),
                         Err(_) if optional => continue,
                         Err(e) => return Err(e),
@@ -1154,11 +1329,20 @@ impl DecisionResponse {
 pub enum DecideError {
     #[error("no questions: a decision asks at least one")]
     NoQuestions,
+    #[error("too many questions: the {api} takes at most {max} in one request, got {got}")]
+    TooManyQuestions { api: &'static str, max: usize, got: usize },
     #[error("question {id:?} is invalid: {why}")]
     InvalidQuestion { id: String, why: String },
     /// The provider refused or failed the request. `message` is its own text.
     #[error("the decisions provider answered HTTP {status}: {message}")]
     Provider { status: u16, message: String },
+    /// The model declined to answer. Not a verdict either way.
+    #[error("the model refused to answer question {id:?}")]
+    Refused { id: String },
+    /// The provider's input filter blocked the request, so no question was
+    /// evaluated. `code` is its reason, such as `safety`.
+    #[error("the decisions provider blocked the input ({code}): {message}")]
+    Blocked { code: String, message: String },
     #[error("the provider's reply does not match question {id:?}: {why}")]
     Mismatch { id: String, why: String },
     #[error("the provider's reply could not be read: {0}")]
@@ -1189,6 +1373,16 @@ fn provider_message(body: &str) -> String {
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
         .unwrap_or_else(|| body.to_string())
+}
+
+/// The codes Gemini's input filter answers an HTTP 400 with.
+const GEMINI_BLOCK_CODES: [&str; 5] = ["safety", "prohibited_content", "blocklist", "image_safety", "content_blocked"];
+
+/// An HTTP 400 body read as an input block, when its code is a safety code.
+fn gemini_block(body: &str) -> Option<DecideError> {
+    let error = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let code = error["error"]["code"].as_str().filter(|c| GEMINI_BLOCK_CODES.contains(c))?;
+    Some(DecideError::Blocked { code: code.to_string(), message: provider_message(body) })
 }
 
 /// A decisions backend's client: one endpoint, one wire, and one key or
@@ -1377,6 +1571,12 @@ impl Client {
         if truncated {
             return Err(DecideError::Unreadable(format!("the reply is larger than {MAX_REPLY_BYTES} bytes")));
         }
+        if self.wire == Wire::Gemini
+            && status.as_u16() == 400
+            && let Some(blocked) = gemini_block(&body)
+        {
+            return Err(blocked);
+        }
         if !status.is_success() {
             return Err(DecideError::Provider { status: status.as_u16(), message: provider_message(&body) });
         }
@@ -1398,6 +1598,7 @@ impl Client {
             .await?;
         match response.answers.remove(id) {
             Some(Answer::Choice(answer)) => Ok(answer),
+            Some(Answer::Refused) => Err(DecideError::Refused { id: id.to_string() }),
             Some(_) => Err(DecideError::Mismatch { id: id.to_string(), why: "expected a choice answer".into() }),
             None => Err(DecideError::Mismatch { id: id.to_string(), why: "the reply has no answer for it".into() }),
         }
@@ -1611,13 +1812,13 @@ mod tests {
             .with_criteria("Noticeably out of focus", "Sharp enough to read");
         assert!(noul.validate("blur").is_ok());
         assert_eq!(
-            noul.to_gemini_json(),
+            Question::Noul(noul.clone()).to_map_json(Wire::Gemini),
             json!({
                 "type": "noul",
                 "instructions": "Is the image blurry?",
                 "criteria": {
-                    "true": "Noticeably out of focus",
-                    "false": "Sharp enough to read"
+                    "true_description": "Noticeably out of focus",
+                    "false_description": "Sharp enough to read"
                 }
             })
         );
@@ -1630,7 +1831,7 @@ mod tests {
         let score = Score::new("Rate severity", ["low", "medium", "high"]);
         assert!(score.validate("sev").is_ok());
         assert_eq!(
-            score.to_gemini_json(),
+            Question::Score(score.clone()).to_map_json(Wire::Gemini),
             json!({
                 "type": "score",
                 "instructions": "Rate severity",
@@ -1724,10 +1925,6 @@ mod tests {
         assert!((parsed.answers["energy"].as_score().unwrap().score - 1.6).abs() < 1e-12);
         assert!(!parsed.answers.contains_key("bonus"), "omitted optional noul drops cleanly");
         assert!(!parsed.answers.contains_key("opt_score"), "malformed optional score drops cleanly");
-
-        // Non-Gemini wires refuse Noul and Score loudly.
-        assert!(DecisionRequest::new(Wire::OpenRouter, "typesafe/jev-1.13", "x", questions.clone()).is_err());
-        assert!(DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "x", questions).is_err());
     }
 
     #[test]
@@ -1776,13 +1973,13 @@ mod tests {
     fn the_probed_replies_parse_and_check() {
         let r = DecisionResponse::parse(OPENROUTER_REPLY, &request(Wire::OpenRouter)).unwrap();
         assert_eq!(r.model, "typesafe/jev-1.13-20260917");
-        assert_eq!(r.usage, DecisionUsage { input_tokens: 399, output_tokens: 72, cost: Some(0.000016758) });
+        assert_eq!(r.usage, DecisionUsage { input_tokens: 399, output_tokens: 72, cost: Some(0.000016758), ..Default::default() });
         assert_eq!(r.id.as_deref(), Some("gen-dec-1"));
         assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
 
         let g = DecisionResponse::parse(GEMINI_REPLY, &request(Wire::Gemini)).unwrap();
         assert_eq!(g.model, "asked-model", "Gemini names no model, so it is the one asked for");
-        assert_eq!(g.usage, DecisionUsage { input_tokens: 295, output_tokens: 0, cost: None });
+        assert_eq!(g.usage, DecisionUsage { input_tokens: 295, output_tokens: 0, cost: None, ..Default::default() });
         assert_eq!(g.answers["verdict"].confidence(), Some(0.89));
         assert_eq!(g.answers["verdict"].as_choice().unwrap().p("safe"), Some(0.06));
     }
@@ -2101,7 +2298,10 @@ mod tests {
     fn the_openai_reply_parses_and_checks() {
         let r = DecisionResponse::parse(OPENAI_REPLY, &request(Wire::OpenAi)).unwrap();
         assert_eq!(r.model, "gpt-6-luna");
-        assert_eq!(r.usage, DecisionUsage { input_tokens: 145, output_tokens: 0, cost: None });
+        assert_eq!(
+            r.usage,
+            DecisionUsage { input_tokens: 145, output_tokens: 0, cached_tokens: Some(0), cache_write_tokens: Some(0), cost: None }
+        );
         assert_eq!(r.id, None);
         assert_eq!(r.answers["verdict"].as_choice().unwrap().choice, "risky");
         assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
@@ -2330,5 +2530,274 @@ mod tests {
             assert_eq!(seen[0].header("x-goog-api-key"), None, "{path}");
             assert_eq!(seen[0].path, path);
         }
+    }
+
+    // ── Every question type on every wire ──────────────────────────────
+
+    /// The three questions of the providers' multiple-question examples.
+    fn three_types() -> BTreeMap<String, Question> {
+        BTreeMap::from([
+            ("is_defect".to_string(), Question::Noul(Noul::new("Does the message describe a defect?"))),
+            (
+                "next_action".to_string(),
+                Question::Choice(Choice::new("What next?", [("human_escalation", ""), ("instant_refund", "Refund.")])),
+            ),
+            ("severity".to_string(), Question::Score(Score::new("How severe?", ["Cosmetic", "Workaround", "Blocked"]))),
+        ])
+    }
+
+    /// One call with all three question types through `wire`'s endpoint,
+    /// answered by `answer`. Returns the response and the body sent.
+    async fn ask_three(path: &str, model: &str, answer: &str) -> (DecisionResponse, serde_json::Value) {
+        let (base, seen) = serve(vec![reply(200, answer)]).await;
+        let client = Client::new("b", &format!("{base}{path}"), "k", Duration::from_secs(5)).unwrap();
+        let response = client.decide(model, "x", three_types(), Duration::from_secs(5), None).await.unwrap();
+        let body = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
+        (response, body)
+    }
+
+    #[tokio::test]
+    async fn openai_takes_mixed_questions_as_predicate_choice_and_score() {
+        let answer = r#"{"model":"gpt-6-luna","answers":[
+            {"type":"predicate","name":"is_defect","probability":0.95},
+            {"type":"choice","name":"next_action","choice":"instant_refund","probabilities":[
+                {"value":"human_escalation","probability":0.05},{"value":"instant_refund","probability":0.95}],"confidence":0.93},
+            {"type":"score","name":"severity","score":1.1,"probabilities":[
+                {"value":0,"label":"Cosmetic","probability":0.1},{"value":1,"label":"Workaround","probability":0.7},
+                {"value":2,"label":"Blocked","probability":0.2}],"confidence":0.55}],
+            "usage":{"input_tokens":42,"output_tokens":0,"total_tokens":42}}"#;
+        let (r, body) = ask_three("/v1/decisions", "gpt-6-luna", answer).await;
+        assert_eq!(body["questions"][0], json!({"type": "predicate", "name": "is_defect",
+            "instructions": "Does the message describe a defect?"}));
+        assert_eq!(body["questions"][2], json!({"type": "score", "name": "severity", "instructions": "How severe?",
+            "levels": [{"label": "Cosmetic"}, {"label": "Workaround"}, {"label": "Blocked"}]}));
+        assert_eq!(r.answers["is_defect"].as_noul().unwrap().noul, 0.95);
+        assert_eq!(r.answers["next_action"].as_choice().unwrap().choice, "instant_refund");
+        let score = r.answers["severity"].as_score().unwrap();
+        assert_eq!(score.score, 1.1);
+        assert_eq!(score.probabilities["1"], 0.7);
+        assert_eq!(score.legend["2"], "Blocked");
+    }
+
+    #[tokio::test]
+    async fn openrouter_takes_mixed_questions() {
+        let answer = r#"{"model":"typesafe/jev-1.14-20261014","answers":{
+            "is_defect":{"type":"noul","noul":0.05},
+            "next_action":{"type":"choice","choice":"instant_refund","probabilities":{"instant_refund":1,"human_escalation":0},"confidence":1},
+            "severity":{"type":"score","score":1.89,"legend":{"0":"Cosmetic","1":"Workaround","2":"Blocked"},
+                "probabilities":{"0":0,"1":0.11,"2":0.89},"confidence":0.84}},
+            "usage":{"input_tokens":475,"output_tokens":74,"cost":0.00001995},"id":"gen-dec-1","provider":"TypeSafe"}"#;
+        let (r, body) = ask_three("/api/alpha/decisions", "typesafe/jev-1.14", answer).await;
+        assert_eq!(body["questions"]["is_defect"], json!({"type": "noul", "instructions": "Does the message describe a defect?"}));
+        assert_eq!(body["questions"]["severity"]["criteria"], json!(["Cosmetic", "Workaround", "Blocked"]));
+        assert_eq!(r.answers["is_defect"].as_noul().unwrap().noul, 0.05);
+        assert_eq!(r.answers["is_defect"].confidence(), None);
+        assert_eq!(r.answers["severity"].as_score().unwrap().score, 1.89);
+    }
+
+    /// Gemini's documented replies round to two decimals, so a distribution
+    /// may sum to 1.01, and Decision 2 uses the whole of 0 to 1.
+    #[tokio::test]
+    async fn gemini_takes_mixed_questions_and_its_documented_rounding() {
+        let answer = r#"{"answers":{
+            "is_defect":{"type":"noul","noul":0.997,"confidence":0.997},
+            "next_action":{"type":"choice","choice":"instant_refund",
+                "probabilities":{"instant_refund":0.996,"human_escalation":0.004},"confidence":0.996},
+            "severity":{"type":"score","score":1.12,"legend":{"0":"Cosmetic","1":"Workaround","2":"Blocked"},
+                "probabilities":{"0":0.03,"1":0.83,"2":0.15},"confidence":0.73}},
+            "usage":{"total_input_tokens":324,"total_output_tokens":0,"total_tokens":324}}"#;
+        let (r, _) = ask_three("/v1beta/decisions", "gemini-decision-2", answer).await;
+        assert_eq!(r.answers["is_defect"].as_noul().unwrap().noul, 0.997);
+        assert_eq!(r.answers["severity"].as_score().unwrap().score, 1.12);
+    }
+
+    #[test]
+    fn yes_no_criteria_take_each_apis_field_names() {
+        let q = one_noul(Noul::new("Is it a defect?").with_criteria("broken", "preference"));
+        let body = |wire| DecisionRequest::new(wire, "m", "s", q.clone()).map(|r| r.body());
+        assert_eq!(
+            body(Wire::Gemini).unwrap()["questions"]["q"]["criteria"],
+            json!({"true_description": "broken", "false_description": "preference"})
+        );
+        assert_eq!(
+            body(Wire::OpenRouter).unwrap()["questions"]["q"]["criteria"],
+            json!({"true": "broken", "false": "preference"})
+        );
+        // A predicate has no criteria field, so they ride in its instructions.
+        assert_eq!(
+            body(Wire::OpenAi).unwrap()["questions"][0],
+            json!({"type": "predicate", "name": "q",
+                "instructions": "Is it a defect?\nYes means: broken\nNo means: preference"})
+        );
+        let mut yes_only = Noul::new("Is it a defect?");
+        yes_only.true_criteria = Some("broken".into());
+        let req = DecisionRequest::new(Wire::OpenAi, "m", "s", one_noul(yes_only)).unwrap();
+        assert_eq!(req.body()["questions"][0]["instructions"], "Is it a defect?\nYes means: broken");
+    }
+
+    fn one_noul(q: Noul) -> BTreeMap<String, Question> {
+        BTreeMap::from([("q".to_string(), Question::Noul(q))])
+    }
+
+    fn refusal_of(wire: Wire, model: &str, questions: BTreeMap<String, Question>) -> String {
+        DecisionRequest::new(wire, model, "s", questions).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn each_apis_limits_are_refused_before_sending() {
+        let many = |n: usize| -> BTreeMap<String, Question> {
+            (0..n).map(|i| (format!("q{i}"), Question::Noul(Noul::new("?")))).collect()
+        };
+        assert!(DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "s", many(400)).is_ok());
+        assert!(refusal_of(Wire::OpenAi, "gpt-6-luna", many(401)).contains("400"));
+        assert!(DecisionRequest::new(Wire::Gemini, "m", "s", many(1000)).is_ok());
+        assert!(refusal_of(Wire::Gemini, "m", many(1001)).contains("1000"));
+
+        let levels = |n: usize| -> BTreeMap<String, Question> {
+            BTreeMap::from([("q".to_string(), Question::Score(Score::new("?", (0..n).map(|i| format!("l{i}")))))])
+        };
+        for (wire, model) in [(Wire::OpenAi, "gpt-6-luna"), (Wire::OpenRouter, "typesafe/jev-1.14")] {
+            assert!(DecisionRequest::new(wire, model, "s", levels(10)).is_ok());
+            assert!(refusal_of(wire, model, levels(11)).contains("10"), "{model}");
+        }
+        assert!(DecisionRequest::new(Wire::Gemini, "m", "s", levels(255)).is_ok());
+        assert!(refusal_of(Wire::Gemini, "m", levels(256)).contains("255"));
+    }
+
+    #[test]
+    fn gemini_key_and_option_name_rules_are_refused_before_sending() {
+        let choice = |id: &str, label: &str| {
+            BTreeMap::from([(id.to_string(), Question::Choice(Choice::new("which", [(label, "x"), ("b", "y")])))])
+        };
+        let ok = |id: &str, label: &str| DecisionRequest::new(Wire::Gemini, "m", "s", choice(id, label)).is_ok();
+        assert!(ok(&"k".repeat(64), "two words"));
+        assert!(ok("a_b-9", &"é".repeat(128)));
+        for id in ["", "has space", "dot.ted", &"k".repeat(65)] {
+            assert!(refusal_of(Wire::Gemini, "m", choice(id, "a")).contains("[A-Za-z0-9_-]"), "{id:?}");
+        }
+        for label in [" lead", "trail ", "tab\there", "no\u{a0}break", &"x".repeat(129)] {
+            assert!(refusal_of(Wire::Gemini, "m", choice("q", label)).contains("128"), "{label:?}");
+        }
+        // The rules are Gemini's alone.
+        assert!(DecisionRequest::new(Wire::OpenRouter, "m", "s", choice("dot.ted", " lead")).is_ok());
+        assert!(DecisionRequest::new(Wire::OpenAi, "m", "s", choice("dot.ted", " lead")).is_ok());
+    }
+
+    /// OpenAI levels are matched by index. A label echoed in other words does
+    /// not fail the reply, and the legend keeps the levels as sent.
+    #[test]
+    fn an_openai_score_level_is_matched_by_index_not_label() {
+        let q = BTreeMap::from([("s".to_string(), Question::Score(Score::new("?", ["lo", "hi"])))]);
+        let req = DecisionRequest::new(Wire::OpenAi, "m", "s", q).unwrap();
+        let body = r#"{"answers":[{"type":"score","name":"s","score":0.75,"probabilities":[
+            {"value":1,"label":"High","probability":0.75},{"value":0,"probability":0.25}]}]}"#;
+        let r = DecisionResponse::parse(body, &req).unwrap();
+        let score = r.answers["s"].as_score().unwrap();
+        assert_eq!((score.probabilities["0"], score.probabilities["1"]), (0.25, 0.75));
+        assert_eq!((score.legend["0"].as_str(), score.legend["1"].as_str()), ("lo", "hi"));
+    }
+
+    /// A score answer must cover exactly the levels asked, sum to 1, and lie
+    /// on the scale.
+    #[test]
+    fn a_score_answer_that_does_not_match_its_levels_is_refused() {
+        let q = BTreeMap::from([("s".to_string(), Question::Score(Score::new("?", ["lo", "hi"])))]);
+        let openai = DecisionRequest::new(Wire::OpenAi, "m", "s", q.clone()).unwrap();
+        let entry = |v: serde_json::Value, l: &str, p: f64| json!({"value": v, "label": l, "probability": p});
+        let cases = [
+            (2.0, vec![entry(json!(0), "lo", 0.5), entry(json!(1), "hi", 0.5)]),
+            (0.5, vec![entry(json!(0), "lo", 0.5), entry(json!(0), "lo", 0.5)]),
+            (0.5, vec![entry(json!(0), "lo", 0.5), entry(json!(2), "hi", 0.5)]),
+            (0.5, vec![entry(json!(0), "lo", 1.0)]),
+        ];
+        for (score, probabilities) in cases {
+            let body = json!({"answers": [{"type": "score", "name": "s", "score": score, "probabilities": probabilities}]});
+            let err = DecisionResponse::parse(&body.to_string(), &openai).unwrap_err();
+            assert!(matches!(err, DecideError::Mismatch { .. }), "{body}: {err}");
+        }
+        let map = DecisionRequest::new(Wire::OpenRouter, "m", "s", q).unwrap();
+        for probabilities in [json!({"0": 0.5, "7": 0.5}), json!({"0": 1.5, "1": -0.5}), json!({"0": 0.4, "1": 0.4})] {
+            let body = json!({"answers": {"s": {"type": "score", "score": 0.5, "probabilities": probabilities}}});
+            let err = DecisionResponse::parse(&body.to_string(), &map).unwrap_err();
+            assert!(matches!(err, DecideError::Mismatch { .. }), "{body}: {err}");
+        }
+    }
+
+    /// OpenAI and OpenRouter answer a declined question with type `refusal`,
+    /// beside the answers to the others.
+    #[test]
+    fn a_refusal_is_its_own_answer_state() {
+        for (wire, body) in [
+            (Wire::OpenAi, r#"{"answers":[{"type":"refusal","name":"is_defect"},
+                {"type":"refusal","name":"next_action"},
+                {"type":"score","name":"severity","score":1,"probabilities":[
+                    {"value":0,"label":"Cosmetic","probability":0},{"value":1,"label":"Workaround","probability":1},
+                    {"value":2,"label":"Blocked","probability":0}],"confidence":1}]}"#),
+            (Wire::OpenRouter, r#"{"answers":{"is_defect":{"type":"refusal"},"next_action":{"type":"refusal"},
+                "severity":{"type":"score","score":1,"probabilities":{"0":0,"1":1,"2":0}}}}"#),
+        ] {
+            let req = DecisionRequest::new(wire, "m", "s", three_types()).unwrap();
+            let r = DecisionResponse::parse(body, &req).unwrap();
+            assert_eq!(r.answers["is_defect"], Answer::Refused);
+            assert_eq!(r.answers["next_action"], Answer::Refused);
+            assert!(r.answers["next_action"].as_choice().is_none());
+            assert_eq!(r.answers["severity"].as_score().unwrap().score, 1.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn choosing_a_refused_question_is_a_refusal_error() {
+        let (base, _) = serve(vec![reply(200, r#"{"model":"gpt-6-luna","answers":[{"type":"refusal","name":"verdict"}]}"#)]).await;
+        let client = Client::new("oa", &format!("{base}/v1/decisions"), "k", Duration::from_secs(5)).unwrap();
+        let err = client.choose("gpt-6-luna", "x", "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
+        assert_eq!(err, DecideError::Refused { id: "verdict".into() });
+        assert!(!err.retryable());
+    }
+
+    /// Gemini's documented block: HTTP 400 with a safety code. The API
+    /// reference also gives a reply with `prompt_feedback` and no answers.
+    #[tokio::test]
+    async fn a_gemini_input_block_is_its_own_error() {
+        let refused = r#"{"error":{"code":"safety","message":"Request blocked due to safety violations (harmful content). Please modify your input and retry."}}"#;
+        let feedback = r#"{"prompt_feedback":{"block_reason":"prohibited_content"},"answers":{},"usage":{"total_input_tokens":9}}"#;
+        let other = r#"{"error":{"code":"invalid_argument","message":"bad key"}}"#;
+        let (base, _) = serve(vec![reply(400, refused), reply(200, feedback), reply(400, other)]).await;
+        let client = Client::new("gem", &format!("{base}/v1beta/decisions"), "k", Duration::from_secs(5)).unwrap();
+        let question = verdict();
+        let ask = || client.choose("gemini-decision-2", "x", "verdict", &question, Duration::from_secs(5), None);
+        let err = ask().await.unwrap_err();
+        assert!(matches!(&err, DecideError::Blocked { code, message } if code == "safety" && message.contains("harmful")), "{err}");
+        assert!(!err.retryable());
+        let err = ask().await.unwrap_err();
+        assert!(matches!(&err, DecideError::Blocked { code, .. } if code == "prohibited_content"), "{err}");
+        let err = ask().await.unwrap_err();
+        assert!(matches!(err, DecideError::Provider { status: 400, .. }), "{err}");
+    }
+
+    /// Cached input as each API reports it: OpenAI and OpenRouter under
+    /// `input_tokens_details`, Gemini as `total_cached_tokens`.
+    #[test]
+    fn cached_input_tokens_are_read_where_reported() {
+        let usage = |v: serde_json::Value| serde_json::from_value::<DecisionUsage>(v).unwrap();
+        let openai = usage(json!({"input_tokens": 2000, "output_tokens": 0, "total_tokens": 2000,
+            "input_tokens_details": {"cached_tokens": 1024, "cache_write_tokens": 512},
+            "output_tokens_details": {"reasoning_tokens": 0}}));
+        assert_eq!((openai.cached_tokens, openai.cache_write_tokens), (Some(1024), Some(512)));
+        let openrouter = usage(json!({"input_tokens": 128, "output_tokens": 0, "cost": 0.0000384,
+            "input_tokens_details": {"cached_tokens": 64}}));
+        assert_eq!((openrouter.cached_tokens, openrouter.cache_write_tokens), (Some(64), None));
+        let gemini = usage(json!({"total_input_tokens": 100, "total_output_tokens": 0, "total_cached_tokens": 25}));
+        assert_eq!(gemini.cached_tokens, Some(25));
+        assert_eq!(usage(json!({"input_tokens": 1})).cached_tokens, None);
+    }
+
+    /// OpenRouter documents `/api/v1/decisions` as well as the alpha path,
+    /// which ends like OpenAI's.
+    #[test]
+    fn openrouters_v1_endpoint_speaks_the_openrouter_wire() {
+        let v1 = "https://openrouter.ai/api/v1/decisions";
+        assert_eq!(Wire::for_url(v1), Ok(Wire::OpenRouter));
+        assert_eq!(Wire::hosted_key_env(v1), Some("OPENROUTER_API_KEY"));
+        assert_eq!(Wire::for_url("https://proxy.test/api/v1/decisions"), Ok(Wire::OpenAi));
     }
 }
