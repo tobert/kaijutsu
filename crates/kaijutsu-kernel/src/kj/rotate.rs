@@ -991,7 +991,7 @@ impl KjDispatcher {
                 kaijutsu_types::Status::Done,
                 kaijutsu_types::ContentType::Plain,
                 Some(caller.inv.actor_id),
-                caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
+                caller.inv.context_id.map(|id| crate::blocks::InsertMark { drive: Some(id), ..Default::default() }),
             )
             .map_err(|e| format!("failed to write continuation seed block: {e}"))?;
         let request = crate::runtime::turn_request::TurnRequest {

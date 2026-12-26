@@ -296,7 +296,7 @@ impl KjDispatcher {
                     kaijutsu_types::Status::Done,
                     ContentType::Plain,
                     Some(caller.inv.actor_id),
-                    caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
+                    caller.inv.context_id.map(|id| crate::blocks::InsertMark { drive: Some(id), ..Default::default() }),
                 ) {
                     Ok(id) => {
                         if !is_client

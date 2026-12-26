@@ -15,11 +15,17 @@ pub use selection::{
     IntervalSet, RangeError, SelectionError, parse_range, resolve_keep_set, window_base,
 };
 
-/// Metadata set before the new block is published.
-pub(crate) enum InsertMark {
-    TurnScoped,
-    Drive(kaijutsu_types::ContextId),
-    InputSource(String),
+/// Metadata set atomically before the new block is published.
+#[derive(Default)]
+pub(crate) struct InsertMark {
+    /// The system notification serves only the turn it precedes.
+    pub turn_scoped: bool,
+    /// A screen-only block clients render for people, never for models.
+    pub ephemeral: bool,
+    /// The drive source context of a prompted turn.
+    pub drive: Option<kaijutsu_types::ContextId>,
+    /// The input source of a person's message.
+    pub input_source: Option<String>,
 }
 
 /// Result type for block-document operations.

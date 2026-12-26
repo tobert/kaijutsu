@@ -263,6 +263,11 @@ struct BlockCreateArgs {
     /// --kind notification
     #[arg(long)]
     turn_scoped: bool,
+    /// Store a screen-only system notification that never enters LLM
+    /// hydration, such as a cold-cache tooltip. Requires --role system
+    /// --kind notification
+    #[arg(long)]
+    ephemeral: bool,
 }
 
 impl KjDispatcher {
@@ -1667,7 +1672,7 @@ impl KjDispatcher {
 
     /// Create a Done block and return its id as text and structured data.
     fn block_create(&self, args: BlockCreateArgs, caller: &KjCaller) -> KjResult {
-        let BlockCreateArgs { role, kind, content, content_type, parent, after, context, turn_scoped } = args;
+        let BlockCreateArgs { role, kind, content, content_type, parent, after, context, turn_scoped, ephemeral } = args;
         let ctx_id = {
             let db = self.kernel_db().lock();
             match resolve_context_arg(context.as_deref(), caller, &db) {
@@ -1694,6 +1699,11 @@ impl KjDispatcher {
         if turn_scoped && (role_p != Role::System || kind_p != BlockKind::Notification) {
             return KjResult::Err(format!(
                 "kj block create: --turn-scoped needs --role system --kind notification, not --role {role} --kind {kind}"
+            ));
+        }
+        if ephemeral && (role_p != Role::System || kind_p != BlockKind::Notification) {
+            return KjResult::Err(format!(
+                "kj block create: --ephemeral needs --role system --kind notification, not --role {role} --kind {kind}"
             ));
         }
         let parent_id = match parent.as_deref() {
@@ -1745,7 +1755,11 @@ impl KjDispatcher {
             Status::Done,
             declared_content_type,
             Some(caller.inv.actor_id),
-            turn_scoped.then_some(crate::blocks::InsertMark::TurnScoped),
+            (turn_scoped || ephemeral).then(|| crate::blocks::InsertMark {
+                turn_scoped,
+                ephemeral,
+                ..Default::default()
+            }),
         ) {
             Ok(id) => id,
             Err(e) => return KjResult::Err(format!("kj block create: {e}")),
@@ -3664,6 +3678,55 @@ mod tests {
             ], &caller).await;
             assert!(!refused.is_ok(), "{role}/{kind} must refuse --turn-scoped");
             assert!(refused.message().contains("--turn-scoped"), "{}", refused.message());
+        }
+        assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), 2, "a refusal writes nothing");
+    }
+
+    /// `--ephemeral` marks a system notification as screen-only: it is stored
+    /// with `ephemeral: true` so clients render it for people, and it never
+    /// enters LLM hydration. Like `--turn-scoped`, only a system notification
+    /// can carry it.
+    #[tokio::test]
+    async fn block_create_ephemeral_marks_a_screen_only_system_notification() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_doc(&d, Some("tale"), PrincipalId::new());
+        let caller = performer_caller(&d, ctx);
+        let result = d.dispatch(&[
+            s("block"), s("create"), s("--role"), s("system"), s("--kind"), s("notification"),
+            s("--ephemeral"), s("--content"), s("Cold cache · 1000 tokens · idle 2h"),
+        ], &caller).await;
+        assert!(result.is_ok(), "{}", result.message());
+        let plain = d.dispatch(&[
+            s("block"), s("create"), s("--role"), s("system"), s("--kind"), s("notification"),
+            s("--content"), s("a durable note"),
+        ], &caller).await;
+        assert!(plain.is_ok(), "{}", plain.message());
+
+        let blocks = d.block_store().block_snapshots(ctx).unwrap();
+        assert_eq!(blocks.iter().map(|b| b.ephemeral).collect::<Vec<_>>(), [true, false]);
+        let ephemeral = blocks.iter().find(|b| b.ephemeral).expect("ephemeral block");
+        assert_eq!((ephemeral.role, ephemeral.kind), (Role::System, BlockKind::Notification));
+        let durable = blocks.iter().find(|b| !b.ephemeral).expect("durable block");
+        assert!(
+            !crate::llm::hydrate::is_history_eligible(ephemeral),
+            "an ephemeral notification renders for people and must stay out of model history"
+        );
+        assert!(
+            crate::llm::hydrate::is_history_eligible(durable),
+            "a durable notification stays eligible, so the ephemeral flag is what excluded the tooltip"
+        );
+        let mut state = crate::llm::hydrate::HydrationState::new();
+        for block in &blocks {
+            state.translate_block(block, None);
+        }
+        assert_eq!(state.into_messages().len(), 1, "hydration carries only the durable notification");
+
+        for (role, kind) in [("system", "text"), ("user", "notification"), ("user", "text")] {
+            let refused = d.dispatch(&[
+                s("block"), s("create"), s("--role"), s(role), s("--kind"), s(kind), s("--ephemeral"),
+            ], &caller).await;
+            assert!(!refused.is_ok(), "{role}/{kind} must refuse --ephemeral");
+            assert!(refused.message().contains("--ephemeral"), "{}", refused.message());
         }
         assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), 2, "a refusal writes nothing");
     }

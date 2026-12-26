@@ -6520,3 +6520,127 @@ esac
             f.d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }
+
+    // ── Cold-cache attach tooltip (lib/attach/S20-cold-cache.kai) ─────────
+
+    const COLD_CACHE_SCRIPT: &str = "/config/rc/lib/attach/S20-cold-cache.kai";
+
+    async fn install_cold_cache_attach(d: &std::sync::Arc<KjDispatcher>) {
+        let script = crate::seed_scripts::seed_body(COLD_CACHE_SCRIPT)
+            .expect("the cold-cache tooltip ships under lib/attach");
+        install_rc_script_file(d, "/config/rc/coldtest/attach/S20-cold-cache.kai", script).await;
+    }
+
+    fn cold_cache_context(
+        d: &KjDispatcher, label: &str, idle_secs: i64, input_tokens: i64, cache_read: i64,
+    ) -> ContextId {
+        let ctx = register_context_with_model(d, Some(label), None, PrincipalId::new(), &["model"]);
+        perform_with_rc_dir(d, ctx, "coldtest");
+        let now = kaijutsu_types::now_millis() as i64;
+        d.kernel_db().lock().set_context_usage(&crate::kernel_db::ContextUsageRow {
+            context_id: ctx,
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            input_tokens,
+            output_tokens: 0,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cache_ttl_secs: 0,
+            updated_at: now - idle_secs * 1000,
+        }).unwrap();
+        ctx
+    }
+
+    async fn run_attach_lifecycle(d: &std::sync::Arc<KjDispatcher>, ctx: ContextId) {
+        let caller = caller_with_context(ctx);
+        let admission = admit(d, ctx);
+        crate::rc::run(d, test_invocation("attach", &admission), &caller).await.unwrap();
+    }
+
+    fn cold_cache_cards(d: &KjDispatcher, ctx: ContextId) -> Vec<kaijutsu_types::BlockSnapshot> {
+        d.block_store().block_snapshots(ctx).unwrap().into_iter()
+            .filter(|b| b.kind == BlockKind::Notification && b.content.starts_with("Cold cache ·"))
+            .collect()
+    }
+
+    /// Idle past two hours, the shipped attach tooltip lands as one ephemeral
+    /// system notification: it names the idle age, token fill, last cache hit
+    /// (no price row), and the copy/pasteable rotation/fork options. It stays
+    /// out of model history and the script exits cleanly.
+    #[test]
+    fn the_cold_cache_attach_tooltip_fires_after_two_hours_and_stays_ephemeral() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            install_cold_cache_attach(&d).await;
+            let ctx = cold_cache_context(&d, "cold-idle", 8000, 1000, 900);
+            run_attach_lifecycle(&d, ctx).await;
+
+            assert!(rc_errors(&d, ctx).is_empty(), "{:?}", rc_errors(&d, ctx));
+            let cards = cold_cache_cards(&d, ctx);
+            assert_eq!(cards.len(), 1, "one tooltip card: {cards:#?}");
+            let card = &cards[0];
+            assert_eq!(card.role, Role::System);
+            assert_eq!(card.kind, BlockKind::Notification);
+            assert!(card.ephemeral, "the tooltip renders on screen and stays out of model history");
+            let text = &card.content;
+            assert!(text.starts_with("Cold cache · 1000 tokens · idle 2h 13m\n"), "{text}");
+            assert!(text.contains("Last cache hit: 90% (no price configured)"), "{text}");
+            for option in [
+                ":kj context rotate",
+                ":kj context rotate --migrate --drop images,tool_results",
+                ":kj context rotate --compact --keep 6",
+                ":kj fork --drop tool_results --switch",
+            ] {
+                assert!(text.contains(option), "missing {option:?} in:\n{text}");
+            }
+            assert!(!crate::llm::hydrate::is_history_eligible(card), "an ephemeral tooltip never enters hydration");
+            let run = find_run_for_context(&d, ctx, "attach").expect("attach run row");
+            assert_eq!(run.outcome, Some(RcOutcome::Ok));
+        });
+    }
+
+    /// Below both thresholds the tooltip stays silent. A heavy context
+    /// (>= 150k tokens) fires after the 300 s cache window with the cold
+    /// continue estimate, and both thresholds follow the context's
+    /// KJ_COLD_CACHE_* env vars.
+    #[test]
+    fn the_cold_cache_attach_tooltip_honors_its_idle_and_heavy_thresholds() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            install_cold_cache_attach(&d).await;
+
+            // 400 s idle with a small context: silent by default.
+            let light = cold_cache_context(&d, "cold-light", 400, 1000, 0);
+            run_attach_lifecycle(&d, light).await;
+            assert!(cold_cache_cards(&d, light).is_empty(), "a small context inside 2h stays quiet");
+
+            // 200k tokens at 400 s idle: the heavy branch fires. Price the
+            // model at $3.00/M so the card carries the cold-continue estimate.
+            let heavy = cold_cache_context(&d, "cold-heavy", 400, 200_000, 150_000);
+            d.kernel_db().lock().insert_model_price(&crate::kernel_db::NewModelPrice {
+                provider: "mock".into(), model: "mock-model".into(), effective_from: 0,
+                input: 3_000_000, output: 0, cache_read: None, cache_write_5m: None, cache_write_1h: None,
+                source: "test".into(), set_by: None,
+            }).unwrap();
+            run_attach_lifecycle(&d, heavy).await;
+            let cards = cold_cache_cards(&d, heavy);
+            assert_eq!(cards.len(), 1, "a heavy context past the cache window fires: {cards:#?}");
+            let text = &cards[0].content;
+            assert!(text.starts_with("Cold cache · 200000 tokens · idle 6m\n"), "{text}");
+            assert!(text.contains("Continue cold: ~$0.60"), "{text}");
+            assert!(text.contains("Migrate: $0.00"), "{text}");
+
+            // Raising the heavy threshold above this context's fill silences it.
+            d.kernel_db().lock().set_context_env(heavy, "KJ_COLD_CACHE_HEAVY_TOKENS", "300000").unwrap();
+            run_attach_lifecycle(&d, heavy).await;
+            assert_eq!(cold_cache_cards(&d, heavy).len(), 1, "the env override raises the heavy threshold");
+
+            // Lowering the idle threshold fires even a small context at 400 s.
+            d.kernel_db().lock().set_context_env(light, "KJ_COLD_CACHE_IDLE_SECS", "300").unwrap();
+            run_attach_lifecycle(&d, light).await;
+            assert_eq!(cold_cache_cards(&d, light).len(), 1, "the env override lowers the idle threshold");
+        });
+    }

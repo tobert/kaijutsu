@@ -1,0 +1,77 @@
+# S20-cold-cache.kai — opt-in attach tooltip for a context whose prompt cache
+# has likely gone cold. Link it into a character's `attach/` verb (or copy it
+# there) so `kj attach` / a person seat switch fires it; no shipped character
+# links it yet.
+#
+# A provider caches a context's prompt prefix for minutes to an hour. A turn
+# after that window pays to rewrite the whole prefix. This card names the idle
+# age, the prompt fill, what continuing cold or compacting on the cheap
+# `distill` slot would cost when prices are configured, and the copy/pasteable
+# `:kj` commands a person can run instead. When the model has no price row it
+# shows the token count, idle age, and last cache hit %, never a guessed dollar.
+#
+# Rules this script follows (the same as S16-handoff.kai and S18-arrival.kai):
+#
+#  - NOTIFICATION, never (System, Text). The card differs per attach and must
+#    not fold into the cached system prompt.
+#  - Never exit nonzero. A nonzero rc exit puts a model-visible Error block in
+#    the context, so every read guards its substitution from inside (`|| true`)
+#    and `exit 0` is the literal last line.
+#  - Ephemeral. `kj block create --ephemeral` marks the card screen-only: it
+#    renders for people and never enters LLM hydration.
+#  - Builtins and kj only. No network, no external process.
+#
+# Thresholds: fires when idle_secs >= 7200 (two hours, even on small contexts)
+# OR idle_secs >= 300 (the 5-minute cache window) with input_tokens >= 150000.
+# Override with the context env vars KJ_COLD_CACHE_IDLE_SECS and
+# KJ_COLD_CACHE_HEAVY_TOKENS.
+set -e
+
+info="$(kj context info --json || true)"
+if test -z "$info"; then
+  echo "cold-cache: no context info"
+  exit 0
+fi
+
+idle_threshold="${KJ_COLD_CACHE_IDLE_SECS:-7200}"
+heavy_tokens="${KJ_COLD_CACHE_HEAVY_TOKENS:-150000}"
+
+card="$(jq -n -r --argjson i "$info" --arg ia "$idle_threshold" --arg ha "$heavy_tokens" '
+def usd: (. + 5000) as $m | (($m / 10000) | floor) as $cents | "\(($cents / 100) | floor).\(($cents % 100) | if . < 10 then "0\(.)" else "\(.)" end)";
+def age: if . >= 86400 then "\((. / 86400 | floor))d \((. % 86400 / 3600 | floor))h" elif . >= 3600 then ((. / 3600 | floor)) as $h | ((. % 3600 / 60 | floor)) as $m | if $m == 0 then "\($h)h" else "\($h)h \($m)m" end elif . >= 60 then "\((. / 60 | floor))m" else "\(. | floor)s" end;
+($i.cold_cache // {}) as $c |
+($c.idle_secs // null) as $idle |
+if $idle == null then ""
+else
+  (if ($ia | test("^[0-9]+$")) then ($ia | tonumber) else 7200 end) as $it |
+  (if ($ha | test("^[0-9]+$")) then ($ha | tonumber) else 150000 end) as $ht |
+  ($c.input_tokens // 0) as $tok |
+  if ($idle >= $it) or ($idle >= 300 and $tok >= $ht) then
+    ($c.est_cold_continue_micros) as $cold |
+    ($c.est_distill_compact_micros) as $distill |
+    ($c.last_cache_hit_pct) as $hit |
+    (["Cold cache · \($tok) tokens · idle \($idle | age)",
+      (if $cold != null then
+         "Continue cold: ~$\($cold | usd)" +
+         (if $distill != null then " · Compact (distill): ~$\($distill | usd)" else "" end) +
+         " · Migrate: $0.00"
+       else
+         "Last cache hit: " + (if $hit == null then "n/a" else "\($hit | round)%" end) + " (no price configured)"
+       end),
+      "Options:",
+      "  :kj context rotate  (clean slate + handoff)",
+      "  :kj context rotate --migrate --drop images,tool_results  (fast trim, 0 LLM, keeps thinking)",
+      "  :kj context rotate --compact --keep 6  (distill older turns, keep last 6)",
+      "  :kj fork --drop tool_results --switch  (filtered fork, keeps old context live)"
+     ] | join("\n"))
+  else "" end
+end' || true)"
+
+if test -z "$card"; then
+  echo "cold-cache: warm"
+  exit 0
+fi
+
+kj block create --role system --kind notification --ephemeral --content "$card" || true
+echo "cold-cache: tooltip written"
+exit 0

@@ -869,6 +869,89 @@ fn cost_json(c: &crate::pricing::ContextCost) -> serde_json::Value {
     })
 }
 
+/// The cold-cache picture of a context's latest call: how long it has been
+/// idle, how full it is, what share of the last prompt was a cache hit, and
+/// what continuing cold or compacting on the `distill` slot would cost at
+/// list prices. A dollar estimate stays `None` when its model has no price
+/// row — unpriced is unknown, never free.
+fn cold_cache(
+    view: &InfoView<'_>,
+    usage: Option<&crate::kernel_db::ContextUsageRow>,
+) -> Result<serde_json::Value, String> {
+    use crate::model_resolution::{ContextModelLookup, DISTILL};
+    let (db, id) = (view.db, view.row.context_id);
+    let last_turn = db.last_conversation_turn(id).map_err(|e| format!("turns: {e}"))?;
+
+    // The last call's clock is the latest of the normalized usage snapshot's
+    // write time and the newest conversation turn's end (its start if still
+    // open). A never-called context has no clock: null, never zero.
+    let last_turn_at = last_turn.as_ref().map(|t| t.ended_at.unwrap_or(t.start.started_at));
+    let last_call_at = usage.map(|u| u.updated_at).into_iter().chain(last_turn_at).max();
+    let now = kaijutsu_types::now_millis() as i64;
+    let idle_secs = last_call_at.map(|at| (now - at).max(0) / 1000);
+
+    // Total prompt input of the last call: the normalized usage snapshot when
+    // present (it already folds cache reads and writes in for Claude), else
+    // the newest turn's raw input plus its cache lines.
+    let (input_tokens, cache_read_tokens) = match (usage, last_turn.as_ref()) {
+        (Some(u), _) => (u.input_tokens.max(0), u.cache_read_tokens.max(0)),
+        (None, Some(t)) => (
+            t.input_tokens.saturating_add(t.cache_read_tokens).saturating_add(t.cache_write_tokens).max(0),
+            t.cache_read_tokens.max(0),
+        ),
+        (None, None) => (0, 0),
+    };
+    let last_cache_hit_pct = (input_tokens > 0)
+        .then(|| ((cache_read_tokens as f64 / input_tokens as f64) * 1000.0).round() / 10.0);
+
+    // An uncached call sends the whole prompt at the input rate. No recorded
+    // tokens or no price row means there is no estimate, not a zero.
+    let input_estimate = |provider: &str, model: &str| -> Result<Option<u64>, String> {
+        if input_tokens <= 0 {
+            return Ok(None);
+        }
+        let Some(price) = db
+            .effective_model_price(provider, model, now)
+            .map_err(|e| format!("price lookup: {e}"))?
+        else {
+            return Ok(None);
+        };
+        Ok(crate::pricing::cost_micros(
+            &price,
+            crate::pricing::InputStyle::ExcludesCache,
+            &crate::pricing::Tokens { input: input_tokens as u64, ..Default::default() },
+        ))
+    };
+
+    let est_cold_continue_micros = match crate::model_resolution::context_model(db, id)
+        .map_err(|e| format!("model binding: {e}"))?
+    {
+        ContextModelLookup::Model(model) => input_estimate(&model.backend, &model.model)?,
+        ContextModelLookup::None(_) => None,
+    };
+    let est_distill_compact_micros = match db
+        .context_slot(id, DISTILL)
+        .map_err(|e| format!("distill slot: {e}"))?
+    {
+        Some(slot) => match db
+            .get_backend(slot.backend_id)
+            .map_err(|e| format!("distill backend: {e}"))?
+        {
+            Some(backend) => input_estimate(&backend.name, &slot.model)?,
+            None => None,
+        },
+        None => None,
+    };
+
+    Ok(serde_json::json!({
+        "idle_secs": idle_secs,
+        "input_tokens": input_tokens,
+        "last_cache_hit_pct": last_cache_hit_pct,
+        "est_cold_continue_micros": est_cold_continue_micros,
+        "est_distill_compact_micros": est_distill_compact_micros,
+    }))
+}
+
 fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     use super::context::{describe_cost, describe_tool_uses, tool_uses_json};
     let (db, id) = (view.db, view.row.context_id);
@@ -932,6 +1015,7 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     for (role, cost) in view.side_costs {
         section = section.line(format!("Cost ({role}): {}", describe_cost(cost)));
     }
+    let cold = cold_cache(view, usage.as_ref())?;
     Ok(Some(
         section
             .field("usage", serde_json::json!(usage.as_ref().map(|u| serde_json::json!({
@@ -960,7 +1044,8 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             // `micros` is null when no call could be priced: an unknown cost
             // is not a zero one.
             .field("cost", serde_json::json!(view.cost.map(cost_json)))
-            .field("side_costs", view.side_costs.iter().map(|(role, c)| (role.clone(), cost_json(c))).collect::<serde_json::Map<_, _>>().into()),
+            .field("side_costs", view.side_costs.iter().map(|(role, c)| (role.clone(), cost_json(c))).collect::<serde_json::Map<_, _>>().into())
+            .field("cold_cache", cold),
     ))
 }
 
@@ -968,7 +1053,8 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 mod tests {
     use super::*;
     use crate::kj::test_helpers::{
-        caller_with_context, register_context, register_context_with_model, register_rooted_context, test_dispatcher,
+        caller_with_context, register_context, register_context_with_model,
+        register_context_with_models, register_rooted_context, test_dispatcher,
     };
     use crate::kj::{KjDispatcher, KjResult};
     use kaijutsu_types::PrincipalId;
@@ -1287,6 +1373,121 @@ mod tests {
         assert!(!text.contains("unchanged"), "{text}");
         assert_eq!(json["rc_changes"]["status"], "not_compared");
         let _ = predecessor;
+    }
+
+    /// A model price row makes the cold-cache object estimate an uncached
+    /// continue and a distill-slot compaction from the input rate alone. The
+    /// estimate is null for an unpriced role, never a guessed dollar figure.
+    #[tokio::test]
+    async fn cold_cache_estimates_priced_continue_and_distill_compaction() {
+        let d = test_dispatcher().await;
+        let who = PrincipalId::new();
+        let ctx = register_context_with_models(
+            &d,
+            Some("cold-priced"),
+            None,
+            who,
+            &[("model", "mock", "mock-model"), ("distill", "mock", "mock-small")],
+        );
+        let now = kaijutsu_types::now_millis() as i64;
+        {
+            let db = d.kernel_db().lock();
+            // $3.00/M input for the chat model; the distill slot is unpriced.
+            db.insert_model_price(&crate::kernel_db::NewModelPrice {
+                provider: "mock".into(),
+                model: "mock-model".into(),
+                effective_from: 0,
+                input: 3_000_000,
+                output: 15_000_000,
+                cache_read: None,
+                cache_write_5m: None,
+                cache_write_1h: None,
+                source: "test".into(),
+                set_by: None,
+            })
+            .unwrap();
+            db.set_context_usage(&crate::kernel_db::ContextUsageRow {
+                context_id: ctx,
+                provider: "mock".into(),
+                model: "mock-model".into(),
+                input_tokens: 200_000,
+                output_tokens: 500,
+                cache_read_tokens: 150_000,
+                cache_write_tokens: 25_000,
+                reasoning_tokens: 0,
+                cache_ttl_secs: 300,
+                updated_at: now - 8_000_000,
+            })
+            .unwrap();
+        }
+        let (_, json) = info(&d, ctx).await;
+        let cold = &json["cold_cache"];
+        let idle = cold["idle_secs"].as_i64().expect("idle_secs is reported");
+        assert!((8000..=8010).contains(&idle), "idle_secs is about 8000: {cold}");
+        assert_eq!(cold["input_tokens"], 200_000);
+        assert_eq!(cold["last_cache_hit_pct"], serde_json::json!(75.0), "150k of 200k: {cold}");
+        // 200k tokens at $3.00/M input = $0.60 = 600_000 micros.
+        assert_eq!(cold["est_cold_continue_micros"], 600_000, "{cold}");
+        assert!(cold["est_distill_compact_micros"].is_null(), "the distill slot has no price: {cold}");
+
+        // $0.40/M input on the distill slot: 200k tokens = $0.08 = 80_000 micros.
+        d.kernel_db().lock().insert_model_price(&crate::kernel_db::NewModelPrice {
+            provider: "mock".into(),
+            model: "mock-small".into(),
+            effective_from: 0,
+            input: 400_000,
+            output: 0,
+            cache_read: None,
+            cache_write_5m: None,
+            cache_write_1h: None,
+            source: "test".into(),
+            set_by: None,
+        }).unwrap();
+        let (_, json) = info(&d, ctx).await;
+        assert_eq!(json["cold_cache"]["est_distill_compact_micros"], 80_000, "{json}");
+    }
+
+    /// With no price row for the model, the dollar estimates stay null while
+    /// the token count, cache-hit share, and idle age are still reported.
+    #[tokio::test]
+    async fn cold_cache_leaves_unpriced_estimates_null_with_cache_hit() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_model(&d, Some("cold-unpriced"), None, PrincipalId::new(), &["model"]);
+        let now = kaijutsu_types::now_millis() as i64;
+        d.kernel_db().lock().set_context_usage(&crate::kernel_db::ContextUsageRow {
+            context_id: ctx,
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            input_tokens: 200_000,
+            output_tokens: 500,
+            cache_read_tokens: 160_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cache_ttl_secs: 0,
+            updated_at: now - 600_000,
+        }).unwrap();
+        let (_, json) = info(&d, ctx).await;
+        let cold = &json["cold_cache"];
+        assert!(cold["idle_secs"].as_i64().is_some(), "{cold}");
+        assert_eq!(cold["input_tokens"], 200_000);
+        assert_eq!(cold["last_cache_hit_pct"], serde_json::json!(80.0), "{cold}");
+        assert!(cold["est_cold_continue_micros"].is_null(), "no price is not free: {cold}");
+        assert!(cold["est_distill_compact_micros"].is_null(), "{cold}");
+    }
+
+    /// A context that never made a call reports no idle age, zero input, and
+    /// no cache hit or cost estimate; nothing is fabricated.
+    #[tokio::test]
+    async fn cold_cache_is_empty_for_a_context_with_no_calls() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_model(&d, Some("cold-fresh"), None, PrincipalId::new(), &["model"]);
+        let (_, json) = info(&d, ctx).await;
+        let cold = &json["cold_cache"];
+        assert!(cold["idle_secs"].is_null(), "{cold}");
+        assert_eq!(cold["input_tokens"], 0);
+        assert!(cold["last_cache_hit_pct"].is_null(), "{cold}");
+        assert!(cold["est_cold_continue_micros"].is_null(), "{cold}");
+        assert!(cold["est_distill_compact_micros"].is_null(), "{cold}");
     }
 
     #[tokio::test]

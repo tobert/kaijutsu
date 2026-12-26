@@ -15,7 +15,8 @@
 //!   any per-client CLAUDE.md), a binding loadout, and the prompt-cache recipe
 //!   (`kj cache --help`).
 //! - `/config/rc/lib/**` — the shared bodies those directories link to, the
-//!   hook bodies, and `lib/recipes/`, scripts a player runs on demand.
+//!   hook bodies, `lib/recipes/`, scripts a player runs on demand, and
+//!   `lib/attach/`, opt-in per-attach hooks (`S20-cold-cache.kai`).
 //!
 //! ## Storage
 //!
@@ -1417,6 +1418,23 @@ mod tests {
             paths.iter().all(|p| p.ends_with(".kai") || p.ends_with(".md") || p.ends_with(".json") || p.ends_with("/rc.toml")),
             "non-script file embedded as a seed: {paths:?}"
         );
+    }
+
+    /// The cold-cache attach tooltip ships under `lib/attach/` and stays
+    /// opt-in: no shipped character links it into its `attach/` verb.
+    #[test]
+    fn cold_cache_attach_tooltip_is_an_opt_in_lib_seed() {
+        let path = "/config/rc/lib/attach/S20-cold-cache.kai";
+        let seeds = seed_files();
+        assert!(seeds.iter().any(|(p, _)| p == path), "missing seed: {path}");
+        let body = seed_body(path).expect("cold-cache tooltip seed resolves");
+        assert!(body.contains("kj block create --role system --kind notification --ephemeral"), "{body}");
+        assert!(body.ends_with("exit 0\n"), "the script ends with a literal exit 0: {body}");
+        let linked: Vec<&str> = seeds.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| p.ends_with("/attach/S20-cold-cache.kai") && *p != path)
+            .collect();
+        assert!(linked.is_empty(), "the tooltip stays opt-in, not linked into shipped characters: {linked:?}");
     }
 
     #[test]
