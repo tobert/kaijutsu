@@ -9,19 +9,17 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
-use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::endpoint::Endpoint;
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::build::Dialect;
-use self::sse::{OpenAiSseEvent, decode_event};
+use self::sse::decode_event;
 use self::stream::StateMachine;
 use self::types::ApiError;
 
@@ -209,12 +207,12 @@ impl Client {
             opts.trace.as_deref(), &self.provider_name, &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
-        let response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.secret()))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
 
-        let response = self.error_for_status(response).await?;
+        let response = error_for_status(response, &self.secret(), read_error).await?;
 
-        Ok(Stream::from_response(response, slot))
+        Ok(Stream::from_response(response, slot, self.secret()))
     }
 
     /// Refuse an effort name the request cannot carry. `persistent` needs the
@@ -306,7 +304,7 @@ impl Client {
         if let Some(timeout) = self.request_timeout {
             request = request.timeout(timeout);
         }
-        let response = request.send().await.map_err(|e| OpenError::Other(http_error(e)))?;
+        let response = request.send().await.map_err(|e| OpenError::Other(transport_error(e, &self.secret())))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
         let status = response.status();
         if !status.is_success() {
@@ -316,295 +314,54 @@ impl Client {
         Ok(responses::Stream::from_response(response, slot, bearer))
     }
 
-    /// Map an OpenAI-compatible 4xx/5xx response body into [`LlmError`].
-    ///
-    /// These servers return OpenAI-shaped `{"error": {"message": …, "type":
-    /// …}}`. We decode the inner error to map onto kaijutsu-typed
-    /// variants; unparseable bodies pass through raw — never swallowed.
-    async fn error_for_status(
-        &self,
-        response: reqwest::Response,
-    ) -> LlmResult<reqwest::Response> {
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|e| format!("(failed to read body: {e})"));
-        let body = match self.api_key.as_deref() {
-            Some(key) => responses::redact(&body, key),
-            None => body,
-        };
-        Err(error_from_body(status, body))
+    /// The key as error text must not show it.
+    fn secret(&self) -> Secret {
+        self.api_key.as_deref().map(Secret::new).unwrap_or_default()
     }
 }
 
-/// Map a failing response's status and body to [`LlmError`]. A spent balance
-/// is permanent whatever status carries it (OpenAI sends it as a 429).
-fn error_from_body(status: reqwest::StatusCode, body: String) -> LlmError {
-    let parsed = serde_json::from_str::<ApiError>(&body).ok();
-    let detail = match &parsed {
-        // A body with no message still names its code; keep it readable.
-        Some(e) if e.error.message.is_empty() => body.clone(),
-        Some(e) => match &e.error.kind {
-            Some(k) => format!("{k}: {}", e.error.message),
-            None => e.error.message.clone(),
-        },
-        None => body,
+/// An OpenAI-shaped server's refusal is `{"error": {"message", "type",
+/// "code"}}`; any other body is passed through.
+fn read_error(body: String) -> (String, Vec<String>) {
+    let Ok(parsed) = serde_json::from_str::<ApiError>(&body) else {
+        return (body, Vec::new());
     };
-    let spent = parsed.as_ref().is_some_and(|e| {
-        [&e.error.code, &e.error.kind].into_iter().flatten().any(|c| matches!(c.as_str(), "insufficient_quota" | "billing_error"))
-    });
-    if spent {
-        return LlmError::InsufficientBalance(detail);
-    }
-    map_status(status, detail)
-}
-
-/// Map a failing HTTP status and its decoded detail onto [`LlmError`].
-fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    LlmError::from_http_status(status.as_u16(), detail)
-}
-
-/// The status that tells an endpoint it is busy, for the stream error kinds
-/// that mean "too much load": the limiter cools down on 429 and 503 only.
-fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
-    match kind {
-        StreamErrorKind::RateLimited => Some(429),
-        StreamErrorKind::Overloaded => Some(503),
-        _ => None,
-    }
-}
-
-fn http_error(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
-        LlmError::NetworkError(format!("timeout: {e}"))
-    } else if e.is_connect() {
-        LlmError::NetworkError(format!("connect: {e}"))
+    let error = parsed.error;
+    let codes = [error.code, error.kind.clone()].into_iter().flatten().collect();
+    // A body with no message still names its code; keep it readable.
+    let detail = if error.message.is_empty() {
+        body
     } else {
-        LlmError::NetworkError(format!("{e}"))
-    }
+        match error.kind {
+            Some(kind) => format!("{kind}: {}", error.message),
+            None => error.message,
+        }
+    };
+    (detail, codes)
 }
 
 /// Streaming response from an OpenAI-compatible server.
-///
-/// Wraps the reqwest byte-stream in an `eventsource-stream` parser,
-/// decodes each `data:` payload into a [`OpenAiSseEvent`], and drives
-/// the [`StateMachine`] to produce kaijutsu [`StreamEvent`]s. Multiple
-/// kaijutsu events per chunk are buffered in `pending`.
-///
-/// Cancellation mirrors the Claude path: [`Self::cancel`] fires a
-/// [`CancellationToken`] observed by the next [`Self::next_event`] poll,
-/// dropping the inner stream and emitting `Done { stop_reason: None }` —
-/// the cancel-confirm contract the server expects.
-pub struct Stream {
-    inner: Option<
-        eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>,
-    >,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    /// Released once the stream finishes. A `[DONE]` that ends the reply
-    /// whole tells it the reply completed; one the state machine turns into
-    /// an error does not.
-    slot: Option<Slot>,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        decode_event(event).map(|typed| self.step(typed)).map_err(|e| e.to_string())
     }
 
-    /// Test constructor: drive a fixed byte payload through the same
-    /// pipeline as the live wire path.
-    #[cfg(test)]
-    pub(crate) fn for_test_bytes(payload: &'static str) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            futures::stream::iter(std::iter::once(Ok::<_, std::convert::Infallible>(
-                bytes::Bytes::from(payload),
-            )))
-            .map(|r| r.map_err(|_: std::convert::Infallible| unreachable!()))
-            .boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot: None,
-        }
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        StateMachine::end_of_stream(self)
     }
 
-    /// Poll for the next event. Returns `None` once exhausted.
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(typed) => self.take(typed),
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
-                        }
-                        None => {
-                            // The source closed without `[DONE]`. It ends the
-                            // reply as `[DONE]` would: a seen `finish_reason`
-                            // ends it whole, a failing one in its error, and a
-                            // reply that never said it finished is truncated.
-                            // The SSE parser also drops a final `data: [DONE]`
-                            // that lacks its blank line, which lands here.
-                            self.inner = None;
-                            self.take(OpenAiSseEvent::Done);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Step the state machine with `typed`, tell the slot how the answer
-    /// went, and queue what it emits.
-    fn take(&mut self, typed: OpenAiSseEvent) {
-        let ends = matches!(&typed, OpenAiSseEvent::Done | OpenAiSseEvent::Error(_));
-        let busy = match &typed {
-            OpenAiSseEvent::Error(e) => busy_status(&e.kind),
-            _ => None,
-        };
-        let completes = matches!(&typed, OpenAiSseEvent::Done);
-        let emitted = self.state.step(typed);
-        if ends {
-            self.finished = true;
-        }
-        // Only a `[DONE]` the state machine did not turn into an error
-        // completes the answer.
-        if completes
-            && !self.state.failed()
-            && let Some(slot) = &self.slot
-        {
-            slot.completed();
-        }
-        // An error that means "too much load" cools the endpoint as the same
-        // answer on the HTTP status would.
-        if let (Some(slot), Some(status)) = (&self.slot, busy) {
-            slot.answered_with(status, None);
-        }
-        self.cut_on_capacity(&emitted);
-        self.pending.extend(emitted);
-    }
-
-    /// The error for a stream that broke below the state machine, carrying
-    /// what the call had spent.
-    fn failure(&self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let error = StreamError::new(kind, message);
-        StreamEvent::Error(match self.state.spent() {
-            Some(spent) => error.with_usage(spent),
-            None => error,
-        })
-    }
-
-    /// A capacity cut tells the endpoint it is overloaded, so other callers
-    /// wait with this one.
-    fn cut_on_capacity(&self, emitted: &[StreamEvent]) {
-        let cut = emitted
-            .iter()
-            .any(|ev| matches!(ev, StreamEvent::Error(e) if e.kind == StreamErrorKind::CapacityCut));
-        if let (true, Some(slot)) = (cut, &self.slot) {
-            slot.cut();
-        }
-    }
-
-    /// Abort the underlying HTTP stream. Idempotent.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        StateMachine::spent(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::stream::StreamErrorKind;
     use crate::llm::stream::{OpenAiCompatUsageExtra, UsageExtra};
-
-    mod map_status_tests {
-        use super::*;
-
-        #[test]
-        fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
-            let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
-            for n in [404, 422] {
-                assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
-            }
-            for n in [408, 409, 425, 503] {
-                assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
-            }
-            assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
-        }
-
-        #[test]
-        fn a_spent_quota_is_a_balance_error_even_as_a_429() {
-            let body = r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, body.into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("exceeded your current quota")), "{err:?}");
-            let busy = r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, busy.into());
-            assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
-            // A server that names the code but sends no message is still spent.
-            let terse = r#"{"error":{"code":"insufficient_quota"}}"#;
-            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, terse.into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
-        }
-
-        #[test]
-        fn payment_required_is_an_insufficient_balance_error() {
-            let err = map_status(reqwest::StatusCode::PAYMENT_REQUIRED, "Insufficient Balance".into());
-            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m == "Insufficient Balance"), "{err:?}");
-        }
-    }
 
     mod is_hosted_openai_tests {
         use super::*;
@@ -1316,4 +1073,90 @@ data: [DONE]
         while stream.next_event().await.is_some() {}
         assert_eq!(endpoint.busy_in_a_row(), 0);
     }
+
+    /// A chat-completions server names a full context with the code
+    /// `context_length_exceeded`; the request is not merely invalid.
+    ///
+    /// Falsified by `InvalidRequest` for that code, or `ContextFull` for
+    /// another 400.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let full = reply(400, r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#);
+        let other = reply(400, r#"{"error":{"message":"bad tool schema","type":"invalid_request_error","code":"invalid_value"}}"#);
+        let (base, _) = serve(vec![full, other]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("8192")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
+    }
+
+
+    /// A connection that closes before the reply does ends in an error that
+    /// keeps the usage reported so far. A body that stops short of its
+    /// framing is a transport failure; a clean close with no terminal event
+    /// is marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, a `Done`, an unmarked end, or
+    /// an error without the usage.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end_that_keeps_its_usage() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n";
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("local").with_base_url(&base);
+        for clean in [true, false] {
+            let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next_event().await {
+                events.push(ev);
+            }
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })), "{events:?}");
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("clean={clean}: {events:?}") };
+            assert_eq!(error.transport_eof, clean, "{error:?}");
+            assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
+            assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
+        }
+    }
+
+    /// An API key echoed in an error chunk stays out of the error.
+    ///
+    /// Falsified by the key appearing in it.
+    #[tokio::test]
+    async fn an_api_key_echoed_in_an_error_chunk_is_redacted() {
+        use kaijutsu_council::test_server::{serve, sse};
+        const KEY: &str = "sk-echoed-4411";
+        let body = format!("data: {{\"error\":{{\"message\":\"echo {KEY}\",\"type\":\"server_error\"}}}}\n\n");
+        let (base, _) = serve(vec![sse(body)]).await;
+        let client = Client::new("local").with_base_url(&base).with_api_key(KEY);
+        let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
+        let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("expected an error") };
+        assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{error}");
+    }
+
+    /// OpenAI sends a spent quota as a 429; it is a balance error, also when
+    /// the body names the code and sends no message.
+    ///
+    /// Falsified by a spent quota reported as a rate limit.
+    #[tokio::test]
+    async fn a_spent_quota_is_told_from_a_rate_limit() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let spent = reply(429, r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#);
+        let terse = reply(429, r#"{"error":{"code":"insufficient_quota"}}"#);
+        let busy = reply(429, r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#);
+        let (base, _) = serve(vec![spent, terse, busy]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("exceeded your current quota")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
+    }
+
 }

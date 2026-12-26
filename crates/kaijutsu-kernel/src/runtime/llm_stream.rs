@@ -729,7 +729,7 @@ pub(super) async fn spawn_admitted_turn(
         };
         // Writes land while quiesced, so this explanation reaches the
         // conversation even though the turn does not run.
-        let _ = documents
+        if let Err(error) = documents
             .insert_block_as(
                 context_id,
                 None,
@@ -746,7 +746,10 @@ pub(super) async fn spawn_admitted_turn(
                 kaijutsu_types::ContentType::Plain,
                 Some(PrincipalId::system()),
             )
-            .and_then(|bid| documents.set_ephemeral(context_id, &bid, true));
+            .and_then(|bid| documents.set_ephemeral(context_id, &bid, true))
+        {
+            tracing::error!(%context_id, %error, "the quiesce explanation was not written");
+        }
         return Err(
             "the kernel is quiesced. No turn starts. Check `kj system status` for the hold.".into());
     }
@@ -759,7 +762,7 @@ pub(super) async fn spawn_admitted_turn(
             && h.state == kaijutsu_types::ContextState::Staging
         {
             // Insert an ephemeral system block explaining why the prompt was rejected
-            let _ = documents
+            if let Err(error) = documents
                 .insert_block_as(
                     context_id,
                     None,
@@ -771,7 +774,10 @@ pub(super) async fn spawn_admitted_turn(
                     kaijutsu_types::ContentType::Plain,
                     Some(PrincipalId::system()),
                 )
-                .and_then(|bid| documents.set_ephemeral(context_id, &bid, true));
+                .and_then(|bid| documents.set_ephemeral(context_id, &bid, true))
+            {
+                tracing::error!(%context_id, %error, "the staging explanation was not written");
+            }
             return Err(
                 "context is in staging mode — commit to enable LLM prompts".into());
         }
@@ -1004,9 +1010,9 @@ fn retry_disposition(error: &LlmError) -> RetryDisposition {
 
 /// Whether a mid-stream error may be answered by sending the same step again.
 /// A transport that ended before the response did (the error's `transport_eof`
-/// flag, set only by `StateMachine::end_of_stream`) is a connection closing,
-/// not the model stopping: its held tool calls were cleared and, with no
-/// block written this attempt, sending the step again repeats no effect. A
+/// flag, which each client sets only when its source closes) is a connection
+/// closing, not the model stopping: with no block written this attempt,
+/// sending the step again repeats no effect. A
 /// provider reason whose text is `no_response_completed` does not carry the
 /// flag and stays permanent, as does every other `Truncated` reason.
 fn mid_stream_cut_is_resendable(error: &StreamError) -> bool {
@@ -2818,13 +2824,15 @@ async fn run_llm_stream(
                             span: None,
                             source_kind: None,
                         };
-                        let _ = documents.insert_error_block_as(
+                        if let Err(error) = documents.insert_error_block_as(
                             context_id,
                             &last_block_id,
                             &payload,
                             payload.summary_line(),
                             Some(PrincipalId::system()),
-                        );
+                        ) {
+                            tracing::error!(%context_id, %error, "the turn's error block was not written");
+                        }
                         // Finalization publishes this failure after cleanup.
                         return Ok(TurnFlow::Failed {
                             turn_id, context_id,
@@ -3146,7 +3154,7 @@ async fn run_llm_stream(
                     if cancel_deadline.is_some() {
                         // Usage may arrive during cancellation, but its notice
                         // is a kernel fact and must not hydrate as model text.
-                        let _ = documents
+                        if let Err(error) = documents
                             .insert_block_as(
                                 context_id,
                                 None,
@@ -3158,7 +3166,10 @@ async fn run_llm_stream(
                                 ContentType::Plain,
                                 Some(PrincipalId::system()),
                             )
-                            .and_then(|bid| documents.set_ephemeral(context_id, &bid, true));
+                            .and_then(|bid| documents.set_ephemeral(context_id, &bid, true))
+                        {
+                            tracing::error!(%context_id, %error, "the interrupt notice was not written");
+                        }
                         break 'stream true;
                     }
                     // Preserve truncation. Each completion replaces the previous
@@ -3292,6 +3303,9 @@ async fn run_llm_stream(
                         payload.summary_line(),
                         Some(PrincipalId::system()),
                     );
+                    if let Err(error) = &error_block {
+                        tracing::error!(%context_id, %error, "the turn's error block was not written");
+                    }
                     if refusal {
                         if let Ok(error_block) = &error_block {
                             settle_refusal(&documents, &kernel_db, context_id, error_block);

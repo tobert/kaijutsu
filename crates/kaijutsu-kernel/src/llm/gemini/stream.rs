@@ -106,7 +106,7 @@ impl StateMachine {
         }))
     }
 
-    fn spent_usage(&self) -> Option<SpentUsage> {
+    pub(super) fn spent_usage(&self) -> Option<SpentUsage> {
         if self.usage.prompt_token_count.is_none() && self.usage.candidates_token_count.is_none() {
             return None;
         }
@@ -380,7 +380,8 @@ impl StateMachine {
                 let mut err = StreamError::new(
                     StreamErrorKind::Truncated("no_finish_reason".to_string()),
                     "Gemini stream ended without finishReason",
-                );
+                )
+                .with_transport_eof();
                 if let Some(spent) = self.spent_usage() {
                     err = err.with_usage(spent);
                 }

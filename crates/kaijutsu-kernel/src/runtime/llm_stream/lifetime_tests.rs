@@ -3923,3 +3923,119 @@ async fn tool_use_signature_persists_and_rehydrates() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
+
+/// Run one turn against a real provider client whose server answers with
+/// `bodies` in order. Returns how many requests arrived, the outcome, and the
+/// blocks.
+async fn turn_against_server(
+    provider: &str,
+    bodies: Vec<String>,
+) -> (usize, TurnFlow, Vec<kaijutsu_types::BlockSnapshot>) {
+    use kaijutsu_council::test_server::{serve, sse};
+    let (base, seen) = serve(bodies.into_iter().map(sse).collect()).await;
+    let (kernel, context, after, call) = fixture(Some(MockClient::new("unused"))).await;
+    let provider = match provider {
+        "claude" => Provider::Claude(crate::llm::claude::Client::new("k").unwrap().with_base_url(&base)),
+        "chat-completions" => Provider::OpenAi(crate::llm::openai::Client::new("local").with_base_url(&base)),
+        "gemini" => Provider::Gemini(crate::llm::gemini::Client::new("gemini", "k").unwrap().with_base_url(&base)),
+        other => panic!("no provider {other}"),
+    };
+    kernel.llm().write().await.register("mock", Arc::new(provider));
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    kernel.request_turn(crate::runtime::turn_request::TurnRequest {
+        context_id: context, after_block_id: after, content: String::new(),
+        principal_id: call.inv.principal_id, continuation_epoch: None, score: None,
+    }).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = terminal.recv().await.unwrap().payload;
+            if matches!(event, TurnFlow::Completed { .. } | TurnFlow::Failed { .. }) {
+                return event;
+            }
+        }
+    }).await.expect("the turn ends");
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    let requests = seen.lock().unwrap().len();
+    kernel.shutdown_runtime_worker().await.unwrap();
+    (requests, event, blocks)
+}
+
+/// For each provider: a reply cut before any content, one cut after some
+/// text, and a whole one.
+fn early_close_bodies() -> [(&'static str, String, String, String); 3] {
+    let claude_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n";
+    let claude_text = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"words\"}}\n\n";
+    let claude_end = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let chat_start = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    let chat_text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"words\"}}]}\n\n";
+    let chat_end = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let gemini_start = "data: {\"usageMetadata\":{\"promptTokenCount\":12}}\n\n";
+    let gemini_text = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"words\"}]}}]}\n\n";
+    let gemini_end = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+    [("claude", claude_start, claude_text, claude_end), ("chat-completions", chat_start, chat_text, chat_end), ("gemini", gemini_start, gemini_text, gemini_end)]
+        .map(|(name, start, text, end)| (name, start.to_string(), format!("{start}{text}"), format!("{start}{text}{end}")))
+}
+
+/// A connection that closes before any content was written is sent again,
+/// whichever provider it is.
+///
+/// Falsified by a turn that fails on the early close.
+#[tokio::test]
+async fn an_early_close_before_any_content_is_resent_for_each_provider() {
+    for (provider, empty, _, whole) in early_close_bodies() {
+        let (requests, event, blocks) = turn_against_server(provider, vec![empty, whole]).await;
+        assert!(matches!(event, TurnFlow::Completed { .. }), "{provider}: {event:?}");
+        assert_eq!(requests, 2, "{provider}");
+        assert_eq!(blocks.iter().filter(|b| b.content == "words").count(), 1, "{provider}");
+        assert!(!blocks.iter().any(|b| b.kind == BlockKind::Error), "{provider}: {blocks:?}");
+    }
+}
+
+/// A close after text was written is not sent again: the turn fails once and
+/// keeps the partial reply.
+///
+/// Falsified by a second request, or an error that does not name the cut.
+#[tokio::test]
+async fn an_early_close_after_text_fails_the_turn_for_each_provider() {
+    for (provider, _, cut, whole) in early_close_bodies() {
+        let (requests, event, blocks) = turn_against_server(provider, vec![cut, whole]).await;
+        let TurnFlow::Failed { error, .. } = event else { panic!("{provider}: {event:?}") };
+        assert!(error.contains("LLM stream error"), "{provider}: {error}");
+        assert_eq!(requests, 1, "{provider}");
+        assert_eq!(blocks.iter().filter(|b| b.content == "words").count(), 1, "{provider}");
+        assert_eq!(blocks.iter().filter(|b| b.kind == BlockKind::Error).count(), 1, "{provider}");
+    }
+}
+
+/// A turn the user cancels is not sent again, even when its stream was cut in
+/// a way that would otherwise be resent.
+///
+/// Falsified by a second request.
+#[tokio::test]
+async fn a_cancelled_turn_is_not_resent_after_an_early_close() {
+    let (mock, sent) = MockClient::new("")
+        .with_scripted_stream(vec![vec![no_response_completed()], vec![]])
+        .recording_sent_messages();
+    let (kernel, context, after, call) = fixture(Some(mock)).await;
+    let mut terminal = kernel.turn_flows().subscribe("turn.*");
+    kernel.request_turn(crate::runtime::turn_request::TurnRequest {
+        context_id: context, after_block_id: after, content: String::new(),
+        principal_id: call.inv.principal_id, continuation_epoch: None, score: None,
+    }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sent.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the request is sent");
+    assert!(kernel.turns().interrupt(context, true));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = terminal.recv().await.unwrap().payload;
+            if matches!(event, TurnFlow::Completed { .. } | TurnFlow::Failed { .. }) {
+                return;
+            }
+        }
+    }).await.expect("the turn ends");
+    kernel.shutdown_runtime_worker().await.unwrap();
+    assert_eq!(sent.lock().len(), 1, "the cancelled turn sent one request");
+}

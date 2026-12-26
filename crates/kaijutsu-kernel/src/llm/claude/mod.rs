@@ -7,18 +7,16 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
 use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
-use self::sse::{ClaudeSseEvent, decode_event};
+use self::sse::decode_event;
 use self::stream::StateMachine;
 
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -75,6 +73,8 @@ pub struct Client {
     /// `Provider::from_backend`.
     endpoint: Option<Arc<Endpoint>>,
     dialect: Dialect,
+    /// Removed from every error text.
+    key: Secret,
 }
 
 impl Client {
@@ -113,6 +113,7 @@ impl Client {
             request_timeout: None,
             endpoint: None,
             dialect: Dialect::Anthropic,
+            key: Secret::new(&api_key),
         })
     }
 
@@ -224,23 +225,15 @@ impl Client {
             opts.trace.as_deref(), self.dialect.provider_label(), &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
-        let response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.key))?;
         observe(slot.as_ref(), &response, true);
 
-        let response = error_for_status(response).await?;
+        let response = error_for_status(response, &self.key, read_error).await?;
 
-        Ok(Stream::from_response(response, slot))
+        Ok(Stream::from_response(response, slot, self.key.clone()))
     }
 }
 
-/// Map an Anthropic 4xx/5xx response body into [`LlmError`].
-///
-/// Anthropic returns JSON `{"type": "error", "error": {"type":
-/// "...", "message": "..."}}` for known failure modes. We decode
-/// the inner error to map onto kaijutsu-typed variants. Unparseable
-/// bodies fall back to raw status text — never silently swallow.
-///
-/// A free function: it is pure over the response.
 /// Name the beta features the body uses in the `anthropic-beta` header.
 fn with_betas(request: reqwest::RequestBuilder, body: &types::MessagesRequest) -> reqwest::RequestBuilder {
     if body.betas.is_empty() {
@@ -250,34 +243,17 @@ fn with_betas(request: reqwest::RequestBuilder, body: &types::MessagesRequest) -
     }
 }
 
-pub(crate) async fn error_for_status(response: reqwest::Response) -> LlmResult<reqwest::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("(failed to read body: {e})"));
-    // Parse the error JSON if we can; otherwise pass through.
+/// Anthropic's refusal is `{"type": "error", "error": {"type", "message"}}`;
+/// any other body is passed through. 529 (`overloaded_error`) and 504
+/// (`timeout_error`) are transient server failures.
+fn read_error(body: String) -> (String, Vec<String>) {
     let detail = serde_json::from_str::<sse::SseError>(&body)
         .map(|e| match e.request_id {
             Some(id) => format!("{}: {} (request_id: {id})", e.error.kind, e.error.message),
             None => format!("{}: {}", e.error.kind, e.error.message),
         })
         .unwrap_or(body);
-    Err(map_status(status.as_u16(), detail))
-}
-
-/// Map a failing HTTP status onto [`LlmError`]. 529 is Anthropic's
-/// `overloaded_error` and 504 its `timeout_error`; both are transient server
-/// failures. A 400 that says the prompt is too long is a full context, which
-/// no retry fixes.
-fn map_status(status: u16, detail: String) -> LlmError {
-    match status {
-        400 if detail.contains("prompt is too long") => LlmError::ContextFull(detail),
-        _ => LlmError::from_http_status(status, detail),
-    }
+    (detail, Vec::new())
 }
 
 /// Tells `slot`'s endpoint how it answered `response`. A 529 is told as a
@@ -296,186 +272,27 @@ fn observe(slot: Option<&Slot>, response: &reqwest::Response, opening: bool) {
     }
 }
 
-pub(crate) fn http_error(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
-        LlmError::NetworkError(format!("timeout: {e}"))
-    } else if e.is_connect() {
-        LlmError::NetworkError(format!("connect: {e}"))
-    } else {
-        LlmError::NetworkError(format!("{e}"))
-    }
-}
-
 /// Streaming response from Claude.
-///
-/// Wraps the reqwest byte-stream in an `eventsource-stream` parser,
-/// decodes each SSE event into a [`ClaudeSseEvent`], and drives the
-/// [`StateMachine`] to produce kaijutsu [`StreamEvent`]s. Multiple
-/// kaijutsu events per SSE event are buffered in `pending`.
-///
-/// Cancellation: [`Self::cancel`] fires a [`CancellationToken`] that
-/// the next [`Self::next_event`] poll observes via `tokio::select!`,
-/// dropping the inner stream and emitting a `Done { stop_reason: None }`
-/// — matching the rig-era contract the server's cancel-confirm path
-/// expects.
-pub struct Stream {
-    inner: Option<eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>>,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    /// Released once the stream finishes. `message_stop` tells it the reply
-    /// completed.
-    slot: Option<Slot>,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        decode_event(event).map(|typed| self.step(typed)).map_err(|e| e.to_string())
     }
 
-    /// Test constructor: drive a fixed byte payload through the same
-    /// pipeline as the live wire path. Useful for end-to-end tests
-    /// that exercise both the SSE parser and the state machine
-    /// together with explicit chunk boundaries.
-    #[cfg(test)]
-    pub(crate) fn for_test_bytes(payload: &'static str) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> = futures::stream::iter(
-            std::iter::once(Ok::<_, std::convert::Infallible>(bytes::Bytes::from(payload))),
-        )
-        // Map Infallible → reqwest::Error via never-occurring conversion.
-        .map(|r| r.map_err(|_: std::convert::Infallible| unreachable!()))
-        .boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot: None,
-        }
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        StateMachine::end_of_stream(self)
     }
 
-    /// Poll for the next event. Returns `None` once the stream is
-    /// exhausted (after a `Done` or `Error` event, or a clean close
-    /// with no `message_stop`).
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            // Bias the select toward cancel so a hard-interrupt is
-            // observed even when the upstream is mid-burst.
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(typed) => {
-                                let ends = matches!(&typed, ClaudeSseEvent::MessageStop);
-                                let busy = match &typed {
-                                    ClaudeSseEvent::Error(e) => e.error.class().busy_status(),
-                                    _ => None,
-                                };
-                                let emitted = self.state.step(typed);
-                                // Any error ends the stream, and no completed
-                                // answer follows it. An error that means "too
-                                // much load" cools the endpoint as the same
-                                // answer on the HTTP status would.
-                                if self.state.failed() {
-                                    self.finished = true;
-                                    if let (Some(slot), Some(status)) = (&self.slot, busy) {
-                                        slot.answered_with(status, None);
-                                    }
-                                } else if ends {
-                                    self.finished = true;
-                                    if let Some(slot) = &self.slot {
-                                        slot.completed();
-                                    }
-                                }
-                                for ev in emitted {
-                                    self.pending.push_back(ev);
-                                }
-                            }
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
-                        }
-                        None => {
-                            // Source stream closed without an explicit
-                            // `message_stop` event. Don't synthesize a
-                            // Done — that would mask wire-shape bugs.
-                            self.finished = true;
-                            self.inner = None;
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The error for a stream that broke below the state machine, carrying
-    /// what the call had spent.
-    fn failure(&self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let error = StreamError::new(kind, message);
-        StreamEvent::Error(match self.state.spent() {
-            Some(spent) => error.with_usage(spent),
-            None => error,
-        })
-    }
-
-    /// Abort the underlying HTTP stream.
-    ///
-    /// Idempotent. Multiple callers can share a `Stream` reference via
-    /// `&Stream`; the [`CancellationToken`] handles concurrent cancel
-    /// safely.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        StateMachine::spent(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::stream::StreamErrorKind;
 
     const SIMPLE_COMPLETION: &str = "\
 event: message_start
@@ -763,28 +580,6 @@ data: {\"type\":\"message_stop\"}
         assert_eq!(status, 503);
     }
 
-    #[test]
-    fn http_statuses_map_to_distinguishable_errors() {
-        assert!(matches!(map_status(402, "x".into()), LlmError::InsufficientBalance(_)));
-        assert!(matches!(map_status(401, "x".into()), LlmError::AuthError(_)));
-        assert!(matches!(map_status(403, "x".into()), LlmError::AuthError(_)));
-        assert!(matches!(map_status(413, "x".into()), LlmError::InvalidRequest(_)));
-        assert!(matches!(map_status(429, "x".into()), LlmError::RateLimited(_)));
-        assert!(matches!(map_status(500, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(map_status(504, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(map_status(529, "x".into()), LlmError::ApiError(_)));
-        assert!(matches!(
-            map_status(400, "invalid_request_error: prompt is too long: 250000 tokens > 200000 maximum".into()),
-            LlmError::ContextFull(_)
-        ));
-        assert!(matches!(map_status(400, "other".into()), LlmError::InvalidRequest(_)));
-        assert!(matches!(map_status(422, "x".into()), LlmError::InvalidRequest(_)));
-        for transient in [408, 409, 425] {
-            assert!(matches!(map_status(transient, "x".into()), LlmError::ApiError(_)), "{transient}");
-        }
-        assert!(matches!(map_status(302, "x".into()), LlmError::Protocol(_)));
-    }
-
     /// A mid-stream `overloaded_error` ends the stream with an error that
     /// names its type, and cools the endpoint.
     ///
@@ -821,4 +616,67 @@ data: {\"type\":\"message_stop\"}
         assert_eq!(client.available_models(), vec!["deepseek-flash", "deepseek-v4-pro"]);
         assert_eq!(Client::new("k").unwrap().dialect(), Dialect::Anthropic);
     }
+
+    /// An API key that a server echoes back stays out of every error: a
+    /// refused request, an error event in the stream, and an event that does
+    /// not decode.
+    ///
+    /// Falsified by the key appearing in any of the three error texts.
+    #[tokio::test]
+    async fn an_echoed_api_key_is_redacted() {
+        use kaijutsu_council::test_server::{reply, serve, sse};
+        const KEY: &str = "sk-ant-echoed-4411";
+        let refused = reply(401, format!(r#"{{"type": "error", "error": {{"type": "authentication_error", "message": "bad key {KEY}"}}}}"#));
+        let plain = reply(403, format!("proxy refused {KEY}"));
+        let event = sse(format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"echo {KEY}\"}}}}\n\n"));
+        let undecodable = sse(format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":\"{KEY}\"}}\n\n"));
+        let (base, _) = serve(vec![refused, plain, event, undecodable]).await;
+        let client = Client::new(KEY).unwrap().with_base_url(&base);
+        assert!(!format!("{client:?}").contains(KEY), "Debug shows the key");
+        let open = || client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]);
+        for _ in 0..2 {
+            let text = open().await.err().expect("refused").to_string();
+            assert!(!text.contains(KEY) && text.contains("[redacted]"), "{text}");
+        }
+        for what in ["error event", "decode error"] {
+            let mut stream = open().await.unwrap();
+            let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{what}") };
+            assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{what}: {error}");
+        }
+    }
+
+
+    /// A connection that closes before the reply does ends in an error that
+    /// keeps the usage reported so far. A body that stops short of its
+    /// framing is a transport failure; a clean close with no terminal event
+    /// is marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, a `Done`, an unmarked end, or
+    /// an error without the usage.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end_that_keeps_its_usage() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        );
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        for clean in [true, false] {
+            let mut stream = client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next_event().await {
+                events.push(ev);
+            }
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })), "{events:?}");
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("clean={clean}: {events:?}") };
+            assert_eq!(error.transport_eof, clean, "{error:?}");
+            assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
+            assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
+        }
+    }
+
 }

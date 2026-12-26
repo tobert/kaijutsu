@@ -2828,3 +2828,31 @@ async fn failed_hydration_announces_when_interactive() {
         })
         .await;
 }
+
+/// A turn's error block is how the conversation says what happened. When the
+/// write is refused, the log says so.
+///
+/// Falsified by a refused write that leaves no line, for a stream that fails
+/// mid-way and for one that never starts.
+#[tokio::test]
+async fn a_refused_error_block_is_logged() {
+    use kaijutsu_council::test_server::{reply, serve};
+    crate::test_logs::pin_interest();
+    let local = tokio::task::LocalSet::new();
+    local.run_until(async {
+        let (base, _) = serve(vec![reply(401, "no")]).await;
+        let unstarted = Provider::Claude(crate::llm::claude::Client::new("k").unwrap().with_base_url(&base));
+        let broken = Provider::Mock(MockClient::new("").with_scripted_stream(vec![vec![StreamEvent::Error(
+            StreamError::new(StreamErrorKind::InvalidRequest, "boom"),
+        )]]));
+        for (case, provider) in [("mid-stream", broken), ("startup", unstarted)] {
+            let (logs, guard) = crate::test_logs::capture_logs();
+            let kernel = Arc::new(Kernel::new_ephemeral("refused-error-block").await);
+            let (documents, ctx, _) = drive_turn_with_write_fault(TurnOrigin::Interactive, kernel, provider, |_| {}, 1).await;
+            drop(guard);
+            let blocks = documents.block_snapshots(ctx).unwrap();
+            assert!(!blocks.iter().any(|b| b.kind == BlockKind::Error), "{case}: the write was refused: {blocks:?}");
+            assert!(logs.text().contains("the turn's error block was not written"), "{case}: {}", logs.text());
+        }
+    }).await;
+}

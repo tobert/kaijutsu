@@ -15,15 +15,13 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use tokio_util::sync::CancellationToken;
-
-use crate::llm::endpoint::{Endpoint, Slot};
-use crate::llm::stream::{BuildOpts, StreamError, StreamErrorKind, StreamEvent};
+use crate::llm::endpoint::Endpoint;
+use crate::llm::stream::{BuildOpts, StreamEvent};
+use crate::llm::sse_stream::{Decoder, SseStream};
+use crate::llm::stream::SpentUsage;
+use crate::llm::http::{Secret, error_for_status, transport_error};
 use crate::llm::{DEFAULT_REQUEST_TIMEOUT_SECS, LlmError, LlmResult, Message, http_user_agent};
 
 use self::sse::decode_event;
@@ -40,6 +38,8 @@ pub struct Client {
     provider_name: String,
     request_timeout: Option<std::time::Duration>,
     endpoint: Option<Arc<Endpoint>>,
+    /// Removed from every error text.
+    key: Secret,
 }
 
 impl Client {
@@ -67,6 +67,7 @@ impl Client {
             provider_name: provider_name.into(),
             request_timeout: None,
             endpoint: None,
+            key: Secret::new(&api_key),
         })
     }
 
@@ -139,170 +140,41 @@ impl Client {
             &body,
         );
 
-        let response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(|e| transport_error(e, &self.key))?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
 
-        let response = error_for_status(response).await?;
-        Ok(Stream::from_response(response, slot))
+        let response = error_for_status(response, &self.key, read_error).await?;
+        Ok(Stream::from_response(response, slot, self.key.clone()))
     }
 }
 
-async fn error_for_status(response: reqwest::Response) -> LlmResult<reqwest::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("(failed to read body: {e})"));
+/// Google's refusal is `{"error": {"code", "status", "message"}}`; any other
+/// body is passed through.
+fn read_error(body: String) -> (String, Vec<String>) {
     let detail = serde_json::from_str::<ApiErrorEnvelope>(&body)
         .map(|e| match e.error.status {
             Some(s) => format!("{s}: {}", e.error.message),
             None => e.error.message,
         })
         .unwrap_or(body);
-    Err(map_status(status, detail))
-}
-
-fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    LlmError::from_http_status(status.as_u16(), detail)
-}
-
-fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
-    match kind {
-        StreamErrorKind::RateLimited => Some(429),
-        StreamErrorKind::Overloaded => Some(503),
-        _ => None,
-    }
-}
-
-fn http_error(err: reqwest::Error) -> LlmError {
-    if err.is_timeout() {
-        LlmError::NetworkError(format!("timeout: {err}"))
-    } else if err.is_connect() {
-        LlmError::NetworkError(format!("connect: {err}"))
-    } else {
-        LlmError::NetworkError(err.to_string())
-    }
+    (detail, Vec::new())
 }
 
 /// Streaming Gemini response, emitting kaijutsu [`StreamEvent`]s.
-pub struct Stream {
-    inner: Option<
-        eventsource_stream::EventStream<BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>>,
-    >,
-    state: StateMachine,
-    pending: VecDeque<StreamEvent>,
-    cancel: CancellationToken,
-    finished: bool,
-    slot: Option<Slot>,
-}
+pub type Stream = SseStream<StateMachine>;
 
-impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>) -> Self {
-        use eventsource_stream::Eventsource;
-        let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
-            response.bytes_stream().boxed();
-        Self {
-            inner: Some(bytes.eventsource()),
-            state: StateMachine::new(),
-            pending: VecDeque::new(),
-            cancel: CancellationToken::new(),
-            finished: false,
-            slot,
-        }
+impl Decoder for StateMachine {
+    fn decode(&mut self, event: &eventsource_stream::Event) -> Result<Vec<StreamEvent>, String> {
+        let typed = decode_event(event).map_err(|e| e.to_string())?;
+        Ok(typed.map(|typed| self.step(typed)).unwrap_or_default())
     }
 
-    pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        loop {
-            if self.finished {
-                self.slot = None;
-            }
-            if let Some(ev) = self.pending.pop_front() {
-                return Some(ev);
-            }
-            if self.finished {
-                return None;
-            }
-            let Some(inner) = self.inner.as_mut() else {
-                self.finished = true;
-                return None;
-            };
-
-            let cancel = self.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finished = true;
-                    self.inner = None;
-                    return Some(StreamEvent::Done {
-                        stop_reason: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        extra: None,
-                    });
-                }
-                item = inner.next() => {
-                    match item {
-                        Some(Ok(event)) => match decode_event(&event) {
-                            Ok(Some(typed)) => {
-                                let events = self.state.step(typed);
-                                self.take(events);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
-                            }
-                        },
-                        Some(Err(e)) => {
-                            self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
-                        }
-                        None => {
-                            self.inner = None;
-                            let tail = self.state.finish();
-                            self.take(tail);
-                            self.finished = true;
-                        }
-                    }
-                }
-            }
-        }
+    fn end_of_stream(&mut self) -> Vec<StreamEvent> {
+        self.finish()
     }
 
-    fn take(&mut self, events: Vec<StreamEvent>) {
-        for ev in events {
-            match &ev {
-                StreamEvent::Done { .. } => {
-                    if let Some(slot) = &self.slot {
-                        slot.completed();
-                    }
-                    self.finished = true;
-                }
-                StreamEvent::Error(e) => {
-                    if let (Some(slot), Some(status)) = (&self.slot, busy_status(&e.kind)) {
-                        slot.answered_with(status, None);
-                    }
-                    self.finished = true;
-                }
-                _ => {}
-            }
-            self.pending.push_back(ev);
-        }
-    }
-
-    fn failure(&mut self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let err = StreamError::new(kind, message);
-        if let (Some(slot), Some(status)) = (&self.slot, busy_status(&err.kind)) {
-            slot.answered_with(status, None);
-        }
-        StreamEvent::Error(err)
-    }
-
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    fn spent(&self) -> Option<SpentUsage> {
+        self.spent_usage()
     }
 }
 
@@ -311,19 +183,6 @@ mod tests {
     use super::*;
     use crate::llm::{Provider, http_user_agent};
     use kaijutsu_council::test_server::{serve, sse};
-
-    #[test]
-    fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
-        let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
-        for n in [404, 422] {
-            assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
-        }
-        for n in [408, 409, 425, 503] {
-            assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
-        }
-        assert!(matches!(map_status(code(402), "x".into()), LlmError::InsufficientBalance(_)));
-        assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
-    }
 
     /// A turn's request labels its context (`labels.kaijutsu_context`) and
     /// carries the context and turn headers; a one-shot request has neither;
@@ -427,4 +286,93 @@ mod tests {
         }
         assert!(got_done);
     }
+
+    /// An API key that a server echoes back stays out of every error: a
+    /// refused request, an error envelope in the stream, a chunk that does
+    /// not decode, and a finish message.
+    ///
+    /// Falsified by the key appearing in any of those error texts.
+    #[tokio::test]
+    async fn an_echoed_api_key_is_redacted() {
+        use kaijutsu_council::test_server::reply;
+        const KEY: &str = "AIza-echoed-4411";
+        let refused = reply(401, format!(r#"{{"error": {{"code": 401, "status": "UNAUTHENTICATED", "message": "bad key {KEY}"}}}}"#));
+        let plain = reply(403, format!("proxy refused {KEY}"));
+        let event = sse(format!("data: {{\"error\":{{\"code\":500,\"message\":\"echo {KEY}\"}}}}\n\n"));
+        let undecodable = sse(format!("data: not json {KEY}\n\n"));
+        let finished = sse(format!("data: {{\"candidates\":[{{\"finishReason\":\"SAFETY\",\"finishMessage\":\"echo {KEY}\"}}]}}\n\n"));
+        let (base, _) = serve(vec![refused, plain, event, undecodable, finished]).await;
+        let client = Client::new("gemini", KEY).unwrap().with_base_url(&base);
+        assert!(!format!("{client:?}").contains(KEY), "Debug shows the key");
+        let open = || client.stream(BuildOpts::new("gemini-2.5-flash", 1024), vec![Message::user("hi")]);
+        for _ in 0..2 {
+            let text = open().await.err().expect("refused").to_string();
+            assert!(!text.contains(KEY) && text.contains("[redacted]"), "{text}");
+        }
+        for what in ["error event", "decode error", "finish message"] {
+            let mut stream = open().await.unwrap();
+            let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{what}") };
+            assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{what}: {error}");
+        }
+    }
+
+
+    /// Gemini answers a full context with a 400 whose message says the input
+    /// token count exceeds the maximum.
+    ///
+    /// Falsified by `InvalidRequest` for that message, or `ContextFull` for
+    /// another 400 or for a rate limit that counts tokens.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::reply;
+        let message = "The input token count (35868) exceeds the maximum number of tokens allowed (32768).";
+        let refused = |code: u16, status: &str, message: &str| {
+            reply(code, format!(r#"{{"error": {{"code": {code}, "status": "{status}", "message": "{message}"}}}}"#))
+        };
+        let (base, _) = serve(vec![
+            refused(400, "INVALID_ARGUMENT", message),
+            refused(400, "INVALID_ARGUMENT", "bad tool schema"),
+            refused(429, "RESOURCE_EXHAUSTED", message),
+        ])
+        .await;
+        let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("gemini-2.5-flash", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("35868")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
+    }
+
+
+    /// A connection that closes before the reply does ends in an error that
+    /// keeps the usage reported so far. A body that stops short of its
+    /// framing is a transport failure; a clean close with no terminal event
+    /// is marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, a `Done`, an unmarked end, or
+    /// an error without the usage.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end_that_keeps_its_usage() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":3}}\n\n";
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
+        for clean in [true, false] {
+            let mut stream = client.stream(BuildOpts::new("gemini-2.5-flash", 1024), vec![Message::user("hi")]).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next_event().await {
+                events.push(ev);
+            }
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })), "{events:?}");
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("clean={clean}: {events:?}") };
+            assert_eq!(error.transport_eof, clean, "{error:?}");
+            assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
+            assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
+        }
+    }
+
 }
