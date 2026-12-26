@@ -49,7 +49,8 @@ reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
 `--guardian`, `--no-guardian` or `--egress-allow`; `context set --supervisor`
 when the move changes which guardian is bound over that context or one below
 it, or which person is at the top of its chain; `context create --guardian`;
-`character create` with `--root`, `--rc`, `--model` or `--guardian`; `character
+`character create` with `--root`, `--rc`, `--model` or `--guardian`, or a name
+that is an rc directory and so picks it; `character
 set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
 `--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and
 `character slot` changes. `config reset` is covered by the caller's `/config`

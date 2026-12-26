@@ -310,7 +310,9 @@ fn gated(argv: &[String]) -> Result<Option<Gated>, clap::Error> {
     let covered = match rule {
         Some(Rule::Open) => false,
         Some(Rule::Person) => true,
-        Some(Rule::Flags { person, .. }) => person.iter().any(|flag| gated.given(flag)),
+        // A create with no flag can still pick an rc directory by its name,
+        // which only the run-time check can see.
+        Some(Rule::Flags { person, .. }) => gated.leaf == "character create" || person.iter().any(|flag| gated.given(flag)),
         None => !matches!(effect::classify(&argv), Ok(effect::Effect::Read)),
     };
     Ok(covered.then_some(gated))
@@ -517,6 +519,20 @@ impl KjDispatcher {
                             Some(why) => format!("kj character set: refused — {why}"),
                             None => format!("kj character set: only a person takes the root flag from {name}; nothing changed"),
                         }));
+                    }
+                }
+            }
+            "character create" => {
+                cap(Capability::ConfigWrite, "character")?;
+                if !["root", "model", "rc_dir", "guardian"].iter().any(|flag| gated.given(flag)) {
+                    // The directory defaults to the name, so that name picks
+                    // it as `--rc` would. An existing character is returned
+                    // unchanged, and a name with no directory is refused.
+                    let name = gated.value("name").unwrap_or_default();
+                    let exists = self.kernel_db().lock().get_character_by_name(name)
+                        .map_err(|e| KjResult::Err(format!("kj character create: {e}")))?.is_some();
+                    if exists || self.check_rc_dir(name, false).await.is_err() {
+                        return Ok(Before::Run);
                     }
                 }
             }

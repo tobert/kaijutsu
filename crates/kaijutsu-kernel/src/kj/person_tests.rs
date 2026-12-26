@@ -706,3 +706,26 @@ async fn a_lifecycle_script_takes_no_search_path_or_program_environment_from_the
     let seen = env.get("SEEN").unwrap_or_else(|| panic!("the script did not run: {env:?} {output}"));
     assert!(seen.starts_with("note:data:") && !seen.ends_with(":/work"), "stored data is read, HOME is not taken: {seen}");
 }
+
+/// A new character's rc directory defaults to its name, so creating one whose
+/// name is a directory picks that directory as `--rc` would.
+#[tokio::test]
+async fn a_create_that_takes_an_rc_directory_by_name_waits_for_a_person() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    for dir in [format!("/config/rc/{MARK}"), format!("/config/rc/{MARK}/create")] {
+        let _ = vfs.mkdir(std::path::Path::new(&dir), 0o755).await;
+    }
+    rig.write(&format!("/config/rc/{MARK}/create/S10-x.kai"), "true").await;
+    let output = rig.shell(&format!("kj character create {MARK}")).await;
+    assert!(rig.d.kernel_db().lock().get_character_by_name(MARK).unwrap().is_none(), "{output}");
+    rig.person_ask("create by name", &output);
+
+    // With no directory of that name the verb refuses by itself, and an
+    // existing character is returned as it is.
+    for name in ["nodirectory", "guard"] {
+        let before = rig.asks().len();
+        let output = rig.shell(&format!("kj character create {name}")).await;
+        assert_eq!(rig.asks().iter().filter(|ask| ask.origin == Origin::KjVerb).count(), 1, "{name}: {output} {before}");
+    }
+}
