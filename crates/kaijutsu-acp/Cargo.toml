@@ -62,4 +62,5 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 kaijutsu-server.workspace = true
 kaijutsu-kernel = { workspace = true, features = ["test-mock", "test-util"] }
 russh.workspace = true
+rand.workspace = true
 tempfile.workspace = true

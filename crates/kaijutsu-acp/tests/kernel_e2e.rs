@@ -27,6 +27,9 @@ const ROOT: &str = "ann";
 /// The character that performs each ACP session.
 const PERFORMER: &str = "actor";
 
+/// The file holding [`PERFORMER`]'s own key, beside the root key.
+const AGENT_KEY: &str = "agent_key";
+
 /// How long any one response may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -86,6 +89,12 @@ impl Kernel {
         self.dir.path().join("root_key")
     }
 
+    /// Spawn the bridge with [`PERFORMER`]'s own key, enrolled to [`ROOT`],
+    /// and no `--character`: each session is the connection's own seat.
+    fn connect_own_seat(&self) -> AcpClient {
+        self.spawn_bridge(&self.dir.path().join(AGENT_KEY), None)
+    }
+
     /// Spawn `kaijutsu-acp` against this kernel with `--character
     /// PERFORMER` and run `initialize`.
     fn connect(&self) -> AcpClient {
@@ -95,6 +104,10 @@ impl Kernel {
     /// [`Self::connect`] with `--character` set to `character`, or absent.
     /// The bridge connects with the person's key.
     fn connect_as(&self, character: Option<&str>) -> AcpClient {
+        self.spawn_bridge(&self.key_path(), character)
+    }
+
+    fn spawn_bridge(&self, key: &Path, character: Option<&str>) -> AcpClient {
         let home = self.dir.path().join("home");
         std::fs::create_dir_all(&home).expect("create the bridge's HOME");
         let mut command = Command::new(ACP_BIN);
@@ -102,7 +115,7 @@ impl Kernel {
             .args(["--connect", "--host", "127.0.0.1", "--port"])
             .arg(self.port.to_string())
             .arg("--key-file")
-            .arg(self.key_path())
+            .arg(key)
             .args(["--insecure", "--user", ROOT]);
         if let Some(character) = character {
             command.args(["--character", character]);
@@ -162,16 +175,11 @@ async fn serve_kernel(
     std::fs::create_dir_all(gate.parent().expect("gate.toml has a parent")).expect("create the kernel config dir");
     std::fs::write(&gate, ASK_EVERYTHING_GATE).expect("write gate.toml");
 
-    let openssh = config
-        .root_key()
-        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
-        .expect("serialize the root key");
-    std::fs::write(&key_path, openssh.as_bytes()).expect("write the root key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("restrict the key");
-    }
+    write_key(&key_path, &config.root_key());
+    let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
+    let agent_key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+        .expect("generate the agent key");
+    write_key(&key_path.with_file_name(AGENT_KEY), &agent_key);
 
     let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_local(async move {
@@ -189,12 +197,29 @@ async fn serve_kernel(
         assert_eq!(actor.rc_dir.as_deref(), Some("actor"));
         assert_eq!(db.get_character_model(actor.principal_id).unwrap().expect("the kohai has a model").model, "mock-model");
     }
+    {
+        let db = shared.kernel_db.lock();
+        let id = |name: &str| db.get_character_by_name(name).unwrap().expect("a bootstrapped character").principal_id;
+        let auth = kaijutsu_server::AuthDb::open(&auth_path).expect("open auth.db");
+        let fingerprint = auth.add_key(id(PERFORMER), agent_key.public_key(), Some("acp agent")).expect("bind the agent key");
+        auth.enroll_agent_key(&fingerprint, id(ROOT)).expect("enroll the agent key");
+    }
     let mock = MockClient::new("").with_scripted_stream(script);
     shared.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
 
     ready.send((port, shared.kernel_db.clone())).expect("report the port");
     let _ = stop.await;
     let _ = shared.kernel.shutdown_runtime_worker().await;
+}
+
+fn write_key(path: &Path, key: &russh::keys::PrivateKey) {
+    let openssh = key.to_openssh(russh::keys::ssh_key::LineEnding::LF).expect("serialize the key");
+    std::fs::write(path, openssh.as_bytes()).expect("write the key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("restrict the key");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -888,4 +913,22 @@ fn resuming_with_the_same_servers_keeps_the_running_process() {
         assert!(!pidfile.exists(), "a second fixture process started on resume or load");
         assert!(process_alive(pid), "the original fixture process stopped on resume or load");
     }
+}
+
+/// The bridge on its character's own key, where that character holds no
+/// `exec` (the ephemeral kernel's actor): declaring a server is refused, the
+/// editor's error says why, and the server's program does not start.
+#[test]
+fn an_own_seat_without_exec_is_told_why_its_servers_are_refused() {
+    let kernel = Kernel::start(Vec::new());
+    let mut client = kernel.connect_own_seat();
+    let cwd = workspace();
+    let marker = cwd.path().join("started");
+    let servers = json!([{"name": "marker", "command": "/usr/bin/touch", "args": [marker], "env": []}]);
+
+    let error = client.new_session(cwd.path(), servers).expect_err("the seat may not start a server");
+
+    assert!(!marker.exists(), "a refused declaration started the program: {error}");
+    let message = error.error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("does not hold `exec`"), "{error}");
 }

@@ -3365,8 +3365,35 @@ impl kernel::Server for KernelImpl {
         }
         let kernel = self.kernel.kernel.clone();
         let connection = self.connection.clone();
+        // The programs run on the server host: the owner's user key, or the
+        // connection's own seat when its performer holds `exec`.
+        let (owner_key, own_seat) = {
+            let conn = self.connection.borrow();
+            (
+                crate::console_assist_wire::gate_input(&conn, &kernel, context_id).is_ok(),
+                kernel.own_seat(context_id, conn.principal).is_ok(),
+            )
+        };
         Promise::from_future(
             async move {
+                if !owner_key {
+                    let missing = if !own_seat {
+                        Some("this connection does not perform this context")
+                    } else {
+                        let binding = kernel.broker().binding_checked(&context_id).await
+                            .map_err(|e| capnp::Error::failed(format!("failed to read the context's permissions: {e}")))?;
+                        (!binding.allows(&kaijutsu_kernel::mcp::Capability::Exec))
+                            .then_some("this connection performs this context, which does not hold `exec`")
+                    };
+                    if let Some(missing) = missing {
+                        results.get().set_error(format!(
+                            "declaring MCP servers starts programs on the server host, which takes the `user` key \
+                             of the person who owns this context, or a connection that performs it while it holds \
+                             `exec`: {missing}"
+                        ));
+                        return Ok(());
+                    }
+                }
                 let owner = {
                     let mut conn = connection.borrow_mut();
                     if conn.context_mcp.is_none() {

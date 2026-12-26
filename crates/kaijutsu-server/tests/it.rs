@@ -44,6 +44,7 @@ mod context_create_cwd_wire;
 mod context_create_wire;
 mod context_feed_wire;
 mod context_label_resolve;
+mod context_mcp_wire;
 mod context_performer;
 mod context_router_sync_wire;
 mod context_sync;

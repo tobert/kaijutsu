@@ -64,6 +64,15 @@ another context's scoped instance is always refused. Without
 the entry a declared server is refused on a converted character, naming the
 file.
 
+A declared server is a program on the server host, so the authority entry is
+not enough to declare one. The call takes the `user` key of the person at the
+top of the context's supervisor chain, or a connection that performs the
+context (live, not archived, not a person) while the context's effective
+permissions include `exec`. Who may call and whether the grant would be
+accepted are both settled before any program starts. An ACP bridge on its
+character's own key therefore needs `exec` on each session that names MCP
+servers; a bridge on the person's `user` key does not.
+
 The kernel reads the file from the host. The `/config` mount refuses
 `rc/*/authority.toml` for read and write, so no context and no `kj` verb can
 see or change it. That is not host isolation: a host program running as the
