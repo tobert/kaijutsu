@@ -17,6 +17,17 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Worker verbs are not gated by caller in the kernel.** `block`, `drift`, `context list` and the like run on a context the caller only names. For an enrolled key the wire gate alone enforces "everything else refused".
 - **A held create's enrollment is checked by agent, not by key.** An approved create resumes after its asker's connection is gone, so the kernel asks `auth.db` whether any key bound to that agent is enrolled to that person (`AuthDb::agent_enrolled_to`), not whether the asking key still is. With two enrolled keys on one agent and person, revoking one does not stop a create the other's ask left held. Record the asking key's fingerprint on the ask to make it exact. `session list` and `session show` narrow to an agent's own bindings only for an enrolled key in the person's console; an agent in its own seat still reads every binding.
 
+## Stopping a running shell command (2026-12-25)
+
+A `shellExecute` command is stopped with `jobs` and `kill %N` from another
+command in the same context. `interruptContext` does not stop it. Two cases
+have no way to stop it:
+
+- A context bound to the read-only shell: `kill` is denied there, so a long
+  command runs until it ends or the kernel shuts down.
+- While PreCall hooks run: the command and output blocks already read
+  `running`, but no job exists yet, so `jobs` does not list it.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and

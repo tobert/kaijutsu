@@ -686,6 +686,49 @@ fn shell_execute_returns_before_the_command_finishes() {
     });
 }
 
+/// A command started with `shellExecute` is a job of its context: another
+/// command there lists it with `jobs` and stops it with `kill %N`.
+#[test]
+fn a_running_shell_command_is_stopped_with_kill_from_the_same_context() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
+
+        let command = kernel.shell_execute("sleep 300", context, true).await.unwrap();
+        // The job registers after the RPC answers, so list until it shows.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let job = loop {
+            let (_, listing, status) = shell_exec_wait(&kernel, "jobs", context).await;
+            assert_eq!(status, kaijutsu_types::Status::Done, "{listing}");
+            let found = listing.lines().find(|line| line.contains("sleep 300")).and_then(|line| {
+                line.split(|c: char| !c.is_ascii_digit()).find(|word| !word.is_empty()).map(str::to_owned)
+            });
+            if let Some(job) = found { break job; }
+            assert!(tokio::time::Instant::now() < deadline, "jobs never listed the command: {listing}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+
+        let (_, output, status) = shell_exec_wait(&kernel, &format!("kill %{job}"), context).await;
+        assert_eq!(status, kaijutsu_types::Status::Done, "kill %{job}: {output}");
+
+        let canceled = loop {
+            let blocks = kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap();
+            let block = blocks.into_iter().find(|b| b.tool_call_id == Some(command) && b.id != command)
+                .expect("the command has an output block");
+            if block.status != kaijutsu_types::Status::Running { break block; }
+            assert!(tokio::time::Instant::now() < deadline, "the killed command never settled: {block:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(canceled.status, kaijutsu_types::Status::Error, "{canceled:?}");
+        assert_eq!(canceled.exit_code, Some(130), "a canceled command: {canceled:?}");
+
+        let (_, output, status) = shell_exec_wait(&kernel, "echo still-working", context).await;
+        assert_eq!(status, kaijutsu_types::Status::Done, "{output}");
+        assert!(output.contains("still-working"), "{output}");
+    });
+}
+
 #[test]
 fn shell_execute_records_output_and_status() {
     run_local(|| async {
