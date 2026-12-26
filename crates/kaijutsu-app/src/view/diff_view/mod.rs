@@ -8,9 +8,8 @@
 
 use bevy::prelude::*;
 
-use kaijutsu_types::{BlockId, BlockKind};
+use kaijutsu_types::BlockId;
 use kaijutsu_diff::{DiffCore, DiffIntent, YankKind, limits::MAX_RENDER_BYTES};
-use kaijutsu_types::ContentType;
 
 use crate::cell::{CellEditor, ConversationScrollState, EditorEntities, FocusTarget, MainCell};
 use crate::view::components::GlobalErrorQueue;
@@ -396,6 +395,7 @@ impl Plugin for DiffViewPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaijutsu_types::{BlockKind, ContentType};
     use kaijutsu_diff::fixtures;
 
     fn block_id() -> BlockId {
