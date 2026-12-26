@@ -186,12 +186,14 @@ impl Facts {
     }
 }
 
+/// Every name kaish runs itself: its registered tools, and those its kernel
+/// handles without one, such as `source`.
 fn kaish_builtins() -> &'static HashSet<String> {
     static NAMES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let mut registry = kaish_kernel::ToolRegistry::new();
         kaish_kernel::tools::register_builtins(&mut registry);
-        registry.names().into_iter().map(str::to_string).collect()
+        registry.names().into_iter().chain(["source", "."]).map(str::to_string).collect()
     })
 }
 

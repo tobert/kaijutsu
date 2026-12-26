@@ -345,3 +345,15 @@ async fn ordinary_words_and_paths_are_not_withheld() {
     }
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn source_is_described_as_what_runs() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/work/lib.kai", "echo sourced\n").await;
+    for command in ["source /work/lib.kai", ". /work/lib.kai"] {
+        let _ = rig.submit_gate(command).await;
+        let resolved = section(&sent.last_text(), "# Resolved by the kernel");
+        assert!(resolved.contains(": kaish builtin") && !resolved.contains("not found"), "{command}: {resolved}");
+    }
+    rig.finish().await;
+}
