@@ -144,7 +144,9 @@ pub struct ReplSession {
     id: ReplId,
     context_id: Mutex<ContextId>,
     principal: PrincipalId,
+    /// The REPL's own session, not a connection's.
     session_id: SessionId,
+    opened_by: SessionId,
     suspended_client: Arc<Mutex<Option<String>>>,
     pending_action: Arc<Mutex<Option<ReplAction>>>,
     kaish: EmbeddedKaish,
@@ -225,7 +227,14 @@ impl ReplSession {
     /// hooks do not run. Anything but an allow returns `Err` with the
     /// refusal's text, and the statement does not run.
     pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> Result<ReplExecReply, String> {
+        self.execute_for(kernel, code, self.opened_by).await
+    }
+
+    /// [`Self::execute`] for the connection `caller`.
+    pub async fn execute_for(&self, kernel: &crate::Kernel, code: &str, caller: SessionId) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
+        // The REPL outlives connections; its keys are the caller's.
+        kernel.run_session_for(self.session_id, caller);
         kernel.kernel_db().lock().require_local_execution(self.running_context()).map_err(|e| e.to_string())?;
         let trimmed = code.trim();
         if !trimmed.is_empty() {
@@ -704,6 +713,7 @@ impl ReplManager {
         self.sessions.lock().remove(&repl_id);
         self.by_context.lock().remove(&(context_id, principal));
         old.interrupt();
+        dispatcher.kernel().end_session(old.session_id);
         let client_label = old.suspended_client.lock().clone();
         let fresh = self
             .build_session(
@@ -737,6 +747,9 @@ impl ReplManager {
             .self_arc()
             .ok_or_else(|| anyhow::anyhow!("repl requires a registered kj dispatcher"))?;
         let inputs = ContextShellInputs::load(dispatcher.kernel(), context_id, false, ShellCwd::Context).await?;
+        let opened_by = session_id;
+        let session_id = SessionId::new();
+        dispatcher.kernel().run_session_for(session_id, opened_by);
         let identity = ShellIdentity {
             requester: principal,
             performer: principal,
@@ -827,6 +840,7 @@ impl ReplManager {
             context_id: Mutex::new(context_id),
             principal,
             session_id,
+            opened_by,
             suspended_client,
             pending_action,
             kaish,

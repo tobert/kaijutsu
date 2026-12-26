@@ -729,3 +729,43 @@ async fn a_create_that_takes_an_rc_directory_by_name_waits_for_a_person() {
         assert_eq!(rig.asks().iter().filter(|ask| ask.origin == Origin::KjVerb).count(), 1, "{name}: {output} {before}");
     }
 }
+
+/// A REPL outlives the connection that opened it. What it may answer is what
+/// the connection running the statement holds.
+#[tokio::test]
+async fn a_repl_answers_with_the_calling_connections_key() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let person = test_reviewer_principal();
+    let root = register_root_context(&rig.d);
+    rig.d.block_store().create_document(root, kaijutsu_types::DocKind::Conversation, None).unwrap();
+    let kernel = rig.d.kernel();
+    let connect = |user_key: bool| {
+        let session = SessionId::new();
+        kernel.register_session_user_key(session, Arc::new(move || user_key));
+        session
+    };
+    let opener = connect(true);
+    let repls = crate::repl::ReplManager::new();
+    let repl = repls.get_or_create(&rig.d, root, person, opener, None, None, rig.d.block_source()).await.unwrap();
+
+    let ask = |id: &str| {
+        let line = HOOK.replace(&format!("\"{MARK}\""), &format!("\"{id}-{MARK}\""));
+        let rig = &rig;
+        async move {
+            rig.shell(&line).await;
+            rig.asks().into_iter().find(|ask| ask.status == ApprovalStatus::Pending && ask.origin == Origin::KjVerb)
+                .expect("a pending person ask").request_id
+        }
+    };
+    let status = |id: &str| rig.d.kernel_db().lock().get_approval(id).unwrap().unwrap().status;
+
+    // The opener reconnects: its old session is gone.
+    kernel.forget_session_user_key(opener);
+    let first = ask("first").await;
+    let done = repl.execute_for(kernel, &format!("kj ledger allow {first}"), connect(true)).await.unwrap();
+    assert_eq!(status(&first), ApprovalStatus::Allowed, "{:?}", done.entry);
+
+    let second = ask("second").await;
+    let done = repl.execute_for(kernel, &format!("kj ledger allow {second}"), connect(false)).await;
+    assert_eq!(status(&second), ApprovalStatus::Pending, "{:?}", done.map(|reply| reply.entry));
+}
