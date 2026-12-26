@@ -26,23 +26,23 @@ struct Rig {
 }
 
 impl Rig {
-    /// A server whose root `amy` holds a `user` and a `specialized-mcp` key,
+    /// A server whose root `ann` holds a `user` and a `specialized-mcp` key,
     /// and whose ephemeral performer holds an agent's key.
     async fn new() -> Rig {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
         let data_dir = config.data_dir.clone().expect("an ephemeral data dir");
         let db = kaijutsu_kernel::KernelDb::open(data_dir.join("kernel.db")).unwrap();
-        let amy = db.get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let ann = db.get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
         let performer = db.get_character_by_name(common::PERFORMER).unwrap().expect("the ephemeral performer").principal_id;
         drop(db);
         let mut keys = HashMap::new();
         let auth = AuthDb::open(&auth_path).unwrap();
         for (name, principal, role) in [
-            ("user", amy, KeyRole::User),
-            ("mcp", amy, KeyRole::SpecializedMcp),
+            ("user", ann, KeyRole::User),
+            ("mcp", ann, KeyRole::SpecializedMcp),
             ("agent", performer, KeyRole::Unknown),
         ] {
             let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());

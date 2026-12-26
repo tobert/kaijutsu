@@ -203,9 +203,9 @@ mod tests {
 
     #[test]
     fn node_names_have_one_host_segment() {
-        assert!(is_audio_node_name("audio/zorak"));
+        assert!(is_audio_node_name("audio/ember"));
         for bad in [
-            "audio/", "audio", "audio/a/b", "zorak", "audio//", "Audio/zorak", "xaudio/zorak",
+            "audio/", "audio", "audio/a/b", "ember", "audio//", "Audio/ember", "xaudio/ember",
             "audio/..", "audio/.", "audio/a b", "audio/ ", "audio/a\tb", "audio/a\nb", "audio/\u{a0}",
         ] {
             assert!(!is_audio_node_name(bad), "{bad}");
@@ -216,64 +216,64 @@ mod tests {
     fn a_reattach_replaces_and_the_stale_teardown_is_a_no_op() {
         let mut reg = AudioNodeRegistry::new();
         let p = PrincipalId::new();
-        let old = reg.attach("audio/zorak", "i1", p, channel()).unwrap();
-        let new = reg.attach("audio/zorak", "i1", p, channel()).unwrap();
+        let old = reg.attach("audio/ember", "i1", p, channel()).unwrap();
+        let new = reg.attach("audio/ember", "i1", p, channel()).unwrap();
         assert_ne!(old.attach_id, new.attach_id);
         assert_eq!(reg.count(), 1);
         assert!(!reg.detach_attachment("i1", old.attach_id), "stale teardown must not detach the newer attach");
-        assert!(reg.sender_for("audio/zorak", "i1").is_some());
+        assert!(reg.sender_for("audio/ember", "i1").is_some());
         assert!(reg.detach_attachment("i1", new.attach_id));
-        assert!(reg.sender_for("audio/zorak", "i1").is_none());
+        assert!(reg.sender_for("audio/ember", "i1").is_none());
     }
 
     #[test]
     fn an_instance_belongs_to_its_principal_and_node() {
         let mut reg = AudioNodeRegistry::new();
         let p = PrincipalId::new();
-        reg.attach("audio/zorak", "i1", p, channel()).unwrap();
+        reg.attach("audio/ember", "i1", p, channel()).unwrap();
         assert!(matches!(
-            reg.attach("audio/zorak", "i1", PrincipalId::new(), channel()),
+            reg.attach("audio/ember", "i1", PrincipalId::new(), channel()),
             Err(AudioNodeError::InstanceHeld { .. })
         ));
         assert!(matches!(
-            reg.attach("audio/moltar", "i1", p, channel()),
+            reg.attach("audio/harbor", "i1", p, channel()),
             Err(AudioNodeError::InstanceHeld { .. })
         ));
-        assert!(matches!(reg.attach("audio/zorak", "", p, channel()), Err(AudioNodeError::NoInstance)));
-        assert!(matches!(reg.attach("zorak", "i2", p, channel()), Err(AudioNodeError::BadNode(_))));
+        assert!(matches!(reg.attach("audio/ember", "", p, channel()), Err(AudioNodeError::NoInstance)));
+        assert!(matches!(reg.attach("ember", "i2", p, channel()), Err(AudioNodeError::BadNode(_))));
     }
 
     #[test]
     fn a_new_instance_of_a_node_displaces_the_old_one() {
         let mut reg = AudioNodeRegistry::new();
         let p = PrincipalId::new();
-        reg.attach("audio/zorak", "old", p, channel()).unwrap();
-        reg.attach("audio/moltar", "same-principal-other-node", p, channel()).unwrap();
-        reg.attach("audio/zorak", "other-principal-same-node", PrincipalId::new(), channel()).unwrap();
-        let new = reg.attach("audio/zorak", "new", p, channel()).unwrap();
+        reg.attach("audio/ember", "old", p, channel()).unwrap();
+        reg.attach("audio/harbor", "same-principal-other-node", p, channel()).unwrap();
+        reg.attach("audio/ember", "other-principal-same-node", PrincipalId::new(), channel()).unwrap();
+        let new = reg.attach("audio/ember", "new", p, channel()).unwrap();
         let displaced = reg.displace_siblings(&new);
         assert_eq!(displaced.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["old"]);
-        let mut zorak: Vec<_> = reg.instances_of("audio/zorak").into_iter().map(|i| i.instance).collect();
-        zorak.sort();
-        assert_eq!(zorak, ["new", "other-principal-same-node"], "another principal's instance is untouched");
-        assert_eq!(reg.instances_of("audio/moltar").len(), 1, "the same principal's other node is untouched");
+        let mut ember: Vec<_> = reg.instances_of("audio/ember").into_iter().map(|i| i.instance).collect();
+        ember.sort();
+        assert_eq!(ember, ["new", "other-principal-same-node"], "another principal's instance is untouched");
+        assert_eq!(reg.instances_of("audio/harbor").len(), 1, "the same principal's other node is untouched");
     }
 
     #[test]
     fn a_token_answers_only_for_its_own_node() {
         let mut reg = AudioNodeRegistry::new();
         let p = PrincipalId::new();
-        reg.attach("audio/zorak", "tok", p, channel()).unwrap();
-        assert_eq!(reg.sender_for("audio/zorak", "tok").unwrap().1, p);
-        assert!(reg.sender_for("audio/moltar", "tok").is_none());
+        reg.attach("audio/ember", "tok", p, channel()).unwrap();
+        assert_eq!(reg.sender_for("audio/ember", "tok").unwrap().1, p);
+        assert!(reg.sender_for("audio/harbor", "tok").is_none());
     }
 
     #[test]
     fn instances_of_lists_only_that_node() {
         let mut reg = AudioNodeRegistry::new();
-        reg.attach("audio/zorak", "a", PrincipalId::new(), channel()).unwrap();
-        reg.attach("audio/moltar", "b", PrincipalId::new(), channel()).unwrap();
-        assert_eq!(reg.instances_of("audio/zorak").len(), 1);
+        reg.attach("audio/ember", "a", PrincipalId::new(), channel()).unwrap();
+        reg.attach("audio/harbor", "b", PrincipalId::new(), channel()).unwrap();
+        assert_eq!(reg.instances_of("audio/ember").len(), 1);
         assert!(reg.instances_of("audio/nobody").is_empty());
     }
 }

@@ -1797,7 +1797,7 @@ private fun StandScreenTabletPreview() {
     KaijutsuTheme {
         StandScreen(
             contextLabel = "jam-anime-ost",
-            connectionSummary = "Connected (amy)",
+            connectionSummary = "Connected (ann)",
             turnInFlight = false,
             blocks = emptyList(),
             asks = emptyList(),

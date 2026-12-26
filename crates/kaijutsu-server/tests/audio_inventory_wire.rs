@@ -113,20 +113,20 @@ fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
 fn two_nodes_from_different_reports_are_separate_directories() {
     run_local(|| async {
         let w = world(&[
-            Extra { name: "moltar", character: Some("audio/moltar"), retired: false },
-            Extra { name: "zorak", character: Some("audio/zorak"), retired: false },
+            Extra { name: "harbor", character: Some("audio/harbor"), retired: false },
+            Extra { name: "ember", character: Some("audio/ember"), retired: false },
         ])
         .await;
-        let (_c1, moltar) = w.handle("moltar").await;
-        let (_c2, zorak) = w.handle("zorak").await;
+        let (_c1, harbor) = w.handle("harbor").await;
+        let (_c2, ember) = w.handle("ember").await;
         let (_c3, kernel) = w.handle("root").await;
 
-        moltar.report_audio_inventory("audio/moltar", 1, 1, &fixture_report("audio/moltar", 1)).await.unwrap();
-        zorak.report_audio_inventory("audio/zorak", 1, 1, &fixture_report("audio/zorak", 1)).await.unwrap();
+        harbor.report_audio_inventory("audio/harbor", 1, 1, &fixture_report("audio/harbor", 1)).await.unwrap();
+        ember.report_audio_inventory("audio/ember", 1, 1, &fixture_report("audio/ember", 1)).await.unwrap();
 
         let listing = kernel.vfs_snapshot("/run/audio", 1, 100).await.unwrap();
         let mut names: Vec<String> = listing.root.children.iter().map(|c| c.name.clone()).collect();
         names.sort();
-        assert_eq!(names, vec!["audio-moltar".to_string(), "audio-zorak".to_string()]);
+        assert_eq!(names, vec!["audio-harbor".to_string(), "audio-ember".to_string()]);
     });
 }

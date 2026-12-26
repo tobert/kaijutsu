@@ -438,11 +438,11 @@ fn output_after(server: &SharedKernel, ctx: ContextId, command_block_id: &kaijut
         .expect("a ToolResult block immediately follows its ToolCall")
 }
 
-/// **4. A root's own gated command is a self-confirmation.** amy is the
+/// **4. A root's own gated command is a self-confirmation.** ann is the
 /// kernel's root character; her context sits under her own root context,
 /// which she plays, so nobody else is above her when she runs a gated
-/// shell command. Every resolution layer is exhausted and amy is a root,
-/// so the ask is raised with amy as its own reviewer, amy alone
+/// shell command. Every resolution layer is exhausted and ann is a root,
+/// so the ask is raised with ann as its own reviewer, ann alone
 /// may answer it, and her answer EXECUTES the command
 /// (`docs/approval-identity.md`).
 ///
@@ -457,21 +457,21 @@ fn output_after(server: &SharedKernel, ctx: ContextId, command_block_id: &kaijut
 #[test]
 fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
     run_local(|| async {
-        let amy = one_credential("amy").await;
-        let amy_principal = amy.kj_principal;
-        let work = create_context(&amy.kj, "amy-self-review-work").await.unwrap();
-        let answering = create_context(&amy.kj, "amy-answering").await.unwrap();
-        amy.kj.join_context(work, "amy").await.unwrap();
-        install_ask_hook(&amy.server, work, "wire-amy-self-review").await;
+        let ann = one_credential("ann").await;
+        let amy_principal = ann.kj_principal;
+        let work = create_context(&ann.kj, "ann-self-review-work").await.unwrap();
+        let answering = create_context(&ann.kj, "ann-answering").await.unwrap();
+        ann.kj.join_context(work, "ann").await.unwrap();
+        install_ask_hook(&ann.server, work, "wire-ann-self-review").await;
 
-        let refusal = match amy.kj.shell_execute("echo self-confirmed-for-real", work, true).await {
+        let refusal = match ann.kj.shell_execute("echo self-confirmed-for-real", work, true).await {
             Err(RpcError::Refused(r)) => r,
             other => panic!("expected a pending refusal, got {other:?}"),
         };
         assert!(refusal.is_pending(), "a self-confirmation is an open question, not a refusal: {refusal:?}");
         let ask_id = refusal.ask_id().expect("a pending refusal names its ask").to_string();
 
-        let row = amy.server.kernel_db.lock().get_approval(&ask_id).unwrap().expect("the ask row");
+        let row = ann.server.kernel_db.lock().get_approval(&ask_id).unwrap().expect("the ask row");
         assert_eq!(row.actor_id.as_deref(), Some(amy_principal.as_bytes().as_slice()));
         assert_eq!(
             row.reviewer_id.as_deref(),
@@ -484,14 +484,14 @@ fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
             .and_then(kaijutsu_types::BlockId::from_key)
             .expect("the gated command left a linked output block");
 
-        amy.kj.join_context(answering, "amy").await.unwrap();
-        amy.kj
+        ann.kj.join_context(answering, "ann").await.unwrap();
+        ann.kj
             .shell_execute(&format!("kj ledger allow {ask_id}"), answering, true)
             .await
             .expect("shell_execute for the answer");
-        wait_for("amy's own answer to land in the ledger", || {
+        wait_for("ann's own answer to land in the ledger", || {
             matches!(
-                amy.server.kernel_db.lock().get_approval(&ask_id).unwrap(),
+                ann.server.kernel_db.lock().get_approval(&ask_id).unwrap(),
                 Some(row) if row.status == kaijutsu_kernel::ApprovalStatus::Allowed
             )
         })
@@ -500,7 +500,7 @@ fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
         // The approval EXECUTES: the ask's own linked output block fills
         // in with the command's real stdout.
         wait_for("the self-confirmed statement to actually execute", || {
-            amy.server
+            ann.server
                 .documents
                 .get_block_snapshot(work, &output_block_id)
                 .ok()
@@ -513,7 +513,7 @@ fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
 }
 
 /// **5. A model credential cannot answer as the human.** `worker` performs
-/// a gated command in its own context, explicitly reviewed by `amy`
+/// a gated command in its own context, explicitly reviewed by `ann`
 /// (a character sheet only — no live connection needed for this half).
 /// `coder` — a distinct connected credential, the performer of its own,
 /// unrelated context — is neither the ask's actor nor its reviewer.
@@ -557,7 +557,7 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
             let db = server.kernel_db.lock();
             db.insert_character(&character(worker_principal, "worker")).unwrap();
             db.insert_character(&character(coder_principal, "coder")).unwrap();
-            db.insert_character(&character(amy_principal, "amy")).unwrap();
+            db.insert_character(&character(amy_principal, "ann")).unwrap();
         }
 
         let worker_client = connect_with_key(addr, worker_key, "worker").await;

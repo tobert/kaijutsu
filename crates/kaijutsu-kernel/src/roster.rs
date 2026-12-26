@@ -287,8 +287,8 @@ mod tests {
         PresenceSnapshotRow {
             source_local_id: local_id.to_string(),
             entity,
-            entity_label: Some("moltar-app".to_string()),
-            host: Some("moltar".to_string()),
+            entity_label: Some("harbor-app".to_string()),
+            host: Some("harbor".to_string()),
             pid: None,
             proc_start: None,
             observed_at: Some(recorded_at),
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(snap[0].entity, entity);
         assert_eq!(snap[0].live, Some(true));
         assert_eq!(snap[0].liveness_kind, Some(LivenessKind::Bound));
-        assert_eq!(snap[0].host.as_deref(), Some("moltar"));
+        assert_eq!(snap[0].host.as_deref(), Some("harbor"));
     }
 
     /// The single most important test in the lane: a `bound` row persisted

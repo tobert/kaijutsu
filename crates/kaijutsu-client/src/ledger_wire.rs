@@ -252,12 +252,12 @@ mod tests {
             block.set_seq(call.seq);
             let mut who = b.reborrow().init_lineage_root();
             who.set_id(root.as_bytes());
-            who.set_name("amy");
+            who.set_name("ann");
             b.set_has_exec_source(true);
         }
         let card = ask_summary(message.get_root_as_reader().unwrap()).unwrap();
         assert_eq!(card.tool_call_block_id, Some(call));
-        assert_eq!(card.lineage_root, Some(PrincipalRef { id: root, name: "amy".into() }));
+        assert_eq!(card.lineage_root, Some(PrincipalRef { id: root, name: "ann".into() }));
         assert!(card.has_exec_source);
 
         let mut bare = capnp::message::Builder::new_default();

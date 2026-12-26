@@ -147,11 +147,11 @@ case = "shell"
         crate::kj::gate_policy::GateConfig::parse(text).expect("parses")
     }
 
-    /// amy (root) plays her root context; banto plays a seat forked from it;
+    /// ann (root) plays her root context; banto plays a seat forked from it;
     /// coder plays a lane forked from banto's seat.
     struct Forest {
         kernel: Kernel,
-        amy: PrincipalId,
+        ann: PrincipalId,
         banto: PrincipalId,
         coder: PrincipalId,
         root: ContextId,
@@ -160,10 +160,10 @@ case = "shell"
 
     async fn forest() -> Forest {
         let kernel = Kernel::new_ephemeral("council-reviewer-contexts").await;
-        let amy = character(&kernel, "amy", true);
+        let ann = character(&kernel, "ann", true);
         let banto = character(&kernel, "banto", false);
         let coder = character(&kernel, "coder", false);
-        let root = live_context_with(&kernel, "amy", |r| r.performer = Some(amy));
+        let root = live_context_with(&kernel, "ann", |r| r.performer = Some(ann));
         let seat = live_context_with(&kernel, "banto", |r| {
             r.forked_from = Some(root);
             r.performer = Some(banto);
@@ -172,7 +172,7 @@ case = "shell"
             r.forked_from = Some(seat);
             r.performer = Some(coder);
         });
-        Forest { kernel, amy, banto, coder, root, lane }
+        Forest { kernel, ann, banto, coder, root, lane }
     }
 
     impl Forest {
@@ -184,20 +184,20 @@ case = "shell"
     #[tokio::test]
     async fn a_coder_under_banto_for_amy_votes_amy_and_observes_banto() {
         let f = forest().await;
-        live_context(&f.kernel, "council-amy");
+        live_context(&f.kernel, "council-ann");
         live_context(&f.kernel, "council-banto");
         let chain = f.chain(REVIEWER_CONTEXTS_ON, f.lane, f.coder).unwrap();
-        assert_eq!(chain.voting, ["council-amy"]);
+        assert_eq!(chain.voting, ["council-ann"]);
         assert_eq!(chain.observing, ["council-banto"]);
         assert!(chain.skipped.is_empty());
         let council = config(REVIEWER_CONTEXTS_ON);
         let council = council.council().unwrap();
-        assert_eq!(chain.decision_labels(council, &council.specs[0]), ["council-system", "council-amy"]);
+        assert_eq!(chain.decision_labels(council, &council.specs[0]), ["council-system", "council-ann"]);
         let coded = config(&REVIEWER_CONTEXTS_ON.replace("case = \"shell\"", "case = \"shell\"\ncontexts = [\"council-code\"]"));
         let coded = coded.council().unwrap();
         assert_eq!(
             chain.decision_labels(coded, &coded.specs[0]),
-            ["council-system", "council-code", "council-amy"],
+            ["council-system", "council-code", "council-ann"],
             "a spec's own contexts come after [council] contexts and before the reviewer contexts"
         );
     }
@@ -205,9 +205,9 @@ case = "shell"
     #[tokio::test]
     async fn a_character_without_a_reviewer_context_is_skipped_not_missed() {
         let f = forest().await;
-        live_context(&f.kernel, "council-amy");
+        live_context(&f.kernel, "council-ann");
         let chain = f.chain(REVIEWER_CONTEXTS_ON, f.lane, f.coder).unwrap();
-        assert_eq!(chain.voting, ["council-amy"]);
+        assert_eq!(chain.voting, ["council-ann"]);
         assert!(chain.observing.is_empty());
         assert_eq!(chain.skipped, [SkippedReviewerContext { principal_id: f.banto, name: "banto".into() }]);
         assert_eq!(chain.skipped[0].recorded().character_name, "banto");
@@ -216,9 +216,9 @@ case = "shell"
     #[tokio::test]
     async fn a_root_confirming_itself_reads_its_own_council_context() {
         let f = forest().await;
-        live_context(&f.kernel, "council-amy");
-        let chain = f.chain(REVIEWER_CONTEXTS_ON, f.root, f.amy).unwrap();
-        assert_eq!(chain.voting, ["council-amy"]);
+        live_context(&f.kernel, "council-ann");
+        let chain = f.chain(REVIEWER_CONTEXTS_ON, f.root, f.ann).unwrap();
+        assert_eq!(chain.voting, ["council-ann"]);
         assert!(chain.observing.is_empty() && chain.skipped.is_empty());
     }
 
@@ -235,18 +235,18 @@ case = "shell"
             r.forked_from = Some(sub);
             r.performer = Some(worker);
         });
-        for label in ["council-amy", "council-banto", "council-lead", "council-coder"] {
+        for label in ["council-ann", "council-banto", "council-lead", "council-coder"] {
             live_context(&f.kernel, label);
         }
         let chain = f.chain(REVIEWER_CONTEXTS_ON, leaf, worker).unwrap();
         assert_eq!(chain.observing, ["council-lead", "council-coder", "council-banto"]);
-        assert_eq!(chain.voting, ["council-amy"]);
+        assert_eq!(chain.voting, ["council-ann"]);
     }
 
     #[tokio::test]
     async fn reviewer_contexts_off_reads_no_chain() {
         let f = forest().await;
-        live_context(&f.kernel, "council-amy");
+        live_context(&f.kernel, "council-ann");
         live_context(&f.kernel, "council-banto");
         let off = REVIEWER_CONTEXTS_ON.replace("reviewer_contexts = true\n", "");
         assert_eq!(f.chain(&off, f.lane, f.coder).unwrap(), ReviewerContextChain::default());
@@ -255,12 +255,12 @@ case = "shell"
     #[tokio::test]
     async fn a_reviewer_context_already_listed_is_not_read_twice() {
         let f = forest().await;
-        live_context(&f.kernel, "council-amy");
-        let listed = REVIEWER_CONTEXTS_ON.replace(r#"contexts = ["council-system"]"#, r#"contexts = ["council-system", "council-amy"]"#);
+        live_context(&f.kernel, "council-ann");
+        let listed = REVIEWER_CONTEXTS_ON.replace(r#"contexts = ["council-system"]"#, r#"contexts = ["council-system", "council-ann"]"#);
         let chain = f.chain(&listed, f.lane, f.coder).unwrap();
         let council = config(&listed);
         let council = council.council().unwrap();
-        assert_eq!(chain.decision_labels(council, &council.specs[0]), ["council-system", "council-amy"]);
+        assert_eq!(chain.decision_labels(council, &council.specs[0]), ["council-system", "council-ann"]);
     }
 
     #[tokio::test]

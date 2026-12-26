@@ -141,7 +141,7 @@
             let mut caller = console_caller(&d);
             caller.inv.actor_id = PrincipalId::new();
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: caller.inv.actor_id, name: "amy".into(), created_at: 0,
+                principal_id: caller.inv.actor_id, name: "ann".into(), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             let created = d.dispatch(&argv(&["context", "create", rc_performer(&d, dir).as_str(), "--name", "prompt-test"]), &caller).await;
@@ -1348,7 +1348,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             .get_context(child_id)
             .expect("read child")
             .expect("rc created child context");
-        assert_eq!(child.created_by, caller.inv.principal_id, "Amy requested the work");
+        assert_eq!(child.created_by, caller.inv.principal_id, "Ann requested the work");
         assert_eq!(child.performer, Some(coder));
         let lead_work = lookup_context_id(&d, "lead-work");
         let supervisor = d.kernel_db().lock().supervisor_of(child_id).unwrap();
@@ -2862,7 +2862,7 @@ esac
         let teller = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            for (id, name, dir) in [(caller.inv.principal_id, "amy", "default"), (teller, "kotone", "storyteller")] {
+            for (id, name, dir) in [(caller.inv.principal_id, "ann", "default"), (teller, "kotone", "storyteller")] {
                 if db.get_character(id).unwrap().is_some() { continue; }
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: id, name: name.into(), created_at: 0, retired_at: None,
@@ -2938,7 +2938,7 @@ esac
         let kaiten = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            for (id, name, dir) in [(caller.inv.principal_id, "amy", "default"), (kaiten, "kaiten", "companion")] {
+            for (id, name, dir) in [(caller.inv.principal_id, "ann", "default"), (kaiten, "kaiten", "companion")] {
                 if db.get_character(id).unwrap().is_some() { continue; }
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: id, name: name.into(), created_at: 0, retired_at: None,
@@ -3162,7 +3162,7 @@ esac
         fire_companion_tick(&d, main, 1).await;
         assert!(rc_errors(&d, main).is_empty(), "{:?}", rc_errors(&d, main));
         // A model's message opens with blank lines and ends with its verdict.
-        report(&d, current_checkin(&d), "\n\nI looked at the disks.\n\nFINDING: the disk on moltar is at 97 percent.").await;
+        report(&d, current_checkin(&d), "\n\nI looked at the disks.\n\nFINDING: the disk on harbor is at 97 percent.").await;
 
         // Tick 2 puts that finding in the log, then forks the second check-in, which is quiet.
         fire_companion_tick(&d, main, 2).await;
@@ -3954,7 +3954,7 @@ esac
             let base = caller_with_context(main);
             KjCaller { inv: crate::invocation::Invocation { principal_id: kaiten, actor_id: kaiten, ..base.inv.clone() }, ..base }
         };
-        let r = d.dispatch(&argv(&["handoff", "note", "The disk on moltar is at 97 percent."]), &writer).await;
+        let r = d.dispatch(&argv(&["handoff", "note", "The disk on harbor is at 97 percent."]), &writer).await;
         assert!(r.is_ok(), "note failed: {}", r.message());
 
         submit("Anything new?").await;
@@ -5564,7 +5564,7 @@ esac
     // ── archive verb ────────────────────────────────────────────────────
 
     /// A live context whose performer runs `dir`, with a conversation
-    /// document, as `kj context create` makes. A context to archive: under `parent`, or else under amy's console, so
+    /// document, as `kj context create` makes. A context to archive: under `parent`, or else under ann's console, so
     /// [`root_archiver`] has authority over it as its lineage root.
     fn archivable(d: &KjDispatcher, label: &str, parent: Option<ContextId>, dir: &str) -> ContextId {
         archivable_by(d, label, parent, dir, PrincipalId::new())
@@ -5580,13 +5580,13 @@ esac
         ctx
     }
 
-    /// amy, the lineage root of every [`archivable`] context, confirmed.
+    /// ann, the lineage root of every [`archivable`] context, confirmed.
     fn root_archiver(d: &KjDispatcher) -> KjCaller {
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let root_ctx = crate::kj::test_helpers::register_root_context(d);
         let base = console_caller(d);
         KjCaller {
-            inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, context_id: Some(root_ctx), ..base.inv.clone() },
+            inv: crate::invocation::Invocation { principal_id: ann, actor_id: ann, context_id: Some(root_ctx), ..base.inv.clone() },
             confirmed: true,
             ..base
         }
@@ -5715,10 +5715,10 @@ esac
     /// the seat — the context whose lifecycle runs — as the actor, not
     /// whoever archived the seat: it may archive a actor of the seat, and
     /// may not archive a context the seat does not hold, even when the
-    /// archiver (amy, the lineage root) could have.
+    /// archiver (ann, the lineage root) could have.
     ///
     /// Falsified by restoring the skip for privileged rc callers: the
-    /// stranger is archived under amy's authority.
+    /// stranger is archived under ann's authority.
     #[tokio::test]
     async fn an_archive_lifecycle_archives_only_what_the_seat_holds() {
         let d = archive_dispatcher().await;

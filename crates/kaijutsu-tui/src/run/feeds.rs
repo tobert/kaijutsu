@@ -630,7 +630,7 @@ pub(super) mod tests {
     #[test]
     fn turn_started_marks_the_context_running() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let event = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: id, principal_id: PrincipalId::new() };
         assert!(mark_turn_liveness(&mut app, &event));
         assert!(app.turn_running(id));
@@ -639,7 +639,7 @@ pub(super) mod tests {
     #[test]
     fn turn_completed_clears_a_running_context() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.mark_turn_running(id);
         let event = ServerEvent::TurnCompleted {
             turn_id: kaijutsu_types::TurnId::new(),
@@ -656,7 +656,7 @@ pub(super) mod tests {
     #[test]
     fn turn_failed_also_clears_a_running_context() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.mark_turn_running(id);
         let event = ServerEvent::TurnFailed {
             turn_id: kaijutsu_types::TurnId::new(),
@@ -673,7 +673,7 @@ pub(super) mod tests {
     /// set just has nothing to remove.
     #[test]
     fn turn_completed_for_a_context_with_no_known_running_turn_is_a_no_op() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let event = ServerEvent::TurnCompleted {
             turn_id: kaijutsu_types::TurnId::new(),
             context_id: ContextId::new(),
@@ -704,7 +704,7 @@ pub(super) mod tests {
     #[test]
     fn a_delivery_for_a_context_with_no_view_changes_nothing() {
         let gone = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let (mut feeds, _hydrated) = feeds_for_test();
 
         let terminated = FeedEvent::Terminated {
@@ -728,7 +728,7 @@ pub(super) mod tests {
     #[test]
     fn a_delivery_for_a_watched_context_still_lands() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, id);
         let (mut feeds, _hydrated) = feeds_for_test();
 
@@ -762,7 +762,7 @@ pub(super) mod tests {
         let _entered = runtime.enter();
 
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, id);
         let (mut feeds, _hydrated) = feeds_for_test();
         let bridge = KernelBridge::never_answers_for_test();
@@ -793,7 +793,7 @@ pub(super) mod tests {
 
         let id = ContextId::new();
         let a = text_block(id, 1, "a");
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(vec![a.clone()], 5).unwrap();
         app.views.insert(id, ContextView::new(mirror));
@@ -837,7 +837,7 @@ pub(super) mod tests {
 
         let id = ContextId::new();
         let a = text_block(id, 1, "a");
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(vec![a.clone()], 5).unwrap();
         app.views.insert(id, ContextView::new(mirror));
@@ -881,7 +881,7 @@ pub(super) mod tests {
         let _entered = runtime.enter();
         let id = ContextId::new();
         let a = text_block(id, 1, "a");
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(vec![a.clone()], 5).unwrap();
         app.views.insert(id, ContextView::new(mirror));
@@ -921,7 +921,7 @@ pub(super) mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
         let _entered = runtime.enter();
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(vec![], 5).unwrap();
         app.views.insert(id, ContextView::new(mirror));
@@ -945,7 +945,7 @@ pub(super) mod tests {
     fn a_changed_delivery_does_not_reconcile_a_buffering_mirrors_frozen_draft() {
         let id = ContextId::new();
         let principal = PrincipalId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.principal = Some(principal);
         app.current = Some(id);
 
@@ -988,7 +988,7 @@ pub(super) mod tests {
     #[test]
     fn a_mirror_that_rejects_a_delivery_asks_for_a_fresh_snapshot() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(Vec::new(), 1).unwrap();
         app.views.insert(id, ContextView::new(mirror));
@@ -1037,7 +1037,7 @@ pub(super) mod tests {
     /// An app on `id` whose mirror is hydrated at version 3 with no draft
     /// in it, as it is when Enter lands before the first keystroke echoes.
     fn app_on_an_unechoed_draft(id: ContextId, principal: PrincipalId) -> App {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.principal = Some(principal);
         app.current = Some(id);
         let mut mirror = ContextMirror::new(id);
@@ -1155,7 +1155,7 @@ pub(super) mod tests {
     #[test]
     fn a_landed_rehydrate_with_no_view_clears_a_stale_hydrating_notice() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.note(hydrating_notice(&app, id));
         let (mut feeds, _hydrated) = feeds_for_test();
 
@@ -1213,7 +1213,7 @@ pub(super) mod tests {
     #[test]
     fn one_round_hydrates_every_missing_hot_context() {
         let (seen, a, b) = (ContextId::new(), ContextId::new(), ContextId::new());
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, seen);
         app.switch_to(seen);
         app.seats = vec![
@@ -1238,7 +1238,7 @@ pub(super) mod tests {
     #[test]
     fn an_unrelated_event_carries_no_turn_liveness_either() {
         let id = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let event = ServerEvent::ContextSwitched { context_id: id };
         assert!(!mark_turn_liveness(&mut app, &event));
     }
@@ -1253,7 +1253,7 @@ pub(super) mod tests {
         let me = PrincipalId::new();
         let draft_id = BlockId::new(id, me, 1);
 
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.principal = Some(me);
         let mut draft = BlockSnapshot::text(draft_id, None, Role::User, "hello from sibling");
         draft.status = kaijutsu_types::Status::Draft;
@@ -1292,7 +1292,7 @@ pub(super) mod tests {
     #[test]
     fn a_failed_hydrate_of_the_stages_score_context_reaches_the_stage() {
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![kaijutsu_client::TrackInfo {
             id: "jam".into(),
             score_context_id: score,
@@ -1321,7 +1321,7 @@ pub(super) mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
         let _entered = runtime.enter();
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.overlay = crate::app::Overlay::Stage(crate::stage::StageModel::new());
         app.overlay.stage_mut().unwrap().hydrate_failed(score, "boom".into());
         assert!(!app.hot_set().contains(&score), "the score context is not hot");

@@ -8151,7 +8151,7 @@ mod tests {
         let (db, ws_id, _store) = store_with_db();
 
         // The path must be one the file cache would key to this document.
-        let path = "/home/atobey/src/kaijutsu/unflushed.rs";
+        let path = "/home/player/src/kaijutsu/unflushed.rs";
         let ctx = crate::file_tools::cache::file_context_id(path);
         {
             use crate::kernel_db::DocumentRow;
@@ -8812,17 +8812,17 @@ mod tests {
     fn two_principals_hold_independent_drafts() {
         let (store, _bus) = store_with_flows();
         let ctx = ContextId::new();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let model = PrincipalId::new();
         store
             .create_document(ctx, DocumentKind::Conversation, None)
             .unwrap();
 
-        store.edit_draft(ctx, amy, 0, "mine", 0).unwrap();
+        store.edit_draft(ctx, ann, 0, "mine", 0).unwrap();
         store.edit_draft(ctx, model, 0, "theirs", 0).unwrap();
 
         assert_eq!(
-            store.draft_block(ctx, amy).unwrap().unwrap().content,
+            store.draft_block(ctx, ann).unwrap().unwrap().content,
             "mine"
         );
         assert_eq!(
@@ -8831,8 +8831,8 @@ mod tests {
         );
 
         // Submitting one leaves the other alone and still a draft.
-        store.submit_draft(ctx, amy, None).unwrap();
-        assert!(store.draft_block(ctx, amy).unwrap().is_none());
+        store.submit_draft(ctx, ann, None).unwrap();
+        assert!(store.draft_block(ctx, ann).unwrap().is_none());
         assert_eq!(
             store.draft_block(ctx, model).unwrap().unwrap().status,
             Status::Draft
@@ -8850,7 +8850,7 @@ mod tests {
     fn submitting_a_draft_moves_it_after_blocks_inserted_while_typing_and_last_block_id_skips_drafts() {
         let dir = tempfile::tempdir().unwrap();
         let (db, store, ctx, ws) = fresh_db_store(dir.path());
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let coplayer = PrincipalId::new();
 
         let b0 = store
@@ -8859,7 +8859,7 @@ mod tests {
                 "first prompt", Status::Done, ContentType::Plain,
             )
             .unwrap();
-        let draft = store.edit_draft(ctx, amy, 0, "second prompt", 0).unwrap();
+        let draft = store.edit_draft(ctx, ann, 0, "second prompt", 0).unwrap();
 
         assert_eq!(
             store.last_block_id(ctx),
@@ -8869,7 +8869,7 @@ mod tests {
 
         // Even when a block is appended with `after: None` (landing after the
         // draft in raw key order) and another player also holds an unsent draft,
-        // promoting `amy`'s draft moves it after the last non-draft block and
+        // promoting `ann`'s draft moves it after the last non-draft block and
         // leaves the other player's unsent draft behind it.
         let b1 = store
             .insert_block(
@@ -8879,7 +8879,7 @@ mod tests {
             .unwrap();
         let other_draft = store.edit_draft(ctx, coplayer, 0, "still typing", 0).unwrap();
 
-        let (submitted, text) = store.submit_draft(ctx, amy, None).unwrap();
+        let (submitted, text) = store.submit_draft(ctx, ann, None).unwrap();
         assert_eq!(submitted, draft);
         assert_eq!(text, "second prompt");
 

@@ -63,7 +63,7 @@ drops it. No production code stages a peer-origin drift today.
   `turn_holds_ask_wire::a_hold_outlasts_the_tool_call_timeout` (server `it`,
   a 20 s deadline) and `council::gate_e2e::a_council_miss_asks_and_records_its_cause`
   (kernel lib) each failed once while another workspace build or suite ran
-  on zorak, then passed alone (13/13, 3/3). Find what each waits on and
+  on the kernel host, then passed alone (13/13, 3/3). Find what each waits on and
   bound it by the work, not the wall clock.
 - **A missing mandatory subscription retries forever.** The client joins the
   mandatory subscriptions (`subscribeEditor`, `subscribeTurnEvents`, ...) and
@@ -126,11 +126,11 @@ drops it. No production code stages a peer-origin drift today.
   evicts the oldest finished job, whoever owns it. Count per owner if players
   other than the House ever hold the verb.
 
-## Deploys of 99a29e30c and 091f3eb38 on zorak: what they surfaced (2026-12-21)
+## Deploys of 99a29e30c and 091f3eb38 on the kernel host: what they surfaced (2026-12-21)
 
 - **A deploy should not wait for the kernel to go idle.** `deploy_check.py prepare` refuses when any turn or operation is in flight, so a restart with work running has no manifest, hold or `after` check; the 091f3eb38 install did the stopped backup and image comparison by hand. Wanted: take the hold, wait a short bounded time for in-flight work to settle, record what is still running, then proceed. A long model call that loses the race is rerun.
 - **A turn cancelled by a restart stays cancelled.** `recovery-finish` came back live with `last_stop_reason: cancelled_immediate` and a notification at its tail, and nothing resumed it. Decide whether the kernel tells the context's senpai, or offers a resume.
-- **Restart resilience needs a harness off the live kernel.** Kill and stop-with-work cases belong in an end-to-end test with a throwaway kernel, not on zorak.
+- **Restart resilience needs a harness off the live kernel.** Kill and stop-with-work cases belong in an end-to-end test with a throwaway kernel, not on the live host.
 - **A bridged MCP session answers `not ready: connecting` for about 30 s after a kernel restart**, then reconnects by itself. A client that runs the old `kaijutsu-mcp` keeps it until `/mcp` reconnect.
 - **File documents are never collected, and one week of them is most of `kernel.db`.** The stopped backup was 5.6 GB, against about 700 MB after the 2026-09-01 vacuum. `oplog` is 4.1 GB (73%) and `doc_snapshots` 1.2 GB (21%). About 3.3 GB of `oplog` was written in the week of 2026-12-14: 148,410 file documents, each a single `seq = 1` row holding the whole file, 124,055 of them Rust sources with a NULL `path`; one hour on 2026-12-20 (15:00 UTC) wrote 90,763 rows across 90,558 documents. Two rows are about 100 MB each. Compaction (`block_store.rs:1222`, 500 ops or 1 MiB) truncates conversation oplogs and works; a file document's one initial op never reaches it, the cache's LRU (`file_tools/cache.rs`) drops only the in-memory entry, and boot repair deletes only empty file documents. The free list is 29 pages, so a vacuum alone returns almost nothing. Find what read 90,000 files in an hour, decide when a file document that nothing references is deleted, and check references and swap markers before deleting any.
 - **Cold contexts and wakes.** See [cold-contexts.md](cold-contexts.md): a ping to a context whose prompt cache has expired should start nothing, and a cold wake is the cheap moment to rotate.
@@ -215,7 +215,7 @@ drops it. No production code stages a peer-origin drift today.
   (a `with_default` log capture). Each asserts on timing or on
   thread-local tracing state that a busy run can disturb.
 
-## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
+## Deploy of a8b9e9e63 on the kernel host: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
   starts (`cargo test` from a kohai) run inside the kernel unit's cgroup.
@@ -281,7 +281,7 @@ drops it. No production code stages a peer-origin drift today.
   path when `canonicalize` fails; `readdir` does not run `check`, so a
   directory named `authority.toml` lists. The loader checks case variants
   of the file name but not of the character directory, so on a
-  case-insensitive host `Amy` can open `rc/amy/authority.toml`.
+  case-insensitive host `Ann` can open `rc/ann/authority.toml`.
 - **Comparison report.** The read-only file-versus-live-bindings report in
   the rollout is not built yet.
 - **Small gaps.** `ceiling_for` treats a performer without a character
@@ -390,7 +390,7 @@ drops it. No production code stages a peer-origin drift today.
   `kj tool load` lines now warns at create and refuses rotation, but
   `reseed` itself does not name the differing binding. Contexts made before
   this change refuse until rotated or archived.
-- **`rc reseed --force` retires a directory characters still run.** On zorak
+- **`rc reseed --force` retires a directory characters still run.** On the kernel host
   the `kohai` and `coder` characters still named rc dir `coder` after the
   rename to `kohai`, and `--force` moved `coder/` aside, so `kj context
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
@@ -579,7 +579,7 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - **A model that stops declaring `control_vectors` is found late.** The identity is read again only after a `thinking` refusal or when it is 600 s old, so for that long each turn reaches the server and fails there.
 - **The prefix sensor ignores the list.** `SentPrefix::of` fingerprints the system, tools, and messages, so a turn whose only change is its control list reports no divergence, although the server feeds the context again.
 - **No way to list the vectors a server holds.** nagaya has no object listing. The nagaya web UI keeps its vectors' names in browser storage and leases the ids as keep owner `nagaya-web`, so `GET /v1/nagaya/keeps/nagaya-web` lists ids without names. A vector's safetensors header names its `model` and `weight_hash`, which a ranged read could show. Direction (Amy, 2026-11-15): the nagaya will store named references, "probably simple kv style. needs some considerations so it'll be later." Until then, `kj context control add` takes raw ids.
-- **Objects are per node.** A vector made on spaceghost is a 404 on zorak's nagaya, and the control-vectors route is not in zorak's cluster forward list. A generation forwarded through zorak does read an object put on zorak: on 2026-11-15 a PNG put on zorak reached `lfm3-omni` on spaceghost (`usage.media.read` 1 object, 6,479 bytes). Whether a forwarded generation carries `control` is untested.
+- **Objects are per node.** A vector made on one node is a 404 on another node's nagaya, and the control-vectors route is not in that node's cluster forward list. A generation forwarded through a node does read an object put on that node: on 2026-11-15 a PNG put on one reached `lfm3-omni` on the other (`usage.media.read` 1 object, 6,479 bytes). Whether a forwarded generation carries `control` is untested.
 
 ## Council
 
@@ -854,9 +854,9 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 - **Every read asks.** `[rc.coder.council] enabled = false` and the global allow list has only `rg` and `wc`, so each `grep`, `ls`, `help`, `glob`, and `git status` waits on the reviewer. For a GPT seat in an auto mode, this is the load a council or an OpenAI-style reviewer would carry (see the auto-review notes under the ChatGPT plan backend).
 - **`source FILE` is approved blind.** The ask shows the path, not the file, and the file can change between approval and execution. The reviewer had to read it from outside the kernel.
-- **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in spaceghost's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
+- **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in one host's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
 - **`${var#prefix}` fails indirectly.** The gate reported that it could not restore an invalid environment name rather than naming the unsupported expansion.
-- **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so spaceghost's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
+- **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so one host's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
 - **A reviewer's piped read asks too.** `kj character show sol | grep …` from the senpai console waited on Amy, while the same command without the pipe ran.
 
 ## Senpai/kohai smoke test and archive work (2026-11-20)
@@ -937,12 +937,12 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Endpoint cooldown & stop behavior.** Unloaded models trigger endpoint-wide cooldowns; stopped tracks leave admitted turns retrying until interrupted.
 - **Model pacing & thinking.** Thinking models struggle with tight phrase deadlines (`--effort none` vs `--thinking-style off`); output bounds need strict enforcement.
 - **Audio sink and track management.** Sinks share context tags and flush states; transport deletion and track naming need CLI refinements.
-- **lfm3 players: decisions, not free ABC (2026-11-17).** Measured against zorak's nagaya, outside the kernel. A free ABC turn on `lfm3` or `lfm3-omni` ends cleanly in about 1 s when thinking is off and earlier phrases are assistant messages, but only about 10% of the phrases have 4 bars of the right length; an open last message (the contract's continuation) fixes the header and nothing else. A per-bar `choice` decision on `lfm3-omni` over a 12-bar menu takes 0.12 s a read and is valid by construction. Open:
+- **lfm3 players: decisions, not free ABC (2026-11-17).** Measured against a live nagaya, outside the kernel. A free ABC turn on `lfm3` or `lfm3-omni` ends cleanly in about 1 s when thinking is off and earlier phrases are assistant messages, but only about 10% of the phrases have 4 bars of the right length; an open last message (the contract's continuation) fixes the header and nothing else. A per-bar `choice` decision on `lfm3-omni` over a 12-bar menu takes 0.12 s a read and is valid by construction. Open:
   - Option order sways the answer (`lfm3` mostly picks the first option listed), so each question is read under several orderings and pooled. A server-side option for this would cut the round trips.
   - The chooser repeats itself: one bar everywhere without constraints, one phrase over and over with them. The menu needs more than 12 bars, or separate rhythm and contour questions.
   - A leader's chat message moves the answer only when each option has a description in words, and the performer's own earlier phrases outweigh it.
   - Audio in a decision works as an audio part of a context message (0.99 "sparse", 1.00 "busy" on test clips). The same clip as `case_media` is read but changes nothing; this is the nagaya's to examine. In a generation, omni called an 82 Hz tone "high-pitched".
-  - The lfm engines left zorak's served list for about a minute and came back; a player must survive that.
+  - The lfm engines left the served list for about a minute and came back; a player must survive that.
 - **Cold restart can rewind a playing track.** The trio restarted at tick 4404 with later committed phrases already in its score. Check the first attachment's playhead seed against the score context's latest committed tick, including after a rotation. Reproduce by restarting the server while a multi-performer track is playing.
 - **An engineer can spend several inferences after a desk receipt.** In
   Toolie’s desk result #37, a status call took 13 output tokens. Four

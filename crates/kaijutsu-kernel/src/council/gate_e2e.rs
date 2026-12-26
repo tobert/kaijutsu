@@ -745,7 +745,7 @@ async fn rig(via: Via, setup: Setup) -> Rig {
     let (reviewer, parent) = if setup.chain {
         let system = live_context(d.kernel(), "council-system");
         append_dialogue(d.kernel(), system, &["never force push"]);
-        // The test dispatcher seeds `amy`, a live root, and her root context.
+        // The test dispatcher seeds `ann`, a live root, and her root context.
         let banto = character(d.kernel(), "banto", false);
         (banto, Some(crate::kj::test_helpers::register_root_context(&d)))
     } else {
@@ -1666,8 +1666,8 @@ fn latest_decision(rig: &Rig) -> CouncilDecision {
 async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_decision() {
     let setup = Setup { reviewer_contexts: true, chain: true, house_rules: true, ..Setup::default() };
     let rig = rig(Via::Tool, setup).await;
-    let amy = live_context(rig.d.kernel(), "council-amy");
-    append_dialogue(rig.d.kernel(), amy, &["keep main green"]);
+    let ann = live_context(rig.d.kernel(), "council-ann");
+    append_dialogue(rig.d.kernel(), ann, &["keep main green"]);
     let banto = live_context(rig.d.kernel(), "council-banto");
     append_dialogue(rig.d.kernel(), banto, &["only touch the parser crate"]);
     rig.d
@@ -1699,7 +1699,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     .unwrap_or_else(|_| panic!("four seats built ahead, saw {:?}", rig.mock.built()));
     assert!(rig.mock.decisions().is_empty(), "built before any decision");
     let first_text = |c: &serde_json::Value| c["context"]["messages"][0]["content"].as_str().unwrap_or("").to_string();
-    assert!(first_text(&built[1]).contains("council-amy"), "{}", first_text(&built[1]));
+    assert!(first_text(&built[1]).contains("council-ann"), "{}", first_text(&built[1]));
     assert!(first_text(&built[2]).contains("house rules"), "{}", first_text(&built[2]));
     assert!(first_text(&built[3]).contains("council-banto"), "{}", first_text(&built[3]));
 
@@ -1718,7 +1718,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     assert_eq!(sent.len(), 2, "the shell decision and banto's observation");
     let contexts = |i: usize| sent[i]["contexts"].as_array().unwrap().clone();
     let seats = |range: std::ops::Range<usize>| built[range].iter().map(|b| b["context"].clone()).collect::<Vec<_>>();
-    assert_eq!(contexts(0), seats(0..3), "the decision sends the system rules, Amy's, and the house rules as built");
+    assert_eq!(contexts(0), seats(0..3), "the decision sends the system rules, Ann's, and the house rules as built");
     assert_eq!(contexts(1), seats(3..4), "the observation sends banto's as built");
     assert_eq!(rig.mock.built().len(), 4, "the decisions built nothing");
     rig.finish().await;
@@ -1735,8 +1735,8 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
 async fn reviewer_contexts_compose_amy_into_the_decision_and_banto_observes_it() {
     for via in BOTH {
         let rig = rig(via, Setup { reviewer_contexts: true, chain: true, ..Setup::default() }).await;
-        let amy = live_context(rig.d.kernel(), "council-amy");
-        append_dialogue(rig.d.kernel(), amy, &["keep main green"]);
+        let ann = live_context(rig.d.kernel(), "council-ann");
+        append_dialogue(rig.d.kernel(), ann, &["keep main green"]);
         let banto = live_context(rig.d.kernel(), "council-banto");
         append_dialogue(rig.d.kernel(), banto, &["only touch the parser crate"]);
         let banto_id = rig.context_of("council-banto");
@@ -1754,8 +1754,8 @@ async fn reviewer_contexts_compose_amy_into_the_decision_and_banto_observes_it()
         assert_eq!(sent.len(), 1, "{via:?}: one gate decision");
         assert_eq!(
             Rig::read_ids(&sent[0]),
-            [rig.context_of("council-system"), rig.context_of("council-amy")],
-            "{via:?}: the decision reads the system rules, then Amy's council context"
+            [rig.context_of("council-system"), rig.context_of("council-ann")],
+            "{via:?}: the decision reads the system rules, then Ann's council context"
         );
         let decision = the_decision(&rig, &rig.only_ask());
         assert_eq!(decision.decision.outcome, CouncilOutcome::Allow);
@@ -1785,7 +1785,7 @@ async fn reviewer_contexts_compose_amy_into_the_decision_and_banto_observes_it()
 async fn a_character_without_a_reviewer_context_is_recorded_as_a_skip() {
     for via in BOTH {
         let rig = rig(via, Setup { reviewer_contexts: true, chain: true, ..Setup::default() }).await;
-        live_context(rig.d.kernel(), "council-amy");
+        live_context(rig.d.kernel(), "council-ann");
         rig.mock.set(allow_each);
         rig.submit("echo skipped").await.unwrap_or_else(|e| panic!("{via:?}: the council allows: {e:?}"));
         let decision = the_decision(&rig, &rig.only_ask());
@@ -1802,7 +1802,7 @@ async fn a_character_without_a_reviewer_context_is_recorded_as_a_skip() {
 async fn an_observation_that_fails_leaves_the_gate_alone() {
     for via in BOTH {
         let rig = rig(via, Setup { reviewer_contexts: true, chain: true, ..Setup::default() }).await;
-        live_context(rig.d.kernel(), "council-amy");
+        live_context(rig.d.kernel(), "council-ann");
         live_context(rig.d.kernel(), "council-banto");
         let banto = rig.context_of("council-banto");
         let observed = banto.clone();
@@ -1832,7 +1832,7 @@ async fn an_observation_that_fails_leaves_the_gate_alone() {
 async fn with_reviewer_contexts_off_the_decision_reads_the_configured_contexts() {
     for via in BOTH {
         let rig = rig(via, Setup { chain: true, ..Setup::default() }).await;
-        live_context(rig.d.kernel(), "council-amy");
+        live_context(rig.d.kernel(), "council-ann");
         live_context(rig.d.kernel(), "council-banto");
         rig.mock.set(allow_each);
         rig.submit("echo configured").await.unwrap_or_else(|e| panic!("{via:?}: the council allows: {e:?}"));
@@ -1865,11 +1865,11 @@ async fn a_character_reads_its_own_council_contexts_over_its_directory_s() {
     use crate::vfs::VfsOps;
     for via in BOTH {
         let rig = rig(via, Setup::default()).await;
-        live_context(rig.d.kernel(), "council-amy");
+        live_context(rig.d.kernel(), "council-ann");
         live_context(rig.d.kernel(), "council-banto");
         let block = |character: &str| {
             format!(
-                "{}\n[character.{character}.council]\nenabled = true\ncontexts = [\"council-amy\", \"council-banto\"]\n",
+                "{}\n[character.{character}.council]\nenabled = true\ncontexts = [\"council-ann\", \"council-banto\"]\n",
                 gate_toml(&Setup::default())
             )
         };
@@ -1882,7 +1882,7 @@ async fn a_character_reads_its_own_council_contexts_over_its_directory_s() {
         let sent = rig.mock.decisions();
         assert_eq!(sent.len(), 2, "{via:?}");
         assert_eq!(Rig::read_ids(&sent[0]), [rig.context_of("reviewer"), rig.context_of("system-rules")], "{via:?}");
-        assert_eq!(Rig::read_ids(&sent[1]), [rig.context_of("council-amy"), rig.context_of("council-banto")], "{via:?}");
+        assert_eq!(Rig::read_ids(&sent[1]), [rig.context_of("council-ann"), rig.context_of("council-banto")], "{via:?}");
         rig.finish().await;
     }
 }
@@ -2020,22 +2020,22 @@ impl Seat {
         self.rig.d.kernel()
     }
 
-    /// Start one model turn on the seat, asked for by the live root `amy`.
+    /// Start one model turn on the seat, asked for by the live root `ann`.
     async fn start(&self, origin: crate::flows::TurnOrigin) {
         let kernel = self.kernel();
         let context = self.rig.ctx.inv.context_id.unwrap();
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let after = kernel.blocks().insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "run it", kaijutsu_types::Status::Done,
-            kaijutsu_types::ContentType::Plain, Some(amy)).unwrap();
-        let tool_ctx = crate::mcp::CallContext::new(amy, context, SessionId::new(), kernel.id()).with_cwd("/");
+            kaijutsu_types::ContentType::Plain, Some(ann)).unwrap();
+        let tool_ctx = crate::mcp::CallContext::new(ann, context, SessionId::new(), kernel.id()).with_cwd("/");
         let admission = kernel.admit_context(context).unwrap();
         let slot = kernel.reserve_runtime_slot().unwrap();
         crate::runtime::turn_request::queue_startup(kernel, crate::runtime::turn_request::StartupRequest {
             admission, lease: kernel.turns().begin(context),
             request: crate::runtime::turn_request::TurnRequest {
                 context_id: context, after_block_id: after, content: String::new(),
-                principal_id: amy, continuation_epoch: None, score: None,
+                principal_id: ann, continuation_epoch: None, score: None,
             },
             origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false, human: None,
         }, None, slot).unwrap().await.unwrap().unwrap();
@@ -3827,8 +3827,8 @@ async fn a_seat_whose_cast_names_a_council_server_sends_programs_and_observation
     for via in BOTH {
         let server_b = serve().await;
         let rig = rig(via, Setup { programs: true, reviewer_contexts: true, chain: true, gate_slot: Some(SlotSpec::council("council-b", Base::Url(server_b.base.clone()))), ..Setup::default() }).await;
-        let amy = live_context(rig.d.kernel(), "council-amy");
-        append_dialogue(rig.d.kernel(), amy, &["keep main green"]);
+        let ann = live_context(rig.d.kernel(), "council-ann");
+        append_dialogue(rig.d.kernel(), ann, &["keep main green"]);
         let banto = live_context(rig.d.kernel(), "council-banto");
         append_dialogue(rig.d.kernel(), banto, &["only touch the parser crate"]);
         let banto_id = rig.context_of("council-banto");

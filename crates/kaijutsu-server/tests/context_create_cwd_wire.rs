@@ -13,7 +13,7 @@ const PERFORMER: &str = kaijutsu_server::SshServerConfig::EPHEMERAL_PERFORMER;
 
 async fn connected_actor(addr: std::net::SocketAddr) -> ActorHandle {
     let actor = spawn_actor(SshConfig {
-        host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
+        host: addr.ip().to_string(), port: addr.port(), username: "ann".into(),
         key_source: root_key_source(addr), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     }, None, "context-create-cwd-wire".into(), false);
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -90,7 +90,7 @@ impl Held {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         common::allow_in_shipped_gate(&config, &[]);
         let amy_key = config.root_key();
         let auth_path = config.auth_db_path.clone().unwrap();
@@ -113,7 +113,7 @@ impl Held {
 
         // The operator enrolls the model's key to the person it works for, which
         // is what lets it create its own seat from her root console.
-        let amy_principal = kernel.kernel_db.lock().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let amy_principal = kernel.kernel_db.lock().get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
         kaijutsu_server::AuthDb::open(&auth_path).unwrap().enroll_agent_key(&fingerprint, amy_principal).expect("enroll the model's key");
 
         let connect = |name: &str, key: KeySource| {
@@ -143,7 +143,7 @@ impl Held {
         let held = claude_actor
             .create_context_in_client_cwd(parent.context_id, "held", "claude", Some(elsewhere))
             .await
-            .expect_err("Amy's root context holds a model's create for her");
+            .expect_err("Ann's root context holds a model's create for her");
         let ask_id = match &held {
             CreateContextError::Held { refusal } => refusal.ask_id().expect("a held create names its ask").to_owned(),
             other => panic!("expected a held create, got {other:?}"),
@@ -152,7 +152,7 @@ impl Held {
         let source = ask.exec_source.clone().unwrap_or_default();
         assert!(source.contains("--cwd-optional"), "the kernel decides when the held create runs: {source}");
 
-        let amy_actor = connect("amy", KeySource::InMemory(amy_key)).await;
+        let amy_actor = connect("ann", KeySource::InMemory(amy_key)).await;
         Self { kernel, auth_path, fingerprint, public_key, claude, claude_actor, amy_actor, parent: parent.context_id, ask_id, _dir: dir }
     }
 

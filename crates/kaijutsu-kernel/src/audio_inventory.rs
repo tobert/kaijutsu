@@ -102,7 +102,7 @@ pub enum Recorded {
 /// One node's accepted inventory report.
 #[derive(Debug, Clone)]
 pub struct AudioInventoryRecord {
-    /// The peer nick as the daemon named itself, e.g. `"audio/moltar"` — not
+    /// The peer nick as the daemon named itself, e.g. `"audio/harbor"` — not
     /// the directory encoding (see [`audio_node_dir`]).
     pub node: String,
     /// The reporting daemon's connection. The reaping key: dies with the
@@ -481,7 +481,7 @@ mod tests {
 
     fn report_json(revision: u64) -> Vec<u8> {
         serde_json::json!({
-            "node": "audio/moltar",
+            "node": "audio/harbor",
             "revision": revision,
             "observed_epoch_ns": 1_000_000_000u64,
             "received_epoch_ns": 0,
@@ -509,9 +509,9 @@ mod tests {
     fn a_reported_node_reads_back_with_kernel_stamped_fields() {
         let store = AudioInventoryStore::new();
         let session = SessionId::new();
-        assert_eq!(record(&store, "audio/moltar", session, 1), Ok(Recorded::Stored));
+        assert_eq!(record(&store, "audio/harbor", session, 1), Ok(Recorded::Stored));
 
-        let got = store.get("audio/moltar").expect("recorded");
+        let got = store.get("audio/harbor").expect("recorded");
         assert_eq!(got.revision, 1);
         assert!(!got.stale);
         assert_eq!(got.received_epoch_ns, 5_000);
@@ -530,40 +530,40 @@ mod tests {
         let new = SessionId::new();
         assert!(old < new, "UUIDv7 session ids must sort by creation time");
 
-        record(&store, "audio/moltar", new, 1).unwrap();
+        record(&store, "audio/harbor", new, 1).unwrap();
         assert_eq!(
-            record(&store, "audio/moltar", old, 99),
+            record(&store, "audio/harbor", old, 99),
             Ok(Recorded::Ignored),
             "an older connection's report, even at a higher revision, must not replace the newer one"
         );
-        assert_eq!(store.get("audio/moltar").unwrap().session_id, new);
-        assert_eq!(store.get("audio/moltar").unwrap().revision, 1);
+        assert_eq!(store.get("audio/harbor").unwrap().session_id, new);
+        assert_eq!(store.get("audio/harbor").unwrap().revision, 1);
     }
 
     #[test]
     fn a_same_session_lower_or_equal_revision_is_ignored() {
         let store = AudioInventoryStore::new();
         let session = SessionId::new();
-        record(&store, "audio/moltar", session, 5).unwrap();
+        record(&store, "audio/harbor", session, 5).unwrap();
 
-        assert_eq!(record(&store, "audio/moltar", session, 5), Ok(Recorded::Ignored));
-        assert_eq!(record(&store, "audio/moltar", session, 3), Ok(Recorded::Ignored));
-        assert_eq!(store.get("audio/moltar").unwrap().revision, 5);
+        assert_eq!(record(&store, "audio/harbor", session, 5), Ok(Recorded::Ignored));
+        assert_eq!(record(&store, "audio/harbor", session, 3), Ok(Recorded::Ignored));
+        assert_eq!(store.get("audio/harbor").unwrap().revision, 5);
 
-        assert_eq!(record(&store, "audio/moltar", session, 6), Ok(Recorded::Stored));
-        assert_eq!(store.get("audio/moltar").unwrap().revision, 6);
+        assert_eq!(record(&store, "audio/harbor", session, 6), Ok(Recorded::Stored));
+        assert_eq!(store.get("audio/harbor").unwrap().revision, 6);
     }
 
     #[test]
     fn reaping_marks_stale_and_keeps_the_body() {
         let store = AudioInventoryStore::new();
         let session = SessionId::new();
-        record(&store, "audio/moltar", session, 1).unwrap();
+        record(&store, "audio/harbor", session, 1).unwrap();
 
         let reaped = store.reap_connection(session);
-        assert_eq!(reaped, vec!["audio/moltar".to_string()]);
+        assert_eq!(reaped, vec!["audio/harbor".to_string()]);
 
-        let got = store.get("audio/moltar").expect("reap keeps the last observation");
+        let got = store.get("audio/harbor").expect("reap keeps the last observation");
         assert!(got.stale);
         assert_eq!(got.revision, 1, "the body is unchanged, only staleness flips");
 
@@ -576,7 +576,7 @@ mod tests {
     fn reaping_a_connection_that_owns_nothing_is_a_no_op() {
         let store = AudioInventoryStore::new();
         let session = SessionId::new();
-        record(&store, "audio/moltar", session, 1).unwrap();
+        record(&store, "audio/harbor", session, 1).unwrap();
         let g = store.generation();
 
         assert!(store.reap_connection(SessionId::new()).is_empty());
@@ -587,18 +587,18 @@ mod tests {
     fn a_new_session_after_a_stale_one_takes_over() {
         let store = AudioInventoryStore::new();
         let old = SessionId::new();
-        record(&store, "audio/moltar", old, 1).unwrap();
+        record(&store, "audio/harbor", old, 1).unwrap();
         store.reap_connection(old);
-        assert!(store.get("audio/moltar").unwrap().stale);
+        assert!(store.get("audio/harbor").unwrap().stale);
 
         std::thread::sleep(std::time::Duration::from_millis(2));
         let new = SessionId::new();
         assert_eq!(
-            record(&store, "audio/moltar", new, 1),
+            record(&store, "audio/harbor", new, 1),
             Ok(Recorded::Stored),
             "a newer connection takes over even at revision 1 again"
         );
-        let got = store.get("audio/moltar").unwrap();
+        let got = store.get("audio/harbor").unwrap();
         assert!(!got.stale, "the fresh report clears staleness");
         assert_eq!(got.session_id, new);
     }
@@ -606,15 +606,15 @@ mod tests {
     #[test]
     fn reaping_only_affects_its_own_connections_nodes() {
         let store = AudioInventoryStore::new();
-        let moltar = SessionId::new();
-        let zorak = SessionId::new();
-        record(&store, "audio/moltar", moltar, 1).unwrap();
-        record(&store, "audio/zorak", zorak, 1).unwrap();
+        let harbor = SessionId::new();
+        let ember = SessionId::new();
+        record(&store, "audio/harbor", harbor, 1).unwrap();
+        record(&store, "audio/ember", ember, 1).unwrap();
 
-        let reaped = store.reap_connection(moltar);
-        assert_eq!(reaped, vec!["audio/moltar".to_string()]);
-        assert!(store.get("audio/moltar").unwrap().stale);
-        assert!(!store.get("audio/zorak").unwrap().stale, "the other node's connection is unaffected");
+        let reaped = store.reap_connection(harbor);
+        assert_eq!(reaped, vec!["audio/harbor".to_string()]);
+        assert!(store.get("audio/harbor").unwrap().stale);
+        assert!(!store.get("audio/ember").unwrap().stale, "the other node's connection is unaffected");
     }
 
     #[test]
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn a_non_json_report_is_refused_loudly() {
         let store = AudioInventoryStore::new();
-        let err = store.record("audio/moltar", SessionId::new(), 1, 0, b"not json", 0);
+        let err = store.record("audio/harbor", SessionId::new(), 1, 0, b"not json", 0);
         assert!(matches!(err, Err(InventoryError::InvalidReport(_))));
         assert!(store.is_empty());
     }
@@ -644,8 +644,8 @@ mod tests {
     #[tokio::test]
     async fn the_view_renders_one_directory_per_reported_node() {
         let (store, fs) = fs();
-        record(&store, "audio/moltar", SessionId::new(), 1).unwrap();
-        record(&store, "audio/zorak", SessionId::new(), 1).unwrap();
+        record(&store, "audio/harbor", SessionId::new(), 1).unwrap();
+        record(&store, "audio/ember", SessionId::new(), 1).unwrap();
 
         let names: Vec<String> = fs
             .readdir(Path::new(""))
@@ -654,10 +654,10 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect();
-        assert_eq!(names, vec!["audio-moltar".to_string(), "audio-zorak".into()]);
+        assert_eq!(names, vec!["audio-harbor".to_string(), "audio-ember".into()]);
 
         let leaf: Vec<String> = fs
-            .readdir(Path::new("audio-moltar"))
+            .readdir(Path::new("audio-harbor"))
             .await
             .unwrap()
             .into_iter()
@@ -665,9 +665,9 @@ mod tests {
             .collect();
         assert_eq!(leaf, vec!["inventory.json".to_string()]);
 
-        let body = fs.read_all(Path::new("audio-moltar/inventory.json")).await.unwrap();
+        let body = fs.read_all(Path::new("audio-harbor/inventory.json")).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed["node"], "audio/moltar");
+        assert_eq!(parsed["node"], "audio/harbor");
         assert_eq!(parsed["stale"], false);
     }
 
@@ -676,7 +676,7 @@ mod tests {
         let (_store, fs) = fs();
         assert!(fs.readdir(Path::new("")).await.unwrap().is_empty());
         assert!(matches!(
-            fs.getattr(Path::new("audio-moltar")).await,
+            fs.getattr(Path::new("audio-harbor")).await,
             Err(VfsError::NotFound(_))
         ));
     }
@@ -684,13 +684,13 @@ mod tests {
     #[tokio::test]
     async fn the_view_refuses_every_write() {
         let (store, fs) = fs();
-        record(&store, "audio/moltar", SessionId::new(), 1).unwrap();
+        record(&store, "audio/harbor", SessionId::new(), 1).unwrap();
         assert!(matches!(
-            fs.write(Path::new("audio-moltar/inventory.json"), 0, b"lies").await,
+            fs.write(Path::new("audio-harbor/inventory.json"), 0, b"lies").await,
             Err(VfsError::ReadOnly)
         ));
         assert!(matches!(
-            fs.unlink(Path::new("audio-moltar/inventory.json")).await,
+            fs.unlink(Path::new("audio-harbor/inventory.json")).await,
             Err(VfsError::ReadOnly)
         ));
         assert!(fs.read_only());
@@ -699,19 +699,19 @@ mod tests {
     #[tokio::test]
     async fn generation_advances_on_each_report_and_on_reap() {
         let (store, fs) = fs();
-        record(&store, "audio/moltar", SessionId::new(), 1).unwrap();
+        record(&store, "audio/harbor", SessionId::new(), 1).unwrap();
         let g1 = fs
-            .getattr(Path::new("audio-moltar/inventory.json"))
+            .getattr(Path::new("audio-harbor/inventory.json"))
             .await
             .unwrap()
             .generation;
 
         let session = SessionId::new();
-        record(&store, "audio/moltar", session, 1).unwrap();
+        record(&store, "audio/harbor", session, 1).unwrap();
         // Different connection at the same revision still replaces (a fresh
         // connection always wins), so this must advance the view.
         let g2 = fs
-            .getattr(Path::new("audio-moltar/inventory.json"))
+            .getattr(Path::new("audio-harbor/inventory.json"))
             .await
             .unwrap()
             .generation;
@@ -719,7 +719,7 @@ mod tests {
 
         store.reap_connection(session);
         let g3 = fs
-            .getattr(Path::new("audio-moltar/inventory.json"))
+            .getattr(Path::new("audio-harbor/inventory.json"))
             .await
             .unwrap()
             .generation;

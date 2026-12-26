@@ -350,7 +350,7 @@ mod tests {
             vec!["NAME".into(), "DESCRIPTION".into(), "OWNER".into()],
             vec![
                 OutputNode::new("a-very-long-file-name.rs")
-                    .with_cells(vec!["a fairly long description of the row".into(), "amy".into()]),
+                    .with_cells(vec!["a fairly long description of the row".into(), "ann".into()]),
                 OutputNode::new("b.rs").with_cells(vec!["short".into(), "claude".into()]),
             ],
         );

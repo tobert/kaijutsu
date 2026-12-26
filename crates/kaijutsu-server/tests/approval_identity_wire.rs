@@ -58,13 +58,13 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let auth_path = temp.path().join("auth.db");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         common::allow_in_shipped_gate(&config, &["kj context create"]); // model credentials create their own contexts in setup
-        let amy = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
+        let ann = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
             .unwrap()
-            .get_character_by_name("amy")
+            .get_character_by_name("ann")
             .unwrap()
-            .expect("amy is the kernel's root character")
+            .expect("ann is the kernel's root character")
             .principal_id;
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
@@ -75,7 +75,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let judge_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let auth = AuthDb::open(&auth_path).unwrap();
         // Amy is the person: her key is a user key, which runs `kj` in her contexts.
-        let amy_fingerprint = auth.add_key(amy, amy_key.public_key(), Some("amy")).unwrap();
+        let amy_fingerprint = auth.add_key(ann, amy_key.public_key(), Some("ann")).unwrap();
         auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
         auth.add_key(coder, coder_key.public_key(), Some("kohai")).unwrap();
         auth.add_key(lead, lead_key.public_key(), Some("lead")).unwrap();
@@ -110,8 +110,8 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         assert!(submission.refusal.is_some(), "the retained shell submission must carry the gate refusal");
         let ask = kernel.kernel_db.lock().list_pending_asks().unwrap().pop().unwrap();
         assert_eq!(ask.actor_id.as_deref(), Some(coder.as_bytes().as_slice()));
-        assert_eq!(ask.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
-        let amy_client = connect(addr, amy_key, "amy").await;
+        assert_eq!(ask.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()));
+        let amy_client = connect(addr, amy_key, "ann").await;
         let (amy_kj, _) = amy_client.bind_kernel().await.unwrap();
         let judge_client = connect(addr, judge_key, "judge").await;
         let (judge_kj, _) = judge_client.bind_kernel().await.unwrap();
@@ -136,7 +136,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let submission = coder_kj.shell_submit("true", work, true).await.unwrap();
         assert!(submission.refusal.is_some(), "the retained shell submission must carry the gate refusal");
         let escalated = kernel.kernel_db.lock().list_pending_asks().unwrap().pop().unwrap();
-        assert_eq!(escalated.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
+        assert_eq!(escalated.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()));
         kj_fails(&lead_kj, lead_context, &["ledger", "escalate", &escalated.request_id, "--to", "judge"]).await;
         kj(&amy_kj, work, &["ledger", "escalate", &escalated.request_id, "--to", "judge"]).await;
         let escalated_row = kernel.kernel_db.lock().get_approval(&escalated.request_id).unwrap().unwrap();
@@ -154,7 +154,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let submission = coder_kj.shell_submit("false", work, true).await.unwrap();
         assert!(submission.refusal.is_some(), "the retained shell submission must carry the gate refusal");
         let second = kernel.kernel_db.lock().list_pending_asks().unwrap().pop().unwrap();
-        assert_eq!(second.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()), "the next ask goes back to the senpai's holder");
+        assert_eq!(second.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()), "the next ask goes back to the senpai's holder");
         kj_fails(&coder_kj, other, &["ledger", "allow", &second.request_id]).await;
         assert_eq!(
             kernel.kernel_db.lock().get_approval(&second.request_id).unwrap().unwrap().status.as_str(),

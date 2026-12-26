@@ -1094,7 +1094,7 @@ mod tests {
             .register(
                 "client-1".to_string(),
                 PrincipalId::system(),
-                "amy-laptop".to_string(),
+                "ann-laptop".to_string(),
                 vec![
                     ShareRow { name: "downloads".to_string(), rw: false },
                     ShareRow { name: "src".to_string(), rw: true },
@@ -1113,7 +1113,7 @@ mod tests {
     #[test]
     fn index_bytes_render_the_registry_tsv() {
         let rows = vec![
-            ("c1".to_string(), "amy-laptop".to_string(), "downloads".to_string(), false),
+            ("c1".to_string(), "ann-laptop".to_string(), "downloads".to_string(), false),
         ];
         let bytes = index_bytes(&rows);
         let text = String::from_utf8(bytes).unwrap();

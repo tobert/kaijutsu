@@ -1606,12 +1606,12 @@ mod tests {
         }]);
     }
 
-    /// The house a drift into the console meets: amy (a root) plays her human root
-    /// `amy`; the console under it is played by the model
-    /// `rootbot`; `lane`, a worker under amy, is played by `coder`.
+    /// The house a drift into the console meets: ann (a root) plays her human root
+    /// `ann`; the console under it is played by the model
+    /// `rootbot`; `lane`, a worker under ann, is played by `coder`.
     struct RootHouse {
         d: std::sync::Arc<crate::kj::KjDispatcher>,
-        amy: PrincipalId,
+        ann: PrincipalId,
         rootbot: PrincipalId,
         coder: PrincipalId,
         root: kaijutsu_types::ContextId,
@@ -1622,13 +1622,13 @@ mod tests {
     async fn root_house() -> RootHouse {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
-        let [amy, rootbot, coder] = std::array::from_fn(|_| PrincipalId::new());
-        let root = register_context(&d, Some("amy"), None, amy);
-        let console = register_context(&d, Some("console"), Some(root), amy);
-        let lane = register_context(&d, Some("lane"), Some(root), amy);
+        let [ann, rootbot, coder] = std::array::from_fn(|_| PrincipalId::new());
+        let root = register_context(&d, Some("ann"), None, ann);
+        let console = register_context(&d, Some("console"), Some(root), ann);
+        let lane = register_context(&d, Some("lane"), Some(root), ann);
         {
             let db = d.kernel_db().lock();
-            for (principal_id, name, root) in [(amy, "house-amy", true), (rootbot, "house-rootbot", false), (coder, "house-coder", false)] {
+            for (principal_id, name, root) in [(ann, "house-ann", true), (rootbot, "house-rootbot", false), (coder, "house-coder", false)] {
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
                 }).unwrap();
@@ -1636,17 +1636,17 @@ mod tests {
             for model in [rootbot, coder] {
                 db.seed_test_slot_entries(model, &[("distill", "mock", "mock-model")]).unwrap();
             }
-            for (context, performer, reviewer) in [(root, amy, None), (console, rootbot, Some(amy)), (lane, coder, Some(amy))] {
+            for (context, performer, reviewer) in [(root, ann, None), (console, rootbot, Some(ann)), (lane, coder, Some(ann))] {
                 db.assign_test_review(context, Some(performer), reviewer).unwrap();
             }
-            // The console is the one amy's sheet points at.
-            db.set_character_root_ctx(amy, Some(root)).unwrap();
-            db.set_character_console_ctx(amy, Some(console)).unwrap();
+            // The console is the one ann's sheet points at.
+            db.set_character_root_ctx(ann, Some(root)).unwrap();
+            db.set_character_console_ctx(ann, Some(console)).unwrap();
         }
         for context in [root, console, lane] {
             d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
         }
-        RootHouse { d, amy, rootbot, coder, root, console, lane }
+        RootHouse { d, ann, rootbot, coder, root, console, lane }
     }
 
     fn seat(context: kaijutsu_types::ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
@@ -1703,7 +1703,7 @@ mod tests {
         assert_eq!(ask.origin, approval_ledger::types::Origin::Drift);
         assert_eq!(ask.context_id, h.console.as_bytes().to_vec());
         assert_eq!(ask.actor_id.as_deref(), Some(h.coder.as_bytes().as_slice()));
-        assert_eq!(ask.reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()));
+        assert_eq!(ask.reviewer_id.as_deref(), Some(h.ann.as_bytes().as_slice()));
         assert!(ask.description.contains("lane") && ask.description.contains("please archive lane-b"), "{}", ask.description);
         assert_eq!(h.d.kernel_db().lock().approval_drift_block(&ask.request_id).unwrap(), Some(drift.id));
     }
@@ -1742,8 +1742,8 @@ mod tests {
             let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s(verb)], &seat(h.lane, h.coder)).await;
             assert!(pushed.is_ok(), "{}", pushed.message());
             let ask = drift_ask(&h.d);
-            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
-            assert!(answered.is_ok(), "amy may {verb}: {}", answered.message());
+            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
+            assert!(answered.is_ok(), "ann may {verb}: {}", answered.message());
 
             let drift = settled(&h.d, h.console).await;
             assert_eq!(drift.status, kaijutsu_types::Status::Done);
@@ -1767,16 +1767,16 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         for verb in ["allow", "deny"] {
-            let refused = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.amy)).await;
+            let refused = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &seat(h.console, h.ann)).await;
             assert!(!refused.is_ok() && refused.message().contains("no such ask"), "{verb}: {}", refused.message());
         }
-        let shared = crate::kj::ledger::decide_ask(h.d.kernel(), h.amy, Some(h.console), &ask.request_id,
+        let shared = crate::kj::ledger::decide_ask(h.d.kernel(), h.ann, Some(h.console), &ask.request_id,
             kaijutsu_types::AskVerdict::Allow, None, false);
         assert!(matches!(&shared, Err(failure) if failure.kind == kaijutsu_types::AskAnswerFailureKind::NotFound), "{shared:?}");
         assert_eq!(drift_ask(&h.d).request_id, ask.request_id, "the ask is still open");
         assert!(drift_in(&h.d, h.console).is_held_drift());
         // The same person with the key answers it.
-        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(answered.is_ok(), "{}", answered.message());
     }
 
@@ -1796,10 +1796,10 @@ mod tests {
         assert!(spend(&seat(h.lane, h.coder)), "the performer spends its own loadout");
         assert!(!spend(&seat(h.lane, stranger)), "a stranger naming the context spends nothing");
         assert!(!spend(&seat(h.lane, h.rootbot)), "another character naming it spends nothing");
-        let mut keyless = seat(h.lane, h.amy);
-        keyless.inv.principal_id = h.amy;
+        let mut keyless = seat(h.lane, h.ann);
+        keyless.inv.principal_id = h.ann;
         assert!(!spend(&keyless), "the owner without a verified user key spends nothing");
-        assert!(spend(&human_seat(&h.d, h.lane, h.amy)), "the owner on her user key spends it");
+        assert!(spend(&human_seat(&h.d, h.lane, h.ann)), "the owner on her user key spends it");
         let mut elsewhere = human_seat(&h.d, h.lane, stranger);
         elsewhere.inv.principal_id = stranger;
         assert!(!spend(&elsewhere), "a user key of someone who does not own it spends nothing");
@@ -1834,10 +1834,10 @@ mod tests {
         // The performer still drives its own seat, and the owner on her key may too.
         let own = h.d.require_drive_scope(&seat(h.lane, h.coder), h.lane, "drive");
         assert!(own.is_ok(), "the performer drives itself");
-        let owner = h.d.require_drive_scope(&human_seat(&h.d, h.lane, h.amy), h.lane, "drive");
+        let owner = h.d.require_drive_scope(&human_seat(&h.d, h.lane, h.ann), h.lane, "drive");
         assert!(owner.is_ok(), "the owner on her user key drives it");
-        let mut keyless = seat(h.lane, h.amy);
-        keyless.inv.principal_id = h.amy;
+        let mut keyless = seat(h.lane, h.ann);
+        keyless.inv.principal_id = h.ann;
         let keyless = h.d.require_drive_scope(&keyless, h.lane, "interrupt");
         assert!(keyless.is_err(), "the owner's principal without the user key drives nothing");
     }
@@ -1851,7 +1851,7 @@ mod tests {
         let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("early")], &seat(h.lane, h.coder)).await;
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         assert!(drift_in(&h.d, h.console).is_held_drift(), "nothing settles it without the worker");
         h.d.kernel().start_approval_delivery().unwrap();
@@ -1873,12 +1873,12 @@ mod tests {
             assert!(!refused.is_ok(), "only the human answers: {}", refused.message());
         }
         let remembered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone(), s("--remember"), s("always")],
-            &human_seat(&h.d, h.console, h.amy)).await;
+            &human_seat(&h.d, h.console, h.ann)).await;
         assert!(!remembered.is_ok() && remembered.message().contains("--remember"), "{}", remembered.message());
         assert_eq!(drift_ask(&h.d).request_id, ask.request_id, "the ask is still open");
         assert!(drift_in(&h.d, h.console).is_held_drift());
 
-        let shown = h.d.dispatch(&[s("ledger"), s("show"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let shown = h.d.dispatch(&[s("ledger"), s("show"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         // kj is keyless for held bodies (ReadAs::Other), so even the owner's kj ask view withholds the body.
         assert!(shown.is_ok() && shown.message().contains("drift:      held") && !shown.message().contains("hello"),
             "{}", shown.message());
@@ -1924,8 +1924,8 @@ mod tests {
         assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 0, "its drift still has a live ask");
         assert!(!kernel.blocks().contains(h.console) || kernel.blocks().get_block_snapshot(h.console, &block).unwrap().unwrap().is_held_drift());
 
-        crate::kj::ledger::decide_ask(&kernel, h.amy, Some(h.console), &ask.request_id, kaijutsu_types::AskVerdict::Allow, None, true)
-            .expect("amy releases it after the restart");
+        crate::kj::ledger::decide_ask(&kernel, h.ann, Some(h.console), &ask.request_id, kaijutsu_types::AskVerdict::Allow, None, true)
+            .expect("ann releases it after the restart");
         // Unload the console again: the worker must load it itself.
         let fresh = restarted(&h.d, dir.path()).await;
         fresh.start_approval_delivery().unwrap();
@@ -1960,7 +1960,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         assert!(h.d.kernel_db().lock().drift_block_released(&block).unwrap(), "the ledger says released");
 
@@ -2000,7 +2000,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(answered.is_ok(), "{}", answered.message());
 
         let dir = tempfile::tempdir().unwrap();
@@ -2032,7 +2032,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let answered = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(answered.is_ok(), "{}", answered.message());
         let before = h.d.block_store().block_snapshots(h.console).unwrap().len();
 
@@ -2106,7 +2106,7 @@ mod tests {
         assert!(refused.to_string().contains("drift") && refused.to_string().contains("kj ledger"), "{refused}");
         assert!(!h.d.kernel_db().lock().get_context(h.console).unwrap().unwrap().is_archived());
 
-        let denied = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+        let denied = h.d.dispatch(&[s("ledger"), s("deny"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(denied.is_ok(), "{}", denied.message());
         assert!(h.d.kernel_db().lock().archive_context(h.console).is_err(), "an answer the worker has not settled still holds it");
         settle_drift_answer(h.d.kernel(), &ask.request_id, false).unwrap();
@@ -2122,10 +2122,10 @@ mod tests {
         let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("hold")], &seat(h.lane, h.coder)).await;
         assert!(pushed.is_ok(), "{}", pushed.message());
         let before = h.d.kernel_db().lock().list_all_contexts().unwrap().len();
-        let mut amy = seat(h.console, h.amy);
-        amy.confirmed = true;
+        let mut ann = seat(h.console, h.ann);
+        ann.confirmed = true;
         for argv in [vec![s("context"), s("rotate"), s("console")], vec![s("context"), s("archive"), s("console")]] {
-            let refused = h.d.dispatch(&argv, &amy).await;
+            let refused = h.d.dispatch(&argv, &ann).await;
             assert!(!refused.is_ok(), "{argv:?} ran: {}", refused.message());
             assert!(refused.message().contains("kj ledger"), "{argv:?}: {}", refused.message());
         }
@@ -2164,7 +2164,7 @@ mod tests {
         assert!(pushed.is_ok(), "{}", pushed.message());
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
-        let included = h.d.dispatch(&[s("stage"), s("include"), block.to_key()], &human_seat(&h.d, h.console, h.amy)).await;
+        let included = h.d.dispatch(&[s("stage"), s("include"), block.to_key()], &human_seat(&h.d, h.console, h.ann)).await;
         assert!(!included.is_ok() && included.message().contains(&format!("kj ledger allow '{}'", ask.request_id)),
             "{}", included.message());
         assert!(h.d.block_store().set_excluded(h.console, &block, false).is_err());
@@ -2191,7 +2191,7 @@ mod tests {
     #[tokio::test]
     async fn a_drift_into_a_root_console_with_no_character_is_refused() {
         let h = root_house().await;
-        let bare = register_context(&h.d, Some("console-bare"), Some(h.console), h.amy);
+        let bare = register_context(&h.d, Some("console-bare"), Some(h.console), h.ann);
         let outcome = h.d.drift_reviewer(bare);
         let error = outcome.expect_err("a console with no character has no reviewer");
         assert!(error.contains("no performer") && error.contains("kj context create"), "names the repair: {error}");
@@ -2208,13 +2208,13 @@ mod tests {
         let h = root_house().await;
         {
             let db = h.d.kernel_db().lock();
-            db.retire_character(h.amy, 2).unwrap();
-            db.set_character_console_ctx(h.amy, Some(h.console)).unwrap();
+            db.retire_character(h.ann, 2).unwrap();
+            db.set_character_console_ctx(h.ann, Some(h.console)).unwrap();
         }
         let result = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("anyone there?")], &seat(h.lane, h.coder)).await;
         assert!(!result.is_ok(), "the drift is refused: {}", result.message());
         let message = result.message();
-        assert!(message.contains("house-amy") && message.contains("retired"), "{message}");
+        assert!(message.contains("house-ann") && message.contains("retired"), "{message}");
         assert!(message.contains("kj character set '<person>' --console 'console'"), "names the re-own: {message}");
         assert!(message.contains("kj context archive 'console'"), "names the archive: {message}");
         assert!(
@@ -4361,7 +4361,7 @@ mod tests {
         let lease = turns.begin(h.root);
         turns.open_ingress(h.root, lease.id(), lease.interrupt());
         let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
-        let result = h.d.dispatch(&[s("drift"), s("push"), s("amy"), s("for the human console")], &seat(h.lane, h.coder)).await;
+        let result = h.d.dispatch(&[s("drift"), s("push"), s("ann"), s("for the human console")], &seat(h.lane, h.coder)).await;
         assert!(result.is_ok(), "push failed: {}", result.message());
         assert!(result.message().contains("held"), "the sender learns it is held: {}", result.message());
         let drift = drift_in(&h.d, h.root);
@@ -4371,7 +4371,7 @@ mod tests {
         let ask = drift_ask(&h.d);
         assert_eq!(ask.origin, approval_ledger::types::Origin::Drift);
         assert_eq!(ask.context_id, h.root.as_bytes().to_vec());
-        assert_eq!(ask.reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()));
+        assert_eq!(ask.reviewer_id.as_deref(), Some(h.ann.as_bytes().as_slice()));
         drop(lease);
     }
 
@@ -4383,7 +4383,7 @@ mod tests {
     async fn notification_drift_into_both_consoles_holds_without_offer_or_drift_rc() {
         for (label, target_is_root, privileged, user_sender) in [
             ("console", false, false, false),
-            ("amy", true, true, false),
+            ("ann", true, true, false),
             ("console", false, false, true),
         ] {
             let h = root_house().await;
@@ -4398,7 +4398,7 @@ mod tests {
             let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
             let mut caller = if user_sender {
                 // A person in their own root console sends the notification.
-                seat(h.root, h.amy)
+                seat(h.root, h.ann)
             } else {
                 seat(h.lane, h.coder)
             };
@@ -4425,7 +4425,7 @@ mod tests {
             let ask = drift_ask(&h.d);
             assert_eq!(ask.origin, approval_ledger::types::Origin::Drift);
             assert_eq!(ask.context_id, target.as_bytes().to_vec());
-            assert_eq!(ask.reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()));
+            assert_eq!(ask.reviewer_id.as_deref(), Some(h.ann.as_bytes().as_slice()));
             assert_eq!(h.d.kernel_db().lock().approval_drift_block(&ask.request_id).unwrap(), Some(drift.id));
             drop(lease);
         }
@@ -4474,7 +4474,7 @@ mod tests {
             assert!(notified.is_ok(), "{verb}: {}", notified.message());
             assert!(notified.message().contains("held"), "{verb}: {}", notified.message());
             let ask = drift_ask(&h.d);
-            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.amy)).await;
+            let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
             assert!(answered.is_ok(), "{verb}: {}", answered.message());
             let drift = settled(&h.d, h.console).await;
             assert_eq!(drift.status, kaijutsu_types::Status::Done);
@@ -4497,7 +4497,7 @@ mod tests {
         let h = root_house().await;
         let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
         let result = h.d.dispatch(
-            &[s("drift"), s("notify"), s("amy"), s("--priority"), s("high"), s("--title"), s("Astra"), s("PR is green")],
+            &[s("drift"), s("notify"), s("ann"), s("--priority"), s("high"), s("--title"), s("Astra"), s("PR is green")],
             &seat(h.lane, h.coder),
         ).await;
         assert!(result.is_ok(), "notify failed: {}", result.message());

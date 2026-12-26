@@ -40,19 +40,19 @@ async fn a_kernel_without_a_root_character_refuses_to_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_creates_the_root_context_once() {
     let tmp = tempfile::tempdir().unwrap();
-    let amy = support::init_root(tmp.path(), "amy");
+    let ann = support::init_root(tmp.path(), "ann");
 
     let shared = start(tmp.path()).await.expect("a kernel with a root character starts");
     let contexts = shared.kernel_db.lock().list_active_contexts().unwrap();
     assert_eq!(contexts.len(), 2, "start creates the root context and its MCP hub");
-    let root = contexts.iter().find(|c| c.performer == Some(amy)).expect("the root context");
-    let hub = contexts.iter().find(|c| c.label.as_deref() == Some("mcp/amy")).expect("the root's MCP hub");
-    assert_eq!(hub.label.as_deref(), Some("mcp/amy"));
-    assert_eq!(hub.created_by, amy, "the root creates its own hub");
+    let root = contexts.iter().find(|c| c.performer == Some(ann)).expect("the root context");
+    let hub = contexts.iter().find(|c| c.label.as_deref() == Some("mcp/ann")).expect("the root's MCP hub");
+    assert_eq!(hub.label.as_deref(), Some("mcp/ann"));
+    assert_eq!(hub.created_by, ann, "the root creates its own hub");
     assert_eq!(hub.forked_from, None);
     assert!(shared.documents.contains(hub.context_id), "the hub must have its conversation document");
-    assert_eq!(root.label.as_deref(), Some("amy"));
-    assert_eq!(root.performer, Some(amy));
+    assert_eq!(root.label.as_deref(), Some("ann"));
+    assert_eq!(root.performer, Some(ann));
     assert_eq!(root.forked_from, None);
     assert_eq!(root.created_by, PrincipalId::system(), "the kernel creates it at start");
     assert!(
@@ -60,7 +60,7 @@ async fn start_creates_the_root_context_once() {
         "the root context must have its conversation document"
     );
     assert_eq!(
-        shared.kernel_db.lock().get_character(amy).unwrap().unwrap().root_ctx,
+        shared.kernel_db.lock().get_character(ann).unwrap().unwrap().root_ctx,
         Some(root.context_id)
     );
     let binding = shared.kernel.broker().binding(&root.context_id).await.expect("the root rc bundle binds it");
@@ -78,7 +78,7 @@ async fn start_creates_the_root_context_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_kernel_starts_with_no_llm_backend() {
     let tmp = tempfile::tempdir().unwrap();
-    support::init_root(tmp.path(), "amy");
+    support::init_root(tmp.path(), "ann");
 
     let shared = start(tmp.path()).await.expect("a kernel with no backend starts");
     {
@@ -90,9 +90,9 @@ async fn a_new_kernel_starts_with_no_llm_backend() {
         let db = shared.kernel_db.lock();
         db.upsert_backend(&kaijutsu_kernel::kernel_db::BackendRow {
             backend_id: kaijutsu_types::BackendId::new(),
-            name: "zorak".into(),
+            name: "ember".into(),
             kind: "openai".into(),
-            base_url: Some("http://zorak:8080/v1".into()),
+            base_url: Some("http://ember:8080/v1".into()),
             api_key_env: None,
             api_key_file: None,
             key_optional: true,
@@ -110,7 +110,7 @@ async fn a_new_kernel_starts_with_no_llm_backend() {
     let restarted = start(tmp.path()).await.expect("restart");
     let db = restarted.kernel_db.lock();
     let names: Vec<String> = db.list_backends().unwrap().into_iter().map(|b| b.name).collect();
-    assert_eq!(names, vec!["zorak"], "a restart adds no backend and keeps the operator's");
+    assert_eq!(names, vec!["ember"], "a restart adds no backend and keeps the operator's");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -120,9 +120,9 @@ async fn startup_refuses_incomplete_orphan_recovery_and_retries_without_partial_
 
 async fn failed_orphan_boot(fault: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let amy = support::init_root(tmp.path(), "amy");
+    let ann = support::init_root(tmp.path(), "ann");
     let shared = start(tmp.path()).await.unwrap();
-    let context = shared.kernel_db.lock().get_character(amy).unwrap().unwrap().root_ctx.unwrap();
+    let context = shared.kernel_db.lock().get_character(ann).unwrap().unwrap().root_ctx.unwrap();
     let call = shared.documents.insert_tool_call(context, None, None, "model_tool", serde_json::json!({}), None).unwrap();
     let result = shared.documents.insert_tool_result(context, &call, Some(&call), "partial output", false, None, None).unwrap();
     shared.documents.set_status(context, &result, kaijutsu_types::Status::Waiting).unwrap();
@@ -131,8 +131,8 @@ async fn failed_orphan_boot(fault: &str) {
     drop(shared);
     let conn = rusqlite::Connection::open(tmp.path().join("kernel.db")).unwrap();
     let ask = approval_ledger::ask::create_ask(&conn, &approval_ledger::types::NewAsk {
-        context_id: context.as_bytes().to_vec(), principal_id: amy.as_bytes().to_vec(),
-        actor_id: amy.as_bytes().to_vec(), reviewer_id: PrincipalId::new().as_bytes().to_vec(),
+        context_id: context.as_bytes().to_vec(), principal_id: ann.as_bytes().to_vec(),
+        actor_id: ann.as_bytes().to_vec(), reviewer_id: PrincipalId::new().as_bytes().to_vec(),
         origin: approval_ledger::types::Origin::ShellGate, instance: None, tool: None, hook_id: None,
         description: "interrupted caller".into(), statements: vec![], authorized_label: None,
         rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,

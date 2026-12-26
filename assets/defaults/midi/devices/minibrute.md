@@ -40,7 +40,7 @@ help, if the panel's mod routing is set up for it).
   },
   "observed": {
     "at": "2026-08-02",
-    "host": "moltar",
+    "host": "harbor",
     "backend": "alsa",
     "client_name": "MiniBrute",
     "port_count": 2,
@@ -63,7 +63,7 @@ the Brute Connection globals (SysEx-settable, sparsely documented — see
   "source": "authored-draft (receive_channel: bench-observed 2026-08-02)",
   "pulled_at": null,
   "receive_channel": 8,
-  "_note_receive_channel": "verified by ear: `kj midi send minibrute note 8 …` sounded on the bench (Amy's rig assignment, not a factory default)",
+  "_note_receive_channel": "verified by ear: `kj midi send minibrute note 8 …` sounded on the bench (this rig's assignment, not a factory default)",
   "note_priority": "last",
   "velocity_curve": "default",
   "aftertouch_curve": "default",

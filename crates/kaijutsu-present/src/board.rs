@@ -296,7 +296,7 @@ mod tests {
             "document_id": "d", "short_id": "s", "board_id": "b", "slug": "x", "title": "T",
             "status": "open", "locked": true, "tags": [], "post_count": 2,
             "posts": [
-                {"number": 1, "block_id": "k1", "author": "amy", "author_id": "a1",
+                {"number": 1, "block_id": "k1", "author": "ann", "author_id": "a1",
                  "created_at": 10, "status": "done", "excluded": false,
                  "parent_number": null, "text": "line\n#2 @bob (1m)\nmore"},
                 {"number": 2, "block_id": "k2", "author": "bob", "author_id": "a2",

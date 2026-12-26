@@ -308,12 +308,12 @@ mod tests {
         assert!(unlabeled.contains("<supervisor id=\"cd34\" character=\"lead\"/>"), "{unlabeled}");
         let top = build_system_prompt(
             &SituationalContext {
-                performer: Some(CharacterIdentity { principal_id: PrincipalId::new(), name: "amy".into() }),
+                performer: Some(CharacterIdentity { principal_id: PrincipalId::new(), name: "ann".into() }),
                 ..Default::default()
             },
             &[],
         );
-        assert!(top.contains("name=\"amy\"/>") && !top.contains("<supervisor"), "{top}");
+        assert!(top.contains("name=\"ann\"/>") && !top.contains("<supervisor"), "{top}");
     }
 
     #[test]

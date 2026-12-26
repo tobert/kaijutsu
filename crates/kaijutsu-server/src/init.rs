@@ -144,15 +144,15 @@ mod tests {
         kernel_db
             .insert_character(&CharacterRow {
                 rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: "amy".into(), created_at: 1, retired_at: None,
+                principal_id: PrincipalId::new(), name: "ann".into(), created_at: 1, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             })
             .unwrap();
         let key = PublicKey::from_openssh(KEY).unwrap();
-        let report = init_root(&kernel_db, &auth_db, "amy", &key, None).unwrap();
+        let report = init_root(&kernel_db, &auth_db, "ann", &key, None).unwrap();
         assert!(report.character.root);
         assert_eq!(report.character.rc_dir.as_deref(), Some("person"));
-        let stored = kernel_db.get_character_by_name("amy").unwrap().unwrap();
+        let stored = kernel_db.get_character_by_name("ann").unwrap().unwrap();
         assert!(stored.root);
         assert_eq!(stored.rc_dir.as_deref(), Some("person"));
         // Initialising the root never classifies its key: `user` is an explicit

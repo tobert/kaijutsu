@@ -12,7 +12,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
     common::run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         let key = config.root_key();
         let path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let marker = config.data_dir.as_ref().unwrap().join("must-not-run");
@@ -21,8 +21,8 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
                 config.config_dir.as_deref(), &config.config_mounts, config.data_dir.as_deref(), &[],
                 &[],
             ).await.unwrap();
-            let amy = shared.kernel_db.lock().get_character_by_name("amy").unwrap().unwrap().principal_id;
-            let context = shared.kernel_db.lock().get_character(amy).unwrap().unwrap().root_ctx.unwrap();
+            let ann = shared.kernel_db.lock().get_character_by_name("ann").unwrap().unwrap().principal_id;
+            let context = shared.kernel_db.lock().get_character(ann).unwrap().unwrap().root_ctx.unwrap();
             let blocks = &shared.documents;
             let source = format!("echo unexpected > '{}'", marker.display());
             // The notice copies output only for an intact call, one whose
@@ -40,7 +40,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute("INSERT INTO shell_operations(operation_id,context_id,principal_id,actor_id,command_block_id,output_block_id,source,created_at)
                 VALUES('interrupted',?1,?2,?2,?3,?4,?5,1)", rusqlite::params![
-                context.as_bytes().to_vec(), amy.as_bytes().to_vec(), command.to_key(), output.to_key(),
+                context.as_bytes().to_vec(), ann.as_bytes().to_vec(), command.to_key(), output.to_key(),
                 source,
             ]).unwrap();
             conn.execute("INSERT INTO execution_notifications(kind,source_id) VALUES('shell','interrupted')", []).unwrap();
@@ -53,7 +53,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
         });
         let kernel = rx.await.unwrap();
         let actor = spawn_actor(SshConfig {
-            host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
+            host: addr.ip().to_string(), port: addr.port(), username: "ann".into(),
             key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         }, None, "interruption-wire".into(), false);
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -128,7 +128,7 @@ fn job_completion_reports_execution_while_operation_publication_is_pending() {
         for retention_fault in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         let key = config.root_key();
         let path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -137,7 +137,7 @@ fn job_completion_reports_execution_while_operation_publication_is_pending() {
         });
         let shared = rx.await.unwrap();
         let client = kaijutsu_client::connect_ssh(SshConfig {
-            host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
+            host: addr.ip().to_string(), port: addr.port(), username: "ann".into(),
             key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         }).await.unwrap();
         let (kj, _) = client.bind_kernel().await.unwrap();

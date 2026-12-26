@@ -629,7 +629,7 @@ mod tests {
     }
 
     fn live(device: &str, at_ns: u64) -> MidiPresenceRecord {
-        live_from(device, at_ns, sink("moltar"))
+        live_from(device, at_ns, sink("harbor"))
     }
 
     fn live_from(device: &str, at_ns: u64, sink: SinkAttribution) -> MidiPresenceRecord {
@@ -644,7 +644,7 @@ mod tests {
     }
 
     fn absent(device: &str, at_ns: u64) -> MidiPresenceRecord {
-        MidiPresenceRecord::from_sink(device, false, "alsa", vec![], at_ns, sink("moltar"))
+        MidiPresenceRecord::from_sink(device, false, "alsa", vec![], at_ns, sink("harbor"))
     }
 
     #[test]
@@ -727,13 +727,13 @@ mod tests {
     #[test]
     fn reaping_a_connection_drops_only_its_own_records() {
         let store = MidiPresenceStore::new();
-        let moltar = sink("moltar");
+        let harbor = sink("harbor");
         let laptop = sink("laptop");
-        store.record(live_from("keystep-pro", 100, moltar.clone())).unwrap();
-        store.record(live_from("minibrute", 100, moltar.clone())).unwrap();
+        store.record(live_from("keystep-pro", 100, harbor.clone())).unwrap();
+        store.record(live_from("minibrute", 100, harbor.clone())).unwrap();
         store.record(live_from("keylab", 100, laptop.clone())).unwrap();
 
-        let reaped = store.reap_connection(moltar.connection);
+        let reaped = store.reap_connection(harbor.connection);
         assert_eq!(reaped, vec!["keystep-pro".to_string(), "minibrute".into()]);
         assert!(store.get("keystep-pro").is_none(), "reaped → unknown");
         assert!(store.get("minibrute").is_none(), "reaped → unknown");
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn a_reaped_device_is_unknown_not_absent() {
         let store = MidiPresenceStore::new();
-        let s = sink("moltar");
+        let s = sink("harbor");
         store.record(live_from("keystep-pro", 100, s.clone())).unwrap();
         store.reap_connection(s.connection);
         assert_eq!(
@@ -766,7 +766,7 @@ mod tests {
     fn reaping_a_connection_that_lost_the_timestamp_race_changes_nothing() {
         let store = MidiPresenceStore::new();
         let old = sink("laptop");
-        let new = sink("moltar");
+        let new = sink("harbor");
         store.record(live_from("keystep-pro", 100, old.clone())).unwrap();
         store.record(live_from("keystep-pro", 200, new.clone())).unwrap();
         assert!(store.reap_connection(old.connection).is_empty());
@@ -785,13 +785,13 @@ mod tests {
     #[test]
     fn a_stale_report_can_land_after_a_reap_and_is_corrected_by_the_next_one() {
         let store = MidiPresenceStore::new();
-        let old = sink("moltar");
+        let old = sink("harbor");
         store.record(live_from("keystep-pro", 500, old.clone())).unwrap();
         store.reap_connection(old.connection);
 
         // A report older than the reaped one, arriving late on a new
         // connection: accepted, because there is nothing left to compare to.
-        let reconnected = sink("moltar");
+        let reconnected = sink("harbor");
         assert_eq!(
             store.record(live_from("keystep-pro", 100, reconnected.clone())),
             Ok(Recorded::Stored)
@@ -807,8 +807,8 @@ mod tests {
     #[test]
     fn an_equal_timestamp_report_from_a_new_connection_takes_ownership() {
         let store = MidiPresenceStore::new();
-        let first = sink("moltar");
-        let second = sink("moltar");
+        let first = sink("harbor");
+        let second = sink("harbor");
         store.record(live_from("keystep-pro", 100, first.clone())).unwrap();
         assert_eq!(
             store.record(live_from("keystep-pro", 100, second.clone())),
@@ -838,7 +838,7 @@ mod tests {
     #[test]
     fn a_reap_advances_the_view_generation() {
         let store = MidiPresenceStore::new();
-        let s = sink("moltar");
+        let s = sink("harbor");
         store.record(live_from("keystep-pro", 1, s.clone())).unwrap();
         let g = store.generation();
         store.reap_connection(s.connection);
@@ -847,8 +847,8 @@ mod tests {
 
     #[test]
     fn json_carries_the_sinks_host_as_a_tagged_fact() {
-        let json = live_from("keystep-pro", 42, sink("moltar")).to_json();
-        assert_eq!(json["host"]["value"], "moltar");
+        let json = live_from("keystep-pro", 42, sink("harbor")).to_json();
+        assert_eq!(json["host"]["value"], "harbor");
         assert_eq!(json["host"]["source"], "sink");
         assert_eq!(json["host"]["at"], 42);
         assert!(
@@ -945,7 +945,7 @@ mod tests {
     #[test]
     fn reaping_takes_the_identity_with_the_record() {
         let store = MidiPresenceStore::new();
-        let s = sink("moltar");
+        let s = sink("harbor");
         store.record(live_from("keystep-pro", 100, s.clone())).unwrap();
         store.record_identity("keystep-pro", identity(), 500).unwrap();
         store.reap_connection(s.connection);

@@ -10,7 +10,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kaijutsu-server"))
         .args(args)
         .env("HOME", home)
-        .env("USER", "amy")
+        .env("USER", "ann")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("ANTHROPIC_API_KEY")

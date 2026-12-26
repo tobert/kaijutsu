@@ -1912,12 +1912,12 @@ mod tests {
         let c = test_caller();
         let r = d
             .dispatch(
-                &argv(&["backend", "set", "tenchi", "--kind", "openai", "--base-url", "http://tenchi:8000/v1", "--key-optional", "--idle-timeout", "600"]),
+                &argv(&["backend", "set", "summit", "--kind", "openai", "--base-url", "http://summit:8000/v1", "--key-optional", "--idle-timeout", "600"]),
                 &c,
             )
             .await;
         assert!(r.is_ok(), "{r:?}");
-        let shown = d.dispatch(&argv(&["backend", "show", "tenchi"]), &c).await;
+        let shown = d.dispatch(&argv(&["backend", "show", "summit"]), &c).await;
         let (text, data) = match &shown {
             KjResult::Ok { message, data: Some(data), .. } => (message.clone(), data.clone()),
             other => panic!("{other:?}"),
@@ -1926,7 +1926,7 @@ mod tests {
         assert_eq!(data["idle_timeout_secs"].as_u64(), Some(600), "{data}");
         let zero = d
             .dispatch(
-                &argv(&["backend", "set", "tenchi", "--kind", "openai", "--base-url", "http://tenchi:8000/v1", "--key-optional", "--idle-timeout", "0"]),
+                &argv(&["backend", "set", "summit", "--kind", "openai", "--base-url", "http://summit:8000/v1", "--key-optional", "--idle-timeout", "0"]),
                 &c,
             )
             .await;
@@ -1964,7 +1964,7 @@ mod tests {
         let c = test_caller();
         for args in [
             &["backend", "set", "nagaya", "--kind", "council", "--base-url", "http://nagaya:8091", "--max-concurrent", "4"][..],
-            &["backend", "set", "tenchi", "--kind", "openai", "--base-url", "http://nagaya:8091/v1", "--key-optional",
+            &["backend", "set", "summit", "--kind", "openai", "--base-url", "http://nagaya:8091/v1", "--key-optional",
               "--max-concurrent", "2"][..],
         ] {
             let r = d.dispatch(&argv(args), &c).await;
@@ -1972,14 +1972,14 @@ mod tests {
         }
         {
             let llm = d.kernel().llm().read().await;
-            let (a, b) = (llm.get("nagaya").unwrap(), llm.get("tenchi").unwrap());
+            let (a, b) = (llm.get("nagaya").unwrap(), llm.get("summit").unwrap());
             assert!(std::sync::Arc::ptr_eq(a.endpoint().unwrap(), b.endpoint().unwrap()), "one limiter per origin");
         }
         match d.dispatch(&argv(&["backend", "show", "nagaya"]), &c).await {
             KjResult::Ok { message: text, data: Some(data), .. } => {
                 assert!(text.contains("Max concurrent: 4\n"), "{text}");
                 assert!(text.contains("Endpoint: http://nagaya:8091\n"), "{text}");
-                assert!(text.contains("  Limit: 2, the smallest of the backends here (nagaya 4, tenchi 2)\n"), "{text}");
+                assert!(text.contains("  Limit: 2, the smallest of the backends here (nagaya 4, summit 2)\n"), "{text}");
                 assert!(text.contains("  In flight: 0\n"), "{text}");
                 assert!(text.contains("  Cooldown: none"), "{text}");
                 assert_eq!(data["max_concurrent"], 4);

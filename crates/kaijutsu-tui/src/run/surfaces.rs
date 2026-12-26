@@ -216,7 +216,7 @@ mod tests {
     /// shows on the status row, since the alternate screen hides the log.
     #[test]
     fn an_editor_call_lost_with_the_writer_is_noted_on_the_status_row() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let landed = editor_outbox::Landed {
             session: 4,
             sent: "ab".into(),
@@ -242,7 +242,7 @@ mod tests {
     /// write says so on the status row and asks for a redraw.
     #[test]
     fn a_yank_in_the_keys_reply_is_written_to_the_clipboard() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let mut written = Vec::new();
         let yank = kaijutsu_client::EditorYank { text: "one\n".into(), linewise: true };
         land_editor_answer_with(&mut app, landed_with(Some(yank)), |text| {
@@ -286,7 +286,7 @@ mod tests {
             diff(4, "two.rs"),
             mk(5, BlockKind::Text, &long),
         ];
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.screen_rows = 12;
         let mut mirror = ContextMirror::new(id);
         mirror.apply_snapshot(blocks.clone(), 1).expect("snapshot applies");
@@ -354,7 +354,7 @@ mod tests {
                 .content(text.as_str())
                 .build();
             block.content_type = content_type;
-            let mut app = App::new("amy");
+            let mut app = App::new("ann");
             app.screen_rows = 12;
             let mut mirror = ContextMirror::new(id);
             mirror.apply_snapshot(vec![block], 1).expect("snapshot applies");
@@ -376,7 +376,7 @@ mod tests {
     /// A context with no diff block says so on the tail.
     #[test]
     fn the_diff_viewer_on_a_tail_with_no_diff_says_so() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let id = ContextId::new();
         watched(&mut app, id);
         app.switch_to(id);

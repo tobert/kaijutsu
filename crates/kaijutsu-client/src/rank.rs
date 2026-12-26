@@ -284,7 +284,7 @@ mod start_tests {
 
     #[test]
     fn a_live_saved_context_wins_over_the_root() {
-        let root = root("amy");
+        let root = root("ann");
         let kaijutsu = ctx("kaijutsu");
         let saved = kaijutsu.id;
         let contexts = vec![root, kaijutsu];
@@ -293,7 +293,7 @@ mod start_tests {
 
     #[test]
     fn a_saved_context_that_is_archived_or_gone_falls_back_to_the_root() {
-        let root = root("amy");
+        let root = root("ann");
         let root_id = root.id;
         let mut archived = ctx("old");
         archived.archived = true;
@@ -310,14 +310,14 @@ mod start_tests {
     fn a_context_labeled_console_does_not_win_by_its_label() {
         let contexts = vec![root("banto"), root("console")];
         assert_eq!(start_candidate(None, &contexts), None);
-        let human = root("amy");
+        let human = root("ann");
         let human_id = human.id;
         assert_eq!(start_candidate(None, &[human, ctx("console")]), Some(human_id));
     }
 
     #[test]
     fn the_console_is_the_start_candidate_over_the_human_root() {
-        let human = root("amy");
+        let human = root("ann");
         let console = console("banto");
         let console_id = console.id;
         assert_eq!(start_candidate(None, &[human, console]), Some(console_id));
@@ -325,16 +325,16 @@ mod start_tests {
 
     #[test]
     fn with_several_roots_and_no_console_there_is_no_candidate() {
-        let contexts = vec![root("amy"), root("bob")];
+        let contexts = vec![root("ann"), root("bob")];
         assert_eq!(start_candidate(None, &contexts), None);
     }
 
     /// A person's other context (a `Ctrl+Z` child) is not a root console.
     #[test]
     fn a_single_root_is_the_candidate_when_there_is_nothing_saved() {
-        let root = root("amy");
+        let root = root("ann");
         let root_id = root.id;
-        let mut person_child = ctx("amy-shell");
+        let mut person_child = ctx("ann-shell");
         person_child.performed_by_person = true;
         let contexts = vec![ctx("kaijutsu"), person_child, root];
         assert_eq!(start_candidate(None, &contexts), Some(root_id));

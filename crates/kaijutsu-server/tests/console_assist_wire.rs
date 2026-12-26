@@ -56,7 +56,7 @@ struct Rig {
     addr: SocketAddr,
     kernel: SharedKernel,
     auth_path: PathBuf,
-    amy: PrincipalId,
+    ann: PrincipalId,
     console: ContextId,
     keys: HashMap<&'static str, Arc<PrivateKey>>,
     fingerprints: HashMap<&'static str, String>,
@@ -68,7 +68,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// A server whose root character `amy` owns a console and holds three
+    /// A server whose root character `ann` owns a console and holds three
     /// keys (`user`, `unknown`, `mcp`), plus `bob`, a character with a
     /// `user` key and no console. `script` is what the assist model says.
     async fn new(script: Vec<Vec<StreamEvent>>) -> Rig {
@@ -77,13 +77,13 @@ impl Rig {
         // A collaborator is made only from the shipped, reviewed create scripts. The
         // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
         // so without this the pin check refuses it. Nothing here runs a subprocess.
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy").with_host_exec();
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann").with_host_exec();
         // An agent's own shell asks at PreCall for a command the shipped gate does not cover.
         common::allow_in_shipped_gate(&config, &["echo", "kj context archive"]);
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
-        let amy = kaijutsu_kernel::KernelDb::open(&db_path)
-            .unwrap().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let ann = kaijutsu_kernel::KernelDb::open(&db_path)
+            .unwrap().get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
         let bob = PrincipalId::new();
         let scout = PrincipalId::new();
         // The ephemeral performer plays every ordinary context a test makes, so
@@ -95,9 +95,9 @@ impl Rig {
         let mut fingerprints = HashMap::new();
         let auth = AuthDb::open(&auth_path).unwrap();
         for (name, principal, role) in [
-            ("user", amy, KeyRole::User),
-            ("unknown", amy, KeyRole::Unknown),
-            ("mcp", amy, KeyRole::SpecializedMcp),
+            ("user", ann, KeyRole::User),
+            ("unknown", ann, KeyRole::Unknown),
+            ("mcp", ann, KeyRole::SpecializedMcp),
             ("bob", bob, KeyRole::User),
             ("agent", performer, KeyRole::Unknown),
             // A second key on the agent's character, for rotation.
@@ -137,32 +137,32 @@ impl Rig {
                 principal_id: PrincipalId::new(), name: TEMPLATE.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
-            match db.root_console(amy).unwrap() {
+            match db.root_console(ann).unwrap() {
                 Some(console) => console,
                 None => {
                     // The same shape `seed_test_root_console` gives its fixture person.
-                    let workspace = db.get_or_create_default_workspace(amy).unwrap();
+                    let workspace = db.get_or_create_default_workspace(ann).unwrap();
                     let console = ContextId::new();
                     db.insert_context_with_document(
                         &ContextRow {
-                            context_id: console, label: Some("amy-console".into()), system_prompt: None,
+                            context_id: console, label: Some("ann-console".into()), system_prompt: None,
                             context_state: ContextState::Live, created_at: now_millis() as i64,
-                            created_by: amy, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
+                            created_by: ann, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
                             preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
                             demoted_at: None, paused_at: None, origin_host: None, performer: None,
                             supervisor_ctx: None, persona: None, board_id: None,
                         },
                         workspace,
                     ).unwrap();
-                    db.write_context_character(console, amy, None, None).unwrap();
-                    db.set_character_root_ctx(amy, Some(console)).unwrap();
+                    db.write_context_character(console, ann, None, None).unwrap();
+                    db.set_character_root_ctx(ann, Some(console)).unwrap();
                     console
                 }
             }
         };
         let mock = MockClient::new("").with_scripted_stream(script);
         kernel.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
-        Rig { addr, kernel, auth_path, amy, console, keys, fingerprints, _clients: Default::default(), server: Some(server), config: booted }
+        Rig { addr, kernel, auth_path, ann, console, keys, fingerprints, _clients: Default::default(), server: Some(server), config: booted }
     }
 
     /// Stop this server and boot another over the same state directory, as a
@@ -185,7 +185,7 @@ impl Rig {
         self.kernel = rx.await.expect("the reopened server boots");
     }
 
-    /// Make amy's assist child with the scripted model, as the bootstrap
+    /// Make ann's assist child with the scripted model, as the bootstrap
     /// that configures the assist will.
     fn configure_assist(&self) -> ContextId {
         let db = self.kernel.kernel_db.lock();
@@ -202,7 +202,7 @@ impl Rig {
             context_cap: None, replay_phase: None,
         };
         // Test setup stands in for the RPC layer's role check.
-        let origin = HumanOrigin::from_verified_user_key(self.amy);
+        let origin = HumanOrigin::from_verified_user_key(self.ann);
         ensure_child(&self.kernel.kernel, &origin, self.console, model).expect("make the assist child")
     }
 
@@ -308,7 +308,7 @@ fn done_of<T: std::fmt::Debug>(answer: Result<Answer<T>, AssistCallError>) -> T 
     }
 }
 
-/// An Unknown key and a SpecializedMcp key on amy's own principal reach
+/// An Unknown key and a SpecializedMcp key on ann's own principal reach
 /// nothing: not the state, not a submit, a decide or a stop, and the
 /// assist's turns, blocks and proposals do not move.
 #[test]
@@ -447,7 +447,7 @@ fn a_demoted_key_loses_authority_on_its_open_session() {
 }
 
 /// A rebind is a new trust decision: the role resets to unknown, and the
-/// open session is refused, whether the key stays on amy or moves.
+/// open session is refused, whether the key stays on ann or moves.
 #[test]
 fn a_rebound_key_is_refused_on_its_open_session() {
     run_local(|| async {
@@ -459,7 +459,7 @@ fn a_rebound_key_is_refused_on_its_open_session() {
             assert!(matches!(owner.console_assist_status(rig.console).await.unwrap(), AssistState::AwaitingDecision(_)));
             let before = rig.footprint(assist, &[&ask]);
 
-            let target = if to_other_principal { PrincipalId::new() } else { rig.amy };
+            let target = if to_other_principal { PrincipalId::new() } else { rig.ann };
             rig.auth().rebind_key(target, rig.keys["user"].public_key(), Some("rebound")).unwrap();
             assert_eq!(rig.auth().role_for(&rig.fingerprints["user"]).unwrap(), Some((target, KeyRole::Unknown)));
             assert_eq!(refused(owner.console_assist_decide(&ask, true).await), Refusal::NotUserKey, "to other: {to_other_principal}");
@@ -548,26 +548,26 @@ mod read_gate {
             }
         }
 
-        /// A block of `text` at the tail of `ctx`, authored by amy.
+        /// A block of `text` at the tail of `ctx`, authored by ann.
         fn plant(&self, ctx: ContextId, text: &str) -> BlockId {
             self.ensure_doc(ctx);
             let blocks = self.kernel.kernel.blocks();
             blocks.insert_block_as(
                 ctx, None, blocks.last_block_id(ctx).as_ref(), Role::User, BlockKind::Text,
-                text, Status::Done, ContentType::Plain, Some(self.amy),
+                text, Status::Done, ContentType::Plain, Some(self.ann),
             ).expect("plant a block")
         }
 
-        /// An ordinary context under amy's console, performed by a stranger.
+        /// An ordinary context under ann's console, performed by a stranger.
         fn plain_ctx(&self, label: &str) -> ContextId {
             let ctx = ContextId::new();
             let db = self.kernel.kernel_db.lock();
-            let workspace = db.get_or_create_default_workspace(self.amy).unwrap();
+            let workspace = db.get_or_create_default_workspace(self.ann).unwrap();
             db.insert_context_with_document(
                 &ContextRow {
                     context_id: ctx, label: Some(label.into()), system_prompt: None,
                     context_state: ContextState::Live, created_at: now_millis() as i64,
-                    created_by: self.amy, forked_from: Some(self.console), fork_kind: None, archived_at: None,
+                    created_by: self.ann, forked_from: Some(self.console), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
                     promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: None,
                     supervisor_ctx: None, persona: None, board_id: None,
@@ -576,7 +576,7 @@ mod read_gate {
             ).unwrap();
             drop(db);
             self.ensure_doc(ctx);
-            self.kernel.kernel.drift().write().register(ctx, Some(label), Some(self.console), self.amy).expect("register the context");
+            self.kernel.kernel.drift().write().register(ctx, Some(label), Some(self.console), self.ann).expect("register the context");
             ctx
         }
 
@@ -587,7 +587,7 @@ mod read_gate {
             let ctx = ContextId::new();
             let db = self.kernel.kernel_db.lock();
             let actor = db.ensure_internal_actor(owner).unwrap();
-            let workspace = db.get_or_create_default_workspace(self.amy).unwrap();
+            let workspace = db.get_or_create_default_workspace(self.ann).unwrap();
             db.insert_context_with_document(
                 &ContextRow {
                     context_id: ctx, label: Some("their-assist".into()), system_prompt: None,
@@ -784,7 +784,7 @@ mod read_gate {
             // Rebound to bob, with an unknown role: it reads neither assist.
             assert!(owner.get_blocks(assist, &BlockQuery::All).await.is_err());
             assert!(owner.get_blocks(bobs, &BlockQuery::All).await.is_err(), "the rebound key read the new principal's assist");
-            // Control: bob's own user key does read his assist, not amy's.
+            // Control: bob's own user key does read his assist, not ann's.
             let bob = rig.session("bob").await;
             assert!(bob.get_blocks(bobs, &BlockQuery::All).await.unwrap().iter().any(|b| b.content == SECRET));
             assert!(bob.get_blocks(assist, &BlockQuery::All).await.is_err());
@@ -1136,7 +1136,7 @@ mod input_authority {
             }).unwrap();
         }
 
-        /// An ordinary model-performed context under amy's console, made by amy.
+        /// An ordinary model-performed context under ann's console, made by ann.
         async fn ordinary(&self, owner: &KernelHandle, label: &str) -> ContextId {
             self.performer_runs_the_mock();
             let ctx = common::create_context(owner, label).await.expect("create the context");
@@ -1177,9 +1177,9 @@ mod input_authority {
     fn other_principal_user_key_cannot_edit_or_submit() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-            amy.edit_input(ctx, 0, "mine", 0).await.expect("the owner types");
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+            ann.edit_input(ctx, 0, "mine", 0).await.expect("the owner types");
             let before = rig.state_of(ctx);
 
             let bob = rig.session("bob").await;
@@ -1188,7 +1188,7 @@ mod input_authority {
             rig.settle(ctx).await;
 
             assert_eq!(rig.state_of(ctx), before, "a refused call wrote a draft or a user block, or started a turn");
-            assert_eq!(amy.get_input_state(ctx).await.unwrap().content, "mine", "the owner's draft was touched");
+            assert_eq!(ann.get_input_state(ctx).await.unwrap().content, "mine", "the owner's draft was touched");
         });
     }
 
@@ -1202,13 +1202,13 @@ mod input_authority {
         run_local(|| async { owner_without_a_user_key_is_refused("mcp").await });
     }
 
-    /// The key is amy's principal's, so it shares her draft: a submit that got
+    /// The key is ann's principal's, so it shares her draft: a submit that got
     /// through would send what she typed.
     async fn owner_without_a_user_key_is_refused(who: &'static str) {
         let rig = Rig::new(vec![text_reply("ran"), text_reply("ran")]).await;
-        let amy = rig.session("user").await;
-        let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-        amy.edit_input(ctx, 0, "mine", 0).await.unwrap();
+        let ann = rig.session("user").await;
+        let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+        ann.edit_input(ctx, 0, "mine", 0).await.unwrap();
         let before = rig.state_of(ctx);
 
         let key = rig.session(who).await;
@@ -1223,17 +1223,17 @@ mod input_authority {
     fn owner_user_key_allowed() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("first reply"), text_reply("second reply")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
 
-            amy.edit_input(ctx, 0, "typed", 0).await.expect("the owner's user key types");
-            amy.submit_input(ctx, false).await.expect("the owner's user key submits");
+            ann.edit_input(ctx, 0, "typed", 0).await.expect("the owner's user key types");
+            ann.submit_input(ctx, false).await.expect("the owner's user key submits");
             rig.settle(ctx).await;
             let blocks = rig.blocks_of(ctx);
             assert!(has_user_block(&blocks, "typed"), "{blocks:?}");
             assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("first reply")), "the scripted model answered: {blocks:?}");
 
-            amy.prompt("prompted", ctx).await.expect("the owner's user key prompts");
+            ann.prompt("prompted", ctx).await.expect("the owner's user key prompts");
             rig.settle(ctx).await;
             let blocks = rig.blocks_of(ctx);
             assert!(has_user_block(&blocks, "prompted"), "{blocks:?}");
@@ -1245,8 +1245,8 @@ mod input_authority {
     fn prompt_other_principal_refused() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let before = rig.state_of(ctx);
             let bob = rig.session("bob").await;
             assert!(bob.prompt("hijack", ctx).await.is_err());
@@ -1259,8 +1259,8 @@ mod input_authority {
     fn shell_execute_other_principal_refused() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let before = rig.state_of(ctx);
             let bob = rig.session("bob").await;
             assert!(bob.shell_execute("echo stranger", ctx, false).await.is_err());
@@ -1276,9 +1276,9 @@ mod input_authority {
     fn shell_execute_owner_user_key_allowed() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-            let (_, output, status) = common::shell_exec_wait(&amy, "echo from-the-owner", ctx).await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+            let (_, output, status) = common::shell_exec_wait(&ann, "echo from-the-owner", ctx).await;
             assert_eq!(status, Status::Done);
             assert!(output.contains("from-the-owner"), "{output}");
         });
@@ -1311,8 +1311,8 @@ mod input_authority {
         fn a_stranger_and_the_owners_non_user_keys_are_refused_on_both_doors() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
                 let before = rig.state_of(ctx);
                 for who in ["bob", "unknown", "mcp"] {
                     let said = said(shell(&rig, who, ctx).await);
@@ -1328,8 +1328,8 @@ mod input_authority {
         fn the_owners_user_key_runs_on_both_doors() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
                 shell(&rig, "user", ctx).await.expect("the owner's user key runs a shell command");
                 let entry = repl(&rig, "user", ctx).await.expect("the owner's user key runs the REPL");
                 assert!(entry.contains("through-the-repl"), "{entry}");
@@ -1342,8 +1342,8 @@ mod input_authority {
         fn the_agents_own_seat_runs_the_shell_door_and_not_the_repl() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "agent-seat").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "agent-seat").await;
                 let seat = rig.session("agent").await;
                 let (_, output, status) = common::shell_exec_wait(&seat, "echo through-the-shell", ctx).await;
                 assert_eq!(status, Status::Done, "the agent's own seat runs a shell command: {output}");
@@ -1360,10 +1360,10 @@ mod input_authority {
         fn the_owners_non_user_keys_cannot_attach_run_stop_or_reset_her_repl() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-                let attached = amy.repl_attach(ctx, "user").await.unwrap();
-                amy.repl_exec(attached.repl_id, "export REPL_KEPT=yes").await.expect("the owner's user key runs the REPL");
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+                let attached = ann.repl_attach(ctx, "user").await.unwrap();
+                ann.repl_exec(attached.repl_id, "export REPL_KEPT=yes").await.expect("the owner's user key runs the REPL");
                 // A second connection of hers runs a command the others try to stop.
                 let running = rig.session("user").await;
                 let repl_id = attached.repl_id;
@@ -1383,7 +1383,7 @@ mod input_authority {
                 }
                 let slept = slow.await.unwrap().expect("the owner's command ran");
                 assert_eq!(slept.entry.exit_code, 0, "the owner's command was stopped: {:?}", slept.entry);
-                let kept = amy.repl_exec(attached.repl_id, "echo \"kept:${REPL_KEPT}\"").await.expect("her REPL is still hers");
+                let kept = ann.repl_exec(attached.repl_id, "echo \"kept:${REPL_KEPT}\"").await.expect("her REPL is still hers");
                 assert_eq!(kept.entry.stdout.trim(), "kept:yes", "{:?}", kept.entry);
             });
         }
@@ -1415,8 +1415,8 @@ mod input_authority {
         fn a_repl_statement_meets_the_shell_pre_call_hook() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
                 let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
                 hook_shell(&rig, ctx, "repl-witness", HookAction::Invoke(HookBody::Builtin {
                     name: "repl-witness".into(), hook: Arc::new(Witness(seen.clone())) })).await;
@@ -1437,9 +1437,9 @@ mod input_authority {
         fn a_repl_statement_meets_the_hooks_of_the_context_its_shell_switched_to() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let first = rig.ordinary(&amy, "first").await;
-                let second = rig.ordinary(&amy, "second").await;
+                let ann = rig.session("user").await;
+                let first = rig.ordinary(&ann, "first").await;
+                let second = rig.ordinary(&ann, "second").await;
                 let key = rig.session("user").await;
                 let attached = key.repl_attach(first, "user").await.unwrap();
                 let switched = key.repl_exec(attached.repl_id, &format!("kj context switch '{}'", second.to_hex())).await.unwrap();
@@ -1457,8 +1457,8 @@ mod input_authority {
         fn a_repl_statement_the_pre_call_hook_does_not_allow_does_not_run() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
                 let key = rig.session("user").await;
                 let attached = key.repl_attach(ctx, "user").await.unwrap();
                 let substitute = KernelToolResult::text("substitute");
@@ -1485,8 +1485,8 @@ mod input_authority {
         fn a_demotion_between_invocations_is_refused_on_both_doors() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
                 let key = rig.session("user").await;
                 key.join_context(ctx, "user").await.unwrap();
                 let attached = key.repl_attach(ctx, "user").await.unwrap();
@@ -1511,7 +1511,7 @@ mod input_authority {
             assert!(bob.edit_input(rig.console, 0, "echo stolen", 0).await.is_err());
             assert!(bob.submit_input(rig.console, false).await.is_err());
             assert!(bob.submit_input(rig.console, true).await.is_err());
-            assert_eq!(rig.state_of(rig.console), before, "a stranger's input reached amy's console");
+            assert_eq!(rig.state_of(rig.console), before, "a stranger's input reached ann's console");
         });
     }
 
@@ -1519,15 +1519,15 @@ mod input_authority {
     fn author_block_principal_must_be_connection() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let before = rig.state_of(ctx);
             for forged in [rig.bob_principal(), PrincipalId::new(), PrincipalId::system()] {
-                let said = amy.author_block(&kaijutsu_client::AuthorBlock::text(ctx, forged, Role::User, "forged")).await;
+                let said = ann.author_block(&kaijutsu_client::AuthorBlock::text(ctx, forged, Role::User, "forged")).await;
                 assert!(said.is_err(), "authoring as {forged} was accepted");
             }
             assert_eq!(rig.state_of(ctx), before, "a forged author wrote a block");
-            amy.author_block(&kaijutsu_client::AuthorBlock::text(ctx, rig.amy, Role::User, "honest")).await
+            ann.author_block(&kaijutsu_client::AuthorBlock::text(ctx, rig.ann, Role::User, "honest")).await
                 .expect("the connection's own principal may author");
             assert!(has_user_block(&rig.blocks_of(ctx), "honest"));
         });
@@ -1537,8 +1537,8 @@ mod input_authority {
     fn author_block_other_principals_context_refused() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let before = rig.state_of(ctx);
             let bob = rig.session("bob").await;
             let bob_self = rig.bob_principal();
@@ -1586,14 +1586,14 @@ mod input_authority {
     fn demoted_key_refused_next_call() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-            amy.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+            ann.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
             let before = rig.state_of(ctx);
             rig.set_role("user", KeyRole::Unknown);
-            assert!(amy.edit_input(ctx, 4, " more", 0).await.is_err(), "the demotion must take effect on the open session");
-            assert!(amy.submit_input(ctx, false).await.is_err());
-            assert!(amy.prompt("late", ctx).await.is_err());
+            assert!(ann.edit_input(ctx, 4, " more", 0).await.is_err(), "the demotion must take effect on the open session");
+            assert!(ann.submit_input(ctx, false).await.is_err());
+            assert!(ann.prompt("late", ctx).await.is_err());
             rig.settle(ctx).await;
             assert_eq!(rig.state_of(ctx), before);
         });
@@ -1603,13 +1603,13 @@ mod input_authority {
     fn rebound_key_refused() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-            amy.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+            ann.edit_input(ctx, 0, "mine", 0).await.expect("a user key types");
             let before = rig.state_of(ctx);
             rig.auth().rebind_key_with_role(rig.bob_principal(), rig.keys["user"].public_key(), Some("moved"), KeyRole::User).unwrap();
-            assert!(amy.edit_input(ctx, 4, " more", 0).await.is_err(), "the rebound key still types for its old owner");
-            assert!(amy.submit_input(ctx, false).await.is_err());
+            assert!(ann.edit_input(ctx, 4, " more", 0).await.is_err(), "the rebound key still types for its old owner");
+            assert!(ann.submit_input(ctx, false).await.is_err());
             rig.settle(ctx).await;
             assert_eq!(rig.state_of(ctx), before);
         });
@@ -1656,14 +1656,14 @@ mod input_authority {
     fn capability_still_checked() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let revoke = ["binding", "revoke", "facade:submit_input", &ctx.to_string()].map(String::from).to_vec();
-            let result = amy.execute_kj_quiet(rig.console, &revoke).await.unwrap();
+            let result = ann.execute_kj_quiet(rig.console, &revoke).await.unwrap();
             assert_eq!(result.exit_code, 0, "{}", result.stderr);
-            amy.edit_input(ctx, 0, "typed", 0).await.expect("the edit facade is still bound");
+            ann.edit_input(ctx, 0, "typed", 0).await.expect("the edit facade is still bound");
             let before = rig.state_of(ctx);
-            match amy.submit_input(ctx, false).await {
+            match ann.submit_input(ctx, false).await {
                 Err(RpcError::Refused(refusal)) => assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::FacadeDenied, "{refusal:?}"),
                 other => panic!("the owner's user key does not lift the capability check: {other:?}"),
             }
@@ -1677,14 +1677,14 @@ mod input_authority {
     fn refusal_wording_matches_not_found() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("ran")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "owned-by-amy").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "owned-by-ann").await;
             let missing = ContextId::new();
             let bob = rig.session("bob").await;
             let unknown = rig.session("unknown").await;
             let bob_self = rig.bob_principal();
             for (who, caller) in [("bob", &bob), ("unknown key", &unknown)] {
-                let principal = if who == "bob" { bob_self } else { rig.amy };
+                let principal = if who == "bob" { bob_self } else { rig.ann };
                 let word = |c: ContextId| async move { c };
                 let (real, none) = (word(ctx).await, word(missing).await);
                 assert_eq!(said(caller.edit_input(real, 0, "x", 0).await), said(caller.edit_input(none, 0, "x", 0).await), "{who}: edit_input");
@@ -1718,8 +1718,8 @@ mod input_authority {
     fn agent_shell_in_its_own_seat_allowed() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "agent-seat").await;
             // The agent's key is not a user key and it owns nothing.
             let agent = rig.session("agent").await;
             let (_, output, status) = common::shell_exec_wait(&agent, "echo from-the-seat", ctx).await;
@@ -1732,11 +1732,11 @@ mod input_authority {
     fn agent_shell_outside_its_own_seat_refused() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let elsewhere = rig.ordinary(&amy, "someone-elses").await;
+            let ann = rig.session("user").await;
+            let elsewhere = rig.ordinary(&ann, "someone-elses").await;
             let other = other_character(&rig);
             rig.kernel.kernel_db.lock().assign_test_review_recasting(elsewhere, Some(other), None).unwrap();
-            let archived = rig.ordinary(&amy, "archived-seat").await;
+            let archived = rig.ordinary(&ann, "archived-seat").await;
             assert!(rig.kernel.kernel_db.lock().archive_context(archived).unwrap());
             let agent = rig.session("agent").await;
             let before = [rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(archived)];
@@ -1755,8 +1755,8 @@ mod input_authority {
     fn own_seat_cannot_edit_submit_or_prompt() {
         run_local(|| async {
             let rig = Rig::new(vec![text_reply("never")]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "agent-seat").await;
             let before = rig.state_of(ctx);
             let agent = rig.session("agent").await;
             assert!(agent.edit_input(ctx, 0, "typed", 0).await.is_err(), "edit");
@@ -1773,8 +1773,8 @@ mod input_authority {
     fn hook_mirror_writes_a_session_principal_into_its_own_seat() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "agent-seat").await;
             let agent = rig.session("agent").await;
             let session = PrincipalId::for_agent_session("mirrored-session");
             agent.author_block(&kaijutsu_client::AuthorBlock::text(ctx, session, Role::User, "mirrored prompt")).await
@@ -1795,11 +1795,11 @@ mod input_authority {
     fn hook_mirror_session_principal_is_refused_outside_its_own_seat() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let elsewhere = rig.ordinary(&amy, "someone-elses").await;
+            let ann = rig.session("user").await;
+            let elsewhere = rig.ordinary(&ann, "someone-elses").await;
             let other = other_character(&rig);
             rig.kernel.kernel_db.lock().assign_test_review_recasting(elsewhere, Some(other), None).unwrap();
-            let own = rig.ordinary(&amy, "agent-seat").await;
+            let own = rig.ordinary(&ann, "agent-seat").await;
             let session = PrincipalId::for_agent_session("mirrored-session");
             let before = [rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(own)];
             let agent = rig.session("agent").await;
@@ -1808,7 +1808,7 @@ mod input_authority {
                 assert!(said.is_err(), "mirrored into {target}");
             }
             // The owner's own user key holds no seat: a session identity needs the performer's connection.
-            let said = amy.author_block(&kaijutsu_client::AuthorBlock::text(own, session, Role::User, "mirrored")).await;
+            let said = ann.author_block(&kaijutsu_client::AuthorBlock::text(own, session, Role::User, "mirrored")).await;
             assert!(said.is_err(), "mirrored by a connection that does not perform the context");
             assert_eq!([rig.state_of(elsewhere), rig.state_of(rig.console), rig.state_of(own)], before);
         });
@@ -1818,12 +1818,12 @@ mod input_authority {
     fn hook_mirror_cannot_pose_as_a_person_or_another_character() {
         run_local(|| async {
             let rig = Rig::new(vec![]).await;
-            let amy = rig.session("user").await;
-            let ctx = rig.ordinary(&amy, "agent-seat").await;
+            let ann = rig.session("user").await;
+            let ctx = rig.ordinary(&ann, "agent-seat").await;
             let before = rig.state_of(ctx);
             let agent = rig.session("agent").await;
             let posing = [
-                ("the person", rig.amy),
+                ("the person", rig.ann),
                 ("another person", rig.bob_principal()),
                 ("another character", other_character(&rig)),
                 ("the system principal", PrincipalId::system()),
@@ -1867,7 +1867,7 @@ mod input_authority {
             argv(&["context", "rename", to, "--context", &ctx.to_hex()])
         }
 
-        /// A context made by amy and played by some other character, so the
+        /// A context made by ann and played by some other character, so the
         /// `agent` key does not hold it as a seat.
         async fn someone_elses(rig: &Rig, owner: &KernelHandle, label: &str) -> ContextId {
             let ctx = rig.ordinary(owner, label).await;
@@ -1880,8 +1880,8 @@ mod input_authority {
         fn a_stranger_cannot_run_a_write_verb_in_anothers_context() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let label = label_of(&rig, ctx);
                 let before = rig.state_of(ctx);
                 for who in ["unknown", "mcp", "bob", "agent"] {
@@ -1900,8 +1900,8 @@ mod input_authority {
         fn a_non_quiet_read_in_anothers_context_is_refused_and_writes_no_receipt() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let before = rig.state_of(ctx);
                 for who in ["unknown", "mcp", "bob", "agent"] {
                     let key = rig.session(who).await;
@@ -1915,8 +1915,8 @@ mod input_authority {
         fn a_quiet_read_is_still_open_to_every_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let before = rig.state_of(ctx);
                 for who in ["unknown", "mcp", "bob", "agent", "user"] {
                     let key = rig.session(who).await;
@@ -1939,8 +1939,8 @@ mod input_authority {
             run_local(|| async {
                 use kaijutsu_cas::ContentStore;
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let hash = rig.kernel.kernel.cas().store(b"private media", "audio/wav").unwrap().to_string();
                 let bob = rig.kernel.kernel_db.lock().get_character_by_name("bob").unwrap().unwrap().principal_id;
                 let before = rig.state_of(ctx);
@@ -1959,8 +1959,8 @@ mod input_authority {
                 assert!(recorded.iter().all(|r| r.allowed && r.context == Some(ctx) && r.requester == r.performer), "{recorded:?}");
                 let by_bob: Vec<_> = recorded.iter().filter(|r| r.performer == bob).map(|r| r.route.as_str()).collect();
                 assert_eq!(by_bob, ["kj cas get", "kj cas info"]);
-                let by_amy = recorded.iter().filter(|r| r.performer == rig.amy).count();
-                assert_eq!(by_amy, 4, "the unknown and mcp keys read as amy");
+                let by_amy = recorded.iter().filter(|r| r.performer == rig.ann).count();
+                assert_eq!(by_amy, 4, "the unknown and mcp keys read as ann");
 
                 rig.kernel.kernel_db.lock().set_character_reads_cas(bob, false).unwrap();
                 let key = rig.session("bob").await;
@@ -2021,8 +2021,8 @@ mod input_authority {
         fn scoped_help_is_open_to_every_key_and_runs_nothing() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let label = label_of(&rig, ctx);
                 let before = rig.state_of(ctx);
                 let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
@@ -2059,8 +2059,8 @@ mod input_authority {
         fn every_verb_renders_its_help_for_any_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let key = rig.session("unknown").await;
                 let before = rig.state_of(ctx);
                 let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
@@ -2089,8 +2089,8 @@ mod input_authority {
         fn a_value_spelled_help_is_not_a_help_request() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 let contexts = rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len();
                 let key = rig.session("unknown").await;
                 said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "x", "--name", "help"])).await);
@@ -2110,8 +2110,8 @@ mod input_authority {
         fn a_quiet_read_that_writes_or_reads_authority_takes_the_gate() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 for who in ["unknown", "bob", "agent"] {
                     let key = rig.session(who).await;
                     for words in [
@@ -2128,8 +2128,8 @@ mod input_authority {
         fn a_quiet_read_of_a_house_or_supervisor_verb_takes_the_gate() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 for who in ["unknown", "mcp", "bob", "agent"] {
                     let key = rig.session(who).await;
                     for words in [&["system", "status"][..], &["character", "list"][..], &["session", "list"][..], &["roster", "list"][..]] {
@@ -2137,7 +2137,7 @@ mod input_authority {
                         said(key.execute_kj_quiet(ctx, &argv(words)).await);
                     }
                 }
-                let owner = amy.execute_kj_quiet(rig.console, &argv(&["system", "status"])).await;
+                let owner = ann.execute_kj_quiet(rig.console, &argv(&["system", "status"])).await;
                 assert!(owner.is_ok(), "the owner reads: {owner:?}");
             });
         }
@@ -2146,16 +2146,16 @@ mod input_authority {
         fn the_owner_and_the_seat_run_in_their_own_contexts() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let mine = rig.ordinary(&amy, "agent-seat").await;
-                let theirs = someone_elses(&rig, &amy, "someone-elses").await;
+                let ann = rig.session("user").await;
+                let mine = rig.ordinary(&ann, "agent-seat").await;
+                let theirs = someone_elses(&rig, &ann, "someone-elses").await;
                 let agent = rig.session("agent").await;
                 // The owner's user key, quiet or not, read or write.
-                let owner = amy.execute_kj(mine, &argv(&["context", "current"])).await;
+                let owner = ann.execute_kj(mine, &argv(&["context", "current"])).await;
                 assert!(owner.is_ok(), "owner read: {owner:?}");
-                let owner = amy.execute_kj_quiet(mine, &rename("renamed-by-owner", mine)).await;
+                let owner = ann.execute_kj_quiet(mine, &rename("renamed-by-owner", mine)).await;
                 assert!(owner.is_ok(), "owner write: {owner:?}");
-                let owner = amy.execute_kj(theirs, &argv(&["context", "current"])).await;
+                let owner = ann.execute_kj(theirs, &argv(&["context", "current"])).await;
                 assert!(owner.is_ok(), "owner in a model's context: {owner:?}");
                 // The seat, where it performs the context, and nowhere else.
                 let seat = agent.execute_kj(mine, &argv(&["context", "current"])).await;
@@ -2169,8 +2169,8 @@ mod input_authority {
         fn drive_and_interrupt_of_dot_name_a_context_only_its_owner_or_seat_may() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let model = someone_elses(&rig, &amy, "a-model").await;
+                let ann = rig.session("user").await;
+                let model = someone_elses(&rig, &ann, "a-model").await;
                 let before = rig.state_of(model);
                 for who in ["unknown", "mcp", "bob", "agent"] {
                     let key = rig.session(who).await;
@@ -2178,9 +2178,9 @@ mod input_authority {
                     said(key.execute_kj_quiet(model, &argv(&["drive", ".", "--prompt", "hijack"])).await);
                 }
                 assert_eq!(rig.state_of(model), before, "a refused drive or interrupt reached the context");
-                let owner = amy.execute_kj_quiet(model, &argv(&["interrupt", "."])).await;
+                let owner = ann.execute_kj_quiet(model, &argv(&["interrupt", "."])).await;
                 assert!(owner.is_ok(), "the owner may interrupt: {owner:?}");
-                let seat_ctx = rig.ordinary(&amy, "seat").await;
+                let seat_ctx = rig.ordinary(&ann, "seat").await;
                 let seat = rig.session("agent").await.execute_kj_quiet(seat_ctx, &argv(&["interrupt", "."])).await;
                 // Past the input gate, the seat's own shell policy may still hold it for review.
                 let past_the_gate = match &seat {
@@ -2199,8 +2199,8 @@ mod input_authority {
         fn naming_an_operator_context_does_not_lend_its_capabilities() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let target = rig.ordinary(&amy, "lend-target").await;
+                let ann = rig.session("user").await;
+                let target = rig.ordinary(&ann, "lend-target").await;
                 // A person's console holds the house loadout, operator included.
                 let lender = rig.console;
                 let held = rig.kernel.kernel_db.lock().get_context_binding(lender).unwrap().expect("the console has a loadout");
@@ -2219,15 +2219,15 @@ mod input_authority {
         fn argv_that_does_not_parse_counts_as_a_write() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 for who in ["unknown", "bob", "agent"] {
                     let key = rig.session(who).await;
                     said(key.execute_kj_quiet(ctx, &argv(&["no-such-verb", "--flag"])).await);
                     said(key.execute_kj_quiet(ctx, &argv(&["context", "list", "--no-such-flag"])).await);
                 }
                 // The owner still gets kj's own error, not a refusal.
-                let owner = amy.execute_kj_quiet(ctx, &argv(&["no-such-verb"])).await.expect("the owner reaches kj");
+                let owner = ann.execute_kj_quiet(ctx, &argv(&["no-such-verb"])).await.expect("the owner reaches kj");
                 assert_ne!(owner.exit_code, 0);
             });
         }
@@ -2236,12 +2236,12 @@ mod input_authority {
         fn a_demoted_user_key_is_refused_on_the_next_call() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-                assert!(amy.execute_kj_quiet(ctx, &rename("first", ctx)).await.is_ok());
+                let ann = rig.session("user").await;
+                let ctx = rig.ordinary(&ann, "owned-by-ann").await;
+                assert!(ann.execute_kj_quiet(ctx, &rename("first", ctx)).await.is_ok());
                 rig.set_role("user", KeyRole::Unknown);
-                said(amy.execute_kj_quiet(ctx, &rename("second", ctx)).await);
-                said(amy.execute_kj(ctx, &argv(&["context", "current"])).await);
+                said(ann.execute_kj_quiet(ctx, &rename("second", ctx)).await);
+                said(ann.execute_kj(ctx, &argv(&["context", "current"])).await);
             });
         }
 
@@ -2250,8 +2250,8 @@ mod input_authority {
         fn shell_execute_and_execute_kj_refuse_alike() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let amy = rig.session("user").await;
-                let ctx = someone_elses(&rig, &amy, "owned-by-amy").await;
+                let ann = rig.session("user").await;
+                let ctx = someone_elses(&rig, &ann, "owned-by-ann").await;
                 for who in ["unknown", "bob", "agent"] {
                     let key = rig.session(who).await;
                     let shell_write = said(key.shell_execute(&format!("kj context rename taken --context {}", ctx.to_hex()), ctx, false).await);
@@ -2336,9 +2336,9 @@ mod input_authority {
         fn the_enrolled_key_makes_and_ends_its_own_seat_from_the_console() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
-                rig.enroll("scout", rig.amy);
-                let amy = rig.session("user").await;
+                rig.enroll("agent", rig.ann);
+                rig.enroll("scout", rig.ann);
+                let ann = rig.session("user").await;
                 let agent = rig.session("agent").await;
                 let scout = rig.session("scout").await;
                 let sheet = agent.execute_kj_quiet(rig.console, &argv(&["character", "show", common::PERFORMER])).await.expect("character show");
@@ -2355,7 +2355,7 @@ mod input_authority {
                 let scout_principal = rig.auth().role_for(&rig.fingerprints["scout"]).unwrap().unwrap().0;
                 assert_eq!(rig.kernel.kernel_db.lock().get_context(attached).unwrap().unwrap().performer, Some(scout_principal), "the new seat is the agent's own");
                 // Ending a seat runs from its parent: the console.
-                let ordinary = rig.ordinary(&amy, "an-ordinary-seat").await;
+                let ordinary = rig.ordinary(&ann, "an-ordinary-seat").await;
                 let result = scout.execute_kj_quiet(rig.console, &kaijutsu_client::context_archive_argv(attached)).await.expect("archive its own seat");
                 assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
                 assert!(rig.kernel.kernel_db.lock().get_context(attached).unwrap().unwrap().is_archived());
@@ -2373,13 +2373,13 @@ mod input_authority {
         fn the_enrolled_key_can_do_nothing_else_from_the_console() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
-                let amy = rig.session("user").await;
-                let someone_elses = rig.ordinary(&amy, "not-the-agents").await;
+                rig.enroll("agent", rig.ann);
+                let ann = rig.session("user").await;
+                let someone_elses = rig.ordinary(&ann, "not-the-agents").await;
                 let other = other_character(&rig);
                 rig.kernel.kernel_db.lock().assign_test_review_recasting(someone_elses, Some(other), None).unwrap();
                 let agent = rig.session("agent").await;
-                let own = rig.ordinary(&amy, "the-agents-own").await;
+                let own = rig.ordinary(&ann, "the-agents-own").await;
                 let contexts = context_count(&rig);
                 let before = rig.state_of(rig.console);
                 for words in [
@@ -2388,10 +2388,10 @@ mod input_authority {
                     argv(&["context", "create", common::PERFORMER, "--name", "x", "--supervisor", &someone_elses.to_hex()]),
                     argv(&["context", "create", common::PERFORMER, "--name", "x", "--parent", &someone_elses.to_hex()]),
                     argv(&["context", "create", common::PERFORMER, "--name=x"]),
-                    argv(&["session", "attach", "--agent", "a", "--session", "s", "--character", "amy"]),
+                    argv(&["session", "attach", "--agent", "a", "--session", "s", "--character", "ann"]),
                     argv(&["session", "attach", "--agent", "a", "--session", "s", "--subagent", "sub"]),
                     argv(&["session", "attach", "--agent", "a", "--session", "s", "--agent", "b"]),
-                    argv(&["character", "show", "amy"]),
+                    argv(&["character", "show", "ann"]),
                     // Ending a seat that is not its own, the console, or the owner's other contexts.
                     kaijutsu_client::context_archive_argv(someone_elses),
                     kaijutsu_client::context_archive_argv(rig.console),
@@ -2426,10 +2426,10 @@ mod input_authority {
         fn another_persons_console_or_a_non_console_is_refused() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
+                rig.enroll("agent", rig.ann);
                 let (_, carol_console) = rig.second_person("carol");
-                let amy = rig.session("user").await;
-                let someone_elses = rig.ordinary(&amy, "not-the-agents").await;
+                let ann = rig.session("user").await;
+                let someone_elses = rig.ordinary(&ann, "not-the-agents").await;
                 let other = other_character(&rig);
                 rig.kernel.kernel_db.lock().assign_test_review_recasting(someone_elses, Some(other), None).unwrap();
                 let agent = rig.session("agent").await;
@@ -2444,7 +2444,7 @@ mod input_authority {
         }
 
         /// An enrollment names its owner: a key enrolled to carol bootstraps under
-        /// carol's console and not amy's.
+        /// carol's console and not ann's.
         #[test]
         fn the_enrollment_names_which_persons_console() {
             run_local(|| async {
@@ -2467,7 +2467,7 @@ mod input_authority {
         fn revocation_is_refused_on_the_next_call() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
+                rig.enroll("agent", rig.ann);
                 let agent = rig.session("agent").await;
                 let show = argv(&["character", "show", common::PERFORMER]);
                 assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
@@ -2482,11 +2482,11 @@ mod input_authority {
         fn rotation_moves_the_grant_to_the_new_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
+                rig.enroll("agent", rig.ann);
                 let (old, new) = (rig.session("agent").await, rig.session("agent2").await);
                 let show = argv(&["character", "show", common::PERFORMER]);
                 said(new.execute_kj_quiet(rig.console, &show).await);
-                rig.enroll("agent2", rig.amy);
+                rig.enroll("agent2", rig.ann);
                 assert_eq!(new.execute_kj_quiet(rig.console, &show).await.expect("new key").exit_code, 0);
                 assert_eq!(old.execute_kj_quiet(rig.console, &show).await.expect("old key, not yet revoked").exit_code, 0);
                 assert!(rig.auth().revoke_agent_key(&rig.fingerprints["agent"]).unwrap());
@@ -2500,7 +2500,7 @@ mod input_authority {
         fn a_rebound_key_is_no_longer_enrolled() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
+                rig.enroll("agent", rig.ann);
                 let agent = rig.session("agent").await;
                 let show = argv(&["character", "show", common::PERFORMER]);
                 assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
@@ -2519,7 +2519,7 @@ mod input_authority {
                 let agent = rig.session("agent").await;
                 let show = argv(&["character", "show", common::PERFORMER]);
                 for role in [KeyRole::User, KeyRole::SpecializedMcp] {
-                    rig.enroll("agent", rig.amy);
+                    rig.enroll("agent", rig.ann);
                     assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
                     rig.set_role("agent", role);
                     said(agent.execute_kj_quiet(rig.console, &show).await);
@@ -2536,9 +2536,9 @@ mod input_authority {
         fn the_session_reads_show_the_caller_only_its_own_bindings() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                rig.enroll("agent", rig.amy);
-                rig.enroll("scout", rig.amy);
-                let amy = rig.session("user").await;
+                rig.enroll("agent", rig.ann);
+                rig.enroll("scout", rig.ann);
+                let ann = rig.session("user").await;
                 let (agent, scout) = (rig.session("agent").await, rig.session("scout").await);
                 let mine = made(agent.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "claude-code", "--session", "mine-0001"])).await.expect("attach"));
                 let theirs = made(scout.execute_kj_quiet(rig.console, &argv(&["session", "attach", "--agent", "codex", "--session", "theirs-0001"])).await.expect("attach"));
@@ -2547,7 +2547,7 @@ mod input_authority {
                     result.data.as_ref().and_then(|data| data.as_array()).expect("a list").iter()
                         .map(|row| row["context_id"].as_str().expect("an id").to_owned()).collect()
                 };
-                let everyone = listed(amy.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("the owner lists"));
+                let everyone = listed(ann.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("the owner lists"));
                 assert!(everyone.contains(&mine.to_hex()) && everyone.contains(&theirs.to_hex()), "{everyone:?}");
                 assert_eq!(listed(agent.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("list")), vec![mine.to_hex()]);
                 assert_eq!(listed(scout.execute_kj_quiet(rig.console, &argv(&["session", "list"])).await.expect("list")), vec![theirs.to_hex()]);
@@ -2579,15 +2579,15 @@ mod input_authority {
             words.iter().map(|w| (*w).to_string()).collect()
         }
 
-        /// `n` held drifts from an agent's own seat into amy's console, and the
-        /// context amy's principal performs, from which her keys run `kj`.
+        /// `n` held drifts from an agent's own seat into ann's console, and the
+        /// context ann's principal performs, from which her keys run `kj`.
         async fn held(rig: &Rig, owner: &KernelHandle, n: usize) -> (Vec<String>, ContextId) {
             // A drift is held for the person when a model plays the console she answers for.
             let rootbot = other_character(rig);
             {
                 let db = rig.kernel.kernel_db.lock();
-                db.set_character_console_ctx(rig.amy, Some(rig.console)).unwrap();
-                db.assign_test_review_recasting(rig.console, Some(rootbot), Some(rig.amy)).unwrap();
+                db.set_character_console_ctx(rig.ann, Some(rig.console)).unwrap();
+                db.assign_test_review_recasting(rig.console, Some(rootbot), Some(rig.ann)).unwrap();
             }
             let sender = rig.ordinary(owner, "sender").await;
             let agent = rig.session("agent").await;
@@ -2600,8 +2600,8 @@ mod input_authority {
                 .filter(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(rig.console))
                 .map(|ask| ask.request_id).collect();
             assert_eq!(asks.len(), n, "one held drift per push");
-            let hers = rig.ordinary(owner, "performed-by-amy").await;
-            rig.kernel.kernel_db.lock().assign_test_review_recasting(hers, Some(rig.amy), None).unwrap();
+            let hers = rig.ordinary(owner, "performed-by-ann").await;
+            rig.kernel.kernel_db.lock().assign_test_review_recasting(hers, Some(rig.ann), None).unwrap();
             (asks, hers)
         }
 
@@ -2678,7 +2678,7 @@ mod input_authority {
                 let owner = rig.session("user").await;
                 let (asks, hers) = held(&rig, &owner, 1).await;
                 let key = rig.session("unknown").await;
-                let _ = key.execute_kj_quiet(hers, &argv(&["ledger", "escalate", &asks[0], "--to", "amy"])).await;
+                let _ = key.execute_kj_quiet(hers, &argv(&["ledger", "escalate", &asks[0], "--to", "ann"])).await;
                 let answer = key.decide_ask(&asks[0], AskVerdict::Allow, None).await;
                 assert!(!matches!(answer, Ok(Ok(_))), "{answer:?}");
                 let said = key.execute_kj_quiet(hers, &argv(&["ledger", "allow", &asks[0]])).await;
@@ -2694,7 +2694,7 @@ mod input_authority {
         fn the_offline_caller_is_host_admin_and_not_a_user_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
-                let caller = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("amy"), None).expect("resolve the offline caller");
+                let caller = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("ann"), None).expect("resolve the offline caller");
                 let kernel = &rig.kernel.kernel;
                 assert!(kernel.session_is_host_admin(caller.inv.session_id), "the offline session is host admin");
                 assert!(!kernel.session_holds_user_key(caller.inv.session_id), "host admin is not a user key");
@@ -2716,11 +2716,11 @@ mod input_authority {
                 let rig = Rig::new(vec![]).await;
                 let owner = rig.session("user").await;
                 let (asks, _) = held(&rig, &owner, 2).await;
-                let bare = kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(rig.amy, Some(rig.console), kaijutsu_types::SessionId::new()));
+                let bare = kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(rig.ann, Some(rig.console), kaijutsu_types::SessionId::new()));
                 let refused = rig.kernel.kj_dispatcher.dispatch(&argv(&["ledger", "allow", &asks[0]]), &bare).await;
                 assert!(matches!(refused, kaijutsu_kernel::KjResult::Err(_)), "{refused:?}");
                 assert_eq!(status(&rig, &asks[0]), "pending");
-                let admin = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("amy"), None).unwrap();
+                let admin = kaijutsu_server::offline::resolve_caller(&rig.kernel, Some("ann"), None).unwrap();
                 let decided = rig.kernel.kj_dispatcher.dispatch(&argv(&["ledger", "allow", &asks[1]]), &admin).await;
                 assert!(matches!(decided, kaijutsu_kernel::KjResult::Ok { .. }), "{decided:?}");
                 assert_eq!(status(&rig, &asks[1]), "allowed");
@@ -2805,7 +2805,7 @@ mod wake_combined {
             let blocks = self.kernel.kernel.blocks();
             blocks.insert_block_as(
                 ctx, None, blocks.last_block_id(ctx).as_ref(), Role::User, BlockKind::Text,
-                text, Status::Done, ContentType::Plain, Some(self.amy),
+                text, Status::Done, ContentType::Plain, Some(self.ann),
             ).expect("plant a block")
         }
 
@@ -2814,12 +2814,12 @@ mod wake_combined {
             let copy = ContextId::new();
             let db = self.kernel.kernel_db.lock();
             let actor = db.console_assist_for_context(assist).unwrap().map(|row| row.actor).unwrap();
-            let workspace = db.get_or_create_default_workspace(self.amy).unwrap();
+            let workspace = db.get_or_create_default_workspace(self.ann).unwrap();
             db.insert_context_with_document(
                 &ContextRow {
                     context_id: copy, label: Some("assist-copy".into()), system_prompt: None,
                     context_state: ContextState::Live, created_at: now_millis() as i64,
-                    created_by: self.amy, forked_from: Some(assist), fork_kind: None, archived_at: None,
+                    created_by: self.ann, forked_from: Some(assist), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
                     promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
                     supervisor_ctx: None, persona: None, board_id: None,
@@ -2828,11 +2828,11 @@ mod wake_combined {
             ).unwrap();
             drop(db);
             self.w_doc(copy);
-            self.kernel.kernel.drift().write().register(copy, Some("assist-copy"), Some(assist), self.amy).expect("register the copy");
+            self.kernel.kernel.drift().write().register(copy, Some("assist-copy"), Some(assist), self.ann).expect("register the copy");
             copy
         }
 
-        /// An ordinary model-performed context under amy's console, made by amy.
+        /// An ordinary model-performed context under ann's console, made by ann.
         async fn w_ordinary(&self, owner: &KernelHandle, label: &str) -> ContextId {
             let ctx = common::create_context(owner, label).await.expect("create the context");
             owner.join_context(ctx, "owner-seat").await.unwrap();
@@ -3215,7 +3215,7 @@ mod wake_combined {
             agent.author_block(&kaijutsu_client::AuthorBlock::text(seat, session, Role::User, "mirrored prompt")).await
                 .expect("a session principal mirrors into its own seat");
             // The console takes neither the session identity nor the connection's own.
-            for principal in [session, rig.w_principal("agent"), rig.amy] {
+            for principal in [session, rig.w_principal("agent"), rig.ann] {
                 let said = agent.author_block(&kaijutsu_client::AuthorBlock::text(rig.console, principal, Role::User, "mirrored")).await;
                 assert!(said.is_err(), "the mirror authored into the console as {principal}");
             }

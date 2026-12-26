@@ -68,7 +68,7 @@ run() {
     --volume "$base/claude-workspace/exchange:/exchange" \
     --volume "$HOME/src:$HOME/src:ro" \
     --volume "$repo:$repo" \
-    --volume "$HOME/.ssh/id_ed25519.pub:/keys/amy.pub:ro" \
+    --volume "$HOME/.ssh/id_ed25519.pub:/keys/ann.pub:ro" \
     --volume "$supervisor_key.pub:/keys/supervisor.pub:ro" \
     --volume "$HOME/.deepseek-key:$HOME/.deepseek-key:ro" \
     --volume "$HOME/.anthropic-key.txt:$HOME/.anthropic-key.txt:ro" \
@@ -77,7 +77,7 @@ run() {
 }
 kj() { run kj -- "$@"; }
 
-run init --as amy --key /keys/amy.pub
+run init --as ann --key /keys/ann.pub
 
 kj backend set deepseek --kind deepseek --api-key-file "$HOME/.deepseek-key"
 kj backend model set deepseek deepseek-flash --context-window 1000000 --max-tokens 65536 --effort high
@@ -141,5 +141,5 @@ echo "Ready. Install and start the unit:"
 echo "  cp $here/kaijutsu-dev@.container ~/.config/containers/systemd/"
 echo "  systemctl --user daemon-reload && systemctl --user start kaijutsu-dev@$project"
 echo
-echo "banto answers to Amy's root console. Once supervisor's MCP session has made its context, Amy moves banto's instance under it:"
+echo "banto answers to your root console. Once supervisor's MCP session has made its context, move banto's instance under it:"
 echo "  kj context set $project-banto --supervisor <supervisor's context>"

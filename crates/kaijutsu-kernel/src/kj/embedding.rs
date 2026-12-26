@@ -277,7 +277,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             crate::test_backends::example_backends(&db);
-            crate::test_backends::backend(&db, "spaceghost", "council", Some("http://100.65.47.5:8091"), None, None, true);
+            crate::test_backends::backend(&db, "studio-box", "council", Some("http://studio-box.example:8091"), None, None, true);
         }
         d.reload_llm_registry().await.unwrap();
         d
@@ -340,12 +340,12 @@ mod tests {
     #[tokio::test]
     async fn set_refuses_a_council_model_with_a_prompt_profile() {
         let d = seeded().await;
-        profile(&d, "spaceghost", "embed-1", "qwen3").await;
-        let r = run(&d, &["embedding", "set", "spaceghost/embed-1", "--dimensions", "1024"]).await;
+        profile(&d, "studio-box", "embed-1", "qwen3").await;
+        let r = run(&d, &["embedding", "set", "studio-box/embed-1", "--dimensions", "1024"]).await;
         assert!(!r.is_ok());
         assert!(r.message().contains("plain"), "{}", r.message());
-        profile(&d, "spaceghost", "embed-1", "plain").await;
-        let r = run(&d, &["embedding", "set", "spaceghost/embed-1", "--dimensions", "1024"]).await;
+        profile(&d, "studio-box", "embed-1", "plain").await;
+        let r = run(&d, &["embedding", "set", "studio-box/embed-1", "--dimensions", "1024"]).await;
         assert!(r.is_ok(), "{}", r.message());
     }
 
@@ -394,13 +394,13 @@ mod tests {
     #[tokio::test]
     async fn a_change_that_would_stop_the_embedding_model_is_refused() {
         let d = seeded().await;
-        profile(&d, "spaceghost", "embed-1", "plain").await;
-        assert!(run(&d, &["embedding", "set", "spaceghost/embed-1", "--dimensions", "1024"]).await.is_ok());
-        let r = run(&d, &["backend", "model", "set", "spaceghost", "embed-1", "--embedding-profile", "qwen3"]).await;
+        profile(&d, "studio-box", "embed-1", "plain").await;
+        assert!(run(&d, &["embedding", "set", "studio-box/embed-1", "--dimensions", "1024"]).await.is_ok());
+        let r = run(&d, &["backend", "model", "set", "studio-box", "embed-1", "--embedding-profile", "qwen3"]).await;
         assert!(!r.is_ok() && r.message().contains("plain"), "{}", r.message());
-        let r = run(&d, &["backend", "set", "spaceghost", "--kind", "anthropic"]).await;
+        let r = run(&d, &["backend", "set", "studio-box", "--kind", "anthropic"]).await;
         assert!(!r.is_ok() && r.message().contains("kj embedding"), "{}", r.message());
-        let r = run(&d, &["backend", "set", "spaceghost", "--kind", "openai", "--base-url", "http://127.0.0.1:9/v1"]).await;
+        let r = run(&d, &["backend", "set", "studio-box", "--kind", "openai", "--base-url", "http://127.0.0.1:9/v1"]).await;
         assert!(r.is_ok(), "openai embeds too: {}", r.message());
     }
 

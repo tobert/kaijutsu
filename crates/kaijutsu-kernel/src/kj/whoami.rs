@@ -109,14 +109,14 @@ mod tests {
     #[tokio::test]
     async fn whoami_in_a_session_context_names_who_where_and_the_session() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let console = register_root_context(&d);
         {
             let db = d.kernel_db().lock();
-            db.assign_stand_in_character(console, amy).unwrap();
-            db.set_character_root_ctx(amy, Some(console)).unwrap();
+            db.assign_stand_in_character(console, ann).unwrap();
+            db.set_character_root_ctx(ann, Some(console)).unwrap();
         }
-        let at_console = { let base = caller_with_context(console); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, ..base.inv.clone() }, ..base } };
+        let at_console = { let base = caller_with_context(console); KjCaller { inv: crate::invocation::Invocation { principal_id: ann, actor_id: ann, ..base.inv.clone() }, ..base } };
         let attached = d
             .dispatch(
                 &["session", "attach", "--agent", "claude-code", "--session", "sess-0001-abcd", "--character", "kohai-tester"]
@@ -127,13 +127,13 @@ mod tests {
         let attached = data(&attached);
         let ctx = kaijutsu_types::ContextId::parse(attached["context_id"].as_str().unwrap()).unwrap();
         let performer = d.kernel_db().lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
-        let caller = { let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: performer, ..base.inv.clone() }, ..base } };
+        let caller = { let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: ann, actor_id: performer, ..base.inv.clone() }, ..base } };
 
         let result = d.dispatch(&["whoami".to_string()], &caller).await;
         assert!(result.is_ok(), "{}", result.message());
         let who = data(&result);
         assert_eq!(who["character"]["name"], "kohai-tester");
-        assert_eq!(who["requested_by"]["principal_id"], amy.to_hex());
+        assert_eq!(who["requested_by"]["principal_id"], ann.to_hex());
         assert_eq!(who["context"]["label"], attached["label"]);
         assert_eq!(who["supervisor"]["context_id"], console.to_hex());
         assert_eq!(who["agent_session"]["key"], "claude-code/sess-0001-abcd");
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(who["context"]["performer"], "kohai-tester");
 
         // A person acting in the context directly (kjc) is not its performer.
-        let direct = d.dispatch(&["whoami".to_string()], &{ let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, ..base.inv.clone() }, ..base } }).await;
+        let direct = d.dispatch(&["whoami".to_string()], &{ let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: ann, actor_id: ann, ..base.inv.clone() }, ..base } }).await;
         assert!(direct.message().contains("\nperformed by kohai-tester\n"), "{}", direct.message());
     }
 

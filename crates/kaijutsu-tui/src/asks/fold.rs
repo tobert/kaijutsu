@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn an_unsynced_state_changes_nothing() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         app.open_asks.insert("a-1".into(), summary("a-1", ctx, "rm"));
         app.ask_card = Some(card("a-1", ctx, "rm"));
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn the_first_fold_is_the_baseline_and_later_ones_report_new_asks() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         let first = fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")])).unwrap();
         assert!(first.baseline);
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn an_open_ask_in_the_current_context_is_the_card_candidate_and_counts() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         assert_eq!(card_candidate(&app).as_deref(), Some("a-1"));
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn a_card_never_opens_over_one_already_up() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         assert!(open_card(&mut app, detail("a-1", ctx, "rm")));
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn the_oldest_open_ask_comes_up_first_and_the_next_follows_it() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         let mut older = summary("z-older", ctx, "rm");
         older.created_at_ms = 10;
@@ -503,7 +503,7 @@ mod tests {
     fn a_set_aside_ask_waits_for_a_switch_back_and_stays_aside() {
         let ctx = ContextId::new();
         let other = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm"), summary("b-2", ctx, "ls")]));
         app.asks_set_aside.insert("a-1".into());
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn a_card_read_that_lands_after_a_switch_does_not_go_up() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         app.switch_to(ContextId::new());
@@ -532,7 +532,7 @@ mod tests {
     fn an_other_context_open_ask_keeps_its_seat_indicator_without_a_card() {
         let current = ContextId::new();
         let other = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(current);
         fold_ledger(&mut app, &state(&[summary("o-1", other, "rm")]));
         assert!(app.has_pending_ask(other));
@@ -545,12 +545,12 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         let lead = PrincipalId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         app.principal = Some(me);
         let mut mine = summary("a-1", ctx, "rm");
         mine.performer = reviewer(PrincipalId::new(), "coder");
-        mine.reviewer = reviewer(me, "amy");
+        mine.reviewer = reviewer(me, "ann");
         fold_ledger(&mut app, &state(&[mine.clone()]));
         assert!(open_card(&mut app, detail("a-1", ctx, "rm")));
         assert!(app.ask_card.as_ref().unwrap().detail.summary.answerable_by(me));
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn a_card_whose_ask_left_the_open_set_comes_down_and_clears_the_seat() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         assert!(open_card(&mut app, detail("a-1", ctx, "rm")));
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn a_card_answered_here_raises_no_notice_when_its_ask_closes() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         assert!(open_card(&mut app, detail("a-1", ctx, "rm")));
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn a_card_read_that_finds_nothing_is_not_read_again_until_the_next_fold() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.current = Some(ctx);
         fold_ledger(&mut app, &state(&[summary("a-1", ctx, "rm")]));
         land_card_read(&mut app, "a-1", Ok(None));
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn the_ledger_lists_an_ask_answered_mid_read_once_as_answered() {
         let ctx = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let open = detail("o-1", ctx, "ls");
         let mut done = detail("a-1", ctx, "rm");
         done.summary.status = kaijutsu_types::AskStatus::Allowed;
@@ -670,7 +670,7 @@ mod tests {
         });
         assert_eq!(answered_notice(Some(me), "01a04eb6-77", Some(&decided)), "ask 01a04eb6 deny by lead");
         let mut mine = decided.clone();
-        mine.decision = Some(Decision { decided_by: reviewer(me, "amy"), option: Some("allow_once".into()),
+        mine.decision = Some(Decision { decided_by: reviewer(me, "ann"), option: Some("allow_once".into()),
             remember_scope: None, auto_reason: None });
         assert_eq!(answered_notice(Some(me), "01a04eb6-77", Some(&mine)), "ask 01a04eb6 allow once by you");
         let mut expired = detail("01a04eb6-77", ctx, "rm");
@@ -735,7 +735,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         let supervisor = PrincipalId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.principal = Some(me);
 
         // 1. Character rule approved by viewer -> `char` + `user`, redeemed `+4s` later.
@@ -744,7 +744,7 @@ mod tests {
         char_rule.summary.decided_at_ms = Some(10_000);
         char_rule.redeemed_at_ms = Some(14_200);
         char_rule.decision = Some(Decision {
-            decided_by: reviewer(me, "amy"),
+            decided_by: reviewer(me, "ann"),
             option: Some("allow_once".into()),
             remember_scope: Some("character".into()),
             auto_reason: None,

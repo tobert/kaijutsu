@@ -2008,11 +2008,11 @@ mod tests {
         std::fs::create_dir(root.join("sol")).unwrap();
         let chars = vec![
             ("kohai".to_string(), Some("sol".to_string())),
-            ("amy".to_string(), Some("person".to_string())),
+            ("ann".to_string(), Some("person".to_string())),
             ("bare".to_string(), None),
         ];
         let err = check_retired_dirs_unused(root, &chars).unwrap_err();
-        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("amy"), "{err}");
+        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("ann"), "{err}");
         assert!(err.contains("kj character set '<name>' --rc '<dir>'"), "{err}");
         // Nobody runs it, or it is kept, or it is absent: no complaint.
         check_retired_dirs_unused(root, &chars[1..]).unwrap();

@@ -3249,9 +3249,9 @@ mod tests {
         let (kernel, dir) = kernel_with_rc_dir().await;
         write_rc_file(&dir, "coder/create/S00.kai", b"hello");
         let path = "/config/rc/coder/create/S00.kai";
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let model = PrincipalId::new();
-        let (id, _) = kernel.editor_open_as(path, Some(owned_by(amy))).await.unwrap();
+        let (id, _) = kernel.editor_open_as(path, Some(owned_by(ann))).await.unwrap();
 
         for (what, err) in [
             ("editor_keys_reply", kernel.editor_keys_reply(id, "iX<Esc>", model).await.err()),
@@ -3263,9 +3263,9 @@ mod tests {
         }
         assert_eq!(kernel.editor_state(id).unwrap().text, "hello", "refused input leaves the buffer alone");
 
-        let st = kernel.editor_keys_reply(id, "iX<Esc>", amy).await.unwrap().state;
+        let st = kernel.editor_keys_reply(id, "iX<Esc>", ann).await.unwrap().state;
         assert_eq!(st.text, "Xhello", "the opener types freely");
-        let st = kernel.editor_insert(id, "P", amy).unwrap();
+        let st = kernel.editor_insert(id, "P", ann).unwrap();
         assert!(st.text.contains('P'));
     }
 
@@ -3278,13 +3278,13 @@ mod tests {
         let (kernel, dir) = kernel_with_rc_dir().await;
         write_rc_file(&dir, "coder/create/S00.kai", b"hello");
         let path = "/config/rc/coder/create/S00.kai";
-        let (amy, model, stranger) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
-        let opener = crate::editor::EditorOpener { performer: model, ..owned_by(amy) };
+        let (ann, model, stranger) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let opener = crate::editor::EditorOpener { performer: model, ..owned_by(ann) };
         let (id, _) = kernel.editor_open_as(path, Some(opener)).await.unwrap();
 
         let st = kernel.editor_keys_checked(id, "iM<Esc>", model, true).await.unwrap().state;
         assert_eq!(st.text, "Mhello", "the performer that opened the session types into it");
-        let st = kernel.editor_keys_reply(id, "0iA<Esc>", amy).await.unwrap().state;
+        let st = kernel.editor_keys_reply(id, "0iA<Esc>", ann).await.unwrap().state;
         assert_eq!(st.text, "AMhello", "so does the person it opened for");
         let err = kernel.editor_keys_checked(id, "iS<Esc>", stranger, true).await.unwrap_err();
         assert!(err.contains("only its opener"), "{err}");
@@ -4381,14 +4381,14 @@ mod tests {
     #[tokio::test]
     async fn opening_a_file_in_your_own_session_joins_it_and_appends_the_rest() {
         let kernel = kernel_with_three_files().await;
-        let (amy, model) = (PrincipalId::new(), PrincipalId::new());
-        let (first, _) = kernel.editor_open_list(&abc()[..2], Some(opener_for(amy))).await.unwrap();
+        let (ann, model) = (PrincipalId::new(), PrincipalId::new());
+        let (first, _) = kernel.editor_open_list(&abc()[..2], Some(opener_for(ann))).await.unwrap();
 
         let paths = vec!["/mem/c.txt".to_string(), "/mem/b.txt".to_string()];
-        let (joined, st) = kernel.editor_open_signaled(&paths, Some(opener_for(amy))).await.unwrap();
+        let (joined, st) = kernel.editor_open_signaled(&paths, Some(opener_for(ann))).await.unwrap();
         assert_eq!(joined, first, "the open lands on the existing session");
         assert_eq!((st.path.as_str(), st.arg_index, st.arg_count), ("/mem/b.txt", 1, 3));
-        let st = kernel.editor_keys(joined, ":args<CR>", amy).await.unwrap();
+        let st = kernel.editor_keys(joined, ":args<CR>", ann).await.unwrap();
         assert_eq!(st.message.as_deref(), Some("/mem/a.txt [/mem/b.txt] /mem/c.txt"));
 
         let (other, _) = kernel.editor_open_list(&abc()[1..2], Some(opener_for(model))).await.unwrap();
@@ -4402,13 +4402,13 @@ mod tests {
     #[tokio::test]
     async fn joining_keeps_a_dirty_current_buffer_hidden() {
         let kernel = kernel_with_three_files().await;
-        let amy = PrincipalId::new();
-        let (id, _) = kernel.editor_open_list(&abc(), Some(opener_for(amy))).await.unwrap();
-        kernel.editor_keys(id, "x", amy).await.unwrap();
+        let ann = PrincipalId::new();
+        let (id, _) = kernel.editor_open_list(&abc(), Some(opener_for(ann))).await.unwrap();
+        kernel.editor_keys(id, "x", ann).await.unwrap();
         let (joined, st) =
-            kernel.editor_open_list(&["/mem/c.txt".to_string()], Some(opener_for(amy))).await.unwrap();
+            kernel.editor_open_list(&["/mem/c.txt".to_string()], Some(opener_for(ann))).await.unwrap();
         assert_eq!((joined, st.path.as_str()), (id, "/mem/c.txt"));
-        let st = kernel.editor_keys(id, ":first<CR>", amy).await.unwrap();
+        let st = kernel.editor_keys(id, ":first<CR>", ann).await.unwrap();
         assert_eq!((st.text.as_str(), st.dirty), ("lpha\none", true));
     }
 

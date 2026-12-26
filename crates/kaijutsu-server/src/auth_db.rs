@@ -839,17 +839,17 @@ mod tests {
         let key = make_test_key();
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let hajime = PrincipalId::new();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
 
         db.add_key(hajime, &key, Some("bootstrap")).unwrap();
         db.update_last_used(&fingerprint).unwrap();
         assert!(db.get_key(&fingerprint).unwrap().unwrap().last_used_at.is_some());
 
-        db.rebind_key(amy, &key, Some("amy@zorak")).unwrap();
+        db.rebind_key(ann, &key, Some("ann@ember")).unwrap();
 
-        assert_eq!(db.authenticate(&fingerprint).unwrap(), Some(amy));
+        assert_eq!(db.authenticate(&fingerprint).unwrap(), Some(ann));
         let rebound = db.get_key(&fingerprint).unwrap().unwrap();
-        assert_eq!(rebound.comment.as_deref(), Some("amy@zorak"));
+        assert_eq!(rebound.comment.as_deref(), Some("ann@ember"));
         assert!(rebound.last_used_at.is_none(), "a fresh binding has no prior use");
 
         assert_eq!(db.list_all_keys().unwrap().len(), 1);

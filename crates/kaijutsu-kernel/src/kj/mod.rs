@@ -1584,7 +1584,7 @@ pub(crate) mod test_helpers {
             let reviewer = test_reviewer_principal();
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer,
-                name: "amy".to_string(),
+                name: "ann".to_string(),
                 created_at: 0,
                 retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: true,
@@ -1878,24 +1878,24 @@ pub(crate) mod test_helpers {
     }
 
     /// The test reviewer's root context, registered on first use: labeled
-    /// `amy`, played by the root character `amy`, with no parent. `amy` is
+    /// `ann`, played by the root character `ann`, with no parent. `ann` is
     /// the lineage root of every context registered under it.
     pub fn register_root_context(dispatcher: &KjDispatcher) -> ContextId {
-        let amy = test_reviewer_principal();
-        if let Some(root) = dispatcher.kernel_db().lock().find_context_by_label("amy").unwrap() {
+        let ann = test_reviewer_principal();
+        if let Some(root) = dispatcher.kernel_db().lock().find_context_by_label("ann").unwrap() {
             return root.context_id;
         }
-        let root = register_context(dispatcher, Some("amy"), None, amy);
-        dispatcher.kernel_db().lock().assign_test_review(root, Some(amy), None).unwrap();
+        let root = register_context(dispatcher, Some("ann"), None, ann);
+        dispatcher.kernel_db().lock().assign_test_review(root, Some(ann), None).unwrap();
         root
     }
 
-    /// Register a context under `amy`'s root context, so `amy` reviews its
+    /// Register a context under `ann`'s root context, so `ann` reviews its
     /// asks through the walk.
     pub fn register_rooted_context(dispatcher: &KjDispatcher, label: Option<&str>, created_by: PrincipalId) -> ContextId {
         let root = register_root_context(dispatcher);
         let context = register_context(dispatcher, label, Some(root), created_by);
-        // The creator runs it, as a context character under `amy`'s console.
+        // The creator runs it, as a context character under `ann`'s console.
         dispatcher.kernel_db().lock().assign_stand_in_character(context, created_by).unwrap();
         context
     }
@@ -1948,8 +1948,8 @@ pub(crate) mod test_helpers {
         caller
     }
 
-    /// A normal gate caller whose context exists under `amy`'s root context,
-    /// so its asks resolve `amy` as reviewer through the walk.
+    /// A normal gate caller whose context exists under `ann`'s root context,
+    /// so its asks resolve `ann` as reviewer through the walk.
     pub fn registered_caller(dispatcher: &KjDispatcher) -> KjCaller {
         let mut caller = test_caller();
         let root = register_root_context(dispatcher);
@@ -2856,9 +2856,9 @@ mod house_verb_tests {
         assert!(!result.message().contains(REFUSAL), "the performer was refused: {}", result.message());
         assert!(verbs_listed(&d.help_for(&performer)).contains(&s("ledger")));
 
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let mut owner = caller_with_context(house);
-        owner.inv.principal_id = amy;
+        owner.inv.principal_id = ann;
         let result = d.dispatch(&argv, &owner).await;
         assert!(result.message().contains(REFUSAL), "an owner without a user key got the verbs: {}", result.message());
         d.kernel().register_session_user_key(owner.inv.session_id, std::sync::Arc::new(|| true));

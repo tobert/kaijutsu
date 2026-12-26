@@ -245,7 +245,7 @@ mod tests {
             origin: kaijutsu_types::AskOrigin::ShellGate, context_id: None, description: String::new(),
             statements: Vec::new(), requester: None, performer: None, reviewer: None,
             created_at_ms: 0, decided_at_ms: None, tool_call_block_id: Some(call),
-            lineage_root: Some(kaijutsu_types::PrincipalRef { id: root, name: "amy".into() }),
+            lineage_root: Some(kaijutsu_types::PrincipalRef { id: root, name: "ann".into() }),
             has_exec_source: true,
         };
         let mut message = capnp::message::Builder::new_default();
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(block.get_seq(), 7);
         let who = r.get_lineage_root().unwrap();
         assert_eq!(who.get_id().unwrap(), root.as_bytes());
-        assert_eq!(who.get_name().unwrap().to_str().unwrap(), "amy");
+        assert_eq!(who.get_name().unwrap().to_str().unwrap(), "ann");
         assert!(r.get_has_exec_source());
 
         card.tool_call_block_id = None;

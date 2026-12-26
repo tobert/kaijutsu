@@ -4256,7 +4256,7 @@ mod tests {
 
     /// A ping's clock sample must reach the model the handle reads, and
     /// nothing else: before any ping the handle stamps with the local clock,
-    /// after one it stamps in the kernel's domain. The moltar↔zorak skew is
+    /// after one it stamps in the kernel's domain. The harbor↔ember skew is
     /// the case that matters — 100.9 s is far larger than every staleness
     /// bound in `kaijutsu-audio::timebase`, so a node that fails to learn it
     /// silently degrades every fold.
@@ -4685,7 +4685,7 @@ mod tests {
         let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
         actor.peer_registration = Some((
             PeerConfig {
-                nick: "amy".into(),
+                nick: "ann".into(),
                 instance: "inst-1".into(),
             },
             Some(peer_tx),
@@ -4707,7 +4707,7 @@ mod tests {
             actor.peer_registration.is_some(),
             "peer registration must survive close→cooldown so connect_handshake re-attaches"
         );
-        assert_eq!(actor.peer_registration.as_ref().unwrap().0.nick, "amy");
+        assert_eq!(actor.peer_registration.as_ref().unwrap().0.nick, "ann");
         assert!(
             actor.context_id.is_some(),
             "context_id must survive close→cooldown so connect_handshake re-joins it"

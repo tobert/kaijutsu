@@ -3311,7 +3311,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(3));
-        let root = register_context(&d, Some("amy"), None, principal);
+        let root = register_context(&d, Some("ann"), None, principal);
         pause().await;
         let parent = register_context(&d, Some("parent"), Some(root), principal);
         pause().await;
@@ -3332,9 +3332,9 @@ pub(crate) mod tests {
             .collect();
         let labels: Vec<&str> = lines
             .iter()
-            .map(|(_, l)| ["newcomer", "kid-a", "kid-b", "parent", "amy"].into_iter().find(|n| l.contains(n)).unwrap())
+            .map(|(_, l)| ["newcomer", "kid-a", "kid-b", "parent", "ann"].into_iter().find(|n| l.contains(n)).unwrap())
             .collect();
-        assert_eq!(labels, ["amy", "parent", "kid-a", "kid-b", "newcomer"], "{}", result.message());
+        assert_eq!(labels, ["ann", "parent", "kid-a", "kid-b", "newcomer"], "{}", result.message());
         let indent = |label: &str| lines[labels.iter().position(|l| *l == label).unwrap()].0;
         assert!(indent("kid-a") > indent("parent"), "{}", result.message());
         assert_eq!(indent("kid-a"), indent("kid-b"), "{}", result.message());
@@ -3452,7 +3452,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_supervisor_holder_can_change_the_egress_list_when_the_lineage_root_is_retired() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let lead = PrincipalId::new();
         let coder = PrincipalId::new();
         {
@@ -3473,7 +3473,7 @@ pub(crate) mod tests {
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
             db.conn_for_ledger().execute(
                 "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1",
-                [amy.as_bytes().as_slice()],
+                [ann.as_bytes().as_slice()],
             ).unwrap();
         }
         // The test is the egress authority a supervisor holder has, not a loadout: the
@@ -3491,7 +3491,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("no-overrides"), test_reviewer_principal());
         let caller = crate::kj::test_helpers::caller_with_context(context);
-        for flag in [vec![s("--reviewer"), s("amy")], vec![s("--clear-reviewer")], vec![s("--director"), s("amy")]] {
+        for flag in [vec![s("--reviewer"), s("ann")], vec![s("--clear-reviewer")], vec![s("--director"), s("ann")]] {
             let mut argv = vec![s("context"), s("set"), s(".")];
             argv.extend(flag.clone());
             let result = d.dispatch(&argv, &caller).await;
@@ -3505,9 +3505,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn context_info_shows_the_reviewer_of_a_context_with_no_performer() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let root = crate::kj::test_helpers::register_root_context(&d);
-        let bare = register_context(&d, Some("no-performer"), Some(root), amy);
+        let bare = register_context(&d, Some("no-performer"), Some(root), ann);
         d.kernel_db().lock().set_context_supervisor(bare, Some(root)).unwrap();
         assert_eq!(d.kernel_db().lock().get_context(bare).unwrap().unwrap().performer, None, "precondition");
         let caller = crate::kj::test_helpers::caller_with_context(bare);
@@ -3516,9 +3516,9 @@ pub(crate) mod tests {
 
         assert!(result.is_ok(), "{}", result.message());
         assert!(!result.message().contains("Reviewer error"), "{}", result.message());
-        assert!(result.message().contains("Reviewer: amy (supervisor)"), "{}", result.message());
+        assert!(result.message().contains("Reviewer: ann (supervisor)"), "{}", result.message());
         let KjResult::Ok { data: Some(data), .. } = result else { panic!("context info has data") };
-        assert_eq!(data["reviewer_name"], "amy");
+        assert_eq!(data["reviewer_name"], "ann");
         assert_eq!(data["reviewer_error"], serde_json::Value::Null);
     }
 
@@ -3549,7 +3549,7 @@ pub(crate) mod tests {
     async fn context_set_egress_allow_requires_the_one_authority_rule() {
         let d = test_dispatcher().await;
         let amy_id = test_reviewer_principal();
-        let amy = crate::kj::KjCaller {
+        let ann = crate::kj::KjCaller {
             privileged: true,
             ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy_id, None, kaijutsu_types::SessionId::new()))
         };
@@ -3561,24 +3561,24 @@ pub(crate) mod tests {
             }).unwrap();
         }
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-authority"), coder);
-        let amy = crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..amy.inv.clone() }, ..amy };
+        let ann = crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..ann.inv.clone() }, ..ann };
         d.kernel_db().lock().assign_test_review(context, Some(coder), Some(lead)).unwrap();
 
         // The played-by character cannot widen its own egress list.
-        let coder_call = amy.clone().with_actor(coder, Some(lead));
+        let coder_call = ann.clone().with_actor(coder, Some(lead));
         let refused = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &coder_call).await;
         assert!(!refused.is_ok());
         assert!(refused.message().contains("may change its egress list"), "{}", refused.message());
         assert!(d.kernel_db().lock().list_context_egress(context).unwrap().is_empty());
 
         // The context's effective reviewer (lead) may.
-        let lead_call = amy.clone().with_actor(lead, None);
+        let lead_call = ann.clone().with_actor(lead, None);
         let allowed = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &lead_call).await;
         assert!(allowed.is_ok(), "{}", allowed.message());
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
 
-        // The lineage root (amy) may too.
-        let allowed = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("example.org")], &amy).await;
+        // The lineage root (ann) may too.
+        let allowed = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("example.org")], &ann).await;
         assert!(allowed.is_ok(), "{}", allowed.message());
         assert_eq!(
             d.kernel_db().lock().list_context_egress(context).unwrap(),
@@ -3613,11 +3613,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn final_egress_assignment_rejects_authority_revoked_after_precheck() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let lead = PrincipalId::new();
         let coder = PrincipalId::new();
         let root = crate::kj::test_helpers::register_root_context(&d);
-        let context = register_context(&d, Some("stale-egress-reviewer"), Some(root), amy);
+        let context = register_context(&d, Some("stale-egress-reviewer"), Some(root), ann);
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
@@ -3646,7 +3646,7 @@ pub(crate) mod tests {
     /// `judge_max_tokens`. Returns the dispatcher, the seat and the shadow.
     async fn judge_shadow_fixture(judge_max_tokens: Option<i64>) -> (crate::kj::KjDispatcher, ContextId, ContextId) {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let banto = PrincipalId::new();
         let judge = PrincipalId::new();
         let db = d.kernel_db().lock();
@@ -3669,7 +3669,7 @@ pub(crate) mod tests {
         }).unwrap();
         drop(db);
         let seat = crate::kj::test_helpers::register_rooted_context(&d, Some("banto-seat"), banto);
-        let shadow = register_context(&d, Some("judge-banto-seat"), Some(seat), amy);
+        let shadow = register_context(&d, Some("judge-banto-seat"), Some(seat), ann);
         let db = d.kernel_db().lock();
         db.update_performer(seat, Some(banto)).unwrap();
         db.write_context_character(shadow, judge, Some(seat), None).unwrap();
@@ -3756,11 +3756,11 @@ pub(crate) mod tests {
         let _ = seat;
     }
 
-    /// Fixture for the authority rule: amy's console → banto's seat → a lane
+    /// Fixture for the authority rule: ann's console → banto's seat → a lane
     /// played by coder and a sibling lane played by sibling. Returns the
     /// lane and a caller factory (Operator, in the lane).
     fn authority_fixture(d: &crate::kj::KjDispatcher) -> (ContextId, [PrincipalId; 4], impl Fn(PrincipalId) -> crate::kj::KjCaller) {
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let [banto, coder, sibling] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (PrincipalId::new(), "judge")] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -3768,8 +3768,8 @@ pub(crate) mod tests {
             }).unwrap();
         }
         let seat = crate::kj::test_helpers::register_rooted_context(d, Some("banto-seat"), banto);
-        let lane = register_context(d, Some("lane"), Some(seat), amy);
-        let other = register_context(d, Some("other-lane"), Some(seat), amy);
+        let lane = register_context(d, Some("lane"), Some(seat), ann);
+        let other = register_context(d, Some("other-lane"), Some(seat), ann);
         {
             let db = d.kernel_db().lock();
             db.update_performer(lane, Some(coder)).unwrap();
@@ -3779,16 +3779,16 @@ pub(crate) mod tests {
             privileged: true,
             ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(actor, Some(lane), kaijutsu_types::SessionId::new()))
         };
-        (lane, [amy, banto, coder, sibling], caller)
+        (lane, [ann, banto, coder, sibling], caller)
     }
 
     /// `kj context set --egress-allow` follows the one rule: the lane's
-    /// supervisor holder (banto) and its lineage root (amy) may; the lane's own
+    /// supervisor holder (banto) and its lineage root (ann) may; the lane's own
     /// performer and a sibling may not, and the refusal names the rule.
     #[tokio::test]
     async fn context_set_egress_follows_the_one_authority_rule() {
         let d = test_dispatcher().await;
-        let (lane, [amy, banto, coder, sibling], caller) = authority_fixture(&d);
+        let (lane, [ann, banto, coder, sibling], caller) = authority_fixture(&d);
         let lane_ref = lane.to_hex();
         for refused in [coder, sibling] {
             for (argv, act) in [
@@ -3797,7 +3797,7 @@ pub(crate) mod tests {
                 let result = d.dispatch(&argv, &caller(refused)).await;
                 assert!(!result.is_ok(), "{argv:?}");
                 assert_eq!(result.message(), format!(
-                    "kj context set: only lane ({})'s supervisor (banto) or its lineage root (amy) may {act}", lane.short()
+                    "kj context set: only lane ({})'s supervisor (banto) or its lineage root (ann) may {act}", lane.short()
                 ));
             }
         }
@@ -3805,7 +3805,7 @@ pub(crate) mod tests {
         assert_eq!(row.performer, Some(coder));
         assert!(d.kernel_db().lock().list_context_egress(lane).unwrap().is_empty());
 
-        for (allowed, host) in [(banto, "crates.io"), (amy, "example.org")] {
+        for (allowed, host) in [(banto, "crates.io"), (ann, "example.org")] {
             let egress = d.dispatch(&[s("context"), s("set"), lane_ref.clone(), s("--egress-allow"), s(host)], &caller(allowed)).await;
             assert!(egress.is_ok(), "{}", egress.message());
         }
@@ -3820,7 +3820,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let (lane, [_amy, banto, coder, sibling], caller) = authority_fixture(&d);
         let confirmed = |actor| crate::kj::KjCaller { confirmed: true, ..caller(actor) };
-        let rule = |act: &str| format!("only lane ({})'s supervisor (banto) or its lineage root (amy) may {act}", lane.short());
+        let rule = |act: &str| format!("only lane ({})'s supervisor (banto) or its lineage root (ann) may {act}", lane.short());
         let rotate = d.dispatch(&[s("context"), s("rotate"), lane.to_hex()], &caller(sibling)).await;
         assert!(!rotate.is_ok());
         assert_eq!(rotate.message(), format!("kj context rotate: {}; its performer may also rotate it", rule("rotate it")));
@@ -3828,7 +3828,7 @@ pub(crate) mod tests {
         let archive = d.dispatch(&[s("context"), s("archive"), lane.to_hex()], &confirmed(sibling)).await;
         assert!(!archive.is_ok());
         assert_eq!(archive.message(), format!(
-            "kj context archive: only lane ({})'s supervisor (banto), its own performer (coder), or its lineage root (amy) may archive it",
+            "kj context archive: only lane ({})'s supervisor (banto), its own performer (coder), or its lineage root (ann) may archive it",
             lane.short()
         ));
         assert!(!d.kernel_db().lock().get_context(lane).unwrap().unwrap().is_archived());
@@ -4087,21 +4087,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_root_outside_the_lineage_cannot_change_the_egress_list() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let bob = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: bob, name: "bob".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
         }).unwrap();
-        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("routed"), amy);
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("routed"), ann);
         let caller = |actor| crate::kj::KjCaller {
             privileged: true,
             ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(actor, Some(context), kaijutsu_types::SessionId::new()))
         };
         let allow = [s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")];
         let refused = d.dispatch(&allow, &caller(bob)).await;
-        assert!(!refused.is_ok() && refused.message().contains("or its lineage root (amy) may change its egress list"), "{}", refused.message());
+        assert!(!refused.is_ok() && refused.message().contains("or its lineage root (ann) may change its egress list"), "{}", refused.message());
         assert!(d.kernel_db().lock().list_context_egress(context).unwrap().is_empty());
-        let by_root = d.dispatch(&allow, &caller(amy)).await;
+        let by_root = d.dispatch(&allow, &caller(ann)).await;
         assert!(by_root.is_ok(), "{}", by_root.message());
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
     }
@@ -4140,21 +4140,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: amy, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            principal_id: ann, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        d.kernel_db().lock().update_character_root(amy, true).unwrap();
-        let context = register_context(&d, Some("owner-root"), None, amy);
-        d.kernel_db().lock().update_performer(context, Some(amy)).unwrap();
+        d.kernel_db().lock().update_character_root(ann, true).unwrap();
+        let context = register_context(&d, Some("owner-root"), None, ann);
+        d.kernel_db().lock().update_performer(context, Some(ann)).unwrap();
         let caller = crate::kj::KjCaller {
             privileged: true,
-            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy, Some(context), kaijutsu_types::SessionId::new()))
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(ann, Some(context), kaijutsu_types::SessionId::new()))
         };
         let created = d.dispatch(&[s("context"), s("create"), s("owner"), s("--name"), s("owner-lane")], &caller).await;
         assert!(created.is_ok(), "a person performs a context under their root console: {}", created.message());
         let lane = d.kernel_db().lock().find_context_by_label("owner-lane").unwrap().expect("the context exists");
-        assert_eq!(d.kernel_db().lock().context_character(lane.context_id).unwrap().unwrap().principal_id, amy);
+        assert_eq!(d.kernel_db().lock().context_character(lane.context_id).unwrap().unwrap().principal_id, ann);
         assert_eq!(lane.supervisor_ctx, Some(context), "it answers to the context it was opened from");
     }
 
@@ -4165,16 +4165,16 @@ pub(crate) mod tests {
     async fn a_root_character_performs_a_shell_child_under_its_own_root() {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: amy, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            principal_id: ann, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        d.kernel_db().lock().update_character_root(amy, true).unwrap();
-        let context = register_context(&d, Some("owner-root"), None, amy);
-        d.kernel_db().lock().update_performer(context, Some(amy)).unwrap();
+        d.kernel_db().lock().update_character_root(ann, true).unwrap();
+        let context = register_context(&d, Some("owner-root"), None, ann);
+        d.kernel_db().lock().update_performer(context, Some(ann)).unwrap();
         let caller = crate::kj::KjCaller {
             privileged: true,
-            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy, Some(context), kaijutsu_types::SessionId::new()))
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(ann, Some(context), kaijutsu_types::SessionId::new()))
         };
         let created = d.dispatch(
             &[s("context"), s("create"), s("owner"), s("--name"), s("owner-root-shell")],
@@ -4182,7 +4182,7 @@ pub(crate) mod tests {
         ).await;
         assert!(created.is_ok(), "a root performs its own shell child: {}", created.message());
         let shell = d.kernel_db().lock().find_context_by_label("owner-root-shell").unwrap().expect("the shell exists");
-        assert_eq!(d.kernel_db().lock().context_character(shell.context_id).unwrap().unwrap().principal_id, amy);
+        assert_eq!(d.kernel_db().lock().context_character(shell.context_id).unwrap().unwrap().principal_id, ann);
         // The shell child runs the person's own directory, and so carries
         // the person's whole loadout, the shell facades among it.
         let runs = approval_ledger::rc_runs::list_runs(d.kernel_db().lock().conn_for_ledger()).unwrap();
@@ -4221,7 +4221,7 @@ pub(crate) mod tests {
     /// `kj context info` shows the egress list — an explicit "none" when
     /// empty, then the granted hosts after `--egress-allow`. The caller
     /// must be the context's lineage root to grant it, so this runs as
-    /// `amy`, `register_rooted_context`'s root character.
+    /// `ann`, `register_rooted_context`'s root character.
     #[tokio::test]
     async fn context_info_shows_the_egress_list() {
         let d = test_dispatcher().await;
@@ -4277,7 +4277,7 @@ pub(crate) mod tests {
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.principal_id, name: s("amy"), created_at: 1,
+            principal_id: caller.inv.principal_id, name: s("ann"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let parent = register_context(&d, Some("parent-operator"), None, caller.inv.principal_id);
@@ -4356,10 +4356,10 @@ pub(crate) mod tests {
         d.set_self_arc();
         let mut caller = test_caller();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.principal_id, name: s("amy"), created_at: 1,
+            principal_id: caller.inv.principal_id, name: s("ann"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
         }).unwrap();
-        let root = register_context(&d, Some("amy"), None, caller.inv.principal_id);
+        let root = register_context(&d, Some("ann"), None, caller.inv.principal_id);
         d.kernel_db().lock().assign_test_review(root, Some(caller.inv.principal_id), None).unwrap();
         caller.inv.context_id = Some(root);
         for (index, name) in ["two words", "O'Brien", "null", "$literal", "1.0"].into_iter().enumerate() {
@@ -4408,26 +4408,26 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn context_create_requires_operator_with_or_without_as() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let coder = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
+        crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), ann);
         // A caller context with no binding row holds no capability.
         let bare = ContextId::new();
         {
             let db = d.kernel_db().lock();
-            let ws = db.get_or_create_default_workspace(amy).unwrap();
+            let ws = db.get_or_create_default_workspace(ann).unwrap();
             db.insert_context_with_document(&crate::kernel_db::ContextRow {
                 context_id: bare, label: Some(s("bare-caller")), system_prompt: None,
-                context_state: ContextState::Live, created_at: 1, created_by: amy,
+                context_state: ContextState::Live, created_at: 1, created_by: ann,
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
                 concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
                 origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
         }
-        let caller = caller_with_context(bare).with_actor(amy, None);
+        let caller = caller_with_context(bare).with_actor(ann, None);
         let refused = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("assign-lane"), s("--parent"), s("assign-parent")], &caller).await;
         assert!(!refused.is_ok(), "{}", refused.message());
         assert!(refused.message().contains("operator"), "{}", refused.message());
@@ -4443,15 +4443,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn context_create_as_requires_a_live_character_caller() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let coder = PrincipalId::new();
         let ghost = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
-        // A supervisor must be held by someone; amy performs the parent.
-        d.kernel_db().lock().update_performer(parent, Some(amy)).unwrap();
+        let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), ann);
+        // A supervisor must be held by someone; ann performs the parent.
+        d.kernel_db().lock().update_performer(parent, Some(ann)).unwrap();
         let mut caller = test_caller();
         caller.inv.context_id = Some(parent);
         let characterless = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ghost-lane")], &caller).await;
@@ -4465,7 +4465,7 @@ pub(crate) mod tests {
         assert!(!retired.is_ok() && retired.message().contains("retired"), "{}", retired.message());
         assert!(d.kernel_db().lock().resolve_context("ghost-lane").is_err(), "a refusal creates nothing");
 
-        let assigned = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("amy-lane")], &caller.with_actor(amy, None)).await;
+        let assigned = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ann-lane")], &caller.with_actor(ann, None)).await;
         assert!(assigned.is_ok(), "a live character directs what it assigns: {}", assigned.message());
     }
 
@@ -4495,7 +4495,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn final_context_insert_rejects_a_performer_retired_after_validation() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
@@ -4514,7 +4514,7 @@ pub(crate) mod tests {
             system_prompt: None,
             context_state: ContextState::Live,
             created_at: 1,
-            created_by: amy,
+            created_by: ann,
             forked_from: None,
             fork_kind: None,
             archived_at: None,
@@ -4539,7 +4539,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn final_context_insert_rejects_a_performer_nobody_can_review() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
@@ -4558,7 +4558,7 @@ pub(crate) mod tests {
             system_prompt: None,
             context_state: ContextState::Live,
             created_at: 1,
-            created_by: amy,
+            created_by: ann,
             forked_from: None,
             fork_kind: None,
             archived_at: None,
@@ -4573,7 +4573,7 @@ pub(crate) mod tests {
             origin_host: None,
             performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
-        let top = register_context(&d, Some("held-by-performer"), None, amy);
+        let top = register_context(&d, Some("held-by-performer"), None, ann);
         d.kernel_db().lock().assign_stand_in_character(top, performer).unwrap();
         let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: Some(top) }).unwrap_err();
         assert!(error.to_string().contains("nobody reviews") && error.to_string().contains("reviewer-changed-after-validation"), "{error}");
@@ -4588,8 +4588,8 @@ pub(crate) mod tests {
     async fn a_root_console_is_not_archived() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
-        let amy = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
-        let caller = { let base = test_caller(); crate::kj::KjCaller { confirmed: true, inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, context_id: Some(root), ..base.inv.clone() }, ..base } };
+        let ann = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
+        let caller = { let base = test_caller(); crate::kj::KjCaller { confirmed: true, inv: crate::invocation::Invocation { principal_id: ann, actor_id: ann, context_id: Some(root), ..base.inv.clone() }, ..base } };
         let refused = d.dispatch(&[s("context"), s("archive"), root.to_hex()], &caller).await;
         assert!(!refused.is_ok(), "a root console was archived");
         assert!(refused.message().contains("root console") && refused.message().contains("kj context rotate"), "{}", refused.message());
@@ -4631,15 +4631,15 @@ pub(crate) mod tests {
     async fn a_person_starts_a_actor_under_their_console_and_rotates_it() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
-        let amy = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
+        let ann = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
         let row = |label: &str| crate::kernel_db::ContextRow {
             context_id: ContextId::new(), label: Some(label.to_string()), system_prompt: None, context_state: ContextState::Live,
-            created_at: 1, created_by: amy, forked_from: None, fork_kind: None, archived_at: None,
+            created_at: 1, created_by: ann, forked_from: None, fork_kind: None, archived_at: None,
             workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let actor = row("root-kohai");
-        insert_new_context_checked(&d.kernel_db().lock(), &actor, CharacterPlacement::Start { performer: amy, supervisor: Some(root) })
+        insert_new_context_checked(&d.kernel_db().lock(), &actor, CharacterPlacement::Start { performer: ann, supervisor: Some(root) })
             .expect("a person performs a kohai under their own console");
 
         let successor = row("root-successor");
@@ -5455,18 +5455,18 @@ pub(crate) mod tests {
         assert_eq!(db.get_context(ctx).unwrap().unwrap().paused_at, None);
     }
 
-    /// The house as `kaijutsu-server bootstrap` builds it. amy (a root)
-    /// plays her root console `amy` (her sheet's `root_ctx`); the console
+    /// The house as `kaijutsu-server bootstrap` builds it. ann (a root)
+    /// plays her root console `ann` (her sheet's `root_ctx`); the console
     /// (her sheet's `console_ctx`) sits under it, played by the model
     /// character `rootbot`; banto plays the director seat `banto` under
-    /// `amy`, and coder plays `lane` under banto's seat. bob (another root)
+    /// `ann`, and coder plays `lane` under banto's seat. bob (another root)
     /// plays his root console `bob`, and `elsewhere` is a worker in bob's
     /// lineage, played by `other`. The rules read the pointers and the
     /// performers. The root, console, and director
     /// seats hold Operator, as their rc grants it; the workers do not.
     struct PlacementFixture {
         d: std::sync::Arc<crate::kj::KjDispatcher>,
-        amy: PrincipalId,
+        ann: PrincipalId,
         rootbot: PrincipalId,
         banto: PrincipalId,
         coder: PrincipalId,
@@ -5483,16 +5483,16 @@ pub(crate) mod tests {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         d.kernel().broker().set_kj_dispatcher(&d).await;
-        let [amy, rootbot, banto, coder, bob, other] = std::array::from_fn(|_| PrincipalId::new());
-        let root = register_context(&d, Some("amy"), None, amy);
-        let console = register_context(&d, Some("console"), Some(root), amy);
-        let seat = register_context(&d, Some("banto"), Some(root), amy);
+        let [ann, rootbot, banto, coder, bob, other] = std::array::from_fn(|_| PrincipalId::new());
+        let root = register_context(&d, Some("ann"), None, ann);
+        let console = register_context(&d, Some("console"), Some(root), ann);
+        let seat = register_context(&d, Some("banto"), Some(root), ann);
         let lane = register_context(&d, Some("lane"), Some(seat), banto);
         let bob_root = register_context(&d, Some("bob"), None, bob);
         let elsewhere = register_context(&d, Some("elsewhere"), Some(bob_root), bob);
         let mut db = d.kernel_db().lock();
         for (principal_id, name, root) in [
-            (amy, "placement-amy", true), (rootbot, "placement-rootbot", false), (banto, "placement-banto", false),
+            (ann, "placement-ann", true), (rootbot, "placement-rootbot", false), (banto, "placement-banto", false),
             (coder, "placement-coder", false), (bob, "placement-bob", true), (other, "placement-other", false),
         ] {
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
@@ -5500,13 +5500,13 @@ pub(crate) mod tests {
             }).unwrap();
         }
         for (context, performer) in [
-            (root, amy), (console, rootbot), (seat, banto), (lane, coder), (bob_root, bob), (elsewhere, other),
+            (root, ann), (console, rootbot), (seat, banto), (lane, coder), (bob_root, bob), (elsewhere, other),
         ] {
             db.update_performer(context, Some(performer)).unwrap();
         }
-        db.set_character_root_ctx(amy, Some(root)).unwrap();
+        db.set_character_root_ctx(ann, Some(root)).unwrap();
         db.set_character_root_ctx(bob, Some(bob_root)).unwrap();
-        db.set_character_console_ctx(amy, Some(console)).unwrap();
+        db.set_character_console_ctx(ann, Some(console)).unwrap();
         let mut operator = crate::mcp::ContextToolBinding::new();
         operator.grant(crate::mcp::Capability::Operator);
         let mut worker = crate::mcp::ContextToolBinding::new();
@@ -5518,7 +5518,7 @@ pub(crate) mod tests {
             db.upsert_context_binding(context, binding).unwrap();
         }
         drop(db);
-        PlacementFixture { d, amy, rootbot, banto, coder, bob, root, console, seat, lane, bob_root, elsewhere }
+        PlacementFixture { d, ann, rootbot, banto, coder, bob, root, console, seat, lane, bob_root, elsewhere }
     }
 
     fn placement_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
@@ -5555,15 +5555,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_human_root_places_any_context() {
         let f = placement_fixture().await;
-        let amy = placement_caller(f.root, f.amy);
-        for target in ["lane", "elsewhere", "banto", "console", "bob", "amy"] {
+        let ann = placement_caller(f.root, f.ann);
+        for target in ["lane", "elsewhere", "banto", "console", "bob", "ann"] {
             for verb in ["promote", "demote", "demote"] {
-                let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &amy).await;
+                let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &ann).await;
                 assert!(result.is_ok(), "a human root may {verb} {target}: {}", result.message());
             }
         }
         for target in ["lane", "banto", "console"] {
-            let result = f.d.dispatch(&[s("context"), s("conclude"), s(target)], &amy).await;
+            let result = f.d.dispatch(&[s("context"), s("conclude"), s(target)], &ann).await;
             assert!(result.is_ok(), "a human root may conclude {target}: {}", result.message());
         }
         assert!(placement_row(&f, f.root).demoted_at.is_some());
@@ -5575,8 +5575,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn nobody_concludes_a_human_root() {
         let f = placement_fixture().await;
-        for (caller, who) in [(placement_caller(f.root, f.amy), "amy"), (placement_caller(f.console, f.rootbot), "console")] {
-            let result = f.d.dispatch(&[s("context"), s("conclude"), s("amy")], &caller).await;
+        for (caller, who) in [(placement_caller(f.root, f.ann), "ann"), (placement_caller(f.console, f.rootbot), "console")] {
+            let result = f.d.dispatch(&[s("context"), s("conclude"), s("ann")], &caller).await;
             assert!(!result.is_ok(), "{who} may not conclude a human root: {}", result.message());
             assert!(result.message().contains("rotate"), "the refusal names the alternative: {}", result.message());
         }
@@ -5603,7 +5603,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_director_is_refused_on_its_own_seat() {
         let f = placement_fixture().await;
-        let second = register_context(&f.d, Some("banto-2"), Some(f.root), f.amy);
+        let second = register_context(&f.d, Some("banto-2"), Some(f.root), f.ann);
         f.d.kernel_db().lock().update_performer(second, Some(f.banto)).unwrap();
         let banto = placement_caller(f.seat, f.banto);
         for (target, id) in [("banto", f.seat), ("banto-2", second)] {
@@ -5628,7 +5628,7 @@ pub(crate) mod tests {
             let other = f.d.dispatch(&[s("context"), s(verb), s("elsewhere")], &coder).await;
             assert!(!other.is_ok(), "coder may not {verb} elsewhere: {}", other.message());
             assert!(other.message().contains("'operator'"), "the refusal names the capability: {}", other.message());
-            assert!(other.message().contains("placement-banto, who performs this context's supervisor, or placement-amy, this context's lineage root, \
+            assert!(other.message().contains("placement-banto, who performs this context's supervisor, or placement-ann, this context's lineage root, \
                 or the console"), "the refusal names who answers for the lane: {}", other.message());
             assert!(!other.message().contains("director"), "{}", other.message());
 
@@ -5648,7 +5648,7 @@ pub(crate) mod tests {
     async fn only_root_places_a_root_or_the_console() {
         let f = placement_fixture().await;
         let banto = placement_caller(f.seat, f.banto);
-        for (target, id) in [("amy", f.root), ("console", f.console), ("bob", f.bob_root)] {
+        for (target, id) in [("ann", f.root), ("console", f.console), ("bob", f.bob_root)] {
             for verb in ["promote", "demote", "conclude"] {
                 let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &banto).await;
                 assert!(!result.is_ok(), "the director may not {verb} {target}: {}", result.message());
@@ -5658,14 +5658,14 @@ pub(crate) mod tests {
         }
 
         let console = placement_caller(f.console, f.rootbot);
-        for (verb, target) in [("demote", "amy"), ("demote", "bob")] {
+        for (verb, target) in [("demote", "ann"), ("demote", "bob")] {
             let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &console).await;
             assert!(!result.is_ok(), "the console may not {verb} {target}: {}", result.message());
             assert!(result.message().contains("only a person"), "{}", result.message());
         }
         let result = f.d.dispatch(&[s("context"), s("demote"), s("console")], &console).await;
         assert!(!result.is_ok(), "the console may not demote itself: {}", result.message());
-        assert!(result.message().contains("amy's console") && result.message().contains("only placement-amy"), "{}", result.message());
+        assert!(result.message().contains("ann's console") && result.message().contains("only placement-ann"), "{}", result.message());
         for id in [f.root, f.bob_root, f.console] {
             assert!(placement_unchanged(&placement_row(&f, id)), "a refusal changes nothing");
         }
@@ -5688,23 +5688,23 @@ pub(crate) mod tests {
         assert!(archive.message().contains("'operator'"), "{}", archive.message());
         assert!(placement_unchanged(&placement_row(&f, f.lane)));
 
-        let mut amy = placement_caller(f.lane, f.amy);
+        let mut ann = placement_caller(f.lane, f.ann);
         for verb in ["promote", "demote", "demote"] {
-            let result = f.d.dispatch(&[s("context"), s(verb), s("lane")], &amy).await;
-            assert!(result.is_ok(), "amy may {verb} the lane from inside it: {}", result.message());
+            let result = f.d.dispatch(&[s("context"), s(verb), s("lane")], &ann).await;
+            assert!(result.is_ok(), "ann may {verb} the lane from inside it: {}", result.message());
         }
         for (verb, target) in [("demote", "console"), ("conclude", "console"), ("demote", "banto")] {
-            let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &amy).await;
-            assert!(result.is_ok(), "amy may {verb} {target} from the lane: {}", result.message());
+            let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &ann).await;
+            assert!(result.is_ok(), "ann may {verb} {target} from the lane: {}", result.message());
         }
-        let conclude = f.d.dispatch(&[s("context"), s("conclude"), s("amy")], &amy).await;
+        let conclude = f.d.dispatch(&[s("context"), s("conclude"), s("ann")], &ann).await;
         assert!(!conclude.is_ok(), "nobody concludes a human root: {}", conclude.message());
 
-        let latched = f.d.dispatch(&[s("context"), s("archive"), s("lane")], &amy).await;
+        let latched = f.d.dispatch(&[s("context"), s("archive"), s("lane")], &ann).await;
         assert!(latched.is_latch(), "archive still needs --confirm: {latched:?}");
-        amy.confirmed = true;
-        let archived = f.d.dispatch(&[s("context"), s("archive"), s("lane")], &amy).await;
-        assert!(archived.is_ok(), "amy may archive the lane from inside it: {}", archived.message());
+        ann.confirmed = true;
+        let archived = f.d.dispatch(&[s("context"), s("archive"), s("lane")], &ann).await;
+        assert!(archived.is_ok(), "ann may archive the lane from inside it: {}", archived.message());
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
@@ -5857,8 +5857,8 @@ pub(crate) mod tests {
             binding.grant(crate::mcp::Capability::Supervise);
             db.upsert_context_binding(f.lane, &binding).unwrap();
         }
-        let amy = placement_caller(f.lane, f.amy);
-        let result = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &amy).await;
+        let ann = placement_caller(f.lane, f.ann);
+        let result = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &ann).await;
         assert!(!result.message().contains("not spawnable"), "{}", result.message());
     }
 
@@ -5877,8 +5877,8 @@ pub(crate) mod tests {
         assert!(!refused.is_ok(), "the lane's model seat may not rotate it: {}", refused.message());
         assert!(refused.message().contains("'operator'"), "{}", refused.message());
 
-        let amy = placement_caller(f.lane, f.amy);
-        let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("lane")], &amy).await;
+        let ann = placement_caller(f.lane, f.ann);
+        let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("lane")], &ann).await;
         assert!(
             !rotated.message().contains("'operator'"),
             "a live root character needs no capability to rotate: {}",
@@ -5891,9 +5891,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_retired_root_character_has_no_root_privilege() {
         let f = placement_fixture().await;
-        f.d.kernel_db().lock().retire_character(f.amy, 2).unwrap();
-        let amy = placement_caller(f.lane, f.amy);
-        let result = f.d.dispatch(&[s("context"), s("demote"), s("elsewhere")], &amy).await;
+        f.d.kernel_db().lock().retire_character(f.ann, 2).unwrap();
+        let ann = placement_caller(f.lane, f.ann);
+        let result = f.d.dispatch(&[s("context"), s("demote"), s("elsewhere")], &ann).await;
         assert!(!result.is_ok(), "a retired root has no privilege: {}", result.message());
         assert!(placement_unchanged(&placement_row(&f, f.elsewhere)));
     }
@@ -5905,7 +5905,7 @@ pub(crate) mod tests {
         let banto = placement_caller(f.root, f.banto);
         for (verb, target) in [("demote", "console"), ("conclude", "console"), ("demote", "bob")] {
             let result = f.d.dispatch(&[s("context"), s(verb), s(target)], &banto).await;
-            assert!(!result.is_ok(), "banto may not {verb} {target} from amy's root console: {}", result.message());
+            assert!(!result.is_ok(), "banto may not {verb} {target} from ann's root console: {}", result.message());
         }
         for id in [f.console, f.bob_root] {
             assert!(placement_unchanged(&placement_row(&f, id)), "a refusal changes nothing");
@@ -5916,13 +5916,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_console_labeled_context_no_sheet_names_is_not_the_console() {
         let f = placement_fixture().await;
-        let other = register_context(&f.d, Some("console-2"), Some(f.root), f.amy);
+        let other = register_context(&f.d, Some("console-2"), Some(f.root), f.ann);
         {
             let db = f.d.kernel_db().lock();
             db.update_performer(other, Some(f.rootbot)).unwrap();
         }
         let impostor = placement_caller(other, f.rootbot);
-        let result = f.d.dispatch(&[s("context"), s("promote"), s("amy")], &impostor).await;
+        let result = f.d.dispatch(&[s("context"), s("promote"), s("ann")], &impostor).await;
         assert!(!result.is_ok(), "a console-labeled context no sheet names is not the console: {}", result.message());
         assert!(result.message().contains("root console"), "the refusal names the pointer: {}", result.message());
         assert!(placement_unchanged(&placement_row(&f, f.root)));
@@ -5938,8 +5938,8 @@ pub(crate) mod tests {
         bob.confirmed = true;
         for verb in ["demote", "conclude", "archive"] {
             let result = f.d.dispatch(&[s("context"), s(verb), s("console")], &bob).await;
-            assert!(!result.is_ok(), "bob may not {verb} amy's console: {}", result.message());
-            assert!(result.message().contains("only placement-amy"), "{}", result.message());
+            assert!(!result.is_ok(), "bob may not {verb} ann's console: {}", result.message());
+            assert!(result.message().contains("only placement-ann"), "{}", result.message());
         }
         let mut rootbot = placement_caller(f.console, f.rootbot);
         rootbot.confirmed = true;
@@ -5950,27 +5950,27 @@ pub(crate) mod tests {
         let promoted = f.d.dispatch(&[s("context"), s("promote"), s("console")], &bob).await;
         assert!(promoted.is_ok(), "another person may still promote the console: {}", promoted.message());
 
-        let mut amy = placement_caller(f.lane, f.amy);
-        amy.confirmed = true;
+        let mut ann = placement_caller(f.lane, f.ann);
+        ann.confirmed = true;
         for verb in ["demote", "conclude", "archive"] {
-            let result = f.d.dispatch(&[s("context"), s(verb), s("console")], &amy).await;
-            assert!(result.is_ok(), "amy may {verb} her console from a lane: {}", result.message());
+            let result = f.d.dispatch(&[s("context"), s(verb), s("console")], &ann).await;
+            assert!(result.is_ok(), "ann may {verb} her console from a lane: {}", result.message());
         }
         assert!(placement_row(&f, f.console).is_archived());
-        assert_eq!(f.d.kernel_db().lock().get_character(f.amy).unwrap().unwrap().console_ctx, None, "the archive cleared the pointer");
+        assert_eq!(f.d.kernel_db().lock().get_character(f.ann).unwrap().unwrap().console_ctx, None, "the archive cleared the pointer");
     }
 
     /// Demoting past the rim into archive still refuses root consoles.
     #[tokio::test]
     async fn the_demote_step_that_archives_refuses_a_root_console() {
         let f = placement_fixture().await;
-        let amy = placement_caller(f.lane, f.amy);
-        let mut confirmed = amy.clone();
+        let ann = placement_caller(f.lane, f.ann);
+        let mut confirmed = ann.clone();
         confirmed.confirmed = true;
-        for (target, id) in [("amy", f.root), ("bob", f.bob_root)] {
-            let demoted = f.d.dispatch(&[s("context"), s("demote"), s(target)], &amy).await;
+        for (target, id) in [("ann", f.root), ("bob", f.bob_root)] {
+            let demoted = f.d.dispatch(&[s("context"), s("demote"), s(target)], &ann).await;
             assert!(demoted.is_ok() && demoted.message().contains("demoted"), "{}", demoted.message());
-            for caller in [&amy, &confirmed] {
+            for caller in [&ann, &confirmed] {
                 let refused = f.d.dispatch(&[s("context"), s("demote"), s(target)], caller).await;
                 assert!(matches!(refused, KjResult::Err(_)), "demote must not archive root console {target}: {refused:?}");
                 assert!(
@@ -5982,7 +5982,7 @@ pub(crate) mod tests {
             }
         }
         let db = f.d.kernel_db().lock();
-        assert_eq!(db.get_character(f.amy).unwrap().unwrap().root_ctx, Some(f.root));
+        assert_eq!(db.get_character(f.ann).unwrap().unwrap().root_ctx, Some(f.root));
         assert_eq!(db.get_character(f.bob).unwrap().unwrap().root_ctx, Some(f.bob_root));
     }
 
@@ -5991,14 +5991,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn another_person_archives_the_console_of_a_retired_person() {
         let f = placement_fixture().await;
-        let hub = f.d.ensure_mcp_hub(f.amy).unwrap();
+        let hub = f.d.ensure_mcp_hub(f.ann).unwrap();
         // Only a live person retires a person.
         let mut retire = test_caller();
         retire.inv.actor_id = f.bob;
         retire.confirmed = true;
-        let retired = f.d.dispatch(&[s("character"), s("retire"), s("placement-amy")], &retire).await;
+        let retired = f.d.dispatch(&[s("character"), s("retire"), s("placement-ann")], &retire).await;
         assert!(retired.is_ok(), "{}", retired.message());
-        let sheet = f.d.kernel_db().lock().get_character(f.amy).unwrap().unwrap();
+        let sheet = f.d.kernel_db().lock().get_character(f.ann).unwrap().unwrap();
         assert_eq!((sheet.console_ctx, sheet.mcp_hub_ctx, sheet.root_ctx), (None, None, None), "retirement clears the pointers");
         assert!(!placement_row(&f, f.console).is_archived(), "banto performs the console, so retirement leaves it");
         assert!(!placement_row(&f, hub).is_archived(), "the hub has no performer, so retirement leaves it");
@@ -6044,8 +6044,8 @@ pub(crate) mod tests {
         let f = placement_fixture().await;
         {
             let db = f.d.kernel_db().lock();
-            db.retire_character(f.amy, 2).unwrap();
-            db.set_character_console_ctx(f.amy, Some(f.console)).unwrap();
+            db.retire_character(f.ann, 2).unwrap();
+            db.set_character_console_ctx(f.ann, Some(f.console)).unwrap();
         }
         let banto = placement_caller(f.seat, f.banto);
         let refused = f.d.dispatch(&[s("context"), s("demote"), s("console")], &banto).await;
@@ -6068,13 +6068,13 @@ pub(crate) mod tests {
             "UPDATE characters SET console_ctx = ?1 WHERE principal_id = ?2",
             rusqlite::params![f.console.as_bytes().to_vec(), f.bob.as_bytes().to_vec()],
         ).unwrap();
-        let mut amy = placement_caller(f.lane, f.amy);
-        amy.confirmed = true;
+        let mut ann = placement_caller(f.lane, f.ann);
+        ann.confirmed = true;
         for verb in ["demote", "conclude", "archive"] {
-            let result = f.d.dispatch(&[s("context"), s(verb), s("console")], &amy).await;
+            let result = f.d.dispatch(&[s("context"), s(verb), s("console")], &ann).await;
             assert!(!result.is_ok(), "two owners refuse {verb}: {}", result.message());
             assert!(
-                result.message().contains("placement-amy") && result.message().contains("placement-bob"),
+                result.message().contains("placement-ann") && result.message().contains("placement-bob"),
                 "the refusal names both sheets: {}", result.message()
             );
         }
@@ -6085,27 +6085,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_mcp_hub_with_live_sessions_is_not_archived() {
         let f = placement_fixture().await;
-        let hub = f.d.ensure_mcp_hub(f.amy).unwrap();
-        let session = register_context(&f.d, Some("mcp-session"), Some(hub), f.amy);
+        let hub = f.d.ensure_mcp_hub(f.ann).unwrap();
+        let session = register_context(&f.d, Some("mcp-session"), Some(hub), f.ann);
         f.d.kernel_db().lock().update_performer(session, Some(f.coder)).unwrap();
-        let mut amy = placement_caller(f.root, f.amy);
-        amy.confirmed = true;
+        let mut ann = placement_caller(f.root, f.ann);
+        ann.confirmed = true;
         for verb in ["archive", "demote"] {
             if verb == "demote" {
-                let demoted = f.d.dispatch(&[s("context"), s("demote"), s("mcp/placement-amy")], &amy).await;
+                let demoted = f.d.dispatch(&[s("context"), s("demote"), s("mcp/placement-ann")], &ann).await;
                 assert!(demoted.is_ok(), "{}", demoted.message());
             }
-            let refused = f.d.dispatch(&[s("context"), s(verb), s("mcp/placement-amy")], &amy).await;
+            let refused = f.d.dispatch(&[s("context"), s(verb), s("mcp/placement-ann")], &ann).await;
             assert!(matches!(refused, KjResult::Err(_)), "{verb} must not archive a hub with live sessions: {refused:?}");
             assert!(refused.message().contains("mcp-session"), "the refusal names the session: {}", refused.message());
             assert!(!placement_row(&f, hub).is_archived());
         }
 
-        let ended = f.d.dispatch(&[s("context"), s("archive"), s("mcp-session")], &amy).await;
+        let ended = f.d.dispatch(&[s("context"), s("archive"), s("mcp-session")], &ann).await;
         assert!(ended.is_ok(), "{}", ended.message());
-        let archived = f.d.dispatch(&[s("context"), s("archive"), s("mcp/placement-amy")], &amy).await;
+        let archived = f.d.dispatch(&[s("context"), s("archive"), s("mcp/placement-ann")], &ann).await;
         assert!(archived.is_ok(), "a hub with no live session archives: {}", archived.message());
-        assert_eq!(f.d.kernel_db().lock().get_character(f.amy).unwrap().unwrap().mcp_hub_ctx, None);
+        assert_eq!(f.d.kernel_db().lock().get_character(f.ann).unwrap().unwrap().mcp_hub_ctx, None);
     }
 
     /// The demote step that archives a context latches like
@@ -6161,15 +6161,15 @@ pub(crate) mod tests {
     async fn the_demote_step_that_archives_a_console_checks_its_owner_before_the_lifecycle() {
         let f = placement_fixture().await;
         install_archive_script(&f.d, f.console, "true").await;
-        let amy = placement_caller(f.lane, f.amy);
-        let demoted = f.d.dispatch(&[s("context"), s("demote"), s("console")], &amy).await;
+        let ann = placement_caller(f.lane, f.ann);
+        let demoted = f.d.dispatch(&[s("context"), s("demote"), s("console")], &ann).await;
         assert!(demoted.is_ok() && demoted.message().contains("demoted"), "{}", demoted.message());
 
         let mut bob = placement_caller(f.bob_root, f.bob);
         bob.confirmed = true;
         let refused = f.d.dispatch(&[s("context"), s("demote"), s("console")], &bob).await;
         let KjResult::Err(message) = refused else { panic!("expected a refusal, got {refused:?}") };
-        assert!(message.contains("only placement-amy"), "{message}");
+        assert!(message.contains("only placement-ann"), "{message}");
         assert!(!archive_lifecycle_ran(&f.d, f.console), "the refusal ran no archive lifecycle");
         assert!(!placement_row(&f, f.console).is_archived());
     }
@@ -6804,7 +6804,7 @@ pub(crate) mod tests {
             let db = d.kernel_db().lock();
             db.upsert_context_shell(&crate::kernel_db::ContextShellRow {
                 context_id: with_cwd,
-                cwd: Some("/home/atobey/kaijutsu".into()),
+                cwd: Some("/home/player/kaijutsu".into()),
                 updated_at: kaijutsu_types::now_millis() as i64,
             })
             .unwrap();
@@ -6817,11 +6817,11 @@ pub(crate) mod tests {
             KjResult::Ok { data: Some(v), .. } => {
                 assert_eq!(
                     v["cwd"].as_str(),
-                    Some("/home/atobey/kaijutsu"),
+                    Some("/home/player/kaijutsu"),
                     "data.cwd must carry the configured path, not null: {v:?}"
                 );
                 assert!(
-                    msg.contains("Cwd:     /home/atobey/kaijutsu"),
+                    msg.contains("Cwd:     /home/player/kaijutsu"),
                     "human text must show the same cwd data.cwd reports: {msg}"
                 );
             }
@@ -7514,8 +7514,8 @@ pub(crate) mod tests {
         let hub = register_context(&d, Some("mcp-hub"), None, PrincipalId::new());
         let elsewhere = register_context(&d, Some("elsewhere"), None, PrincipalId::new());
         crate::kj::test_helpers::register_root_context(&d);
-        let amy = test_reviewer_principal();
-        d.kernel_db().lock().set_character_mcp_hub_ctx(amy, Some(hub)).unwrap();
+        let ann = test_reviewer_principal();
+        d.kernel_db().lock().set_character_mcp_hub_ctx(ann, Some(hub)).unwrap();
         let c = caller_with_context(hub);
         crate::kj::test_helpers::give_character(&d, &c);
         let performer = rc_performer(&d, "mcp");
@@ -8037,7 +8037,7 @@ pub(crate) mod tests {
         let create_caller = caller_with_context(parent);
 
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: create_caller.inv.actor_id, name: s("amy"), created_at: 0,
+            principal_id: create_caller.inv.actor_id, name: s("ann"), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().assign_stand_in_character(parent, create_caller.inv.actor_id).unwrap();
@@ -8203,7 +8203,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn context_prompt_situation_names_the_supervisor() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let root = register_root_context(&d);
         let banto = PrincipalId::new();
         let coder = PrincipalId::new();
@@ -8213,8 +8213,8 @@ pub(crate) mod tests {
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
-        let seat = register_context(&d, Some("banto-seat"), Some(root), amy);
-        let lane = register_context(&d, Some("lane"), Some(seat), amy);
+        let seat = register_context(&d, Some("banto-seat"), Some(root), ann);
+        let lane = register_context(&d, Some("lane"), Some(seat), ann);
         for (ctx, who) in [(seat, banto), (lane, coder)] {
             d.kernel_db().lock().update_performer(ctx, Some(who)).unwrap();
         }
@@ -8243,18 +8243,18 @@ pub(crate) mod tests {
         assert!(!lane_situation.contains("<reviewer"), "{lane_situation}");
         let seat_situation = situation(seat).await;
         assert!(
-            seat_situation.contains(&format!("<supervisor id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
+            seat_situation.contains(&format!("<supervisor id=\"{}\" context=\"ann\" character=\"ann\"/>", root.short())),
             "{seat_situation}"
         );
         let root_situation = situation(root).await;
         assert!(!root_situation.contains("<supervisor"), "a root console has no supervisor: {root_situation}");
-        assert!(root_situation.contains(&format!("<performer id=\"{amy}\" name=\"amy\"/>")), "{root_situation}");
+        assert!(root_situation.contains(&format!("<performer id=\"{ann}\" name=\"ann\"/>")), "{root_situation}");
 
         // The edge is the context character's: moving it changes the fact.
         d.kernel_db().lock().set_context_supervisor(lane, Some(root)).unwrap();
         let moved = situation(lane).await;
         assert!(
-            moved.contains(&format!("<supervisor id=\"{}\" context=\"amy\" character=\"amy\"/>", root.short())),
+            moved.contains(&format!("<supervisor id=\"{}\" context=\"ann\" character=\"ann\"/>", root.short())),
             "{moved}"
         );
     }
@@ -8264,16 +8264,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn context_info_shows_the_supervisor_of_a_context_character() {
         let d = test_dispatcher().await;
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let root = register_root_context(&d);
         let coder = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        let lane = register_context(&d, Some("lane"), Some(root), amy);
-        let fork = register_context(&d, Some("lane-fork"), Some(lane), amy);
-        register_context(&d, Some("bare"), None, amy);
+        let lane = register_context(&d, Some("lane"), Some(root), ann);
+        let fork = register_context(&d, Some("lane-fork"), Some(lane), ann);
+        register_context(&d, Some("bare"), None, ann);
         {
             let db = d.kernel_db().lock();
             db.update_performer(lane, Some(coder)).unwrap();
@@ -8288,7 +8288,7 @@ pub(crate) mod tests {
         assert_eq!(data["supervisor"]["context"], lane.to_hex());
         let lane_info = d.dispatch(&[s("context"), s("info"), s("lane")], &caller_with_context(lane)).await;
         let KjResult::Ok { data: Some(lane_data), .. } = &lane_info else { panic!("expected data") };
-        assert_eq!(lane_data["supervisor"]["character"], "amy");
+        assert_eq!(lane_data["supervisor"]["character"], "ann");
 
         let bare_info = d.dispatch(&[s("context"), s("info"), s("bare")], &caller_with_context(lane)).await;
         assert!(!bare_info.message().contains("Supervisor:"), "{}", bare_info.message());

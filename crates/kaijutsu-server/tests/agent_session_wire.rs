@@ -159,14 +159,14 @@ fn attach_host_is_read_back_on_the_wire_and_survives_a_restart() {
         let (context_id, label) = {
             let client = connect_client(server.addr).await;
             let (kernel, _) = client.bind_kernel().await.unwrap();
-            let hosted = attach(&kernel, "wire-host-0001", &["--cwd", "/no/such/dir/proj", "--host", "zorak"]).await;
+            let hosted = attach(&kernel, "wire-host-0001", &["--cwd", "/no/such/dir/proj", "--host", "ember"]).await;
             let unhosted = attach(&kernel, "wire-host-0002", &["--cwd", "/no/such/dir/proj"]).await;
 
             let contexts = kernel.list_contexts().await.unwrap();
             let listed = contexts.iter().find(|c| c.id == id(&hosted["context_id"])).expect("hosted context is listed");
-            assert_eq!(listed.origin_host.as_deref(), Some("zorak"));
+            assert_eq!(listed.origin_host.as_deref(), Some("ember"));
             let resolved = kernel.resolve_context_label(&listed.label).await.unwrap().expect("label resolves");
-            assert_eq!(resolved.origin_host.as_deref(), Some("zorak"));
+            assert_eq!(resolved.origin_host.as_deref(), Some("ember"));
 
             let other = contexts.iter().find(|c| c.id == id(&unhosted["context_id"])).expect("unhosted context is listed");
             assert_eq!(other.origin_host, None, "no --host means honest absence");
@@ -179,6 +179,6 @@ fn attach_host_is_read_back_on_the_wire_and_survives_a_restart() {
         let (kernel, _) = client.bind_kernel().await.unwrap();
         let resolved = kernel.resolve_context_label(&label).await.unwrap().expect("row survives the restart");
         assert_eq!(resolved.id, context_id);
-        assert_eq!(resolved.origin_host.as_deref(), Some("zorak"));
+        assert_eq!(resolved.origin_host.as_deref(), Some("ember"));
     });
 }

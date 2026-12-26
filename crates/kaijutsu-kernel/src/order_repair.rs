@@ -168,7 +168,7 @@ mod tests {
 
     fn ids(blocks: &[BlockSnapshot]) -> Vec<BlockId> { blocks.iter().map(|b| b.id).collect() }
 
-    /// The shape found on moltar: a turn's calls piled in reverse ahead of
+    /// The shape found on harbor: a turn's calls piled in reverse ahead of
     /// the user input that held the tail, their results left before them.
     #[test]
     fn a_turn_scrambled_ahead_of_held_input_returns_to_tick_order() {

@@ -3022,7 +3022,7 @@ mod tests {
     #[tokio::test]
     async fn a_listed_ask_names_its_lineage_root_and_whether_it_carries_a_program() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let c = registered_caller(&d);
         let mut with_program = spec();
         with_program.exec_source = Some("echo hi".into());
@@ -3033,7 +3033,7 @@ mod tests {
             let db = d.kernel_db().lock();
             let listing = crate::ledger_view::list_asks(&db, &AskFilter::default()).unwrap();
             for ask in &listing.asks {
-                assert_eq!(ask.lineage_root.as_ref().map(|r| r.id), Some(amy), "{ask:?}");
+                assert_eq!(ask.lineage_root.as_ref().map(|r| r.id), Some(ann), "{ask:?}");
             }
             let of = |id: &str| listing.asks.iter().find(|a| a.request_id == id).unwrap().clone();
             assert!(of(&program).has_exec_source);
@@ -3042,7 +3042,7 @@ mod tests {
 
         // The root retires: the lineage has none, and the card says so.
         d.kernel_db().lock().conn_for_ledger().execute(
-            "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [amy.as_bytes().as_slice()],
+            "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [ann.as_bytes().as_slice()],
         ).unwrap();
         let db = d.kernel_db().lock();
         let listing = crate::ledger_view::list_asks(&db, &AskFilter::default()).unwrap();
@@ -3056,7 +3056,7 @@ mod tests {
     #[tokio::test]
     async fn a_supervisor_cycle_fails_the_listing_and_the_escalation_loudly() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let c = registered_caller(&d);
         let ctx = c.inv.context_id.unwrap();
         let ask = gate_once(&d, &c, spec()).await.ask.unwrap();
@@ -3071,8 +3071,8 @@ mod tests {
             let error = crate::ledger_view::list_asks(&db, &AskFilter::default()).unwrap_err();
             assert!(error.contains("cycle") && error.contains(&ask.request_id), "{error}");
         }
-        let reviewer = c.clone().with_actor(amy, Some(amy));
-        let refused = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("amy")], &reviewer).await;
+        let reviewer = c.clone().with_actor(ann, Some(ann));
+        let refused = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("ann")], &reviewer).await;
         assert!(!refused.is_ok());
         assert!(refused.message().contains("cycle"), "a fault is named, not reported as missing authority: {}", refused.message());
         assert!(!refused.message().contains("only be escalated by its assigned reviewer"), "{}", refused.message());
@@ -4069,9 +4069,9 @@ mod tests {
         assert_eq!(ask3.status, kaijutsu_types::AskStatus::Allowed);
     }
 
-    /// A banto-shaped house: amy's root context; banto's seat under it,
+    /// A banto-shaped house: ann's root context; banto's seat under it,
     /// performed by banto; two lanes under banto's seat; a context under
-    /// amy's console; and kei's seat with a lane under it.
+    /// ann's console; and kei's seat with a lane under it.
     struct CharacterHouse {
         banto: crate::kj::KjCaller,
         kei: crate::kj::KjCaller,
@@ -4081,7 +4081,7 @@ mod tests {
 
     fn character_house(d: &crate::kj::KjDispatcher) -> CharacterHouse {
         use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let root = register_root_context(d);
         let character = |name: &str| {
             let id = PrincipalId::new();
@@ -4098,21 +4098,21 @@ mod tests {
         // context that routes needs a context character.
         let worker = character("worker");
         let context = |label: &str, parent, played_by: Option<PrincipalId>| {
-            let id = register_context(d, Some(label), Some(parent), amy);
+            let id = register_context(d, Some(label), Some(parent), ann);
             d.kernel_db().lock().update_performer(id, Some(played_by.unwrap_or(worker))).unwrap();
             id
         };
         let banto_seat = context("banto-seat", root, Some(banto));
         let lane_a = context("lane-a", banto_seat, None);
         context("lane-b", banto_seat, None);
-        context("amy-lane", root, None);
+        context("ann-lane", root, None);
         let kei_seat = context("kei-seat", root, Some(kei));
         context("kei-lane", kei_seat, None);
         let seat = |actor, context| {
             let base = test_caller();
             crate::kj::KjCaller {
                 inv: crate::invocation::Invocation {
-                    principal_id: amy,
+                    principal_id: ann,
                     actor_id: actor,
                     reviewer_id: None,
                     context_id: Some(context),
@@ -4159,10 +4159,10 @@ mod tests {
         assert_eq!(lane_b.verdict, Allowed, "banto holds lane-b's senpai: {}", lane_b.reason);
         assert!(lane_b.reason.contains("user family rule allows kj drive"), "{}", lane_b.reason);
 
-        let amy_lane = drive(&house.banto, "kj drive amy-lane --prompt 'not yours'").await;
-        assert_eq!(amy_lane.verdict, Pending, "banto does not direct amy-lane: {}", amy_lane.reason);
+        let amy_lane = drive(&house.banto, "kj drive ann-lane --prompt 'not yours'").await;
+        assert_eq!(amy_lane.verdict, Pending, "banto does not direct ann-lane: {}", amy_lane.reason);
         let own_seat = drive(&house.banto, "kj drive").await;
-        assert_eq!(own_seat.verdict, Pending, "amy holds banto's own seat's senpai: {}", own_seat.reason);
+        assert_eq!(own_seat.verdict, Pending, "ann holds banto's own seat's senpai: {}", own_seat.reason);
         let expanded = drive(&house.banto, "kj drive $LANE --prompt 'which lane?'").await;
         assert_eq!(expanded.verdict, Pending, "an expanding target cannot be checked: {}", expanded.reason);
 
@@ -4210,8 +4210,8 @@ mod tests {
         for (source, expected) in [
             ("kj context create coder --name c2", Allowed),
             ("kj context create coder --name c3 --supervisor banto-seat", Allowed),
-            ("kj context create coder --name c4 --parent amy-lane", Allowed),
-            ("kj context create coder --name c5 --supervisor amy-lane", Pending),
+            ("kj context create coder --name c4 --parent ann-lane", Allowed),
+            ("kj context create coder --name c5 --supervisor ann-lane", Pending),
             ("kj context create coder --name c6 --supervisor lane-b", Pending),
         ] {
             let outcome = gate_once(&d, &house.banto, planned_shell_spec(source)).await;
@@ -4233,9 +4233,9 @@ mod tests {
             (&lane, "kj drift push banto-seat 'done with the first part'", Allowed),
             (&house.banto, "kj drift push lane-a 'next, the tests'", Allowed),
             (&house.banto, "kj drift push --stage lane-b 'batched'", Allowed),
-            (&house.banto, "kj drift push .parent 'up to amy'", Allowed),
+            (&house.banto, "kj drift push .parent 'up to ann'", Allowed),
             (&lane, "kj drift push lane-b 'hello sibling'", Pending),
-            (&house.banto, "kj drift push amy-lane 'not my kohai'", Pending),
+            (&house.banto, "kj drift push ann-lane 'not my kohai'", Pending),
             (&house.banto, "kj drift push kei-lane 'not my kohai'", Pending),
             (&house.kei, "kj drift push lane-a 'not my kohai'", Pending),
             (&house.banto, "kj drift push $LANE 'which one?'", Pending),
@@ -4273,14 +4273,14 @@ mod tests {
         let house = character_house(&d);
         let seat = house.banto.inv.context_id.unwrap();
         let banto = house.banto.inv.actor_id;
-        let amy = house.banto.inv.principal_id;
+        let ann = house.banto.inv.principal_id;
         let fork = |label: &str, parent: kaijutsu_types::ContextId, made_by: PrincipalId| {
             let id = crate::kj::test_helpers::register_context(&d, Some(label), Some(parent), made_by);
             d.kernel_db().lock().copy_context_character(parent, id).unwrap().expect("the parent has a context character");
             id
         };
         let own = fork("own-fork", seat, banto);
-        let person = fork("person-fork", seat, amy);
+        let person = fork("person-fork", seat, ann);
         let grandchild = fork("own-grandchild", own, banto);
         // A fork of an actor is two hops from the seat.
         fork("lane-fork", house.lane_a, banto);
@@ -4350,7 +4350,7 @@ mod tests {
 
         d.kernel_db().lock().set_context_supervisor(house.lane_a, Some(house.root)).unwrap();
         let moved = gate_once(&d, &house.banto, planned_shell_spec(source)).await;
-        assert_eq!(moved.verdict, Pending, "lane-a is amy's now: {}", moved.reason);
+        assert_eq!(moved.verdict, Pending, "lane-a is ann's now: {}", moved.reason);
 
         let unread = gate_once(&d, &house.banto, planned_shell_spec("kj context set lane-b --model m")).await;
         assert_eq!(unread.verdict, Pending, "{}", unread.reason);
@@ -4701,7 +4701,7 @@ mod tests {
         let console = crate::kj::test_helpers::register_root_context(&d);
         let rules = d.dispatch(&[s("ledger"), s("rules")], &crate::kj::test_helpers::performer_caller(&d, console)).await;
         let out = rules.message();
-        assert!(out.contains("gate.toml layers for amy (rc directory person, a root character), earliest first: [global], [rc.person] (not in the file), [root], [character.amy] (not in the file)"), "{out}");
+        assert!(out.contains("gate.toml layers for ann (rc directory person, a root character), earliest first: [global], [rc.person] (not in the file), [root], [character.ann] (not in the file)"), "{out}");
         assert!(out.lines().any(|l| l.trim_start().starts_with("kj price set") && l.ends_with("root config")), "{out}");
 
         // A context with no performer reads [global] alone.
@@ -5860,11 +5860,11 @@ mod tests {
     #[tokio::test]
     async fn escalate_follows_the_authority_rule_and_to_is_root_only() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let [banto, coder, sibling, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         let root = crate::kj::test_helpers::register_root_context(&d);
-        let seat = crate::kj::test_helpers::register_context(&d, Some("banto-seat"), Some(root), amy);
-        let lane = crate::kj::test_helpers::register_context(&d, Some("lane"), Some(seat), amy);
+        let seat = crate::kj::test_helpers::register_context(&d, Some("banto-seat"), Some(root), ann);
+        let lane = crate::kj::test_helpers::register_context(&d, Some("lane"), Some(seat), ann);
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
@@ -5885,17 +5885,17 @@ mod tests {
         let refused = d.dispatch(&climb, &caller.clone().with_actor(sibling, None)).await;
         assert!(!refused.is_ok());
         assert!(refused.message().contains(&format!(
-            "only lane ({})'s supervisor (banto) or its lineage root (amy) may escalate its asks", lane.short()
+            "only lane ({})'s supervisor (banto) or its lineage root (ann) may escalate its asks", lane.short()
         )), "{}", refused.message());
         let refused = d.dispatch(&to_judge, &caller.clone().with_actor(banto, None)).await;
         assert!(!refused.is_ok());
-        assert!(refused.message().contains("only the lineage root (amy)") && refused.message().contains("--to"), "{}", refused.message());
+        assert!(refused.message().contains("only the lineage root (ann)") && refused.message().contains("--to"), "{}", refused.message());
         assert_eq!(reviewer_of().as_deref(), Some(banto.as_bytes().as_slice()), "a refused escalate changes nothing");
 
         let climbed = d.dispatch(&climb, &caller.clone().with_actor(banto, None)).await;
         assert!(climbed.is_ok(), "{}", climbed.message());
-        assert_eq!(reviewer_of().as_deref(), Some(amy.as_bytes().as_slice()));
-        let named = d.dispatch(&to_judge, &caller.clone().with_actor(amy, None)).await;
+        assert_eq!(reviewer_of().as_deref(), Some(ann.as_bytes().as_slice()));
+        let named = d.dispatch(&to_judge, &caller.clone().with_actor(ann, None)).await;
         assert!(named.is_ok(), "{}", named.message());
         assert_eq!(reviewer_of().as_deref(), Some(judge.as_bytes().as_slice()));
     }
@@ -5905,7 +5905,7 @@ mod tests {
     #[tokio::test]
     async fn the_lineage_root_reclaims_an_ask_and_another_root_cannot() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let lead = PrincipalId::new();
         let bob = PrincipalId::new();
         let caller = crate::kj::test_helpers::registered_caller(&d);
@@ -5917,13 +5917,13 @@ mod tests {
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
-        let reclaim = [s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("amy")];
+        let reclaim = [s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("ann")];
         let refused = d.dispatch(&reclaim, &caller.clone().with_actor(bob, None)).await;
         assert!(!refused.is_ok(), "bob is a root, but not this ask's lineage root: {}", refused.message());
-        let reclaimed = d.dispatch(&reclaim, &caller.clone().with_actor(amy, None)).await;
+        let reclaimed = d.dispatch(&reclaim, &caller.clone().with_actor(ann, None)).await;
         assert!(reclaimed.is_ok(), "{}", reclaimed.message());
         let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
-        assert_eq!(row.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
+        assert_eq!(row.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()));
     }
 
     /// Naming the next reviewer of a held drift is the person's own act, as
@@ -5932,7 +5932,7 @@ mod tests {
     #[tokio::test]
     async fn escalate_to_on_a_drift_ask_needs_the_user_key() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let lead = PrincipalId::new();
         let judge = PrincipalId::new();
         let caller = crate::kj::test_helpers::registered_caller(&d);
@@ -5945,7 +5945,7 @@ mod tests {
             }
             db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
-        let amy_caller = caller.clone().with_actor(amy, None);
+        let amy_caller = caller.clone().with_actor(ann, None);
         let drift = gate_once(&d, &caller, GateSpec { origin: approval_ledger::types::Origin::Drift, ..spec() }).await.ask.unwrap();
         let plain = gate_once(&d, &caller, spec()).await.ask.unwrap();
         let reviewer_of = |id: &str| d.kernel_db().lock().get_approval(id).unwrap().unwrap().reviewer_id;
@@ -5968,7 +5968,7 @@ mod tests {
     #[tokio::test]
     async fn with_the_lineage_root_retired_to_is_refused_and_the_climb_names_the_retired_holder() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let lead = PrincipalId::new();
         let judge = PrincipalId::new();
         let caller = crate::kj::test_helpers::registered_caller(&d);
@@ -5983,7 +5983,7 @@ mod tests {
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
         d.kernel_db().lock().conn_for_ledger().execute(
-            "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [amy.as_bytes().as_slice()],
+            "UPDATE characters SET retired_at = 1 WHERE principal_id = ?1", [ann.as_bytes().as_slice()],
         ).unwrap();
         let reviewer = caller.with_actor(lead, Some(lead));
         let result = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("judge")], &reviewer).await;
@@ -5991,7 +5991,7 @@ mod tests {
         assert!(result.message().contains("only the lineage root (none)"), "{}", result.message());
         let climb = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone()], &reviewer).await;
         assert!(!climb.is_ok(), "{}", climb.message());
-        assert!(climb.message().contains("amy") && climb.message().contains("retired"), "{}", climb.message());
+        assert!(climb.message().contains("ann") && climb.message().contains("retired"), "{}", climb.message());
         let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
         assert_eq!(row.reviewer_id.as_deref(), Some(lead.as_bytes().as_slice()));
     }
@@ -6003,7 +6003,7 @@ mod tests {
     async fn ledger_escalate_without_to_climbs_to_the_next_responsible_character() {
         let d = test_dispatcher().await;
         let banto = PrincipalId::new();
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let mut caller = crate::kj::test_helpers::test_caller();
         let root = crate::kj::test_helpers::register_context(&d, Some("escalate-root"), None, caller.inv.principal_id);
         let lane = crate::kj::test_helpers::register_context(&d, Some("escalate-lane"), Some(root), caller.inv.principal_id);
@@ -6013,7 +6013,7 @@ mod tests {
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: banto, name: "banto".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
-            db.update_performer(root, Some(amy)).unwrap();
+            db.update_performer(root, Some(ann)).unwrap();
             db.assign_test_review(lane, None, Some(banto)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
@@ -6021,11 +6021,11 @@ mod tests {
         let result = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone()], &reviewer).await;
         assert!(result.is_ok(), "{}", result.message());
         let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
-        assert_eq!(row.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()));
+        assert_eq!(row.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()));
 
-        // One more climb has nowhere to go: amy is responsible for the
+        // One more climb has nowhere to go: ann is responsible for the
         // root of this chain.
-        let amy_reviewer = caller.with_actor(amy, Some(amy));
+        let amy_reviewer = caller.with_actor(ann, Some(ann));
         let at_root = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone()], &amy_reviewer).await;
         assert!(!at_root.is_ok(), "{}", at_root.message());
         assert!(at_root.message().contains("at the top") && at_root.message().contains("escalate-root"), "{}", at_root.message());
@@ -6038,20 +6038,20 @@ mod tests {
     #[tokio::test]
     async fn ledger_escalate_without_to_refuses_at_a_root() {
         let d = test_dispatcher().await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let caller = crate::kj::test_helpers::registered_caller(&d);
         {
             let db = d.kernel_db().lock();
-            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(amy)).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(ann)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
-        let reviewer = caller.with_actor(amy, Some(amy));
+        let reviewer = caller.with_actor(ann, Some(ann));
         let result = d.dispatch(&[s("ledger"), s("escalate"), ask.request_id.clone()], &reviewer).await;
         assert!(!result.is_ok());
         assert!(result.message().contains("at the top"), "{}", result.message());
         let row = d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
         assert_eq!(
-            row.reviewer_id.as_deref(), Some(amy.as_bytes().as_slice()),
+            row.reviewer_id.as_deref(), Some(ann.as_bytes().as_slice()),
             "a refused escalate must not change the ask's reviewer",
         );
     }

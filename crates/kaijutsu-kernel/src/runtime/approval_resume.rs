@@ -399,10 +399,10 @@ mod executed_turn_seed_tests {
         let progress: String = (0..83).map(|i| format!("    Checking crate{i} v0.1.0\n")).collect();
         let stderr = format!("{progress}    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 51s\n");
         let output = block();
-        let seed = executed_turn_seed("amy", "cargo check -p kaijutsu-app",
+        let seed = executed_turn_seed("ann", "cargo check -p kaijutsu-app",
             &envelope(ShellStatus::Done, Some(0), "", &stderr, 171_000), &output);
         assert_eq!(seed, format!(
-            "amy approved and ran: cargo check -p kaijutsu-app\n\
+            "ann approved and ran: cargo check -p kaijutsu-app\n\
              exit 0 in 2m51s · 84 lines in your tool result (block {})\n\
              last line: Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 51s",
             output.to_key()));
@@ -413,18 +413,18 @@ mod executed_turn_seed_tests {
     fn a_failure_carries_the_last_twenty_lines_of_stderr() {
         let stderr: String = (1..=23).map(|i| format!("err line {i}\n")).collect();
         let output = block();
-        let seed = executed_turn_seed("amy", "cargo check -p kaijutsu-types",
+        let seed = executed_turn_seed("ann", "cargo check -p kaijutsu-types",
             &envelope(ShellStatus::Error, Some(101), "ignored stdout\n", &stderr, 4_200), &output);
         let expected_tail: String = (4..=23).map(|i| format!("\nerr line {i}")).collect();
         assert_eq!(seed, format!(
-            "amy approved and ran: cargo check -p kaijutsu-types\n\
+            "ann approved and ran: cargo check -p kaijutsu-types\n\
              exit 101 in 4s · last 20 of 23 stderr lines (all in block {}):{expected_tail}",
             output.to_key()));
     }
 
     #[test]
     fn a_failure_with_empty_stderr_tails_stdout_and_short_output_is_whole() {
-        let seed = executed_turn_seed("amy", "false-ish", &envelope(ShellStatus::Error, Some(1), "only this\n", "", 12), &block());
+        let seed = executed_turn_seed("ann", "false-ish", &envelope(ShellStatus::Error, Some(1), "only this\n", "", 12), &block());
         assert!(seed.contains("exit 1 in 0s · 1 stdout line (all in block "), "{seed}");
         assert!(seed.ends_with("):\nonly this"), "{seed}");
     }
@@ -433,22 +433,22 @@ mod executed_turn_seed_tests {
     fn a_rejected_or_codeless_outcome_is_one_line_with_its_reason() {
         let mut rejected = envelope(ShellStatus::Rejected, None, "", "", 0);
         rejected.error = Some("parse error at 1:5".into());
-        let seed = executed_turn_seed("amy", "echo (", &rejected, &block());
-        assert!(seed.starts_with("amy approved: echo (\nit did not run: rejected: parse error at 1:5 (block "), "{seed}");
+        let seed = executed_turn_seed("ann", "echo (", &rejected, &block());
+        assert!(seed.starts_with("ann approved: echo (\nit did not run: rejected: parse error at 1:5 (block "), "{seed}");
     }
 
     #[test]
     fn a_spilled_capture_says_the_output_was_capped() {
         let mut spilled = envelope(ShellStatus::Error, Some(2), "", "boom\n", 1_000);
         spilled.did_spill = Some(true);
-        let seed = executed_turn_seed("amy", "make", &spilled, &block());
+        let seed = executed_turn_seed("ann", "make", &spilled, &block());
         assert!(seed.contains("output was capped"), "{seed}");
     }
 
     #[test]
     fn the_header_takes_the_first_line_of_a_multiline_source() {
-        let seed = executed_turn_seed("amy", "cargo fmt --check\ncargo test", &envelope(ShellStatus::Done, Some(0), "", "", 0), &block());
-        assert!(seed.starts_with("amy approved and ran: cargo fmt --check …\n"), "{seed}");
+        let seed = executed_turn_seed("ann", "cargo fmt --check\ncargo test", &envelope(ShellStatus::Done, Some(0), "", "", 0), &block());
+        assert!(seed.starts_with("ann approved and ran: cargo fmt --check …\n"), "{seed}");
         assert!(seed.contains("0 lines in your tool result"), "{seed}");
         assert!(!seed.contains("last line"), "no output means no last line: {seed}");
     }
@@ -1657,8 +1657,8 @@ mod lifetime_tests {
         assert!(ran.is_empty(), "ran in the kernel's shell without its identity: {ran:#?}");
     }
 
-    /// Run `source` as an allowed shell-gate ask in amy's root console, as
-    /// amy, and return what the driver did. `/approved-kj` is mounted on
+    /// Run `source` as an allowed shell-gate ask in ann's root console, as
+    /// ann, and return what the driver did. `/approved-kj` is mounted on
     /// `dir`.
     async fn run_allowed_as_amy(
         dispatcher: &Arc<crate::kj::KjDispatcher>, dir: &std::path::Path, source: &str,
@@ -1667,13 +1667,13 @@ mod lifetime_tests {
         let kernel = dispatcher.kernel();
         kernel.mount("/approved-kj", crate::vfs::LocalBackend::new(dir)).await;
         let context = crate::kj::test_helpers::register_root_context(dispatcher);
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
         let reviewer = PrincipalId::new();
         let _ = kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None);
         let db = kernel.kernel_db().clone();
         let request = create_ask(db.lock().conn_for_ledger(), &NewAsk {
-            context_id: context.as_bytes().to_vec(), actor_id: amy.as_bytes().to_vec(),
-            reviewer_id: reviewer.as_bytes().to_vec(), principal_id: amy.as_bytes().to_vec(),
+            context_id: context.as_bytes().to_vec(), actor_id: ann.as_bytes().to_vec(),
+            reviewer_id: reviewer.as_bytes().to_vec(), principal_id: ann.as_bytes().to_vec(),
             origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()),
             hook_id: None, description: "an act that always asks".into(), statements: vec![], authorized_label: None,
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
@@ -1682,10 +1682,10 @@ mod lifetime_tests {
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let ask = ExecutableAsk {
-            source: source.into(), stdin: None, cwd: None, actor: amy, reviewer, denial: "not denied".into(),
+            source: source.into(), stdin: None, cwd: None, actor: ann, reviewer, denial: "not denied".into(),
         };
         let stop = tokio_util::sync::CancellationToken::new();
-        act_on_executable_answer(kernel, context, amy, &answer, &ask, "reviewer", &stop).await
+        act_on_executable_answer(kernel, context, ann, &answer, &ask, "reviewer", &stop).await
     }
 
     /// An approval confirms the `kj` statements the reviewer saw, not every
@@ -1718,9 +1718,9 @@ mod lifetime_tests {
         let dispatcher = Arc::new(crate::kj::test_helpers::test_dispatcher_persistent().await);
         dispatcher.set_self_arc();
         dispatcher.kernel().broker().set_kj_dispatcher(&dispatcher).await;
-        let amy = crate::kj::test_helpers::test_reviewer_principal();
-        let first = crate::kj::test_helpers::register_rooted_context(&dispatcher, Some("first-lane"), amy);
-        let second = crate::kj::test_helpers::register_rooted_context(&dispatcher, Some("second-lane"), amy);
+        let ann = crate::kj::test_helpers::test_reviewer_principal();
+        let first = crate::kj::test_helpers::register_rooted_context(&dispatcher, Some("first-lane"), ann);
+        let second = crate::kj::test_helpers::register_rooted_context(&dispatcher, Some("second-lane"), ann);
         let dir = tempfile::tempdir().unwrap();
         let source = format!("kj context archive {}\nkj context archive {}", first.to_hex(), second.to_hex());
         run_allowed_as_amy(&dispatcher, dir.path(), &source).await;
@@ -2669,17 +2669,17 @@ mod answerer_tests {
     #[test]
     fn answerer_name_prefers_the_character_sheet_then_short_id() {
         let kdb = KernelDb::temporary().unwrap();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         kdb.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: amy,
-            name: "amy".to_string(),
+            principal_id: ann,
+            name: "ann".to_string(),
             created_at: 1000,
             retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         })
         .unwrap();
         let kdb = std::sync::Arc::new(parking_lot::Mutex::new(kdb));
-        assert_eq!(super::answerer_name(&kdb, Some(amy.as_bytes())), "amy");
+        assert_eq!(super::answerer_name(&kdb, Some(ann.as_bytes())), "ann");
         let stranger = PrincipalId::new();
         assert_eq!(super::answerer_name(&kdb, Some(stranger.as_bytes())), stranger.short());
         assert_eq!(super::answerer_name(&kdb, None), "a human");

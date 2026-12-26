@@ -29,7 +29,7 @@ use kaijutsu_kernel::vfs::{AuthorityGuard, LocalBackend};
 use kaijutsu_kernel::{Kernel, KjCaller, KjDispatcher, KjResult};
 use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, SessionId};
 
-/// The host file zorak runs (docs/claude-character.md).
+/// The host file ember runs (docs/claude-character.md).
 const HOST_AUTHORITY_TOML: &str = r#"version = 1
 
 [native]

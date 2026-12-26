@@ -145,7 +145,7 @@ async fn seats() -> Seats {
         let db = kernel.kernel_db.lock();
         db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: amy_principal,
-            name: "amy".into(),
+            name: "ann".into(),
             created_at: kaijutsu_types::now_millis() as i64,
             retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,

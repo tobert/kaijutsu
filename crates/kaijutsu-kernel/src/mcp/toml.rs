@@ -838,15 +838,15 @@ mod tests {
     fn stdio_server_parses() {
         let toml = r##"
 [servers.kaibo]
-command = "/home/atobey/src/kaibo/target/debug/kaibo"
-args = ["--root", "/home/atobey/src/kaijutsu"]
+command = "/home/player/src/kaibo/target/debug/kaibo"
+args = ["--root", "/home/player/src/kaijutsu"]
 "##;
         let load = load_mcp_config_toml(toml).unwrap();
         assert_eq!(load.servers.len(), 1);
         let s = &load.servers[0];
         assert_eq!(s.name, "kaibo");
-        assert_eq!(s.command, "/home/atobey/src/kaibo/target/debug/kaibo");
-        assert_eq!(s.args, vec!["--root", "/home/atobey/src/kaijutsu"]);
+        assert_eq!(s.command, "/home/player/src/kaibo/target/debug/kaibo");
+        assert_eq!(s.args, vec!["--root", "/home/player/src/kaijutsu"]);
         assert_eq!(s.transport, McpTransport::Stdio);
     }
 
@@ -908,7 +908,7 @@ DEBUG = "1"
     fn call_timeout_ms_parses_into_a_duration() {
         let toml = r##"
 [servers.kaibo]
-command = "/home/atobey/src/kaibo/target/debug/kaibo"
+command = "/home/player/src/kaibo/target/debug/kaibo"
 call_timeout_ms = 900000
 "##;
         let load = load_mcp_config_toml(toml).unwrap();

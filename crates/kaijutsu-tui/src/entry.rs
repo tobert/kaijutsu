@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn console_entry_never_auto_dials_without_verified_target() {
         let mut opts = TuiLaunchOptions::default();
-        opts.host = Some("zorak.example".to_string());
+        opts.host = Some("ember.example".to_string());
         assert_eq!(
             resolve_initial_surface(&opts),
             InitialSurface::LocalWelcome {
@@ -289,7 +289,7 @@ mod tests {
     fn console_entry_connect_intent_opens_target_selection_with_no_implicit_dial() {
         let mut opts = TuiLaunchOptions::default();
         opts.intent = ConsoleEntryIntent::Connect {
-            prefill_host: Some("zorak.example".to_string()),
+            prefill_host: Some("ember.example".to_string()),
             port: 2222,
         };
         opts.verified_target = Some(valid_target());
@@ -297,7 +297,7 @@ mod tests {
             resolve_initial_surface(&opts),
             InitialSurface::LocalWelcome {
                 intent: ConsoleEntryIntent::Connect {
-                    prefill_host: Some("zorak.example".to_string()),
+                    prefill_host: Some("ember.example".to_string()),
                     port: 2222,
                 },
             }

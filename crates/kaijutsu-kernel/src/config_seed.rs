@@ -499,7 +499,7 @@ mod tests {
             "the program rubric decides, undo is read for the record, then the verdict names a bump; no text question"
         );
         let options = option_names(choice(&spec, "undo"));
-        assert_eq!(options, ["reversible", "normal", "irreversible"], "Amy: situation normal sits between the two");
+        assert_eq!(options, ["reversible", "normal", "irreversible"], "Ann: situation normal sits between the two");
         assert_eq!(option_names(choice(&spec, "verdict")), ["proceed", "try_harder", "do_less"]);
         assert_eq!(
             config_seed_body(&config_path("council/shell-bump.json")),

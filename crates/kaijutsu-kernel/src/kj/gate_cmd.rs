@@ -928,11 +928,11 @@ mod tests {
     #[tokio::test]
     async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {
         let d = test_dispatcher_rc().await;
-        let amy = test_reviewer_principal();
-        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
         let caller = KjCaller {
             privileged: true,
-            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
 
         // Register a mock backend and two guardian characters.
@@ -967,8 +967,8 @@ mod tests {
                 db.get_character_by_name("kohai").unwrap().unwrap().principal_id,
             )
         };
-        let supervisor_ctx = register_context(&d, Some("senpai-lane"), Some(root_ctx), amy);
-        let actor_ctx = register_context(&d, Some("kohai-lane"), Some(supervisor_ctx), amy);
+        let supervisor_ctx = register_context(&d, Some("senpai-lane"), Some(root_ctx), ann);
+        let actor_ctx = register_context(&d, Some("kohai-lane"), Some(supervisor_ctx), ann);
         {
             let db = d.kernel_db().lock();
             db.update_performer(supervisor_ctx, Some(supervisor_id)).unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
             let db = d.kernel_db().lock();
             db.get_character_by_name("oss-guardian").unwrap().unwrap().principal_id
         };
-        let self_ctx = register_context(&d, Some("self-guardian-ctx"), Some(root_ctx), amy);
+        let self_ctx = register_context(&d, Some("self-guardian-ctx"), Some(root_ctx), ann);
         {
             let db = d.kernel_db().lock();
             db.update_performer(self_ctx, Some(guardian_id)).unwrap();
@@ -1117,11 +1117,11 @@ mod tests {
     #[tokio::test]
     async fn gate_check_warns_on_missing_guardian_profile_and_clears_when_present() {
         let d = test_dispatcher_rc().await;
-        let amy = test_reviewer_principal();
-        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
         let caller = KjCaller {
             privileged: true,
-            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
         let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
         d.kernel()
@@ -1150,11 +1150,11 @@ mod tests {
     #[tokio::test]
     async fn gate_check_warns_when_a_guardian_model_cannot_be_read() {
         let d = test_dispatcher_rc().await;
-        let amy = test_reviewer_principal();
-        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
         let caller = KjCaller {
             privileged: true,
-            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
         d.kernel_db()
             .lock()
@@ -1196,11 +1196,11 @@ mod tests {
         use kaijutsu_council::test_server::{reply, serve};
 
         let d = test_dispatcher_rc().await;
-        let amy = test_reviewer_principal();
-        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
         let caller = KjCaller {
             privileged: true,
-            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
 
         let oa_reply_verdict_only = r#"{"model":"gpt-6-luna","answers":[{"type":"choice","name":"verdict","choice":"allow","probabilities":[{"value":"allow","probability":0.82},{"value":"ask","probability":0.16},{"value":"report","probability":0.02}]}]}"#;
@@ -1238,7 +1238,7 @@ mod tests {
                 &NewCouncilDecision {
                     request_id: None,
                     context_id: root_ctx.as_bytes().to_vec(),
-                    principal_id: amy.as_bytes().to_vec(),
+                    principal_id: ann.as_bytes().to_vec(),
                     submission_digest: "sha256:replay-test".into(),
                     spec_id: "sha256:spec".into(),
                     spec_name: "decisions".into(),
@@ -1324,11 +1324,11 @@ mod tests {
     /// character row that no longer reads back.
     async fn with_gate_toml(toml: &[u8]) -> (crate::kj::KjDispatcher, KjCaller) {
         let d = test_dispatcher_rc().await;
-        let amy = test_reviewer_principal();
-        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
         let caller = KjCaller {
             privileged: true,
-            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
         let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
         d.kernel().vfs().write_all(std::path::Path::new(&gate_path), toml).await.unwrap();

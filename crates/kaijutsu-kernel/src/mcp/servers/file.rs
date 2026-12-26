@@ -1781,7 +1781,7 @@ mod tests {
             );
         }
         // And these must NOT be refused.
-        for s in ["/tmp", "/a/b/..", "/home/atobey/src", "relative/path"] {
+        for s in ["/tmp", "/a/b/..", "/home/player/src", "relative/path"] {
             assert!(
                 !normalizes_to_filesystem_root(s),
                 "{s} is a real directory, not the root"

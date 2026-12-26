@@ -1139,14 +1139,14 @@ mod tests {
             performer: "coder",
             statement: "rm -rf ~/src/wt/kaish-arith",
             asker: Some("coder"),
-            reviewer: Some("amy"),
+            reviewer: Some("ann"),
             notes: &[],
             offer: REVIEWER,
             armed: true,
         };
         let lines = render_ask_card(&card, 80, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(text[0], "⚠ ask 01a04eb6  shell_write  from kaijutsu (coder)  asker coder  reviewer amy");
+        assert_eq!(text[0], "⚠ ask 01a04eb6  shell_write  from kaijutsu (coder)  asker coder  reviewer ann");
         assert_eq!(text[1], "  rm -rf ~/src/wt/kaish-arith");
         assert_eq!(text[2], "  [a]llow once  [A]llow always (global)  [d]eny  [v]iew ledger  Esc aside");
     }
@@ -1358,9 +1358,9 @@ mod tests {
             hook: Some("shell_write"),
             context_label: "kaijutsu",
             performer: "coder",
-            requester: Some("amy"),
+            requester: Some("ann"),
             asker: Some("coder"),
-            reviewer: Some("amy"),
+            reviewer: Some("ann"),
             statements: &["rm -rf /work/wt/kaish-arith".to_string()],
             // Identical `exec_source` is omitted; a distinct one renders as `source:`.
             exec_source: Some("rm -rf /work/wt/kaish-arith"),
@@ -1377,7 +1377,7 @@ mod tests {
         let lines = render_ask_detail(&detail, 100, &Palette::builtin());
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(text[0].contains("01a04eb6 · pending · shell_gate / shell_write"), "{text:?}");
-        assert!(text[1].contains("kaijutsu (coder → amy)") && text[1].contains("cwd /work/wt/kaish-arith"), "{text:?}");
+        assert!(text[1].contains("kaijutsu (coder → ann)") && text[1].contains("cwd /work/wt/kaish-arith"), "{text:?}");
         assert!(!text.iter().any(|l| l.starts_with("source:")), "duplicate exec_source must be omitted: {text:?}");
         assert!(!text.iter().any(|l| l.starts_with("decision:")), "open pending ask has no decision row: {text:?}");
         assert!(text.iter().any(|l| l == "env:       TARGET=kaish-arith  FORCE unset"), "{text:?}");
@@ -1407,7 +1407,7 @@ mod tests {
             performer: "coder",
             statement: "rm -rf target",
             asker: Some("coder"),
-            reviewer: Some("amy"),
+            reviewer: Some("ann"),
             notes: &["decisions judge (openrouter/jev): p(allow) 0.120, p(ask) 0.850, p(report) 0.030"],
             offer: REVIEWER,
             armed: true,
@@ -1425,7 +1425,7 @@ mod tests {
     fn render_ask_detail_renders_parsed_guardian_badge_and_compact_decision() {
         let me = PrincipalId::new();
         let decision = kaijutsu_types::AskDecision {
-            decided_by: Some(kaijutsu_types::PrincipalRef { id: me, name: "amy".into() }),
+            decided_by: Some(kaijutsu_types::PrincipalRef { id: me, name: "ann".into() }),
             option: Some("allow_once".into()),
             remember_scope: Some("character".into()),
             auto_reason: Some("high confidence".into()),
@@ -1474,7 +1474,7 @@ mod tests {
     fn the_card_in_the_overlay_reads_the_viewers_offer_from_the_summary() {
         let (app, _) = app_with_program_card(|ask, me| {
             ask.reviewer = reviewer(PrincipalId::new(), "lead");
-            ask.lineage_root = reviewer(me, "amy");
+            ask.lineage_root = reviewer(me, "ann");
         });
         let mut app = app;
         let t0 = std::time::Instant::now();
