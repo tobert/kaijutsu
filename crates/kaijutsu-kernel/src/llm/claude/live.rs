@@ -1,5 +1,5 @@
-//! `#[ignore]` live tests for Anthropic/DeepSeek Messages endpoints.
-//! Set `KJ_LIVE_DEEPSEEK_KEY_FILE` / `KJ_LIVE_ANTHROPIC_KEY_FILE` (and optional `*_MODEL`).
+//! `#[ignore]` live tests for the Anthropic Messages endpoint.
+//! Set `KJ_LIVE_ANTHROPIC_KEY_FILE` (and optional `KJ_LIVE_ANTHROPIC_MODEL`).
 
 use std::time::Duration;
 
@@ -71,8 +71,6 @@ async fn plain_turn(client: &Client, model: &str) {
     assert_usage(&turn);
 }
 
-/// `effort` turns thinking on for DeepSeek, which otherwise relies on the
-/// server default; Anthropic models think by default.
 fn thinking_opts(model: &str) -> BuildOpts {
     BuildOpts::new(model, 4096).with_max_tokens(4096).with_effort("high")
 }
@@ -142,53 +140,9 @@ async fn tool_round_trip(client: &Client, model: &str) {
     assert_usage(&second);
 }
 
-fn deepseek() -> Option<(Client, String)> {
-    let key = key_from("KJ_LIVE_DEEPSEEK_KEY_FILE")?;
-    Some((Client::deepseek(key).expect("a valid DeepSeek key").with_request_timeout(REQUEST_TIMEOUT), model_from("KJ_LIVE_DEEPSEEK_MODEL", "deepseek-flash")))
-}
-
 fn anthropic() -> Option<(Client, String)> {
     let key = key_from("KJ_LIVE_ANTHROPIC_KEY_FILE")?;
     Some((Client::new(key).expect("a valid Anthropic key").with_request_timeout(REQUEST_TIMEOUT), model_from("KJ_LIVE_ANTHROPIC_MODEL", "claude-haiku-5-5")))
-}
-
-#[tokio::test]
-#[ignore = "live: needs KJ_LIVE_DEEPSEEK_KEY_FILE"]
-async fn live_deepseek_plain_turn() {
-    if let Some((client, model)) = deepseek() {
-        plain_turn(&client, &model).await;
-    }
-}
-
-#[tokio::test]
-#[ignore = "live: needs KJ_LIVE_DEEPSEEK_KEY_FILE"]
-async fn live_deepseek_thinking_turn() {
-    if let Some((client, model)) = deepseek() {
-        thinking_turn(&client, &model).await;
-    }
-}
-
-#[tokio::test]
-#[ignore = "live: needs KJ_LIVE_DEEPSEEK_KEY_FILE"]
-async fn live_deepseek_tool_round_trip_replays_thinking() {
-    if let Some((client, model)) = deepseek() {
-        tool_round_trip(&client, &model).await;
-    }
-}
-
-/// A wrong model name is an `invalid_request_error` from the server, not a
-/// stream.
-#[tokio::test]
-#[ignore = "live: needs KJ_LIVE_DEEPSEEK_KEY_FILE"]
-async fn live_deepseek_unknown_model_is_an_invalid_request() {
-    if let Some((client, _)) = deepseek() {
-        let err = client
-            .stream(BuildOpts::new("no-such-model", 4096).with_max_tokens(16), vec![Message::user("hi")])
-            .await
-            .err()
-            .expect("the open fails");
-        assert!(matches!(err, crate::llm::LlmError::InvalidRequest(_)), "{err:?}");
-    }
 }
 
 #[tokio::test]

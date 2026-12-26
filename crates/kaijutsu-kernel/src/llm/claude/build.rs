@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 
-use super::Dialect;
 use super::types::{
     BlockBinding, CacheControl, ImageSource, MessageContent, MessageRole, MessagesRequest, OutputConfig, RequestContent,
     PrefixMismatchBehavior, RequestMessage, RequestTool, SystemBlock, SystemPrompt, Thinking,
@@ -58,9 +57,9 @@ pub(crate) fn takes_system_messages(model: &str) -> bool {
 /// message or before an assistant turn; consecutive system messages are
 /// judged together. Anywhere else it is a 400, so those go as user text, as
 /// they do on every model and server without the feature.
-fn native_system_messages(messages: &[Message], model: &str, dialect: Dialect) -> Vec<bool> {
+fn native_system_messages(messages: &[Message], model: &str) -> Vec<bool> {
     let mut native = vec![false; messages.len()];
-    if dialect != Dialect::Anthropic || !takes_system_messages(model) {
+    if !takes_system_messages(model) {
         return native;
     }
     let mut i = 0;
@@ -173,16 +172,11 @@ pub fn build_request(
     opts: &BuildOpts,
     messages: &[Message],
     streaming: bool,
-    dialect: Dialect,
 ) -> Result<MessagesRequest, LlmError> {
     crate::llm::openai::build::warn_response_shape_dropped(opts, "claude");
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); Anthropic's own replays as it came.
-    let own = match dialect {
-        Dialect::Anthropic => crate::llm::ANTHROPIC_DIALECT,
-        Dialect::DeepSeek => "deepseek-anthropic",
-    };
-    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, own);
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::ANTHROPIC_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let messages = crate::llm::media_fit::fit_newest(messages, MAX_IMAGES, MAX_IMAGE_BASE64, crate::llm::is_common_image);
     let messages = messages.as_ref();
@@ -195,11 +189,11 @@ pub fn build_request(
     // System prompt: block list form when caching, plain string otherwise.
     let system = build_system(opts.system.as_deref(), plan.system);
 
-    let native = native_system_messages(messages, &opts.model, dialect);
+    let native = native_system_messages(messages, &opts.model);
     let mut request_messages = messages
         .iter()
         .enumerate()
-        .map(|(index, message)| build_message(index, message, native[index], dialect))
+        .map(|(index, message)| build_message(index, message, native[index]))
         .collect::<Result<Vec<_>, _>>()?;
     // The API refuses `cache_control` on a turn-scoped message, and a
     // cleared one is never part of a cache key: its breakpoint lands on the
@@ -215,7 +209,7 @@ pub fn build_request(
         })
         .collect();
     apply_message_breakpoints(&mut request_messages, &message_indices);
-    let cache_control = auto_tail_cache(&plan, request_messages.len(), dialect);
+    let cache_control = auto_tail_cache(&plan, request_messages.len());
     let mut betas = Vec::new();
     if request_messages.iter().any(|m| m.clear_at.is_some()) {
         betas.push(CLEAR_AT_BETA);
@@ -236,7 +230,6 @@ pub fn build_request(
         stop_sequences: vec![],
         cache_control,
         metadata: crate::llm::session::key(opts)
-            .filter(|_| dialect == Dialect::Anthropic)
             .map(|user_id| super::types::Metadata { user_id }),
         betas,
     })
@@ -249,22 +242,18 @@ pub fn build_request(
 /// agent loop without one re-reads its whole history uncached on each request.
 /// The automatic field asks the API to place that breakpoint on the last block
 /// and move it forward. It applies only when the caller asked for caching, only
-/// on Anthropic's API (the DeepSeek dialect is another server), only when a slot
-/// is free, and never with an explicit marker on the last message (a different
+/// when a slot is free, and never with an explicit marker on the last message (a different
 /// TTL there is a 400, and the same TTL makes the field a no-op).
-fn auto_tail_cache(plan: &CachePlan, messages: usize, dialect: Dialect) -> Option<CacheControl> {
+fn auto_tail_cache(plan: &CachePlan, messages: usize) -> Option<CacheControl> {
     let used = usize::from(plan.tools.is_some()) + usize::from(plan.system.is_some()) + plan.message_indices.len();
     let marks_last = plan.message_indices.iter().any(|(index, _)| index + 1 == messages);
-    (dialect == Dialect::Anthropic && used > 0 && used < MAX_CACHE_BREAKPOINTS && messages > 0 && !marks_last)
+    (used > 0 && used < MAX_CACHE_BREAKPOINTS && messages > 0 && !marks_last)
         .then(CacheControl::ephemeral)
 }
 
 /// Resolve `thinking_style` (`auto` | `adaptive` | `budget` | `off`), `thinking_budget`, and `effort`.
 /// Warns on explicit inert knobs; refuses invalid combinations with [`LlmError::InvalidRequest`].
-pub fn resolve_thinking(opts: &BuildOpts, dialect: Dialect) -> Result<Option<Thinking>, LlmError> {
-    if dialect == Dialect::DeepSeek {
-        return resolve_thinking_deepseek(opts);
-    }
+pub fn resolve_thinking(opts: &BuildOpts) -> Result<Option<Thinking>, LlmError> {
     let thinking = match opts.thinking_style.as_deref() {
         Some("off") if Thinking::is_always_on(&opts.model) => {
             return Err(LlmError::InvalidRequest(format!(
@@ -340,54 +329,6 @@ pub fn resolve_thinking(opts: &BuildOpts, dialect: Dialect) -> Result<Option<Thi
     Ok(thinking)
 }
 
-/// The DeepSeek dialect's thinking config. The endpoint takes `type:
-/// "enabled" | "disabled"` and ignores `budget_tokens`, so the budget tier is
-/// refused here, and `effort` (`low`, `high`, `max`) rides on `output_config`
-/// when thinking is on. Effort `none` turns thinking off, as it does for the
-/// OpenAI-compatible client: asking for zero effort with thinking left on
-/// still bills reasoning tokens. With no style and no effort the field is
-/// omitted and the server default (thinking on) applies.
-fn resolve_thinking_deepseek(opts: &BuildOpts) -> Result<Option<Thinking>, LlmError> {
-    let no_effort = opts.effort.as_deref() == Some("none");
-    let thinking = match opts.thinking_style.as_deref() {
-        None | Some("auto" | "adaptive") if no_effort => Some(Thinking::Disabled),
-        None | Some("auto") => opts.effort.as_ref().map(|_| Thinking::On),
-        Some("adaptive") => Some(Thinking::On),
-        Some("off") => Some(Thinking::Disabled),
-        Some("budget") => {
-            return Err(LlmError::InvalidRequest(format!(
-                "thinking_style=budget has no effect on model {}: the DeepSeek endpoint ignores \
-                 budget_tokens (use effort low, high, or max)",
-                opts.model
-            )));
-        }
-        Some(other) => {
-            return Err(LlmError::InvalidRequest(format!(
-                "unknown thinking_style '{other}' for model {} (expected auto, adaptive, or off)",
-                opts.model
-            )));
-        }
-    };
-    if let (Some(effort), Some(Thinking::Disabled), false) = (&opts.effort, &thinking, no_effort) {
-        tracing::warn!(
-            backend = "deepseek-messages",
-            model = %opts.model,
-            knob = "effort",
-            value = %effort,
-            "effort has no field to land on while thinking is off; dropped"
-        );
-    }
-    if opts.thinking_budget.is_some() {
-        tracing::warn!(
-            backend = "deepseek-messages",
-            model = %opts.model,
-            knob = "thinking_budget",
-            "the DeepSeek endpoint ignores budget_tokens; dropped"
-        );
-    }
-    Ok(thinking)
-}
-
 /// Resolve `opts`'s thinking config onto `body.thinking`, then enforce
 /// Anthropic's hard incompatibility: `temperature`/`top_p` may ride ONLY
 /// when thinking ends up off — the Messages API 400s if either is present
@@ -401,29 +342,23 @@ fn resolve_thinking_deepseek(opts: &BuildOpts) -> Result<Option<Thinking>, LlmEr
 pub fn apply_thinking(
     body: &mut MessagesRequest,
     opts: &BuildOpts,
-    dialect: Dialect,
 ) -> Result<(), LlmError> {
-    body.thinking = resolve_thinking(opts, dialect)?;
+    body.thinking = resolve_thinking(opts)?;
     // Kaijutsu edits history on purpose: a filtered fork, a sliding hydration
     // window. The API then drops the thinking blocks that follow the change
     // instead of failing the request (which it does by default for accounts
     // created on or after 2026-08-31), and reports each drop.
-    if dialect == Dialect::Anthropic
-        && let Some(Thinking::Adaptive { block_binding, .. }) = &mut body.thinking
-    {
+    if let Some(Thinking::Adaptive { block_binding, .. }) = &mut body.thinking {
         *block_binding = Some(BlockBinding { prefix_mismatch_behavior: PrefixMismatchBehavior::DropBlock });
         body.betas.push(THINKING_BINDING_BETA);
     }
     body.output_config = match (&body.thinking, &opts.effort) {
-        (Some(Thinking::Adaptive { .. } | Thinking::On), Some(effort)) => Some(OutputConfig {
+        (Some(Thinking::Adaptive { .. }), Some(effort)) => Some(OutputConfig {
             effort: Some(effort.clone()),
         }),
         _ => None,
     };
-    // DeepSeek takes sampling parameters beside thinking, so only the
-    // Anthropic dialect strips them.
-    let strips_sampling = dialect == Dialect::Anthropic
-        && !matches!(body.thinking, None | Some(Thinking::Disabled));
+    let strips_sampling = !matches!(body.thinking, None | Some(Thinking::Disabled));
     if strips_sampling {
         if body.temperature.take().is_some() {
             tracing::warn!(
@@ -595,7 +530,7 @@ fn build_system(
     }
 }
 
-fn build_message(index: usize, msg: &Message, native_system: bool, dialect: Dialect) -> Result<RequestMessage, LlmError> {
+fn build_message(index: usize, msg: &Message, native_system: bool) -> Result<RequestMessage, LlmError> {
     // A system message the API cannot take at this point goes as user text
     // (`native_system_messages`).
     let role = match msg.role {
@@ -607,7 +542,7 @@ fn build_message(index: usize, msg: &Message, native_system: bool, dialect: Dial
         KaiContent::Text(t) if !t.is_empty() => MessageContent::Text(t.clone()),
         KaiContent::Text(_) => MessageContent::Blocks(Vec::new()),
         KaiContent::Blocks(blocks) => {
-            MessageContent::Blocks(blocks.iter().filter_map(|b| build_block(b, dialect)).collect())
+            MessageContent::Blocks(blocks.iter().filter_map(|b| build_block(b)).collect())
         }
     };
     if matches!(&content, MessageContent::Blocks(blocks) if blocks.is_empty()) {
@@ -622,28 +557,21 @@ fn build_message(index: usize, msg: &Message, native_system: bool, dialect: Dial
     Ok(RequestMessage { role, content, clear_at })
 }
 
-/// Whether `signature` is one a stream of this dialect produced. Anthropic's
-/// signatures are base64; DeepSeek's Messages endpoint signs with a UUID.
+/// Whether `signature` is one this API's stream produced: they are base64.
 /// Every other provider's marker (`openai-compat-reasoning`, `council-reasoning`)
 /// fits neither, and the redacted-thinking marker holds `:`.
-fn is_own_signature(signature: &str, dialect: Dialect) -> bool {
-    match dialect {
-        Dialect::Anthropic => {
-            !signature.is_empty()
-                && signature
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        }
-        Dialect::DeepSeek => uuid::Uuid::parse_str(signature).is_ok(),
-    }
+fn is_own_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && signature
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Translate one kaijutsu [`ContentBlock`] into an Anthropic
 /// [`RequestContent`]. Returns `None` for a block that must not be sent:
 /// empty text, which the API rejects, and reasoning the server cannot verify
-/// (no signature, another provider's signature, or a redacted block for a
-/// server that does not take one), each with a warning.
-fn build_block(block: &ContentBlock, dialect: Dialect) -> Option<RequestContent> {
+/// (no signature or another provider's signature), each with a warning.
+fn build_block(block: &ContentBlock) -> Option<RequestContent> {
     match block {
         ContentBlock::Text { text } if text.is_empty() => {
             tracing::warn!("dropping an empty text block from the request: the Messages API rejects it");
@@ -686,7 +614,7 @@ fn build_block(block: &ContentBlock, dialect: Dialect) -> Option<RequestContent>
             // this turn and why it is not here.
             Err(marker) => Some(RequestContent::Text { text: marker, cache_control: None }),
         },
-        ContentBlock::Reasoning { text, signature } => build_reasoning(text, signature.as_deref(), dialect),
+        ContentBlock::Reasoning { text, signature } => build_reasoning(text, signature.as_deref()),
         // build_request lowered every hosted block another dialect wrote, so
         // these are Anthropic's own.
         ContentBlock::CitedText { text, citations } => Some(RequestContent::CitedText {
@@ -701,7 +629,7 @@ fn build_block(block: &ContentBlock, dialect: Dialect) -> Option<RequestContent>
     }
 }
 
-fn build_reasoning(text: &str, signature: Option<&str>, dialect: Dialect) -> Option<RequestContent> {
+fn build_reasoning(text: &str, signature: Option<&str>) -> Option<RequestContent> {
     // The API rejects a thinking block with no signature. It cannot have come
     // from this client's own stream, so it is reasoning from another source.
     let Some(signature) = signature.filter(|s| !s.is_empty()) else {
@@ -712,18 +640,11 @@ fn build_reasoning(text: &str, signature: Option<&str>, dialect: Dialect) -> Opt
         return None;
     };
     if let Some(data) = signature.strip_prefix(REDACTED_THINKING_PREFIX) {
-        return match dialect {
-            Dialect::Anthropic => Some(RequestContent::RedactedThinking { data: data.to_string() }),
-            Dialect::DeepSeek => {
-                tracing::warn!("dropping a redacted thinking block: only the Anthropic dialect takes one");
-                None
-            }
-        };
+        return Some(RequestContent::RedactedThinking { data: data.to_string() });
     }
-    if !is_own_signature(signature, dialect) {
+    if !is_own_signature(signature) {
         tracing::warn!(
-            ?dialect,
-            "dropping a reasoning block with a signature this dialect's streams do not produce: \
+            "dropping a reasoning block with a signature the Messages API did not produce: \
              the server rejects or ignores thinking it did not sign"
         );
         return None;
@@ -743,27 +664,23 @@ mod tests {
         BuildOpts::new(model, 4096)
     }
 
-    /// Shadows `super::build_request` for the Anthropic dialect.
+    /// Shadows `super::build_request` with the unwrapped form.
     fn build_request(opts: &BuildOpts, messages: &[Message], streaming: bool) -> MessagesRequest {
-        super::build_request(opts, messages, streaming, Dialect::Anthropic).unwrap()
+        super::build_request(opts, messages, streaming).unwrap()
     }
 
     const SIGNATURE: &str = "EqQBCgIYAhIMc2lnbmF0dXJl+/==";
 
-    /// A turn's context rides as `metadata.user_id` on Anthropic's API only;
-    /// the DeepSeek dialect is another server.
-    ///
-    /// Falsified by `metadata` on a DeepSeek request.
+    /// A turn's context rides as `metadata.user_id`.
     #[test]
-    fn only_the_anthropic_dialect_carries_metadata() {
+    fn a_turns_context_rides_as_metadata() {
         use crate::llm::request_dump::RequestTrace;
         use kaijutsu_types::{ContextId, TurnId};
         let context = ContextId::new();
         let o = opts("m").with_trace(RequestTrace::new(context, TurnId::new(), 1, None));
         let messages = [Message::user("hi")];
-        let anthropic = super::build_request(&o, &messages, true, Dialect::Anthropic).unwrap();
-        assert_eq!(anthropic.metadata.map(|m| m.user_id), Some(context.to_string()));
-        assert_eq!(super::build_request(&o, &messages, true, Dialect::DeepSeek).unwrap().metadata, None);
+        let request = super::build_request(&o, &messages, true).unwrap();
+        assert_eq!(request.metadata.map(|m| m.user_id), Some(context.to_string()));
     }
 
     #[test]
@@ -908,16 +825,13 @@ mod tests {
         assert_eq!(v["messages"][1]["content"], "Stay.", "the turn-scoped message keeps plain text: {v}");
     }
 
-    /// Claude Sonnet 5, models before the feature, and DeepSeek's endpoint
-    /// keep user text.
+    /// Claude Sonnet 5 and models before the feature keep user text.
     #[test]
-    fn a_system_message_is_user_text_where_the_model_or_server_lacks_the_feature() {
+    fn a_system_message_is_user_text_where_the_model_lacks_the_feature() {
         let messages = [Message::user("hi"), Message::system("note")];
         for model in ["claude-sonnet-5", "claude-opus-4-7", "claude-haiku-4-5", "claude-sonnet-4-6"] {
             assert_eq!(roles(&build_request(&opts(model), &messages, false)), ["user", "user"], "{model}");
         }
-        let deepseek = super::build_request(&opts("claude-haiku-5-5"), &messages, false, Dialect::DeepSeek).unwrap();
-        assert_eq!(roles(&deepseek), ["user", "user"]);
     }
 
     #[test]
@@ -1219,14 +1133,6 @@ mod tests {
         assert!(req.cache_control.is_none());
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("cache_control").is_none(), "the field is omitted: {json}");
-    }
-
-    /// DeepSeek speaks the Messages dialect but is not Anthropic's API.
-    #[test]
-    fn the_deepseek_dialect_does_not_auto_cache() {
-        let o = tools_and_system(opts("deepseek-flash"));
-        let req = super::build_request(&o, &[Message::user("a")], true, Dialect::DeepSeek).unwrap();
-        assert!(req.cache_control.is_none());
     }
 
     /// The automatic breakpoint takes a slot; with all 4 taken the API 400s.
@@ -1604,11 +1510,11 @@ mod tests {
         #[test]
         fn auto_style_unset_matches_prior_default_for_model_behavior() {
             let o = opts("claude-opus-4-8"); // thinking_style unset -> "auto"
-            let t = resolve_thinking(&o, Dialect::Anthropic).expect("auto must not error");
+            let t = resolve_thinking(&o).expect("auto must not error");
             assert!(matches!(t, Some(Thinking::Adaptive { .. })), "opus 4.8 defaults to adaptive");
 
             let o2 = opts("claude-haiku-4-5"); // pre-adaptive-generation model
-            let t2 = resolve_thinking(&o2, Dialect::Anthropic).expect("auto must not error");
+            let t2 = resolve_thinking(&o2).expect("auto must not error");
             assert!(t2.is_none(), "haiku has no adaptive support, same as before this change");
         }
 
@@ -1617,7 +1523,7 @@ mod tests {
             let mut o = opts("claude-opus-4-8");
             o.effort = Some("high".into());
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
+            apply_thinking(&mut req, &o).unwrap();
             assert!(matches!(req.thinking, Some(Thinking::Adaptive { .. })), "opus defaults to adaptive");
             assert_eq!(req.output_config.unwrap().effort.as_deref(), Some("high"));
         }
@@ -1628,7 +1534,7 @@ mod tests {
             o.thinking_style = Some("adaptive".into());
             o.effort = Some("max".into());
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
+            apply_thinking(&mut req, &o).unwrap();
             assert!(matches!(req.thinking, Some(Thinking::Adaptive { .. })), "adaptive forced on");
             assert_eq!(req.output_config.unwrap().effort.as_deref(), Some("max"));
         }
@@ -1637,7 +1543,7 @@ mod tests {
         fn budget_style_without_thinking_budget_is_a_loud_error() {
             let mut o = opts("claude-opus-4-8");
             o.thinking_style = Some("budget".into());
-            let err = resolve_thinking(&o, Dialect::Anthropic).unwrap_err();
+            let err = resolve_thinking(&o).unwrap_err();
             assert!(matches!(err, LlmError::InvalidRequest(_)));
             assert!(err.to_string().contains("thinking_budget"), "{err}");
             assert!(err.to_string().contains("claude-opus-4-8"), "{err}");
@@ -1649,7 +1555,7 @@ mod tests {
             o.max_tokens = Some(1000);
             o.thinking_style = Some("budget".into());
             o.thinking_budget = Some(1000); // inverted: budget == max_tokens
-            let err = resolve_thinking(&o, Dialect::Anthropic).unwrap_err();
+            let err = resolve_thinking(&o).unwrap_err();
             assert!(err.to_string().contains("must be less than max_tokens"), "{err}");
         }
 
@@ -1659,7 +1565,7 @@ mod tests {
             o.max_tokens = Some(8192);
             o.thinking_style = Some("budget".into());
             o.thinking_budget = Some(4096);
-            let t = resolve_thinking(&o, Dialect::Anthropic).unwrap();
+            let t = resolve_thinking(&o).unwrap();
             match t {
                 Some(Thinking::Enabled { budget_tokens }) => assert_eq!(budget_tokens, 4096),
                 other => panic!("expected Enabled, got {other:?}"),
@@ -1675,7 +1581,7 @@ mod tests {
             o.thinking_style = Some("budget".into());
             o.thinking_budget = Some(4096);
             o.effort = Some("high".into());
-            let t = resolve_thinking(&o, Dialect::Anthropic).unwrap();
+            let t = resolve_thinking(&o).unwrap();
             assert!(matches!(t, Some(Thinking::Enabled { .. })));
             // No panic, no field to inspect — Enabled has no effort slot.
         }
@@ -1685,7 +1591,7 @@ mod tests {
             let mut o = opts("claude-opus-4-8");
             o.thinking_style = Some("adaptive".into());
             o.thinking_budget = Some(4096); // no sink on the adaptive tier
-            let t = resolve_thinking(&o, Dialect::Anthropic).unwrap();
+            let t = resolve_thinking(&o).unwrap();
             assert!(matches!(t, Some(Thinking::Adaptive { .. })));
         }
 
@@ -1693,7 +1599,7 @@ mod tests {
         fn unknown_thinking_style_is_a_loud_error() {
             let mut o = opts("claude-opus-4-8");
             o.thinking_style = Some("bogus".into());
-            let err = resolve_thinking(&o, Dialect::Anthropic).unwrap_err();
+            let err = resolve_thinking(&o).unwrap_err();
             assert!(err.to_string().contains("bogus"), "{err}");
             assert!(err.to_string().contains("auto"), "{err}");
         }
@@ -1706,33 +1612,26 @@ mod tests {
         fn adaptive_thinking_drops_mismatched_thinking_blocks() {
             let o = opts("claude-haiku-5-5");
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
+            apply_thinking(&mut req, &o).unwrap();
             let v = serde_json::to_value(&req).unwrap();
             assert_eq!(v["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block", "{v}");
             assert_eq!(req.betas, vec![THINKING_BINDING_BETA]);
             assert!(v.get("betas").is_none(), "the beta list is a header, not a body field: {v}");
         }
 
-        /// Budget thinking, no thinking, and DeepSeek's endpoint take no
-        /// `block_binding`, and so no header.
+        /// Budget thinking and no thinking take no `block_binding`, and so no
+        /// header.
         #[test]
         fn block_binding_only_rides_with_adaptive_thinking_on_anthropic() {
             let o = opts("claude-haiku-4-5");
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
+            apply_thinking(&mut req, &o).unwrap();
             assert!(req.betas.is_empty());
 
             let mut o = opts("claude-opus-4-8");
             o.thinking_style = Some("off".into());
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
-            assert!(req.betas.is_empty());
-
-            let o = opts("deepseek-v4-pro");
-            let mut req = super::super::build_request(&o, &[Message::user("hi")], true, Dialect::DeepSeek).unwrap();
-            apply_thinking(&mut req, &o, Dialect::DeepSeek).unwrap();
-            let v = serde_json::to_value(&req).unwrap();
-            assert!(v["thinking"].get("block_binding").is_none(), "{v}");
+            apply_thinking(&mut req, &o).unwrap();
             assert!(req.betas.is_empty());
         }
 
@@ -1744,7 +1643,7 @@ mod tests {
             let mut o = opts("claude-sonnet-5-5"); // defaults to adaptive
             o.effort = Some("high".into());
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).expect("adaptive default must not error");
+            apply_thinking(&mut req, &o).expect("adaptive default must not error");
             let v = serde_json::to_value(&req).unwrap();
             assert_eq!(v["thinking"]["type"], "adaptive", "{v}");
             assert!(v["thinking"].get("output_config").is_none(), "{v}");
@@ -1756,7 +1655,7 @@ mod tests {
             let mut o = opts("claude-haiku-4-5"); // no adaptive tier
             o.effort = Some("high".into());
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).expect("no thinking must not error");
+            apply_thinking(&mut req, &o).expect("no thinking must not error");
             let v = serde_json::to_value(&req).unwrap();
             assert!(v.get("output_config").is_none(), "haiku 4.5 rejects effort: {v}");
         }
@@ -1767,7 +1666,7 @@ mod tests {
             o.temperature = Some(0.7);
             o.top_p = Some(0.9);
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).expect("adaptive default must not error");
+            apply_thinking(&mut req, &o).expect("adaptive default must not error");
             assert!(req.thinking.is_some());
             assert!(
                 req.temperature.is_none(),
@@ -1785,7 +1684,7 @@ mod tests {
             o.temperature = Some(0.7);
             o.top_p = Some(0.9);
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::Anthropic).expect("no thinking on this model must not error");
+            apply_thinking(&mut req, &o).expect("no thinking on this model must not error");
             assert!(req.thinking.is_none());
             assert_eq!(req.temperature, Some(0.7), "sampling params flow when thinking is off");
             assert_eq!(req.top_p, Some(0.9), "sampling params flow when thinking is off");
@@ -1797,7 +1696,7 @@ mod tests {
             o.thinking_style = Some("budget".into());
             // thinking_budget left unset -> error
             let mut req = build_request(&o, &[Message::user("hi")], true);
-            let err = apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap_err();
+            let err = apply_thinking(&mut req, &o).unwrap_err();
             assert!(matches!(err, LlmError::InvalidRequest(_)));
         }
     }
@@ -1843,8 +1742,8 @@ mod tests {
         assert!(matches!(&blocks[0], RequestContent::Text { .. }));
     }
 
-    fn built_with(dialect: Dialect, messages: &[Message]) -> Result<Vec<RequestMessage>, LlmError> {
-        super::build_request(&opts("claude-haiku-5-5"), messages, false, dialect).map(|r| r.messages)
+    fn built(messages: &[Message]) -> Result<Vec<RequestMessage>, LlmError> {
+        super::build_request(&opts("claude-haiku-5-5"), messages, false).map(|r| r.messages)
     }
 
     /// Withheld or omitted thinking has no text; the shared message builder
@@ -1879,42 +1778,20 @@ mod tests {
         }
     }
 
-    /// Each dialect sends back the signatures its own streams produce: base64
-    /// for Anthropic, a UUID for DeepSeek's Messages endpoint.
+    /// Only signatures this API's stream produces (base64) are sent back.
     #[test]
-    fn each_dialect_keeps_only_its_own_signature() {
-        let uuid = "4d287220-754e-4c3b-95a0-5d1231e5d989";
+    fn only_a_messages_api_signature_is_sent_back() {
         let reasoning = |signature: &str| assistant_with(vec![
             ContentBlock::Reasoning { text: "thoughts".into(), signature: Some(signature.into()) },
             ContentBlock::Text { text: "answer".into() },
         ]);
-        let count = |dialect, signature: &str| match &built_with(dialect, &reasoning(signature)).unwrap()[0].content {
+        let count = |signature: &str| match &built(&reasoning(signature)).unwrap()[0].content {
             MessageContent::Blocks(b) => b.len(),
             other => panic!("expected blocks, got {other:?}"),
         };
-        assert_eq!(count(Dialect::DeepSeek, uuid), 2, "DeepSeek keeps its UUID signature");
-        assert_eq!(count(Dialect::Anthropic, uuid), 1, "Anthropic drops it");
-        assert_eq!(count(Dialect::Anthropic, SIGNATURE), 2);
-        assert_eq!(count(Dialect::DeepSeek, SIGNATURE), 1, "DeepSeek drops Anthropic's");
-        assert_eq!(count(Dialect::DeepSeek, "openai-compat-reasoning"), 1);
-    }
-
-    /// Only the Anthropic dialect takes `redacted_thinking`.
-    #[test]
-    fn a_redacted_block_goes_to_the_anthropic_dialect_only() {
-        let message = assistant_with(vec![
-            ContentBlock::Reasoning {
-                text: String::new(),
-                signature: Some(format!("{REDACTED_THINKING_PREFIX}EmwK")),
-            },
-            ContentBlock::Text { text: "answer".into() },
-        ]);
-        let anthropic = built_with(Dialect::Anthropic, &message).unwrap();
-        assert!(matches!(&anthropic[0].content, MessageContent::Blocks(b)
-            if matches!(b[0], RequestContent::RedactedThinking { .. }) && b.len() == 2));
-        let deepseek = built_with(Dialect::DeepSeek, &message).unwrap();
-        assert!(matches!(&deepseek[0].content, MessageContent::Blocks(b)
-            if matches!(b[0], RequestContent::Text { .. }) && b.len() == 1));
+        assert_eq!(count(SIGNATURE), 2);
+        assert_eq!(count("4d287220-754e-4c3b-95a0-5d1231e5d989"), 1);
+        assert_eq!(count("openai-compat-reasoning"), 1);
     }
 
     /// A message the filters empty is refused before the wire, not sent as
@@ -1927,7 +1804,7 @@ mod tests {
         }]);
         let only_empty_text = assistant_with(vec![ContentBlock::Text { text: String::new() }]);
         for message in [only_foreign, only_empty_text, vec![Message::user("")]] {
-            let err = built_with(Dialect::Anthropic, &message).unwrap_err();
+            let err = built(&message).unwrap_err();
             assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains("message 0")), "{err:?}");
         }
     }
@@ -1952,7 +1829,7 @@ mod tests {
         ] {
             let mut o = opts(model);
             o.thinking_style = Some("off".into());
-            let err = resolve_thinking(&o, Dialect::Anthropic).unwrap_err();
+            let err = resolve_thinking(&o).unwrap_err();
             assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains(model)), "{model}: {err:?}");
         }
     }
@@ -1970,7 +1847,7 @@ mod tests {
                 let mut o = opts(model);
                 o.thinking_style = Some("off".into());
                 o.effort = Some(effort.into());
-                let err = resolve_thinking(&o, Dialect::Anthropic).unwrap_err();
+                let err = resolve_thinking(&o).unwrap_err();
                 assert!(
                     matches!(&err, LlmError::InvalidRequest(m) if m.contains(model) && m.contains(effort)),
                     "{model} at {effort}: {err:?}"
@@ -1980,14 +1857,14 @@ mod tests {
                 let mut o = opts(model);
                 o.thinking_style = Some("off".into());
                 o.effort = effort.map(str::to_string);
-                assert!(matches!(resolve_thinking(&o, Dialect::Anthropic), Ok(Some(Thinking::Disabled))), "{model} at {effort:?}");
+                assert!(matches!(resolve_thinking(&o), Ok(Some(Thinking::Disabled))), "{model} at {effort:?}");
             }
         }
         for model in ["claude-opus-4-8", "claude-haiku-4-5", "claude-sonnet-5-4"] {
             let mut o = opts(model);
             o.thinking_style = Some("off".into());
             o.effort = Some("max".into());
-            assert!(matches!(resolve_thinking(&o, Dialect::Anthropic), Ok(Some(Thinking::Disabled))), "{model}");
+            assert!(matches!(resolve_thinking(&o), Ok(Some(Thinking::Disabled))), "{model}");
         }
     }
 
@@ -1996,26 +1873,7 @@ mod tests {
         for model in ["claude-haiku-4-5", "claude-haiku-5-5", "claude-sonnet-5-4", "claude-sonnet-4-6", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-4"] {
             let mut o = opts(model);
             o.thinking_style = Some("off".into());
-            assert!(matches!(resolve_thinking(&o, Dialect::Anthropic), Ok(Some(Thinking::Disabled))), "{model}");
-        }
-        let mut o = opts("deepseek-flash");
-        o.thinking_style = Some("off".into());
-        assert!(matches!(resolve_thinking(&o, Dialect::DeepSeek), Ok(Some(Thinking::Disabled))));
-    }
-
-    /// Effort `none` asks for no reasoning, which for DeepSeek means thinking
-    /// disabled and no `output_config`.
-    #[test]
-    fn deepseek_effort_none_disables_thinking() {
-        for style in [None, Some("auto"), Some("adaptive")] {
-            let mut o = opts("deepseek-flash");
-            o.effort = Some("none".into());
-            o.thinking_style = style.map(str::to_string);
-            let mut req = build_request(&o, &[Message::user("hi")], true);
-            apply_thinking(&mut req, &o, Dialect::DeepSeek).unwrap();
-            let v = serde_json::to_value(&req).unwrap();
-            assert_eq!(v["thinking"], serde_json::json!({"type": "disabled"}), "{style:?}");
-            assert!(v.get("output_config").is_none(), "{style:?}: {v}");
+            assert!(matches!(resolve_thinking(&o), Ok(Some(Thinking::Disabled))), "{model}");
         }
     }
 
@@ -2069,7 +1927,7 @@ mod tests {
             allowed_domains: vec!["rust-lang.org".into()],
             blocked_domains: Vec::new(),
         }];
-        let req = crate::llm::claude::build::build_request(&o, &searched_reply(), false, Dialect::Anthropic).unwrap();
+        let req = crate::llm::claude::build::build_request(&o, &searched_reply(), false).unwrap();
         let body = serde_json::to_value(&req).unwrap();
         assert_eq!(body["tools"][1], serde_json::json!({
             "type": "web_search_20260209", "name": "web_search", "max_uses": 3, "allowed_domains": ["rust-lang.org"],
@@ -2082,76 +1940,25 @@ mod tests {
         ]));
     }
 
-    /// DeepSeek's Anthropic dialect did not write those blocks: it reads the
-    /// search as an ordinary call answered by a tool result.
+    /// Blocks another dialect wrote are read as an ordinary call answered by a
+    /// tool result.
     #[test]
-    fn deepseek_reads_a_hosted_search_as_an_ordinary_call() {
-        let req = crate::llm::claude::build::build_request(&deepseek_opts(), &searched_reply(), false, Dialect::DeepSeek).unwrap();
-        let body = serde_json::to_value(&req).unwrap();
+    fn a_hosted_search_another_dialect_wrote_is_an_ordinary_call() {
+        let mut messages = searched_reply();
+        let KaiContent::Blocks(blocks) = &mut messages[1].content else { panic!("blocks") };
+        for block in blocks {
+            match block {
+                ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => raw.dialect = "another".into(),
+                ContentBlock::CitedText { citations, .. } => citations.dialect = "another".into(),
+                _ => {}
+            }
+        }
+        let body = serde_json::to_value(build_request(&opts("claude-haiku-5-5"), &messages, false)).unwrap();
         let types: Vec<Vec<&str>> = body["messages"].as_array().unwrap().iter().map(|m| match &m["content"] {
             serde_json::Value::Array(blocks) => blocks.iter().map(|b| b["type"].as_str().unwrap()).collect(),
             _ => vec!["string"],
         }).collect();
         assert_eq!(types, vec![vec!["string"], vec!["text", "tool_use"], vec!["tool_result"], vec!["string"], vec!["string"]]);
-    }
-
-    fn deepseek_opts() -> BuildOpts {
-        opts("deepseek-flash")
-    }
-
-    #[test]
-    fn deepseek_default_sends_no_thinking_field() {
-        let mut req = build_request(&deepseek_opts(), &[Message::user("hi")], true);
-        apply_thinking(&mut req, &deepseek_opts(), Dialect::DeepSeek).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
-        assert!(v.get("thinking").is_none(), "{v}");
-        assert!(v.get("output_config").is_none(), "{v}");
-    }
-
-    #[test]
-    fn deepseek_effort_sends_enabled_thinking_and_output_config() {
-        let mut o = deepseek_opts();
-        o.effort = Some("high".into());
-        let mut req = build_request(&o, &[Message::user("hi")], true);
-        apply_thinking(&mut req, &o, Dialect::DeepSeek).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["thinking"], serde_json::json!({"type": "enabled"}));
-        assert_eq!(v["output_config"], serde_json::json!({"effort": "high"}));
-    }
-
-    #[test]
-    fn deepseek_off_sends_disabled_thinking() {
-        let mut o = deepseek_opts();
-        o.thinking_style = Some("off".into());
-        let mut req = build_request(&o, &[Message::user("hi")], true);
-        apply_thinking(&mut req, &o, Dialect::DeepSeek).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["thinking"], serde_json::json!({"type": "disabled"}));
-    }
-
-    /// DeepSeek ignores `budget_tokens`, so asking for the budget tier is a
-    /// loud error, not a request that silently thinks without a budget.
-    #[test]
-    fn deepseek_budget_style_is_refused() {
-        let mut o = deepseek_opts();
-        o.thinking_style = Some("budget".into());
-        o.thinking_budget = Some(2000);
-        let err = resolve_thinking(&o, Dialect::DeepSeek).unwrap_err();
-        assert!(err.to_string().contains("budget_tokens"), "{err}");
-    }
-
-    /// The DeepSeek endpoint takes sampling parameters beside thinking; the
-    /// Anthropic one 400s on them.
-    #[test]
-    fn deepseek_keeps_sampling_parameters_beside_thinking() {
-        let mut o = deepseek_opts();
-        o.effort = Some("max".into());
-        o.temperature = Some(0.5);
-        o.top_p = Some(0.95);
-        let mut req = build_request(&o, &[Message::user("hi")], true);
-        apply_thinking(&mut req, &o, Dialect::DeepSeek).unwrap();
-        assert_eq!(req.temperature, Some(0.5));
-        assert_eq!(req.top_p, Some(0.95));
     }
 
     #[test]
@@ -2160,7 +1967,7 @@ mod tests {
         o.thinking_style = Some("off".into());
         o.temperature = Some(0.5);
         let mut req = build_request(&o, &[Message::user("hi")], true);
-        apply_thinking(&mut req, &o, Dialect::Anthropic).unwrap();
+        apply_thinking(&mut req, &o).unwrap();
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["thinking"], serde_json::json!({"type": "disabled"}));
         assert_eq!(v["temperature"], 0.5);

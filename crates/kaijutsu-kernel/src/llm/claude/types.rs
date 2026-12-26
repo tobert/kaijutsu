@@ -278,10 +278,6 @@ pub enum Thinking {
     Enabled {
         budget_tokens: u64,
     },
-    /// `type: "enabled"` with no budget, the shape the DeepSeek endpoint
-    /// takes (it ignores `budget_tokens`).
-    #[serde(rename = "enabled")]
-    On,
     Disabled,
 }
 
@@ -580,12 +576,6 @@ mod tests {
                 "{model} must not default to thinking"
             );
         }
-    }
-
-    #[test]
-    fn thinking_on_serializes_as_enabled_without_a_budget() {
-        let v = serde_json::to_value(Thinking::On).unwrap();
-        assert_eq!(v, serde_json::json!({"type": "enabled"}));
     }
 
     #[test]
