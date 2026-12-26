@@ -166,12 +166,12 @@ mod tests {
             session: "s1",
             character: Some("claude"),
             cwd: Some("/work/proj"),
-            host: Some("zorak"),
+            host: Some("ember"),
             ..Default::default()
         };
         assert_eq!(
             attach.argv(),
-            ["session", "attach", "--agent", "claude-code", "--session", "s1", "--cwd", "/work/proj", "--host", "zorak", "--character", "claude"]
+            ["session", "attach", "--agent", "claude-code", "--session", "s1", "--cwd", "/work/proj", "--host", "ember", "--character", "claude"]
         );
     }
 
@@ -182,7 +182,7 @@ mod tests {
             session: "s1",
             subagent: Some(("a1", Some("Explore"))),
             cwd: Some("/work/proj"),
-            host: Some("zorak"),
+            host: Some("ember"),
             ..Default::default()
         };
         assert_eq!(attach.argv(), ["session", "attach", "--agent", "claude-code", "--session", "s1", "--subagent", "a1", "--type", "Explore"]);

@@ -133,6 +133,36 @@ impl KjDispatcher {
         }
     }
 
+    /// What `kj doc delete` refuses before it asks to confirm.
+    pub(super) fn doc_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let DocCommand::Delete { doc_id } = super::try_parse_cached::<DocArgs, _, _>(argv).ok()?.command else {
+            return None;
+        };
+        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "doc") {
+            return Some(denied);
+        }
+        let id = ContextId::parse(&doc_id).ok()?;
+        self.doc_retention(id).err().map(KjResult::Err)
+    }
+
+    /// Why this document is kept: a context's history and a board topic are
+    /// retained.
+    fn doc_retention(&self, id: ContextId) -> Result<(), String> {
+        let db = self.kernel_db().lock();
+        match db.get_context(id) {
+            Ok(Some(_)) => return Err(format!("context history is retained; use `kj context archive '{id}'`")),
+            Ok(None) => {}
+            Err(e) => return Err(format!("kj doc delete: {e}")),
+        }
+        match db.get_document(id) {
+            Ok(Some(row)) if row.doc_kind == kaijutsu_types::DocKind::Topic => {
+                Err("board topics are retained; use `kj board archive '<topic>'`".to_string())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("kj doc delete: {e}")),
+        }
+    }
+
     /// List documents from KernelDb (storage of record), join with
     /// BlockStore (memory) for block_count, and KernelDb's contexts
     /// table for label/model when the document is also a context.
@@ -369,20 +399,11 @@ impl KjDispatcher {
             }
         };
 
-        match self.kernel_db().lock().get_context(ctx_id) {
-            Ok(Some(_)) => return KjResult::Err(format!(
-                "context history is retained; use `kj context archive '{ctx_id}'`"
-            )),
-            Ok(None) => {}
-            Err(e) => return KjResult::Err(format!("kj doc delete: {e}")),
+        if let Err(why) = self.doc_retention(ctx_id) {
+            return KjResult::Err(why);
         }
         let row = self.kernel_db().lock().get_document(ctx_id);
         let kind_str = match row {
-            Ok(Some(row)) if row.doc_kind == kaijutsu_types::DocKind::Topic => {
-                return KjResult::Err(
-                    "board topics are retained; use `kj board archive '<topic>'`".to_string(),
-                );
-            }
             Ok(Some(row)) => row.doc_kind.as_str().to_string(),
             Ok(None) => return KjResult::Err(format!("kj doc delete: doc '{id_str}' not found")),
             Err(e) => return KjResult::Err(format!("kj doc delete: {e}")),
@@ -897,24 +918,21 @@ mod tests {
     #[tokio::test]
     async fn doc_delete_without_confirm_returns_latch() {
         let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let conv = register_context_with_doc(&d, Some("c"), principal);
-        let _ = insert_text_block(&d, conv, "x");
-        let c = performer_caller(&d, conv);
+        let c = test_caller();
+        let id = ContextId::new();
+        let created = d.dispatch(&[s("doc"), s("create"), s("--id"), id.to_hex()], &c).await;
+        assert!(created.is_ok(), "{created:?}");
 
-        let result = d
-            .dispatch(&[s("doc"), s("delete"), conv.to_hex()], &c)
-            .await;
-        assert!(result.is_latch(), "expected Latch, got {result:?}");
+        let result = d.dispatch(&[s("doc"), s("delete"), id.to_hex()], &c).await;
         match result {
             KjResult::Latch { command, target, .. } => {
                 assert_eq!(command, "kj doc delete");
-                assert_eq!(target, conv.to_hex());
+                assert_eq!(target, id.to_hex());
             }
             other => panic!("expected Latch, got {other:?}"),
         }
         // Doc still present in store.
-        assert!(d.block_store().get(conv).is_some());
+        assert!(d.block_store().get(id).is_some());
     }
 
     #[tokio::test]

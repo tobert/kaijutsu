@@ -129,7 +129,7 @@ enum CharacterCommand {
         /// Clear this character's default guardian character.
         #[arg(long = "no-guardian", conflicts_with = "guardian")]
         no_guardian: bool,
-        /// Let this character read stored objects (`kj cas get|info|ls`,
+        /// Let this character read stored objects (`kj cas get|info|list`,
         /// `/v/cas`). On by default. Only a person changes it.
         #[arg(long, conflicts_with = "no_cas")]
         cas: bool,
@@ -228,6 +228,35 @@ impl KjDispatcher {
             CharacterCommand::Model(cmd) => self.character_model(cmd),
             CharacterCommand::Slot(cmd) => self.character_slot(cmd),
             CharacterCommand::Retire { name } => self.character_retire(&name, caller).await,
+        }
+    }
+
+    /// What `kj character retire` refuses before it asks to confirm.
+    pub(super) fn character_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let CharacterCommand::Retire { name } =
+            super::try_parse_cached::<CharacterArgs, _, _>(argv).ok()?.command
+        else {
+            return None;
+        };
+        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "character") {
+            return Some(denied);
+        }
+        self.character_retire_check(&name, caller).err().map(KjResult::Err)
+    }
+
+    /// The live contexts retiring `name` archives, or why `caller` may not.
+    /// A missing or retired character has none; the commit reports it.
+    fn character_retire_check(&self, name: &str, caller: &KjCaller) -> Result<Vec<ContextRow>, String> {
+        let db = self.kernel_db().lock();
+        match db.get_character_by_name(name) {
+            Ok(Some(row)) if row.retired_at.is_none() => {
+                match retire_refusal(&db, &row, caller.inv.actor_id) {
+                    Ok(Ok(live)) => Ok(live),
+                    Ok(Err(why)) => Err(format!("kj character retire: refused — {why}")),
+                    Err(e) => Err(format!("kj character retire: {e}")),
+                }
+            }
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -1343,18 +1372,9 @@ impl KjDispatcher {
 
     /// Stamp `retired_at` and archive every live context the character performs.
     async fn character_retire(&self, name: &str, caller: &KjCaller) -> KjResult {
-        let live = {
-            let db = self.kernel_db().lock();
-            match db.get_character_by_name(name) {
-                Ok(Some(row)) if row.retired_at.is_none() => {
-                    match retire_refusal(&db, &row, caller.inv.actor_id) {
-                        Ok(Ok(live)) => live,
-                        Ok(Err(why)) => return KjResult::Err(format!("kj character retire: refused — {why}")),
-                        Err(e) => return KjResult::Err(format!("kj character retire: {e}")),
-                    }
-                }
-                _ => Vec::new(),
-            }
+        let live = match self.character_retire_check(name, caller) {
+            Ok(live) => live,
+            Err(why) => return KjResult::Err(why),
         };
         for ctx in &live {
             if let Err(e) = self.run_archive_lifecycle(ctx.context_id, caller).await {
@@ -1583,12 +1603,12 @@ mod tests {
         d
     }
 
-    /// A caller acting as `amy`, the live person every test dispatcher seeds.
+    /// A caller acting as `ann`, the live person every test dispatcher seeds.
     fn person_caller() -> super::super::KjCaller {
-        let amy = super::super::test_helpers::test_reviewer_principal();
+        let ann = super::super::test_helpers::test_reviewer_principal();
         let mut caller = test_caller();
-        caller.inv.principal_id = amy;
-        caller.inv.actor_id = amy;
+        caller.inv.principal_id = ann;
+        caller.inv.actor_id = ann;
         caller
     }
 
@@ -1754,12 +1774,12 @@ mod tests {
     async fn list_shows_live_characters_as_full_ids() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("amy"), s("--rc"), s("actor")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("ann"), s("--rc"), s("actor")], &caller).await;
         let result = d.dispatch(&[s("character"), s("list")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Array(rows)), .. } = result else {
             panic!("expected a JSON array, got {result:?}");
         };
-        assert_eq!(rows.len(), 2, "amy, and the performer fixture the test dispatcher seeds");
+        assert_eq!(rows.len(), 2, "ann, and the performer fixture the test dispatcher seeds");
         assert!(rows.iter().all(|row| row.as_str().unwrap().len() == 32), "list must carry full ids, never short forms");
     }
 
@@ -2209,14 +2229,14 @@ mod tests {
     #[tokio::test]
     async fn start_continues_when_another_context_holds_the_hub_label() {
         let d = rc_capable_dispatcher().await;
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        let amy_name = d.kernel_db().lock().get_character(amy).unwrap().unwrap().name;
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        let amy_name = d.kernel_db().lock().get_character(ann).unwrap().unwrap().name;
         let squatter = super::super::test_helpers::register_context(&d, Some(&format!("mcp/{amy_name}")), None, PrincipalId::new());
         let performer = super::super::test_helpers::seed_test_performer(&d.kernel_db().lock());
         d.kernel_db().lock().update_performer(squatter, Some(performer)).unwrap();
         d.ensure_root_contexts(PrincipalId::system()).await.expect("a held hub label must not stop boot");
         assert_eq!(hub_of(&d, &amy_name).unwrap().context_id, squatter);
-        assert_eq!(d.kernel_db().lock().get_character(amy).unwrap().unwrap().mcp_hub_ctx, None, "the squatter is not adopted");
+        assert_eq!(d.kernel_db().lock().get_character(ann).unwrap().unwrap().mcp_hub_ctx, None, "the squatter is not adopted");
     }
 
     /// An ordinary character gets no context at create.
@@ -2272,8 +2292,8 @@ mod tests {
         }
 
         let mut created = d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        let live_roots = [keeper, amy].map(|root| d.kernel_db().lock().get_character(root).unwrap().unwrap().root_ctx.expect("a live root gets a context"));
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        let live_roots = [keeper, ann].map(|root| d.kernel_db().lock().get_character(root).unwrap().unwrap().root_ctx.expect("a live root gets a context"));
         let mut live_roots = live_roots.to_vec();
         created.sort_by_key(|id| id.to_hex());
         live_roots.sort_by_key(|id| id.to_hex());
@@ -2340,10 +2360,10 @@ mod tests {
     async fn boot_archives_an_uncommitted_root_console_successor() {
         let d = rc_capable_dispatcher().await;
         d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        let console = d.kernel_db().lock().get_character(amy).unwrap().unwrap().root_ctx.expect("console");
-        let stray = super::super::test_helpers::register_context(&d, Some("amy-next"), None, amy);
-        d.kernel_db().lock().update_performer(stray, Some(amy)).unwrap();
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        let console = d.kernel_db().lock().get_character(ann).unwrap().unwrap().root_ctx.expect("console");
+        let stray = super::super::test_helpers::register_context(&d, Some("ann-next"), None, ann);
+        d.kernel_db().lock().update_performer(stray, Some(ann)).unwrap();
         assert_eq!(d.kernel_db().lock().supervisor_of(stray).unwrap(), None, "precondition: no senpai");
 
         d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
@@ -2351,7 +2371,7 @@ mod tests {
         let db = d.kernel_db().lock();
         assert!(db.get_context(stray).unwrap().unwrap().archived_at.is_some(), "the stray is archived");
         assert!(db.get_context(console).unwrap().unwrap().archived_at.is_none());
-        assert_eq!(db.root_console(amy).unwrap(), Some(console));
+        assert_eq!(db.root_console(ann).unwrap(), Some(console));
     }
 
     /// A root character's existing root context with no binding is rebound by
@@ -2401,14 +2421,14 @@ mod tests {
         // exercises the rebind-refusal path (an existing-but-unbound
         // context with no bucket to repair from), distinct from first
         // creation (`create_root_with_no_root_bucket_errors_loudly`).
-        // `amy` (the reviewer fixture `test_dispatcher` seeds) also starts
+        // `ann` (the reviewer fixture `test_dispatcher` seeds) also starts
         // with `root_ctx: None`, so she needs one too, or `ensure_root_contexts`
         // would hit the creation path for her instead.
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        let ctx = super::super::test_helpers::register_context(&d, Some("amy"), None, amy);
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        let ctx = super::super::test_helpers::register_context(&d, Some("ann"), None, ann);
         {
             let db = d.kernel_db().lock();
-            db.update_performer(ctx, Some(amy)).expect("update_performer");
+            db.update_performer(ctx, Some(ann)).expect("update_performer");
             db.delete_context_binding(ctx).expect("delete the binding row");
         }
 
@@ -2907,10 +2927,10 @@ mod tests {
     async fn start_continues_past_a_stray_that_fails_to_archive() {
         let d = rc_capable_dispatcher().await;
         d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
-        let amy = super::super::test_helpers::test_reviewer_principal();
+        let ann = super::super::test_helpers::test_reviewer_principal();
         let strays = ["stuck", "stray"].map(|label| {
-            let ctx = register_context(&d, Some(label), None, amy);
-            d.kernel_db().lock().update_performer(ctx, Some(amy)).unwrap();
+            let ctx = register_context(&d, Some(label), None, ann);
+            d.kernel_db().lock().update_performer(ctx, Some(ann)).unwrap();
             ctx
         });
         d.kernel_db().lock().conn_for_test_mut().execute_batch(
@@ -3075,8 +3095,8 @@ mod tests {
     async fn no_root_refuses_the_last_live_person() {
         let (d, contexts) = demotion_fixture().await;
         let boss = sheet(&d, "boss").principal_id;
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        d.kernel_db().lock().retire_character(amy, 1).unwrap();
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        d.kernel_db().lock().retire_character(ann, 1).unwrap();
 
         let refused = d.dispatch(&no_root("boss"), &caller_as(boss)).await;
         let KjResult::Err(message) = refused else { panic!("expected a refusal, got {refused:?}") };
@@ -3302,8 +3322,8 @@ mod tests {
     #[tokio::test]
     async fn retire_refuses_the_last_live_person() {
         let d = rc_capable_dispatcher().await;
-        let amy = super::super::test_helpers::test_reviewer_principal();
-        let name = d.kernel_db().lock().name_for(amy);
+        let ann = super::super::test_helpers::test_reviewer_principal();
+        let name = d.kernel_db().lock().name_for(ann);
         let mut caller = person_caller();
         caller.confirmed = true;
 

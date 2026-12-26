@@ -191,18 +191,18 @@ mod tests {
     #[tokio::test]
     async fn a_put_lands_in_the_store_and_the_table_and_is_published_with_its_origin() {
         let kernel = kernel_with_file().await;
-        let (amy, origin) = (PrincipalId::new(), SessionId::new());
+        let (ann, origin) = (PrincipalId::new(), SessionId::new());
         let mut sub = kernel.editor_flows().subscribe("editor.*");
         let writes = [
             w(RegisterWriteKind::Yank, "yanked\n", RegisterShape::Linewise),
             line_delete("gone\n"),
         ];
-        kernel.registers_put(amy, Some(origin), &writes).unwrap();
+        kernel.registers_put(ann, Some(origin), &writes).unwrap();
 
-        let cells = kernel.registers_get(amy).unwrap();
+        let cells = kernel.registers_get(ann).unwrap();
         assert_eq!(cells[0], RegisterText { name: '"', text: "gone\n".into(), shape: RegisterShape::Linewise });
         assert_eq!(cells.iter().map(|c| c.name).collect::<String>(), "\"01");
-        let mut rows = kernel.kernel_db().lock().editor_registers(amy).unwrap();
+        let mut rows = kernel.kernel_db().lock().editor_registers(ann).unwrap();
         rows.retain(|(_, r)| !r.text.is_empty());
         rows.sort_by_key(|(seq, r)| (*seq, r.name));
         assert_eq!(
@@ -211,7 +211,7 @@ mod tests {
         );
         assert_eq!(
             published(&mut sub).await,
-            [(amy, Some(origin), 1, writes[0].clone()), (amy, Some(origin), 2, writes[1].clone())]
+            [(ann, Some(origin), 1, writes[0].clone()), (ann, Some(origin), 2, writes[1].clone())]
         );
         assert!(kernel.registers_get(PrincipalId::new()).unwrap().is_empty(), "another player has none");
     }
@@ -219,12 +219,12 @@ mod tests {
     #[tokio::test]
     async fn a_refused_write_refuses_the_whole_put() {
         let kernel = kernel_with_file().await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sub = kernel.editor_flows().subscribe("editor.*");
         let bad = [line_delete("ok\n"), w(RegisterWriteKind::Named('Q'), "x", RegisterShape::Charwise)];
-        assert!(kernel.registers_put(amy, None, &bad).is_err());
-        assert!(kernel.registers_get(amy).unwrap().is_empty());
-        assert!(kernel.kernel_db().lock().editor_registers(amy).unwrap().is_empty());
+        assert!(kernel.registers_put(ann, None, &bad).is_err());
+        assert!(kernel.registers_get(ann).unwrap().is_empty());
+        assert!(kernel.kernel_db().lock().editor_registers(ann).unwrap().is_empty());
         assert!(published(&mut sub).await.is_empty());
     }
 
@@ -233,13 +233,13 @@ mod tests {
     #[tokio::test]
     async fn a_failed_table_write_is_the_error_and_changes_nothing() {
         let kernel = kernel_with_file().await;
-        let amy = PrincipalId::new();
-        kernel.registers_put(amy, None, &[line_delete("kept\n")]).unwrap();
+        let ann = PrincipalId::new();
+        kernel.registers_put(ann, None, &[line_delete("kept\n")]).unwrap();
         let mut sub = kernel.editor_flows().subscribe("editor.*");
         deny_register_inserts(&kernel);
-        let err = kernel.registers_put(amy, None, &[line_delete("lost\n")]).unwrap_err();
+        let err = kernel.registers_put(ann, None, &[line_delete("lost\n")]).unwrap_err();
         assert!(err.contains("not saved"), "{err}");
-        assert_eq!(kernel.registers_get(amy).unwrap()[0].text, "kept\n");
+        assert_eq!(kernel.registers_get(ann).unwrap()[0].text, "kept\n");
         assert!(published(&mut sub).await.is_empty());
     }
 
@@ -248,15 +248,15 @@ mod tests {
     #[tokio::test]
     async fn a_vi_delete_is_written_and_published_for_the_typist() {
         let kernel = kernel_with_file().await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let (id, _) = kernel.editor_open(A).await.unwrap();
         let mut sub = kernel.editor_flows().subscribe("editor.*");
-        kernel.editor_keys(id, "dd", amy).await.unwrap();
+        kernel.editor_keys(id, "dd", ann).await.unwrap();
 
-        assert_eq!(published(&mut sub).await, [(amy, None, 1, line_delete("alpha\n"))]);
-        let rows = kernel.kernel_db().lock().editor_registers(amy).unwrap();
+        assert_eq!(published(&mut sub).await, [(ann, None, 1, line_delete("alpha\n"))]);
+        let rows = kernel.kernel_db().lock().editor_registers(ann).unwrap();
         assert!(rows.contains(&(1, RegisterText { name: '1', text: "alpha\n".into(), shape: RegisterShape::Linewise })));
-        assert_eq!(kernel.registers_get(amy).unwrap()[0].text, "alpha\n");
+        assert_eq!(kernel.registers_get(ann).unwrap()[0].text, "alpha\n");
     }
 
     /// A client's put and a vi session share one store: `p` in the session
@@ -264,13 +264,13 @@ mod tests {
     #[tokio::test]
     async fn a_vi_session_puts_what_a_client_put() {
         let kernel = kernel_with_file().await;
-        let amy = PrincipalId::new();
-        kernel.registers_put(amy, Some(SessionId::new()), &[line_delete("from compose\n")]).unwrap();
+        let ann = PrincipalId::new();
+        kernel.registers_put(ann, Some(SessionId::new()), &[line_delete("from compose\n")]).unwrap();
         let (id, _) = kernel.editor_open(A).await.unwrap();
-        let st = kernel.editor_keys(id, "p", amy).await.unwrap();
+        let st = kernel.editor_keys(id, "p", ann).await.unwrap();
         assert_eq!(st.text, "alpha\nfrom compose\nbeta");
-        kernel.editor_keys(id, "yy", amy).await.unwrap();
-        let rows = kernel.kernel_db().lock().editor_registers(amy).unwrap();
+        kernel.editor_keys(id, "yy", ann).await.unwrap();
+        let rows = kernel.kernel_db().lock().editor_registers(ann).unwrap();
         assert!(rows.iter().any(|(seq, r)| *seq == 2 && r.name == '0'), "the vi yank takes the next seq: {rows:?}");
     }
 
@@ -279,15 +279,15 @@ mod tests {
     #[tokio::test]
     async fn a_failed_table_write_for_a_vi_batch_restores_the_registers() {
         let kernel = kernel_with_file().await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let (id, _) = kernel.editor_open(A).await.unwrap();
-        kernel.editor_keys(id, "yy", amy).await.unwrap();
+        kernel.editor_keys(id, "yy", ann).await.unwrap();
         let mut sub = kernel.editor_flows().subscribe("editor.*");
         deny_register_inserts(&kernel);
-        let st = kernel.editor_keys(id, "jdd", amy).await.unwrap();
+        let st = kernel.editor_keys(id, "jdd", ann).await.unwrap();
         assert_eq!(st.text, "alpha", "the delete itself stands");
         assert!(st.message.as_deref().is_some_and(|m| m.contains("not saved")), "{:?}", st.message);
-        let cells = kernel.registers_get(amy).unwrap();
+        let cells = kernel.registers_get(ann).unwrap();
         assert_eq!(cells.iter().map(|c| (c.name, c.text.as_str())).collect::<Vec<_>>(), [('"', "alpha\n"), ('0', "alpha\n")]);
         assert!(published(&mut sub).await.is_empty());
     }
@@ -297,10 +297,10 @@ mod tests {
     #[tokio::test]
     async fn a_write_survives_a_restart() {
         let old = kernel_with_file().await;
-        let amy = PrincipalId::new();
-        old.registers_put(amy, None, &[w(RegisterWriteKind::Yank, "yanked\n", RegisterShape::Linewise)]).unwrap();
+        let ann = PrincipalId::new();
+        old.registers_put(ann, None, &[w(RegisterWriteKind::Yank, "yanked\n", RegisterShape::Linewise)]).unwrap();
         let (id, _) = old.editor_open(A).await.unwrap();
-        old.editor_keys(id, "dd", amy).await.unwrap();
+        old.editor_keys(id, "dd", ann).await.unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let new = Kernel::with_flows_and_threads(
@@ -316,10 +316,10 @@ mod tests {
         new.mount("/mem", MemoryBackend::new()).await;
         new.vfs().write_all(std::path::Path::new("/mem/b.txt"), b"one").await.unwrap();
         let (id, _) = new.editor_open("/mem/b.txt").await.unwrap();
-        let st = new.editor_keys(id, "p\"0p", amy).await.unwrap();
+        let st = new.editor_keys(id, "p\"0p", ann).await.unwrap();
         assert_eq!(st.text, "one\nalpha\nyanked", "the unnamed register is the delete, \"0 the yank");
-        new.editor_keys(id, "yy", amy).await.unwrap();
-        let rows = new.kernel_db().lock().editor_registers(amy).unwrap();
+        new.editor_keys(id, "yy", ann).await.unwrap();
+        let rows = new.kernel_db().lock().editor_registers(ann).unwrap();
         assert!(rows.iter().any(|(seq, r)| *seq == 3 && r.name == '0'), "seq carries on after the restart: {rows:?}");
     }
 }

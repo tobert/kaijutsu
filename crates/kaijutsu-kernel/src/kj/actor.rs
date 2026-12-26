@@ -135,6 +135,18 @@ impl KjDispatcher {
         self.actor_command(parsed.command, caller).await.unwrap_or_else(|e| KjResult::Err(format!("kj actor: {e}")))
     }
 
+    /// What `kj actor retire` refuses before it asks to confirm.
+    pub(super) fn actor_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let ActorCommand::Retire { actor } = super::try_parse_cached::<ActorArgs, _, _>(argv).ok()?.command else {
+            return None;
+        };
+        let id = actor_id(&actor).ok()?;
+        let db = self.kernel_db().lock();
+        let refused = db.actor_checkpoint(id).map_err(db_error)
+            .and_then(|checkpoint| self.actor_console(&db, caller, checkpoint.previous));
+        refused.err().map(|e| KjResult::Err(format!("kj actor: {e}")))
+    }
+
     // A model's turn, a shell joined to a worker and a lifecycle running on
     // behalf of a person cannot spend the console's authority.
     fn actor_console(&self, db: &KernelDb, caller: &KjCaller, target: ContextId) -> Result<(), String> {

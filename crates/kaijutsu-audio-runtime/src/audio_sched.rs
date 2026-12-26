@@ -12,7 +12,9 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, decoder::DecoderError};
 use tracing::warn;
 
-pub(crate) use kaijutsu_audio::{CUE_GRACE as GRACE, backdated_lead, effective_deadline};
+pub(crate) use kaijutsu_audio::{CUE_GRACE as GRACE, effective_deadline};
+#[cfg(test)]
+use kaijutsu_audio::backdated_lead;
 use crate::devices::OutputTarget;
 use crate::log_gate::{ErrorTally, TallyReporter};
 

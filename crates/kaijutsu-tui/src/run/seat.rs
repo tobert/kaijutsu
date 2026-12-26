@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn repeated_tab_cycles_kj_completion_even_after_trailing_space() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.kj_catalog = vec![
             kaijutsu_client::rpc::KjCommandInfo {
                 name: "stage".into(),
@@ -354,7 +354,7 @@ mod tests {
     /// sees, and it settles the compose count of edits in flight.
     #[test]
     fn an_edit_lost_with_the_writer_is_noted_on_the_status_row() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let generation = app.compose.sent();
         assert_eq!(app.compose.edits_in_flight(), 1);
         let landed = Landed {
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn switching_seats_keeps_each_contexts_own_place() {
         let (a, b) = (ContextId::new(), ContextId::new());
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, a);
         watched(&mut app, b);
         app.switch_to(a);
@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn releasing_a_context_takes_its_scrolled_place_with_it() {
         let (a, b) = (ContextId::new(), ContextId::new());
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         watched(&mut app, a);
         watched(&mut app, b);
         app.switch_to(a);

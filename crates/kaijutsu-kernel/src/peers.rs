@@ -335,9 +335,9 @@ mod tests {
     #[test]
     fn a_held_nick_refuses_another_principal() {
         let mut registry = PeerRegistry::new();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let other = PrincipalId::new();
-        registry.attach(cfg_inst("kaijutsu-app", "amy-1", amy)).unwrap();
+        registry.attach(cfg_inst("kaijutsu-app", "ann-1", ann)).unwrap();
 
         let err = registry
             .attach(cfg_inst("kaijutsu-app", "other-1", other))
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(registry.count(), 1, "the refused attach registered nothing");
 
         // Once the owner is gone the nick is free again.
-        registry.detach("amy-1");
+        registry.detach("ann-1");
         registry.attach(cfg_inst("kaijutsu-app", "other-1", other)).unwrap();
     }
 
@@ -354,16 +354,16 @@ mod tests {
     #[test]
     fn detach_owned_is_owner_only() {
         let mut registry = PeerRegistry::new();
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let other = PrincipalId::new();
-        registry.attach(cfg_inst("kaijutsu-app", "amy-1", amy)).unwrap();
-        registry.attach(cfg_inst("kaijutsu-app", "amy-2", amy)).unwrap();
+        registry.attach(cfg_inst("kaijutsu-app", "ann-1", ann)).unwrap();
+        registry.attach(cfg_inst("kaijutsu-app", "ann-2", ann)).unwrap();
 
         let err = registry.detach_owned("kaijutsu-app", other).expect_err("non-owner");
         assert!(matches!(err, PeerError::NotOwner { .. }), "{err}");
         assert_eq!(registry.count(), 2);
 
-        let removed = registry.detach_owned("kaijutsu-app", amy).unwrap();
+        let removed = registry.detach_owned("kaijutsu-app", ann).unwrap();
         assert_eq!(removed.len(), 2, "the owner detaches every window under the nick");
         assert_eq!(registry.count(), 0);
         assert!(registry.detach_owned("kaijutsu-app", other).unwrap().is_empty());

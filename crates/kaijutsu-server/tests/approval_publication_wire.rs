@@ -14,18 +14,18 @@ fn typed_client_distinguishes_approval_from_publication_abandonment() {
         for allow in [true, false] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
             let key = config.root_key();
             let path = config.data_dir.as_ref().unwrap().join("kernel.db");
-            let amy = kaijutsu_kernel::KernelDb::open(&path).unwrap()
-                .get_character_by_name("amy").unwrap().unwrap().principal_id;
+            let ann = kaijutsu_kernel::KernelDb::open(&path).unwrap()
+                .get_character_by_name("ann").unwrap().unwrap().principal_id;
             let marker = config.data_dir.as_ref().unwrap().join("must-not-run");
             let request = {
                 // Model a crash after the reviewer answers, before pair publication.
                 let conn = rusqlite::Connection::open(&path).unwrap();
                 let id = create_ask_recorded::<approval_ledger::error::LedgerError>(&conn, &NewAsk {
-                    context_id: ContextId::new().as_bytes().to_vec(), principal_id: amy.as_bytes().to_vec(),
-                    actor_id: PrincipalId::new().as_bytes().to_vec(), reviewer_id: amy.as_bytes().to_vec(),
+                    context_id: ContextId::new().as_bytes().to_vec(), principal_id: ann.as_bytes().to_vec(),
+                    actor_id: PrincipalId::new().as_bytes().to_vec(), reviewer_id: ann.as_bytes().to_vec(),
                     origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
                     description: "interrupted publication".into(), statements: vec![], authorized_label: None,
                     rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
@@ -44,7 +44,7 @@ fn typed_client_distinguishes_approval_from_publication_abandonment() {
             });
             let kernel = rx.await.unwrap();
             let actor = spawn_actor(SshConfig {
-                host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
+                host: addr.ip().to_string(), port: addr.port(), username: "ann".into(),
                 key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
             }, None, "publication-wire".into(), false);
             tokio::time::timeout(Duration::from_secs(20), async {

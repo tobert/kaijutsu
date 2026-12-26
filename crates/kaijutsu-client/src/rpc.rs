@@ -2137,7 +2137,7 @@ impl KernelHandle {
             p.set_present(present);
             p.set_backend(backend);
             p.set_epoch_ns(epoch_ns);
-            // Provenance for display ("live on moltar"), not identity: the
+            // Provenance for display ("live on harbor"), not identity: the
             // kernel keys reaping on the connection this call rides.
             p.set_sink_host(sink_host);
             let mut list = p.init_ports(ports.len() as u32);

@@ -8296,7 +8296,7 @@ mod connection_state_tests {
                 "alsa",
                 vec![],
                 100,
-                SinkAttribution::new(session_id, "moltar"),
+                SinkAttribution::new(session_id, "harbor"),
             ))
             .unwrap();
         let other = kaijutsu_types::SessionId::new();
@@ -8307,7 +8307,7 @@ mod connection_state_tests {
                 "alsa",
                 vec![],
                 100,
-                SinkAttribution::new(other, "zorak"),
+                SinkAttribution::new(other, "ember"),
             ))
             .unwrap();
 
@@ -8339,7 +8339,7 @@ mod connection_state_tests {
                 "alsa",
                 vec![],
                 100,
-                SinkAttribution::new(session_id, "moltar"),
+                SinkAttribution::new(session_id, "harbor"),
             ))
             .unwrap();
         drop(state);

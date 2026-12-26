@@ -396,8 +396,8 @@ mod tests {
         PresenceSnapshotRow {
             source_local_id: local_id.to_string(),
             entity,
-            entity_label: Some("amy".to_string()),
-            host: Some("moltar".to_string()),
+            entity_label: Some("ann".to_string()),
+            host: Some("harbor".to_string()),
             pid: None,
             proc_start: None,
             observed_at: Some(100),
@@ -473,7 +473,7 @@ mod tests {
         roster
             .write_status(
                 RosterEntity::Principal(p),
-                Some("amy"),
+                Some("ann"),
                 Some("thinking"),
                 crate::roster::Availability::Active,
                 None,
@@ -511,7 +511,7 @@ mod tests {
         let live = fs.read_all(&dir_path.join("live")).await.unwrap();
         assert_eq!(live, b"true\n");
         let host = fs.read_all(&dir_path.join("host")).await.unwrap();
-        assert_eq!(host, b"moltar\n");
+        assert_eq!(host, b"harbor\n");
         let entity_id = fs.read_all(&dir_path.join("entity_id")).await.unwrap();
         assert_eq!(entity_id, format!("{}\n", principal.to_hex()).into_bytes());
     }

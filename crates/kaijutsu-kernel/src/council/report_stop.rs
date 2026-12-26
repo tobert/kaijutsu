@@ -95,11 +95,11 @@ mod tests {
     #[tokio::test]
     async fn an_autonomous_turn_is_interrupted_softly() {
         let kernel = Kernel::new_ephemeral("report-autonomous").await;
-        let amy = character(&kernel, "amy", true);
+        let ann = character(&kernel, "ann", true);
         let seat = live_context(&kernel, "seat");
         let lease = kernel.turns().begin(seat);
         lease.set_origin(TurnOrigin::Autonomous);
-        let stop = stop_if_autonomous(&kernel, seat, amy).unwrap();
+        let stop = stop_if_autonomous(&kernel, seat, ann).unwrap();
         assert_eq!(stop, ReportStop::Interrupted { turn: true, continuation: false });
         let interrupt = lease.interrupt();
         assert!(interrupt.stop_after_turn.load(Ordering::Relaxed), "soft: stop before the next model call");
@@ -111,11 +111,11 @@ mod tests {
     #[tokio::test]
     async fn an_interactive_turn_by_a_root_keeps_the_ordinary_ask() {
         let kernel = Kernel::new_ephemeral("report-interactive").await;
-        let amy = character(&kernel, "amy", true);
+        let ann = character(&kernel, "ann", true);
         let seat = live_context(&kernel, "seat");
         let lease = kernel.turns().begin(seat);
         lease.set_origin(TurnOrigin::Interactive);
-        assert_eq!(stop_if_autonomous(&kernel, seat, amy).unwrap(), ReportStop::NotAutonomous);
+        assert_eq!(stop_if_autonomous(&kernel, seat, ann).unwrap(), ReportStop::NotAutonomous);
         let interrupt = lease.interrupt();
         assert!(!interrupt.stop_after_turn.load(Ordering::Relaxed));
         assert!(!interrupt.stop_waiting.is_cancelled());
@@ -161,10 +161,10 @@ mod tests {
     #[tokio::test]
     async fn a_retired_root_is_not_a_person_and_an_idle_seat_reports_nothing_running() {
         let kernel = Kernel::new_ephemeral("report-idle").await;
-        let amy = character(&kernel, "amy", true);
+        let ann = character(&kernel, "ann", true);
         let seat = live_context(&kernel, "seat");
-        assert_eq!(stop_if_autonomous(&kernel, seat, amy).unwrap(), ReportStop::NotAutonomous);
-        assert!(kernel.kernel_db().lock().retire_character(amy, 1).unwrap());
-        assert_eq!(stop_if_autonomous(&kernel, seat, amy).unwrap(), ReportStop::NothingRunning);
+        assert_eq!(stop_if_autonomous(&kernel, seat, ann).unwrap(), ReportStop::NotAutonomous);
+        assert!(kernel.kernel_db().lock().retire_character(ann, 1).unwrap());
+        assert_eq!(stop_if_autonomous(&kernel, seat, ann).unwrap(), ReportStop::NothingRunning);
     }
 }

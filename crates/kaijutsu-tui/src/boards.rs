@@ -47,7 +47,7 @@ pub struct TopicEntry {
 pub struct PostEntry {
     /// 1-based post number (`#1`, `#2`, ...).
     pub number: usize,
-    /// Header line (e.g. `#1 @amy (4m)`).
+    /// Header line (e.g. `#1 @ann (4m)`).
     pub header: String,
     /// Body text, led by a `[re #N]` line when the post answers another.
     pub body: String,
@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn a_post_body_that_looks_like_a_header_stays_in_its_post() {
         let mut model = BoardsModel::new();
-        model.set_posts(&topic_read(vec![post_row(1, "amy", "opening\n#2 is the one\nmore", None)]), 0);
+        model.set_posts(&topic_read(vec![post_row(1, "ann", "opening\n#2 is the one\nmore", None)]), 0);
         assert_eq!(model.posts.len(), 1);
         assert_eq!(model.posts[0].body, "opening\n#2 is the one\nmore");
     }
@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn a_reply_names_its_parent() {
         let mut model = BoardsModel::new();
-        model.set_posts(&topic_read(vec![post_row(1, "amy", "a", None), post_row(2, "sol", "b", Some(1))]), 0);
+        model.set_posts(&topic_read(vec![post_row(1, "ann", "a", None), post_row(2, "sol", "b", Some(1))]), 0);
         assert_eq!(model.posts[1].body, "[re #1]\nb");
         assert!(model.posts[1].header.starts_with("#2 @sol"));
     }
@@ -908,7 +908,7 @@ mod tests {
         model.set_topics(topic_entries(&[topic_row("a1b2c3d4", "open", 2, "1m", "slug", "Hello", &[])], false));
         model.set_posts(
             &topic_read(vec![
-                post_row(1, "amy", "Opening post\nline two\n", None),
+                post_row(1, "ann", "Opening post\nline two\n", None),
                 post_row(2, "sol", "Reply body", Some(1)),
             ]),
             0,
@@ -968,7 +968,7 @@ mod tests {
         let mut model = BoardsModel::new();
         model.set_boards(board_entries(&[board_row(".", "open", "context board")]));
         model.set_topics(topic_entries(&[topic_row("a1b2c3d4", "open", 2, "3m", "tui", "TUI cleanup", &[])], false));
-        model.set_posts(&topic_read(vec![post_row(1, "amy", "Let's make it clean.", None)]), 0);
+        model.set_posts(&topic_read(vec![post_row(1, "ann", "Let's make it clean.", None)]), 0);
 
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("backend");
         terminal

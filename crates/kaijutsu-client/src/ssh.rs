@@ -816,14 +816,14 @@ mod tests {
             .clone();
 
         // First use learns and writes the file.
-        verify_host_key("zorak.example", 2222, &policy, &key1).expect("first use learns");
+        verify_host_key("ember.example", 2222, &policy, &key1).expect("first use learns");
         assert!(path.exists(), "known_hosts file should be created");
 
         // Second use with same key verifies.
-        verify_host_key("zorak.example", 2222, &policy, &key1).expect("second use verifies");
+        verify_host_key("ember.example", 2222, &policy, &key1).expect("second use verifies");
 
         // Different key fails loudly as HostKeyMismatch naming the file.
-        let err = verify_host_key("zorak.example", 2222, &policy, &key2)
+        let err = verify_host_key("ember.example", 2222, &policy, &key2)
             .expect_err("changed host key must fail");
         assert!(err.is_permanent());
         match err {
@@ -847,8 +847,8 @@ mod tests {
         let fp1 = key1.fingerprint(HashAlg::Sha256).to_string();
         let policy = HostKeyPolicy::PinnedFingerprint(fp1);
 
-        verify_host_key("zorak.example", 2222, &policy, &key1).expect("exact match succeeds");
-        let err = verify_host_key("zorak.example", 2222, &policy, &key2)
+        verify_host_key("ember.example", 2222, &policy, &key1).expect("exact match succeeds");
+        let err = verify_host_key("ember.example", 2222, &policy, &key2)
             .expect_err("non-matching fingerprint must fail");
         assert!(err.is_permanent());
         assert!(matches!(err, SshError::HostKeyMismatch { .. }));

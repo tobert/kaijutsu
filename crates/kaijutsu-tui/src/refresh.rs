@@ -188,11 +188,11 @@ mod tests {
     /// leaves the newer listing intact; newer rounds apply.
     #[test]
     fn a_round_older_than_the_local_listing_does_not_overwrite_it() {
-        let mut app = App::new("amy");
-        let root = context_row("amy");
+        let mut app = App::new("ann");
+        let root = context_row("ann");
         app.set_contexts(vec![root.clone()]);
         let round_started = app.listing_epoch();
-        let shell = context_row("amy-shell");
+        let shell = context_row("ann-shell");
         app.set_contexts(vec![root.clone(), shell.clone()]);
         apply(&mut app, Refreshed { contexts: Some(vec![root.clone()]), epoch: round_started, ..Default::default() });
         assert_eq!(app.contexts, vec![root.clone(), shell.clone()], "a stale round kept the newer listing");
@@ -208,7 +208,7 @@ mod tests {
     /// stopped moving.
     #[test]
     fn a_failed_context_round_keeps_the_old_rank_and_says_why() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let kept = context_row("kept");
         app.set_contexts(vec![kept.clone()]);
         apply(
@@ -228,7 +228,7 @@ mod tests {
     /// dismissing the bar does not re-prime on later refreshes.
     #[test]
     fn rotating_current_context_primes_switch_command_once() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         let old = context_row("banto");
         app.set_contexts(vec![old.clone()]);
         app.current = Some(old.id);

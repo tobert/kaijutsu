@@ -673,21 +673,21 @@ mod tests {
     #[tokio::test]
     async fn a_slashed_character_name_is_protected_at_every_level() {
         let (t, d) = rc().await;
-        let dir = d.path().join("audio/moltar");
+        let dir = d.path().join("audio/harbor");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(AUTHORITY_FILE), "secret\n").unwrap();
         std::fs::write(dir.join("rc.toml"), "ok\n").unwrap();
-        let f = p("audio/moltar/authority.toml");
+        let f = p("audio/harbor/authority.toml");
         assert_refused(t.read_all(&f).await, "read");
         assert_refused(t.getattr(&f).await, "stat");
         assert_refused(t.write_all(&f, b"x").await, "write");
         assert_refused(t.unlink(&f).await, "unlink");
-        let names: Vec<_> = t.readdir(&p("audio/moltar")).await.unwrap().into_iter().map(|e| e.name).collect();
+        let names: Vec<_> = t.readdir(&p("audio/harbor")).await.unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["rc.toml"]);
         assert_refused(t.rename(&p("audio"), &p("audio2")).await, "rename audio/");
-        assert_refused(t.rename(&p("audio/moltar"), &p("moltar")).await, "rename audio/moltar");
+        assert_refused(t.rename(&p("audio/harbor"), &p("harbor")).await, "rename audio/harbor");
         assert_eq!(std::fs::read_to_string(dir.join(AUTHORITY_FILE)).unwrap(), "secret\n");
-        t.write_all(&p("audio/moltar/rc.toml"), b"r2\n").await.unwrap();
+        t.write_all(&p("audio/harbor/rc.toml"), b"r2\n").await.unwrap();
     }
 
     #[tokio::test]

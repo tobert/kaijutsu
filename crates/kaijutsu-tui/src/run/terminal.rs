@@ -311,7 +311,7 @@ mod tests {
     /// tmux window. Nothing is named before a context is attached.
     #[test]
     fn the_window_title_names_the_context_on_screen() {
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         assert_eq!(wanted_title(&app), None, "no context, nothing to name");
 
         let id = ContextId::new();

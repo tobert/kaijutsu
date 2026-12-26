@@ -122,7 +122,7 @@
 # /config/kernel (docs/config-namespace.md), so the file tools, `kj vi`,
 # vim and git all reach it. Then run `kj mcp reload`.
 #
-# The two we actually run on moltar, for reference:
+# Two examples:
 #
 #   [servers.bevy_brp]
 #   command = "bevy_brp_mcp"
@@ -132,6 +132,6 @@
 #   # over a codebase — and routinely runs 5-15 minutes. The kernel-wide
 #   # default (120000ms / 2 min) would cut off every consultation.
 #   [servers.kaibo]
-#   command = "/home/atobey/src/kaibo/target/debug/kaibo"
-#   args = ["--root", "/home/atobey/src/kaijutsu"]
+#   command = "/work/kaibo/target/debug/kaibo"
+#   args = ["--root", "/work/kaijutsu"]
 #   call_timeout_ms = 900000

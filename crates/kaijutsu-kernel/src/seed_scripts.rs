@@ -1748,7 +1748,8 @@ mod tests {
     /// The musician ALSO seeds a fork-side hydration script — the create script
     /// doesn't run on fork, so a forked player needs its own window re-established
     /// (else it drives at tempo with full history). It branches on KJ_FORK_INFO:
-    /// window a thin fork, skip a full clone (which would pin its whole log).
+    /// window a thin fork, and set none on a full clone, whose window the kernel
+    /// carries over or defaults.
     #[test]
     fn musician_fork_seeds_include_hydration_window() {
         let body = seed_body("/config/rc/musician/fork/S40-hydrate.kai")
@@ -1759,7 +1760,7 @@ mod tests {
         );
         assert!(
             body.contains("KJ_FORK_INFO") && body.contains("full"),
-            "the fork hydrate seed must branch on fork kind (skip a full clone)"
+            "the fork hydrate seed must branch on fork kind (no window of its own on a full clone)"
         );
     }
 
@@ -2007,11 +2008,11 @@ mod tests {
         std::fs::create_dir(root.join("sol")).unwrap();
         let chars = vec![
             ("kohai".to_string(), Some("sol".to_string())),
-            ("amy".to_string(), Some("person".to_string())),
+            ("ann".to_string(), Some("person".to_string())),
             ("bare".to_string(), None),
         ];
         let err = check_retired_dirs_unused(root, &chars).unwrap_err();
-        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("amy"), "{err}");
+        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("ann"), "{err}");
         assert!(err.contains("kj character set '<name>' --rc '<dir>'"), "{err}");
         // Nobody runs it, or it is kept, or it is absent: no complaint.
         check_retired_dirs_unused(root, &chars[1..]).unwrap();

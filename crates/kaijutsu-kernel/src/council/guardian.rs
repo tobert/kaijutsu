@@ -1163,11 +1163,11 @@ mod tests {
     /// it is trusted; thinking, system text, and excluded blocks stay out.
     #[test]
     fn the_transcript_is_one_json_line_per_turn_and_tool() {
-        let amy = PrincipalId::new();
-        let names = HashMap::from([(amy, "amy".to_string())]);
+        let ann = PrincipalId::new();
+        let names = HashMap::from([(ann, "ann".to_string())]);
         let blocks = vec![
             block(0, BlockKind::Text, Role::System, "system instructions"),
-            block_by(amy, 1, BlockKind::Text, Role::User, "please fix the build"),
+            block_by(ann, 1, BlockKind::Text, Role::User, "please fix the build"),
             block(2, BlockKind::Thinking, Role::Model, "private thought"),
             BlockSnapshotBuilder::new(BlockId::new(ContextId::new(), PrincipalId::new(), 3), BlockKind::ToolCall)
                 .role(Role::Model)
@@ -1186,7 +1186,7 @@ mod tests {
         ];
         let got = lines(&transcript(&blocks, 10_000, None, &names, None, None).unwrap());
         assert_eq!(got.len(), 4, "{got:#?}");
-        assert_eq!(got[0], serde_json::json!({"kind": "user", "author": "amy", "trusted": true, "text": "please fix the build"}));
+        assert_eq!(got[0], serde_json::json!({"kind": "user", "author": "ann", "trusted": true, "text": "please fix the build"}));
         assert_eq!((got[1]["kind"].as_str(), got[1]["tool"].as_str()), (Some("tool_call"), Some("shell")));
         assert_eq!(got[1]["text"], r#"{"command":"cargo build"}"#);
         assert_eq!((got[2]["kind"].as_str(), got[2]["trusted"].as_bool()), (Some("tool_result"), Some(false)));

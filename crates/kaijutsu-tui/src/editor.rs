@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn an_open_push_takes_the_screen_with_its_state() {
-        let mut app = crate::app::App::new("amy");
+        let mut app = crate::app::App::new("ann");
         let open = ServerEvent::EditorOpen { state: state("hello\n", 0) };
         assert!(apply_push(&mut app, &open), "an open changes the frame");
         let screen = app.screen.editor().expect("the editor owns the screen");
@@ -820,7 +820,7 @@ mod tests {
     use kaijutsu_client::{ConnectionStatus, ServerEvent};
 
     fn app_with_editor() -> crate::app::App {
-        let mut app = crate::app::App::new("amy");
+        let mut app = crate::app::App::new("ann");
         enter_editor(
             &mut app,
             EditorOpen {
@@ -960,7 +960,7 @@ mod tests {
     fn a_full_screen_surface_takes_every_key_before_the_prefix() {
         let app = app_with_editor();
         assert_eq!(route_key(&app, false), KeyRoute::FullScreen);
-        let mut conversation = crate::app::App::new("amy");
+        let mut conversation = crate::app::App::new("ann");
         assert_eq!(route_key(&conversation, false), KeyRoute::Prefix);
         conversation.screen = ScreenMode::Editor(screen("x", 0));
         assert_eq!(route_key(&conversation, false), KeyRoute::FullScreen);

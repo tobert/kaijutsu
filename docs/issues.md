@@ -37,7 +37,7 @@ drops it. No production code stages a peer-origin drift today.
 
 ## Peer roster and audio nodes
 
-- **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and
+- **A roster nick belongs to one principal.** `kaijutsu-tui` and
   `mcp/<label>` are shared nicks, so a second player's attach under one is
   refused (the client logs and goes on without roster presence). Derive the
   nick from the principal, or key presence by principal plus instance, before
@@ -63,7 +63,7 @@ drops it. No production code stages a peer-origin drift today.
   `turn_holds_ask_wire::a_hold_outlasts_the_tool_call_timeout` (server `it`,
   a 20 s deadline) and `council::gate_e2e::a_council_miss_asks_and_records_its_cause`
   (kernel lib) each failed once while another workspace build or suite ran
-  on zorak, then passed alone (13/13, 3/3). Find what each waits on and
+  on the kernel host, then passed alone (13/13, 3/3). Find what each waits on and
   bound it by the work, not the wall clock.
 - **A missing mandatory subscription retries forever.** The client joins the
   mandatory subscriptions (`subscribeEditor`, `subscribeTurnEvents`, ...) and
@@ -126,11 +126,11 @@ drops it. No production code stages a peer-origin drift today.
   evicts the oldest finished job, whoever owns it. Count per owner if players
   other than the House ever hold the verb.
 
-## Deploys of 99a29e30c and 091f3eb38 on zorak: what they surfaced (2026-12-21)
+## Deploys of 99a29e30c and 091f3eb38 on the kernel host: what they surfaced (2026-12-21)
 
 - **A deploy should not wait for the kernel to go idle.** `deploy_check.py prepare` refuses when any turn or operation is in flight, so a restart with work running has no manifest, hold or `after` check; the 091f3eb38 install did the stopped backup and image comparison by hand. Wanted: take the hold, wait a short bounded time for in-flight work to settle, record what is still running, then proceed. A long model call that loses the race is rerun.
 - **A turn cancelled by a restart stays cancelled.** `recovery-finish` came back live with `last_stop_reason: cancelled_immediate` and a notification at its tail, and nothing resumed it. Decide whether the kernel tells the context's senpai, or offers a resume.
-- **Restart resilience needs a harness off the live kernel.** Kill and stop-with-work cases belong in an end-to-end test with a throwaway kernel, not on zorak.
+- **Restart resilience needs a harness off the live kernel.** Kill and stop-with-work cases belong in an end-to-end test with a throwaway kernel, not on the live host.
 - **A bridged MCP session answers `not ready: connecting` for about 30 s after a kernel restart**, then reconnects by itself. A client that runs the old `kaijutsu-mcp` keeps it until `/mcp` reconnect.
 - **File documents are never collected, and one week of them is most of `kernel.db`.** The stopped backup was 5.6 GB, against about 700 MB after the 2026-09-01 vacuum. `oplog` is 4.1 GB (73%) and `doc_snapshots` 1.2 GB (21%). About 3.3 GB of `oplog` was written in the week of 2026-12-14: 148,410 file documents, each a single `seq = 1` row holding the whole file, 124,055 of them Rust sources with a NULL `path`; one hour on 2026-12-20 (15:00 UTC) wrote 90,763 rows across 90,558 documents. Two rows are about 100 MB each. Compaction (`block_store.rs:1222`, 500 ops or 1 MiB) truncates conversation oplogs and works; a file document's one initial op never reaches it, the cache's LRU (`file_tools/cache.rs`) drops only the in-memory entry, and boot repair deletes only empty file documents. The free list is 29 pages, so a vacuum alone returns almost nothing. Find what read 90,000 files in an hour, decide when a file document that nothing references is deleted, and check references and swap markers before deleting any.
 - **Cold contexts and wakes.** See [cold-contexts.md](cold-contexts.md): a ping to a context whose prompt cache has expired should start nothing, and a cold wake is the cheap moment to rotate.
@@ -215,7 +215,7 @@ drops it. No production code stages a peer-origin drift today.
   (a `with_default` log capture). Each asserts on timing or on
   thread-local tracing state that a busy run can disturb.
 
-## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
+## Deploy of a8b9e9e63 on the kernel host: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
   starts (`cargo test` from a kohai) run inside the kernel unit's cgroup.
@@ -252,7 +252,6 @@ drops it. No production code stages a peer-origin drift today.
 
 - **Some reads leave no row.** A file tool read or `kj cp` of a `/v/cas` path, a listing or stat of `/v/cas` (including the RPC `Vfs` `snapshot` and `getattr`), and the kernel's own reads for a verb or a turn (media hydration, `kj audio render`, `kj play`, track playback, council evidence) are not recorded and do not consult `reads_cas`. The file tool and `kj cp` read through `MountTable`, which has no caller; recording them needs the caller at that seam (`runtime/mount_backend.rs` does it for kaish).
 - **Nothing watches the record.** `kj cas log` is the only view: no alert, no telemetry counter, no summary by character or by hour. Rows are never pruned, and SFTP writes one per open, so a client that re-fetches an object it does not cache grows the table.
-- **The app's retries grow the record.** The app fetches over the RPC `Vfs`, one row per object read. While a track plays, `view/heroic/live.rs` retries a missing score hash every 3 s with no attempt cap, one row per part per retry; `view/heroic/selection.rs` makes up to 3 attempts per selection change. Cap the retries or cache the misses in the app if the table grows.
 - **The host root reaches the store's files.** `/` is mounted read-only from the host, guarded only for `authority.toml`, so a `Vfs`, shell or SFTP read of an object's file under the kernel's data directory returns its bytes with no row and no switch; the same mount reaches `kernel.db`. Recording `/v/cas` is not a barrier while that holds; narrowing the root mount (or hiding the data directory from it) is the fix (`server/src/rpc.rs`, the read-only root).
 - **MCP `img_block` reads an object's type unrecorded.** It calls `cas.inspect` on a hash the model supplies to check the type is a raster image (`mcp/servers/block.rs`). It reveals only whether a hash exists and its type; route it through `cas_read_allowed` if that matters.
 - **Admission is atomic only under the database lock.** `admit_cas_read` reads `reads_cas` and inserts the row as two statements, not a transaction; it holds together because every caller holds the shared `KernelDb` mutex. A caller on another connection would need a transaction.
@@ -282,7 +281,7 @@ drops it. No production code stages a peer-origin drift today.
   path when `canonicalize` fails; `readdir` does not run `check`, so a
   directory named `authority.toml` lists. The loader checks case variants
   of the file name but not of the character directory, so on a
-  case-insensitive host `Amy` can open `rc/amy/authority.toml`.
+  case-insensitive host `Ann` can open `rc/ann/authority.toml`.
 - **Comparison report.** The read-only file-versus-live-bindings report in
   the rollout is not built yet.
 - **Small gaps.** `ceiling_for` treats a performer without a character
@@ -368,9 +367,6 @@ drops it. No production code stages a peer-origin drift today.
   authority and indirect delegation before enabling unattended supervision.
   Revisit host key rotation independently of the console rename.
 
-- **Narrow review cards.** Check the Bevy block border with a held shell call
-  and a long caption. Clip the caption before it can obscure the bottom stroke.
-
 ## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
 
 `docs/tools.md` owns the design; S2 onward are its slices.
@@ -394,7 +390,7 @@ drops it. No production code stages a peer-origin drift today.
   `kj tool load` lines now warns at create and refuses rotation, but
   `reseed` itself does not name the differing binding. Contexts made before
   this change refuse until rotated or archived.
-- **`rc reseed --force` retires a directory characters still run.** On zorak
+- **`rc reseed --force` retires a directory characters still run.** On the kernel host
   the `kohai` and `coder` characters still named rc dir `coder` after the
   rename to `kohai`, and `--force` moved `coder/` aside, so `kj context
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
@@ -473,7 +469,6 @@ From reviews of the board slices (`docs/board.md`):
 - **Slice 4 (`kj handoff` migration).** Intentionally deferred until `kj board` has live mileage: route `<char>/handoff` through boards, update `S16-handoff.kai`, move continuation close to `kj context signoff`, migrate `handoff_ctx` rows, and delete `kj/handoff.rs`.
 - **Plain `kj context archive <senpai>` archives the context board** when no other live context holds `board_id`, even if live kohai still address it via `.senpai` (rotation is safe because the successor receives `board_id` first).
 - **`kj board read --include-hidden` and `kj ledger list` previews** show pending held posts to non-moderators (`kj/board/read.rs`); gate `--include-hidden` or split `--include-held` for moderators/authors if stricter visibility is wanted.
-- **Neo Boards guide.** The app can jump to Chomosuke’s recent notes and return to the post the player was reading. A guide that points to another board needs a way to name the source topic and post in its note. Heroic could then lead a player from a selected performer to the relevant handoff or observation. An “enhance” action would need the same source reference.
 
 ## Rotation and the deferred signoff
 
@@ -546,48 +541,15 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ---
 
-## App
+## Waiting status and performer attribution
 
-Layout, rendering, and client-boundary follow-ups.
-
-- **Neo rich workspace and temporal scene.** The visible workspace now
-  previews declared and detected diffs independently of the transcript and
-  links creation receipts to their source artifacts. Other rich artifact surfaces still need a rendering input boundary:
-  current panes share the focused `MainCell`, geometry, and scroll. Neo
-  presents patches and events as stacks of cards beside the dialogue.
-  Showing execution duration or a scheduled target needs an execution or
-  scheduling record that carries those times.
-- **Narrow dock labels collide.** At 640px the header and footer labels overlap
-  even though the conversation and Neo panels fit. Give dock labels a width
-  budget and elide lower-priority status before they cover navigation hints.
-- **Waiting attention.** Amy wants waiting on approval or execution to be
-  able to remain animated while blocked, distinct from finite error
-  attention. Deferred until the ledger and execution states can drive the
-  treatment consistently across captions and panels.
-- **Border glow does not follow border opacity.** In
-  `assets/shaders/surface_chrome.wgsl`, edge-glow RGB omits the configured
-  color alpha while output alpha includes it, despite the documented
-  premultiplied blend contract. The legacy `block_fx.wesl` uses the same
-  formula. Low-opacity borders can therefore retain bright glow. Decide
-  whether glow is deliberately emissive, then verify opacity sweeps in the
-  rendered conversation before changing the blend.
-- **Dock heights shrink with the content area.** North and South request
-  40px and 32px but retain default flex shrink. In a 1280×720 live preview,
-  the conversation received 655px instead of 648px. Check fixed dock
-  heights and content-area sizing together before changing the vertical
-  layout policy.
-- **Pending ask receipt status.** The desktop's open `shell` ask `01a20b2c` had a receipt displayed as `Error` after app restart, while the ask remained pending. Audit the durable status and server repair path; `runtime/command.rs` already tests replacement of a `Waiting` placeholder. The app must use the live ledger association for waiting presentation. Today five client sites join the ask ledger to override the block status with `Waiting`: `view/surface/chrome.rs:380`, `view/surface/content.rs:380`, `ui/dock.rs:3070`, `input/systems.rs:290`, and `view/neo/mod.rs:165`. Once the kernel carries a durable waiting status, delete `waiting_on_asks`, `pending_tool_ask`, and the five joins. `sync_block_chrome` also rebuilds the map every frame with no `ledger.is_changed()` gate.
-- **The kernel should stamp artifact provenance** (`crates/kaijutsu-app/src/view/neo/model.rs:109-130`). The Workbench-to-History link still finds the creating call by parsing kaish source with `kaish_kernel::parser::parse` and matching creator tool names in `creator_type` (`diff_block`, `svg_block`, `abc_block`, `img_block*`), and it reparses each shell row on every Records rebuild. Stamp the creating call on the artifact block, as command diffs already do through `parent_id`, read that, then delete `created_artifact`, `creator_type`, and the app's `kaish-kernel` dependency (`crates/kaijutsu-app/Cargo.toml:38`). This is the only app use of `kaish_kernel`.
-- **Heroic still rebuilds per frame what the review named.** The mesh and material writes now skip assets whose values are unchanged, but `sync_heroic_state` (`view/heroic/live.rs:331-515`) still clones every performer's state each frame, the road, notes, and glider meshes are still built on the CPU each frame before the comparison, and the sun, fire, and hill materials (`environment.rs:325-400`) are still written each frame. Derive the roster on `is_changed()` and key the glass mesh on layout, selection, and camera distance.
-
-## Heroic view follow-ups
-
-- A sustained chord can span several faces of the Time Well score. Only its attack carries a notehead, so the following faces can look silent from the rail. Try a tied continuation at each barline with the rehearsal pads holding a chord for sixteen beats.
-- Live kernel work updates still poll `kj transport work --track <id>` at 1 Hz via `execute_kj_quiet` (`view/heroic/live.rs`); a dedicated work-status wire event + measured performer lead field remains future work (`docs/newui.md`, "The live driver").
-- Work records identify the performer by principal. When two contexts on a track share a performer, Heroic shows both lanes and leaves their work unassigned. Context-level attribution needs the originating context on the record.
-- Audio spectrum hills currently derive 16-band energy from beat crossings and `RenderCue` onsets rather than FFT of mixed audio frames.
-- Heroic demo/test scenarios should be driven via a kernel/fixture script that creates and plays real tracks over RPC rather than a client-side fake driver (`view/heroic/fake.rs` removed).
-- Council `/decide` turns currently emit only the final chosen ABC text block without persisting per-slot pooled option probability distributions on the block or `WorkStatus`, so Heroic has no candidate probability bars; the unwritten `HeroicPerformer.candidates` scaffold was deleted (2026-12-06) and comes back with a producer once decision weights cross the wire.
+- **Pending ask receipt status.** An open `shell` ask had a receipt displayed as
+  `Error` after a client restart, while the ask remained pending. Audit the
+  durable status and server repair path; `runtime/command.rs` already tests
+  replacement of a `Waiting` placeholder.
+- **Work records identify the performer by principal.** When two contexts on a
+  track share a performer, their work cannot be attributed. Context-level
+  attribution needs the originating context on the record.
 
 ## Shell output a model reads: what the preview-limit change leaves open (2026-11-19)
 
@@ -601,7 +563,7 @@ Layout, rendering, and client-boundary follow-ups.
 
 ## Context shadows: what the description slice leaves open
 
-- **No RPC and no asynchronous delivery.** `kj shadow describe` waits up to `DESCRIBE_TIMEOUT` (120 seconds) and prints the description. The app and tui need a request that returns at once, and a rendition that arrives through the change feed when it is ready (`docs/contexts.md`).
+- **No RPC and no asynchronous delivery.** `kj shadow describe` waits up to `DESCRIBE_TIMEOUT` (120 seconds) and prints the description. The tui needs a request that returns at once, and a rendition that arrives through the change feed when it is ready (`docs/contexts.md`).
 - **A shadow keeps the `image` slot it was made with.** A character's later `kj character slot set <name> image ...` reaches a new shadow only after the old one is archived. The maker in the index is the shadow's own slot, so the key stays truthful. A rotation of the source does not yet carry its description shadow to the successor (`docs/contexts.md`).
 - **Simultaneous misses both call the model.** Two requests for one key that both miss the index each pay for a description. The second one is linked and not indexed, so its shadow holds a rendition the key does not name.
 - **A failed commit stops the shadow's document.** A rendition whose link or index row cannot be written fails the request and leaves no block, and the shadow's document refuses writes until the kernel restarts (the rule of `BlockStore::append_block_recorded`).
@@ -617,7 +579,7 @@ Layout, rendering, and client-boundary follow-ups.
 - **A model that stops declaring `control_vectors` is found late.** The identity is read again only after a `thinking` refusal or when it is 600 s old, so for that long each turn reaches the server and fails there.
 - **The prefix sensor ignores the list.** `SentPrefix::of` fingerprints the system, tools, and messages, so a turn whose only change is its control list reports no divergence, although the server feeds the context again.
 - **No way to list the vectors a server holds.** nagaya has no object listing. The nagaya web UI keeps its vectors' names in browser storage and leases the ids as keep owner `nagaya-web`, so `GET /v1/nagaya/keeps/nagaya-web` lists ids without names. A vector's safetensors header names its `model` and `weight_hash`, which a ranged read could show. Direction (Amy, 2026-11-15): the nagaya will store named references, "probably simple kv style. needs some considerations so it'll be later." Until then, `kj context control add` takes raw ids.
-- **Objects are per node.** A vector made on spaceghost is a 404 on zorak's nagaya, and the control-vectors route is not in zorak's cluster forward list. A generation forwarded through zorak does read an object put on zorak: on 2026-11-15 a PNG put on zorak reached `lfm3-omni` on spaceghost (`usage.media.read` 1 object, 6,479 bytes). Whether a forwarded generation carries `control` is untested.
+- **Objects are per node.** A vector made on one node is a 404 on another node's nagaya, and the control-vectors route is not in that node's cluster forward list. A generation forwarded through a node does read an object put on that node: on 2026-11-15 a PNG put on one reached `lfm3-omni` on the other (`usage.media.read` 1 object, 6,479 bytes). Whether a forwarded generation carries `control` is untested.
 
 ## Council
 
@@ -665,26 +627,22 @@ From kaibo (deepseek) on `kaijutsu-council`:
 
 ## vi registers: what sharing leaves open (2026-11-10)
 
-A player's text registers are shared through the kernel's register store: compose in the tui and the app and the kernel's vi sessions replay one another's writes (`docs/input.md`). Amy's bar: "the register works for my common workflow of yy/dd/p". Open:
+A player's text registers are shared through the kernel's register store: compose in the tui and the kernel's vi sessions replay one another's writes (`docs/input.md`). Amy's bar: "the register works for my common workflow of yy/dd/p". Open:
 
 - **A client without `onRegisterWrite` can lose its editor pushes.** It answers the new callback method with an unimplemented error, which the server's editor bridge counts as a callback failure; 15 s of continuous failures reap the bridge. State pushes that succeed reset the streak, so the risk is a mixed-version deploy, not a steady state.
 - **`registers_put` holds the editor sessions lock across one synchronous SQLite write.**
 - **A key that writes more than once is recorded as its net change.** A macro running `"ayy"byy` with the same text is recorded as the first write, and older ring rows stay in the table until the next delete.
 - **A write to `"1`–`"9` by name (`"1yy`) is replayed as a delete.**
 - **`:regpull` replaces recorded macros** in `"a`–`"z`.
-- **The app sends writes made before it connected** once its writer starts, so they reach the kernel without being asked for.
 - **A refused `registersPut` leaves the kernel's copy behind** the client's registers until the next write or a `:regpull`.
 - **A `ZZ` whose flush fails drops the batch's yank** from the reply.
-- **The app feeds `Esc` and `i` outside its register lending.**
 - **A recovered buffer's dirty test compares normalized text.** The checkpoint and the buffer drop one trailing newline.
 - **Code comments still cite `docs/vi.md`** (~35 places), removed in c1e59d00a with the docs consolidation. Repoint them to `docs/input.md`, or restore a short vi doc.
 - **A join whose load fails after the path resolved leaves the path in the list.**
 - **A recovered cursor never rests past the last character.**
 - **`vi -r` resolves every file of the list at reopen** to drop the ones that no longer open.
 - **A config write to a path an editor session holds leaves the cache stale.**
-- **A line cursor in the app conversation, eventually.**
 - **The system clipboard takes yanks and gives nothing back.** Middle-click paste, reading clipboard into registers, yanking twice, and kernel vi yanks need unified handling across clients.
-- **The two clients still differ on yank.** The tui yanks hunks at the top of viewport; the app yanks by block while tui yanks by line.
 - **No selection is written to PRIMARY.**
 - **The kernel's register map is never pruned.**
 
@@ -699,28 +657,17 @@ A player's text registers are shared through the kernel's register store: compos
   evidence of who sent a message, and who may assign work to a session that a
   person drives.
 
-## A kernel ledger ask for agent control
+## Tui tune-up: what the first pass leaves open (2026-11-10)
 
-An agent asks for control with `kaijutsu/request_control`, and only the player at that app sees the request (`docs/input.md`, "Agent control over BRP"). A ledger ask would also reach the tui and other clients, and leave a record. It needs a gated kernel verb that flips the latch on a named app peer, so it waits on a dedicated principal-checked route to the app (the generic peer invoke is gone) and a design conversation about the identity rules in `docs/approval-identity.md`. `AgentControl` is one resource, so the approval only has to write it.
-
-The footer line grows leftward over the badge cluster when a request is pending at 1280 px, and the dock's connection text clips at the right edge at 800 and 1280 px.
-
-## The headless app harness: input at a low frame rate
-
-`contrib/headless-app.sh start` runs end to end on gamescope's headless backend (about 10 fps with a debug build), at the size `--size` names (the app takes it as `--window-size`, since gamescope sends no size); `--compositor labwc` keeps the old path. `contrib/headless-smoke.sh` checks start, `act`, `state`, and a screenshot. The harness's `text` and `keys` now return only after the frames their input needs have run (two per typed character, from `get_diagnostics`' frame counter), so a following key cannot overtake the typing. A 54-character `type_text` at 12 fps arrived whole; the earlier drop after a surface switch was not reproduced and is unexplained. Key names are BRP key codes such as `KeyW`. The draft is not readable by design, so no test asserts what was typed. `kaijutsu/act` and `kaijutsu/state` (`docs/input.md`, "Agent control over BRP") now replace most key synthesis; move the harness's `keys` users onto `act`.
-
-## App and tui tune-up: what the first pass leaves open (2026-11-10)
-
-Folds and the reader's block landed in both clients (`docs/input.md`). Left from the survey:
+Folds and the reader's block landed. Left from the survey:
 - **`render.rs`, `app.rs` and `present.rs` have smaller splits.**
 - **Four tui tests read the `run` module's source as text.** They are
   structural lints (every switch goes through `switch_seat`; the loop never
   awaits the kernel; key paths record overlay work). Asserting behavior
   needs `event_loop` driven against a stub kernel, which does not exist yet.
-- **Logic both clients carry.** Ask-to-tool join, short age/count formatting, picker head/tail lines.
-- **Two layouts of tool output** (`compute_output_layout` vs `layout_output`).
+- **`compute_output_layout` in `kaijutsu-present` has no caller**; the tui lays
+  tool output out with `layout_output`.
 - **`Ctrl+O` in the tui's draft is the fold toggle.**
-- **In the app:** `ui/tiling.rs`, `cell/mod.rs`, `bindings.toml` parsing duplication, and large files like `ui/dock.rs`.
 
 ## Next kaish pass — file activity
 
@@ -907,9 +854,9 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 - **Every read asks.** `[rc.coder.council] enabled = false` and the global allow list has only `rg` and `wc`, so each `grep`, `ls`, `help`, `glob`, and `git status` waits on the reviewer. For a GPT seat in an auto mode, this is the load a council or an OpenAI-style reviewer would carry (see the auto-review notes under the ChatGPT plan backend).
 - **`source FILE` is approved blind.** The ask shows the path, not the file, and the file can change between approval and execution. The reviewer had to read it from outside the kernel.
-- **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in spaceghost's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
+- **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in one host's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
 - **`${var#prefix}` fails indirectly.** The gate reported that it could not restore an invalid environment name rather than naming the unsupported expansion.
-- **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so spaceghost's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
+- **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so one host's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
 - **A reviewer's piped read asks too.** `kj character show sol | grep …` from the senpai console waited on Amy, while the same command without the pipe ran.
 
 ## Senpai/kohai smoke test and archive work (2026-11-20)
@@ -990,14 +937,13 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **Endpoint cooldown & stop behavior.** Unloaded models trigger endpoint-wide cooldowns; stopped tracks leave admitted turns retrying until interrupted.
 - **Model pacing & thinking.** Thinking models struggle with tight phrase deadlines (`--effort none` vs `--thinking-style off`); output bounds need strict enforcement.
 - **Audio sink and track management.** Sinks share context tags and flush states; transport deletion and track naming need CLI refinements.
-- **lfm3 players: decisions, not free ABC (2026-11-17).** Measured against zorak's nagaya, outside the kernel. A free ABC turn on `lfm3` or `lfm3-omni` ends cleanly in about 1 s when thinking is off and earlier phrases are assistant messages, but only about 10% of the phrases have 4 bars of the right length; an open last message (the contract's continuation) fixes the header and nothing else. A per-bar `choice` decision on `lfm3-omni` over a 12-bar menu takes 0.12 s a read and is valid by construction. Open:
+- **lfm3 players: decisions, not free ABC (2026-11-17).** Measured against a live nagaya, outside the kernel. A free ABC turn on `lfm3` or `lfm3-omni` ends cleanly in about 1 s when thinking is off and earlier phrases are assistant messages, but only about 10% of the phrases have 4 bars of the right length; an open last message (the contract's continuation) fixes the header and nothing else. A per-bar `choice` decision on `lfm3-omni` over a 12-bar menu takes 0.12 s a read and is valid by construction. Open:
   - Option order sways the answer (`lfm3` mostly picks the first option listed), so each question is read under several orderings and pooled. A server-side option for this would cut the round trips.
   - The chooser repeats itself: one bar everywhere without constraints, one phrase over and over with them. The menu needs more than 12 bars, or separate rhythm and contour questions.
   - A leader's chat message moves the answer only when each option has a description in words, and the performer's own earlier phrases outweigh it.
   - Audio in a decision works as an audio part of a context message (0.99 "sparse", 1.00 "busy" on test clips). The same clip as `case_media` is read but changes nothing; this is the nagaya's to examine. In a generation, omni called an 82 Hz tone "high-pitched".
-  - The lfm engines left zorak's served list for about a minute and came back; a player must survive that.
+  - The lfm engines left the served list for about a minute and came back; a player must survive that.
 - **Cold restart can rewind a playing track.** The trio restarted at tick 4404 with later committed phrases already in its score. Check the first attachment's playhead seed against the score context's latest committed tick, including after a rotation. Reproduce by restarting the server while a multi-performer track is playing.
-- **Reading a track score in Bevy.** Conversation now wraps the score at bar lines as the pane resizes. Neo still scales the entire phrase into its card. The MIDI sibling shows as a bare CAS hash, and each untitled phrase is labeled `Score X:1` even though the block carries the track and tick. The empty score before the first commit gives no indication of when a phrase is due.
 - **An engineer can spend several inferences after a desk receipt.** In
   Toolie’s desk result #37, a status call took 13 output tokens. Four
   subsequent inferences each returned `max_tokens` at 256, with no further
@@ -1098,7 +1044,6 @@ Feedback retains its original source anchor when available and retries missing a
 
 - **Idle conversation reset policy:** LRU eviction resets semantic conversation history, making stored edits visible on next turns.
 - **Turn execution & shell settlement:** Durable per-audit records lack edit actors; failed doc acceptances poison contexts until restart; async shell results can store empty envelopes.
-- **Render live mirror:** Separate selection state from folds so the app can render its mirror over both without rebuilding `RenderBlockStore` per version.
 - **Per-cast turn token budget:** Replace the removed iteration cap with a per-cast/model cumulative input+output token budget across turn model calls.
 - **Lazy file documents:** Ordinary reads should not require durable documents; persist unsaved editor content with recovery metadata.
 

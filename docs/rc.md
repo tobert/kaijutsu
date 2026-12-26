@@ -250,7 +250,7 @@ reuses it for subsequent requests in that turn.
      <context id="019abc..." label="lead" state="live"/>
      <model provider="deepseek" name="deepseek-chat"/>
      <performer id="019def..." name="supervisor"/>
-     <supervisor id="019000..." context="amy" character="amy"/>
+     <supervisor id="019000..." context="ann" character="ann"/>
    </situation>
    ```
 

@@ -74,15 +74,15 @@ fn init_on_a_fresh_home_creates_a_root_and_binds_the_key() {
     let home = Home::new();
     let (key, fingerprint) = home.write_pubkey("laptop");
 
-    let out = home.run(&["init", "--as", "amy", "--key", key.to_str().unwrap()]);
+    let out = home.run(&["init", "--as", "ann", "--key", key.to_str().unwrap()]);
     assert!(out.status.success(), "init failed: {}", stderr(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("amy") && stdout.contains(&fingerprint), "{stdout}");
+    assert!(stdout.contains("ann") && stdout.contains(&fingerprint), "{stdout}");
 
-    let amy = home.character("amy").expect("init creates the character");
-    assert!(amy.root, "init creates a root character");
-    assert!(amy.retired_at.is_none());
-    assert_eq!(home.key_owner(&fingerprint), Some(amy.principal_id));
+    let ann = home.character("ann").expect("init creates the character");
+    assert!(ann.root, "init creates a root character");
+    assert!(ann.retired_at.is_none());
+    assert_eq!(home.key_owner(&fingerprint), Some(ann.principal_id));
 
     // init keeps the key unclassified, so it never grants console assist,
     // and says so: the key is still a full key for the root.
@@ -97,13 +97,13 @@ fn init_on_a_fresh_home_creates_a_root_and_binds_the_key() {
 fn init_repeated_is_a_no_op() {
     let home = Home::new();
     let (key, fingerprint) = home.write_pubkey("laptop");
-    let args = ["init", "--as", "amy", "--key", key.to_str().unwrap()];
+    let args = ["init", "--as", "ann", "--key", key.to_str().unwrap()];
     assert!(home.run(&args).status.success());
-    let first = home.character("amy").unwrap();
+    let first = home.character("ann").unwrap();
 
     let again = home.run(&args);
     assert!(again.status.success(), "{}", stderr(&again));
-    assert_eq!(home.character("amy").unwrap().principal_id, first.principal_id);
+    assert_eq!(home.character("ann").unwrap().principal_id, first.principal_id);
     assert_eq!(home.key_owner(&fingerprint), Some(first.principal_id));
 }
 
@@ -112,14 +112,14 @@ fn init_repeated_is_a_no_op() {
 #[test]
 fn init_refuses_when_another_root_exists() {
     let home = Home::new();
-    let (amy_key, _) = home.write_pubkey("amy");
-    assert!(home.run(&["init", "--as", "amy", "--key", amy_key.to_str().unwrap()]).status.success());
+    let (amy_key, _) = home.write_pubkey("ann");
+    assert!(home.run(&["init", "--as", "ann", "--key", amy_key.to_str().unwrap()]).status.success());
 
     let (bob_key, bob_fingerprint) = home.write_pubkey("bob");
     let out = home.run(&["init", "--as", "bob", "--key", bob_key.to_str().unwrap()]);
     assert!(!out.status.success(), "a second init with another name must refuse");
     let message = stderr(&out);
-    assert!(message.contains("amy"), "the refusal names the existing root: {message}");
+    assert!(message.contains("ann"), "the refusal names the existing root: {message}");
     assert!(message.contains("kj character create bob --root"), "{message}");
     assert!(home.character("bob").is_none(), "a refused init creates nothing");
     assert_eq!(home.key_owner(&bob_fingerprint), None);
@@ -129,10 +129,10 @@ fn init_refuses_when_another_root_exists() {
 #[test]
 fn init_makes_an_existing_character_a_root() {
     let home = Home::new();
-    let amy = PrincipalId::new();
+    let ann = PrincipalId::new();
     KernelDb::open(home.kernel_db_path()).unwrap().insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-        principal_id: amy,
-        name: "amy".into(),
+        principal_id: ann,
+        name: "ann".into(),
         created_at: 1,
         retired_at: None,
         handoff_ctx: None,
@@ -141,12 +141,12 @@ fn init_makes_an_existing_character_a_root() {
     }).unwrap();
     let (key, fingerprint) = home.write_pubkey("laptop");
 
-    let out = home.run(&["init", "--as", "amy", "--key", key.to_str().unwrap()]);
+    let out = home.run(&["init", "--as", "ann", "--key", key.to_str().unwrap()]);
     assert!(out.status.success(), "{}", stderr(&out));
-    let sheet = home.character("amy").unwrap();
-    assert_eq!(sheet.principal_id, amy);
+    let sheet = home.character("ann").unwrap();
+    assert_eq!(sheet.principal_id, ann);
     assert!(sheet.root);
-    assert_eq!(home.key_owner(&fingerprint), Some(amy));
+    assert_eq!(home.key_owner(&fingerprint), Some(ann));
 }
 
 /// A key already bound to another character is never moved by `init`.
@@ -166,11 +166,11 @@ fn init_refuses_a_key_bound_to_another_character() {
     let (key, fingerprint) = home.write_pubkey("laptop");
     assert!(home.run(&["add-key", key.to_str().unwrap(), "--as", "banto"]).status.success());
 
-    let out = home.run(&["init", "--as", "amy", "--key", key.to_str().unwrap()]);
+    let out = home.run(&["init", "--as", "ann", "--key", key.to_str().unwrap()]);
     assert!(!out.status.success(), "init must not move a bound key");
     let message = stderr(&out);
     assert!(message.contains("banto") && message.contains("--rebind"), "{message}");
-    assert!(home.character("amy").is_none(), "a refused init creates nothing");
+    assert!(home.character("ann").is_none(), "a refused init creates nothing");
     assert_eq!(home.key_owner(&fingerprint), Some(other));
 }
 
@@ -179,7 +179,7 @@ fn init_refuses_a_key_bound_to_another_character() {
 fn init_requires_as_and_key() {
     let home = Home::new();
     let (key, _) = home.write_pubkey("laptop");
-    for args in [vec!["init", "--as", "amy"], vec!["init", "--key", key.to_str().unwrap()]] {
+    for args in [vec!["init", "--as", "ann"], vec!["init", "--key", key.to_str().unwrap()]] {
         let out = home.run(&args);
         assert!(!out.status.success(), "{args:?} must fail");
         assert!(stderr(&out).contains("Usage: kaijutsu-server init --as <name> --key <pubkey-file>"), "{}", stderr(&out));

@@ -29,7 +29,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server                                              run on the default port\n    \
         kaijutsu-server --port 2222                                  run on port 2222\n    \
         kaijutsu-server bootstrap                                    before the first start\n    \
-        kaijutsu-server init --as amy --key ~/.ssh/id_ed25519.pub    the root alone, no model\n    \
+        kaijutsu-server init --as ann --key ~/.ssh/id_ed25519.pub    the root alone, no model\n    \
         kaijutsu-server add-key ~/.ssh/actor.pub --as actor          bind a key to a non-root character\n    \
         kaijutsu-server list-keys                                    keys, their principals and effective rights\n    \
         kaijutsu-server list-characters\n    \
@@ -39,7 +39,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server skills reseed                                install missing skill Markdown\n    \
         kaijutsu-server skills reseed --diff                         show installed skills vs shipped, write nothing\n    \
         kaijutsu-server kj -- character create bob --root\n    \
-        kaijutsu-server kj --as amy -- context create banto\n\n\
+        kaijutsu-server kj --as ann -- context create banto\n\n\
         DATABASES:\n    \
         Keys live in <data-home>/kaijutsu/auth.db\n    \
         Characters live in <data-home>/kaijutsu/kernel/kernel.db\n    \

@@ -81,3 +81,13 @@ playhead with `kj transport list --details --json`. The musician's own context h
 instructions and turns. While waiting for the first staff, use
 `kj transport work --track '<track>'` to see whether a phrase has started,
 is ready, committed, or fell back.
+
+## Open: structure tracks
+
+Bars, meter, phrase grouping, sections and tempo could come from **structure
+tracks**, whose cells are plans published at the tick they are declared, about
+later ticks. Other tracks' models would read them as an input, as they read
+`KJ_HEARD`. A plan about a tick at or before the playhead is refused, the latest
+committed plan for a future tick wins, and the structure is hashed into
+dependent work's basis. Not decided, including how two tracks' tick grids line
+up when each counts from its own start.

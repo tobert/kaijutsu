@@ -1356,7 +1356,7 @@ mod tests {
         let ssh_config = SshConfig {
             host: "127.0.0.1".into(),
             port: 1, // unreachable — must never be dialed for a local cache hit
-            username: "amy".into(),
+            username: "ann".into(),
             key_source: kaijutsu_client::KeySource::from_openssh_str(&kp.private_key_openssh, None)
                 .expect("key source"),
             host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,

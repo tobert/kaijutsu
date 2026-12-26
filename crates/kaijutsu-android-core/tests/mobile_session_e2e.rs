@@ -62,13 +62,13 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
         local.block_on(&rt, async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
             let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
             let amy_id = kaijutsu_kernel::KernelDb::open(&db_path)
                 .unwrap()
-                .get_character_by_name("amy")
+                .get_character_by_name("ann")
                 .unwrap()
-                .expect("amy root character")
+                .expect("ann root character")
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
@@ -98,7 +98,7 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
     let session = MobileSession::connect(MobileConnectConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
-        username: "amy".into(),
+        username: "ann".into(),
         private_key_openssh: phone_kp.private_key_openssh,
         known_hosts_path: Some(known_hosts_path.display().to_string()),
         cas_cache_dir: Some(temp.path().join("cas-cache").display().to_string()),
@@ -114,7 +114,7 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
         MobileConnectionState::Connected {
             principal_name, ..
         } => {
-            assert_eq!(principal_name.as_deref(), Some("amy"));
+            assert_eq!(principal_name.as_deref(), Some("ann"));
         }
         other => panic!("expected Connected, got {other:?}"),
     }
@@ -180,13 +180,13 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
         local.block_on(&rt, async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
             let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
             let amy_id = kaijutsu_kernel::KernelDb::open(&db_path)
                 .unwrap()
-                .get_character_by_name("amy")
+                .get_character_by_name("ann")
                 .unwrap()
-                .expect("amy root character")
+                .expect("ann root character")
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
@@ -214,7 +214,7 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
     let session = MobileSession::connect(MobileConnectConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
-        username: "amy".into(),
+        username: "ann".into(),
         private_key_openssh: phone_kp.private_key_openssh,
         known_hosts_path: Some(known_hosts_path.display().to_string()),
         cas_cache_dir: Some(cas_cache_dir.display().to_string()),

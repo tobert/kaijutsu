@@ -8,6 +8,29 @@ learn by feel. The TUI is the desk for reading a whole topic, comparing
 revisions, editing a score, or spending half an hour in a transcript. Both
 clients should be able to identify the same post, phrase, or passage.
 
+The Room, Heroic, the Time Well and Neo Boards named below were places in the
+Bevy desktop client, which is gone. Read them as places to build again in
+[kaijutsu-xr](xr.md).
+
+## Rules for a music view
+
+- **The road is the information.** Keep everything around it quiet enough that
+  slack shows. One intensity setting scales all environmental motion, and it
+  drops while any lane is in trouble. Unselected lanes dim.
+- **No strobing.** Nothing large flashes, and only small strike pads change
+  faster than about three times a second. Reduced motion freezes the far field;
+  the road keeps moving.
+- **Never color alone.** Trouble is red and it also pulses. Provisional work
+  has a color and a wireframe.
+- **One visual clock.** Draw from the local phasor (`docs/time.md`), and fold
+  network, audio and display latency into one signed offset. A scoring input
+  carries the visual clock's position at the keypress.
+- **Acknowledge at once.** Every action answers with the tick at which it takes
+  effect, and the marker lands there.
+- **One hue rule, separate keys.** Space hues by the golden ratio from a stable
+  hash, skip the colors reserved for trouble, and key a player's color on the
+  character, so it survives a new context or connection.
+
 ## First playtest at the Time Well
 
 Stand back far enough to see the whole well. Can you tell which track is
@@ -144,6 +167,6 @@ scale, one poll per seat would make visualization part of the load.
 
 Keep the current entry screen during the trials. Decide whether to enter
 Kaijutsu through the Room after trying the well and the closer visit in a slow
-rehearsal and a crowded session. [Heroic visual design](newui.md) ·
+rehearsal and a crowded session.
 [Input and controller behavior](input.md) · [Board and post references](board.md) ·
 [Pulse and acknowledgment of misses](time.md)

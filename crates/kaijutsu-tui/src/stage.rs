@@ -943,7 +943,7 @@ mod tests {
         track.period_us = 500_000;
         assert_eq!(crate::picker::track_row_from(&track).bpm, Some(120));
 
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![TrackInfo { period_us: 0, ..track_for(ctx) }];
         app.overlay = crate::app::Overlay::Stage(StageModel::new());
         let prepared = prepare_stage(&mut app, 100, 30, false);
@@ -988,7 +988,7 @@ mod tests {
     fn app_with_a_score() -> (App, ContextId) {
         use kaijutsu_types::{BlockId, ContentType, PrincipalId, Role};
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![track_for(score)];
         app.overlay = crate::app::Overlay::Stage(StageModel::new());
         let mut block = BlockSnapshot::text(BlockId::new(score, PrincipalId::new(), 1), None, Role::Model, TUNE);
@@ -1030,7 +1030,7 @@ mod tests {
     #[test]
     fn prepare_stage_says_when_the_score_context_is_not_here_yet() {
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![track_for(score)];
         app.overlay = crate::app::Overlay::Stage(StageModel::new());
         let prepared = prepare_stage(&mut app, 100, 30, false);
@@ -1040,7 +1040,7 @@ mod tests {
     #[test]
     fn prepare_stage_shows_why_the_score_context_could_not_hydrate() {
         let score = ContextId::new();
-        let mut app = App::new("amy");
+        let mut app = App::new("ann");
         app.track_infos = vec![track_for(score)];
         app.overlay = crate::app::Overlay::Stage(StageModel::new());
         app.overlay.stage_mut().unwrap().hydrate_failed(score, "no such context".into());

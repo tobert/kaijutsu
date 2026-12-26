@@ -205,24 +205,24 @@ mod tests {
 
     struct House {
         d: crate::kj::KjDispatcher,
-        amy: PrincipalId,
+        ann: PrincipalId,
         banto: PrincipalId,
         coder: PrincipalId,
         banto_seat: ContextId,
         lane: ContextId,
     }
 
-    /// `amy`, a person, holds the root; `banto`, a model, holds a seat under
+    /// `ann`, a person, holds the root; `banto`, a model, holds a seat under
     /// it; `coder`, a model, plays `lane` under that seat.
     async fn house() -> House {
         let d = test_dispatcher().await;
-        let [amy, banto, coder] = std::array::from_fn(|_| PrincipalId::new());
-        let root = register_context(&d, Some("amy"), None, amy);
-        let banto_seat = register_context(&d, Some("banto-seat"), Some(root), amy);
-        let lane = register_context(&d, Some("lane"), Some(banto_seat), amy);
+        let [ann, banto, coder] = std::array::from_fn(|_| PrincipalId::new());
+        let root = register_context(&d, Some("ann"), None, ann);
+        let banto_seat = register_context(&d, Some("banto-seat"), Some(root), ann);
+        let lane = register_context(&d, Some("lane"), Some(banto_seat), ann);
         {
             let db = d.kernel_db().lock();
-            for (principal_id, name, root) in [(amy, "refusal-amy", true), (banto, "refusal-banto", false), (coder, "refusal-coder", false)] {
+            for (principal_id, name, root) in [(ann, "refusal-ann", true), (banto, "refusal-banto", false), (coder, "refusal-coder", false)] {
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "coder" }.into()),
                     console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 1, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root,
@@ -231,17 +231,17 @@ mod tests {
             for model in [banto, coder] {
                 db.seed_test_slot_entries(model, &[("model", "mock", "mock-model")]).unwrap();
             }
-            for (context, performer, reviewer) in [(root, amy, None), (banto_seat, banto, Some(amy)), (lane, coder, Some(banto))] {
+            for (context, performer, reviewer) in [(root, ann, None), (banto_seat, banto, Some(ann)), (lane, coder, Some(banto))] {
                 db.assign_test_review(context, Some(performer), reviewer).unwrap();
             }
-            db.set_character_root_ctx(amy, Some(root)).unwrap();
+            db.set_character_root_ctx(ann, Some(root)).unwrap();
         }
         for context in [banto_seat, lane] {
             d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
             d.block_store().insert_block_as(context, None, None, kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text,
-                "work", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(amy)).unwrap();
+                "work", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(ann)).unwrap();
         }
-        House { d, amy, banto, coder, banto_seat, lane }
+        House { d, ann, banto, coder, banto_seat, lane }
     }
 
     /// The context's latest turn ends refused, as `settle_refusal`'s caller records it.
@@ -285,7 +285,7 @@ mod tests {
         let turn = refuse(kernel, h.banto_seat, h.banto, 2_000);
         kernel.open_refusal_ask(h.banto_seat, turn).unwrap().expect("the seat's refusal opens its own ask");
         let seat_asks = refusal_asks(kernel, h.banto_seat);
-        assert_eq!(seat_asks[0].reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()), "a senpai's reviewer is the person");
+        assert_eq!(seat_asks[0].reviewer_id.as_deref(), Some(h.ann.as_bytes().as_slice()), "a senpai's reviewer is the person");
     }
 
     /// `kj ledger list` and `show` render the ask by its origin.

@@ -120,10 +120,10 @@ fn re_adding_a_bound_key_refuses_and_names_the_binding_then_rebind_moves_it() {
     let fx = Fixture::new("hajime");
     let kernel_db_path = fx.home_path().join(".local/share/kaijutsu/kernel/kernel.db");
     let db = KernelDb::open(&kernel_db_path).unwrap();
-    let amy = PrincipalId::new();
+    let ann = PrincipalId::new();
     db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-        principal_id: amy,
-        name: "amy".to_string(),
+        principal_id: ann,
+        name: "ann".to_string(),
         created_at: 2,
         retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
@@ -136,7 +136,7 @@ fn re_adding_a_bound_key_refuses_and_names_the_binding_then_rebind_moves_it() {
 
     // Re-adding without --rebind refuses and names "hajime", the current
     // binding — not a silent UPDATE.
-    let refused = fx.run(&["add-key", pubkey_path.to_str().unwrap(), "--as", "amy"]);
+    let refused = fx.run(&["add-key", pubkey_path.to_str().unwrap(), "--as", "ann"]);
     assert!(!refused.status.success(), "a bound fingerprint must refuse without --rebind");
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains(&fingerprint), "the refusal should name the fingerprint: {stderr}");
@@ -144,17 +144,17 @@ fn re_adding_a_bound_key_refuses_and_names_the_binding_then_rebind_moves_it() {
     assert!(stderr.contains("--rebind"), "the refusal should point at the escape hatch: {stderr}");
 
     // --rebind performs the move.
-    let rebound = fx.run(&["add-key", pubkey_path.to_str().unwrap(), "--as", "amy", "--rebind"]);
+    let rebound = fx.run(&["add-key", pubkey_path.to_str().unwrap(), "--as", "ann", "--rebind"]);
     assert!(rebound.status.success(), "rebind failed: {}", String::from_utf8_lossy(&rebound.stderr));
     let stdout = String::from_utf8_lossy(&rebound.stdout);
-    assert!(stdout.contains("amy"), "rebind output should name the new character: {stdout}");
+    assert!(stdout.contains("ann"), "rebind output should name the new character: {stdout}");
 
     let list_keys = fx.run(&["list-keys"]);
     let stdout = String::from_utf8_lossy(&list_keys.stdout);
-    assert!(stdout.contains("amy"), "the key must now be listed under amy: {stdout}");
+    assert!(stdout.contains("ann"), "the key must now be listed under ann: {stdout}");
     assert!(!stdout.lines().any(|l| l.starts_with("hajime")), "and no longer under hajime: {stdout}");
 
-    let _ = amy; // silence unused warning if the assertions above change
+    let _ = ann; // silence unused warning if the assertions above change
 }
 
 /// `list-characters` works with no server running at all, reading
@@ -240,7 +240,7 @@ fn add_key_rebind_with_role_moves_and_classifies_in_one_step() {
     let fx = Fixture::new("hajime");
     let db = KernelDb::open(fx.home_path().join(".local/share/kaijutsu/kernel/kernel.db")).unwrap();
     db.insert_character(&CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-        principal_id: PrincipalId::new(), name: "amy".into(), created_at: 1, retired_at: None,
+        principal_id: PrincipalId::new(), name: "ann".into(), created_at: 1, retired_at: None,
         handoff_ctx: None, root_ctx: None, root: false,
     }).unwrap();
     drop(db);
@@ -250,7 +250,7 @@ fn add_key_rebind_with_role_moves_and_classifies_in_one_step() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(listed_role(&fx, &fp), "unknown");
 
-    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "amy", "--rebind", "--role", "user", "--fingerprint", &fp]);
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann", "--rebind", "--role", "user", "--fingerprint", &fp]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(listed_role(&fx, &fp), "user");
 
@@ -307,9 +307,9 @@ fn stdout_of(out: &std::process::Output) -> String {
 #[test]
 fn add_key_to_a_root_without_a_role_refuses_and_lists_the_choices() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
     let (path, fp) = fx.write_pubkey("laptop");
-    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "amy"]);
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann"]);
     assert!(!out.status.success(), "a root target without --role must refuse");
     let message = stderr_of(&out);
     for choice in ["user", "specialized-mcp", "unknown"] {
@@ -325,10 +325,10 @@ fn add_key_to_a_root_without_a_role_refuses_and_lists_the_choices() {
 #[test]
 fn rebind_to_a_root_without_a_role_refuses_and_changes_nothing() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
     let (path, fp) = fx.write_pubkey("laptop");
     assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]).status.success());
-    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "amy", "--rebind"]);
+    let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann", "--rebind"]);
     assert!(!out.status.success(), "a rebind to a root without --role must refuse");
     let message = stderr_of(&out);
     assert!(message.contains("specialized-mcp") && !message.contains("kaijutsu-server add-key"), "{message}");
@@ -344,17 +344,17 @@ fn rebind_to_a_root_without_a_role_refuses_and_changes_nothing() {
 #[test]
 fn role_user_needs_the_matching_fingerprint() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
     let (path, fp) = fx.write_pubkey("laptop");
     let (_, other_fp) = fx.write_pubkey("other");
     let p = path.to_str().unwrap();
 
-    let out = fx.run(&["add-key", p, "--as", "amy", "--role", "user"]);
+    let out = fx.run(&["add-key", p, "--as", "ann", "--role", "user"]);
     assert!(!out.status.success(), "--role user without --fingerprint must refuse");
     assert!(stderr_of(&out).contains("--fingerprint"));
     assert!(fx.key_line(&fp).is_none());
 
-    let out = fx.run(&["add-key", p, "--as", "amy", "--role", "user", "--fingerprint", &other_fp]);
+    let out = fx.run(&["add-key", p, "--as", "ann", "--role", "user", "--fingerprint", &other_fp]);
     assert!(!out.status.success(), "a mismatched fingerprint must refuse");
     assert!(fx.key_line(&fp).is_none());
 
@@ -368,14 +368,14 @@ fn role_user_needs_the_matching_fingerprint() {
     assert!(!out.status.success());
     assert!(fx.key_line(&fp).is_none());
 
-    let out = fx.run(&["add-key", p, "--as", "amy", "--role", "user", "--fingerprint", &fp]);
+    let out = fx.run(&["add-key", p, "--as", "ann", "--role", "user", "--fingerprint", &fp]);
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert_eq!(listed_role(&fx, &fp), "user");
 
     // Rebind: the same guards.
     let out = fx.run(&["add-key", p, "--as", "hajime", "--rebind", "--role", "user"]);
     assert!(!out.status.success());
-    assert!(fx.key_line(&fp).unwrap().starts_with("amy"));
+    assert!(fx.key_line(&fp).unwrap().starts_with("ann"));
     let out = fx.run(&["add-key", p, "--as", "hajime", "--rebind", "--role", "user", "--fingerprint", &fp]);
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(fx.key_line(&fp).unwrap().starts_with("hajime"));
@@ -387,9 +387,9 @@ fn role_user_needs_the_matching_fingerprint() {
 #[test]
 fn set_key_role_user_needs_the_bound_character() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
     let (path, fp) = fx.write_pubkey("laptop");
-    assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "amy", "--role", "unknown"]).status.success());
+    assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann", "--role", "unknown"]).status.success());
 
     let out = fx.run(&["set-key-role", &fp, "user"]);
     assert!(!out.status.success(), "user without --as must refuse");
@@ -397,14 +397,14 @@ fn set_key_role_user_needs_the_bound_character() {
 
     let out = fx.run(&["set-key-role", &fp, "user", "--as", "hajime"]);
     assert!(!out.status.success(), "the wrong --as must refuse");
-    assert!(stderr_of(&out).contains("amy"));
+    assert!(stderr_of(&out).contains("ann"));
     assert_eq!(listed_role(&fx, &fp), "unknown");
 
     let out = fx.run(&["set-key-role", &fp, "user", "--as", "nobody"]);
     assert!(!out.status.success());
     assert_eq!(listed_role(&fx, &fp), "unknown");
 
-    let out = fx.run(&["set-key-role", &fp, "user", "--as", "amy"]);
+    let out = fx.run(&["set-key-role", &fp, "user", "--as", "ann"]);
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert_eq!(listed_role(&fx, &fp), "user");
 
@@ -434,19 +434,19 @@ fn plain_add_key_to_a_non_root_is_unchanged() {
 #[test]
 fn rights_output_states_the_true_rights() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
 
     let (p1, fp1) = fx.write_pubkey("root-unknown");
-    let out = fx.run(&["add-key", p1.to_str().unwrap(), "--as", "amy", "--role", "unknown"]);
+    let out = fx.run(&["add-key", p1.to_str().unwrap(), "--as", "ann", "--role", "unknown"]);
     let text = stdout_of(&out);
     assert!(text.contains("root character") && text.contains("full SSH and RPC authority"), "{text}");
     assert!(text.contains("still a full key for this root character") && text.contains("approves no console assist"), "{text}");
     assert!(fx.key_line(&fp1).unwrap().contains("root; no assist"));
 
     let (p2, fp2) = fx.write_pubkey("root-user");
-    let out = fx.run(&["add-key", p2.to_str().unwrap(), "--as", "amy", "--role", "user", "--fingerprint", &fp2]);
+    let out = fx.run(&["add-key", p2.to_str().unwrap(), "--as", "ann", "--role", "user", "--fingerprint", &fp2]);
     let text = stdout_of(&out);
-    assert!(text.contains("may also approve console assist proposals on amy's root console"), "{text}");
+    assert!(text.contains("may also approve console assist proposals on ann's root console"), "{text}");
     assert!(fx.key_line(&fp2).unwrap().contains("root; console assist"));
 
     let (p3, fp3) = fx.write_pubkey("plain");
@@ -476,12 +476,12 @@ fn rights_output_states_the_true_rights() {
 #[test]
 fn remove_key_deletes_the_credential_and_its_enrollment() {
     let fx = Fixture::new("hajime");
-    fx.add_root("amy");
+    fx.add_root("ann");
     let (path, fp) = fx.write_pubkey("laptop");
     let (other_path, other_fp) = fx.write_pubkey("desk");
     assert!(fx.run(&["add-key", path.to_str().unwrap(), "--as", "hajime"]).status.success());
     assert!(fx.run(&["add-key", other_path.to_str().unwrap(), "--as", "hajime"]).status.success());
-    let enroll = fx.run(&["enroll-agent-key", &fp, "--as", "hajime", "--owner", "amy"]);
+    let enroll = fx.run(&["enroll-agent-key", &fp, "--as", "hajime", "--owner", "ann"]);
     assert!(enroll.status.success(), "{}", stderr_of(&enroll));
     let auth_db = kaijutsu_server::auth_db::AuthDb::open(fx.home_path().join(".local/share/kaijutsu/auth.db")).unwrap();
     assert!(auth_db.agent_enrollment(&fp).unwrap().is_some(), "enrolled before the removal");

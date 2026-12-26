@@ -2637,17 +2637,17 @@ mod session_tests {
     async fn a_players_sessions_share_registers_while_both_are_open() {
         let (first_blocks, first_target) = seeded(b"one\ntwo").await;
         let (second_blocks, second_target) = seeded(b"alpha").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (first, _) = sessions.open(&[RC_PATH], first_target, &first_blocks, None).unwrap();
         let (second, _) = sessions.open(&[RC_PATH], second_target, &second_blocks, None).unwrap();
 
-        sessions.keys(first, "dd", &first_blocks, amy).unwrap();
-        let outcome = sessions.keys(second, "p", &second_blocks, amy).unwrap();
+        sessions.keys(first, "dd", &first_blocks, ann).unwrap();
+        let outcome = sessions.keys(second, "p", &second_blocks, ann).unwrap();
         assert_eq!(outcome.state().text, "alpha\none", "the second session puts the first's delete");
 
-        sessions.keys(second, "ggyy", &second_blocks, amy).unwrap();
-        let outcome = sessions.keys(first, "p", &first_blocks, amy).unwrap();
+        sessions.keys(second, "ggyy", &second_blocks, ann).unwrap();
+        let outcome = sessions.keys(first, "p", &first_blocks, ann).unwrap();
         assert_eq!(outcome.state().text, "two\nalpha", "the first session puts the second's yank");
     }
 
@@ -2657,18 +2657,18 @@ mod session_tests {
     async fn another_players_session_never_touches_the_registers() {
         let (first_blocks, first_target) = seeded(b"one\ntwo").await;
         let (second_blocks, second_target) = seeded(b"alpha").await;
-        let (amy, model) = (PrincipalId::new(), PrincipalId::new());
+        let (ann, model) = (PrincipalId::new(), PrincipalId::new());
         let mut sessions = EditorSessions::new();
         let (first, _) = sessions.open(&[RC_PATH], first_target, &first_blocks, None).unwrap();
         let (second, _) = sessions.open(&[RC_PATH], second_target, &second_blocks, None).unwrap();
 
-        sessions.keys(first, "dd", &first_blocks, amy).unwrap();
+        sessions.keys(first, "dd", &first_blocks, ann).unwrap();
         let outcome = sessions.keys(second, "p", &second_blocks, model).unwrap();
         assert_eq!(outcome.state().text, "alpha", "the model has nothing to put");
 
         sessions.keys(second, "yy", &second_blocks, model).unwrap();
-        let outcome = sessions.keys(first, "p", &first_blocks, amy).unwrap();
-        assert_eq!(outcome.state().text, "two\none", "the model's yank left Amy's register alone");
+        let outcome = sessions.keys(first, "p", &first_blocks, ann).unwrap();
+        assert_eq!(outcome.state().text, "two\none", "the model's yank left Ann's register alone");
     }
 
     /// A batch that yanks reports the text; a delete is not a yank.
@@ -2676,19 +2676,19 @@ mod session_tests {
     async fn a_batch_reports_what_it_yanked() {
         use kaijutsu_editor::Yank;
         let (blocks, target) = seeded(b"one two\nthree").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
 
-        let yy = sessions.keys(id, "yy", &blocks, amy).unwrap();
+        let yy = sessions.keys(id, "yy", &blocks, ann).unwrap();
         assert_eq!(yy.yank(), Some(&Yank::lines("one two")));
-        let yw = sessions.keys(id, "yw", &blocks, amy).unwrap();
+        let yw = sessions.keys(id, "yw", &blocks, ann).unwrap();
         assert_eq!(yw.yank(), Some(&Yank { text: "one ".into(), linewise: false }));
-        let visual = sessions.keys(id, "jvly", &blocks, amy).unwrap();
+        let visual = sessions.keys(id, "jvly", &blocks, ann).unwrap();
         assert_eq!(visual.yank(), Some(&Yank { text: "th".into(), linewise: false }));
-        let dd = sessions.keys(id, "dd", &blocks, amy).unwrap();
+        let dd = sessions.keys(id, "dd", &blocks, ann).unwrap();
         assert_eq!(dd.yank(), None, "a delete is not a yank");
-        let motion = sessions.keys(id, "l", &blocks, amy).unwrap();
+        let motion = sessions.keys(id, "l", &blocks, ann).unwrap();
         assert_eq!(motion.yank(), None, "a key that yanks nothing reports nothing");
     }
 
@@ -2699,12 +2699,12 @@ mod session_tests {
     async fn a_yank_is_reported_by_the_batch_that_made_it_only() {
         let (blocks, target) = seeded(b"alpha").await;
         let (other_blocks, other_target) = seeded(b"beta").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (first, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
         let (second, _) = sessions.open(&[RC_PATH], other_target, &other_blocks, None).unwrap();
-        assert!(sessions.keys(first, "yy", &blocks, amy).unwrap().yank().is_some());
-        let later = sessions.keys(second, "l", &other_blocks, amy).unwrap();
+        assert!(sessions.keys(first, "yy", &blocks, ann).unwrap().yank().is_some());
+        let later = sessions.keys(second, "l", &other_blocks, ann).unwrap();
         assert_eq!(later.yank(), None, "another session's later batch yanked nothing");
     }
 
@@ -2714,21 +2714,21 @@ mod session_tests {
     async fn a_batch_carries_its_register_writes_and_the_registers_before_it() {
         use kaijutsu_editor::{RegisterShape, RegisterWrite, RegisterWriteKind};
         let (blocks, target) = seeded(b"one\ntwo").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
 
-        let yy = sessions.keys(id, "yy", &blocks, amy).unwrap();
+        let yy = sessions.keys(id, "yy", &blocks, ann).unwrap();
         let KeysOutcome::Updated(yy) = yy else { panic!("yy closes nothing") };
         assert!(yy.registers.before.is_empty(), "nothing was held before");
-        let dd = sessions.keys(id, "jdd", &blocks, amy).unwrap();
+        let dd = sessions.keys(id, "jdd", &blocks, ann).unwrap();
         let KeysOutcome::Updated(dd) = dd else { panic!("dd closes nothing") };
         assert_eq!(
             dd.registers.writes,
             [RegisterWrite { kind: RegisterWriteKind::Delete, text: "two\n".into(), shape: RegisterShape::Linewise }]
         );
         assert_eq!(dd.registers.before.iter().map(|c| c.name).collect::<String>(), "\"0");
-        let motion = sessions.keys(id, "k", &blocks, amy).unwrap();
+        let motion = sessions.keys(id, "k", &blocks, ann).unwrap();
         let KeysOutcome::Updated(motion) = motion else { panic!("k closes nothing") };
         assert!(motion.registers.writes.is_empty());
     }
@@ -2739,14 +2739,14 @@ mod session_tests {
     async fn registers_load_lazily_once_per_player() {
         use kaijutsu_editor::{RegisterShape, RegisterWrite, RegisterWriteKind};
         let (blocks, target) = seeded(b"alpha").await;
-        let (amy, model) = (PrincipalId::new(), PrincipalId::new());
+        let (ann, model) = (PrincipalId::new(), PrincipalId::new());
         let loads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut sessions = EditorSessions::new();
         let seen = loads.clone();
         sessions.set_register_loader(Box::new(move |who| {
             seen.lock().unwrap().push(who);
             let mut regs = Registers::default();
-            if who == amy {
+            if who == ann {
                 regs.apply(&RegisterWrite {
                     kind: RegisterWriteKind::Yank,
                     text: "stored\n".into(),
@@ -2757,12 +2757,12 @@ mod session_tests {
         }));
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
 
-        assert_eq!(sessions.keys(id, "p", &blocks, amy).unwrap().state().text, "alpha\nstored");
-        sessions.keys(id, "u", &blocks, amy).unwrap();
+        assert_eq!(sessions.keys(id, "p", &blocks, ann).unwrap().state().text, "alpha\nstored");
+        sessions.keys(id, "u", &blocks, ann).unwrap();
         assert_eq!(sessions.keys(id, "p", &blocks, model).unwrap().state().text, "alpha");
-        sessions.keys(id, "p", &blocks, amy).unwrap();
-        assert_eq!(*loads.lock().unwrap(), [amy, model], "one load per player");
-        assert_eq!(sessions.player_registers(amy).unwrap().next_seq, 5);
+        sessions.keys(id, "p", &blocks, ann).unwrap();
+        assert_eq!(*loads.lock().unwrap(), [ann, model], "one load per player");
+        assert_eq!(sessions.player_registers(ann).unwrap().next_seq, 5);
     }
 
     /// A loader that fails fails the batch and installs nothing, so the next
@@ -2770,7 +2770,7 @@ mod session_tests {
     #[tokio::test]
     async fn a_failed_register_load_fails_the_batch_and_retries() {
         let (blocks, target) = seeded(b"alpha").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut sessions = EditorSessions::new();
         let failing = fail.clone();
@@ -2782,11 +2782,11 @@ mod session_tests {
             }
         }));
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
-        let err = sessions.keys(id, "x", &blocks, amy).unwrap_err();
+        let err = sessions.keys(id, "x", &blocks, ann).unwrap_err();
         assert!(err.contains("disk on fire"), "{err}");
         assert_eq!(sessions.state(id).unwrap().text, "alpha", "no key ran");
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(sessions.keys(id, "x", &blocks, amy).unwrap().state().text, "lpha");
+        assert_eq!(sessions.keys(id, "x", &blocks, ann).unwrap().state().text, "lpha");
     }
 
     /// A batch whose block mirror fails leaves the player's registers as
@@ -2796,25 +2796,25 @@ mod session_tests {
     async fn a_failed_block_mirror_leaves_the_registers_as_before_the_batch() {
         let (blocks, target) = seeded(b"one\ntwo").await;
         let (elsewhere, _) = seeded(b"other").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
-        sessions.keys(id, "yy", &blocks, amy).unwrap();
-        let held = sessions.player_registers(amy).unwrap().registers.text_cells();
+        sessions.keys(id, "yy", &blocks, ann).unwrap();
+        let held = sessions.player_registers(ann).unwrap().registers.text_cells();
 
-        let err = sessions.keys(id, "jdd", &elsewhere, amy).unwrap_err();
+        let err = sessions.keys(id, "jdd", &elsewhere, ann).unwrap_err();
         assert!(err.contains("block mirror failed"), "{err}");
-        assert_eq!(sessions.player_registers(amy).unwrap().registers.text_cells(), held);
+        assert_eq!(sessions.player_registers(ann).unwrap().registers.text_cells(), held);
     }
 
     /// A yank followed by the `ZZ` that closes the session is still reported.
     #[tokio::test]
     async fn a_yank_before_a_closing_key_is_reported() {
         let (blocks, target) = seeded(b"alpha").await;
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
-        let outcome = sessions.keys(id, "yyZQ", &blocks, amy).unwrap();
+        let outcome = sessions.keys(id, "yyZQ", &blocks, ann).unwrap();
         assert!(matches!(outcome, KeysOutcome::Closed(_)));
         assert!(outcome.yank().is_some());
     }

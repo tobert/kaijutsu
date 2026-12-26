@@ -2490,7 +2490,7 @@ mod tests {
                 Some(&user_msg),
                 Role::Model,
                 BlockKind::Text,
-                "Hi Amy!",
+                "Hi Ann!",
                 Status::Done,
                 ContentType::Plain,
             )
@@ -2505,7 +2505,7 @@ mod tests {
 
         let blocks = forked.blocks_ordered();
         assert_eq!(blocks[0].content, "Hello Claude!");
-        assert_eq!(blocks[1].content, "Hi Amy!");
+        assert_eq!(blocks[1].content, "Hi Ann!");
         assert_eq!(blocks[0].id.context_id, fork_ctx);
         assert_eq!(blocks[1].id.context_id, fork_ctx);
         // Authorship preserved
@@ -2533,7 +2533,7 @@ mod tests {
                 Some(&user_msg),
                 Role::Model,
                 BlockKind::Text,
-                "Hi Amy!",
+                "Hi Ann!",
                 Status::Done,
                 ContentType::Plain,
             )

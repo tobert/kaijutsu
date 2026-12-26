@@ -133,12 +133,12 @@ CREATE TABLE IF NOT EXISTS credentials (
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(LEGACY_SCHEMA).unwrap();
 
-        let amy = PrincipalId::new();
+        let ann = PrincipalId::new();
         let kaish = PrincipalId::new();
         let bare = PrincipalId::new();
         conn.execute(
             "INSERT INTO principals (id, username, display_name) VALUES (?1, ?2, ?3)",
-            rusqlite::params![amy.as_bytes().as_slice(), "amy", "Amy Tobey"],
+            rusqlite::params![ann.as_bytes().as_slice(), "ann", "Ann Example"],
         )
         .unwrap();
         conn.execute(
@@ -156,12 +156,12 @@ CREATE TABLE IF NOT EXISTS credentials (
         conn.execute(
             "INSERT INTO credentials (fingerprint, principal_id, key_type, key_blob)
              VALUES ('SHA256:fixture', ?1, 'ssh-ed25519', X'0102')",
-            rusqlite::params![amy.as_bytes().as_slice()],
+            rusqlite::params![ann.as_bytes().as_slice()],
         )
         .unwrap();
         drop(conn);
 
-        (dir, amy, kaish, bare)
+        (dir, ann, kaish, bare)
     }
 
     /// The migration turns every pre-existing principal into a character
@@ -169,7 +169,7 @@ CREATE TABLE IF NOT EXISTS credentials (
     /// authenticating to the same principal afterward.
     #[test]
     fn migration_turns_principals_into_characters_with_their_old_usernames() {
-        let (dir, amy, kaish, bare) = legacy_fixture();
+        let (dir, ann, kaish, bare) = legacy_fixture();
         let auth_db = AuthDb::open(dir.path().join("auth.db")).expect("open legacy auth.db");
         assert!(auth_db.has_legacy_names().unwrap(), "fixture must look pre-melt");
 
@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS credentials (
         let created = migrate_legacy_names(&auth_db, &mut kernel_db).unwrap();
         assert_eq!(created, 3, "all three legacy principals become characters");
 
-        assert_eq!(kernel_db.get_character(amy).unwrap().unwrap().name, "amy");
+        assert_eq!(kernel_db.get_character(ann).unwrap().unwrap().name, "ann");
         assert_eq!(kernel_db.get_character(kaish).unwrap().unwrap().name, "kaish");
         assert_eq!(
             kernel_db.get_character(bare).unwrap().unwrap().name,
@@ -189,7 +189,7 @@ CREATE TABLE IF NOT EXISTS credentials (
         assert!(!auth_db.has_legacy_names().unwrap());
         assert_eq!(
             auth_db.authenticate("SHA256:fixture").unwrap(),
-            Some(amy),
+            Some(ann),
             "the existing credential must still authenticate to the same principal"
         );
         assert_eq!(
@@ -219,12 +219,12 @@ CREATE TABLE IF NOT EXISTS credentials (
     /// migration harvests missing names, it never overwrites an existing one.
     #[test]
     fn migration_does_not_overwrite_an_existing_sheet() {
-        let (dir, amy, ..) = legacy_fixture();
+        let (dir, ann, ..) = legacy_fixture();
         let auth_db = AuthDb::open(dir.path().join("auth.db")).unwrap();
         let mut kernel_db = KernelDb::temporary().unwrap();
         kernel_db
             .insert_character(&CharacterRow { rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-                principal_id: amy,
+                principal_id: ann,
                 name: "kaijutsu-lead".to_string(),
                 created_at: 1,
                 retired_at: None,
@@ -233,9 +233,9 @@ CREATE TABLE IF NOT EXISTS credentials (
             .unwrap();
 
         let created = migrate_legacy_names(&auth_db, &mut kernel_db).unwrap();
-        assert_eq!(created, 2, "amy already had a sheet; the other two are new");
+        assert_eq!(created, 2, "ann already had a sheet; the other two are new");
         assert_eq!(
-            kernel_db.get_character(amy).unwrap().unwrap().name,
+            kernel_db.get_character(ann).unwrap().unwrap().name,
             "kaijutsu-lead",
             "an existing sheet's name is never overwritten by the legacy username"
         );
@@ -245,14 +245,14 @@ CREATE TABLE IF NOT EXISTS credentials (
     /// character name fails loudly rather than silently dropping one side.
     #[test]
     fn migration_refuses_a_name_collision() {
-        let (dir, amy, ..) = legacy_fixture();
+        let (dir, ann, ..) = legacy_fixture();
         let auth_db = AuthDb::open(dir.path().join("auth.db")).unwrap();
         let mut kernel_db = KernelDb::temporary().unwrap();
-        // A DIFFERENT principal already owns the name "amy".
+        // A DIFFERENT principal already owns the name "ann".
         kernel_db
             .insert_character(&CharacterRow { rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
                 principal_id: PrincipalId::new(),
-                name: "amy".to_string(),
+                name: "ann".to_string(),
                 created_at: 1,
                 retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
@@ -264,7 +264,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 
         // Refusing must not have melted the schema out from under a retry.
         assert!(auth_db.has_legacy_names().unwrap());
-        // And it must not have silently created a character for amy either.
-        assert!(kernel_db.get_character(amy).unwrap().is_none());
+        // And it must not have silently created a character for ann either.
+        assert!(kernel_db.get_character(ann).unwrap().is_none());
     }
 }

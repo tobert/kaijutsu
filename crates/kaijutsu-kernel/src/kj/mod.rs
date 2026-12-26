@@ -578,6 +578,24 @@ impl KjDispatcher {
         self.weak_self.read().as_ref().and_then(|w| w.upgrade())
     }
 
+    /// The refusal a Destroy verb's handler would give `caller`, from the same
+    /// capability and rule checks, so the latch asks only when confirming
+    /// could work. `None` lets the latch ask; a target that does not resolve
+    /// is left to the confirmed run to report. A new Destroy verb needs its
+    /// checks here.
+    fn destroy_refusal(&self, cmd: &str, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let operator = |verb| self.require_cap(caller, crate::mcp::Capability::Operator, verb).err();
+        match cmd {
+            "preset" => operator("preset"),
+            "workspace" | "ws" => operator("workspace"),
+            "doc" => self.doc_destroy_refusal(&argv[1..], caller),
+            "character" => self.character_destroy_refusal(&argv[1..], caller),
+            "context" | "ctx" => self.context_destroy_refusal(&argv[1..], caller),
+            "actor" => self.actor_destroy_refusal(&argv[1..], caller),
+            _ => None,
+        }
+    }
+
     /// Dispatch a parsed argv to the appropriate subcommand.
     ///
     /// Expected argv: `["context", "list", "--tree"]` (no leading "kj").
@@ -636,17 +654,10 @@ impl KjDispatcher {
         if let Ok(effect::Effect::Destroy) = effect::classify(argv)
             && !caller.confirmed
         {
-            // A caller who may not remove is told so, not asked to confirm.
-            // The handlers check the same capability on the confirmed run.
-            let operator_verb = match cmd {
-                "preset" => Some("preset"),
-                "workspace" | "ws" => Some("workspace"),
-                _ => None,
-            };
-            if let Some(verb) = operator_verb
-                && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, verb)
-            {
-                return denied;
+            // A caller who may not run the verb, or whose target a rule keeps,
+            // is told so and not asked to confirm.
+            if let Some(refused) = self.destroy_refusal(cmd, argv, caller) {
+                return refused;
             }
             let (command, target) = match effect::leaf_path(argv) {
                 Some((path, target)) => (format!("kj {path}"), target.unwrap_or_default()),
@@ -1573,7 +1584,7 @@ pub(crate) mod test_helpers {
             let reviewer = test_reviewer_principal();
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer,
-                name: "amy".to_string(),
+                name: "ann".to_string(),
                 created_at: 0,
                 retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: true,
@@ -1867,24 +1878,24 @@ pub(crate) mod test_helpers {
     }
 
     /// The test reviewer's root context, registered on first use: labeled
-    /// `amy`, played by the root character `amy`, with no parent. `amy` is
+    /// `ann`, played by the root character `ann`, with no parent. `ann` is
     /// the lineage root of every context registered under it.
     pub fn register_root_context(dispatcher: &KjDispatcher) -> ContextId {
-        let amy = test_reviewer_principal();
-        if let Some(root) = dispatcher.kernel_db().lock().find_context_by_label("amy").unwrap() {
+        let ann = test_reviewer_principal();
+        if let Some(root) = dispatcher.kernel_db().lock().find_context_by_label("ann").unwrap() {
             return root.context_id;
         }
-        let root = register_context(dispatcher, Some("amy"), None, amy);
-        dispatcher.kernel_db().lock().assign_test_review(root, Some(amy), None).unwrap();
+        let root = register_context(dispatcher, Some("ann"), None, ann);
+        dispatcher.kernel_db().lock().assign_test_review(root, Some(ann), None).unwrap();
         root
     }
 
-    /// Register a context under `amy`'s root context, so `amy` reviews its
+    /// Register a context under `ann`'s root context, so `ann` reviews its
     /// asks through the walk.
     pub fn register_rooted_context(dispatcher: &KjDispatcher, label: Option<&str>, created_by: PrincipalId) -> ContextId {
         let root = register_root_context(dispatcher);
         let context = register_context(dispatcher, label, Some(root), created_by);
-        // The creator runs it, as a context character under `amy`'s console.
+        // The creator runs it, as a context character under `ann`'s console.
         dispatcher.kernel_db().lock().assign_stand_in_character(context, created_by).unwrap();
         context
     }
@@ -1937,8 +1948,8 @@ pub(crate) mod test_helpers {
         caller
     }
 
-    /// A normal gate caller whose context exists under `amy`'s root context,
-    /// so its asks resolve `amy` as reviewer through the walk.
+    /// A normal gate caller whose context exists under `ann`'s root context,
+    /// so its asks resolve `ann` as reviewer through the walk.
     pub fn registered_caller(dispatcher: &KjDispatcher) -> KjCaller {
         let mut caller = test_caller();
         let root = register_root_context(dispatcher);
@@ -2587,6 +2598,80 @@ mod destroy_latches_at_dispatch_tests {
 }
 
 #[cfg(test)]
+mod destroy_refuses_before_latch_tests {
+    //! A caller who may not run a Destroy verb, or whose target a rule
+    //! keeps, is told why and is not asked to confirm. `preset`, `workspace`
+    //! and `actor` carry their own.
+
+    use super::test_helpers::*;
+    use super::*;
+
+    fn argv(words: &str) -> Vec<String> {
+        words.split(' ').map(str::to_string).collect()
+    }
+
+    async fn refused(d: &KjDispatcher, caller: &KjCaller, words: &str, why: &str) {
+        let result = d.dispatch(&argv(words), caller).await;
+        assert!(!result.is_latch(), "{words}: asked to confirm: {result:?}");
+        assert!(result.message().contains(why), "{words}: {result:?}");
+    }
+
+    /// A seat that holds the house commands and no mutating capability.
+    fn house_caller(d: &KjDispatcher) -> KjCaller {
+        let ctx = register_context(d, Some("house"), None, PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::House);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        performer_caller(d, ctx)
+    }
+
+    #[tokio::test]
+    async fn doc_delete_checks_the_capability_before_the_latch() {
+        let d = test_dispatcher().await;
+        let c = house_caller(&d);
+        refused(&d, &c, "doc delete 0123456789abcdef0123456789abcdef", "'operator' capability").await;
+    }
+
+    #[tokio::test]
+    async fn doc_delete_refuses_a_retained_history_before_the_latch() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("kept"), None, PrincipalId::new());
+        refused(&d, &test_caller(), &format!("doc delete {}", ctx.to_hex()), "context history is retained").await;
+    }
+
+    #[tokio::test]
+    async fn character_retire_checks_the_capability_before_the_latch() {
+        let d = test_dispatcher().await;
+        let c = house_caller(&d);
+        refused(&d, &c, "character retire anyone", "'config-write' capability").await;
+    }
+
+    #[tokio::test]
+    async fn character_retire_refuses_a_person_to_a_non_person_before_the_latch() {
+        let d = test_dispatcher().await;
+        let (root, _) = d.kernel_db().lock().seed_test_root_console().unwrap();
+        let name = d.kernel_db().lock().get_character(root).unwrap().unwrap().name;
+        refused(&d, &test_caller(), &format!("character retire {name}"), "only a live person").await;
+    }
+
+    #[tokio::test]
+    async fn context_retag_checks_the_capability_before_the_latch() {
+        let d = test_dispatcher().await;
+        let c = house_caller(&d);
+        refused(&d, &c, "context retag name .", "'operator' capability").await;
+    }
+
+    #[tokio::test]
+    async fn context_archive_checks_the_capability_before_the_latch() {
+        let d = test_dispatcher().await;
+        let c = house_caller(&d);
+        register_context(&d, Some("other"), None, PrincipalId::new());
+        refused(&d, &c, "context archive other", "'operator' capability").await;
+        refused(&d, &c, "context archive --children", "'operator' capability").await;
+    }
+}
+
+#[cfg(test)]
 mod dispatch_size_tests {
     //! `dispatch` is re-entered from rc scripts through kaish, so its frame
     //! repeats on one thread's stack (2 MB for a test thread or a tokio
@@ -2771,9 +2856,9 @@ mod house_verb_tests {
         assert!(!result.message().contains(REFUSAL), "the performer was refused: {}", result.message());
         assert!(verbs_listed(&d.help_for(&performer)).contains(&s("ledger")));
 
-        let amy = test_reviewer_principal();
+        let ann = test_reviewer_principal();
         let mut owner = caller_with_context(house);
-        owner.inv.principal_id = amy;
+        owner.inv.principal_id = ann;
         let result = d.dispatch(&argv, &owner).await;
         assert!(result.message().contains(REFUSAL), "an owner without a user key got the verbs: {}", result.message());
         d.kernel().register_session_user_key(owner.inv.session_id, std::sync::Arc::new(|| true));

@@ -5,7 +5,6 @@
 //! `docs/gate-policy-tuning.md` and `docs/gate-resume.md`, "The turn holds".
 
 use crate::common;
-use common::create_context;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

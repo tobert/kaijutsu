@@ -734,7 +734,7 @@ mod tests {
             }),
             reviewer: Some(kaijutsu_types::PrincipalRef {
                 id: reviewer,
-                name: "amy".to_string(),
+                name: "ann".to_string(),
             }),
             created_at_ms,
             decided_at_ms: None,

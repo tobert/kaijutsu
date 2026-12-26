@@ -1,4 +1,4 @@
-# TiMidity++ (zorak) — device profile
+# TiMidity++ (ember) — device profile
 
 > Draft seed, authored 2026-07-15 (`docs/midi-next.md` slice 1); seeded to
 > `/config/midi/devices/timidity` since 2026-08-02. Convention: MIDI channels
@@ -12,7 +12,7 @@
 > current picture — this file then splits into the static `.md` half.
 
 You are playing a **General MIDI software synth** — TiMidity++ (currently on
-zorak), rendering through a **Final Fantasy IV soundfont**. It behaves like GM
+ember), rendering through a **Final Fantasy IV soundfont**. It behaves like GM
 (16 channels, drums on channel 10, program change picks instruments), but
 the timbres are FF4 samples, so GM program *names* are approximate: trust
 the number, describe the sound with your ears, not the name.
@@ -23,7 +23,7 @@ the number, describe the sound with your ears, not the name.
 {
   "v": 1,
   "device": "timidity",
-  "display_name": "TiMidity++ ALSA synth (zorak, FF4 soundfont)",
+  "display_name": "TiMidity++ ALSA synth (ember, FF4 soundfont)",
   "kind": "software-synth",
   "match": {
     "usb_ids": [],

@@ -1173,7 +1173,7 @@ mod tests {
     use crate::midi_presence::{MidiPortFact, MidiPresenceRecord, SinkAttribution};
 
     fn sink_report(device: &str, present: bool, at_ns: u64) -> MidiPresenceRecord {
-        sink_report_from(device, present, at_ns, "moltar")
+        sink_report_from(device, present, at_ns, "harbor")
     }
 
     fn sink_report_from(
@@ -1282,7 +1282,7 @@ mod tests {
         let c = test_caller();
         d.kernel()
             .midi_presence()
-            .record(sink_report_from("minibrute", true, 1, "moltar"))
+            .record(sink_report_from("minibrute", true, 1, "harbor"))
             .unwrap();
 
         let KjResult::Ok { data: Some(v), .. } =
@@ -1298,7 +1298,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("row {name} present"))
         };
-        assert_eq!(row("minibrute")["host"], "moltar");
+        assert_eq!(row("minibrute")["host"], "harbor");
         assert!(row("timidity")["host"].is_null());
     }
 
@@ -1308,7 +1308,7 @@ mod tests {
         let c = test_caller();
         d.kernel()
             .midi_presence()
-            .record(sink_report_from("minibrute", true, 1, "moltar"))
+            .record(sink_report_from("minibrute", true, 1, "harbor"))
             .unwrap();
 
         let KjResult::Ok { message, .. } = d.dispatch(&[s("midi"), s("list")], &c).await else {
@@ -1319,7 +1319,7 @@ mod tests {
             .find(|l| l.contains("minibrute"))
             .expect("minibrute row");
         assert!(line.contains("live"), "line: {line}");
-        assert!(line.contains("moltar"), "line: {line}");
+        assert!(line.contains("harbor"), "line: {line}");
     }
 
     #[tokio::test]
@@ -1359,7 +1359,7 @@ mod tests {
                 assert_eq!(v["presence_record"]["present"]["value"], true);
                 assert_eq!(v["presence_record"]["present"]["source"], "sink");
                 assert_eq!(v["presence_record"]["ports"]["value"][0]["address"], "24:0");
-                assert_eq!(v["presence_record"]["host"]["value"], "moltar");
+                assert_eq!(v["presence_record"]["host"]["value"], "harbor");
             }
             other => panic!("expected Ok with data, got {other:?}"),
         }
@@ -1371,7 +1371,7 @@ mod tests {
         let c = test_caller();
         d.kernel()
             .midi_presence()
-            .record(sink_report_from("minibrute", true, 7, "zorak"))
+            .record(sink_report_from("minibrute", true, 7, "ember"))
             .unwrap();
 
         let KjResult::Ok { message, .. } = d
@@ -1380,7 +1380,7 @@ mod tests {
         else {
             panic!("expected Ok");
         };
-        assert!(message.contains("host:    zorak"), "message: {message}");
+        assert!(message.contains("host:    ember"), "message: {message}");
     }
 
     #[tokio::test]
@@ -1388,7 +1388,7 @@ mod tests {
         use crate::vfs::{VfsError, VfsOps};
         let d = test_dispatcher_rc().await;
         let c = test_caller();
-        let record = sink_report_from("minibrute", true, 1, "moltar");
+        let record = sink_report_from("minibrute", true, 1, "harbor");
         let connection = record.sink.connection;
         d.kernel().midi_presence().record(record).unwrap();
 
@@ -2045,7 +2045,7 @@ mod tests {
         match d.dispatch(&[s("midi"), s("identify"), s("keystep-pro")], &c).await {
             KjResult::Err(msg) => {
                 assert!(msg.contains("ABSENT"), "msg: {msg}");
-                assert!(msg.contains("moltar"), "the error names WHERE it was seen: {msg}");
+                assert!(msg.contains("harbor"), "the error names WHERE it was seen: {msg}");
             }
             other => panic!("expected Err, got {other:?}"),
         }
@@ -2093,7 +2093,7 @@ mod tests {
         match d.dispatch(&[s("midi"), s("identify"), s("keystep-pro")], &c).await {
             KjResult::Err(msg) => {
                 assert!(msg.contains("no reply within 2000ms"), "msg: {msg}");
-                assert!(msg.contains("moltar"), "and names which sink asked: {msg}");
+                assert!(msg.contains("harbor"), "and names which sink asked: {msg}");
             }
             other => panic!("expected Err, got {other:?}"),
         }

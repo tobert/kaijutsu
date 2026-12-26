@@ -678,23 +678,23 @@ mod tests {
     #[test]
     fn table_tags_origin_host_when_known_and_omits_when_unknown() {
         let mut hosted = make_row(Some("hosted"), ContextId::new());
-        hosted.origin_host = Some("moltar".to_string());
+        hosted.origin_host = Some("harbor".to_string());
         let unhosted = make_row(Some("unhosted"), ContextId::new());
 
         let output = format_context_table(&[hosted, unhosted], None, &HashMap::new());
         let lines: Vec<&str> = output.lines().collect();
-        assert!(lines[0].contains("[host:moltar]"), "output: {output}");
+        assert!(lines[0].contains("[host:harbor]"), "output: {output}");
         assert!(!lines[1].contains("[host:"), "output: {output}");
     }
 
     #[test]
     fn tree_tags_origin_host_when_known() {
         let mut hosted = make_row(Some("hosted"), ContextId::new());
-        hosted.origin_host = Some("moltar".to_string());
+        hosted.origin_host = Some("harbor".to_string());
         let dag = vec![(hosted, 0i64)];
 
         let output = format_context_tree(&dag, None, &HashMap::new());
-        assert!(output.contains("[host:moltar]"), "output: {output}");
+        assert!(output.contains("[host:harbor]"), "output: {output}");
     }
 
     #[test]

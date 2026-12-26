@@ -12,13 +12,13 @@ use kaijutsu_types::PrincipalId;
 
 const SID: &str = "5e55a11c-0000-4000-8000-00000000c003";
 
-/// A server whose root is `amy` and which also knows the non-root
+/// A server whose root is `ann` and which also knows the non-root
 /// character `claude`, with its own key. `gate` is the kernel's `gate.toml`,
 /// when it has one.
 async fn server_with_character(gate: Option<&str>) -> (std::net::SocketAddr, KeySource, kaijutsu_server::SharedKernel) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+    let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
     if let Some(gate) = gate {
         let path = config.config_mounts.host_dir(kaijutsu_types::paths::CONFIG_ROOT).join("gate.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -30,8 +30,8 @@ async fn server_with_character(gate: Option<&str>) -> (std::net::SocketAddr, Key
     let fingerprint = AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().add_key(principal, key.public_key(), Some("claude")).unwrap();
     let kernel_db = kaijutsu_kernel::kernel_db::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db")).unwrap();
     // The operator enrolls the agent's key to the person it works for.
-    let amy = kernel_db.get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
-    AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().enroll_agent_key(&fingerprint, amy).unwrap();
+    let ann = kernel_db.get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
+    AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap().enroll_agent_key(&fingerprint, ann).unwrap();
     kernel_db
         .insert_character(&CharacterRow {
             rc_dir: Some("mcp".into()),

@@ -19,9 +19,9 @@ use russh::keys::{Algorithm, PrivateKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Start an ephemeral server with root `amy` and the ephemeral performer,
+/// Start an ephemeral server with root `ann` and the ephemeral performer,
 /// returning the listener address, the owner's `user` key, the notify daemon's
-/// own unclassified key (both amy's), and the auth tempdir.
+/// own unclassified key (both ann's), and the auth tempdir.
 fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, PrivateKey, tempfile::TempDir) {
     let temp = tempfile::tempdir().expect("tempdir");
     let auth_path = temp.path().join("auth.db");
@@ -40,13 +40,13 @@ fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, PrivateKey, te
         local.block_on(&rt, async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
             let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
             let amy_id = kaijutsu_kernel::KernelDb::open(&db_path)
                 .unwrap()
-                .get_character_by_name("amy")
+                .get_character_by_name("ann")
                 .unwrap()
-                .expect("amy root")
+                .expect("ann root")
                 .principal_id;
 
             let auth = AuthDb::open(&auth_path_srv).unwrap();
@@ -76,7 +76,7 @@ async fn connect_actor(addr: std::net::SocketAddr, key: PrivateKey) -> ActorHand
         SshConfig {
             host: addr.ip().to_string(),
             port: addr.port(),
-            username: "amy".into(),
+            username: "ann".into(),
             key_source: KeySource::InMemory(Arc::new(key)),
             host_key_policy: HostKeyPolicy::AcceptAny,
         },
@@ -362,7 +362,7 @@ async fn held_console_notify_never_pages_through_denial_or_allow_and_keeps_ledge
     );
 }
 
-/// An ephemeral server whose root `amy` has two keys, a `user` key (the
+/// An ephemeral server whose root `ann` has two keys, a `user` key (the
 /// owner's) and an unknown-role one (the notifier daemon's), and a private
 /// console assist whose transcript holds `ASSIST_SECRET`. Models are never run.
 fn start_with_private_assist() -> (std::net::SocketAddr, PrivateKey, PrivateKey, ContextId, ContextId, tempfile::TempDir) {
@@ -383,14 +383,14 @@ fn start_with_private_assist() -> (std::net::SocketAddr, PrivateKey, PrivateKey,
         local.block_on(&rt, async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+            let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
             let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
-            let amy = kaijutsu_kernel::KernelDb::open(&db_path).unwrap()
-                .get_character_by_name("amy").unwrap().expect("amy root").principal_id;
+            let ann = kaijutsu_kernel::KernelDb::open(&db_path).unwrap()
+                .get_character_by_name("ann").unwrap().expect("ann root").principal_id;
             let auth = AuthDb::open(&auth_path_srv).unwrap();
-            let fingerprint = auth.add_key(amy, &owner_pub, Some("owner")).unwrap();
+            let fingerprint = auth.add_key(ann, &owner_pub, Some("owner")).unwrap();
             auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap();
-            auth.add_key(amy, &notifier_pub, Some("notifier")).unwrap();
+            auth.add_key(ann, &notifier_pub, Some("notifier")).unwrap();
             drop(auth);
             config.auth_db_path = Some(auth_path_srv);
 
@@ -399,7 +399,7 @@ fn start_with_private_assist() -> (std::net::SocketAddr, PrivateKey, PrivateKey,
                 let _ = SshServer::new(config).run_on_listener_with_kernel_sink(listener, k_tx).await;
             });
             let kernel = k_rx.await.unwrap();
-            let console = kernel.kernel_db.lock().root_console(amy).unwrap().expect("amy's root console");
+            let console = kernel.kernel_db.lock().root_console(ann).unwrap().expect("ann's root console");
             let backend = kernel.kernel_db.lock().upsert_backend(&BackendRow {
                 backend_id: BackendId::new(), name: "unused".into(), kind: "anthropic".into(), base_url: None,
                 api_key_env: None, api_key_file: None, key_optional: true, request_timeout_secs: None,
@@ -411,13 +411,13 @@ fn start_with_private_assist() -> (std::net::SocketAddr, PrivateKey, PrivateKey,
                 thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None,
                 context_cap: None, replay_phase: None,
             };
-            let origin = HumanOrigin::from_verified_user_key(amy);
+            let origin = HumanOrigin::from_verified_user_key(ann);
             let assist = ensure_child(&kernel.kernel, &origin, console, model).expect("make the assist");
             let blocks = kernel.kernel.blocks();
             let _ = blocks.create_document_in_workspace(assist, DocKind::Conversation, None, None);
             blocks.insert_block_as(
                 assist, None, blocks.last_block_id(assist).as_ref(), Role::User, BlockKind::Text,
-                ASSIST_SECRET, Status::Done, ContentType::Plain, Some(amy),
+                ASSIST_SECRET, Status::Done, ContentType::Plain, Some(ann),
             ).expect("plant the assist transcript");
             tx.send((addr, assist, console)).unwrap();
             std::future::pending::<()>().await;

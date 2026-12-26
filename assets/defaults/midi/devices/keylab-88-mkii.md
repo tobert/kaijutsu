@@ -7,7 +7,7 @@
 > IDs only, never ALSA client numbers (2026-08-02 amendment).
 > Fields listed in `unverified` are best-knowledge drafts — confirm against
 > Amy's unit on the bench and delete from the list as they're verified.
-> **Observed live on moltar 2026-08-02**: USB `1c75:02cb`, **two** ports.
+> **Observed live on harbor 2026-08-02**: USB `1c75:02cb`, **two** ports.
 
 You are working an **88-key weighted master controller that makes no sound**.
 It is a source, not a destination: it sends what human hands do — keys, 9
@@ -61,13 +61,13 @@ slice-4 pull machinery should mostly transfer; the reference decoder is
       "model": 13317,
       "version": "54010301",
       "pulled_at": "2026-08-02",
-      "_note": "captured live by `kj midi identify keylab-88-mkii` on moltar (first-matched-port = the MIDI port answered). Version bytes are the unit's firmware at capture time, not a match criterion"
+      "_note": "captured live by `kj midi identify keylab-88-mkii` on harbor (first-matched-port = the MIDI port answered). Version bytes are the unit's firmware at capture time, not a match criterion"
     },
     "_note": "both ports live behind one USB ID, so the USB match identifies the DEVICE and the name substrings disambiguate the PORTS — a two-port device is why match strings need both levels"
   },
   "observed": {
     "at": "2026-08-02",
-    "host": "moltar",
+    "host": "harbor",
     "backend": "alsa",
     "client_name": "KeyLab mkII 88",
     "port_count": 2,

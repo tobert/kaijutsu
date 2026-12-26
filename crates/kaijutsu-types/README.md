@@ -3,8 +3,7 @@
 Shared identity, kernel, and block types for Kaijutsu — the relational foundation.
 
 This crate defines the **canonical type vocabulary** that all other kaijutsu crates
-align to. It has no internal kaijutsu dependencies — a pure leaf crate. This is
-未来 (mirai): it defines where we're going, not where we've been.
+align to. It has no internal kaijutsu dependencies — a pure leaf crate.
 
 ## Entity-Relationship Model
 
@@ -15,7 +14,6 @@ Kernel (KernelId)                     ← 会場 the meeting place
     └── does NOT fork                 ← only contexts fork
 
 Principal (PrincipalId)               ← anyone who acts
-    ├── authenticates via Credential
     ├── founds Kernel
     ├── joins Kernel                  ← participant, peer to founder
     ├── creates Context
@@ -46,9 +44,8 @@ kernel-generated blocks (shell output, system messages).
 | `KernelId` | Which kernel instance |
 | `ContextId` | Which context |
 | `SessionId` | Which connection session |
-| `Principal` | Full identity (id + username + display_name) |
 | `Kernel` | Kernel birth certificate (founder + label) |
-| `Context` | Context metadata (kernel + lineage + label) |
+| `Context` | Context metadata (lineage + creator + label) |
 | `BlockId` | Unique block address (context + agent + seq) |
 | `BlockHeader` | Lightweight Copy-able subset for DAG indexing |
 | `BlockSnapshot` | Serializable block state |
@@ -58,7 +55,7 @@ kernel-generated blocks (shell output, system messages).
 
 ### BlockKind + Role
 
-`BlockKind` has 6 variants covering *what* a block is:
+`BlockKind` says *what* a block is (`src/block.rs` has the full list):
 
 | BlockKind | Role | Purpose |
 |-----------|------|---------|
@@ -68,6 +65,7 @@ kernel-generated blocks (shell output, system messages).
 | `ToolResult` | Tool | Execution response |
 | `Drift` | System | Cross-context transfer |
 | `File` | Asset | File content tracked in a context |
+| `Error`, `Notification`, `Resource`, `Task` | varies | Faults, pages, attached resources, task entries |
 
 `Role` has 5 variants: `User`, `Model`, `System`, `Tool`, `Asset`.
 
@@ -118,76 +116,25 @@ Named constructors: `text()`, `thinking()`, `tool_call()`, `tool_result()`,
 
 `is_shell()` convenience: `tool_kind == Some(Shell) && kind.is_tool()`.
 
-## Per-Crate Migration Status
-
-### kaijutsu-kernel::blocks — done
-
-- [x] Depends on kaijutsu-types, re-exports all block/ID/enum types
-- [x] `block.rs` is a thin re-export module
-- [x] `ids.rs` re-exports + shim functions for legacy compat
-- [x] `BlockId` uses `ContextId` + `PrincipalId`
-- [x] `BlockSnapshot.author` removed — use `author()` method
-- [x] `ShellCommand`/`ShellOutput` unified into `ToolCall`/`ToolResult` + `ToolKind`
-- [x] New `BlockStore` + `BlockContent` (per-block DTE architecture)
-
-### kaijutsu-kernel — pending
-
-- [ ] Replace `Identity` struct with `Principal`
-- [ ] Update agent registration to use `PrincipalId`
-- [x] `BlockDocument` removed 2026-08-09 (`BlockStore` was already the live model)
-
-### kaijutsu-server — pending
-
-- [ ] Replace `ssh::Identity` with `Principal`
-- [ ] Map SSH fingerprint → `PrincipalId` at connection time
-- [ ] Replace hardcoded `"server"` agent_id with `PrincipalId::system()`
-- [ ] Update `shell_execute` for `ToolCall`/`ToolResult` + `ToolKind::Shell`
-
-### kaijutsu-client — pending
-
-- [ ] Replace `Identity` struct with `Principal`
-- [ ] Store `PrincipalId` from server handshake
-
-### kaijutsu-mcp — pending
-
-- [ ] Update tool implementations to pass `PrincipalId` for authorship
-
 ## Usage
 
 ```rust
-use kaijutsu_types::{Principal, PrincipalId, Kernel, Context, KernelId};
-use kaijutsu_types::{BlockId, BlockSnapshot, ContextId, Role, ToolKind};
+use kaijutsu_types::{BlockId, BlockSnapshot, Context, Kernel, PrincipalId, Role, ToolKind};
 
-// Amy starts a kernel
-let amy = Principal::new("amy", "Amy Tobey");
-let kernel = Kernel::new(amy.id, Some("team-dev".into()));
+let founder = PrincipalId::new();
+let kernel = Kernel::new(founder, Some("team-dev".into()));
+let ctx = Context::new(Some("default".into()), None, founder);
 
-// Create a context within the kernel
-let ctx = Context::new(kernel.id, Some("default".into()), None, amy.id);
-
-// User typed a shell command (author is amy.id via BlockId)
+// A shell command; the author is part of the block id.
 let cmd = BlockSnapshot::tool_call(
-    BlockId::new(ctx.id, amy.id, 1),
+    BlockId::new(ctx.id, founder, 1),
     None,
     ToolKind::Shell,
     "shell",
     serde_json::json!({"command": "ls -la"}),
     Role::User,
-    None, // tool_use_id: only set for LLM-issued tool calls
+    None, // tool_use_id: only for calls a model issued
 );
 assert!(cmd.is_shell());
-assert_eq!(cmd.author(), amy.id);
-
-// Track a file in the context
-let file = BlockSnapshot::file(
-    BlockId::new(ctx.id, amy.id, 2),
-    None,
-    "/src/main.rs",
-    "fn main() {}",
-);
-assert_eq!(file.role, Role::Asset);
-assert_eq!(file.file_path, Some("/src/main.rs".to_string()));
-
-// System-generated content
-let system_block = BlockId::new(ctx.id, PrincipalId::system(), 1);
+assert_eq!(cmd.author(), founder);
 ```

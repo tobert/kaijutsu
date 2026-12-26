@@ -151,7 +151,7 @@ mod tests {
     fn context_without_a_durable_cwd_gets_the_client_fallback() {
         let c = ctx("legacy");
         assert!(c.cwd.is_none(), "fixture must start with no durable cwd");
-        let fallback = Path::new("/home/amy/src/kaijutsu");
+        let fallback = Path::new("/home/ann/src/kaijutsu");
         let infos = ranked_sessions(&[c.clone()], &bound(&[&c]), fallback);
         assert_eq!(infos.len(), 1, "a cwd-less context must still be listed");
         assert_eq!(infos[0].cwd, fallback.to_path_buf());

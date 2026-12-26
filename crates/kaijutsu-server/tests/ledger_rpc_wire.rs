@@ -40,7 +40,7 @@ fn add_character(kernel: &SharedKernel, id: PrincipalId, name: &str) {
 struct Rig {
     kernel: SharedKernel,
     db_path: std::path::PathBuf,
-    amy: PrincipalId,
+    ann: PrincipalId,
     coder: PrincipalId,
     lead: PrincipalId,
     amy_kj: KernelHandle,
@@ -59,22 +59,22 @@ impl Rig {
         std::mem::forget(temp);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         common::allow_in_shipped_gate(&config, &["kj context create", "kj drift push"]);
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
-        let amy = kaijutsu_kernel::KernelDb::open(&db_path)
-            .unwrap().get_character_by_name("amy").unwrap().expect("amy is root").principal_id;
+        let ann = kaijutsu_kernel::KernelDb::open(&db_path)
+            .unwrap().get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
         let keys: Vec<PrivateKey> = (0..4)
             .map(|_| PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()).collect();
         let auth = AuthDb::open(&auth_path).unwrap();
         // Amy is the person: her key is a user key, which runs `kj` in her console.
-        let amy_fingerprint = auth.add_key(amy, keys[0].public_key(), Some("amy")).unwrap();
+        let amy_fingerprint = auth.add_key(ann, keys[0].public_key(), Some("ann")).unwrap();
         auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
         auth.add_key(coder, keys[1].public_key(), Some("coder")).unwrap();
         auth.add_key(lead, keys[2].public_key(), Some("lead")).unwrap();
-        auth.add_key(amy, keys[3].public_key(), Some("amy-agent")).unwrap();
+        auth.add_key(ann, keys[3].public_key(), Some("ann-agent")).unwrap();
         drop(auth);
         config.auth_db_path = Some(auth_path);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -84,10 +84,10 @@ impl Rig {
         let kernel = rx.await.unwrap();
         add_character(&kernel, coder, "coder");
         add_character(&kernel, lead, "lead");
-        let amy_client = connect(addr, keys[0].clone(), "amy").await;
+        let amy_client = connect(addr, keys[0].clone(), "ann").await;
         let coder_client = connect(addr, keys[1].clone(), "coder").await;
         let lead_client = connect(addr, keys[2].clone(), "lead").await;
-        let amy_agent_client = connect(addr, keys[3].clone(), "amy-agent").await;
+        let amy_agent_client = connect(addr, keys[3].clone(), "ann-agent").await;
         let (amy_kj, _) = amy_client.bind_kernel().await.unwrap();
         let (amy_agent_kj, _) = amy_agent_client.bind_kernel().await.unwrap();
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
@@ -106,7 +106,7 @@ impl Rig {
         });
         coder_kj.join_context(work, "ledger-rpc-work").await.unwrap();
         Rig {
-            kernel, db_path, amy, coder, lead, amy_kj, amy_agent_kj, coder_kj, lead_kj, work,
+            kernel, db_path, ann, coder, lead, amy_kj, amy_agent_kj, coder_kj, lead_kj, work,
             _clients: vec![amy_client, coder_client, lead_client, amy_agent_client],
         }
     }
@@ -154,9 +154,9 @@ fn a_reviewer_reads_and_answers_the_ledger_without_a_context() {
         assert_eq!(card.statements.len(), 1, "{:?}", card.statements);
         assert!(card.statements[0].contains("echo typed-ledger"), "{:?}", card.statements);
         assert_eq!(card.performer.as_ref().map(|p| (p.id, p.name.as_str())), Some((rig.coder, "coder")));
-        assert_eq!(card.reviewer.as_ref().map(|p| p.id), Some(rig.amy));
-        assert!(card.answerable_by(rig.amy) && !card.answerable_by(rig.coder));
-        assert_eq!(card.lineage_root.as_ref().map(|p| (p.id, p.name.as_str())), Some((rig.amy, "amy")));
+        assert_eq!(card.reviewer.as_ref().map(|p| p.id), Some(rig.ann));
+        assert!(card.answerable_by(rig.ann) && !card.answerable_by(rig.coder));
+        assert_eq!(card.lineage_root.as_ref().map(|p| (p.id, p.name.as_str())), Some((rig.ann, "ann")));
         assert_eq!(card.tool_call_block_id, None, "a hook ask raised outside a model tool call names none");
         assert!(card.has_exec_source, "the rig's hook ask carries the program the shell tool submitted");
 
@@ -200,7 +200,7 @@ fn a_reviewer_reads_and_answers_the_ledger_without_a_context() {
 
         let decided = rig.amy_kj.get_ask(&request_id).await.unwrap().unwrap();
         let decision = decided.decision.expect("decided");
-        assert_eq!(decision.decided_by.map(|p| p.id), Some(rig.amy));
+        assert_eq!(decision.decided_by.map(|p| p.id), Some(rig.ann));
         assert_eq!(decision.option.as_deref(), Some("allow_once"));
         assert_eq!(rig.blocks_mentioning("ledger allow"), 0, "the answer is in the ledger, not a transcript");
 
@@ -221,28 +221,28 @@ fn a_takeover_is_a_recorded_reassignment_then_an_answer() {
         let request_id = rig.raise("echo take-over").await;
         let card = rig.amy_kj.get_ask(&request_id).await.unwrap().unwrap().summary;
         assert_eq!(card.reviewer.as_ref().map(|p| p.id), Some(rig.lead));
-        assert!(card.can_take_over(rig.amy), "the lineage root takes it from lead");
+        assert!(card.can_take_over(rig.ann), "the lineage root takes it from lead");
         assert!(!card.can_take_over(rig.lead) && !card.can_take_over(rig.coder));
-        assert!(card.can_escalate(rig.lead) && !card.can_escalate(rig.amy));
+        assert!(card.can_escalate(rig.lead) && !card.can_escalate(rig.ann));
 
         let refused = rig.amy_kj.decide_ask(&request_id, AskVerdict::Allow, None).await.unwrap()
             .expect_err("strict: only the assigned reviewer answers");
         assert_eq!(refused.kind, AskAnswerFailureKind::NotReviewer);
 
-        let moved = rig.amy_kj.escalate_ask(&request_id, Some(rig.amy)).await.unwrap()
+        let moved = rig.amy_kj.escalate_ask(&request_id, Some(rig.ann)).await.unwrap()
             .expect("the lineage root reclaims");
-        assert_eq!(moved.summary.reviewer.as_ref().map(|p| p.id), Some(rig.amy));
-        assert!(!moved.summary.can_take_over(rig.amy), "the root already holds it");
+        assert_eq!(moved.summary.reviewer.as_ref().map(|p| p.id), Some(rig.ann));
+        assert!(!moved.summary.can_take_over(rig.ann), "the root already holds it");
         let refused = rig.lead_kj.decide_ask(&request_id, AskVerdict::Allow, None).await.unwrap()
             .expect_err("the former reviewer no longer answers");
         assert_eq!(refused.kind, AskAnswerFailureKind::NotReviewer);
 
-        rig.amy_kj.decide_ask(&request_id, AskVerdict::Deny, None).await.unwrap().expect("Amy answers");
+        rig.amy_kj.decide_ask(&request_id, AskVerdict::Deny, None).await.unwrap().expect("Ann answers");
         let detail = rig.amy_kj.get_ask(&request_id).await.unwrap().unwrap();
         let moves: Vec<_> = detail.reassignments.iter()
             .map(|m| (m.from.as_ref().map(|p| p.id), m.to.id, m.by.id)).collect();
-        assert_eq!(moves, vec![(Some(rig.lead), rig.amy, rig.amy)], "a takeover: Amy moved it from lead to herself");
-        assert_eq!(detail.decision.and_then(|d| d.decided_by).map(|p| p.id), Some(rig.amy));
+        assert_eq!(moves, vec![(Some(rig.lead), rig.ann, rig.ann)], "a takeover: Ann moved it from lead to herself");
+        assert_eq!(detail.decision.and_then(|d| d.decided_by).map(|p| p.id), Some(rig.ann));
     });
 }
 
@@ -259,8 +259,8 @@ fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
         add_character(&rig.kernel, rootbot, "rootbot");
         let console = common::create_context_with_rc_dir(&rig.amy_kj, "console", "banto").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(console, Some(rootbot), None).unwrap();
-        // The console is the context amy's sheet points at.
-        rig.kernel.kernel_db.lock().set_character_console_ctx(rig.amy, Some(console)).unwrap();
+        // The console is the context ann's sheet points at.
+        rig.kernel.kernel_db.lock().set_character_console_ctx(rig.ann, Some(console)).unwrap();
         let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "actor").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(source, Some(rig.coder), None).unwrap();
 
@@ -279,14 +279,14 @@ fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
         // Amy's key is a `user` key, so the ask shows her the drift's text; a key
         // without that role gets it withheld (see the console assist wire tests).
         assert!(card.description.contains("please read this first"), "{}", card.description);
-        assert!(card.answerable_by(rig.amy) && !card.can_remember(rig.amy), "{card:?}");
+        assert!(card.answerable_by(rig.ann) && !card.can_remember(rig.ann), "{card:?}");
 
         let always = kaijutsu_types::Remember { scope: kaijutsu_types::RememberScope::Always, family: false };
         let rule = rig.amy_kj.decide_ask(&card.request_id, AskVerdict::Allow, Some(always)).await.unwrap()
             .expect_err("a drift ask learns no rule");
         assert_eq!(rule.kind, AskAnswerFailureKind::Refused, "{rule:?}");
 
-        rig.amy_kj.decide_ask(&card.request_id, AskVerdict::Allow, None).await.unwrap().expect("amy releases it");
+        rig.amy_kj.decide_ask(&card.request_id, AskVerdict::Allow, None).await.unwrap().expect("ann releases it");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let block = drift(&rig.kernel);
@@ -311,7 +311,7 @@ fn naming_the_reviewer_of_a_held_drift_needs_the_user_key() {
         add_character(&rig.kernel, rootbot, "rootbot");
         let console = common::create_context_with_rc_dir(&rig.amy_kj, "console", "banto").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(console, Some(rootbot), None).unwrap();
-        rig.kernel.kernel_db.lock().set_character_console_ctx(rig.amy, Some(console)).unwrap();
+        rig.kernel.kernel_db.lock().set_character_console_ctx(rig.ann, Some(console)).unwrap();
         let source = common::create_context_with_rc_dir(&rig.amy_kj, "drift-source", "actor").await.unwrap();
         rig.kernel.kernel_db.lock().assign_test_review_recasting(source, Some(rig.coder), None).unwrap();
         let argv: Vec<String> = ["drift", "push", "console", "held text"].map(String::from).to_vec();

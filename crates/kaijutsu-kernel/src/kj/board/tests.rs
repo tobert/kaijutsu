@@ -39,7 +39,7 @@ fn supervisor_binding() -> ContextToolBinding {
 
 fn seed_root(d: &KjDispatcher) -> (PrincipalId, ContextId) {
     let db = d.kernel_db().lock();
-    if let Ok(Some(ch)) = db.get_character_by_name("amy")
+    if let Ok(Some(ch)) = db.get_character_by_name("ann")
         && let Some(root_ctx) = ch.root_ctx
     {
         return (ch.principal_id, root_ctx);
@@ -620,24 +620,24 @@ async fn moderation_hide_lock_resolve_reopen_pin_archive_and_authority() {
 #[tokio::test]
 async fn post_and_reply_enforce_32kib_limit() {
     let d = test_dispatcher().await;
-    let amy_id = create_character(&d, "amy", true).await;
-    let amy = caller_as(amy_id, None);
-    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &amy).await.is_ok());
+    let amy_id = create_character(&d, "ann", true).await;
+    let ann = caller_as(amy_id, None);
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &ann).await.is_ok());
 
     let too_big = "a".repeat(MAX_POST_BYTES + 1);
     let post_err = d
-        .dispatch(&[s("board"), s("post"), s("notes"), s("--title"), s("Big"), too_big.clone()], &amy)
+        .dispatch(&[s("board"), s("post"), s("notes"), s("--title"), s("Big"), too_big.clone()], &ann)
         .await;
     assert!(!post_err.is_ok(), "oversize post must fail");
     assert!(post_err.message().contains("32 KiB"), "{}", post_err.message());
 
     let ok_post = d
-        .dispatch(&[s("board"), s("post"), s("notes"), s("--title"), s("Small"), s("ok")], &amy)
+        .dispatch(&[s("board"), s("post"), s("notes"), s("--title"), s("Small"), s("ok")], &ann)
         .await;
     assert!(ok_post.is_ok(), "{}", ok_post.message());
 
     let reply_err = d
-        .dispatch(&[s("board"), s("reply"), s("notes/small"), too_big], &amy)
+        .dispatch(&[s("board"), s("reply"), s("notes/small"), too_big], &ann)
         .await;
     assert!(!reply_err.is_ok(), "oversize reply must fail");
     assert!(reply_err.message().contains("32 KiB"), "{}", reply_err.message());
@@ -646,14 +646,14 @@ async fn post_and_reply_enforce_32kib_limit() {
 #[tokio::test]
 async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configured() {
     let d = test_dispatcher().await;
-    let amy_id = create_character(&d, "amy", true).await;
-    let amy = caller_as(amy_id, None);
-    assert!(d.dispatch(&[s("board"), s("create"), s("kb")], &amy).await.is_ok());
-    assert!(d.dispatch(&[s("board"), s("create"), s("other")], &amy).await.is_ok());
+    let amy_id = create_character(&d, "ann", true).await;
+    let ann = caller_as(amy_id, None);
+    assert!(d.dispatch(&[s("board"), s("create"), s("kb")], &ann).await.is_ok());
+    assert!(d.dispatch(&[s("board"), s("create"), s("other")], &ann).await.is_ok());
 
     // Without semantic index configured -> clear failure.
     let unconfigured = d
-        .dispatch(&[s("board"), s("search"), s("audio synthesis"), s("--semantic")], &amy)
+        .dispatch(&[s("board"), s("search"), s("audio synthesis"), s("--semantic")], &ann)
         .await;
     assert!(!unconfigured.is_ok(), "expected error when semantic index is unconfigured");
     assert!(
@@ -666,19 +666,19 @@ async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configure
     let p_audio = d
         .dispatch(
             &[s("board"), s("post"), s("kb"), s("--title"), s("Audio Graph"), s("midi synth audio routing")],
-            &amy,
+            &ann,
         )
         .await;
     let p_db = d
         .dispatch(
             &[s("board"), s("post"), s("kb"), s("--title"), s("SQLite WAL"), s("sqlite database migration")],
-            &amy,
+            &ann,
         )
         .await;
     let p_other = d
         .dispatch(
             &[s("board"), s("post"), s("other"), s("--title"), s("Other Audio"), s("audio synth midi")],
-            &amy,
+            &ann,
         )
         .await;
     assert!(p_audio.is_ok() && p_db.is_ok() && p_other.is_ok());
@@ -703,7 +703,7 @@ async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configure
     }
     d.set_semantic_index(Some(index));
 
-    // Scoped to `amy/kb`, audio query ranks `audio-graph` first and excludes `other/other-audio`.
+    // Scoped to `ann/kb`, audio query ranks `audio-graph` first and excludes `other/other-audio`.
     let res = d
         .dispatch(
             &[
@@ -711,20 +711,20 @@ async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configure
                 s("search"),
                 s("midi synth"),
                 s("--board"),
-                s("amy/kb"),
+                s("ann/kb"),
                 s("--semantic"),
             ],
-            &amy,
+            &ann,
         )
         .await;
     assert!(res.is_ok(), "semantic search failed: {}", res.message());
     let first_line = res.message().lines().next().unwrap();
     assert!(first_line.contains("audio-graph"), "expected audio-graph first:\n{}", res.message());
-    assert!(!res.message().contains("other-audio"), "must stay scoped to amy/kb:\n{}", res.message());
+    assert!(!res.message().contains("other-audio"), "must stay scoped to ann/kb:\n{}", res.message());
 
     // Unscoped semantic search sees both boards.
     let all_res = d
-        .dispatch(&[s("board"), s("search"), s("sqlite migration"), s("--semantic")], &amy)
+        .dispatch(&[s("board"), s("search"), s("sqlite migration"), s("--semantic")], &ann)
         .await;
     assert!(all_res.is_ok(), "{}", all_res.message());
     assert!(
@@ -737,13 +737,13 @@ async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configure
 #[tokio::test]
 async fn semantic_search_skips_topics_without_visible_posts() {
     let d = test_dispatcher().await;
-    let amy_id = create_character(&d, "amy", true).await;
-    let amy = caller_as(amy_id, None);
-    assert!(d.dispatch(&[s("board"), s("create"), s("kb")], &amy).await.is_ok());
+    let amy_id = create_character(&d, "ann", true).await;
+    let ann = caller_as(amy_id, None);
+    assert!(d.dispatch(&[s("board"), s("create"), s("kb")], &ann).await.is_ok());
     let posted = d
         .dispatch(
             &[s("board"), s("post"), s("kb"), s("--title"), s("Audio Graph"), s("midi synth audio routing")],
-            &amy,
+            &ann,
         )
         .await;
     let KjResult::Ok { data: Some(v), .. } = &posted else {
@@ -759,21 +759,21 @@ async fn semantic_search_skips_topics_without_visible_posts() {
     d.set_semantic_index(Some(index));
 
     let query = [s("board"), s("search"), s("midi synth"), s("--semantic")];
-    let before = d.dispatch(&query, &amy).await;
+    let before = d.dispatch(&query, &ann).await;
     assert!(before.message().contains("audio-graph"), "{}", before.message());
 
     let hid = d
-        .dispatch(&[s("board"), s("hide"), s("amy/kb/audio-graph#1")], &amy)
+        .dispatch(&[s("board"), s("hide"), s("ann/kb/audio-graph#1")], &ann)
         .await;
     assert!(hid.is_ok(), "{}", hid.message());
-    let after = d.dispatch(&query, &amy).await;
+    let after = d.dispatch(&query, &ann).await;
     assert!(after.is_ok(), "{}", after.message());
     assert!(!after.message().contains("audio-graph"), "hidden-only topic leaked:\n{}", after.message());
 
     // A topic document not yet in memory loads lazily, which takes the db
     // lock: the search must not hold it then.
     d.block_store().evict_for_test(audio_id);
-    let unloaded = d.dispatch(&query, &amy).await;
+    let unloaded = d.dispatch(&query, &ann).await;
     assert!(unloaded.is_ok(), "{}", unloaded.message());
     assert!(!unloaded.message().contains("audio-graph"), "{}", unloaded.message());
 }

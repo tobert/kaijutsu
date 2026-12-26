@@ -155,7 +155,7 @@ mod tests {
             name: name.to_string(),
             rw,
             client_id: "c-123".to_string(),
-            nick: "amy-laptop".to_string(),
+            nick: "ann-laptop".to_string(),
         }
     }
 
