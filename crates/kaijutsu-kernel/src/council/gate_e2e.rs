@@ -5986,3 +5986,6 @@ async fn a_remembered_rule_does_not_cover_a_script() {
 fn sent_calls(rig: &Rig) -> usize {
     rig.decisions().len()
 }
+
+#[path = "evidence_e2e.rs"]
+mod evidence_e2e;

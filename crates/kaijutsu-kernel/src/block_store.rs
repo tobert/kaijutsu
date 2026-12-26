@@ -175,6 +175,9 @@ pub struct DocumentEntry {
     version: AtomicU64,
     /// Last agent to modify.
     last_agent: RwLock<PrincipalId>,
+    /// A block another principal than its author is editing in the mutation
+    /// being accepted, for the journal transaction to record.
+    foreign_edit: Option<(BlockId, PrincipalId)>,
     /// Sync generation — bumped on reset to force client re-sync.
     sync_generation: AtomicU64,
     /// Next oplog sequence number (monotonic per document).
@@ -213,6 +216,7 @@ impl DocumentEntry {
             language,
             version: AtomicU64::new(0),
             last_agent: RwLock::new(principal_id),
+            foreign_edit: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
@@ -241,6 +245,7 @@ impl DocumentEntry {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
+            foreign_edit: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(journal_seq),
             uncompacted_count: AtomicU64::new(uncompacted_count),
@@ -260,6 +265,19 @@ impl DocumentEntry {
     }
 
     /// Increment version and record agent.
+    /// Remember that `editor` changed a block it did not author. Only a
+    /// block that can be read as a person's or a supervisor's word is kept:
+    /// user text and drift. An edit with no named editor is the kernel's own.
+    fn note_foreign_edit(&mut self, block_id: &BlockId, editor: Option<PrincipalId>) {
+        let Some(editor) = editor.filter(|editor| *editor != block_id.principal_id) else { return };
+        let trusted_kind = self.doc.get_block_header(block_id).is_some_and(|header| {
+            header.kind == BlockKind::Drift || (header.kind == BlockKind::Text && header.role == Role::User)
+        });
+        if trusted_kind {
+            self.foreign_edit = Some((*block_id, editor));
+        }
+    }
+
     fn touch(&self, principal_id: PrincipalId) {
         self.version.fetch_add(1, Ordering::SeqCst);
         *self.last_agent.write() = principal_id;
@@ -1020,13 +1038,14 @@ impl BlockStore {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
+            foreign_edit: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
             uncompacted_bytes: AtomicU64::new(0),
             activity_stamped_at: AtomicI64::new(0),
         };
-        self.publish_fork(new_id, entry)
+        self.publish_fork(source_id, new_id, entry)
     }
 
     /// Fork a document at a specific timestamp with block filtering.
@@ -1104,13 +1123,14 @@ impl BlockStore {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
+            foreign_edit: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
             uncompacted_bytes: AtomicU64::new(0),
             activity_stamped_at: AtomicI64::new(0),
         };
-        self.publish_fork(new_id, entry)?;
+        self.publish_fork(source_id, new_id, entry)?;
         Ok(report)
     }
 
@@ -1263,6 +1283,7 @@ impl BlockStore {
         self.journaling_db()?;
         let before = entry.doc.version();
         entry.poisoned = true;
+        entry.foreign_edit = None;
         let (payload, events, result) = match mutate(entry) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1314,6 +1335,9 @@ impl BlockStore {
         };
         db.in_transaction(|db| {
             db.append_op(context_id, seq as i64, &payload_bytes)?;
+            if let Some((block, editor)) = entry.foreign_edit {
+                db.record_block_editor(&block, editor)?;
+            }
             if entry.kind != DocKind::File && self.block_rows_wanted() {
                 db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
             }
@@ -1351,7 +1375,7 @@ impl BlockStore {
     }
 
     /// Persist a fork's row and initial snapshot together, then expose it.
-    fn publish_fork(&self, context_id: ContextId, entry: DocumentEntry) -> BlockStoreResult<()> {
+    fn publish_fork(&self, source_id: ContextId, context_id: ContextId, entry: DocumentEntry) -> BlockStoreResult<()> {
         use dashmap::mapref::entry::Entry;
         let vacant = match self.documents.entry(context_id) {
             Entry::Occupied(_) => return Err(BlockStoreError::DocumentAlreadyExists(context_id)),
@@ -1372,6 +1396,7 @@ impl BlockStore {
             db.lock().in_transaction(|db| {
                 db.insert_document(&row)?;
                 db.write_snapshot_and_truncate(context_id, 0, entry.version() as i64, &snapshot_bytes)?;
+                db.copy_block_editors(source_id, context_id)?;
                 if entry.kind != DocKind::File {
                     // The rows are the document a restart replays from the
                     // snapshot just written, which re-keys a block with no tick.
@@ -2415,6 +2440,7 @@ impl BlockStore {
         // Classify inside the mutation lock so `len_before` is stable against concurrent writes.
         let len_before = entry.doc.block_content_len(block_id);
         entry.doc.edit_text(block_id, pos, insert, delete)?;
+        entry.note_foreign_edit(block_id, principal_id);
         entry.touch(effective_agent);
         let len_before = len_before.expect(
             "block must exist: the edit against it just succeeded under this same guard",
@@ -3274,6 +3300,7 @@ impl BlockStore {
             let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
             entry.doc.set_principal_id(effective_agent);
             entry.doc.append_text(block_id, text)?;
+            entry.note_foreign_edit(block_id, principal_id);
             entry.touch(effective_agent);
             let version = entry.version();
             // Journaled for the oplog with `pos: None` so appends defer length resolution to replay.
@@ -3714,6 +3741,7 @@ impl BlockStore {
             language: row.language.clone(),
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
+            foreign_edit: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(last_seq as u64),
             uncompacted_count: AtomicU64::new(entries),
