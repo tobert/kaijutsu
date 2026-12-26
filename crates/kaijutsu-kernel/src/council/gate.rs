@@ -1977,21 +1977,14 @@ pub(crate) fn model_judge_verdict(
     let spec = judged.kind.spec();
     let noun = judged.kind.noun();
     let name = judged.name();
-    let choice = match &judged.answer {
-        Some(Answer::Choice { p, .. }) => Some(*p),
+    let panel = match &judged.answer {
+        Some(Answer::Panel(panel)) => Some(panel.as_ref()),
         _ => None,
     };
     let bump = if judged.outcome == Outcome::Ask && policy.mode != JudgeMode::Gatekeeper {
         match &judged.answer {
             Some(Answer::Assessment(a)) if a.outcome == super::guardian::Verdict::Deny => Some(a.rationale.trim().to_string()),
-            Some(Answer::Choice { p, allow_at }) => {
-                let why = if p.allow < *allow_at {
-                    "The allow score fell below the threshold."
-                } else {
-                    "The judge did not choose allow."
-                };
-                Some(format!("{why} {}", p.summary(*allow_at)))
-            }
+            Some(Answer::Panel(panel)) => panel.ruling.refusal.clone(),
             _ => None,
         }.map(|guidance| BumpReason { flavor: spec.to_string(), guidance, undo: None })
     } else { None };
@@ -2026,7 +2019,7 @@ pub(crate) fn model_judge_verdict(
         bump_flavor: bump.as_ref().map(|b| b.flavor.clone()),
         seat_bump: None,
         reads: Vec::new(),
-        pooled: choice.map(|p| p.recorded()).unwrap_or_default(),
+        pooled: panel.map(super::panel::Panel::pooled).unwrap_or_default(),
         control_text: Vec::new(),
     };
     let word = other_word(&judged.outcome);
@@ -2041,12 +2034,15 @@ pub(crate) fn model_judge_verdict(
         String::new()
     };
     note.push_str(&retry_note);
+    if let Some(panel) = panel {
+        note.push_str(&format!("\n\nJudges asked:\n{}", panel.detail()));
+    }
     let label = match (&judged.outcome, &judged.answer) {
         (Outcome::Miss(cause), _) => format!("miss: {cause}"),
         (_, Some(Answer::Assessment(a))) => {
             format!("{word}: {} risk, authorization {}", a.risk_level.as_str(), a.user_authorization.as_str())
         }
-        (_, Some(Answer::Choice { p, .. })) => format!("{word}: p(allow) {:.3}", p.allow),
+        (_, Some(Answer::Panel(panel))) => format!("{word}: {}", panel.headline()),
         (_, None) => word.to_string(),
     };
     let signal = NewSignal {
@@ -2057,7 +2053,7 @@ pub(crate) fn model_judge_verdict(
         stmt_seq: None,
         cmd_seq: None,
         label: Some(label),
-        score: choice.map(|p| p.allow),
+        score: None,
         verdict: if judged.outcome == Outcome::Allow { SignalVerdict::Allow } else { SignalVerdict::Escalate },
     };
     let report = (judged.outcome == Outcome::Report).then(|| ReportedAnswers {
@@ -2066,15 +2062,17 @@ pub(crate) fn model_judge_verdict(
             Some(Answer::Assessment(a)) => {
                 serde_json::json!({"guardian": name, "risk_level": a.risk_level.as_str(), "rationale": a.rationale})
             }
-            Some(Answer::Choice { p, .. }) => {
-                serde_json::json!({"decisions": name, "allow": p.allow, "ask": p.ask, "report": p.report})
+            Some(Answer::Panel(panel)) => {
+                serde_json::json!({"decisions": name, "reason": panel.headline(), "judges": panel.detail()})
             }
             None => serde_json::Value::Null,
         },
     });
     let allow_by = match &judged.answer {
         Some(Answer::Assessment(a)) => Some(format!("by {name} at {} risk{retry_note}", a.risk_level.as_str())),
-        Some(Answer::Choice { p, .. }) => Some(format!("by {name} at p(allow) {:.3}{retry_note}", p.allow)),
+        Some(Answer::Panel(panel)) => {
+            panel.ruling.assessment.as_ref().map(|a| format!("by {name} at {} risk{retry_note}", a.risk_level.as_str()))
+        }
         None => None,
     };
     let assessment = judged.assessment().cloned();
@@ -2082,7 +2080,7 @@ pub(crate) fn model_judge_verdict(
     JudgeVerdict {
         spec: spec.to_string(),
         outcome: judged.outcome,
-        p_allow: choice.map(|p| p.allow),
+        p_allow: None,
         reads: String::new(),
         record,
         signal,
@@ -2289,7 +2287,7 @@ async fn consult_model_judge(
             super::guardian::judge(kernel, resolved, guardian, context_id, &gathered.action).await
         }
         super::guardian::JudgeKind::Decisions => {
-            super::decisions_judge::judge(kernel, resolved, guardian, context_id, &gathered.action).await
+            super::panel::judge(kernel, resolved, guardian, context_id, &gathered.action).await
         }
     };
     tracing::info!(

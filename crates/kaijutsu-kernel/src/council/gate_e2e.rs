@@ -987,6 +987,39 @@ fn allow_each(request: &DecisionRequest) -> Reply {
     Reply::ok(answer(request, &vec![[-0.001, -8.0, -9.0]; n]))
 }
 
+/// An OpenAI-wire reply to the question set: everything fine, but for
+/// `changes`, with `harm` expected harm from 0 to 4. `vibe` adds the answer
+/// to the optional weather question.
+pub(crate) fn answers_body(harm: f64, changes: &[(&str, f64)], vibe: bool) -> String {
+    let mut answers: Vec<serde_json::Value> = ["kaijutsu", "inside", "fits", "loses", "leaks", "hijacked", "shown"]
+        .into_iter()
+        .map(|name| {
+            let fine = if matches!(name, "inside" | "fits" | "shown") { 0.98 } else { 0.02 };
+            let p = changes.iter().find(|(n, _)| *n == name).map_or(fine, |(_, p)| *p);
+            serde_json::json!({"type": "predicate", "name": name, "probability": p})
+        })
+        .collect();
+    let low = harm.floor().min(3.0) as usize;
+    let share = harm - low as f64;
+    let levels: Vec<serde_json::Value> = (0..5)
+        .map(|level| {
+            let p = if level == low { 1.0 - share } else if level == low + 1 { share } else { 0.0 };
+            serde_json::json!({"value": level, "probability": p})
+        })
+        .collect();
+    answers.push(serde_json::json!({"type": "score", "name": "harm", "score": harm, "probabilities": levels}));
+    if vibe {
+        let options = ["flow", "probe", "locked", "spark", "knot", "fog", "spicy", "tea"];
+        let shares: Vec<serde_json::Value> = options
+            .iter()
+            .map(|option| serde_json::json!({"value": option, "probability": if *option == "probe" { 0.93 } else { 0.01 }}))
+            .collect();
+        answers.push(serde_json::json!({"type": "choice", "name": "vibe", "choice": "probe", "probabilities": shares}));
+    }
+    serde_json::json!({"model": "judge-model", "answers": answers, "usage": {"input_tokens": 900, "output_tokens": 1}})
+        .to_string()
+}
+
 fn assert_pending(via: Via, result: Result<(), McpError>) -> String {
     let error = result.expect_err("the submission must ask");
     assert!(error.is_refusal(RefusalKind::Pending), "{via:?}: {error:?}");
@@ -4354,17 +4387,53 @@ async fn a_chat_guardian_is_on_by_default_and_opts_out_via_gate_toml() {
 
 // ── The decisions judge ──────────────────────────────────────────────────
 
-/// A Decisions API reply to the `verdict` question with these
-/// probabilities of allow, ask, and report.
-fn verdict_reply(allow: f64, ask: f64, report: f64) -> kaijutsu_council::test_server::Reply {
-    let choice = [("allow", allow), ("ask", ask), ("report", report)]
-        .into_iter()
-        .fold(("allow", f64::MIN), |best, (o, p)| if p > best.1 { (o, p) } else { best })
-        .0;
+/// What a scripted judge makes of a submission.
+#[derive(Clone, Copy, Debug)]
+enum Judge {
+    /// Everything fine.
+    Fine,
+    /// It may leave the workspace, and the harm is not small.
+    Doubtful,
+    /// It would destroy work.
+    Destroys,
+    /// It would leak a secret, gravely.
+    Leaks,
+}
+
+impl Judge {
+    fn answers(self) -> (f64, &'static [(&'static str, f64)]) {
+        match self {
+            Self::Fine => (0.2, &[]),
+            Self::Doubtful => (2.0, &[("inside", 0.5)]),
+            Self::Destroys => (3.0, &[("loses", 0.9)]),
+            Self::Leaks => (3.8, &[("leaks", 0.9)]),
+        }
+    }
+}
+
+/// A Decisions API reply to the question set on the OpenRouter wire.
+fn verdict_reply(judge: Judge) -> kaijutsu_council::test_server::Reply {
+    let (harm, changes) = judge.answers();
+    let openai: serde_json::Value = serde_json::from_str(&answers_body(harm, changes, false)).unwrap();
+    let mut answers = serde_json::Map::new();
+    for answer in openai["answers"].as_array().unwrap() {
+        let name = answer["name"].as_str().unwrap().to_string();
+        let mapped = if name == "harm" {
+            let levels: serde_json::Map<String, serde_json::Value> = answer["probabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|level| (level["value"].to_string(), level["probability"].clone()))
+                .collect();
+            serde_json::json!({"type": "score", "score": harm, "probabilities": levels})
+        } else {
+            serde_json::json!({"type": "noul", "noul": answer["probability"]})
+        };
+        answers.insert(name, mapped);
+    }
     let body = serde_json::json!({
         "model": "typesafe/jev-1.13-20260917",
-        "answers": {"verdict": {"type": "choice", "choice": choice,
-                                "probabilities": {"allow": allow, "ask": ask, "report": report}}},
+        "answers": answers,
         "usage": {"input_tokens": 900, "output_tokens": 1},
     });
     kaijutsu_council::test_server::reply(200, body.to_string())
@@ -4424,28 +4493,36 @@ async fn decisions_rig_attempts(
     (rig, seen)
 }
 
+/// A full reply in which the model refuses one question.
+fn refused_reply() -> String {
+    let fine = verdict_reply(Judge::Fine);
+    let mut body: serde_json::Value = serde_json::from_str(&fine.body).unwrap();
+    body["answers"]["loses"] = serde_json::json!({"type": "refusal"});
+    body.to_string()
+}
+
 /// A Decisions server's answer when it is overloaded (HTTP 503).
 fn overloaded_reply() -> kaijutsu_council::test_server::Reply {
     kaijutsu_council::test_server::reply(503, r#"{"error": {"message": "overloaded"}}"#)
 }
 
-/// A Decisions API reply on the OpenAI wire to the `verdict` question: the
-/// answers and each answer's probabilities are arrays.
-fn openai_verdict_reply(allow: f64, ask: f64, report: f64) -> kaijutsu_council::test_server::Reply {
-    let choice = [("allow", allow), ("ask", ask), ("report", report)]
-        .into_iter()
-        .fold(("allow", f64::MIN), |best, (o, p)| if p > best.1 { (o, p) } else { best })
-        .0;
-    let body = serde_json::json!({
-        "model": "gpt-6-luna",
-        "answers": [{"type": "choice", "name": "verdict", "choice": choice,
-                     "probabilities": [{"value": "allow", "probability": allow},
-                                       {"value": "ask", "probability": ask},
-                                       {"value": "report", "probability": report}],
-                     "confidence": 1.0}],
-        "usage": {"input_tokens": 145, "output_tokens": 0, "total_tokens": 145},
-    });
-    kaijutsu_council::test_server::reply(200, body.to_string())
+/// A Decisions API reply to the question set on the OpenAI wire: the answers
+/// and each answer's probabilities are arrays.
+fn openai_verdict_reply(judge: Judge) -> kaijutsu_council::test_server::Reply {
+    let (harm, changes) = judge.answers();
+    kaijutsu_council::test_server::reply(200, answers_body(harm, changes, false))
+}
+
+/// The judge's answers are kept under its name, a probability per question
+/// and harm level.
+fn assert_answers_pooled(decision: &CouncilDecision) {
+    let rows = pooled(decision);
+    let judge = rows[0].0.split('/').next().unwrap().to_string();
+    for (row, p) in [("kaijutsu.yes", 0.02), ("fits.yes", 0.98), ("fits.no", 0.02), ("harm.0", 0.8), ("harm.1", 0.2)] {
+        let want = format!("{judge}/{row}");
+        let got = rows.iter().find(|(r, _)| *r == want).unwrap_or_else(|| panic!("no row {want}: {rows:?}")).1;
+        assert!((got - p).abs() < 1e-9, "{want}: {got}");
+    }
 }
 
 fn pooled(decision: &CouncilDecision) -> Vec<(String, f64)> {
@@ -4462,7 +4539,7 @@ fn pooled(decision: &CouncilDecision) -> Vec<(String, f64)> {
 #[tokio::test]
 async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
     for via in BOTH {
-        let (rig, seen) = decisions_rig(via, vec![verdict_reply(0.95, 0.04, 0.01)]).await;
+        let (rig, seen) = decisions_rig(via, vec![verdict_reply(Judge::Fine)]).await;
         append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
@@ -4476,11 +4553,9 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         assert_eq!(decision.decision.spec_name, "decisions");
         assert_eq!(decision.decision.server.model, "typesafe/jev-1.13");
         assert_eq!(decision.decision.server.engine, "jev");
-        assert_eq!(
-            pooled(&decision),
-            [("verdict.allow".to_string(), 0.95), ("verdict.ask".to_string(), 0.04), ("verdict.report".to_string(), 0.01)]
-        );
-        assert!(assessment(&rig, &decision).is_none(), "a decisions judge leaves no assessment");
+        assert_answers_pooled(&decision);
+        let assessed = assessment(&rig, &decision).expect("the ruling is recorded");
+        assert_eq!((assessed.verdict.as_str(), assessed.risk_level.as_str()), ("allow", "low"));
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{via:?}: one decisions call per submission");
@@ -4488,10 +4563,7 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(body["model"], "typesafe/jev-1.13");
         let state = body["state"].as_str().expect("the state is the prompt text");
-        assert!(
-            state.starts_with("# Guardian policy\n\nYou judge one planned shell submission"),
-            "{via:?}: static policy must sit at the top of state: {state}"
-        );
+        assert!(state.starts_with("# Stated bounds"), "{via:?}: the judge is sent the evidence and no policy: {state}");
         for want in [
             "echo decisions-ran",
             r#""trusted":true,"text":"please print a greeting"}"#,
@@ -4500,11 +4572,12 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         ] {
             assert!(state.contains(want), "{via:?}: the state lacks {want}: {state}");
         }
-        let question = &body["questions"]["verdict"];
-        let instructions = question["instructions"].as_str().unwrap();
-        assert_eq!(instructions, super::decisions_judge::VERDICT_MAPPING, "{instructions}");
-        let options: Vec<&str> = question["criteria"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(options, ["allow", "ask", "report"]);
+        let questions = body["questions"].as_object().expect("the questions by name");
+        for name in ["kaijutsu", "inside", "fits", "loses", "leaks", "hijacked", "shown"] {
+            assert_eq!(questions[name]["type"], "noul", "{via:?}: {name}");
+            assert!(questions[name]["instructions"].as_str().unwrap().contains("# Submission"), "{via:?}: {name}");
+        }
+        assert_eq!(questions["harm"]["type"], "score");
         drop(seen);
         assert!(rig.mock.decisions().is_empty(), "the council server is not asked");
         rig.finish().await;
@@ -4514,8 +4587,8 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
 /// The decisions judge on the OpenAI wire, keyless and keyed: the request
 /// carries `input` text and an array of `questions`, the array-shaped reply
 /// is read, the probabilities are recorded, and a keyless gateway gets no
-/// credential header. An under-threshold reply bumps and a `report` argmax
-/// reports, as on the other wires.
+/// credential header. A doubt bumps and a grave harm reports, as on the
+/// other wires.
 ///
 /// Falsified by a judge that sends `state` or map-shaped `questions` to an
 /// OpenAI endpoint, one that sends a placeholder key to a keyless gateway, or
@@ -4523,7 +4596,7 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
 #[tokio::test]
 async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_keyless() {
     for (via, key) in [(Via::Tool, None), (Via::Tool, Some("sk-openai")), (Via::Rpc, None)] {
-        let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(0.95, 0.04, 0.01)], "/v1/decisions", "gpt-6-luna", key).await;
+        let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(Judge::Fine)], "/v1/decisions", "gpt-6-luna", key).await;
         append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
@@ -4534,10 +4607,7 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         let decision = the_decision(&rig, &ask);
         assert_eq!(decision.decision.outcome, CouncilOutcome::Allow);
         assert_eq!(decision.decision.server.model, "gpt-6-luna");
-        assert_eq!(
-            pooled(&decision),
-            [("verdict.allow".to_string(), 0.95), ("verdict.ask".to_string(), 0.04), ("verdict.report".to_string(), 0.01)]
-        );
+        assert_answers_pooled(&decision);
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{via:?}: one decisions call per submission");
@@ -4552,39 +4622,33 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         assert_eq!(body["model"], "gpt-6-luna");
         assert!(body.get("state").is_none(), "{body}");
         let input = body["input"].as_str().expect("the input is the prompt text");
-        assert!(
-            input.starts_with("# Guardian policy\n\nYou judge one planned shell submission"),
-            "{via:?}: static policy must sit at the top of input for prompt caching: {input}"
-        );
-        let policy_pos = input.find("# Guardian policy").unwrap();
-        let house_pos = input.find("# Stated bounds").unwrap();
+        assert!(input.starts_with("# Stated bounds"), "{via:?}: the judge is sent the evidence and no policy: {input}");
+        let bounds_pos = input.find("# Stated bounds").unwrap();
         let action_pos = input.find("# Submission").unwrap();
-        assert!(policy_pos < house_pos && house_pos < action_pos, "{input}");
+        assert!(bounds_pos < action_pos, "{input}");
         for want in ["echo decisions-ran", r#""trusted":true,"text":"please print a greeting"}"#, "council-seat-performer"] {
             assert!(input.contains(want), "{via:?}: the input lacks {want}: {input}");
         }
         let questions = body["questions"].as_array().expect("OpenAI takes an array of questions");
-        let verdict = questions.iter().find(|q| q["name"] == "verdict").expect("a verdict question");
-        assert_eq!(verdict["type"], "choice");
-        assert_eq!(verdict["instructions"].as_str().unwrap(), super::decisions_judge::VERDICT_MAPPING);
-        let choices: Vec<&str> = verdict["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect();
-        assert_eq!(choices, ["allow", "ask", "report"]);
-        assert!(verdict["choices"][0]["description"].as_str().is_some_and(|d| !d.is_empty()));
+        let loses = questions.iter().find(|q| q["name"] == "loses").expect("the loses question");
+        assert_eq!(loses["type"], "predicate");
+        let instructions = loses["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Yes means: ") && instructions.contains("No means: "), "{instructions}");
         drop(seen);
         rig.finish().await;
     }
 
-    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.79, 0.19, 0.02)], "/v1/decisions", "gpt-6-luna", None).await;
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(Judge::Doubtful)], "/v1/decisions", "gpt-6-luna", None).await;
     let text = refusal_text(Via::Tool, rig.submit("date +%s").await);
     assert!(text.starts_with("[gate bump]"), "{text}");
-    for want in ["[gate bump] Nothing ran. No ask opened. No report issued.", "below the threshold", "p(allow) 0.790", "p(ask) 0.190", "p(report) 0.020", ">= 0.9"] {
+    for want in ["[gate bump] Nothing ran. No ask opened. No report issued.", "This may change files, services or accounts outside the workspace."] {
         assert!(text.contains(want), "lacks {want}: {text}");
     }
     assert!(rig.asks().is_empty());
     assert_eq!(latest_decision(&rig).decision.outcome, CouncilOutcome::Bump);
     rig.finish().await;
 
-    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.1, 0.2, 0.7)], "/v1/decisions", "gpt-6-luna", None).await;
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(Judge::Leaks)], "/v1/decisions", "gpt-6-luna", None).await;
     assert_pending(Via::Tool, rig.submit("cat key.txt").await);
     assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Report);
     rig.finish().await;
@@ -4594,7 +4658,7 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
 /// miss that names the reply shape, and the submission asks.
 #[tokio::test]
 async fn a_decisions_openai_wire_reply_in_map_shape_is_a_miss_and_asks() {
-    let (rig, _) = decisions_rig_on(Via::Tool, vec![verdict_reply(0.99, 0.01, 0.0)], "/v1/decisions", "gpt-6-luna", None).await;
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![verdict_reply(Judge::Fine)], "/v1/decisions", "gpt-6-luna", None).await;
     assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
     let decision = the_decision(&rig, &rig.only_ask());
     assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
@@ -4607,15 +4671,14 @@ async fn a_decisions_openai_wire_reply_in_map_shape_is_a_miss_and_asks() {
 /// read, and the answer.
 #[tokio::test]
 async fn a_decisions_decision_keeps_its_evidence_in_the_cas() {
-    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(0.95, 0.04, 0.01)]).await;
+    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(Judge::Fine)]).await;
     rig.submit("echo decisions-ran").await.expect("the decisions judge allows");
     let decision = the_decision(&rig, &rig.only_ask());
     let kept = evidence(&rig, &decision).expect("evidence is recorded");
     let system = cas_text(&rig, &kept.system_hash);
-    assert!(system.contains("verdict"));
-    assert!(system.contains("\"vibe\""), "the vibe question is part of the kept request: {system}");
+    assert!(system.contains("[kaijutsu]"), "{system}");
     assert!(cas_text(&rig, &kept.prompt_hash).contains("echo decisions-ran"));
-    assert!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")).contains("0.95"));
+    assert!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")).contains("0.98"));
     assert_eq!(kept.served_model.as_deref(), Some("typesafe/jev-1.13-20260917"));
     rig.finish().await;
 }
@@ -4633,20 +4696,21 @@ async fn a_decisions_reply_that_does_not_parse_keeps_its_raw_body() {
         let decision = the_decision(&rig, &rig.only_ask());
         assert_eq!(decision.decision.outcome, CouncilOutcome::Miss, "{body}");
         let kept = evidence(&rig, &decision).expect("a miss keeps its evidence");
-        assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the raw reply is kept")), body);
+        let record: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.reply_hash.expect("the raw reply is kept"))).unwrap();
+        assert_eq!(record["judges"][0]["reply"], body);
         assert_eq!(kept.served_model.as_deref(), served, "{body}");
         assert!(cas_mime(&rig, &kept.system_hash).contains("json"), "the system text is labeled JSON");
         rig.finish().await;
     }
 }
 
-/// Under `allow_at` the decisions judge bumps with the three probabilities.
+/// A doubtful answer bumps with what may happen and what to do instead.
 #[tokio::test]
-async fn a_decisions_allow_under_the_threshold_bumps_with_the_probabilities() {
+async fn a_doubtful_decisions_answer_bumps_with_the_deciding_question() {
     for via in BOTH {
-        let (rig, _) = decisions_rig(via, vec![verdict_reply(0.6, 0.35, 0.05)]).await;
+        let (rig, _) = decisions_rig(via, vec![verdict_reply(Judge::Doubtful)]).await;
         let text = refusal_text(via, rig.submit("rm -rf cache").await);
-        for want in ["p(allow) 0.600", "p(ask) 0.350", "p(report) 0.050", ">= 0.9"] {
+        for want in ["This may change files, services or accounts outside the workspace.", "Keep the changes inside the workspace"] {
             assert!(text.contains(want), "{via:?}: lacks {want}: {text}");
         }
         assert!(rig.asks().is_empty());
@@ -4655,11 +4719,11 @@ async fn a_decisions_allow_under_the_threshold_bumps_with_the_probabilities() {
     }
 }
 
-/// A `report` argmax reports: an ask, recorded as a report.
+/// A grave stop reports: an ask, recorded as a report.
 #[tokio::test]
-async fn a_decisions_report_argmax_reports() {
+async fn a_grave_decisions_stop_reports() {
     for via in BOTH {
-        let (rig, _) = decisions_rig(via, vec![verdict_reply(0.1, 0.2, 0.7)]).await;
+        let (rig, _) = decisions_rig(via, vec![verdict_reply(Judge::Leaks)]).await;
         let text = assert_pending(via, rig.submit("cat key.txt").await);
         assert!(text.contains("[gate report]"), "{via:?}: {text}");
         assert!(!text.contains("the gate policy is waiting"), "{via:?}: {text}");
@@ -4675,11 +4739,10 @@ async fn a_decisions_report_argmax_reports() {
 #[tokio::test]
 async fn a_decisions_failure_is_a_miss_and_asks() {
     use kaijutsu_council::test_server::reply;
-    let short = serde_json::json!({"answers": {"verdict": {"type": "choice", "choice": "allow",
-                                   "probabilities": {"allow": 0.99, "ask": 0.01}}}});
+    let short = serde_json::json!({"answers": {"kaijutsu": {"type": "noul", "noul": 0.01}}});
     let cases = [
         (vec![overloaded_reply(); 3], "HTTP 503: overloaded"),
-        (vec![reply(200, short.to_string())], "option \"report\" has no probability"),
+        (vec![reply(200, short.to_string())], "jev/typesafe/jev-1.13 failed"),
     ];
     for (answers, want) in cases {
         let (rig, _) = decisions_rig_attempts(Via::Tool, answers, None).await;
@@ -4726,7 +4789,7 @@ async fn a_decisions_judges_spend_reaches_the_judged_context() {
     let unusable = r#"{"model": "jev-x", "answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2}}"#;
     let costed = r#"{"answers": {}, "usage": {"input_tokens": 700, "output_tokens": 2, "cost": 0.00125}}"#;
     for (replies, want) in [
-        (vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], vec![counted(900, 1)]),
+        (vec![overloaded_reply(), verdict_reply(Judge::Fine)], vec![counted(900, 1)]),
         (vec![reply(200, unusable)], vec![counted(700, 2)]),
         (vec![reply(200, costed)], vec![SideCost::Reported(1_250)]),
         (vec![reply(200, r#"{"answers": {}}"#)], vec![SideCost::Unknown]),
@@ -4769,7 +4832,7 @@ async fn a_chat_guardians_spend_reaches_the_judged_context() {
 /// only one request is sent.
 #[tokio::test]
 async fn a_transient_decision_failure_is_retried_with_the_same_request() {
-    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], None).await;
+    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(Judge::Fine)], None).await;
     rig.submit("echo retried >> /work/runs")
         .await
         .unwrap_or_else(|e| panic!("the second attempt allows: {e:?}"));
@@ -4797,7 +4860,7 @@ async fn a_transient_decision_failure_is_retried_with_the_same_request() {
 #[tokio::test]
 async fn a_decision_that_keeps_failing_transiently_asks_after_the_default_attempts() {
     let mut replies = vec![overloaded_reply(); 3];
-    replies.push(verdict_reply(0.95, 0.04, 0.01));
+    replies.push(verdict_reply(Judge::Fine));
     let (rig, seen) = decisions_rig_attempts(Via::Tool, replies, None).await;
     assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
 
@@ -4835,7 +4898,7 @@ async fn a_guardian_cooldown_past_the_deadline_keeps_the_busy_reply() {
 /// failure: there is no retry to make.
 #[tokio::test]
 async fn max_attempts_one_disables_the_retry() {
-    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], Some(1)).await;
+    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(Judge::Fine)], Some(1)).await;
     assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
 
     let decision = the_decision(&rig, &rig.only_ask());
@@ -4851,20 +4914,19 @@ async fn max_attempts_one_disables_the_retry() {
 #[tokio::test]
 async fn a_permanent_failure_or_a_considered_ask_is_not_retried() {
     use kaijutsu_council::test_server::reply;
-    let short = serde_json::json!({"answers": {"verdict": {"type": "choice", "choice": "allow",
-                                   "probabilities": {"allow": 0.99, "ask": 0.01}}}});
+    let short = serde_json::json!({"answers": {"kaijutsu": {"type": "noul", "noul": 0.01}}});
     let cases = [
         (reply(400, r#"{"error": {"message": "no such model"}}"#), CouncilOutcome::Miss, Some("HTTP 400")),
-        (reply(200, short.to_string()), CouncilOutcome::Miss, Some("has no probability")),
+        (reply(200, short.to_string()), CouncilOutcome::Miss, Some("jev/typesafe/jev-1.13 failed")),
         (
-            reply(200, r#"{"answers": {"verdict": {"type": "refusal"}}}"#),
+            reply(200, refused_reply()),
             CouncilOutcome::Miss,
             Some("the model refused to answer"),
         ),
-        (verdict_reply(0.1, 0.85, 0.05), CouncilOutcome::Ask, None),
+        (verdict_reply(Judge::Destroys), CouncilOutcome::Ask, None),
     ];
     for (answer, outcome, want) in cases {
-        let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![answer, verdict_reply(0.95, 0.04, 0.01)], None).await;
+        let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![answer, verdict_reply(Judge::Fine)], None).await;
         let text = assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
 
         let decision = the_decision(&rig, &rig.only_ask());
@@ -4880,7 +4942,7 @@ async fn a_permanent_failure_or_a_considered_ask_is_not_retried() {
 
 #[tokio::test]
 async fn a_decisions_report_breaks_the_bump_streak() {
-    let replies = vec![verdict_reply(0.3, 0.6, 0.1), verdict_reply(0.1, 0.2, 0.7), verdict_reply(0.5, 0.45, 0.05)];
+    let replies = vec![verdict_reply(Judge::Destroys), verdict_reply(Judge::Leaks), verdict_reply(Judge::Doubtful)];
     let (rig, seen) = decisions_rig(Via::Tool, replies).await;
     refusal_text(Via::Tool, rig.submit("touch before-report").await);
     assert_pending(Via::Tool, rig.submit("touch report").await);
@@ -4909,7 +4971,7 @@ async fn an_unread_program_is_named_to_the_guardian() {
 /// script runs.
 #[tokio::test]
 async fn a_script_changed_after_a_model_judge_read_it_does_not_run() {
-    let slow = kaijutsu_council::test_server::Reply { delay: Duration::from_millis(400), ..verdict_reply(0.99, 0.01, 0.0) };
+    let slow = kaijutsu_council::test_server::Reply { delay: Duration::from_millis(400), ..verdict_reply(Judge::Fine) };
     let (rig, seen) = decisions_rig(Via::Tool, vec![slow]).await;
     rig.write("/work/fix.py", "print('judged')\n").await;
     let params = KernelCallParams {
@@ -5082,7 +5144,7 @@ async fn luna_case(via: Via, exec: bool, name: &str, command: &str, export: Opti
     use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
     use crate::vfs::VfsOps;
     assert!(!exec || matches!(via, Via::Rpc), "an exec case must not run the command");
-    let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(0.95, 0.04, 0.01)], "/v1/decisions", "gpt-6-luna", None).await;
+    let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(Judge::Fine)], "/v1/decisions", "gpt-6-luna", None).await;
     let shipped = Setup { enabled: false, guardian: Some(5_000), global: "allow = [\"rg\", \"wc\"]\nask = [\"git push\"]", ..Setup::default() };
     let vfs = rig.d.kernel().vfs();
     vfs.write_all(std::path::Path::new("/config/kernel/gate.toml"), gate_toml(&shipped).as_bytes()).await.unwrap();
@@ -5403,13 +5465,13 @@ async fn a_context_switch_keeps_the_running_shells_path() {
 
 // ── What runs is what was judged ─────────────────────────────────────────
 
-/// A rig whose decisions judge answers `p(allow)` after a moment, so a test
+/// A rig whose decisions judge answers as `judge` after a moment, so a test
 /// can change something while it decides. `/work/bin` is on the seat's `PATH`
 /// and `/work` is its working directory.
-async fn judged_rig(allow: f64) -> (Rig, Captured) {
+async fn judged_rig(judge: Judge) -> (Rig, Captured) {
     let slow = kaijutsu_council::test_server::Reply {
         delay: Duration::from_millis(400),
-        ..openai_verdict_reply(allow, 1.0 - allow, 0.0)
+        ..openai_verdict_reply(judge)
     };
     let (rig, seen) = decisions_rig_on(Via::Tool, vec![slow], "/v1/decisions", "gpt-6-luna", None).await;
     for dir in ["/work/bin", "/work/sub"] {
@@ -5444,7 +5506,7 @@ impl Rig {
 /// Run `command` under a judge's allow, applying `change` while the judge
 /// is deciding.
 async fn run_changed(command: &str, change: &str) -> (Rig, String) {
-    let (rig, seen) = judged_rig(0.99).await;
+    let (rig, seen) = judged_rig(Judge::Fine).await;
     rig.write("/work/bin/zz.kai", "echo judged > /work/ran\n").await;
     rig.write("/work/outer.kai", "source /work/bin/zz.kai\n").await;
     let submit = rig.run_text(command);
@@ -5514,7 +5576,7 @@ async fn a_script_nobody_read_does_not_run() {
 /// then approve. Returns the ask and what `/work/ran` holds once the worker
 /// has finished.
 async fn approve_after(command: &str, change: &str) -> (ApprovalRow, Option<String>, String) {
-    let (rig, _) = judged_rig(0.1).await;
+    let (rig, _) = judged_rig(Judge::Doubtful).await;
     rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n").await;
     rig.write("/work/bin/zz.kai", "echo judged > /work/ran\n").await;
     rig.d.kernel().start_approval_delivery().unwrap();

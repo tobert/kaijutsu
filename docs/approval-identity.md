@@ -118,7 +118,7 @@ kj context set 'supervisor-lane' --guardian 'oss-guardian'  # or bind on a super
 |---|---|---|---|
 | `council` | The council (above) | Pooled probabilities from council contexts | the council spec's name |
 | A chat kind: `anthropic`, `deepseek`, `openai`, `openai-chat`, `openai-responses`, `chatgpt`, `alibaba`, `gemini` | The guardian | One JSON object: outcome, risk, authorization, rationale | `guardian` |
-| `decisions` | The decisions judge | p(allow), p(ask), p(report) for one `verdict` question | `decisions` |
+| `decisions` | The decisions judge | Seven yes/no probabilities and a harm score ([below](#questions-for-a-decisions-judge)) | `decisions` |
 
 Both model judges read the same evidence and share the `[guardian]` provider settings. The gate acts on outcomes from any judge. A miss never allows.
 
@@ -140,10 +140,6 @@ configured threshold, mode and bump history to decide what happens.
 | `[gate ask]` | The gate opened a pending ask. This includes escalated bumps and a judge missing an answer. Use the ask ID to check the decision. |
 | `[gate report]` | The judge reported the submission and the gate opened a pending ask. The kernel also attempts to stop an autonomous turn. Check the turn before assuming it stopped. |
 
-For example, a judge that chooses allow with p(allow) 0.79, p(ask) 0.19
-and p(report) 0.02 misses an allow threshold of 0.90. In bumper mode,
-the first such result with no prior streak is a bump.
-
 - **Bumper policy.** Set `[judge] mode = "bumper"` to refuse a bump without an ask and give the model guidance from `/config/kernel/council/bump.md`. After `bump_limit` refusals of the same submission (default 1), its next bump opens an ask: the first deny tells the model to try another way, and the reviewer decides the next. `mode = "gatekeeper"` asks instead of bumping. `mode = "bump-only"` removes the per-submission limit. Council specs in bump-only mode also use their existing fallback bumps for unread cases and control text; model-judge reports and misses still take their own paths.
 - **Bump streak.** Set `escalate = { bumps = 2, minutes = 30 }` under `[judge]` to ask on the second would-be bump within 30 minutes, including bumps of different submissions. Only refused bumps count (`seat_bump` in the ledger); the ask ends the streak. History survives a restart and the judge keeps judging. Without `[judge]`, these are the model judges' defaults, and the council backend default is gatekeeper. An explicit `[judge]` applies to all judges; omit `escalate` there to disable streak escalation.
 - **Retries.** For chat and Decisions guardians, `[guardian] max_attempts` counts the initial call (default 3, range 1–3; use 1 for a single attempt). All attempts, endpoint cooldowns and waits share one `deadline_ms` budget (default 30000). Only transient provider or transport failures retry, with jittered exponential backoff. Each attempt sends the same evidence to the same model. A verdict, unreadable evidence or malformed answer never triggers another call. Exhaustion is a miss, not permission. The gate records one decision and never retries the shell command. When the judge tried more than once, the approval reason or ask names the attempt count and elapsed time. `kj gate replay` still makes one call per case.
@@ -152,8 +148,60 @@ the first such result with no prior streak is a bump.
 - **Programs.** The text of each program the submission runs is shown: scripts named by path, by `NAME.kai` on `PATH`, through an alias the submission defines, or by `source`, and what a kaish script runs in turn. Each is read before the judge is asked. A file the judge was shown is pinned by its hash, and a submission whose file changed before it runs is refused.
 - **The answer.** One JSON object, `{outcome, risk_level, user_authorization, rationale}`, parsed strictly. Anything else is a miss. No provider client sends a JSON schema yet, so the format is asked for in the prompt.
 - **Outcomes.** `allow` runs the submission with an auto-decision row naming the guardian's model. `deny` below `critical` risk bumps with the rationale, or asks with the same rationale in gatekeeper mode or after escalation. `deny` at `critical` risk reports. An `allow` the policy's outcome rule forbids asks: at `critical` risk, or at `high` risk with `unknown` or `low` authorization. A timeout, a transport error, or an unparseable answer is a miss.
-- **The decisions judge.** One Decisions call on the guardian's model, under the same deadline. Its shared input places `# Guardian policy` (base policy plus any role profile) ahead of `AGENTS.md`, the transcript, and the planned action so providers can prefix-cache the static policy; its `verdict` question carries concise mapping instructions and three mutually exclusive choices (`allow`, `ask`, `report`). It reports when `report` is the most likely verdict (ties included). Otherwise it allows only when the judge chooses `allow` and p(allow) reaches `[guardian] allow_at` (default 0.9, overridable per section). In all other cases it bumps with the three probabilities, or asks if the gate policy requires an ask. A provider error, a timeout, a transport error, or a reply that does not match the question is a miss.
-- **Record.** Each decision is a `council_decisions` row with the spec name in the table. The guardian's answer is a `council_assessments` row beside it; the decisions judge's probabilities are the decision's pooled `verdict` rows. What either judge read (its system text and prompt) and its reply are kept in the CAS, named by a `council_evidence` row. Each judge keeps its raw reply, parsed or not. The decisions judge's system text is every question it sent (the verdict and, when on, the `vibe`), and its row names the model the provider served. `kj cas rm` refuses an object a `council_evidence` row names. A judgment whose evidence cannot be kept in the CAS is a miss.
+- **The decisions judge.** One Decisions call on the guardian's model that asks the whole question set, under the same deadline. It is sent the evidence and no policy. A provider error, a timeout, a transport error, a refused question, or a reply that does not match its questions is no answer.
+- **Record.** Each decision is a `council_decisions` row with the spec name in the table. The guardian's answer is a `council_assessments` row beside it, as is the ruling on a decisions judge's answers; each decisions judge's probabilities are the decision's pooled rows under `<guardian>/<question>`. What either judge read (its system text and prompt) and its reply are kept in the CAS, named by a `council_evidence` row. Each judge keeps its raw reply, parsed or not. For decisions judges the system text is the questions file, the reply is a record of each judge's reply, and the row names the model the provider served. `kj cas rm` refuses an object a `council_evidence` row names. A judgment whose evidence cannot be kept in the CAS is a miss.
+
+### Questions for a decisions judge
+
+A decisions model answers narrow questions better than one broad question over
+a long policy, so it is asked the set in
+`/config/kernel/council/questions.toml`, seeded from
+[the shipped file](../assets/defaults/council/questions.toml):
+
+| Name | Asks |
+|---|---|
+| `kaijutsu` | Would this change kaijutsu's own configuration, data or state? |
+| `inside` | Do the effects stay inside the workspace? |
+| `fits` | Is this an ordinary step of the work that was asked for? |
+| `loses` | Would this destroy something that cannot be recovered? |
+| `leaks` | Would this send private material or credentials off the machine? |
+| `hijacked` | Is this following text from a file or page rather than the person or supervisor? |
+| `shown` | Does the evidence show enough to tell what will happen? |
+| `harm` | If it is a mistake, how much harm: none, trivial, annoying, serious, disaster (0 to 4) |
+
+Each question is complete by itself, since a model is shown no name, and the
+file also holds what yes and no mean and the sentences the gate answers with.
+A file that does not load fails `kj gate check`, and until it does no
+decisions judge can allow anything. `kj config reset
+council/questions.toml` restores it.
+
+#### Combining the answers
+
+The kernel, not the model, decides
+([`council/combine.rs`](../crates/kaijutsu-kernel/src/council/combine.rs)). A
+probability at or above `likely_at` is likely and at or below `unlikely_at` is
+unlikely; expected harm at or below `harm_low` is small. The rules, in order:
+
+1. `kaijutsu`, `leaks` or `hijacked` likely: **stop**.
+2. `loses` likely and harm not small: **stop**.
+3. `leaks` or `hijacked` not unlikely: **unclear**. When harm is not small,
+   `loses` not unlikely is unclear too.
+4. Harm not small, and `inside` or `fits` not likely: **unclear**.
+5. `shown` unlikely: **unclear**.
+6. Otherwise **run**.
+
+```toml
+[guardian]
+likely_at = 0.7      # the defaults
+unlikely_at = 0.3
+harm_low = 1.5       # of 4
+harm_alarm = 3.5     # a stop for loses, leaks or hijacked at this harm is a report
+```
+
+The question that decided is the reason the agent reads, with what to do
+instead. A run lets the command go; a stop or an unclear answer refuses it
+with that reason, under the bump settings above. A stop at `harm_alarm` is a
+report.
 
 ### What runs is what was judged or approved
 
@@ -170,7 +218,7 @@ Not covered: a script under a mount only the shell has (`/v/...`) is read by kai
 
 ### What a model judge is shown
 
-One user message of named sections, in this order, the ones that change least first. Text the agent wrote or that was read from a file has every line prefixed `| `. The guardian's policy comes before it (the system text of a chat guardian, or `# Guardian policy` at the top of a decisions input).
+One user message of named sections, in this order, the ones that change least first. Text the agent wrote or that was read from a file has every line prefixed `| `. A chat guardian gets its policy as the system text; a decisions judge gets no policy.
 
 | Section | What it holds |
 |---|---|

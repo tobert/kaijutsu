@@ -80,11 +80,12 @@ mode = "gatekeeper"
 
 Validate a staged file with `kj gate check '/config/kernel/gate.candidate.toml'`
 before installing it. Then run `kj gate check` on the live file. Changes
-take effect without restart. Leave `[guardian] allow_at` at its default
-of 0.90. Luna must choose allow and reach that probability to run the
-action. A top-ranked report, including a tie, opens an ask and attempts
-to stop an autonomous turn. Check the turn before assuming it stopped.
-Other uncertain choices open an ask in gatekeeper mode. The reviewer follows the
+take effect without restart. A decisions judge is asked a set of narrow
+questions, and the kernel combines the answers
+([how](approval-identity.md#questions-for-a-decisions-judge)). A grave stop
+opens an ask and attempts to stop an autonomous turn; check the turn before
+assuming it stopped. Other stops and doubts open an ask in gatekeeper mode.
+The reviewer follows the
 [supervisor chain](approval-identity.md#the-supervisor-edge-and-routing).
 
 ## Bind and verify

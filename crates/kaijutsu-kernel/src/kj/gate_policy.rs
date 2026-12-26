@@ -387,14 +387,15 @@ struct TierTable {
 }
 
 /// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch,
-/// default guardian character name, shared policy profile name, and/or
-/// per-section decisions `allow_at`.
+/// default guardian character name, and/or shared policy profile name.
 #[derive(Clone, Debug, PartialEq)]
 struct GuardianBlock {
     enabled: Option<bool>,
     character: Option<String>,
     profile: Option<String>,
-    allow_at: Option<f64>,
+    /// The block sets `allow_at`, which decides nothing and still enables
+    /// the guardian for its section, so a file that sets it still loads.
+    sets_allow_at: bool,
 }
 
 /// One section's council block, `[<section>.council]`: the keys it states.
@@ -441,6 +442,8 @@ pub(crate) struct GateConfig {
     guardian_character: Option<String>,
     /// The file sets `[guardian] house_rules_tokens`, which does nothing.
     ignored_house_rules_tokens: bool,
+    /// The file sets an `allow_at` under a guardian table, which does nothing.
+    ignored_allow_at: bool,
     judge: Option<JudgePolicy>,
     /// Treat pure fd-dup redirects (`2>&1`, `1>&2`) and output redirects to
     /// literal `/dev/null` as inert for `allow` shape checks. Defaults to `true`.
@@ -461,6 +464,7 @@ impl Default for GateConfig {
             guardian: GuardianConfig::default(),
             guardian_character: None,
             ignored_house_rules_tokens: false,
+            ignored_allow_at: false,
             judge: None,
             ignore_inert_redirects: true,
             nobody: Vec::new(),
@@ -544,7 +548,8 @@ pub(crate) struct GuardianConfig {
     pub(crate) deadline_ms: u64,
     pub(crate) max_attempts: u32,
     pub(crate) transcript_tokens: u64,
-    pub(crate) allow_at: f64,
+    /// Where a decisions judge's answers become a run, a doubt or a stop.
+    pub(crate) thresholds: crate::council::combine::Thresholds,
     pub(crate) vibe: bool,
     /// Optional shared policy profile under `/config/kernel/council/guardians/<name>.md`.
     /// When `None`, the judge falls back to `<guardian_name>.md`.
@@ -557,7 +562,7 @@ impl Default for GuardianConfig {
             deadline_ms: 30_000,
             max_attempts: 3,
             transcript_tokens: 8_000,
-            allow_at: 0.9,
+            thresholds: Default::default(),
             vibe: true,
             profile: None,
         }
@@ -702,6 +707,10 @@ struct GuardianToml {
     /// Accepted and ignored, so a file that sets it still loads.
     house_rules_tokens: Option<serde::de::IgnoredAny>,
     allow_at: Option<f64>,
+    likely_at: Option<f64>,
+    unlikely_at: Option<f64>,
+    harm_low: Option<f64>,
+    harm_alarm: Option<f64>,
     vibe: Option<bool>,
 }
 
@@ -830,6 +839,7 @@ impl GateConfig {
             guardian,
             guardian_character,
             ignored_house_rules_tokens: raw.guardian.as_ref().is_some_and(|g| g.house_rules_tokens.is_some()),
+            ignored_allow_at: raw.guardian.as_ref().is_some_and(|g| g.allow_at.is_some()),
             judge,
             ignore_inert_redirects: raw.ignore_inert_redirects,
             nobody: Vec::new(),
@@ -841,6 +851,12 @@ impl GateConfig {
             config.character.insert(name.clone(), table(tier, Section::Character(name.clone()))?);
         }
         config.council = council;
+        config.ignored_allow_at |= config
+            .rc
+            .values()
+            .chain(config.character.values())
+            .chain(config.root.as_ref())
+            .any(|table| table.guardian.as_ref().is_some_and(|block| block.sets_allow_at));
         Ok(config)
     }
 
@@ -923,6 +939,10 @@ impl GateConfig {
             None => None,
         };
         let profile = Self::parse_guardian_profile("[guardian]", raw.profile.as_ref())?;
+        let thresholds = Self::thresholds_from(raw)?;
+        if let Some(v) = raw.allow_at.filter(|v| !(v.is_finite() && *v > 0.0 && *v <= 1.0)) {
+            return Err(GateConfigError::Parse(format!("[guardian] allow_at: {v} must satisfy 0 < allow_at <= 1")));
+        }
         let cfg = GuardianConfig {
             deadline_ms: positive("deadline_ms", raw.deadline_ms, defaults.deadline_ms)?,
             max_attempts: match raw.max_attempts {
@@ -931,15 +951,33 @@ impl GateConfig {
                 Some(n) => return Err(GateConfigError::Parse(format!("[guardian] max_attempts: {n} must be in 1..=3"))),
             },
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
-            allow_at: match raw.allow_at {
-                None => defaults.allow_at,
-                Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => v,
-                Some(v) => return Err(GateConfigError::Parse(format!("[guardian] allow_at: {v} must satisfy 0 < allow_at <= 1"))),
-            },
+            thresholds,
             vibe: raw.vibe.unwrap_or(defaults.vibe),
             profile,
         };
         Ok((cfg, character))
+    }
+
+    fn thresholds_from(raw: &GuardianToml) -> Result<crate::council::combine::Thresholds, GateConfigError> {
+        let defaults = crate::council::combine::Thresholds::default();
+        let within = |key: &str, value: Option<f64>, default: f64, top: f64| match value {
+            None => Ok(default),
+            Some(v) if v.is_finite() && (0.0..=top).contains(&v) => Ok(v),
+            Some(v) => Err(GateConfigError::Parse(format!("[guardian] {key}: {v} must be from 0 to {top}"))),
+        };
+        let thresholds = crate::council::combine::Thresholds {
+            likely_at: within("likely_at", raw.likely_at, defaults.likely_at, 1.0)?,
+            unlikely_at: within("unlikely_at", raw.unlikely_at, defaults.unlikely_at, 1.0)?,
+            harm_low: within("harm_low", raw.harm_low, defaults.harm_low, 4.0)?,
+            harm_alarm: within("harm_alarm", raw.harm_alarm, defaults.harm_alarm, 4.0)?,
+        };
+        if thresholds.unlikely_at >= thresholds.likely_at {
+            return Err(GateConfigError::Parse(format!(
+                "[guardian] unlikely_at ({}) must be below likely_at ({})",
+                thresholds.unlikely_at, thresholds.likely_at
+            )));
+        }
+        Ok(thresholds)
     }
 
     fn guardian_block(
@@ -974,7 +1012,7 @@ impl GateConfig {
                 "{header}: guardian is enabled = false, so `character`, `profile`, and `allow_at` would do nothing; remove them or omit enabled = false"
             )));
         }
-        Ok(GuardianBlock { enabled: raw.enabled, character, profile, allow_at })
+        Ok(GuardianBlock { enabled: raw.enabled, character, profile, sets_allow_at: allow_at.is_some() })
     }
 
     fn judge_policy(
@@ -1241,6 +1279,10 @@ impl GateConfig {
         enabled.then_some(council)
     }
 
+    pub(crate) fn sets_ignored_allow_at(&self) -> bool {
+        self.ignored_allow_at
+    }
+
     pub(crate) fn sets_ignored_house_rules_tokens(&self) -> bool {
         self.ignored_house_rules_tokens
     }
@@ -1259,7 +1301,7 @@ impl GateConfig {
     /// on by default whenever a guardian is bound; a `[<section>.guardian]`
     /// block with `enabled = false` opts out, and a later section's
     /// `enabled = true` (or `character` / `profile` / `allow_at`) re-enables it.
-    /// Any per-section `allow_at` and `profile` layer over `[guardian]`, narrowest wins.
+    /// Any per-section `profile` layers over `[guardian]`, narrowest wins.
     pub(crate) fn guardian_for(&self, performer: Option<&GatePerformer>) -> Option<GuardianConfig> {
         if self.guardian_disabled_by(performer).is_some() {
             return None;
@@ -1268,9 +1310,6 @@ impl GateConfig {
         if let Some(performer) = performer {
             for section in performer.sections() {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
-                    if let Some(allow_at) = block.allow_at {
-                        cfg.allow_at = allow_at;
-                    }
                     if let Some(profile) = &block.profile {
                         cfg.profile = Some(profile.clone());
                     }
@@ -1289,7 +1328,7 @@ impl GateConfig {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
                     if let Some(enabled) = block.enabled {
                         disabled_by = if enabled { None } else { Some(section) };
-                    } else if block.character.is_some() || block.profile.is_some() || block.allow_at.is_some() {
+                    } else if block.character.is_some() || block.profile.is_some() || block.sets_allow_at {
                         // Configuring a guardian character, profile, or threshold in a narrower section re-enables it.
                         disabled_by = None;
                     }
@@ -3781,7 +3820,6 @@ uncovered = "allow"
         }
         let guardian = cfg.guardian_for(Some(&reviewer)).expect("reviewer guardian block");
         assert_eq!(guardian.profile.as_deref(), Some("reviewer"));
-        assert_eq!(guardian.allow_at, 0.75);
         assert!(
             cfg.referenced_guardian_profiles().contains(&("[rc.reviewer.guardian]".into(), "reviewer".into())),
             "{:?}",
@@ -3797,7 +3835,7 @@ uncovered = "allow"
         let cfg = config("[rc.reviewer.guardian]\nprofile = \"reviewer\"\nallow_at = 0.75\n");
         assert!(cfg.has_section(&Section::Rc("reviewer".into())));
         assert_eq!(cfg.guardian_for(Some(&dir("reviewer"))).unwrap().profile.as_deref(), Some("reviewer"));
-        assert_eq!(cfg.guardian_for(Some(&dir("reviewer"))).unwrap().allow_at, 0.75);
+        assert!(cfg.sets_ignored_allow_at());
         for source in ["git status", "git diff --output=/work/out", "cargo test", "kj drift push unrelated-agent 'leak'"] {
             assert_eq!(first_verdict(source, &cfg, Some("reviewer")), PolicyVerdict::Uncovered, "{source}");
         }
@@ -4536,14 +4574,13 @@ enabled = false
         );
         let guardian = cfg.guardian_for(Some(&dir("sol"))).unwrap();
         assert_eq!((guardian.deadline_ms, guardian.transcript_tokens), (45_000, 2000));
-        assert_eq!(guardian.allow_at, 0.9, "the decisions judge's default threshold");
     }
 
     /// `[guardian] allow_at` is the decisions judge's threshold, in (0, 1].
     #[test]
     fn the_guardian_section_sets_the_decisions_threshold() {
         let cfg = config("[guardian]\nallow_at = 0.75\n\n[rc.sol.guardian]\nenabled = true\n");
-        assert_eq!(cfg.guardian_for(Some(&dir("sol"))).unwrap().allow_at, 0.75);
+        assert!(cfg.guardian_for(Some(&dir("sol"))).is_some() && cfg.sets_ignored_allow_at());
         config("[guardian]\nallow_at = 1\n");
         for bad in ["0", "-0.5", "1.5", "nan"] {
             let m = council_err(&format!("[guardian]\nallow_at = {bad}\n"));
@@ -4642,33 +4679,29 @@ enabled = false
         }
     }
 
+    /// `allow_at` decides nothing now; a file that sets it still loads, is
+    /// told so, and is still refused a value outside its old range.
     #[test]
-    fn guardian_allow_at_layers_from_global_to_rc_to_character() {
-        let cfg = config(
-            "[guardian]\nallow_at = 0.85\n\
-             [rc.genba.guardian]\nallow_at = 0.75\n\
-             [character.genba.guardian]\nallow_at = 0.7\n\
-             [rc.toolie.guardian]\nenabled = false\n\
-             [character.special-toolie.guardian]\nallow_at = 0.65\n",
-        );
-        let other = GatePerformer { name: "kohai".into(), rc_dir: Some("kohai".into()), root: false };
-        let genba_rc = GatePerformer { name: "other-genba".into(), rc_dir: Some("genba".into()), root: false };
-        let genba = GatePerformer { name: "genba".into(), rc_dir: Some("genba".into()), root: false };
-        let toolie = GatePerformer { name: "toolie".into(), rc_dir: Some("toolie".into()), root: false };
-        let special_toolie = GatePerformer { name: "special-toolie".into(), rc_dir: Some("toolie".into()), root: false };
-
-        assert_eq!(cfg.guardian_for(Some(&other)).unwrap().allow_at, 0.85);
-        assert_eq!(cfg.guardian_for(Some(&genba_rc)).unwrap().allow_at, 0.75);
-        assert_eq!(cfg.guardian_for(Some(&genba)).unwrap().allow_at, 0.7);
-        assert!(cfg.guardian_for(Some(&toolie)).is_none());
-        assert_eq!(cfg.guardian_for(Some(&special_toolie)).unwrap().allow_at, 0.65);
-
-        for bad in ["0", "-0.1", "1.1", "nan"] {
+    fn allow_at_loads_and_is_reported_as_doing_nothing() {
+        assert!(!config("").sets_ignored_allow_at());
+        for text in ["[guardian]\nallow_at = 0.85\n", "[rc.genba.guardian]\nallow_at = 0.75\n", "[character.genba.guardian]\nallow_at = 0.7\n"] {
+            assert!(config(text).sets_ignored_allow_at(), "{text}");
+        }
+        for bad in ["0", "1.5"] {
             let m = council_err(&format!("[character.genba.guardian]\nallow_at = {bad}\n"));
-            assert!(
-                m.contains("[character.genba.guardian] allow_at") && m.contains("0 < allow_at <= 1"),
-                "{bad}: {m}"
-            );
+            assert!(m.contains("[character.genba.guardian] allow_at") && m.contains("0 < allow_at <= 1"), "{bad}: {m}");
+        }
+    }
+
+    #[test]
+    fn the_thresholds_are_read_and_checked() {
+        let cfg = config("[guardian]\nlikely_at = 0.8\nunlikely_at = 0.2\nharm_low = 2\nharm_alarm = 4\n");
+        let t = cfg.guardian_config().thresholds;
+        assert_eq!((t.likely_at, t.unlikely_at, t.harm_low, t.harm_alarm), (0.8, 0.2, 2.0, 4.0));
+        assert_eq!(config("").guardian_config().thresholds, Default::default());
+        for (bad, want) in [("likely_at = 1.5", "likely_at"), ("harm_low = 5", "harm_low"), ("likely_at = 0.3", "must be below")] {
+            let m = council_err(&format!("[guardian]\n{bad}\n"));
+            assert!(m.contains(want), "{bad}: {m}");
         }
     }
 

@@ -10,8 +10,8 @@
 //! a miss with its cause, and the gate then asks as it would without a
 //! guardian.
 //!
-//! The decisions judge ([`super::decisions_judge`]) reads the same evidence
-//! ([`evidence`]). Both use the gate's durable bump history.
+//! Decisions judges ([`super::panel`]) read the same evidence
+//! ([`evidence_prompt`]). Both use the gate's durable bump history.
 
 use std::collections::HashMap;
 
@@ -193,8 +193,8 @@ impl JudgeKind {
 pub(crate) enum Answer {
     /// The guardian's parsed answer.
     Assessment(Assessment),
-    /// The decisions judge's probabilities, and the threshold it allows at.
-    Choice { p: super::decisions_judge::Probabilities, allow_at: f64 },
+    /// What the decisions judges said.
+    Panel(Box<super::panel::Panel>),
 }
 
 impl Answer {
@@ -202,7 +202,7 @@ impl Answer {
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::Assessment(a) => a.summary(),
-            Self::Choice { p, allow_at } => p.summary(*allow_at),
+            Self::Panel(panel) => panel.headline(),
         }
     }
 }
@@ -328,6 +328,7 @@ impl Judged {
     pub(crate) fn assessment(&self) -> Option<&Assessment> {
         match &self.answer {
             Some(Answer::Assessment(a)) => Some(a),
+            Some(Answer::Panel(panel)) => panel.ruling.assessment.as_ref(),
             _ => None,
         }
     }
@@ -512,6 +513,21 @@ pub(crate) async fn evidence(
             "configured guardian profile was not found or was empty; judging with base policy alone"
         );
     }
+    let prompt = evidence_prompt(kernel, config, noun, context, action).await?;
+    within_prompt_cap(&policy, &prompt)?;
+    Ok(Evidence { policy, prompt })
+}
+
+/// The evidence every judge reads: the stated bounds, the transcript tail,
+/// the recent commands, the submission and what the kernel resolved about
+/// it. `noun` names the judge in an error.
+pub(crate) async fn evidence_prompt(
+    kernel: &crate::Kernel,
+    config: &crate::kj::gate_policy::GuardianConfig,
+    noun: &str,
+    context: ContextId,
+    action: &Action,
+) -> Result<String, String> {
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
     let blocks = kernel
         .blocks()
@@ -544,8 +560,7 @@ pub(crate) async fn evidence(
     let opening = kernel.turns().opening_block(context);
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor)?;
     let prompt = Sections::of(&transcript, action).join();
-    within_prompt_cap(&policy, &prompt)?;
-    Ok(Evidence { policy, prompt })
+    Ok(prompt)
 }
 
 /// Ask the guardian character `resolved` about the planned `action`.

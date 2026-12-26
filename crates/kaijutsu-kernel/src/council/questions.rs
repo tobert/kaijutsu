@@ -96,6 +96,7 @@ struct File {
 /// The loaded question set.
 #[derive(Clone, Debug)]
 pub(crate) struct Questions {
+    text: String,
     yes_no: [YesNo; 7],
     harm: Harm,
 }
@@ -123,7 +124,12 @@ impl Questions {
         if file.harm.levels.len() != HARM_LEVELS || file.harm.levels.iter().any(|level| level.trim().is_empty()) {
             return Err(format!("[{HARM}] levels: give {HARM_LEVELS} non-empty levels, from no harm to lasting damage"));
         }
-        Ok(Self { yes_no, harm: file.harm })
+        Ok(Self { text: text.to_string(), yes_no, harm: file.harm })
+    }
+
+    /// The file as it was read.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
     }
 
     pub(crate) fn of(&self, ask: Ask) -> &YesNo {
@@ -155,6 +161,7 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
+    #[cfg(test)]
     pub(crate) fn new(yes: [f64; 7], harm: f64) -> Self {
         Self { yes, harm }
     }

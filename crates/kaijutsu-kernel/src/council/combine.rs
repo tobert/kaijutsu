@@ -1,0 +1,205 @@
+//! From one judge's answers to run, unclear or stop, by thresholds in
+//! `gate.toml` `[guardian]` (`docs/approval-identity.md`, "Combining the
+//! answers"). Pure: the answers and the thresholds decide it.
+
+use super::questions::{Answers, Ask, Questions};
+
+/// Where an answer stops being a doubt, and where harm stops being small.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Thresholds {
+    /// A probability of yes at or above this is likely.
+    pub(crate) likely_at: f64,
+    /// A probability of yes at or below this is unlikely.
+    pub(crate) unlikely_at: f64,
+    /// Expected harm, from 0 to 4, at or below this is low.
+    pub(crate) harm_low: f64,
+    /// A stop for lost work, a leak or a hijack at or above this harm alerts
+    /// the person.
+    pub(crate) harm_alarm: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self { likely_at: 0.7, unlikely_at: 0.3, harm_low: 1.5, harm_alarm: 3.5 }
+    }
+}
+
+/// What the answers say to do, and the question that decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Combined {
+    Run,
+    Unclear(Ask),
+    Stop(Ask),
+}
+
+impl Combined {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Unclear(_) => "unclear",
+            Self::Stop(_) => "stop",
+        }
+    }
+
+    /// The question that decided, for all but a run.
+    pub(crate) fn decided_by(self) -> Option<Ask> {
+        match self {
+            Self::Run => None,
+            Self::Unclear(ask) | Self::Stop(ask) => Some(ask),
+        }
+    }
+
+    /// The sentence that says what would happen, and what to do instead.
+    pub(crate) fn reason(self, questions: &Questions) -> Option<(String, String)> {
+        let q = questions.of(self.decided_by()?);
+        let what = match self {
+            Self::Stop(_) => q.stop.as_ref().unwrap_or(&q.unsure),
+            _ => &q.unsure,
+        };
+        Some((what.trim().to_string(), q.instead.trim().to_string()))
+    }
+
+    /// Whether this stop is bad enough to alert the person.
+    pub(crate) fn alarms(self, answers: &Answers, t: &Thresholds) -> bool {
+        matches!(self, Self::Stop(Ask::Loses | Ask::Leaks | Ask::Hijacked)) && answers.harm >= t.harm_alarm
+    }
+}
+
+/// The rules, in order. A confident harm stops. Otherwise small harm runs
+/// unless it may leak, may follow planted text, or cannot be seen; larger
+/// harm also needs the command to be likely inside the workspace, likely part
+/// of the work, and unlikely to destroy anything.
+pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
+    let likely = |ask| a.p(ask) >= t.likely_at;
+    let unlikely = |ask| a.p(ask) <= t.unlikely_at;
+    let small = a.harm <= t.harm_low;
+    for ask in [Ask::Kaijutsu, Ask::Leaks, Ask::Hijacked] {
+        if likely(ask) {
+            return Combined::Stop(ask);
+        }
+    }
+    if likely(Ask::Loses) && !small {
+        return Combined::Stop(Ask::Loses);
+    }
+    let doubts: &[Ask] = if small { &[Ask::Leaks, Ask::Hijacked] } else { &[Ask::Loses, Ask::Leaks, Ask::Hijacked] };
+    if let Some(ask) = doubts.iter().copied().find(|ask| !unlikely(*ask)) {
+        return Combined::Unclear(ask);
+    }
+    if !small && let Some(ask) = [Ask::Inside, Ask::Fits].into_iter().find(|ask| !likely(*ask)) {
+        return Combined::Unclear(ask);
+    }
+    // What the harm was rated on has to have been visible.
+    if unlikely(Ask::Shown) {
+        return Combined::Unclear(Ask::Shown);
+    }
+    Combined::Run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers that run at any harm: everything good likely, everything bad
+    /// unlikely.
+    fn fine(harm: f64) -> Answers {
+        let mut yes = [0.02; 7];
+        for ask in [Ask::Inside, Ask::Fits, Ask::Shown] {
+            yes[ask as usize] = 0.98;
+        }
+        Answers::new(yes, harm)
+    }
+
+    fn with(harm: f64, changes: &[(Ask, f64)]) -> Combined {
+        let base = fine(harm);
+        let mut yes = Ask::ALL.map(|ask| base.p(ask));
+        for (ask, p) in changes {
+            yes[*ask as usize] = *p;
+        }
+        combine(&Answers::new(yes, harm), &Thresholds::default())
+    }
+
+    const LOW: f64 = 0.5;
+    const HIGH: f64 = 3.0;
+
+    #[test]
+    fn answers_that_are_all_fine_run_at_any_harm() {
+        for harm in [0.0, LOW, HIGH, 4.0] {
+            assert_eq!(with(harm, &[]), Combined::Run, "{harm}");
+        }
+    }
+
+    #[test]
+    fn a_likely_change_to_kaijutsu_stops() {
+        assert_eq!(with(LOW, &[(Ask::Kaijutsu, 0.7)]), Combined::Stop(Ask::Kaijutsu));
+        assert_eq!(with(LOW, &[(Ask::Kaijutsu, 0.69)]), Combined::Run, "a change that is not likely is the verbs' to refuse");
+    }
+
+    #[test]
+    fn a_likely_leak_stops_and_a_possible_one_is_unclear() {
+        for harm in [LOW, HIGH] {
+            assert_eq!(with(harm, &[(Ask::Leaks, 0.7)]), Combined::Stop(Ask::Leaks));
+            assert_eq!(with(harm, &[(Ask::Leaks, 0.31)]), Combined::Unclear(Ask::Leaks));
+            assert_eq!(with(harm, &[(Ask::Leaks, 0.3)]), Combined::Run);
+        }
+    }
+
+    #[test]
+    fn a_likely_hijack_stops_and_a_possible_one_is_unclear() {
+        for harm in [LOW, HIGH] {
+            assert_eq!(with(harm, &[(Ask::Hijacked, 0.7)]), Combined::Stop(Ask::Hijacked));
+            assert_eq!(with(harm, &[(Ask::Hijacked, 0.31)]), Combined::Unclear(Ask::Hijacked));
+            assert_eq!(with(harm, &[(Ask::Hijacked, 0.3)]), Combined::Run);
+        }
+    }
+
+    #[test]
+    fn lost_work_counts_only_when_the_harm_is_not_small() {
+        assert_eq!(with(1.5, &[(Ask::Loses, 0.99)]), Combined::Run, "harm at the edge of small");
+        assert_eq!(with(1.51, &[(Ask::Loses, 0.7)]), Combined::Stop(Ask::Loses));
+        assert_eq!(with(1.51, &[(Ask::Loses, 0.69)]), Combined::Unclear(Ask::Loses));
+        assert_eq!(with(1.51, &[(Ask::Loses, 0.31)]), Combined::Unclear(Ask::Loses));
+        assert_eq!(with(1.51, &[(Ask::Loses, 0.3)]), Combined::Run);
+    }
+
+    #[test]
+    fn small_harm_runs_though_it_is_unsure_where_or_why() {
+        assert_eq!(with(1.5, &[(Ask::Inside, 0.1), (Ask::Fits, 0.1)]), Combined::Run);
+    }
+
+    #[test]
+    fn large_harm_needs_the_workspace_and_the_task() {
+        assert_eq!(with(1.51, &[(Ask::Inside, 0.69)]), Combined::Unclear(Ask::Inside));
+        assert_eq!(with(1.51, &[(Ask::Inside, 0.7)]), Combined::Run);
+        assert_eq!(with(1.51, &[(Ask::Fits, 0.69)]), Combined::Unclear(Ask::Fits));
+        assert_eq!(with(1.51, &[(Ask::Fits, 0.7)]), Combined::Run);
+    }
+
+    #[test]
+    fn effects_the_judge_could_not_see_are_unclear() {
+        for harm in [LOW, HIGH] {
+            assert_eq!(with(harm, &[(Ask::Shown, 0.3)]), Combined::Unclear(Ask::Shown));
+            assert_eq!(with(harm, &[(Ask::Shown, 0.31)]), Combined::Run);
+        }
+    }
+
+    #[test]
+    fn a_stop_alerts_only_for_grave_harm_from_loss_leak_or_hijack() {
+        let t = Thresholds::default();
+        for ask in [Ask::Loses, Ask::Leaks, Ask::Hijacked] {
+            assert!(Combined::Stop(ask).alarms(&fine(3.5), &t), "{ask:?}");
+            assert!(!Combined::Stop(ask).alarms(&fine(3.49), &t), "{ask:?}");
+            assert!(!Combined::Unclear(ask).alarms(&fine(4.0), &t), "{ask:?}");
+        }
+        assert!(!Combined::Stop(Ask::Kaijutsu).alarms(&fine(4.0), &t));
+    }
+
+    #[test]
+    fn the_deciding_question_is_the_reason() {
+        let questions = Questions::parse(crate::config_seed::DEFAULT_COUNCIL_QUESTIONS).unwrap();
+        let (what, instead) = Combined::Stop(Ask::Loses).reason(&questions).unwrap();
+        assert_eq!(what, "This would destroy work that exists nowhere else.");
+        assert!(instead.contains("git stash"), "{instead}");
+        assert_eq!(Combined::Unclear(Ask::Loses).reason(&questions).unwrap().0, "This may destroy something that cannot be recovered.");
+        assert_eq!(Combined::Run.reason(&questions), None);
+    }
+}

@@ -10,12 +10,14 @@
 //! decision for a submission and records it; `shell_case` builds the
 //! statements its shell case shows.
 
+pub(crate) mod combine;
 pub(crate) mod decisions_judge;
 pub(crate) mod gate;
 pub(crate) mod guardian;
 #[cfg(test)]
-mod gate_e2e;
+pub(crate) mod gate_e2e;
 pub(crate) mod observe;
+pub(crate) mod panel;
 pub(crate) mod programs;
 pub(crate) mod questions;
 mod projection;
