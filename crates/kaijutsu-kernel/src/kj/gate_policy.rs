@@ -3814,6 +3814,23 @@ uncovered = "allow"
         );
     }
 
+    #[test]
+    fn steward_catalog_writes_are_for_the_guardian_not_a_static_allow() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let steward = dir("steward");
+        for source in [
+            "kj price set 'local/small' --input 1 --output 2",
+            "kj price set-tool 'local' 'lookup' --per-call 0.01",
+            "kj price import '/work/prices.csv'",
+            "kj backend model set 'local' 'small' --context-window 8192",
+        ] {
+            assert_eq!(first_verdict_for(source, &cfg, Some(&steward)), PolicyVerdict::Uncovered, "{source}");
+        }
+        let guardian = cfg.guardian_for(Some(&steward)).unwrap();
+        assert_eq!(guardian.profile.as_deref(), Some("steward"));
+        assert_eq!(guardian.allow_at, 0.80);
+    }
+
     /// The shipped reviewer configuration adds no static tier keys: gate keys
     /// read only the first argument, so git, cargo, and other uncovered
     /// commands go to the reviewer guardian (or a person) instead of a static

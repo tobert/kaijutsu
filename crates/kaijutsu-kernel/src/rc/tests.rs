@@ -5879,6 +5879,61 @@ esac
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("coder"));
     }
 
+    #[tokio::test]
+    async fn steward_declares_human_only_input_and_no_supervisor_spawn() {
+        let d = test_dispatcher_rc().await;
+        let declaration = rc_toml::declaration(&d, "steward").await.unwrap();
+        assert!(declaration.human_only);
+        assert_eq!(declaration.supervise_spawnable, Some(false));
+        assert_eq!(rc_toml::supervise_spawnable(&d, "steward").await, Ok(false));
+    }
+
+    #[test]
+    fn steward_create_loads_stance_and_env() {
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("steward"));
+    }
+
+    #[test]
+    fn steward_gets_catalog_only_from_its_character_authority_file() {
+        crate::on_rc_thread(|| async {
+            use std::sync::Arc;
+            let d = Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            d.kernel().broker().set_db(d.kernel_db().clone()).await;
+            let root = tempfile::tempdir().unwrap();
+            d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+            let caller = console_caller(&d);
+            let performer = rc_performer(&d, "steward");
+            let file = root.path().join(&performer).join("authority.toml");
+            let grants = ["builtin.tool_search", "builtin.turn", "catalog", "facade:commit_capture", "facade:edit_input", "facade:shell", "facade:submit_input"];
+            for (name, converted) in [("unconverted", false), ("converted", true)] {
+                if converted {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, format!("version = 1\n[native]\ngrants = {grants:?}\n")).unwrap();
+                }
+                let r = d.dispatch(&argv(&["context", "create", &performer, "--name", name]), &caller).await;
+                assert!(r.is_ok(), "{r:?}");
+                let ctx = lookup_context_id(&d, name);
+                assert!(rc_errors(&d, ctx).is_empty(), "{name}: {:?}", rc_errors(&d, ctx));
+                let binding = d.kernel().broker().binding(&ctx).await.unwrap();
+                let mut held: Vec<_> = binding.capabilities().iter().map(crate::kj::binding::cap_label).collect();
+                held.sort();
+                let expected: Vec<_> = grants.into_iter().filter(|g| converted || *g != "catalog").collect();
+                assert_eq!(held, expected, "{name}");
+                let loaded = crate::mcp::loaded::loaded_set(&d.block_store().block_snapshots(ctx).unwrap());
+                let loaded: Vec<_> = loaded.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
+                assert_eq!(loaded, ["builtin.shell:shell", "builtin.tool_search:tool_search", "builtin.turn:done"]);
+                let seat = performer_caller(&d, ctx);
+                let price = argv(&["price", "list"]);
+                assert_eq!(d.dispatch(&price, &seat).await.is_ok(), converted);
+                if converted {
+                    std::fs::remove_file(&file).unwrap();
+                    assert!(!d.dispatch(&price, &seat).await.is_ok(), "the missing latched file grants nothing");
+                }
+            }
+        });
+    }
+
     #[test]
     fn reviewer_create_loads_stance_and_env() {
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("reviewer"));

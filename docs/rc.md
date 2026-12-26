@@ -91,6 +91,12 @@ Houses compose and customize shipped archetypes in three ways:
   verification builds reuse `CARGO_TARGET_DIR`. It ships no `S31-worktree.kai`:
   a reviewer inspects existing checkouts and sibling worktrees without
   creating them. Its `rc.toml` declares `[supervise] spawnable = true`.
+- `steward/`: on-demand configuration advice and catalog tuning for a person.
+  It ships `spawnable = false` and `human_only = true`. Its create scripts
+  load the shell, tool search and `done`, but no host execution, file tools,
+  build cache, worktree setup or supervisor notification hook. The scripts
+  do **not** grant `catalog`. Set up the [character's host authority](character.md#configuration-steward)
+  before first create. `kj skill read 'steward-tuning'` covers routine changes.
 - `astra/` shares the supervisor environment, loadout, and lifecycle scripts
   under its own stance. To personalize it, edit the installed
   `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
@@ -188,6 +194,25 @@ table or key, a missing `spawnable`, a non-boolean value, or any read or parse
 error refuses the create (fail closed), naming the file and key. `actor/`,
 `coder/`, and `reviewer/` ship `spawnable = true`; `supervisor/`, `astra/`,
 `banto/`, `person/`, `mcp/`, and other non-worker seats stay non-spawnable.
+
+To accept only a person's direct requests over drift, ping and drive, add:
+
+```toml
+[input]
+human_only = true
+```
+
+These commands check the recipient's live rc directory. With `human_only`,
+`kj drift push` (including staged and actor-addressed sends), `notify`,
+`merge`, `kj ping` and `kj drive` refuse a model or agent, even when it acts
+for a person. Flushing a queue also checks the original author. The sender
+must be a live root character using a verified owner session, and the usual
+capability and target checks still apply. For example, the shipped `person/`
+has no `drive`; the person can submit a prompt directly instead.
+
+Omitting `[input]` or setting `human_only = false` leaves the existing rules
+in force. An invalid declaration refuses delivery. This rule does not control
+other ways to write context history, such as block editing.
 
 `kj binding profile 'session'|'native'` exits 1 when the profile does not fit
 the stored placement, so a create script grants a profile only after the

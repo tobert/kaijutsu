@@ -83,6 +83,47 @@ history. The template's `[character.<name>]` gate rules and host-only
 `authority.toml` stay with the template. Characters sharing an rc directory
 still use the same `[rc.<dir>]` rules. An existing name returns its sheet unchanged.
 
+## Configuration steward
+
+Use `steward` for on-demand configuration advice and catalog changes. Before
+creating its first context, install this host-only file at
+`<config-root>/rc/steward/authority.toml`. If another character runs the
+`steward` directory, substitute **the character's name** in the path.
+
+```toml
+version = 1
+
+[native]
+grants = [
+  "facade:shell", "builtin.tool_search", "builtin.turn", "catalog",
+  "facade:edit_input", "facade:submit_input", "facade:commit_capture",
+]
+```
+
+The last three facades let a person compose, submit and capture input. They
+are not model tools. The create scripts never grant `catalog`: an unconverted
+character using these defaults lacks it. Once the file has been latched,
+a missing or invalid file grants nothing. See [character authority](character-authority.md).
+
+As the operator, use `kj character show 'steward'` to check its model and
+choose a guardian. Review `kj gate status --character 'steward'` and
+`kj gate check` before opening a context. The shipped guardian profile does
+not select a judge. Give the steward its task directly; it does not take
+model assignments. Ask for the proposed diff before authorizing changes.
+
+`catalog` adds the following access without `house` or `config-write`:
+
+- All `kj price` reads, `set`, `set-tool` and `import` (dry run or live).
+- `kj backend list` and `kj backend model set` for an existing model not used
+  by a guardian. Only `--context-window`, `--max-tokens`, `--effort`,
+  `--thinking-budget` and `--thinking-style` are available. `--clear` may
+  unset the last four. No provider extras, embeddings or connection changes.
+- `kj character list|show`, `kj rc list|show|plan`, `kj config list|show`
+  and `kj gate status|check`.
+
+These are capability limits. The gate and guardian still review submissions.
+The steward proposes other changes for the person to make.
+
 ## Chomosuke
 
 Chomosuke keeps a rolling summary on its own `memory` board. Each revision

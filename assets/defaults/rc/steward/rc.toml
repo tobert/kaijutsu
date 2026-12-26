@@ -1,0 +1,5 @@
+[supervise]
+spawnable = false
+
+[input]
+human_only = true

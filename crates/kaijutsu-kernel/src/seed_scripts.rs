@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["astra", "supervisor", "actor", "coder", "reviewer", "banto", "judge", "toolie"] {
+        for name in ["astra", "supervisor", "actor", "coder", "reviewer", "steward", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
         assert!(!shipped.contains(&"sol"), "sol is retired: {shipped:?}");
@@ -883,6 +883,23 @@ mod tests {
                 assert!(!flat.contains(coding), "{path} stays general-purpose, found {coding:?}");
             }
         }
+    }
+
+    #[test]
+    fn steward_ships_on_demand_without_a_catalog_grant_in_rc() {
+        assert!(shipped_characters().contains(&"steward"));
+        let binding = seed_body("/config/rc/steward/create/S10-binding.kai").unwrap();
+        assert_eq!(binding.lines().filter_map(|line| line.strip_prefix("kj binding allow ")).collect::<Vec<_>>(),
+            ["\"facade:shell\"", "\"builtin.tool_search\"", "\"builtin.turn\""]);
+        for script in ["S11-person-input", "S16-handoff", "S18-arrival", "S20-cache", "S25-datetime",
+            "S35-orient", "S36-house-rules", "S45-shell-guard", "S46-commit-guard", "S50-council-seats"] {
+            let link = seed_body(&format!("/config/rc/steward/create/{script}.kai")).unwrap();
+            assert_eq!(link.trim(), format!("/config/rc/lib/create/{script}.kai"));
+        }
+        for (path, _) in seed_files().into_iter().filter(|(p, _)| p.starts_with("/config/rc/steward/")) {
+            assert!(!path.contains("/tick/") && !path.contains("/S30-") && !path.contains("/S31-"), "{path}");
+        }
+        assert!(seed_body("/config/rc/steward/authority.toml").is_none());
     }
 
     /// `reviewer/` ships as the read-only review specialization: its own
