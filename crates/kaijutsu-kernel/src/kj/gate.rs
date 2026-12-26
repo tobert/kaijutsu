@@ -62,8 +62,8 @@ pub(crate) struct GateOutcome {
 
 /// Pending reason when `exec_source` is `Some` (kept named for layering tests).
 pub const PENDING_REASON_EXECUTES: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
-     allow '<id>'` and the command runs in the directory this ask recorded, if PATH, \
-     the variables it names and the scripts it runs are still the same; `kj ledger deny '<id>'` runs nothing.";
+     allow '<id>'` and the command runs in the directory this ask recorded, with the values it recorded, if \
+     the scripts it runs are still the same; `kj ledger deny '<id>'` runs nothing.";
 
 /// Pending reason when `exec_source` is `None` (caller must retry once answered).
 pub const PENDING_REASON_RETRY: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
