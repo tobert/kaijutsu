@@ -2520,8 +2520,13 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Drift);
+        binding.grant(crate::mcp::Capability::Drive);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         let base = caller_with_context(ctx);
         let sidecar_caller = KjCaller {
+            privileged: false,
             inv: crate::invocation::Invocation { principal_id: agent, actor_id: agent, ..base.inv.clone() },
             ..base
         };
@@ -2566,7 +2571,7 @@ mod tests {
     #[tokio::test]
     async fn sidecar_verbs_refuse_unauthorized_and_kernel_callers() {
         let d = test_dispatcher().await;
-        let (ctx, _ann, _sidecar, _seed) = setup_sidecar(&d, "auth-check").await;
+        let (ctx, _ann, sidecar, _seed) = setup_sidecar(&d, "auth-check").await;
         let stranger = PrincipalId::new();
         let base = caller_with_context(ctx);
         let stranger_caller = KjCaller {
@@ -2589,6 +2594,19 @@ mod tests {
         ] {
             assert!(!d.dispatch(&argv(&args), &stranger_caller).await.is_ok(), "stranger: {args:?}");
             assert!(!d.dispatch(&argv(&args), &kernel_caller).await.is_ok(), "kernel ctx: {args:?}");
+        }
+
+        // Unprivileged driver performer without supervise/house is still refused
+        // non-driver `kj session` verbs (`list`, `show`, `attach`).
+        let ctx_hex = ctx.to_hex();
+        for args in [
+            vec!["session", "list"],
+            vec!["session", "show", ctx_hex.as_str()],
+            vec!["session", "attach", "--agent", "agy-acp", "--session", "nope"],
+        ] {
+            let res = d.dispatch(&argv(&args), &sidecar).await;
+            assert!(!res.is_ok(), "sidecar non-driver verb allowed: {args:?}");
+            assert!(res.message().contains("not part of this context's work"), "{args:?}: {}", res.message());
         }
     }
 

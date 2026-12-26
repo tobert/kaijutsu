@@ -473,7 +473,10 @@ impl KjDispatcher {
         // loadout it does not hold, with exactly the `session` and
         // `character show` shapes the wire admits (`effect::seat_bootstrap`);
         // the handlers narrow it to that one seat (`enrolled_bootstrap`).
-        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd)) && !self.is_enrolled_seat_bootstrap(argv, caller) {
+        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd))
+            && !self.is_enrolled_seat_bootstrap(argv, caller)
+            && !self.is_sidecar_driver_call(argv, caller)
+        {
             match self.verb_restrictions(caller) {
                 Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
                     "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
@@ -886,6 +889,24 @@ impl KjDispatcher {
             effect::seat_bootstrap(argv, &bootstrap.agent_name),
             Some(effect::SeatBootstrap::SessionAttach | effect::SeatBootstrap::SessionRead | effect::SeatBootstrap::CharacterShow)
         ))
+    }
+
+    /// Whether `argv` is one of the five `kj session` sidecar-driver verbs run
+    /// inside a client-placed context by its attached driver principal (or
+    /// live lineage root). A sidecar context holds no `supervise` capability,
+    /// so these five shapes pass the top-level supervisor-verb filter and
+    /// still meet [`Self::require_sidecar_caller`] in `session.rs`.
+    fn is_sidecar_driver_call(&self, argv: &[String], caller: &KjCaller) -> bool {
+        let Some(sub) = argv.get(1).map(String::as_str) else { return false };
+        if argv.first().map(String::as_str) != Some("session")
+            || !matches!(sub, "claim-turn" | "wait-interrupt" | "settle-turn" | "gate-tool" | "abandon-ask")
+        {
+            return false;
+        }
+        let Some(ctx) = caller.inv.context_id else { return false };
+        let db = self.kernel_db().lock();
+        matches!(db.context_placement(ctx), Ok(crate::kernel_db::ContextPlacement::Client))
+            && self.kernel().sidecars().is_driver_principal(&db, ctx, caller.inv.principal_id)
     }
 
     /// Whether `ctx`'s live lineage root is the caller's principal, on a session
