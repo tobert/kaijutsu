@@ -151,6 +151,7 @@ pub enum Overlay {
     Ledger(Box<crate::asks::LedgerViewState>),
     Boards(crate::boards::BoardsModel),
     Stage(crate::stage::StageModel),
+    Diagnostics(crate::diagnostics::DiagnosticsModel),
 }
 
 impl Overlay {
@@ -206,6 +207,20 @@ impl Overlay {
     pub fn stage_mut(&mut self) -> Option<&mut crate::stage::StageModel> {
         match self {
             Overlay::Stage(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn diagnostics(&self) -> Option<&crate::diagnostics::DiagnosticsModel> {
+        match self {
+            Overlay::Diagnostics(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn diagnostics_mut(&mut self) -> Option<&mut crate::diagnostics::DiagnosticsModel> {
+        match self {
+            Overlay::Diagnostics(m) => Some(m),
             _ => None,
         }
     }

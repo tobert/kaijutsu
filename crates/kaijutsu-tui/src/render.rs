@@ -158,6 +158,12 @@ fn transcript_plan(app: &App) -> Vec<(usize, BlockPlan)> {
         if block.status == Status::Draft {
             continue;
         }
+        // RC lifecycle traces are operator-facing diagnostics, not chat: the
+        // Context Diagnostics view (`Ctrl+A t`) renders them unfolded. Errors
+        // stay inline so a failed rc script surfaces immediately.
+        if block.kind == kaijutsu_types::BlockKind::Trace {
+            continue;
+        }
         let speaker = app.speaker_for(block, info);
         let pair = crate::present::continues_pair(last_block, block);
         // Tool calls always keep their pair header so preceding reasoning or
@@ -789,7 +795,7 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
 /// cursor; a disarmed ask card leaves the keys, and the cursor, to the
 /// draft.
 fn overlay_holds_keys(app: &App) -> bool {
-    app.overlay.picker().is_some() || app.overlay.boards().is_some() || app.overlay.stage().is_some() || app.ask_card_armed() || app.overlay.ledger().is_some()
+    app.overlay.picker().is_some() || app.overlay.boards().is_some() || app.overlay.stage().is_some() || app.overlay.diagnostics().is_some() || app.ask_card_armed() || app.overlay.ledger().is_some()
 }
 
 /// The overlay's rows: an ask card, the ledger view, or the `:kj ` completion
@@ -853,6 +859,41 @@ pub fn draw_boards<B: Backend>(
     let notice = app.notice();
     terminal.draw(|frame| {
         crate::boards::draw_fullscreen(frame, boards, notice, armed, &palette);
+    })?;
+    Ok(())
+}
+
+/// Draw the full-screen Context Diagnostics / trace log (`Ctrl+A t`).
+pub fn draw_diagnostics<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    armed: bool,
+) -> Result<(), B::Error> {
+    let palette = app.palette;
+    let notice: Option<String> = app.notice().map(str::to_string);
+    let now_millis = kaijutsu_types::now_millis();
+    let App { overlay, contexts, views, current, .. } = app;
+    let current_id = *current;
+    let info = current_id.and_then(|id| contexts.iter().find(|c| c.id == id));
+    let blocks: &[BlockSnapshot] = current_id
+        .and_then(|id| views.get(&id))
+        .map(|view| view.mirror.blocks())
+        .unwrap_or(&[]);
+    let Some(model) = overlay.diagnostics_mut() else {
+        return Ok(());
+    };
+    terminal.draw(|frame| {
+        crate::diagnostics::draw_fullscreen(
+            frame,
+            model,
+            info,
+            current_id,
+            blocks,
+            now_millis,
+            notice.as_deref(),
+            armed,
+            &palette,
+        );
     })?;
     Ok(())
 }
@@ -1343,6 +1384,56 @@ mod tests {
         let first = transcript_text(&mut app, 80);
         assert_eq!(first.len(), 5, "divider, text, blank, divider, text: {first:?}");
         assert_eq!(transcript_text(&mut app, 80), first, "the same frame twice");
+    }
+
+    /// `BlockKind::Trace` blocks are operator diagnostics: the conversation
+    /// transcript hides them (Diagnostics renders them), while a `BlockKind::Error`
+    /// stays inline and normal blocks are untouched. The trace is still in the
+    /// mirror for the Diagnostics view.
+    #[test]
+    fn the_default_transcript_hides_traces_but_keeps_errors_and_normal_blocks() {
+        let (mut app, id) = fixture();
+        let trace = block(
+            id,
+            1,
+            BlockKind::Trace,
+            Role::System,
+            Status::Done,
+            "* S10-binding.kai [ ok ]\nunfolded-trace-body",
+        );
+        let error = block(
+            id,
+            2,
+            BlockKind::Error,
+            Role::System,
+            Status::Error,
+            "rc S40-cache.kai exit 1: failed body",
+        );
+        snapshot(
+            &mut app,
+            id,
+            vec![
+                block(id, 3, BlockKind::Text, Role::User, Status::Done, "hello there"),
+                trace.clone(),
+                error.clone(),
+                block(id, 4, BlockKind::Text, Role::Model, Status::Done, "the answer"),
+            ],
+        );
+        let rows = transcript_text(&mut app, 80);
+        let all = rows.join("\n");
+        assert!(!all.contains("S10-binding.kai"), "trace block hid from chat: {all}");
+        assert!(!all.contains("unfolded-trace-body"), "trace body hid from chat: {all}");
+        assert!(all.contains("hello there"), "normal user block kept: {all}");
+        assert!(all.contains("the answer"), "normal model block kept: {all}");
+        assert!(all.contains('✗'), "error stays inline: {all}");
+        assert!(
+            app.views[&id].mirror.blocks().iter().any(|b| b.kind == BlockKind::Trace && b.id == trace.id),
+            "the trace stays stored for the Diagnostics view"
+        );
+        assert!(
+            !text_of(&transcript_all_lines(&mut app, 80)).iter().any(|r| r.contains("unfolded-trace-body")),
+            "search/yank see the same transcript"
+        );
     }
 
     /// A run of blocks by one speaker carries one divider.
@@ -2298,6 +2389,53 @@ mod tests {
         let edge = app.views[&id].edge().expect("the error was drawn");
         assert_eq!(edge.block, error.id);
         assert_eq!(edge.shown, None, "a stub is not the text");
+    }
+
+    /// The full-screen Context Diagnostics surface draws the current context's
+    /// header, health summary and unfolded trace log over the conversation.
+    #[test]
+    fn draw_diagnostics_renders_the_current_context_trace_log_fullscreen() {
+        let (mut app, id) = fixture();
+        let trace = block(
+            id,
+            3,
+            BlockKind::Trace,
+            Role::System,
+            Status::Done,
+            "* S40-cache.kai [ ok ]\n--- rc loaded ---",
+        );
+        snapshot(
+            &mut app,
+            id,
+            vec![
+                block(id, 1, BlockKind::Text, Role::User, Status::Done, "hello"),
+                trace.clone(),
+            ],
+        );
+        app.overlay = crate::app::Overlay::Diagnostics(crate::diagnostics::DiagnosticsModel::new());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+        draw_diagnostics(&mut terminal, &mut app, false).expect("draw diagnostics");
+        let screen = rows(&terminal);
+        let all = screen.join("\n");
+        assert!(screen[0].contains("DIAGNOSTICS"), "header on row 0: {all}");
+        assert!(screen[0].contains("kaijutsu") && screen[0].contains(&id.short()), "{all}");
+        assert!(all.contains("1 traces"), "{all}");
+        assert!(all.contains("performer: coder"), "{all}");
+        assert!(all.contains("S40-cache.kai"), "{all}");
+        assert!(all.contains("rc loaded"), "{all}");
+        assert!(!all.contains("hello"), "conversation blocks stay out of diagnostics: {all}");
+        assert!(!all.contains('❯'), "full-screen diagnostics hides compose: {all}");
+
+        // A narrow terminal and an empty context draw without panicking.
+        let mut small = Terminal::new(TestBackend::new(40, 10)).expect("small test backend");
+        draw_diagnostics(&mut small, &mut app, false).expect("draw narrow diagnostics");
+        assert_eq!(rows(&small).len(), 10);
+        snapshot(&mut app, id, Vec::new());
+        let mut empty = Terminal::new(TestBackend::new(40, 10)).expect("empty test backend");
+        draw_diagnostics(&mut empty, &mut app, false).expect("draw empty diagnostics");
+        let text = rows(&empty);
+        assert!(text[0].contains("DIAGNOSTICS"), "{text:?}");
+        assert!(text.iter().any(|r| r.contains("No rc traces")), "{text:?}");
     }
 
     /// An unfocused terminal pauses strip spinner animation.

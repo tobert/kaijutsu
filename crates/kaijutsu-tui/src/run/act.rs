@@ -108,6 +108,24 @@ fn open_boards(app: &mut App) {
     apply_boards_outcome(app, BoardsOutcome::LoadBoards);
 }
 
+/// Open the full-screen Context Diagnostics / trace log (`Ctrl+A t`).
+fn open_diagnostics(app: &mut App) {
+    app.overlay = Overlay::Diagnostics(crate::diagnostics::DiagnosticsModel::new());
+}
+
+/// Handle one keystroke on the full-screen Context Diagnostics surface (`Ctrl+A t`).
+pub(super) fn handle_diagnostics_key(app: &mut App, key: crossterm::event::KeyEvent, armed: bool) {
+    let Some(diagnostics) = app.overlay.diagnostics_mut() else {
+        return;
+    };
+    let outcome = diagnostics.handle_key(key);
+    tracing::trace!(target: "kaijutsu_tui::keys", code = ?key.code, modifiers = ?key.modifiers,
+        kind = ?key.kind, armed, surface = "diagnostics", ?outcome, "key");
+    if outcome == crate::diagnostics::DiagnosticsOutcome::Dismiss {
+        app.overlay.close();
+    }
+}
+
 fn open_dashboard_topic(app: &mut App, topic_id: String) {
     let Some(picker) = app.overlay.picker() else { return };
     let mut boards = BoardsModel::new();
@@ -377,6 +395,7 @@ pub(super) async fn act(
         Intent::TogglePicker => open_picker_now(app),
         Intent::ToggleBoards => open_boards(app),
         Intent::ToggleStage => open_stage(bridge, app, feeds),
+        Intent::ToggleDiagnostics => open_diagnostics(app),
         // A local view change: no RPC, and a scrolled view stays where the
         // reader is (`docs/tui.md`, "Folds").
         Intent::ToggleFold => match render::toggle_fold(app, width) {
@@ -705,6 +724,7 @@ fn chord_over_overlay(intent: &Intent, overlay: &Overlay) -> OverOverlay {
         Intent::OpenLedger if overlay.ledger().is_some() => OverOverlay::Close,
         Intent::ToggleBoards if overlay.boards().is_some() => OverOverlay::Close,
         Intent::ToggleStage if overlay.stage().is_some() => OverOverlay::Close,
+        Intent::ToggleDiagnostics if overlay.diagnostics().is_some() => OverOverlay::Close,
         _ => OverOverlay::CloseAndRun,
     }
 }
@@ -937,6 +957,7 @@ mod tests {
         let ledger = || Overlay::Ledger(Box::default());
         let boards = || Overlay::Boards(BoardsModel::new());
         let stage = || Overlay::Stage(crate::stage::StageModel::new());
+        let diagnostics = || Overlay::Diagnostics(crate::diagnostics::DiagnosticsModel::new());
 
         assert_eq!(chord_over_overlay(&Intent::LegendChanged, &picker()), OverOverlay::Keep);
         assert_eq!(chord_over_overlay(&Intent::SwitchSeat(2), &picker()), OverOverlay::CloseAndRun);
@@ -948,6 +969,8 @@ mod tests {
         assert_eq!(chord_over_overlay(&Intent::ToggleBoards, &picker()), OverOverlay::CloseAndRun);
         assert_eq!(chord_over_overlay(&Intent::ToggleStage, &stage()), OverOverlay::Close);
         assert_eq!(chord_over_overlay(&Intent::ToggleStage, &picker()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::ToggleDiagnostics, &diagnostics()), OverOverlay::Close);
+        assert_eq!(chord_over_overlay(&Intent::ToggleDiagnostics, &picker()), OverOverlay::CloseAndRun);
         assert_eq!(chord_over_overlay(&Intent::Paste, &picker()), OverOverlay::Hold);
         assert_eq!(chord_over_overlay(&Intent::Unbound(crossterm::event::KeyCode::Char('x')), &picker()), OverOverlay::Keep);
     }
@@ -1112,6 +1135,63 @@ mod tests {
     #[test]
     fn a_pasted_newline_is_one_newline_whatever_the_terminal_sent() {
         assert_eq!(normalize_paste("a\r\nb\rc\nd"), "a\nb\nc\nd");
+    }
+
+    /// `Ctrl+A t` opens Context Diagnostics over the attached context, and
+    /// `Esc`, `q`, or the same chord closes it back to the conversation.
+    #[tokio::test]
+    async fn ctrl_a_t_opens_diagnostics_and_esc_or_q_closes_it() {
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let term_lock = TermLock::default();
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        watched(&mut app, id);
+        app.switch_to(id);
+        let mut key_state = KeyState::new();
+        let ctrl_a = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        let t = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('t'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let esc = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let q = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('q'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+
+        act(&bridge, &mut app, &mut key_state, ctrl_a, &mut feeds, &term_lock, 80)
+            .await
+            .expect("arm the prefix");
+        act(&bridge, &mut app, &mut key_state, t, &mut feeds, &term_lock, 80)
+            .await
+            .expect("open diagnostics");
+        assert!(app.overlay.diagnostics().is_some(), "Ctrl+A t opens Diagnostics");
+        assert!(
+            matches!(app.screen, ScreenMode::Conversation),
+            "it is an overlay, not a screen mode"
+        );
+        assert!(app.current.is_some(), "the diagnostics view follows the attached context");
+
+        handle_diagnostics_key(&mut app, esc, false);
+        assert!(app.overlay.diagnostics().is_none(), "Esc closes Diagnostics");
+
+        // Open again and close with q.
+        open_diagnostics(&mut app);
+        assert!(app.overlay.diagnostics().is_some());
+        handle_diagnostics_key(&mut app, q, false);
+        assert!(app.overlay.diagnostics().is_none(), "q closes Diagnostics");
+
+        // The same chord over an open Diagnostics view closes it.
+        open_diagnostics(&mut app);
+        let overlay = std::mem::take(&mut app.overlay);
+        assert_eq!(chord_over_overlay(&Intent::ToggleDiagnostics, &overlay), OverOverlay::Close);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::render;
 use crate::editor;
 
 use super::{Frame, LoopState};
-use super::act::{Acted, act, handle_boards_key, handle_picker_key, handle_stage_key, paste_text, refresh_boards_after_editor};
+use super::act::{Acted, act, handle_boards_key, handle_diagnostics_key, handle_picker_key, handle_stage_key, paste_text, refresh_boards_after_editor};
 use super::overlay_io::{OverlayLanded, land_overlay};
 use super::asks_io::{AskLanded, AskReadFor, raise_card, spawn_ask_read, spawn_ask_work};
 use super::draw::{observe_beat_sync, present, rearm_beat_wake};
@@ -77,6 +77,8 @@ pub(super) async fn on_input(
                 handle_boards_key(app, key, ls.key_state.keys.armed());
             } else if !app.screen.is_full_screen() && app.overlay.stage().is_some() && !ls.key_state.keys.claims(&key) {
                 handle_stage_key(bridge, app, key, feeds).await?;
+            } else if !app.screen.is_full_screen() && app.overlay.diagnostics().is_some() && !ls.key_state.keys.claims(&key) {
+                handle_diagnostics_key(app, key, ls.key_state.keys.armed());
             } else if !app.screen.is_full_screen() && app.repl.is_some() && !ls.key_state.keys.claims(&key) {
                 let outcome = app.repl.as_mut().expect("checked").handle_key(key);
                 match outcome {

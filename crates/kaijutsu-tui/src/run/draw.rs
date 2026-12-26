@@ -130,6 +130,7 @@ enum PreparedFrame {
     Ledger,
     Boards,
     Stage(crate::stage::PreparedStage),
+    Diagnostics,
     Conversation(render::PreparedScreen),
     Surface {
         lines: Vec<ratatui::text::Line<'static>>,
@@ -166,6 +167,7 @@ fn draw(
         ScreenMode::Conversation if app.overlay.stage().is_some() => {
             PreparedFrame::Stage(crate::stage::prepare_stage(app, size.width, size.height, armed))
         }
+        ScreenMode::Conversation if app.overlay.diagnostics().is_some() => PreparedFrame::Diagnostics,
         ScreenMode::Conversation => PreparedFrame::Conversation(render::prepare_screen(
             app,
             size.width,
@@ -226,6 +228,7 @@ fn write_frame(
         PreparedFrame::Ledger => render::draw_ledger(terminal, app, armed)?,
         PreparedFrame::Boards => render::draw_boards(terminal, app, armed)?,
         PreparedFrame::Stage(stage) => crate::stage::draw_prepared_stage(terminal, stage)?,
+        PreparedFrame::Diagnostics => render::draw_diagnostics(terminal, app, armed)?,
         PreparedFrame::Conversation(screen) => render::draw_prepared_screen(terminal, screen)?,
         PreparedFrame::Surface { lines, cursor } => render::draw_surface(terminal, lines, cursor)?,
     }
