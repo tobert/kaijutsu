@@ -320,7 +320,10 @@ impl Stream {
     }
 
     fn failure(&mut self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let err = StreamError::new(kind, message);
+        let mut err = StreamError::new(kind, message);
+        if let Some(spent) = self.state.spent_usage() {
+            err = err.with_usage(spent);
+        }
         if let (Some(slot), Some(status)) = (&self.slot, busy_status(&err.kind)) {
             slot.answered_with(status, None);
         }
@@ -510,6 +513,36 @@ mod tests {
         assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
         let err = open().await.err().expect("refused");
         assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
+    }
+
+
+    /// A connection that closes before the reply does ends in an error that
+    /// keeps the usage reported so far. A body that stops short of its
+    /// framing is a transport failure; a clean close with no terminal event
+    /// is marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, a `Done`, an unmarked end, or
+    /// an error without the usage.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end_that_keeps_its_usage() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":3}}\n\n";
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
+        for clean in [true, false] {
+            let mut stream = client.stream(BuildOpts::new("gemini-2.5-flash", 1024), vec![Message::user("hi")]).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next_event().await {
+                events.push(ev);
+            }
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })), "{events:?}");
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("clean={clean}: {events:?}") };
+            assert_eq!(error.transport_eof, clean, "{error:?}");
+            assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
+            assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
+        }
     }
 
 }

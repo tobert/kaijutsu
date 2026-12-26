@@ -377,8 +377,7 @@ impl Stream {
     }
 
     /// Poll for the next event. Returns `None` once the stream is
-    /// exhausted (after a `Done` or `Error` event, or a clean close
-    /// with no `message_stop`).
+    /// exhausted, after a `Done` or `Error` event.
     pub async fn next_event(&mut self) -> Option<StreamEvent> {
         let mut event = self.next_decoded().await?;
         if let StreamEvent::Error(error) = &mut event {
@@ -449,20 +448,25 @@ impl Stream {
                             }
                             Err(e) => {
                                 self.finished = true;
-                                return Some(self.failure(StreamErrorKind::Protocol, format!("SSE decode: {e}")));
+                                return Some(self.failure(StreamError::new(StreamErrorKind::Protocol, format!("SSE decode: {e}"))));
                             }
                         },
                         Some(Err(e)) => {
                             self.finished = true;
-                            return Some(self.failure(StreamErrorKind::Transport, format!("SSE transport: {e}")));
+                            return Some(self.failure(StreamError::new(StreamErrorKind::Transport, format!("SSE transport: {e}"))));
                         }
                         None => {
-                            // Source stream closed without an explicit
-                            // `message_stop` event. Don't synthesize a
-                            // Done — that would mask wire-shape bugs.
+                            // The source closed without `message_stop`: the
+                            // reply may be cut anywhere, so it is no `Done`.
                             self.finished = true;
                             self.inner = None;
-                            return None;
+                            return Some(self.failure(
+                                StreamError::new(
+                                    StreamErrorKind::Truncated("no_message_stop".into()),
+                                    "the stream ended before message_stop",
+                                )
+                                .with_transport_eof(),
+                            ));
                         }
                     }
                 }
@@ -472,8 +476,7 @@ impl Stream {
 
     /// The error for a stream that broke below the state machine, carrying
     /// what the call had spent.
-    fn failure(&self, kind: StreamErrorKind, message: String) -> StreamEvent {
-        let error = StreamError::new(kind, message);
+    fn failure(&self, error: StreamError) -> StreamEvent {
         StreamEvent::Error(match self.state.spent() {
             Some(spent) => error.with_usage(spent),
             None => error,
@@ -864,6 +867,40 @@ data: {\"type\":\"message_stop\"}
             let mut stream = open().await.unwrap();
             let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{what}") };
             assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{what}: {error}");
+        }
+    }
+
+
+    /// A connection that closes before the reply does ends in an error that
+    /// keeps the usage reported so far. A body that stops short of its
+    /// framing is a transport failure; a clean close with no terminal event
+    /// is marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, a `Done`, an unmarked end, or
+    /// an error without the usage.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end_that_keeps_its_usage() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        );
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        for clean in [true, false] {
+            let mut stream = client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]).await.unwrap();
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next_event().await {
+                events.push(ev);
+            }
+            assert!(!events.iter().any(|e| matches!(e, StreamEvent::Done { .. })), "{events:?}");
+            let Some(StreamEvent::Error(error)) = events.last() else { panic!("clean={clean}: {events:?}") };
+            assert_eq!(error.transport_eof, clean, "{error:?}");
+            assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
+            assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
         }
     }
 

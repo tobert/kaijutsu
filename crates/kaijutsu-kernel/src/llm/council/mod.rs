@@ -391,15 +391,23 @@ impl Stream {
                         if let Some(slot) = &self.slot {
                             slot.failed_council(&e);
                         }
-                        return Some(StreamEvent::Error(StreamError::new(
+                        let error = StreamError::new(
                             error_kind(&e),
                             format!("council backend '{}': {e}", self.name),
-                        )));
+                        );
+                        let cut = matches!(e, CouncilError::Truncated(_));
+                        return Some(StreamEvent::Error(if cut { error.with_transport_eof() } else { error }));
                     }
                     None => {
                         self.finished = true;
                         self.inner = None;
-                        return None;
+                        return Some(StreamEvent::Error(
+                            StreamError::new(
+                                StreamErrorKind::Transport,
+                                format!("council backend '{}': the stream ended before its done event", self.name),
+                            )
+                            .with_transport_eof(),
+                        ));
                     }
                 },
             }
@@ -1584,4 +1592,22 @@ mod tests {
             "openai /v1 stream produced no text delta: {oai_events:?}"
         );
     }
+
+    /// A generation that closes before `done` ends in a transport failure
+    /// marked as a transport end.
+    ///
+    /// Falsified by a stream that just stops, or an unmarked error.
+    #[tokio::test]
+    async fn an_early_close_is_a_transport_end() {
+        let events = generation_events("Hello.", json!([]), 2);
+        let cut = events[..events.find("event: done").unwrap()].to_string();
+        let (base, _) = serve(vec![serving(json!(["generate"])), sse(cut)]).await;
+        let c = client(&base);
+        let mut stream = c.stream(opts(64), vec![Message::user("hi")]).await.unwrap();
+        let events = drain(&mut stream).await;
+        let Some(StreamEvent::Error(error)) = events.last() else { panic!("{events:?}") };
+        assert_eq!(error.kind, StreamErrorKind::Transport, "{error:?}");
+        assert!(error.transport_eof, "{error:?}");
+    }
+
 }

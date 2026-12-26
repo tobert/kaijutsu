@@ -1004,9 +1004,9 @@ fn retry_disposition(error: &LlmError) -> RetryDisposition {
 
 /// Whether a mid-stream error may be answered by sending the same step again.
 /// A transport that ended before the response did (the error's `transport_eof`
-/// flag, set only by `StateMachine::end_of_stream`) is a connection closing,
-/// not the model stopping: its held tool calls were cleared and, with no
-/// block written this attempt, sending the step again repeats no effect. A
+/// flag, which each client sets only when its source closes) is a connection
+/// closing, not the model stopping: with no block written this attempt,
+/// sending the step again repeats no effect. A
 /// provider reason whose text is `no_response_completed` does not carry the
 /// flag and stays permanent, as does every other `Truncated` reason.
 fn mid_stream_cut_is_resendable(error: &StreamError) -> bool {

@@ -126,6 +126,12 @@ impl StateMachine {
         out
     }
 
+    /// Whether the reply has yet to say how it finished: no `finish_reason`
+    /// and no error.
+    pub(crate) fn unfinished(&self) -> bool {
+        !self.ended && self.stop_reason.is_none() && self.failure.is_none()
+    }
+
     /// What the call has spent so far, as the provider reported it; `None`
     /// before any count arrived.
     pub(crate) fn spent(&self) -> Option<SpentUsage> {
