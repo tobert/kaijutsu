@@ -1364,3 +1364,33 @@ rule, since losing a roster entry should not cost a window its session.
 
 The client tells a refusal from a dying connection by who raised the error, not
 its kind: both can be `Failed`, and capnp-rpc marks the ones the kernel sent.
+
+## Delegated cgroup confinement and in-memory kaishd design (December 25)
+
+Host commands run by kaish (`cargo test` from a kohai) share the kernel's
+systemd cgroup, pushing unit memory peaks to 36 GB against `MemoryMax=40G`
+while the kernel heap stayed near 0.7 GB (`docs/issues.md`). We updated
+`docs/kaishd.md` with a shared standalone `kaijutsu-confinement` design and an
+executable Wave 1 pilot, plus an in-memory, fail-fast `kaijutsu-kaishd` v2
+direction (`boot_id`, monotonic `conn_seq`, server `attach_id`, and dual-sided
+`Ping`/`Pong` dead-peer detection modeled on `AudioNodeRegistry` and
+`docs/device-commands.md` — no on-disk provider journal or output spool).
+
+A design review by `reviewer-sol` (`gpt-plan/gpt-6.2-sol`) surfaced three P0
+constraints folded directly into `docs/kaishd.md` before implementation:
+- Refuse `kaish-kernel`'s in-place `exec` builtin in embedded server/daemon
+  mode (leaving standalone `kaish` POSIX `exec` untouched) and route `env`
+  through the same child spawn path as `spawn_process`, `dispatch::try_external`,
+  and wrapped tools.
+- `pre_exec` migration runs before `execve` but is not atomic birth-in-cgroup,
+  and Linux cgroup v2 `pids.max` rejects forks rather than migrations; Wave 1
+  adds a software concurrency cap above migration and fails launches loudly on
+  any placement error (`Auto` is startup-only, never a per-command unconfined
+  fallback).
+- Delegation and OOM isolation require an exclusive, drained, writable anchor
+  discovered via `/proc/self/mountinfo` and `/proc/self/cgroup` plus explicit
+  `exec/memory.max` headroom below the unit's `MemoryMax`.
+
+Wave 1 stays flat (`service/` + `exec/`) and defers character/context live
+priority tiers, per-job sub-cgroups, and `JobManager` consolidation until the
+delegated pilot is proved.
