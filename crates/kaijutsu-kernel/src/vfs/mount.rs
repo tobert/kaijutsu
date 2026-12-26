@@ -267,10 +267,9 @@ impl MountTable {
                 .map_or_else(|| config.to_path_buf(), |(point, _)| point.clone());
             out.push((named.clone(), tree));
         }
-        // The table routes the path as given, by string prefix, and the
-        // backend resolves what follows the mount point; judge the host file
-        // that route reaches as well as the normalized name's, so no spelling
-        // (`..`, `.`, `//`) lands in a tree the other avoids.
+        // The table leaves `..` to the backend, which may follow a link before
+        // it; judge the host file that route reaches as well as the
+        // normalized name's, so no `..` lands in a tree the other avoids.
         let mut hosts: Vec<PathBuf> = Vec::new();
         for spelling in [named.as_path(), path] {
             let Ok((fs, rel)) = self.find_mount(spelling).await else { continue };
@@ -426,17 +425,10 @@ impl MountTable {
             .collect()
     }
 
-    /// Normalize a mount path: ensure it starts with `/` and has no trailing slash.
+    /// The spelling a mount point is stored and looked up by
+    /// ([`Self::squeeze`]).
     fn normalize_mount_path(path: PathBuf) -> PathBuf {
-        let s = path.to_string_lossy();
-        let s = s.trim_end_matches('/');
-        if s.is_empty() {
-            PathBuf::from("/")
-        } else if !s.starts_with('/') {
-            PathBuf::from(format!("/{}", s))
-        } else {
-            PathBuf::from(s)
-        }
+        Self::squeeze(&path)
     }
 
     // ========================================================================
@@ -818,50 +810,58 @@ impl MountTable {
 
     /// The mount point owning `path` (longest-prefix match) paired with its
     /// backend — the "what owns this path?" question. `None` when nothing is
-    /// mounted over `path`.
+    /// mounted over `path`, or when [`Self::route`] refuses it.
     pub async fn owner_of(&self, path: &Path) -> Option<(PathBuf, Arc<dyn VfsOps>)> {
-        let path_str = path.to_string_lossy();
-        let normalized = if path_str.starts_with('/') {
-            path.to_path_buf()
-        } else {
-            PathBuf::from(format!("/{}", path_str))
-        };
-
         let mounts = self.mounts.read().await;
+        Self::route(&mounts, path).ok().map(|(mount, fs, _)| (mount, fs))
+    }
 
-        // Find longest matching mount point
-        let mut best_match: Option<(&PathBuf, &Arc<dyn VfsOps>)> = None;
+    /// One spelling per name: absolute, with repeated separators, `.` and any
+    /// trailing slash dropped. `..` stays, because only the backend knows
+    /// where the name before it leads.
+    fn squeeze(path: &Path) -> PathBuf {
+        Path::new("/").join(path).components().collect()
+    }
 
-        for (mount_path, fs) in mounts.iter() {
-            let mount_str = mount_path.to_string_lossy();
-
-            // Check if the path starts with this mount point
-            let is_match = if mount_str == "/" {
-                true // Root matches everything
-            } else {
-                let normalized_str = normalized.to_string_lossy();
-                normalized_str == mount_str.as_ref()
-                    || normalized_str.starts_with(&format!("{}/", mount_str))
-            };
-
-            if is_match {
-                // Keep the longest match
-                if best_match.is_none()
-                    || mount_path.as_os_str().len()
-                        > best_match.expect("checked is_none").0.as_os_str().len()
-                {
-                    best_match = Some((mount_path, fs));
-                }
+    /// The mount that serves `path`, its backend, and the path relative to
+    /// the mount point. Every route through the table goes through here.
+    ///
+    /// Refuses a path whose `..` would have one mount serve a name inside a
+    /// mount nested in it: `/a/x/../b` is `/a/b`, which has its own rules.
+    fn route(
+        mounts: &BTreeMap<PathBuf, Arc<dyn VfsOps>>,
+        path: &Path,
+    ) -> VfsResult<(PathBuf, Arc<dyn VfsOps>, PathBuf)> {
+        let spelled = Self::squeeze(path);
+        let owner = |path: &Path| {
+            mounts
+                .iter()
+                .filter(|(point, _)| path.starts_with(point))
+                .max_by_key(|(point, _)| point.as_os_str().len())
+        };
+        let (point, fs) = owner(&spelled).ok_or_else(|| VfsError::no_mount_point(path.display().to_string()))?;
+        if spelled.components().any(|c| c == std::path::Component::ParentDir) {
+            let named = super::config_writes::lexical(&spelled);
+            if let Some((inner, _)) = owner(&named)
+                && inner != point
+                && inner.starts_with(point)
+            {
+                return Err(VfsError::path_escapes_root(format!(
+                    "{} reaches the mount at {} through `..`; name it as {}",
+                    path.display(),
+                    inner.display(),
+                    named.display()
+                )));
             }
         }
-
-        best_match.map(|(mount_path, fs)| (mount_path.clone(), Arc::clone(fs)))
+        let relative = spelled.strip_prefix(point).unwrap_or(Path::new("")).to_path_buf();
+        Ok((point.clone(), Arc::clone(fs), relative))
     }
 
     /// Sync virtual→real path resolution for the subprocess seam: kaish's
     /// `KernelBackend::resolve_real_path` is a sync trait method, so it can't
-    /// ride the async [`Self::real_path`]. Longest-prefix owner (same rule as
-    /// [`Self::owner_of`]) → the owner's structural [`VfsOps::real_root`] +
+    /// ride the async [`Self::real_path`]. The route of
+    /// [`Self::route`] → the owner's structural [`VfsOps::real_root`] +
     /// the relative remainder. `None` for virtual mounts (document/memory) and
     /// unmounted paths — the caller treats that as "no host cwd, skip external
     /// exec". Purely structural: no existence check, no symlink resolution
@@ -872,18 +872,11 @@ impl MountTable {
     /// warn loudly rather than silently degrade, because the visible symptom
     /// ("command not found" for a real binary) points nowhere near here.
     pub fn resolve_real_path_sync(&self, path: &Path) -> Option<PathBuf> {
-        let path_str = path.to_string_lossy();
-        let normalized = if path_str.starts_with('/') {
-            path_str.into_owned()
-        } else {
-            format!("/{}", path_str)
-        };
-
         let mounts = match self.mounts.try_read() {
             Ok(guard) => guard,
             Err(_) => {
                 tracing::warn!(
-                    path = %normalized,
+                    path = %path.display(),
                     "resolve_real_path_sync: mount table write-locked; \
                      external command resolution will fail this call"
                 );
@@ -891,35 +884,9 @@ impl MountTable {
             }
         };
 
-        // Longest matching mount point — same matching rule as `owner_of`.
-        let mut best: Option<(&PathBuf, &Arc<dyn VfsOps>)> = None;
-        for (mount_path, fs) in mounts.iter() {
-            let mount_str = mount_path.to_string_lossy();
-            let is_match = if mount_str == "/" {
-                true
-            } else {
-                normalized == mount_str.as_ref()
-                    || normalized.starts_with(&format!("{}/", mount_str))
-            };
-            if is_match
-                && best.is_none_or(|(b, _)| mount_path.as_os_str().len() > b.as_os_str().len())
-            {
-                best = Some((mount_path, fs));
-            }
-        }
-        let (mount_path, fs) = best?;
+        let (_, fs, relative) = Self::route(&mounts, path).ok()?;
         let root = fs.real_root()?;
-
-        let mount_str = mount_path.to_string_lossy();
-        let relative = if mount_str == "/" {
-            normalized.trim_start_matches('/')
-        } else {
-            normalized
-                .strip_prefix(mount_str.as_ref())
-                .unwrap_or("")
-                .trim_start_matches('/')
-        };
-        if relative.is_empty() {
+        if relative.as_os_str().is_empty() {
             Some(root)
         } else {
             Some(root.join(relative))
@@ -930,30 +897,9 @@ impl MountTable {
     ///
     /// Returns the mount and the path relative to that mount.
     async fn find_mount(&self, path: &Path) -> VfsResult<(Arc<dyn VfsOps>, PathBuf)> {
-        let (mount_path, fs) = self
-            .owner_of(path)
-            .await
-            .ok_or_else(|| VfsError::no_mount_point(path.display().to_string()))?;
-
-        // Calculate the path relative to the matched mount.
-        let path_str = path.to_string_lossy();
-        let normalized = if path_str.starts_with('/') {
-            path.to_string_lossy().into_owned()
-        } else {
-            format!("/{}", path_str)
-        };
-        let mount_str = mount_path.to_string_lossy();
-        let relative = if mount_str == "/" {
-            normalized.trim_start_matches('/').to_string()
-        } else {
-            normalized
-                .strip_prefix(mount_str.as_ref())
-                .unwrap_or("")
-                .trim_start_matches('/')
-                .to_string()
-        };
-
-        Ok((fs, PathBuf::from(relative)))
+        let mounts = self.mounts.read().await;
+        let (_, fs, relative) = Self::route(&mounts, path)?;
+        Ok((fs, relative))
     }
 
     /// List the root directory, synthesizing entries from mount points.
@@ -1001,8 +947,8 @@ impl MountTable {
     /// from this.
     async fn readdir_all(&self, path: &Path) -> VfsResult<Vec<DirEntry>> {
         // Special case: listing root might need to show mount points
-        let path_str = path.to_string_lossy();
-        if path_str.is_empty() || path_str == "/" {
+        let normalized = Self::normalize_mount_path(path.to_path_buf());
+        if normalized == Path::new("/") {
             return self.list_root().await;
         }
 
@@ -1015,7 +961,6 @@ impl MountTable {
         // missing path as the typed `VfsError::NotFound` (host-backed
         // `LocalBackend` included — normalized once at the `From<io::Error>`
         // conversion in `vfs::error`), so one arm covers every backend here.
-        let normalized = Self::normalize_mount_path(path.to_path_buf());
         let synthetic = self.mount_children(&normalized).await;
         let backend_entries = match self.find_mount(path).await {
             Ok((fs, relative)) => match fs.readdir(&relative).await {
@@ -1088,13 +1033,12 @@ fn relative_link(link: &Path, target: &Path) -> PathBuf {
 impl VfsOps for MountTable {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         // Special case: root always exists
-        let path_str = path.to_string_lossy();
-        if path_str.is_empty() || path_str == "/" {
+        let normalized = Self::normalize_mount_path(path.to_path_buf());
+        if normalized == Path::new("/") {
             return Ok(FileAttr::directory(0o755));
         }
 
         // Check if path is a mount point itself
-        let normalized = Self::normalize_mount_path(path.to_path_buf());
         {
             let mounts = self.mounts.read().await;
             if mounts.contains_key(&normalized) {
@@ -2852,5 +2796,43 @@ mod tests {
              \x20 /tmp    rw  memory\n\
              \x20 10 read-only mounts not shown; run kaish-mounts to list every mount"
         );
+    }
+
+    /// A writable host mount with a read-only mount nested over one of its
+    /// directories, both on the same host tree.
+    async fn nested_read_only() -> (MountTable, tempfile::TempDir) {
+        use crate::vfs::backends::LocalBackend;
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host.path().join("kept")).unwrap();
+        std::fs::create_dir_all(host.path().join("other")).unwrap();
+        std::fs::write(host.path().join("kept/f"), "original").unwrap();
+        let table = MountTable::new();
+        table.mount("/a", LocalBackend::new(host.path())).await;
+        table.mount("/a/kept", LocalBackend::read_only(host.path().join("kept"))).await;
+        (table, host)
+    }
+
+    #[tokio::test]
+    async fn no_spelling_of_a_path_writes_past_a_nested_read_only_mount() {
+        let (table, host) = nested_read_only().await;
+        for spelling in ["/a//kept/f", "/a/./kept/f", "//a/kept/f", "a//kept/f", "/a/other/../kept/f"] {
+            let result = table.write_all(Path::new(spelling), b"overwritten").await;
+            assert!(result.is_err(), "{spelling} was written");
+            assert_eq!(std::fs::read_to_string(host.path().join("kept/f")).unwrap(), "original", "{spelling}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_separators_and_dots_name_the_same_mount() {
+        let (table, host) = nested_read_only().await;
+        for spelling in ["//a/new", "/./a/new", "/a//new"] {
+            table.write_all(Path::new(spelling), spelling.as_bytes()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(host.path().join("new")).unwrap(), spelling);
+        }
+        assert_eq!(table.read_all(Path::new("//a//kept/f")).await.unwrap(), b"original");
+        // A `..` that changes no mount is the backend's to resolve.
+        table.write_all(Path::new("/a/other/../new"), b"dotdot").await.unwrap();
+        assert_eq!(std::fs::read_to_string(host.path().join("new")).unwrap(), "dotdot");
+        assert!(table.getattr(Path::new("//a//kept")).await.unwrap().is_dir());
     }
 }
