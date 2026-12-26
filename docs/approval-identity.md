@@ -46,7 +46,9 @@ The verbs, listed in [`kj/person.rs`](../crates/kaijutsu-kernel/src/kj/person.rs
 `login` and `logout`; `alias set` and `remove`; `embedding set` and `off`; `mcp
 reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
 `refresh`; `ledger allow --remember` and `forget`; `context set` with
-`--guardian`, `--no-guardian` or `--egress-allow`; `context create --guardian`;
+`--guardian`, `--no-guardian` or `--egress-allow`; `context set --supervisor`
+when the move changes which guardian is bound over that context or one below
+it, or which person is at the top of its chain; `context create --guardian`;
 `character create` with `--root`, `--rc`, `--model` or `--guardian`; `character
 set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
 `--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and

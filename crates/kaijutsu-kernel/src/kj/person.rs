@@ -55,8 +55,10 @@ const VERBS: &[(&str, Rule)] = &[
         open: &["character", "name", "parent", "supervisor", "execution", "workspace", "cwd_optional", "cwd", "env"],
     }),
     ("context set", Rule::Flags {
-        person: &["guardian", "no_guardian", "egress_allow"],
-        open: &["context", "egress_deny", "supervisor", "cwd", "env"],
+        // A move by `--supervisor` counts only when it changes a judge or the
+        // person at the top.
+        person: &["guardian", "no_guardian", "egress_allow", "supervisor"],
+        open: &["context", "egress_deny", "cwd", "env"],
     }),
     ("character create", Rule::Flags {
         person: &["root", "model", "rc_dir", "guardian"],
@@ -492,7 +494,7 @@ impl KjDispatcher {
                 }
             }
             leaf if leaf.starts_with("character ") => cap(Capability::ConfigWrite, "character")?,
-            "context create" | "context set" => self.context_refusal(argv, caller).await?,
+            "context create" | "context set" => return self.context_refusal(argv, caller).await,
             "binding allow" => {
                 let Some(capability) = gated.value("cap") else { return Ok(Before::Run) };
                 self.binding_allow_refusal(capability, gated.value("ctx"), caller).await?;
@@ -607,7 +609,7 @@ impl KjDispatcher {
     }
 }
 
-enum Before {
+pub(super) enum Before {
     Ask,
     Run,
 }

@@ -10,6 +10,7 @@ use super::format::{
 };
 use super::refs::{parse_context_ref, resolve_context_ref};
 use super::context_status::parse_status_timeout;
+use super::person::Before;
 use super::{boxed, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
@@ -885,11 +886,16 @@ impl KjDispatcher {
     }
 
     /// What `kj context create` or `set` refuses `caller` before it changes
-    /// anything, for [`Self::hold_for_person`].
-    pub(super) async fn context_refusal(&self, argv: &[String], caller: &KjCaller) -> Result<(), KjResult> {
-        let Ok(parsed) = super::try_parse_cached::<ContextArgs, _, _>(&argv[1..]) else { return Ok(()) };
+    /// anything, or whether it needs a person, for [`Self::hold_for_person`].
+    pub(super) async fn context_refusal(&self, argv: &[String], caller: &KjCaller) -> Result<Before, KjResult> {
+        let Ok(parsed) = super::try_parse_cached::<ContextArgs, _, _>(&argv[1..]) else { return Ok(Before::Run) };
         self.require_context_mutation(&parsed.command, caller)?;
         match parsed.command {
+            ContextCommand::Set { context, supervisor: Some(supervisor), .. } => {
+                if !self.move_changes_judge_or_person(context.as_deref(), &supervisor, caller)? {
+                    return Ok(Before::Run);
+                }
+            }
             ContextCommand::Set { context, egress_allow, .. } if !egress_allow.is_empty() => {
                 let target = {
                     let db = self.kernel_db().lock();
@@ -910,7 +916,48 @@ impl KjDispatcher {
             }
             _ => {}
         }
-        Ok(())
+        Ok(Before::Ask)
+    }
+
+    /// Whether `kj context set --supervisor` would change which guardian is
+    /// bound over the moved context or one below it, or which person is at the
+    /// top of its chain. The move is made and rolled back to see. The inner
+    /// `Err` is the refusal the move itself would give.
+    fn move_changes_judge_or_person(&self, context: Option<&str>, supervisor: &str, caller: &KjCaller) -> Result<bool, KjResult> {
+        let refused = |e: String| KjResult::Err(format!("kj context set --supervisor: {e}"));
+        let db = self.kernel_db().lock();
+        let (target, _) = resolve_character_arg(context, caller, &db).map_err(refused)?;
+        let supervisor = resolve_supervisor_arg(supervisor, caller, &db, false).map_err(refused)?;
+        let mut seen = None;
+        let rolled_back: KernelDbResult<()> = db.in_transaction(|db| {
+            // The moved context and every live one whose chain runs through it.
+            let mut moved = vec![target];
+            for row in db.list_active_contexts()? {
+                let mut above = row.supervisor_ctx;
+                let mut visited = std::collections::HashSet::from([row.context_id]);
+                while let Some(id) = above.filter(|id| visited.insert(*id)) {
+                    if id == target {
+                        moved.push(row.context_id);
+                        break;
+                    }
+                    above = db.get_context(id)?.and_then(|row| row.supervisor_ctx);
+                }
+            }
+            let standing = |db: &KernelDb| -> KernelDbResult<Vec<_>> {
+                moved.iter().map(|id| Ok((judge_of(db, *id)?, db.live_lineage_root(*id)?))).collect()
+            };
+            let before = standing(db)?;
+            seen = Some(match set_supervisor(db, target, supervisor, caller) {
+                Ok(_) => Ok(standing(db)? != before),
+                Err(refusal) => Err(refusal),
+            });
+            Err(KernelDbError::Validation("a move tried and rolled back".into()))
+        });
+        match (seen, rolled_back) {
+            (Some(outcome), _) => outcome.map_err(refused),
+            (None, Err(e)) => Err(refused(e.to_string())),
+            (None, Ok(())) => Err(refused("the move could not be tried".into())),
+        }
     }
 
     /// The capability `command` needs before it runs.
@@ -3122,6 +3169,18 @@ impl KjDispatcher {
     }
 
 
+}
+
+/// The guardian bound over `context`, by its bindings and its supervisor
+/// chain: its name, and whether it can judge. `gate.toml`'s fallback is left
+/// out, since a move does not change it.
+fn judge_of(db: &KernelDb, context: ContextId) -> KernelDbResult<Option<(bool, String)>> {
+    use crate::model_resolution::GuardianLookup;
+    Ok(match crate::model_resolution::resolve_guardian(db, context)? {
+        GuardianLookup::None => None,
+        GuardianLookup::Resolved(resolved) => Some((true, resolved.guardian_name)),
+        GuardianLookup::Misconfigured { guardian_name, .. } => Some((false, guardian_name)),
+    })
 }
 
 /// The checks and the write behind `kj context set --supervisor`, inside the caller's

@@ -465,3 +465,91 @@ async fn an_allow_of_the_command_text_does_not_cover_a_hook_file() {
     rig.person_ask("allowed text", &format!("{done:?}"));
 }
 
+/// Moving a context asks only when its judge, or the person over it, changes.
+#[tokio::test]
+async fn a_reparent_asks_only_when_the_judge_or_the_person_changes() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let person = test_reviewer_principal();
+    let root = register_root_context(&rig.d);
+    let lead = PrincipalId::new();
+    let other_person = PrincipalId::new();
+    let seat = |label: &str, parent: ContextId, performer: PrincipalId, supervisor: Option<PrincipalId>| {
+        let context = register_context(&rig.d, Some(label), Some(parent), performer);
+        rig.d.kernel_db().lock().assign_test_review(context, Some(performer), supervisor).unwrap();
+        context
+    };
+    {
+        let db = rig.d.kernel_db().lock();
+        db.insert_character(&character_row(lead, "lead")).unwrap();
+        db.insert_character(&character_row(PrincipalId::new(), "sub")).unwrap();
+        db.insert_character(&crate::kernel_db::CharacterRow { root: true, ..character_row(other_person, "bea") }).unwrap();
+    }
+    let sub = rig.d.kernel_db().lock().get_character_by_name("sub").unwrap().unwrap().principal_id;
+    let other_root = register_context(&rig.d, Some("bea"), None, other_person);
+    rig.d.kernel_db().lock().assign_test_review(other_root, Some(other_person), None).unwrap();
+    let first = seat("first", root, lead, Some(person));
+    let same = seat("same", root, lead, Some(person));
+    let judged = seat("judged", root, lead, Some(person));
+    let elsewhere = seat("elsewhere", other_root, lead, Some(other_person));
+    let worker = seat("worker", first, sub, Some(lead));
+    {
+        let db = rig.d.kernel_db().lock();
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        db.set_context_guardian(judged, Some(guard)).unwrap();
+    }
+    for context in [first, same, judged, elsewhere] {
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Operator);
+        rig.bind(context, binding).await;
+    }
+    let supervisor = || rig.d.kernel_db().lock().get_context(worker).unwrap().unwrap().supervisor_ctx;
+    let move_to = |to: ContextId| {
+        let argv: Vec<String> = ["context", "set", &worker.to_hex(), "--supervisor", &to.to_hex()].map(String::from).to_vec();
+        let caller = KjCaller::new(crate::invocation::Invocation::new(lead, Some(first), SessionId::new()));
+        let d = rig.d.clone();
+        async move { d.dispatch(&argv, &caller).await }
+    };
+
+    let done = move_to(same).await;
+    assert!(done.is_ok() && supervisor() == Some(same), "a move that changes neither: {done:?}");
+    for (name, to) in [("a different judge", judged), ("a different person", elsewhere)] {
+        let asked = rig.d.kernel_db().lock().get_context(worker).unwrap().unwrap().supervisor_ctx;
+        let done = move_to(to).await;
+        assert!(!done.is_ok() && supervisor() == asked, "{name}: {done:?}");
+        assert!(format!("{done:?}").contains("waiting for a person"), "{name}: {done:?}");
+    }
+    let done = move_to(first).await;
+    assert!(done.is_ok() && supervisor() == Some(first), "back again: {done:?}");
+
+    // The moved seat keeps its own performer's guardian; a seat below it does
+    // not have one and takes its judge from the chain above.
+    let under = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&character_row(under, "under")).unwrap();
+    seat("below", worker, under, Some(sub));
+    {
+        let db = rig.d.kernel_db().lock();
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        db.set_character_guardian(sub, Some(guard)).unwrap();
+    }
+    let done = move_to(judged).await;
+    assert!(!done.is_ok() && supervisor() == Some(first), "a judge changes below: {done:?}");
+}
+
+/// A rebind rewrites a loadout; it moves no context and names no judge.
+#[tokio::test]
+async fn a_rebind_asks_nobody() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    rig.broker.clear_binding(&rig.context()).await.unwrap();
+    rig.d.kernel_db().lock().delete_context_binding(rig.context()).unwrap();
+    let read = || {
+        let db = rig.d.kernel_db().lock();
+        (db.get_context(rig.context()).unwrap().unwrap().supervisor_ctx, db.get_context_guardian(rig.context()).unwrap())
+    };
+    let before = read();
+    let argv: Vec<String> = ["context", "rebind", "."].map(String::from).to_vec();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch(&argv, &caller).await;
+    assert!(rig.asks().is_empty(), "{done:?}");
+    assert_eq!(read(), before);
+}
+
