@@ -3943,28 +3943,61 @@ pub fn spawn_actor_thread(
 mod tests {
     use super::*;
 
+    /// Answers `turnInFlight` with `active`, and records the two calls an
+    /// interrupt can make.
+    struct TurnKernel {
+        active: bool,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<(ContextId, Option<bool>)>>>,
+    }
+
+    impl crate::kaijutsu_capnp::kernel::Server for TurnKernel {
+        async fn turn_in_flight(
+            self: capnp::capability::Rc<Self>,
+            params: crate::kaijutsu_capnp::kernel::TurnInFlightParams,
+            mut results: crate::kaijutsu_capnp::kernel::TurnInFlightResults,
+        ) -> Result<(), capnp::Error> {
+            let id = ContextId::try_from_slice(params.get()?.get_context_id()?).unwrap();
+            self.calls.borrow_mut().push((id, None));
+            results.get().set_in_flight(self.active);
+            Ok(())
+        }
+        async fn interrupt_context(
+            self: capnp::capability::Rc<Self>,
+            params: crate::kaijutsu_capnp::kernel::InterruptContextParams,
+            mut results: crate::kaijutsu_capnp::kernel::InterruptContextResults,
+        ) -> Result<(), capnp::Error> {
+            let params = params.get()?;
+            let id = ContextId::try_from_slice(params.get_context_id()?).unwrap();
+            self.calls.borrow_mut().push((id, Some(params.get_immediate())));
+            results.get().set_success(true);
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn turn_liveness_keyboard_interrupt_checks_the_kernel_before_closing_a_continuation() {
-        for active in [false, true] {
-            let (actor, mut commands) = ActorHandle::never_answers_for_test();
-            let id = ContextId::new();
-            let task = tokio::spawn(async move { actor.interrupt_if_active(id, true).await });
-            let RpcCommand::TurnInFlight { context_id, reply } = commands.0.recv().await.unwrap().command else {
-                panic!("an idle interrupt closes the continuation window");
-            };
-            assert_eq!(context_id, id);
-            reply.send(Ok(active)).unwrap();
-            if active {
-                let RpcCommand::InterruptContext { context_id, immediate, reply } = commands.0.recv().await.unwrap().command else {
-                    panic!("expected an interrupt");
-                };
-                assert_eq!(context_id, id);
-                assert!(immediate);
-                reply.send(Ok(true)).unwrap();
-            }
-            assert!(commands.0.recv().await.is_none());
-            assert_eq!(task.await.unwrap().unwrap(), active);
-        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for active in [false, true] {
+                    let calls = std::rc::Rc::default();
+                    let kernel = TurnKernel { active, calls: std::rc::Rc::clone(&calls) };
+                    let (mut actor, _far) = connected_actor(capnp_rpc::new_client(kernel)).await;
+                    let (handle, mut commands) = ActorHandle::never_answers_for_test();
+                    let id = ContextId::new();
+                    let task = tokio::spawn(async move { handle.interrupt_if_active(id, true).await });
+                    let (close_tx, _close_rx) = mpsc::channel(1);
+                    while let Some(ChannelCmd { command, span }) = commands.0.recv().await {
+                        actor.dispatch(command, close_tx.clone(), span);
+                    }
+                    assert_eq!(task.await.unwrap().unwrap(), active);
+                    let mut expected = vec![(id, None)];
+                    if active {
+                        expected.push((id, Some(true)));
+                    }
+                    assert_eq!(*calls.borrow(), expected, "an idle context is not interrupted");
+                }
+            })
+            .await;
     }
 
     /// A panic in the actor's task reaches both status channels as
@@ -4232,6 +4265,195 @@ mod tests {
             "the gated deadline should be strictly longer than the default \
              request-tier RPC_CALL_TIMEOUT, or there was no defect to fix"
         );
+    }
+
+    // ── Forwarded calls ──────────────────────────────────────────────────
+
+    /// A kernel that never answers, except where a test needs a verdict.
+    struct StubKernel;
+
+    impl crate::kaijutsu_capnp::kernel::Server for StubKernel {
+        async fn drift_queue(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::DriftQueueParams,
+            _: crate::kaijutsu_capnp::kernel::DriftQueueResults,
+        ) -> Result<(), capnp::Error> {
+            std::future::pending().await
+        }
+        async fn drift_cancel(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::DriftCancelParams,
+            _: crate::kaijutsu_capnp::kernel::DriftCancelResults,
+        ) -> Result<(), capnp::Error> {
+            Err(capnp::Error::disconnected("Peer disconnected.".into()))
+        }
+        async fn execute_kj(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::ExecuteKjParams,
+            _: crate::kaijutsu_capnp::kernel::ExecuteKjResults,
+        ) -> Result<(), capnp::Error> {
+            std::future::pending().await
+        }
+        async fn declare_context_mcp_servers(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::DeclareContextMcpServersParams,
+            _: crate::kaijutsu_capnp::kernel::DeclareContextMcpServersResults,
+        ) -> Result<(), capnp::Error> {
+            std::future::pending().await
+        }
+        async fn repl_exec(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::ReplExecParams,
+            _: crate::kaijutsu_capnp::kernel::ReplExecResults,
+        ) -> Result<(), capnp::Error> {
+            std::future::pending().await
+        }
+    }
+
+    /// An actor in `Connected` against an in-process kernel. The transport behind
+    /// `client` is never read; the kernel capability is in-process.
+    async fn connected_actor(
+        kernel: crate::kaijutsu_capnp::kernel::Client,
+    ) -> (RpcActor, tokio::io::DuplexStream) {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let client = RpcClient::from_stream(near.compat()).await.unwrap();
+        let kernel = KernelHandle::for_test(kernel);
+        let mut actor = test_actor();
+        actor.connection = Some(ConnectionState { client, kernel });
+        (actor, far)
+    }
+
+    /// Issue one call through the handle and the actor's connected dispatch,
+    /// and return its result with whatever close cause it signalled.
+    async fn dispatched<T: Send + 'static>(
+        issue: impl AsyncFnOnce(ActorHandle) -> Result<T, CallError> + 'static,
+    ) -> (Result<T, CallError>, Option<CloseCause>) {
+        let (mut actor, _far) = connected_actor(capnp_rpc::new_client(StubKernel)).await;
+        let (handle, mut commands) = ActorHandle::never_answers_for_test();
+        let (close_tx, mut close_rx) = mpsc::channel(1);
+        let call = tokio::task::spawn_local(async move { issue(handle).await });
+        let ChannelCmd { command, span } = commands.0.recv().await.unwrap();
+        actor.dispatch(command, close_tx, span);
+        let result = call.await.unwrap();
+        (result, close_rx.try_recv().ok())
+    }
+
+    async fn deadline_of<T: Send + std::fmt::Debug + 'static>(
+        issue: impl AsyncFnOnce(ActorHandle) -> Result<T, CallError> + 'static,
+    ) -> Duration {
+        match dispatched(issue).await.0 {
+            Err(CallError::Timeout(deadline)) => deadline,
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_forwarded_call_keeps_its_deadline() {
+        use kaijutsu_types::timeout::{gate, tiers};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let ctx = ContextId::new();
+                assert_eq!(deadline_of(async |h: ActorHandle| h.drift_queue().await).await, RPC_CALL_TIMEOUT);
+                assert_eq!(
+                    deadline_of(async move |h: ActorHandle| h.execute_kj(ctx, vec![]).await).await,
+                    gate::CLIENT_CALL,
+                );
+                assert_eq!(
+                    deadline_of(async move |h: ActorHandle| h.execute_kj_quiet(ctx, vec![]).await).await,
+                    gate::CLIENT_CALL,
+                );
+                assert_eq!(
+                    deadline_of(async move |h: ActorHandle| h.declare_context_mcp_servers(ctx, vec![]).await).await,
+                    tiers::WORK,
+                );
+                assert_eq!(
+                    deadline_of(async |h: ActorHandle| h.repl_exec(1, String::new()).await).await,
+                    Duration::from_secs(600),
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_call_on_a_dead_connection_asks_the_actor_to_close() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (result, cause) = dispatched(async |h: ActorHandle| h.drift_cancel(1).await).await;
+                assert!(matches!(result, Err(CallError::Rpc(_))), "{result:?}");
+                assert!(matches!(cause, Some(CloseCause::RpcError(_))), "{cause:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_call_fails_at_once_while_not_connected() {
+        let (handle, mut commands) = ActorHandle::never_answers_for_test();
+        let mut actor = test_actor();
+        for state in [
+            ActorState::Connecting { attempt: 2, started_at: Instant::now() },
+            ActorState::Terminal { reason: "refused".into() },
+        ] {
+            let terminal = matches!(state, ActorState::Terminal { .. });
+            actor.state = state;
+            let handle = handle.clone();
+            let call = tokio::spawn(async move { handle.drift_queue().await });
+            let command = commands.0.recv().await.unwrap().command;
+            if terminal {
+                actor.reject_terminal(command);
+                assert!(matches!(call.await.unwrap(), Err(CallError::PermanentlyFailed(r)) if r == "refused"));
+            } else {
+                actor.reject_not_ready(command);
+                assert!(matches!(
+                    call.await.unwrap(),
+                    Err(CallError::NotReady(NotReadyReason::Connecting { attempt: 2 }))
+                ));
+            }
+        }
+    }
+
+    /// Records each span's name and the names of its ancestors.
+    #[derive(Clone, Default)]
+    struct SpanScopes(Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for SpanScopes
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            _: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let span = ctx.span(id).expect("a new span is in the registry");
+            let ancestors = span.scope().skip(1).map(|s| s.name().to_string()).collect();
+            self.0.lock().unwrap().push((span.name().to_string(), ancestors));
+        }
+    }
+
+    /// `list_peers` has no other caller in this test binary, so its callsites
+    /// are first seen under this test's subscriber.
+    #[tokio::test]
+    async fn a_forwarded_call_runs_inside_the_callers_span() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let scopes = SpanScopes::default();
+        let subscriber = tracing_subscriber::registry().with(scopes.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let _ = dispatched(async |h: ActorHandle| {
+                    h.list_peers().instrument(tracing::info_span!("caller")).await
+                })
+                .await;
+            })
+            .await;
+        let seen = scopes.0.lock().unwrap();
+        let (_, ancestors) = seen
+            .iter()
+            .find(|(name, _)| name == "rpc_client.list_peers")
+            .unwrap_or_else(|| panic!("no kernel call span in {seen:?}"));
+        assert_eq!(ancestors, &["list_peers", "caller"]);
     }
 
     #[test]

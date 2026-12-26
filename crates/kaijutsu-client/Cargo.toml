@@ -68,3 +68,4 @@ libc = "0.2"
 tokio = { workspace = true, features = ["fs", "test-util"] }
 env_logger.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true

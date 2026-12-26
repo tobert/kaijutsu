@@ -488,6 +488,12 @@ pub struct KernelHandle {
 }
 
 impl KernelHandle {
+    /// A handle on an in-process kernel capability.
+    #[cfg(test)]
+    pub(crate) fn for_test(kernel: crate::kaijutsu_capnp::kernel::Client) -> Self {
+        Self { kernel }
+    }
+
     /// Cheap liveness probe and clock sample; a `kernel_id` mismatch triggers reconnect.
     #[tracing::instrument(skip(self), name = "rpc_client.ping")]
     pub async fn ping(&self) -> Result<PingReply, RpcError> {
