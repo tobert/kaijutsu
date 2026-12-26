@@ -1203,17 +1203,27 @@ impl FileDocumentCache {
             let cache = self.cache.read();
             cache
                 .get(&ctx_id)
-                .map(|entry| (entry.loaded_generation, entry.disk_changed_since_load))
+                .map(|entry| (entry.loaded_generation, entry.disk_changed_since_load, entry.base_hash.clone()))
         };
-        let (loaded_generation, already_flagged) = match entry_info {
+        let (loaded_generation, already_flagged, base_hash) = match entry_info {
             Some(info) => info,
             None => return self.flush_one(path).await,
         };
 
         let vfs_path = std::path::Path::new(path);
-        let disk_generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
+        let disk_attr = self.vfs.getattr(vfs_path).await.ok();
+        let disk_generation = disk_attr.as_ref().map(|a| a.generation);
+        // `getattr` stamps a link, not its target, so a link's target is
+        // judged by content. A target that cannot be read counts as changed.
+        let target_moved = match (&disk_attr, &base_hash) {
+            (Some(attr), Some(base)) if attr.kind.is_symlink() => {
+                self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != *base)
+            }
+            _ => false,
+        };
         // Combine sticky flag with live check since LocalBackend mtime-based generations can step backward.
         let disk_moved = already_flagged
+            || target_moved
             || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
 
         if disk_moved {
@@ -1790,6 +1800,47 @@ mod tests {
         assert_eq!(cache.try_read_content("/linked/view.md").await.unwrap(), "after!");
         vfs.unlink(p("/linked/target.md")).await.unwrap();
         assert!(matches!(cache.try_read_content("/linked/view.md").await, Err(CacheReadError::NotCached)));
+    }
+
+    /// A link's stamp does not move when its target is edited, so the guarded
+    /// write judges the target by content.
+    #[tokio::test]
+    async fn guarded_flush_through_a_link_sees_the_target_change() {
+        let root = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/linked", crate::vfs::LocalBackend::new(root.path())).await;
+        let cache = FileDocumentCache::new(shared_block_store(PrincipalId::system()), vfs.clone(), tmp_db());
+        vfs.write_all(p("/linked/target.md"), b"before").await.unwrap();
+        vfs.symlink(p("/linked/view.md"), p("target.md")).await.unwrap();
+        cache.try_read_content("/linked/view.md").await.unwrap();
+        cache.create_or_replace("/linked/view.md", "mine", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/linked/view.md").unwrap();
+
+        vfs.write_all(p("/linked/target.md"), b"theirs").await.unwrap();
+
+        let outcome = cache.flush_one_guarded("/linked/view.md", false).await;
+        assert!(matches!(outcome, Err(FlushError::DiskChanged { .. })), "{outcome:?}");
+        assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"theirs");
+        cache.flush_one_guarded("/linked/view.md", true).await.unwrap();
+        assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"mine");
+    }
+
+    /// The same link with an untouched target writes without complaint.
+    #[tokio::test]
+    async fn guarded_flush_through_a_link_writes_an_unchanged_target() {
+        let root = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/linked", crate::vfs::LocalBackend::new(root.path())).await;
+        let cache = FileDocumentCache::new(shared_block_store(PrincipalId::system()), vfs.clone(), tmp_db());
+        vfs.write_all(p("/linked/target.md"), b"before").await.unwrap();
+        vfs.symlink(p("/linked/view.md"), p("target.md")).await.unwrap();
+        cache.try_read_content("/linked/view.md").await.unwrap();
+        for text in ["first", "second"] {
+            cache.create_or_replace("/linked/view.md", text, PrincipalId::system()).await.unwrap();
+            cache.mark_dirty("/linked/view.md").unwrap();
+            cache.flush_one_guarded("/linked/view.md", false).await.unwrap();
+        }
+        assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"second");
     }
 
     fn p(s: &str) -> &std::path::Path {
