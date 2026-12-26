@@ -1,8 +1,9 @@
 //! What a judge is told about the git checkout a submission works in: what a
-//! command could discard there (`docs/approval-identity.md`, "What a
+//! command could discard there, and, with no workspace bound, which
+//! directories are the place of work (`docs/approval-identity.md`, "What a
 //! model judge is shown").
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kaish_kernel::PlannedStatement;
@@ -17,6 +18,8 @@ use crate::vfs::VfsOps;
 const GIT_TIME: Duration = Duration::from_secs(2);
 /// Checkouts described for one submission.
 const CHECKOUTS: usize = 2;
+/// Worktrees listed.
+const WORKTREES: usize = 16;
 
 fn base(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
@@ -171,4 +174,52 @@ async fn describe(kaish: &kaish_kernel::Kernel) -> Result<String, String> {
         (None, _) => "  commits not pushed: not counted\n".to_string(),
     });
     Ok(out)
+}
+
+/// The directory a `.git` file or `commondir` names, resolved against `from`.
+async fn named_directory(kernel: &crate::Kernel, file: &Path, from: &str, prefix: &str) -> Option<String> {
+    let bytes = kernel.vfs().read_all(file).await.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let target = text.lines().next()?.strip_prefix(prefix)?.trim();
+    (!target.is_empty()).then(|| resolve(from, target))
+}
+
+/// The lines stating the checkout the working directory is in and its other
+/// worktrees; `None` when it is in none.
+pub(crate) async fn place_of_work(kernel: &crate::Kernel, cwd: &str) -> Option<String> {
+    let root = root_of(kernel, cwd).await?;
+    let dot_git = PathBuf::from(&root).join(".git");
+    // A linked worktree's `.git` is a file naming its directory under the
+    // main checkout's, whose `commondir` leads back.
+    let common = match kernel.vfs().getattr(&dot_git).await.ok()?.kind.is_file() {
+        false => dot_git.to_string_lossy().into_owned(),
+        true => {
+            let own = named_directory(kernel, &dot_git, &root, "gitdir:").await?;
+            named_directory(kernel, &Path::new(&own).join("commondir"), &own, "").await.unwrap_or(own)
+        }
+    };
+    let mut others = Vec::new();
+    if common.ends_with("/.git") {
+        others.push(parent(&common));
+    }
+    let linked = Path::new(&common).join("worktrees");
+    let mut names: Vec<String> =
+        kernel.vfs().readdir(&linked).await.map(|entries| entries.into_iter().map(|e| e.name).collect()).unwrap_or_default();
+    names.sort_unstable();
+    for name in names {
+        let entry = linked.join(name);
+        let under = entry.to_string_lossy().into_owned();
+        if let Some(git_file) = named_directory(kernel, &entry.join("gitdir"), &under, "").await {
+            others.push(parent(&git_file));
+        }
+    }
+    others.retain(|other| *other != root);
+    let mut out = format!("place of work, the repository of the working directory: {}\n", word(&root));
+    for other in others.iter().take(WORKTREES) {
+        out.push_str(&format!("  its worktree: {}\n", word(other)));
+    }
+    if others.len() > WORKTREES {
+        out.push_str(&format!("  and {} more worktrees\n", others.len() - WORKTREES));
+    }
+    Some(out)
 }

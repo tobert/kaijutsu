@@ -454,3 +454,22 @@ async fn a_command_that_can_discard_work_states_what_git_holds() {
     }
     rig.finish().await;
 }
+
+/// With no workspace bound, the working directory's repository and its
+/// worktrees are the place of work.
+#[tokio::test]
+async fn with_no_workspace_the_repository_and_its_worktrees_are_stated() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let repo = repo_at_work(&rig).await;
+    let tree = repo.path().join(".git/worktrees/lane");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("gitdir"), "/work/trees/lane/.git\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    rig.set_cwd("/work/repo/src");
+    let _ = rig.submit_gate("ls").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(bounds.contains("workspace: none is bound"), "{bounds}");
+    assert!(bounds.contains("place of work, the repository of the working directory: /work/repo"), "{bounds}");
+    assert!(bounds.contains("  its worktree: /work/trees/lane"), "{bounds}");
+    rig.finish().await;
+}

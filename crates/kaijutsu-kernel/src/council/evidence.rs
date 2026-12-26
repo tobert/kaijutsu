@@ -575,7 +575,11 @@ async fn bounds(
                 out.push_str(&format!("  {} ({access})\n", quoted(&path.path)));
             }
         }
-        Ok(_) => out.push_str("workspace: none is bound\n"),
+        // With no workspace, the checkout is where the work is.
+        Ok(_) => {
+            out.push_str("workspace: none is bound\n");
+            out.push_str(&checkout::place_of_work(kernel, &facts.cwd).await.unwrap_or_default());
+        }
         Err(_) => out.push_str("workspace: not read\n"),
     }
     let mounts = |read_only: bool| {
