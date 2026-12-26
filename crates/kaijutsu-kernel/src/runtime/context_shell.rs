@@ -820,8 +820,17 @@ mod tests {
             context_id: context, session_id: SessionId::new() };
         let (editor, _) = d.kernel().editor_open_as(path, Some(opener)).await.unwrap();
         let call_context = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        // The document view mounts beside the file backend, not through it.
+        let block = d.block_store().insert_block_as(context, None, None, kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, "kept block", kaijutsu_types::Status::Done,
+            kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
+        let block_path = format!("/v/docs/{}/{}", context.to_hex(), block.to_key());
+        let new_document = format!("/v/docs/{}", kaijutsu_types::ContextId::new().to_hex());
         let mut wrong = Vec::new();
         for command in [
+            format!("echo overwritten > '{block_path}'"),
+            format!("rm '{block_path}'"),
+            format!("mkdir '{new_document}'"),
             "kj context create 'help'".to_string(),
             "kj block create --role user --kind text --content readonly-must-not-write".to_string(),
             "kj block $(echo create) --role user --kind text --content readonly-must-not-write".to_string(),
@@ -846,6 +855,7 @@ mod tests {
         }
         assert!(wrong.is_empty(), "mutating tools must refuse before dispatch:\n{}", wrong.join("\n"));
         assert!(!d.block_store().block_snapshots(context).unwrap().iter().any(|b| b.content == "readonly-must-not-write"));
+        assert_eq!(d.block_store().get_block_snapshot(context, &block).unwrap().expect("the block stays").content, "kept block");
         assert_eq!(d.kernel().editor_state(editor).unwrap().text, "original");
         assert_eq!(d.kernel().editor_list().len(), 1, "refused vi must not allocate sessions");
         let mut failed_reads = Vec::new();
