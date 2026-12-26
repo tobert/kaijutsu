@@ -239,6 +239,14 @@ impl KernelDb {
         Ok(())
     }
 
+    /// Record that every migration above has run on this database. A later
+    /// build may drop those migrations and refuse a database without this row,
+    /// so it is written last, after everything an open changes.
+    pub(super) fn record_schema_floor(conn: &Connection) -> KernelDbResult<()> {
+        conn.execute("INSERT OR IGNORE INTO kernel_migrations (name) VALUES ('schema-floor-v1')", [])?;
+        Ok(())
+    }
+
     /// Give every track its beat period in nanoseconds. A row without one gets
     /// its whole-millisecond period. So does a row whose `period_ms` is not its
     /// `period_ns` rounded, as `write_track` rounds it: an older kernel changed

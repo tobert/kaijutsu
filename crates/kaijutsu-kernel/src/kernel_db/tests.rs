@@ -482,3 +482,46 @@ fn temporary_writes_a_real_file_and_removes_it_on_drop() {
 // archiving stamped only the timestamp, so every archived context read
 // back as `live` and the enum lied to anyone who trusted it alone.
 // ========================================================================
+
+fn floor_markers(db: &KernelDb) -> i64 {
+    db.conn
+        .query_row("SELECT COUNT(*) FROM kernel_migrations WHERE name = 'schema-floor-v1'", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A database that every migration has run on says so, once.
+#[test]
+fn open_records_the_schema_floor_after_the_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let db = KernelDb::open(&path).unwrap();
+    assert_eq!(floor_markers(&db), 1);
+    db.conn.execute("DELETE FROM kernel_migrations WHERE name = 'schema-floor-v1'", []).unwrap();
+    drop(db);
+    assert_eq!(floor_markers(&KernelDb::open(&path).unwrap()), 1, "a database from before the marker gains it");
+}
+
+/// An open whose migrations fail records no floor.
+#[test]
+fn a_failed_open_records_no_schema_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let db = KernelDb::open(&path).unwrap();
+    // An edge of an unknown kind makes `drop_structural_edges` refuse.
+    db.conn
+        .execute_batch(
+            "DELETE FROM kernel_migrations WHERE name = 'schema-floor-v1';
+             ALTER TABLE context_edges ADD COLUMN kind TEXT NOT NULL DEFAULT 'drift';
+             PRAGMA foreign_keys = OFF;
+             INSERT INTO context_edges (edge_id, source_id, target_id, created_at, kind)
+                 VALUES (zeroblob(16), zeroblob(16), zeroblob(16), 0, 'bogus');",
+        )
+        .unwrap();
+    drop(db);
+    assert!(KernelDb::open(&path).is_err());
+    let raw = Connection::open(&path).unwrap();
+    let recorded: i64 = raw
+        .query_row("SELECT COUNT(*) FROM kernel_migrations WHERE name = 'schema-floor-v1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(recorded, 0);
+}
