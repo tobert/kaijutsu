@@ -25,13 +25,12 @@ kaijutsu-agent-tools.workspace = true
 claude-code-peer.workspace = true
 kaijutsu-telemetry.workspace = true
 tokio.workspace = true
-futures.workspace = true
 anyhow.workspace = true
 whoami.workspace = true
 clap.workspace = true
 # This machine's hostname, sent to the kernel as advisory `origin_host`
 # metadata when a session binds. Same crate + idiom as
-# kaijutsu-app's `sink_host()` (midi_presence.rs) — one convention for
+# `kaijutsu-audio-runtime`'s `sink_host()` — one convention for
 # "which machine" across the workspace.
 hostname.workspace = true
 
@@ -63,9 +62,6 @@ uuid = { workspace = true }
 # store-replica + poll path against it (see tests/e2e_shell.rs).
 kaijutsu-server = { path = "../kaijutsu-server" }
 log = { workspace = true }
-# doc_task's unit tests implement DocSyncBackend for a fake backend, mirroring
-# the CasFetch test-double pattern in kaijutsu-client's sftp.rs.
-async-trait = { workspace = true }
 
 [[test]]
 name = "it"

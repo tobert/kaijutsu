@@ -33,7 +33,7 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
 | Approval, guardians, replay | `approval-ledger`, `kernel` (`council/`, broker hooks), `council` | `docs/approval-identity.md`, `docs/luna.md` |
 | Shell, background work | `kernel` (`runtime/context_shell.rs`, embedded kaish, jobs, durable receipts) | `docs/shell-envelope.md` |
 | Files, mounts, binary media | `kernel` (`vfs/`, `file_tools/`), `cas`, `index`, `server` SFTP | `/r` serves session-scoped, read-only reverse SFTP shares; see `client/src/share_server.rs` |
-| Interactive clients and bridges | `tui` (ratatui), `app` (Bevy), `editor` (vi), `present`, `viz`, `mcp` (stdio and hooks), `acp` (agent over stdio) | `docs/input.md` |
+| Interactive clients and bridges | `tui` (ratatui), `xr` (VR-first headset client), `editor` (vi), `present`, `viz`, `mcp` (stdio and hooks), `acp` (agent over stdio) | `docs/input.md`, `docs/xr.md` |
 | Beats, watches, scores, MIDI | `server/src/beat.rs`, `hyoushigi`, `abc`, `audio`, `audio-runtime` | `docs/time.md`, `docs/audio-io.md` |
 
 ## Invariants
@@ -67,9 +67,8 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
   work off that path. Keep coordination, inference and hardware timing separate.
   Model the clock, stamp emissions, back-date sinks, drop missed beats and
   reject stale data. Reuse the scheduled-periodic grid, runtime and CAS.
-- **Input.** Route app actions through `ActionFired`; only vi grabs raw keys.
-  Esc outside vi fires one `PopLevel`. TUI owns alt-screen and copy mode. Act
-  on `kaijutsu_present::reader::target`; preserve vi and `Ctrl+A` chords.
+- **Input.** TUI owns alt-screen and copy mode. Act on
+  `kaijutsu_present::reader::target`; preserve vi and `Ctrl+A` chords.
 
 ## Verify and operate
 
@@ -85,14 +84,6 @@ Register new files there. Tests changing process env or cwd, or counting
 process-wide resources, need a separate `[[test]]` with a reason in `Cargo.toml`.
 Check for competing builds on the same target. Report evidence, uncertainty
 and untested paths. Fail loudly on invalid assumptions.
-
-For the Wayland app use `./contrib/kaijutsu-runner.sh` and `./contrib/kj`
-(status, tail, pause, resume, rebuild, restart); inspect via BRP and screenshots.
-Manual build: `cargo build -p kaijutsu-app --features dynamic_linking`; release:
-runner `--release`. Check Bevy against `Cargo.lock` and matching source.
-`ComputedNode` and UI `GlobalTransform` use physical pixels; fonts, `Val::Px`
-and `ScrollPosition` use logical pixels. Convert via `view::ui_rtt::logical_size`
-or `logical_content_size`.
 
 Edit defaults in `assets/defaults/`. `/config` groups host-backed rc, kernel,
 client and MIDI mounts (`--config-root`, `mounts.toml`, `--mount`). Inspect

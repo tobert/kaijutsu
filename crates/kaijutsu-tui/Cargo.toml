@@ -24,14 +24,13 @@ kaijutsu-telemetry.workspace = true
 kaijutsu-viz.workspace = true
 # The beat phasor (`WellBeats`) the status line's pulse and the beat timer
 # read; `BeatRef`/`RefDisposition` decode the `ServerEvent::BeatSync` wire
-# shape the same way the app's `time_well::live::ingest_live_events` does.
+# shape.
 kaijutsu-audio.workspace = true
 # ABC notation parsing and engraving for inline scores and the full-screen
 # score viewer (`score.rs`).
 kaijutsu-abc.workspace = true
 
 # CPU SVG rasterization for engraved ABC scores → Kitty graphics (`kitty.rs`).
-# Exact same versions as `kaijutsu-app`.
 resvg = "0.47"
 usvg = "0.47"
 tiny-skia = "0.12"
@@ -56,7 +55,6 @@ dirs = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 # Local-time wallclock stamps for the role divider. Already in the lock via

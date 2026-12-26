@@ -305,18 +305,6 @@ impl MetadataStore {
         Ok(())
     }
 
-    /// Delete a persisted synthesis result for `ctx` (all three tables).
-    pub fn delete_synthesis(&mut self, ctx: ContextId) -> Result<(), IndexError> {
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| IndexError::Database(format!("begin transaction: {}", e)))?;
-        delete_synthesis_rows(&tx, ctx.as_bytes().as_slice())?;
-        tx.commit()
-            .map_err(|e| IndexError::Database(format!("commit: {}", e)))?;
-        Ok(())
-    }
-
     /// Load every persisted synthesis result, reassembled with
     /// `keywords`/`top_blocks` ordered by `rank`.
     ///
@@ -429,58 +417,6 @@ impl MetadataStore {
         for row in rows {
             let (slot, bytes) = row.map_err(|e| IndexError::Database(e.to_string()))?;
             result.push((slot, decode_context_id(bytes)?));
-        }
-
-        Ok(result)
-    }
-
-    /// List all indexed context IDs.
-    pub fn all_context_ids(&self) -> Result<Vec<ContextId>, IndexError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT context_id FROM index_entries ORDER BY hnsw_slot")
-            .map_err(|e| IndexError::Database(e.to_string()))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let bytes: Vec<u8> = row.get(0)?;
-                Ok(bytes)
-            })
-            .map_err(|e| IndexError::Database(e.to_string()))?;
-
-        let mut ids = Vec::new();
-        for row in rows {
-            let bytes = row.map_err(|e| IndexError::Database(e.to_string()))?;
-            ids.push(decode_context_id(bytes)?);
-        }
-
-        Ok(ids)
-    }
-
-    /// Distinct `(model_name, dimensions)` pairs recorded across all entries.
-    ///
-    /// Used by `SemanticIndex::new` to detect a model swap (or a dimensions
-    /// change) before touching the HNSW graph: vectors embedded by two
-    /// different models aren't comparable, and mixing them into one graph
-    /// produces meaningless similarity scores with no error.
-    pub fn distinct_models(&self) -> Result<Vec<(String, usize)>, IndexError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT model_name, dimensions FROM index_entries")
-            .map_err(|e| IndexError::Database(e.to_string()))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let name: String = row.get(0)?;
-                let dims: i64 = row.get(1)?;
-                Ok((name, dims))
-            })
-            .map_err(|e| IndexError::Database(e.to_string()))?;
-
-        let mut result = Vec::new();
-        for row in rows {
-            let (name, dims) = row.map_err(|e| IndexError::Database(e.to_string()))?;
-            result.push((name, dims as usize));
         }
 
         Ok(result)
@@ -936,7 +872,7 @@ mod tests {
         store.save_synthesis(ctx, &sample_synthesis("hash-c")).unwrap();
         assert_eq!(store.load_all_synthesis().unwrap().len(), 1);
 
-        store.delete_synthesis(ctx).unwrap();
+        store.remove(ctx).unwrap();
         assert!(store.load_all_synthesis().unwrap().is_empty());
     }
 
@@ -1038,19 +974,6 @@ mod tests {
         assert!(
             error.contains("corrupt"),
             "rebuild must not silently drop a context it cannot decode: {error}"
-        );
-    }
-
-    #[test]
-    fn test_corrupt_context_id_blob_fails_context_listing() {
-        let dir = TempDir::new().unwrap();
-        let store = MetadataStore::open(dir.path()).unwrap();
-        insert_corrupt_entry(&store, 0);
-
-        let error = store.all_context_ids().unwrap_err().to_string();
-        assert!(
-            error.contains("corrupt"),
-            "listing must not return a silently short set: {error}"
         );
     }
 

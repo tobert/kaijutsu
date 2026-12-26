@@ -136,7 +136,7 @@ Lifecycle events:
 | `submit` | Before a turn a person starts by submitting a compose draft; drives (`kj drive`), ticks, and drift wakes run none | Per-turn notifications (e.g., companion one-turn handoff view, storyteller reminders). |
 | `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). Operators persist a watch track across restarts with `kj transport autostart on --track '<track>'`. The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
 | `rotate` | Beat scheduler page-turn | Periodic context rotation. |
-| `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
+| `archive` | Before `kj context archive` or `kj character retire` commits | Leave the clock: the companion detaches from its track (`S10-detach.kai`). |
 | `done` | After an autonomous turn ends | Tell the supervisor how it ended and wake it (actor `S10-notify.kai`). Driven actor seats such as `actor` and `coder` ship this hook and load `builtin.turn:done`; interactive collaborator seats (`gemini`, `claude`, `astra`, `collaborator`) load no `done` tool and ship no hook. |
 
 For a worked example of how `create`, `tick` and `rotate` can give two
@@ -198,7 +198,7 @@ run with `kj ledger runs '<run-id>'`.
 ### `.kai` scripts vs. `.md` companion data
 - Only matching `.kai` files execute. Before running a verb, the kernel
   snapshots the `.kai` programs and records a durable run in `rc_runs` and
-  `rc_script_runs`.
+  `rc_run_scripts`.
 - `.md` files are data, never executed directly. Stance and primer scripts read
   their companion `.md` file at execution time:
   ```sh

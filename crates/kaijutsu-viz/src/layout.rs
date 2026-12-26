@@ -1,4 +1,4 @@
-//! Roster digits and the time-well browser share one placement.
+//! Roster digits and explicit ring seats for the context picker.
 //!
 //! Active lists pins in digit order. Recent lists up to ten open contexts
 //! by activity, including those beyond the last available digit. A digit is

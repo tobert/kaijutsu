@@ -949,7 +949,7 @@ impl MidiOut {
     /// real-time queue so it fires at the precise predicted beat time. Gated and
     /// (by default) on a *normal* (non-drum) channel so it sounds under any patch
     /// — GM channel-9 percussion is silent under game soundfonts (the FF4 one on
-    /// zorak has no drum kit), and a bare NoteOn on a sustaining patch would
+    /// one in use has no drum kit), and a bare NoteOn on a sustaining patch would
     /// drone. Sound + gate come from the per-client metronome config — a
     /// plain, kernel-owned file written through the file tools. Reuses
     /// the proven render-queue path, so it's audible exactly where the
@@ -1725,12 +1725,12 @@ mod tests {
     }
 
     /// Live ALSA loopback (needs `/dev/snd/seq`; `#[ignore]` so CI stays green —
-    /// run with `--ignored` on a box with the sequencer, e.g. zorak). Opens the
+    /// run with `--ignored` on a box with the sequencer). Opens the
     /// sink, subscribes a reader, schedules the CDEF phrase at a small lead, and
     /// asserts the four NoteOns arrive in ascending pitch.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn alsa_loopback_plays_the_phrase() {
         use alsa::seq::{Addr, EventType, PortCap, PortSubscribe, PortType};
         use std::ffi::CString;
@@ -1783,7 +1783,7 @@ mod tests {
     /// sequencer. `#[ignore]`d like its siblings.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn alsa_flush_context_removes_only_that_contexts_queued_events() {
         use alsa::seq::{Addr, EventType, PortCap, PortSubscribe, PortType};
         use std::ffi::CString;
@@ -1838,7 +1838,7 @@ mod tests {
     /// Live ALSA test: control cues travel over the device's subscribed `ctl:` port.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the moltar/zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn a_control_cue_rides_its_devices_subscribed_ctl_port() {
         use alsa::seq::{EventType, PortCap, PortType};
         use std::ffi::CString;
@@ -2044,7 +2044,7 @@ mod tests {
     /// in the observed graph — exercises `observe` without wiring anything.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn observe_sees_the_render_port_on_a_live_sequencer() {
         let out = MidiOut::open().expect("open ALSA sink");
         let render = out.addr();

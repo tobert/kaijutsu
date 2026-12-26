@@ -98,8 +98,7 @@ needs the frames before it, so frames must not be turn-scoped.
 4. On the next tick the kernel compares states and appends a frame, then drives
    the turn. `S10-drive.kai` loses the prompt text the frame replaces.
 
-The Bevy app would send the same two commands from its score panel. The tui
-sends settings and a key for each face. Neither needs its own design.
+The tui sends settings and a key for each face. It needs no design of its own.
 
 ## Order of work
 
@@ -109,7 +108,7 @@ sends settings and a key for each face. Neither needs its own design.
 3. **`kj stand set` and `kj stand react`**, with rows in the kernel database.
 4. **The musician tick** delivers frames.
 5. **Android**: clef control, three faces, the cursor.
-6. **Bevy and tui.**
+6. **The tui.**
 
 ## Not decided
 

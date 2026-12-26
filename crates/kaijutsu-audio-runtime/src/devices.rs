@@ -369,10 +369,6 @@ impl DevicePolicy {
         }
         None
     }
-
-    pub fn midi_excluded(&self, client_name: &str, port_name: &str) -> Option<&str> {
-        midi_pattern_hit(&self.midi.exclude, client_name, port_name)
-    }
 }
 
 /// The first of `patterns` that is `*` or a case-insensitive substring of the
@@ -409,8 +405,7 @@ impl MidiExclude {
 /// The rate audiod asks of every device that offers it. Rack gear and USB
 /// interfaces commonly run natively at 48 kHz and resample anything else
 /// (the bluebox plays only 48 kHz WAV files and its 44.1 kHz USB audio
-/// aliased before firmware 1.5.2). Its 44.1 kHz full-duplex wedged capture on
-/// spaceghost, 2026-12-19.
+/// aliased before firmware 1.5.2). Its 44.1 kHz full-duplex wedged capture.
 pub const PREFERRED_RATE: u32 = 48_000;
 
 /// The sample formats audiod opens streams in: PCM capture decodes these
@@ -638,7 +633,9 @@ Capture:
     #[test]
     fn midi_exclusion_matches_client_or_port_names() {
         let policy = DevicePolicy::parse("[midi]\nexclude = [\"midi through\"]\n").unwrap();
-        assert_eq!(policy.midi_excluded("Midi Through", "Midi Through Port-0"), Some("midi through"));
-        assert_eq!(policy.midi_excluded("KeyStep Pro", "KeyStep Pro MIDI 1"), None);
+        let exclude = MidiExclude::default();
+        exclude.set(policy.midi.exclude.clone());
+        assert_eq!(exclude.hit("Midi Through", "Midi Through Port-0").as_deref(), Some("midi through"));
+        assert_eq!(exclude.hit("KeyStep Pro", "KeyStep Pro MIDI 1"), None);
     }
 }

@@ -35,7 +35,6 @@ tiny-skia = "0.12"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "io-util"] }
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 usvg = "0.47"
 uuid.workspace = true

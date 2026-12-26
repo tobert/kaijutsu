@@ -36,9 +36,4 @@ impl ExecResult {
             output: None,
         }
     }
-
-    pub fn with_output_data(mut self, data: kaijutsu_types::OutputData) -> Self {
-        self.output = Some(data);
-        self
-    }
 }

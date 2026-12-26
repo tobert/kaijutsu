@@ -18,7 +18,7 @@ use kaijutsu_client::MidiExchangeRequest;
 
 
 /// device → its matched ports' backend addresses, in match order. The same
-/// shape (and the same source) as [`crate::dj::midi::MidiRoutes`]: the app's
+/// shape (and the same source) as [`crate::dj::midi::MidiRoutes`]: the client's
 /// matcher computes one picture and both the control-cue path and the
 /// exchange path route through it.
 pub type ExchangeRoutes = BTreeMap<String, Vec<String>>;
@@ -576,7 +576,7 @@ mod tests {
     /// Live ALSA end-to-end test: direct-addressed request + temporary reply subscription.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the moltar/zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn a_live_exchange_reaches_a_fake_device_and_collects_its_reply() {
         use alsa::seq::{Addr, PortCap, PortType};
         use std::ffi::CString;
@@ -668,7 +668,7 @@ mod tests {
     /// the hardware edge.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the moltar/zorak runner"]
+    #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on a host with one"]
     fn a_live_exchange_with_a_silent_device_times_out_loudly() {
         use alsa::seq::{PortCap, PortType};
         use std::ffi::CString;

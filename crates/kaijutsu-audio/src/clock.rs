@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn one_sample_converges_across_a_hundred_second_skew() {
-        // moltar's wallclock is 100.9 s behind zorak's; one ping is enough to
+        // The receiver's wallclock is 100.9 s behind the kernel's; one ping is enough to
         // learn that, because the round trip bounds the error, not the skew.
         let base = Instant::now();
         let local = 1_000 * S;

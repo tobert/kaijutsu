@@ -411,18 +411,8 @@ impl AuthorityService {
     /// What a context of `character` in `placement` is given and may hold:
     /// `Ok(None)` for a character that is not converted, `Err(reason)` for a
     /// converted one the kernel cannot place (no table, missing or malformed
-    /// file). The reason names the character, the placement and the file.
-    pub fn placement_authority(
-        &self,
-        db: &KernelDb,
-        character: PrincipalId,
-        placement: ContextPlacement,
-    ) -> Result<Option<PlacementAuthority>, String> {
-        self.placement_authority_with(db, character, placement, "nothing was created")
-    }
-
-    /// [`Self::placement_authority`] whose refusal says what the refused act
-    /// left undone (`outcome`), for callers that are not creating a context.
+    /// file). The reason names the character, the placement, the file and what
+    /// the refused act left undone (`outcome`).
     pub fn placement_authority_with(
         &self,
         db: &KernelDb,

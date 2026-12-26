@@ -1,9 +1,8 @@
-//! Presentation logic shared by kaijutsu's clients (`kaijutsu-app` and `kaijutsu-tui`).
+//! Presentation logic shared by kaijutsu's clients (`kaijutsu-tui`, the Android core).
 //!
 //! Stateless transforms mapping kernel data to display text, folds, markdown
 //! spans, and semantic tones (`format::BlockTone`, `markdown::SpanTone`).
 
-pub mod action;
 pub mod asks;
 pub mod beats;
 pub mod board;
@@ -15,4 +14,3 @@ pub mod format;
 pub mod kaish;
 pub mod markdown;
 pub mod reader;
-pub mod work;

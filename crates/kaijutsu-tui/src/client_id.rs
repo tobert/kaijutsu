@@ -2,7 +2,7 @@
 //!
 //! The kernel keys per-client view state (`setLastContext`/`getClientView`,
 //! the `client_views` row; `docs/shared-state.md`, "Retiring KV") by this id,
-//! so the TUI and the app on one machine never overwrite each other's "which
+//! so the TUI and another client on one machine never overwrite each other's "which
 //! context am I looking at." The id survives restarts, which the SSH identity
 //! does not: two terminals of one user share a principal.
 //!
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// File under `<data dir>/kaijutsu/` that holds this client's UUID. Separate
-/// from the app's `client-id`, so the two clients never share a row.
+/// from other clients' ids, so two clients never share a row.
 const CLIENT_ID_FILE: &str = "tui-client-id";
 
 /// The TUI's client id, seeded on first use. A read or write failure falls

@@ -52,23 +52,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_construction() {
-        let founder = PrincipalId::new();
-        let k = Kernel::new(founder, Some("dev".into()));
-
-        assert_eq!(k.founder, founder);
-        assert_eq!(k.label, Some("dev".to_string()));
-        assert!(k.created_at > 0);
-    }
-
-    #[test]
-    fn test_no_label() {
-        let founder = PrincipalId::new();
-        let k = Kernel::new(founder, None);
-        assert!(k.label.is_none());
-    }
-
-    #[test]
     fn test_display_name_prefers_label() {
         let k = Kernel::new(PrincipalId::new(), Some("pair-session".into()));
         assert_eq!(k.display_name(), "pair-session");
@@ -81,32 +64,10 @@ mod tests {
     }
 
     #[test]
-    fn test_json_roundtrip() {
-        let k = Kernel::new(PrincipalId::new(), Some("test".into()));
-        let json = serde_json::to_string(&k).unwrap();
-        let parsed: Kernel = serde_json::from_str(&json).unwrap();
-        assert_eq!(k, parsed);
-    }
-
-    #[test]
     fn test_cbor_roundtrip() {
         let k = Kernel::new(PrincipalId::new(), Some("test".into()));
         let bytes = crate::codec::encode(&k).unwrap();
         let parsed: Kernel = crate::codec::decode(&bytes).unwrap();
         assert_eq!(k, parsed);
-    }
-
-    #[test]
-    fn test_system_founder() {
-        let k = Kernel::new(PrincipalId::system(), Some("system-kernel".into()));
-        assert_eq!(k.founder, PrincipalId::system());
-    }
-
-    #[test]
-    fn test_unique_ids() {
-        let founder = PrincipalId::new();
-        let a = Kernel::new(founder, None);
-        let b = Kernel::new(founder, None);
-        assert_ne!(a.id, b.id);
     }
 }

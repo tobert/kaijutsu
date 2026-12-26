@@ -1,22 +1,17 @@
-# Kaijutsu Default Theme — Quiet Synthwave
+# Kaijutsu Default Theme: Quiet Synthwave
 #
-# The app-wide identity: plum-charcoal grounds, muted violet, rose, and cyan accents.
-# One identity, two lanes — these flat keys + [ansi]
-# are the sRGB UI lane; [scene.*] and [heroic] are the linear-HDR scene lane
-# (docs/newui.md). Colors are hex strings: "#rrggbb" or "#rrggbbaa" (with alpha).
+# The terminal client's palette: plum-charcoal grounds, muted violet, rose, and
+# cyan accents. It reads these keys and `[ansi]`, and ignores any other key.
+# Colors are hex strings: "#rrggbb" or "#rrggbbaa" (with alpha).
 
-# Base UI
+# Base
 bg = "#17141f"
-panel_bg = "#1d1926ff"
-fg = "#cec8d8"
-assistant_fg = "#a7c9df"
 fg_dim = "#a29aad"
 accent = "#b58ba7"
 accent2 = "#8bbbc4"
-border = "#393142"
 selection_bg = "#9c8bb233"
 
-# Row type colors (conversation left borders)
+# Tool call and result rows
 row_tool = "#9c8bb2"
 row_result = "#9c8bb2"
 
@@ -25,138 +20,7 @@ error = "#e28c99"
 warning = "#dfbd82"
 success = "#8fb5a1"
 
-# Mode colors (vim-style indicator text)
-mode_normal = "#9c8bb2"
-mode_insert = "#8fb5a1"
-mode_chat = "#8fb5a1"
-mode_shell = "#dfbd82"
-mode_visual = "#b58ba7"
-
-# Mode labels (dock HUD text)
-mode_label_normal = "NORMAL"
-mode_label_insert = "INSERT"
-mode_label_visual = "VISUAL"
-mode_label_shell = "SHELL"
-mode_label_constellation = "CONSTELLATION"
-mode_label_stack = "STACK"
-mode_label_input = "INPUT"
-
-# Cursor colors [r, g, b, a]
-cursor_normal = [0.643, 0.529, 1.000, 0.8]
-cursor_insert = [0.298, 0.878, 0.702, 0.9]
-cursor_visual = [1.000, 0.478, 0.851, 0.7]
-cursor_replace = [1.000, 0.700, 0.360, 0.85]
-
-# Frame structure
-frame_corner_size = 16.0
-frame_edge_thickness = 2.0
-frame_content_padding = 12.0
-
-# Frame colors
-frame_base = "#1d1926ff"
-frame_focused = "#8bbbc414"
-frame_insert = "#8fb5a114"
-frame_visual = "#b58ba714"
-frame_unfocused = "#17141fcc"
-frame_edge = "#39314299"
-
-# Frame shader params [intensity, _, _, _]
-frame_params_base = [0.0, 0.0, 0.0, 0.0]
-frame_params_focused = [0.3, 0.0, 0.0, 0.0]
-frame_params_unfocused = [0.0, 0.0, 0.0, 0.0]
-
-# Edge dimming [r, g, b, a] multipliers
-frame_edge_dim_unfocused = [0.5, 0.5, 0.5, 0.6]
-frame_edge_dim_focused = [1.0, 1.0, 1.0, 1.0]
-
-# Shader effects — glow
-effect_glow_radius = 0.0
-effect_glow_intensity = 0.0
-effect_glow_falloff = 2.0
-
-# Shader effects — sheen (subtle shine)
-effect_sheen_speed = 0.5
-effect_sheen_sparkle_threshold = 0.95
-
-# Shader effects — breathing (subtle pulse)
-effect_breathe_speed = 1.0
-effect_breathe_amplitude = 0.05
-
-# Shader effects — chasing border
-effect_chase_speed = 2.0
-effect_chase_width = 0.15
-effect_chase_glow_radius = 0.0
-effect_chase_glow_intensity = 0.0
-effect_chase_color_cycle = 0.0
-
-# Input area
-input_minimized_height = 48.0
-input_docked_height = 200.0
-input_overlay_width_pct = 0.6
-input_backdrop_color = "#17141fd9"
-
-# Font configuration
-font_rainbow = true
-font_mono = "Cascadia Code NF"
-font_serif = "Noto Serif"
-font_sans = "Noto Sans CJK JP"
-
-# MSDF text rendering quality
-msdf_hint_amount = 0.8
-msdf_stem_darkening = 0.15
-msdf_horz_scale = 1.1
-msdf_vert_scale = 0.6
-msdf_text_bias = 0.5
-# Tuned against correct premultiplied compositing (2026-08-12). The old 0.85
-# (<1 fattens fringes) compensated for a straight-alpha double-multiply bug
-# that darkened them; with that fixed, >1 tightens AA to perceptual coverage.
-msdf_gamma_correction = 1.6
-
-# Constellation view
-constellation_base_radius = 500.0
-constellation_ring_spacing = 550.0
-
-# Block borders
-block_border_tool_call = "#b49aeb99"
-block_border_tool_result = "#9c8bb233"
-block_border_error = "#e28c99b3"
-block_border_thinking = "#a29aad33"
-block_border_drift = "#9c8bb259"
-block_border_thickness = 1.0
-block_border_corner_radius = 2.0
-block_border_glow_radius = 0.0
-block_border_glow_intensity = 0.0
-text_glow_radius = 0.0
-text_glow_color = "#cec8d800"
-block_border_padding = 0.6
-block_spacing = 12.0
-
-# Compose block (input area)
-compose_border = "#393142"
-compose_bg = "#17141f"
-
-# Modal overlays
-modal_backdrop = "#00000099"
-
-# User/assistant text block borders (transparent = disabled)
-block_border_user = "#00000000"
-block_border_assistant = "#00000000"
-
-# Focus ring for the keyboard-focused conversation block (j/k) — cyan on
-# purpose, absent from the block-kind border palette above
-block_border_focus = "#8bbbc499"
-
-# Layout spacing
-indent_width = 24.0
-role_header_height = 20.0
-role_header_spacing = 4.0
-label_font_size = 11.0
-label_inset = 12.0
-label_pad = 6.0
-
-# ─── Tables below here (TOML: tables must come after all flat keys) ───
-
-# ANSI terminal colors
+# ANSI terminal colors (tables come after all flat keys)
 [ansi]
 black = "#16121f"
 red = "#ff5c8a"
@@ -174,123 +38,3 @@ bright_blue = "#bda4ff"
 bright_magenta = "#ff9ae4"
 bright_cyan = "#a5ecff"
 bright_white = "#ece7fa"
-
-# ─── The 3D scene lane (docs/newui.md, "Color") ──────────────────────────────
-# Identity hues as sRGB hex — the app linearizes them for the HDR pipeline.
-# Floor traces preserve their authored brightness up to [scene.tiers].crest.
-# The well deck, terraces, and [scene.post] update on theme reload.
-# Other room furniture picks up these colors on the next room entry.
-
-[scene.hues]
-bg = "#05070b"             # the octagon's void (room clear color)
-gold = "#ffe59e"           # the room's one metal
-brass = "#ddc489"          # sockets, pegs, jacks
-violet_glass = "#55386c"   # violet floor traces
-neon = "#ad95f3"           # the well's electric indigo-violet
-terrace = "#c4b3f9"        # terrace glyphs: paler tint of neon
-ask = "#fff5c2"            # a context with an approval ask pending
-trace_crimson = "#86424b"  # floor trace fabrics, one hue per fabric
-trace_cyan = "#3f737e"
-trace_green = "#598b6c"
-trace_gold = "#958159"
-table = "#32353f"          # structural near-blacks
-dark_surface = "#1d1e26"
-
-[scene.tiers]
-trim = 0.50          # gold architectural trim
-crest = 1.25         # ceiling for any decoration crest (>1.0 blooms softly)
-trough_wiring = 0.55 # floor traces at rest
-trough_pads = 0.65
-trough_subtle = 0.75 # the calmest breathers
-# invariant (tested): every trough × crest < 1.0
-
-[scene.gains]
-reading_border = 1.6
-hud_border = 1.8
-
-[scene.post]
-bloom_intensity = 0.22
-bloom_low_frequency_boost = 0.25
-# one of: tony_mc_mapface | aces | agx | blender_filmic | reinhard |
-#         reinhard_luminance | somewhat_boring | none
-tonemapper = "aces"
-
-[scene.lighting]
-# OPTIONAL hybrid lit-chamber mode (off = today's all-unlit room)
-lit_chamber = false
-chamber_roughness = 0.5      # wet-asphalt sheen on the lit shell surfaces
-chamber_reflectance = 0.3    # a small specular kick
-key_light_color = "#ffc58f"  # one warm key light at the well (~3200K)
-key_light_intensity = 5.0e8  # lumens; large — the room is ~1300 units, not metric
-key_light_range = 2000.0     # cutoff radius, covers the floor disc
-ambient_color = "#ffe6cc"    # faint warm fill on the chamber
-ambient_brightness = 150.0
-
-# ─── The heroic view (docs/newui.md) ─────────────────────────────────────────
-# Every field defaults cleanly if absent so existing host theme.toml files
-# continue to load without reseeding.
-
-[heroic]
-intensity = 0.6
-reduced_motion = false
-display_offset_ms = 0
-alarm_beats = 8.0            # alarm threshold until a performer has a measured lead
-lane_width = 1.0
-road_seconds = 20.0          # how much future the road shows
-units_per_second = 1.8       # 0.9 per beat at 120 bpm
-unselected_opacity = 0.3
-
-[heroic.framing]
-fov_degrees = 58.0
-horizon = 0.67               # fraction of frame height from the bottom
-strike_line = 0.11           # fraction of frame height from the bottom
-strike_width = 0.55          # fraction of frame width the strike line spans
-orbit_radians = 1.0          # how far the player may orbit left or right
-
-[heroic.hues]
-sky_top = "#06010f"          # also the clear color while the view is open
-sky_mid = "#1d0638"
-sky_low = "#5a0f6b"
-horizon = "#ff2e88"          # horizon glow and grid magenta
-fog = "#2a0845"
-ground = "#0d0221"
-hill_fill = "#12041f"
-rail = "#00f0ff"
-beat_line = "#234a66"
-sun = ["#ffe66d", "#ff5e8a", "#c800ff"]
-trouble = "#ff2020"
-now = "#ffffff"
-
-[heroic.rainbow]
-lightness = 0.78
-chroma_min = 0.02
-chroma_max = 0.20
-
-[heroic.fog]
-start = 18.0
-end = 55.0
-
-[heroic.sizes]
-note_radius = 0.34
-note_height = 0.14
-pad_radius = 0.38
-performer_radius = 0.3
-cage_scale = 1.24
-hover_height = 0.34
-hop_arc = 0.45
-fire_height = 3.4
-fire_offset = 0.35           # outside the road edge
-hill_width = 26.0
-hill_length = 64.0
-hill_inner_edge = 6.0        # from the road center
-sun_diameter = 20.0
-sun_distance = 60.0
-ring_radius = 4.5
-panel_size = [2.35, 1.75]
-panel_yaw_degrees = 16.0
-
-[heroic.durations_ms]
-hop = 150
-pad_pulse = 300
-instruction_fall = 700
-performer_flare = 800

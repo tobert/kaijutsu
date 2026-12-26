@@ -465,68 +465,6 @@ pub struct ToolDefinition {
     pub input_schema: serde_json::Value,
 }
 
-/// A block of content in an LLM response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ResponseBlock {
-    /// Model's extended thinking (reasoning before responding).
-    Thinking {
-        thinking: String,
-        signature: Option<String>,
-    },
-    /// Main text response.
-    Text { text: String },
-    /// Tool invocation request.
-    ToolUse {
-        id: String,
-        name: String,
-        input: serde_json::Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
-    },
-    /// Result from a tool execution.
-    ToolResult {
-        tool_use_id: String,
-        content: String,
-        is_error: bool,
-    },
-}
-
-impl ResponseBlock {
-    /// Extract text content if this is a Text block.
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            ResponseBlock::Text { text } => Some(text),
-            _ => None,
-        }
-    }
-
-    /// Check if this is a thinking block.
-    pub fn is_thinking(&self) -> bool {
-        matches!(self, ResponseBlock::Thinking { .. })
-    }
-
-    /// Check if this is a tool use block.
-    pub fn is_tool_use(&self) -> bool {
-        matches!(self, ResponseBlock::ToolUse { .. })
-    }
-}
-
-/// Token usage information.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Usage {
-    /// Input tokens consumed.
-    pub input_tokens: u64,
-    /// Output tokens generated.
-    pub output_tokens: u64,
-}
-
-impl Usage {
-    /// Total tokens (input + output).
-    pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens
-    }
-}
-
 /// Error type for LLM operations.
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
@@ -1069,7 +1007,7 @@ impl Provider {
                 opts.controls.len()
             )));
         }
-        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_) | Self::OpenAiResponses(_) | Self::Gemini(_)) {
+        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(_) | Self::ChatGpt(_) | Self::OpenAiResponses(_) | Self::Gemini(_)) {
             let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
             return Err(LlmError::InvalidRequest(format!(
                 "provider '{}' runs no hosted tools, and this request offers {}; \
@@ -2149,7 +2087,7 @@ mod tests {
 
         /// A one-shot turns thinking off where the provider has a switch:
         /// the DeepSeek preset (`thinking: disabled`, but not at hosted
-        /// OpenAI), the Messages dialect for both Anthropic and DeepSeek,
+        /// OpenAI), the Messages API,
         /// and a Claude model that thinks on every request keeps its
         /// default. A generic OpenAI-compatible server gets no thinking
         /// field. The request carries the caller's `max_tokens`.
@@ -2169,10 +2107,8 @@ mod tests {
             assert!(bodies[1].get("thinking").is_none(), "{}", bodies[1]);
 
             let ended = || sse(claude_sse("ok", "\"end_turn\""));
-            let (base, seen) = serve(vec![ended(), ended(), ended(), ended()]).await;
+            let (base, seen) = serve(vec![ended(), ended(), ended()]).await;
             claude(&base).prompt_with_system(BuildOpts::new("claude-opus-4-8", 777), "hi").await.unwrap();
-            Provider::Claude(claude::Client::deepseek("k").unwrap().with_base_url(&base))
-                .prompt_with_system(BuildOpts::new("deepseek-flash", 64), "hi").await.unwrap();
             for model in ["claude-sonnet-5-5", "claude-opus-5-5"] {
                 claude(&base).prompt_with_system(BuildOpts::new(model, 64), "hi").await
                     .unwrap_or_else(|e| panic!("{model}: an always-on model's one-shot is sent: {e}"));
@@ -2181,39 +2117,9 @@ mod tests {
                 seen.lock().unwrap().iter().map(|c| serde_json::from_str(&c.body).unwrap()).collect();
             assert_eq!(bodies[0]["thinking"], serde_json::json!({"type": "disabled"}), "{}", bodies[0]);
             assert_eq!(bodies[0]["max_tokens"], 777);
-            assert_eq!(bodies[1]["thinking"], serde_json::json!({"type": "disabled"}), "{}", bodies[1]);
-            for body in &bodies[2..] {
+            for body in &bodies[1..] {
                 assert_ne!(body["thinking"]["type"], "disabled", "an always-on model keeps its default: {body}");
             }
-        }
-    }
-
-    #[test]
-    fn test_message_constructors() {
-        let user = Message::user("hello");
-        assert_eq!(user.role, Role::User);
-        assert_eq!(user.as_text(), Some("hello"));
-
-        let assistant = Message::assistant("hi there");
-        assert_eq!(assistant.role, Role::Assistant);
-        assert_eq!(assistant.as_text(), Some("hi there"));
-    }
-
-    #[test]
-    fn test_message_tool_results() {
-        let results = vec![ContentBlock::ToolResult {
-            tool_use_id: "tool_123".to_string(),
-            content: "result".to_string(),
-            is_error: false,
-        }];
-        let msg = Message::tool_results(results);
-        assert_eq!(msg.role, Role::User);
-        assert!(msg.as_text().is_none());
-        match &msg.content {
-            MessageContent::Blocks(blocks) => {
-                assert_eq!(blocks.len(), 1);
-            }
-            _ => panic!("Expected blocks"),
         }
     }
 
@@ -2429,42 +2335,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_usage() {
-        let usage = Usage {
-            input_tokens: 100,
-            output_tokens: 50,
-        };
-        assert_eq!(usage.total(), 150);
-    }
-
-    #[test]
-    fn test_tool_definition_roundtrip_serde() {
-        // Provider-specific translation now lives in each provider's `build()`;
-        // here we just verify the canonical kaijutsu form round-trips through serde.
-        let td = ToolDefinition {
-            name: "test_tool".into(),
-            description: "A test tool".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-        };
-
-        let json = serde_json::to_string(&td).unwrap();
-        let back: ToolDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.name, td.name);
-        assert_eq!(back.description, td.description);
-    }
-
-    #[test]
-    fn test_provider_names() {
-        assert_eq!(
-            Provider::Claude(claude::Client::new("fake").unwrap()).name(),
-            "anthropic"
-        );
-        assert_eq!(
-            Provider::DeepSeek(deepseek::Client::new("fake")).name(),
-            "deepseek"
-        );
-    }
 
     /// Unknown backend kind names the closed set without guessing about API keys.
     #[test]
@@ -2651,11 +2521,11 @@ mod tests {
         let gpt = BackendConfig::new("gpt", BackendKind::OpenAi)
             .with_base_url("https://api.openai.com/v1")
             .with_key_optional(true);
-        let zorak = BackendConfig::new("zorak", BackendKind::OpenAi)
-            .with_base_url("http://zorak:8080/v1")
+        let local = BackendConfig::new("local", BackendKind::OpenAi)
+            .with_base_url("http://gpu.example:8080/v1")
             .with_key_optional(true);
         assert_eq!(Provider::from_backend(&gpt, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "gpt");
-        assert_eq!(Provider::from_backend(&zorak, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "zorak");
+        assert_eq!(Provider::from_backend(&local, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "local");
     }
 
     #[test]

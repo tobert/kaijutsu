@@ -23,7 +23,6 @@ pub mod blocks;
 pub mod block_tools;
 pub mod buffers_db;
 pub mod cc_inbox;
-pub mod image;
 pub mod config_seed;
 pub mod continuation;
 pub(crate) mod council;
@@ -156,9 +155,8 @@ pub use llm::{
     Message as LlmMessage,
     ModelAlias,
     ModelInfo,
-    ResponseBlock,
     SlotTunables,
-    // Provider dispatch (replaces rig-shaped RigProvider/RigStreamAdapter)
+    // Provider dispatch
     Provider,
     ProviderStream,
     Role as LlmRole,
@@ -167,7 +165,6 @@ pub use llm::{
     StreamEvent,
     // Tool definitions
     ToolDefinition as LlmToolDefinition,
-    Usage as LlmUsage,
     // Conversation session
     ConversationMailbox,
     // Hydration

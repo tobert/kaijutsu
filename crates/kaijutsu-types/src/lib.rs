@@ -1,7 +1,7 @@
 //! Shared identity and block types for Kaijutsu.
 //!
-//! This crate is the relational foundation: typed IDs, principals, credentials,
-//! blocks, kernels, and context metadata. It has **no internal kaijutsu
+//! This crate is the relational foundation: typed IDs, principals, blocks,
+//! kernels, and context metadata. It has **no internal kaijutsu
 //! dependencies** — a pure leaf crate that other crates build on.
 //!
 //! # Entity-Relationship Overview
@@ -13,7 +13,6 @@
 //!
 //! PrincipalId ← user, model, or system; the given name it reads as is
 //!     `characters.name`, the kernel-owned sheet (docs/character.md)
-//!     └── authenticates via Credential (fingerprint → PrincipalId)
 //!     └── founds Kernel
 //!     └── joins Kernel as peer
 //!     └── creates Context (within a kernel)
@@ -59,13 +58,11 @@ pub mod kernel;
 /// Only provider keys may open this SSH subsystem.
 pub const SSH_KAISHD_SUBSYSTEM: &str = "kaijutsu-kaishd";
 pub mod paths;
-pub mod principal;
 pub mod refusal;
 pub mod session;
 pub mod shell_envelope;
 pub mod share;
 pub mod summary;
-pub mod theme;
 pub mod tick;
 pub mod timeout;
 pub mod track;
@@ -149,7 +146,6 @@ pub use ids::{
 };
 pub use ids::{PrefixError, PrefixResolvable, resolve_context_prefix, resolve_prefix};
 pub use kernel::Kernel;
-pub use principal::{Credential, CredentialKind};
 pub use ask::{
     AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskDecision, AskDetail, AskEnv, AskFilter, AskOrigin, AskReassignment, AskSummary, AskVerdict, AskView, PrincipalRef,
     Remember, RememberResult, RememberScope,

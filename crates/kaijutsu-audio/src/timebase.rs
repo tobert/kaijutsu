@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_hundred_second_skew_is_reported_and_still_folds() {
-        // The moltar↔zorak case: the kernel's stamps land 100.9s in this
+        // Hosts 100.9 s apart: the kernel's stamps land 100.9s in this
         // receiver's future. Music must not stop for it — the ref folds at
         // receipt, exactly as an unstamped one does — but `skew` reports it
         // so a consumer can count it.

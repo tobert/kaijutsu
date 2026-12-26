@@ -186,25 +186,6 @@ impl NoteName {
         ]
     }
 
-    /// Create from semitone offset (0-11), preferring sharps for chromatic notes
-    pub fn from_semitone(semitone: i8) -> (NoteName, Option<Accidental>) {
-        match semitone.rem_euclid(12) {
-            0 => (NoteName::C, None),
-            1 => (NoteName::C, Some(Accidental::Sharp)),
-            2 => (NoteName::D, None),
-            3 => (NoteName::D, Some(Accidental::Sharp)),
-            4 => (NoteName::E, None),
-            5 => (NoteName::F, None),
-            6 => (NoteName::F, Some(Accidental::Sharp)),
-            7 => (NoteName::G, None),
-            8 => (NoteName::G, Some(Accidental::Sharp)),
-            9 => (NoteName::A, None),
-            10 => (NoteName::A, Some(Accidental::Sharp)),
-            11 => (NoteName::B, None),
-            _ => unreachable!(),
-        }
-    }
-
     /// Parse from string (case-insensitive)
     pub fn parse(s: &str) -> Option<NoteName> {
         match s.to_uppercase().as_str() {
@@ -500,18 +481,6 @@ impl Note {
             decorations: Vec::new(),
         }
     }
-
-    /// Convert to MIDI pitch number (middle C = 60)
-    /// Does not account for key signature - caller must handle that
-    pub fn to_midi_pitch(&self) -> u8 {
-        let base = self.pitch.to_semitone();
-        // ABC octave 0 (uppercase C-B) = MIDI 60-71 (middle C octave), matching
-        // the live MIDI generator and engraver: base + (octave + 5) * 12.
-        let octave_offset = (self.octave + 5) * 12;
-        let acc_offset = self.accidental.map(|a| a.to_semitone_offset()).unwrap_or(0);
-
-        ((base as i16) + (octave_offset as i16) + (acc_offset as i16)).clamp(0, 127) as u8
-    }
 }
 
 /// Note duration as a ratio of the unit length
@@ -666,38 +635,6 @@ pub enum Dynamic {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_note_to_midi_pitch() {
-        // ABC convention (matches the live MIDI/engrave paths): uppercase `C`
-        // is middle C, octave 0 → MIDI 60. Lowercase `c` is octave 1 → 72.
-        let middle_c = Note::new(NoteName::C, 0);
-        assert_eq!(middle_c.to_midi_pitch(), 60);
-
-        // Lowercase c (octave 1) is the octave above middle C.
-        let high_c = Note::new(NoteName::C, 1);
-        assert_eq!(high_c.to_midi_pitch(), 72);
-
-        // C, (octave -1) is the octave below middle C.
-        let low_c = Note::new(NoteName::C, -1);
-        assert_eq!(low_c.to_midi_pitch(), 48);
-
-        // C,, (octave -2).
-        let very_low_c = Note::new(NoteName::C, -2);
-        assert_eq!(very_low_c.to_midi_pitch(), 36);
-    }
-
-    #[test]
-    fn test_note_with_accidental() {
-        let mut c_sharp = Note::new(NoteName::C, 0);
-        c_sharp.accidental = Some(Accidental::Sharp);
-        assert_eq!(c_sharp.to_midi_pitch(), 61);
-
-        // B, with a flat is the Bb just below middle C → MIDI 58.
-        let mut b_flat = Note::new(NoteName::B, -1);
-        b_flat.accidental = Some(Accidental::Flat);
-        assert_eq!(b_flat.to_midi_pitch(), 58);
-    }
 
     #[test]
     fn test_duration_to_ticks() {

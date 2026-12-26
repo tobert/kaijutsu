@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Toolkit-free presentation logic shared by kaijutsu's clients: block → text, markdown → spans, kaish syntax, the action vocabulary, beat phasors"
+description = "Toolkit-free presentation logic shared by kaijutsu's clients: block → text, markdown → spans, kaish syntax, beat phasors"
 
 [lints]
 workspace = true
@@ -20,7 +20,6 @@ kaish = ["dep:kaish-kernel", "dep:kaish-types"]
 kaijutsu-types.workspace = true
 kaijutsu-diff.workspace = true
 kaijutsu-audio.workspace = true
-kaijutsu-hyoushigi.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
 strum.workspace = true

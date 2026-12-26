@@ -21,31 +21,6 @@ use self::stream::StateMachine;
 
 const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
-const DEEPSEEK_MESSAGES_BASE_URL: &str = "https://api.deepseek.com/anthropic";
-
-/// Which server speaks the Messages wire. The wire shape is the same; the
-/// dialects differ in what the server accepts, so each difference is one
-/// method here and one branch where it applies.
-///
-/// - `Anthropic`: `api.anthropic.com` and compatible gateways.
-/// - `DeepSeek`: `api.deepseek.com/anthropic`. It has no `GET /v1/models`
-///   (404), takes `thinking` as `enabled` or `disabled` only, ignores
-///   `cache_control`, and takes sampling parameters beside thinking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dialect {
-    Anthropic,
-    DeepSeek,
-}
-
-impl Dialect {
-    /// The provider label on request dumps.
-    fn provider_label(self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::DeepSeek => "deepseek-messages",
-        }
-    }
-}
 
 /// Anthropic Claude client.
 ///
@@ -72,7 +47,6 @@ pub struct Client {
     /// only for a client built directly rather than by
     /// `Provider::from_backend`.
     endpoint: Option<Arc<Endpoint>>,
-    dialect: Dialect,
     /// Removed from every error text.
     key: Secret,
 }
@@ -112,23 +86,8 @@ impl Client {
             base_url,
             request_timeout: None,
             endpoint: None,
-            dialect: Dialect::Anthropic,
             key: Secret::new(&api_key),
         })
-    }
-
-    /// A client for DeepSeek's Messages endpoint,
-    /// `https://api.deepseek.com/anthropic`. Auth is the same `x-api-key`
-    /// header; `anthropic-version` is sent and ignored.
-    pub fn deepseek(api_key: impl Into<String>) -> LlmResult<Self> {
-        let mut client = Self::new(api_key)?.with_base_url(DEEPSEEK_MESSAGES_BASE_URL);
-        client.dialect = Dialect::DeepSeek;
-        Ok(client)
-    }
-
-    /// The dialect this client speaks.
-    pub fn dialect(&self) -> Dialect {
-        self.dialect
     }
 
     /// Take a slot from `endpoint` before each `/v1/messages` request.
@@ -164,18 +123,15 @@ impl Client {
 
     /// Model IDs surfaced by this provider.
     pub fn available_models(&self) -> Vec<&'static str> {
-        match self.dialect {
-            Dialect::Anthropic => vec![
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
-                "claude-haiku-5-5",
-                "claude-opus-4-8",
-                "claude-opus-4-7",
-                "claude-sonnet-4-6",
-                "claude-haiku-4-5-20251001",
-            ],
-            Dialect::DeepSeek => vec!["deepseek-flash", "deepseek-v4-pro"],
-        }
+        vec![
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+        ]
     }
 
     /// The request options a one-shot prompt runs with: thinking off, since
@@ -183,7 +139,7 @@ impl Client {
     /// `max_tokens`. A model that thinks on every request refuses thinking
     /// off, so it keeps its default.
     pub fn one_shot_opts(&self, mut opts: BuildOpts) -> BuildOpts {
-        if self.dialect == Dialect::DeepSeek || !types::Thinking::is_always_on(&opts.model) {
+        if !types::Thinking::is_always_on(&opts.model) {
             opts.thinking_style = Some("off".into());
         }
         opts
@@ -201,13 +157,13 @@ impl Client {
         opts: BuildOpts,
         messages: Vec<Message>,
     ) -> LlmResult<Stream> {
-        let mut body = build::build_request(&opts, &messages, true, self.dialect)?;
+        let mut body = build::build_request(&opts, &messages, true)?;
         // Provider-tailored knob (the reason this client is bespoke):
         // resolves opts's thinking_style/thinking_budget/effort cascade
         // (model-gated adaptive default when unset) and strips
         // temperature/top_p when thinking ends up on — see
         // `build::apply_thinking`.
-        build::apply_thinking(&mut body, &opts, self.dialect)?;
+        build::apply_thinking(&mut body, &opts)?;
 
         let slot = crate::llm::endpoint::take_for_request(self.endpoint.as_ref(), self.slot_wait()).await?;
         let mut request = self
@@ -222,7 +178,7 @@ impl Client {
             request = request.timeout(timeout);
         }
         crate::llm::request_dump::record(
-            opts.trace.as_deref(), self.dialect.provider_label(), &opts.model, &self.base_url,
+            opts.trace.as_deref(), "anthropic", &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
         let response = request.send().await.map_err(|e| transport_error(e, &self.key))?;
@@ -610,15 +566,6 @@ data: {\"type\":\"message_stop\"}
         assert!(!events.iter().any(|e| matches!(e, StreamEvent::TextEnd)), "the stream stopped at the error: {events:?}");
         let (_, status) = endpoint.status().cooldown.expect("cooling down");
         assert_eq!(status, 503);
-    }
-
-    #[tokio::test]
-    async fn the_deepseek_preset_points_at_the_messages_endpoint() {
-        let client = Client::deepseek("k").unwrap();
-        assert_eq!(client.base_url, "https://api.deepseek.com/anthropic");
-        assert_eq!(client.dialect(), Dialect::DeepSeek);
-        assert_eq!(client.available_models(), vec!["deepseek-flash", "deepseek-v4-pro"]);
-        assert_eq!(Client::new("k").unwrap().dialect(), Dialect::Anthropic);
     }
 
     /// An API key that a server echoes back stays out of every error: a

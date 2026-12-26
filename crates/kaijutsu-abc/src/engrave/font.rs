@@ -22,7 +22,6 @@ pub struct FontCache {
 }
 
 struct Glyph {
-    outline: BezPath,
     svg: String,
     ink: Rect,
     advance: f64,
@@ -77,7 +76,6 @@ impl FontCache {
                 svg: path_data(&outline, 0),
                 ink: outline.bounding_box(),
                 advance: f64::from(metrics.advance_width(glyph).unwrap_or(0.0)),
-                outline,
             })
         }).collect();
         FontCache { glyphs, upem }
@@ -88,19 +86,9 @@ impl FontCache {
         self.glyphs.get(&codepoint).map(|g| g.svg.as_str())
     }
 
-    /// The outline of a glyph.
-    pub fn glyph_bezpath(&self, codepoint: u32) -> Option<&BezPath> {
-        self.glyphs.get(&codepoint).map(|g| &g.outline)
-    }
-
     /// The box around a glyph's outline.
     pub fn glyph_ink(&self, codepoint: u32) -> Option<Rect> {
         self.glyphs.get(&codepoint).map(|g| g.ink)
-    }
-
-    /// The advance width of a glyph.
-    pub fn glyph_advance(&self, codepoint: u32) -> Option<f64> {
-        self.glyphs.get(&codepoint).map(|g| g.advance)
     }
 
     /// Font units per em. One em is four staff spaces.
@@ -117,9 +105,4 @@ impl FontCache {
 /// The font cache, loaded on first use.
 pub fn font_cache() -> &'static FontCache {
     FONT_CACHE.get_or_init(FontCache::load)
-}
-
-/// The embedded font file, for consumers that rasterize it themselves.
-pub fn font_bytes() -> &'static [u8] {
-    BRAVURA_OTF
 }

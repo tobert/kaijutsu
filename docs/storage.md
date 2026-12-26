@@ -75,7 +75,7 @@ not the stored rows.
 
 ### What it cost
 
-Measured on a stopped copy of zorak's database on 2026-12-21:
+Measured on a stopped copy of the live database on 2026-12-21:
 
 | | Size | Rows |
 |---|---|---|
@@ -415,7 +415,7 @@ Each step ships and is verified alone.
    killed at each point of an edit and a save.
 4. **Block tables and `documents.version`, written alongside the journal.**
    A check at load compares rows with the replayed document, including
-   order, and fails loudly on a difference. Run on zorak for some days.
+   order, and fails loudly on a difference. Run on the live kernel for some days.
 5. **Load from rows.** The journal is still written, as the rollback.
 6. **Text by read.** Add `readText`; clients move to it; the flusher
    replaces the per-delta transaction; `textAppended` leaves the wire.

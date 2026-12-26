@@ -1,9 +1,8 @@
 //! The diff screen — the second full-screen surface.
 //!
 //! **Nothing on the wire opens a diff view.** `kj diff` authors a block whose
-//! `ContentType` is `Diff`, and a client decides for itself to open on it; the
-//! Bevy app does that with `v` on a focused block. The TUI's gesture is
-//! `Ctrl+A v`, which opens on the reader's block: the diff at or above the
+//! `ContentType` is `Diff`, and a client decides for itself to open on it. The
+//! TUI's gesture is `Ctrl+A v`, which opens on the reader's block: the diff at or above the
 //! reader's line, the newest on the live tail. The other is `--diff <a> [b]`, which runs `kj diff` at startup and opens on
 //! its output.
 //!

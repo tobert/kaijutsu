@@ -61,7 +61,6 @@ pub struct FlowMessage<T> {
     pub topic: &'static str,
     pub payload: T,
     pub timestamp: Instant,
-    pub sender: Option<String>,
     /// Per-subscription, per-lane monotonic sequence number (starts at 1; 0 if unqueued).
     /// Gaps on [`TopicClass::Ordered`] only occur on termination; gaps on [`TopicClass::Timing`]
     /// indicate dropped beats.
@@ -76,18 +75,6 @@ impl<T: HasSubject> FlowMessage<T> {
             topic,
             payload,
             timestamp: Instant::now(),
-            sender: None,
-            seq: 0,
-            group_end: true,
-        }
-    }
-
-    pub fn with_sender(topic: &'static str, payload: T, sender: impl Into<String>) -> Self {
-        Self {
-            topic,
-            payload,
-            timestamp: Instant::now(),
-            sender: Some(sender.into()),
             seq: 0,
             group_end: true,
         }
@@ -377,10 +364,6 @@ impl BlockFlow {
                 OpSource::Local
             }
         }
-    }
-
-    pub fn is_local(&self) -> bool {
-        self.source() == OpSource::Local
     }
 
     pub fn kind(&self) -> BlockFlowKind {
@@ -731,11 +714,7 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
 impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
     /// Publish a payload (non-blocking). Returns the number of accepting subscriptions.
     pub fn publish(&self, payload: T) -> usize {
-        self.dispatch(payload, None)
-    }
-
-    pub fn publish_with_sender(&self, payload: T, sender: impl Into<String>) -> usize {
-        self.dispatch(payload, Some(sender.into()))
+        self.dispatch(payload)
     }
 
     /// Publish an atomic group of ordered events without interleaving other publishers.
@@ -749,9 +728,8 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
         self.dispatch_messages(&messages)
     }
 
-    fn dispatch(&self, payload: T, sender: Option<String>) -> usize {
-        let mut message = FlowMessage::new(payload.subject(), payload);
-        message.sender = sender;
+    fn dispatch(&self, payload: T) -> usize {
+        let message = FlowMessage::new(payload.subject(), payload);
         self.dispatch_messages(std::slice::from_ref(&message))
     }
 
@@ -964,7 +942,6 @@ impl<T: Clone + Send + 'static> std::fmt::Debug for Subscription<T> {
         }
     }
 }
-
 
 // Turn Flow Events
 

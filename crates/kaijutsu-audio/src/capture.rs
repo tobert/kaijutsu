@@ -26,7 +26,7 @@ pub const MIDI_CAPTURE_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureEvent {
     /// Wall-clock receipt time, nanoseconds since the UNIX epoch. The kernel
-    /// maps this onto the track grid at commit (thin client — the app never
+    /// maps this onto the track grid at commit (thin client — a client never
     /// computes ticks), keeping the residual as micro-timing metadata.
     pub epoch_ns: u64,
     /// Source lane key, ALSA-address-shaped for ALSA sources (`"24:0"`,

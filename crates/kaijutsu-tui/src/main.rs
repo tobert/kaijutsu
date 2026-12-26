@@ -4,8 +4,8 @@
 //! # against a kaijutsu-server on localhost:2222
 //! kaijutsu-tui
 //!
-//! # a named context on zorak
-//! kaijutsu-tui --host zorak --context kaijutsu
+//! # a named context on another host
+//! kaijutsu-tui --host kernel.example --context kaijutsu
 //! ```
 //!
 //! **stdout is the screen.** Diagnostics go to a log file under the

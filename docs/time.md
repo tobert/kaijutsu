@@ -4,7 +4,7 @@ Kaijutsu's timing substrate (`hyoushigi`) coordinates model turns, musical compo
 
 ## The one timebase
 
-- **Scheduled-periodic kernel beat grid:** The kernel beat scheduler drives the canonical beat grid from `metronome.toml`, emitting discrete ticks at a configured tempo and meter (for example, 120 BPM, 4/4).
+- **Scheduled-periodic kernel beat grid:** The kernel beat scheduler drives the canonical beat grid, emitting discrete ticks at each track's tempo (`kj transport tempo`). `metronome.toml` configures the sink's click, not the grid.
 - **Emission wall-clock stamps:** Every clock emission and cue carries a wall-clock `Instant` alongside its logical tick so downstream sinks can measure latency and drift.
 - **Sink back-dating:** Sinks back-date events from hardware or network sources by measured offset and buffer latency to align them with their logical beat position.
 - **Stale event rejection:** Observations or inputs arriving after their target tick window has closed are rejected.
@@ -74,9 +74,9 @@ only if the stored track was playing. A stopped watch stays stopped.
 To verify the next tick, find its run ID with `kj ledger runs --context '<context>' --verb tick`,
 then check `script_count` and each script's exit code with `kj ledger runs '<run-id>'`.
 
-To watch a musician in Bevy, run `kj transport list` and open the context
-in the SCORE column with `kj context switch '<score-id>'`. Conversation
-engraves the ABC source inline. Scripts can read the full score context ID and
+To watch a musician in the TUI, run `kj transport list` and open the context
+in the SCORE column with `kj context switch '<score-id>'`. Press `Ctrl+A` then
+`s` to see the nearest ABC score engraved. Scripts can read the full score context ID and
 playhead with `kj transport list --details --json`. The musician's own context holds its
 instructions and turns. While waiting for the first staff, use
 `kj transport work --track '<track>'` to see whether a phrase has started,

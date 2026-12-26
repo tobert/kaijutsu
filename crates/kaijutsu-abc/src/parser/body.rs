@@ -26,22 +26,7 @@ fn skip_spaces(input: &mut &str) -> usize {
     start_len - input.len()
 }
 
-/// Parse the body section of an ABC tune. Test-only thin wrapper over
-/// [`parse_body_with_voices`] that discards the inline voice defs — the
-/// production path always wants the voices, so only the unit tests below
-/// use this shape.
-#[cfg(test)]
-pub fn parse_body(
-    input: &str,
-    collector: &mut FeedbackCollector,
-    mode: ParseMode,
-    linebreak: LinebreakMode,
-    user_symbols: &mut HashMap<char, String>,
-) -> Vec<Element> {
-    parse_body_with_voices(input, collector, mode, linebreak, user_symbols).0
-}
-
-/// Like [`parse_body`], but also returns any voice definitions discovered
+/// Parse a tune body. Also returns any voice definitions discovered
 /// inline in the body — `V:T clef=bass name="Tenor"` switch lines that
 /// carry attributes. The caller merges these into the header's voice
 /// defs so the layout can resolve each voice's clef even when the tune
@@ -1151,7 +1136,7 @@ mod tests {
     #[test]
     fn test_parse_simple_body() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("CDEF|", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("CDEF|", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let notes: Vec<_> = elements
             .iter()
@@ -1168,7 +1153,7 @@ mod tests {
     #[test]
     fn test_parse_bar_types() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("|:C:|D||E|]", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("|:C:|D||E|]", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let bars: Vec<_> = elements
             .iter()
@@ -1187,7 +1172,7 @@ mod tests {
     #[test]
     fn test_parse_triplet() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("(3CDE", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("(3CDE", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let tuplets: Vec<_> = elements
             .iter()
@@ -1212,7 +1197,7 @@ mod tests {
         // instead of erroring — the same silent-zero class as the
         // `C/0` / `M:4/0` denominators, one site further along.
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("(3:0cde", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("(3:0cde", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let tuplets: Vec<_> = elements
             .iter()
@@ -1235,7 +1220,7 @@ mod tests {
     #[test]
     fn test_parse_grace_notes() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("{g}A", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("{g}A", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let graces: Vec<_> = elements
             .iter()
@@ -1248,7 +1233,7 @@ mod tests {
     #[test]
     fn test_parse_acciaccatura() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("{/g}A", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("{/g}A", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let graces: Vec<_> = elements
             .iter()
@@ -1265,7 +1250,7 @@ mod tests {
     #[test]
     fn test_parse_decorations() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body(".C~D!trill!E", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices(".C~D!trill!E", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let decorations: Vec<_> = elements
             .iter()
@@ -1281,7 +1266,7 @@ mod tests {
     #[test]
     fn test_parse_inline_field() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("CD[M:3/4]EF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("CD[M:3/4]EF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let fields: Vec<_> = elements
             .iter()
@@ -1299,7 +1284,7 @@ mod tests {
     #[test]
     fn test_parse_comments() {
         let mut collector = FeedbackCollector::new();
-        let elements = parse_body("CD % comment\nEF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let elements = parse_body_with_voices("CD % comment\nEF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         let notes: Vec<_> = elements
             .iter()
@@ -1317,7 +1302,7 @@ mod tests {
         use crate::feedback::FeedbackLevel;
 
         let mut collector = FeedbackCollector::new();
-        let _elements = parse_body("CD\n%%MIDI program 56\nEF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new());
+        let _elements = parse_body_with_voices("CD\n%%MIDI program 56\nEF", &mut collector, ParseMode::Generous, LinebreakMode::Eol, &mut HashMap::new()).0;
 
         // Should have a warning about %%MIDI in body
         let warnings: Vec<_> = collector

@@ -361,7 +361,7 @@ fn capture_loop(
             Err(e) => {
                 // ENOSPC = kernel-side queue overrun: events were lost. Loud,
                 // then keep listening — the ring's lost-counting covers the
-                // Bevy side; this covers the ALSA side.
+                // receiver; this covers the ALSA side.
                 warn!("MIDI ear: event_input error (events may be lost): {e}");
                 if e.errno() == libc::ENOSPC { tx.losses.fetch_add(1, Ordering::Relaxed); continue; }
                 if e.errno() == libc::EINTR { continue; }
@@ -434,7 +434,7 @@ fn capture_loop(
                     discontinuities: est.discontinuities,
                 };
                 if tx.send(msg).is_err() {
-                    return; // Bevy side is gone — shut the ear down.
+                    return; // the receiver is gone — shut the ear down.
                 }
             }
         }
@@ -456,7 +456,7 @@ fn capture_loop(
             bytes,
         };
         if tx.send(EarEvent::Capture { event, observed_at }).is_err() {
-            return; // Bevy side is gone — shut the ear down.
+            return; // the receiver is gone — shut the ear down.
         }
     }
 }
