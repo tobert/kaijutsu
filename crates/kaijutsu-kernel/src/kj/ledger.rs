@@ -395,7 +395,8 @@ enum LedgerCommand {
     /// Result reviews include captured execution and the settled result, even
     /// when the command authored no transcript pair.
     Show {
-        /// Ask ids to show. Multiple ids use compact mode.
+        /// Ask ids to show. Multiple ids show in the compact form, so they
+        /// take neither --verbose nor --json.
         /// Request ids come from `kj ledger list`.
         #[arg(required = true)]
         request_ids: Vec<String>,
@@ -404,11 +405,8 @@ enum LedgerCommand {
         /// never itself a gate. Off by default.
         #[arg(long)]
         signals: bool,
-        /// Kept for compatibility; compact output is now the default.
-        #[arg(long, conflicts_with_all = ["verbose", "json"])]
-        compact: bool,
         /// Show the full text view and attach structured `.data`.
-        #[arg(long, alias = "full")]
+        #[arg(long)]
         verbose: bool,
         /// Attach structured `.data` for `--json` callers.
         #[arg(long)]
@@ -434,11 +432,8 @@ enum LedgerCommand {
         /// ask still stands.
         #[arg(long, requires = "remember")]
         family: bool,
-        /// Kept for compatibility; compact single-line receipts are now the default.
-        #[arg(long, conflicts_with_all = ["verbose", "json"])]
-        compact: bool,
         /// Show the full receipt text and attach structured `.data`.
-        #[arg(long, alias = "full")]
+        #[arg(long)]
         verbose: bool,
         /// Attach structured `.data` for `--json` callers.
         #[arg(long)]
@@ -465,11 +460,8 @@ enum LedgerCommand {
         /// with --remember or --reason.
         #[arg(long, conflicts_with_all = ["remember", "reason"])]
         cancelled: bool,
-        /// Kept for compatibility; compact single-line receipts are now the default.
-        #[arg(long, conflicts_with_all = ["verbose", "json"])]
-        compact: bool,
         /// Show the full receipt text and attach structured `.data`.
-        #[arg(long, alias = "full")]
+        #[arg(long)]
         verbose: bool,
         /// Attach structured `.data` for `--json` callers.
         #[arg(long)]
@@ -626,13 +618,13 @@ impl KjDispatcher {
             LedgerCommand::List { history, limit, since, origin, status, signals, answerable } => {
                 self.ledger_list(history, limit, since.as_deref(), origin, status, signals, answerable, caller)
             }
-            LedgerCommand::Show { request_ids, signals, compact: _, verbose, json } => {
+            LedgerCommand::Show { request_ids, signals, verbose, json } => {
                 self.ledger_show(&request_ids, signals, verbose, json)
             }
-            LedgerCommand::Allow { request_id, remember, family, compact: _, verbose, json } => {
+            LedgerCommand::Allow { request_id, remember, family, verbose, json } => {
                 self.ledger_decide(&request_id, AskVerdict::Allow, caller, remember, family, None, verbose, json)
             }
-            LedgerCommand::Deny { request_id, reason, remember, family, cancelled, compact: _, verbose, json } => {
+            LedgerCommand::Deny { request_id, reason, remember, family, cancelled, verbose, json } => {
                 let verdict = if cancelled { AskVerdict::PromptCancelled } else { AskVerdict::Deny };
                 self.ledger_decide(&request_id, verdict, caller, remember, family, reason.as_deref(), verbose, json)
             }
@@ -3320,7 +3312,7 @@ mod tests {
             panic!("show --verbose must emit structured data: {full:?}");
         };
         let compact = d
-            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&request_id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s(&request_id)], &c)
             .await;
         let KjResult::Ok { message: compact_msg, data: None, .. } = &compact else {
             panic!("compact show must omit duplicate data: {compact:?}");
@@ -3361,7 +3353,7 @@ mod tests {
         assert!(full.is_ok(), "{full:?}");
         assert!(full.message().contains(stdin), "{}", full.message());
 
-        let compact = d.dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id)], &c).await;
+        let compact = d.dispatch(&[s("ledger"), s("show"), s(&id)], &c).await;
         assert!(compact.is_ok(), "{compact:?}");
         assert!(compact.message().contains(stdin), "captured stdin missing from compact show:\n{}", compact.message());
     }
@@ -3384,9 +3376,9 @@ mod tests {
         assert!(!refused.is_ok(), "{refused:?}");
         assert!(refused.message().contains("compact"), "{}", refused.message());
 
-        // With --compact, both render with no duplicate .data.
+        // By default, both render with no duplicate .data.
         let both = d
-            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id1), s(&id2)], &c)
+            .dispatch(&[s("ledger"), s("show"), s(&id1), s(&id2)], &c)
             .await;
         let KjResult::Ok { message, data: None, .. } = &both else {
             panic!("expected Ok with data: None, got {both:?}");
@@ -3397,7 +3389,7 @@ mod tests {
 
         // Partial failure reports the valid ask AND the missing ask with Err exit.
         let partial = d
-            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id1), s("no-such-ask")], &c)
+            .dispatch(&[s("ledger"), s("show"), s(&id1), s("no-such-ask")], &c)
             .await;
         assert!(!partial.is_ok(), "partial failure must return Err: {partial:?}");
         assert!(partial.message().contains(&format!("ask {id1} [pending]")), "{}", partial.message());
@@ -3412,7 +3404,7 @@ mod tests {
 
         // `--signals` falls back to the full text view while keeping data: None.
         let with_signals = d
-            .dispatch(&[s("ledger"), s("show"), s("--compact"), s("--signals"), s(&id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s("--signals"), s(&id)], &c)
             .await;
         let KjResult::Ok { message, data: None, .. } = &with_signals else {
             panic!("expected Ok with data: None, got {with_signals:?}");
@@ -3449,7 +3441,7 @@ mod tests {
         .expect("insert refusal ask");
 
         let fallback = d
-            .dispatch(&[s("ledger"), s("show"), s("--compact"), s(&refusal_id)], &c)
+            .dispatch(&[s("ledger"), s("show"), s(&refusal_id)], &c)
             .await;
         let KjResult::Ok { message, data: None, .. } = &fallback else {
             panic!("expected Ok with data: None, got {fallback:?}");
@@ -3482,7 +3474,7 @@ mod tests {
         // Compact allow returns one line and no duplicate .data.
         let allow_id = gate_once(&d, &c, sized("compact-allow")).await.ask.expect("ask").request_id;
         let allow_res = d
-            .dispatch(&[s("ledger"), s("allow"), s(&allow_id), s("--compact")], &answering_seat())
+            .dispatch(&[s("ledger"), s("allow"), s(&allow_id)], &answering_seat())
             .await;
         let KjResult::Ok { message: allow_msg, data: None, .. } = &allow_res else {
             panic!("compact allow must omit data: {allow_res:?}");
@@ -3492,7 +3484,7 @@ mod tests {
         // Compact deny returns one line and no duplicate .data.
         let deny_id = gate_once(&d, &c, sized("compact-deny")).await.ask.expect("ask").request_id;
         let deny_res = d
-            .dispatch(&[s("ledger"), s("deny"), s(&deny_id), s("--compact")], &answering_seat())
+            .dispatch(&[s("ledger"), s("deny"), s(&deny_id)], &answering_seat())
             .await;
         let KjResult::Ok { message: deny_msg, data: None, .. } = &deny_res else {
             panic!("compact deny must omit data: {deny_res:?}");
@@ -3503,7 +3495,7 @@ mod tests {
         let cancel_id = gate_once(&d, &c, sized("compact-cancel")).await.ask.expect("ask").request_id;
         let cancel_res = d
             .dispatch(
-                &[s("ledger"), s("deny"), s(&cancel_id), s("--cancelled"), s("--compact")],
+                &[s("ledger"), s("deny"), s(&cancel_id), s("--cancelled")],
                 &answering_seat(),
             )
             .await;
@@ -3516,7 +3508,7 @@ mod tests {
         let warn_id = gate_once(&d, &c, sized("compact-warn")).await.ask.expect("ask").request_id;
         let warn_res = d
             .dispatch(
-                &[s("ledger"), s("allow"), s(&warn_id), s("--remember"), s("session"), s("--compact")],
+                &[s("ledger"), s("allow"), s(&warn_id), s("--remember"), s("session")],
                 &answering_seat(),
             )
             .await;
@@ -3552,7 +3544,7 @@ mod tests {
         let id = gate_once(&d, &c, spec_stdin).await.ask.expect("ask").request_id;
 
         // Default `show` is compact, keeps captured stdin, omits duplicate .data,
-        // and includes a short discovery hint for --verbose/--full.
+        // and includes a short discovery hint for --verbose.
         let default_show = d.dispatch(&[s("ledger"), s("show"), s(&id)], &c).await;
         let KjResult::Ok { message: default_msg, data: None, .. } = &default_show else {
             panic!("default show must be compact with data: None, got {default_show:?}");
@@ -3561,22 +3553,13 @@ mod tests {
         assert!(default_msg.contains(stdin), "default compact show must preserve stdin:\n{default_msg}");
         assert!(default_msg.contains("--verbose"), "default compact show must hint --verbose:\n{default_msg}");
 
-        // `--compact` stays compatible with default compact output.
-        let compat_show = d.dispatch(&[s("ledger"), s("show"), s("--compact"), s(&id)], &c).await;
-        let KjResult::Ok { message: compat_msg, data: None, .. } = &compat_show else {
-            panic!("show --compact must stay compatible with data: None, got {compat_show:?}");
+        // `--verbose` restores the full view with .data.
+        let full = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), s(&id)], &c).await;
+        let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
+            panic!("show --verbose must emit full text + data, got {full:?}");
         };
-        assert_eq!(compat_msg, default_msg);
-
-        // `--verbose` and `--full` both restore the full view with .data.
-        for flag in ["--verbose", "--full"] {
-            let full = d.dispatch(&[s("ledger"), s("show"), s(flag), s(&id)], &c).await;
-            let KjResult::Ok { message: full_msg, data: Some(full_data), .. } = &full else {
-                panic!("show {flag} must emit full text + data, got {full:?}");
-            };
-            assert!(full_msg.contains("request:    "), "show {flag} must show full view:\n{full_msg}");
-            assert_eq!(full_data["request_id"].as_str(), Some(id.as_str()), "{full_data}");
-        }
+        assert!(full_msg.contains("request:    "), "show --verbose must show full view:\n{full_msg}");
+        assert_eq!(full_data["request_id"].as_str(), Some(id.as_str()), "{full_data}");
 
         // Explicit `--json` preserves structured .data.
         let json_show = d.dispatch(&[s("ledger"), s("show"), s("--json"), s(&id)], &c).await;
@@ -3592,7 +3575,7 @@ mod tests {
         };
         assert_eq!(allow_msg, &format!("allowed {id}"));
 
-        // `deny --verbose`, `deny --full`, and `deny --json` preserve full/structured output.
+        // `deny --verbose` and `deny --json` preserve full/structured output.
         let spec_for = |label: &str| GateSpec {
             description: "shell_write: \"long synthetic description\"".to_string(),
             authorized_label: label.to_string(),
@@ -3600,9 +3583,7 @@ mod tests {
         };
         for (flags, expect_full_msg, expect_data) in [
             (vec![], false, false),
-            (vec!["--compact"], false, false),
             (vec!["--verbose"], true, true),
-            (vec!["--full"], true, true),
             (vec!["--json"], false, true),
         ] {
             let tag = format!("default-receipt-{}", flags.join("-"));
