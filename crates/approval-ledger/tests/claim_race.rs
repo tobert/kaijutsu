@@ -49,7 +49,7 @@ fn exactly_one_of_many_concurrent_claimants_wins() {
 
     let request_id = {
         let conn = Connection::open(&*db_path).expect("open db");
-        approval_ledger::migrate(&conn).expect("migrate");
+        approval_ledger::create_schema(&conn).expect("create schema");
         approval_ledger::ask::create_ask(&conn, &minimal_ask()).expect("create_ask")
     };
 

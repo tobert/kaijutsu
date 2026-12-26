@@ -233,6 +233,8 @@ CREATE TABLE IF NOT EXISTS contexts (
     -- trigger refuses any later change.
     placement    TEXT CHECK (placement IS NULL OR placement = 'client')
 );
+CREATE INDEX IF NOT EXISTS idx_contexts_board
+                 ON contexts(board_id) WHERE board_id IS NOT NULL;
 -- Labels are unique among LIVE contexts only. An archived context keeps its
 -- label as history and leaves this index, so the name can be given again.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_label

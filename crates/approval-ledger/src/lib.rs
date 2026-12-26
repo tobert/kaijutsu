@@ -1,6 +1,6 @@
 //! Durable, SQLite-backed ledger for human-in-the-loop authorization of agent actions.
 //!
-//! Takes a borrowed `&Connection`; callers own connection lifecycle and call [`schema::migrate`]
+//! Takes a borrowed `&Connection`; callers own connection lifecycle and call [`schema::create_schema`]
 //! once at startup. Storage and invariants only — policy belongs above this crate.
 //!
 //! Guarantees:
@@ -30,9 +30,9 @@ mod time;
 pub mod types;
 
 pub use error::{LedgerError, Result};
-pub use schema::migrate;
+pub use schema::create_schema;
 
-/// Shared test fixtures (in-memory migrated `Connection` and minimal builders).
+/// Shared test fixtures (in-memory `Connection` with the schema and minimal builders).
 #[cfg(test)]
 pub(crate) mod fixtures {
     use rusqlite::Connection;
@@ -61,31 +61,7 @@ pub(crate) mod fixtures {
 
     pub(crate) fn open_memory() -> Connection {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
-        crate::schema::migrate(&conn).expect("migrate");
-        conn
-    }
-
-    /// Pre-`redeemed` schema where `approval_events.kind` still carries a value-enum `CHECK`.
-    pub(crate) fn open_memory_with_legacy_kind_check() -> Connection {
-        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
-        conn.execute_batch(
-            "CREATE TABLE approval_events (
-                request_id     TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
-                seq            INTEGER NOT NULL,
-                kind           TEXT    NOT NULL
-                    CHECK (kind IN ('claimed', 'decided', 'expired', 'abandoned', 'late_decision')),
-                actor          BLOB,
-                decided_option TEXT,
-                remember_scope TEXT,
-                auto_reason    TEXT,
-                note           TEXT,
-                created_at     INTEGER NOT NULL
-                    DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
-                PRIMARY KEY (request_id, seq)
-            );",
-        )
-        .expect("legacy approval_events");
-        crate::schema::migrate(&conn).expect("migrate");
+        crate::schema::create_schema(&conn).expect("create schema");
         conn
     }
 

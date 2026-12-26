@@ -24,33 +24,6 @@ fn schema_idempotent() {
     db.conn.execute_batch(SCHEMA).unwrap();
 }
 
-/// `is_duplicate_column_error` is the guard that lets
-/// `apply_additive_migrations` re-run safely against an already-migrated
-/// DB — it must match SQLite's actual "duplicate column name" wording and
-/// nothing else (a different message must not be misclassified as the
-/// ignorable case and swallowed).
-#[test]
-fn duplicate_column_error_detection_is_specific() {
-    let db = KernelDb::temporary().unwrap();
-    let dup = db
-        .conn
-        .execute(
-            "ALTER TABLE tracks ADD COLUMN deleted_at INTEGER",
-            [],
-        )
-        .unwrap_err();
-    assert!(is_duplicate_column_error(&dup), "expected duplicate-column: {dup}");
-
-    let other = db
-        .conn
-        .execute("ALTER TABLE no_such_table ADD COLUMN x INTEGER", [])
-        .unwrap_err();
-    assert!(
-        !is_duplicate_column_error(&other),
-        "a no-such-table failure must not be misclassified as duplicate-column: {other}"
-    );
-}
-
 // ── approval-ledger migration ──────────────────────────────────────
 
 // ── synchronous pragma ────────────────────────────────────────────
@@ -481,3 +454,147 @@ fn temporary_writes_a_real_file_and_removes_it_on_drop() {
 // archiving stamped only the timestamp, so every archived context read
 // back as `live` and the enum lied to anyone who trusted it alone.
 // ========================================================================
+
+/// The retired `gate_actions` / `gate_action_argv` tables are dropped by
+/// `SCHEMA` on every open, so a database that ran the old code sheds them
+/// rather than carrying debris no code knows about. Simulates that old
+/// database by hand (`gate_action_argv` first: it foreign-keys onto
+/// `gate_actions`) and asserts both are gone after the drop runs.
+///
+/// Falsified by deleting the `DROP TABLE IF EXISTS gate_actions;`
+/// statement from `SCHEMA`: `gate_actions` survived (`gate_action_argv`
+/// still went, since its own DROP is independent). Reverted.
+#[test]
+fn retired_gate_action_tables_are_dropped_on_open() {
+    let db = KernelDb::temporary().unwrap();
+    db.conn
+        .execute_batch(
+            "CREATE TABLE gate_actions (request_id TEXT NOT NULL PRIMARY KEY);
+             CREATE TABLE gate_action_argv (
+                 request_id TEXT NOT NULL REFERENCES gate_actions(request_id),
+                 seq INTEGER NOT NULL,
+                 arg TEXT NOT NULL,
+                 PRIMARY KEY (request_id, seq)
+             );",
+        )
+        .unwrap();
+
+    db.conn.execute_batch(SCHEMA).unwrap();
+
+    let table_count = |name: &str| -> i64 {
+        db.conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(table_count("gate_actions"), 0, "gate_actions must be dropped");
+    assert_eq!(table_count("gate_action_argv"), 0, "gate_action_argv must be dropped");
+}
+
+/// A database written before provider-billed tool uses has neither table;
+/// opening it creates both, empty and working, and keeps its turns.
+#[test]
+fn an_older_database_gains_the_tool_use_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let turn = {
+        let db = KernelDb::open(&path).unwrap();
+        let ws_id = setup_test_db(&db);
+        let ctx = make_context_row(Some("pre-tool-uses"));
+        insert_context_with_doc(&db, &ctx, ws_id);
+        let start = turn_start(ctx.context_id);
+        db.begin_turn(&start).unwrap();
+        db.conn.execute_batch(
+            "DROP TABLE turn_tool_uses;
+             DROP TRIGGER tool_prices_no_update;
+             DROP TRIGGER tool_prices_no_delete;
+             DROP TABLE tool_prices;",
+        ).unwrap();
+        start
+    };
+    let db = KernelDb::open(&path).unwrap();
+    let tables: i64 = db.conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('turn_tool_uses', 'tool_prices')",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(tables, 2);
+    db.add_turn_tool_uses(turn.turn_id, &[("web_search", 2)]).unwrap();
+    assert_eq!(db.turn_tool_uses(turn.turn_id).unwrap(), vec![("web_search".to_string(), 2)]);
+    let id = db.insert_tool_price(&NewToolPrice {
+        provider: "anthropic".into(), tool: "web_search".into(), effective_from: 0, per_call: 10_000,
+        source: String::new(), set_by: None,
+    }).unwrap();
+    assert!(db.conn.execute("DELETE FROM tool_prices WHERE price_id = ?1", [id]).is_err(), "the triggers came back too");
+}
+
+/// The joinability guarantee at the schema level: an `entity_kind =
+/// 'context'` row must name a context this kernel actually minted. A
+/// phantom id (never inserted into `contexts`) is refused outright.
+#[test]
+fn roster_entity_context_must_exist_trigger_refuses_a_phantom_context() {
+    let db = KernelDb::temporary().unwrap();
+    let _ws_id = setup_test_db(&db);
+    let phantom = ContextId::new();
+    let err = db
+        .conn
+        .execute(
+            "INSERT INTO roster_entity (entity_kind, entity_id, first_seen_at)
+             VALUES ('context', ?1, 1)",
+            params![blob_param(phantom.as_bytes())],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("never minted"),
+        "expected the joinability trigger's message, got: {err}"
+    );
+}
+
+/// A `principal` entity has no backing table to check against — the
+/// trigger's `WHEN` is scoped to `entity_kind = 'context'` only, so an
+/// arbitrary principal id must insert cleanly (documented in
+/// `roster.rs`'s module doc as Rust-API-only discipline for that half).
+#[test]
+fn roster_entity_principal_kind_is_not_checked_against_any_table() {
+    let db = KernelDb::temporary().unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO roster_entity (entity_kind, entity_id, first_seen_at)
+             VALUES ('principal', ?1, 1)",
+            params![blob_param(PrincipalId::new().as_bytes())],
+        )
+        .unwrap();
+}
+
+fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid").unwrap();
+    stmt.query_map([table], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// The three block tables hold exactly these columns. Adding a block field is
+/// a schema change, so this list changes with it.
+#[test]
+fn the_block_tables_have_the_columns_the_block_snapshot_needs() {
+    let db = KernelDb::temporary().unwrap();
+    assert_eq!(
+        columns_of(&db.conn, "blocks").join(","),
+        "document_id,principal_id,seq,order_key,tick,track,\
+         parent_context,parent_principal,parent_seq,\
+         tool_call_context,tool_call_principal,tool_call_seq,\
+         edge_context,edge_principal,edge_seq,edge_shown,\
+         role,kind,status,content_type,task_status,\
+         collapsed,ephemeral,excluded,turn_scoped,is_error,edited_since_ingest,\
+         exit_code,tool_kind,tool_name,tool_use_id,\
+         source_context,source_model,drift_kind,file_path,input_source,\
+         provenance_transform,provenance_version,\
+         char_len,created_at,updated_at,deleted_at"
+    );
+    assert_eq!(columns_of(&db.conn, "block_chunks").join(","), "document_id,principal_id,seq,chunk_no,body");
+    assert_eq!(
+        columns_of(&db.conn, "block_payloads").join(","),
+        "document_id,principal_id,seq,tool_input,stderr,signature,summary,output,error,\
+         notification,resource,model_content,shell_envelope,provider_payload,style_spans"
+    );
+}

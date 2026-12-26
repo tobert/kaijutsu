@@ -96,20 +96,6 @@ fn archive_context_retries_the_sweep_for_an_already_archived_context() {
     assert_eq!(approval_status(&db, &request), approval_ledger::types::ApprovalStatus::Abandoned);
 }
 
-#[test]
-fn continuation_invalidation_migrates_without_closing_existing_work() {
-    let db = KernelDb::temporary().unwrap();
-    let ws_id = setup_test_db(&db);
-    let row = make_context_row(Some("legacy-continuation"));
-    insert_context_with_doc(&db, &row, ws_id);
-    let origin = db.begin_continuation(row.context_id, 1_000).unwrap();
-    db.conn.execute_batch("ALTER TABLE context_continuations DROP COLUMN invalidated_through").unwrap();
-    KernelDb::apply_additive_migrations(&db.conn).unwrap();
-    assert_eq!(db.continuation_epoch(row.context_id).unwrap(), Some(origin.epoch));
-    assert!(db.admit_inference_request(row.context_id, origin.epoch, 1_100).unwrap());
-    assert!(!db.admit_inference_request(row.context_id, origin.epoch + 1, 1_100).unwrap());
-}
-
 /// A context's character is fixed by its context character, so a second
 /// assignment of the same character keeps the continuation and another
 /// character is refused without touching it.

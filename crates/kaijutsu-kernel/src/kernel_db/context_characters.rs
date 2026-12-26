@@ -1047,8 +1047,20 @@ impl KernelDb {
         Ok(())
     }
 
-    /// What `context-characters-v1` and `context-fold-v1` did not carry over
-    /// or could not resolve.
+    /// Stored notes on contexts whose supervisor an upgrade could not take
+    /// from the nearest ancestor: `(context, the supervisor it chose, the
+    /// note)`. `kj context info` prints a note until the supervisor is set
+    /// again.
+    pub fn supervisor_migration_report(&self) -> KernelDbResult<Vec<(ContextId, Option<ContextId>, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT context_id, senpai_ctx, note FROM senpai_migration_report ORDER BY recorded_at, context_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((read_context_id(r, 0)?, read_opt_context_id(r, 1)?, r.get::<_, String>(2)?)))?;
+        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
+    }
+
+    /// Stored notes on what an upgrade did not carry over or could not
+    /// resolve.
     pub fn context_character_migration_report(&self) -> KernelDbResult<Vec<ContextCharacterMigrationNote>> {
         let mut stmt = self.conn.prepare(
             "SELECT kind, context_id, note, principal_id FROM context_character_migration_report ORDER BY report_id",

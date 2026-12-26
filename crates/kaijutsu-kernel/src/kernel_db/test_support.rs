@@ -2,105 +2,6 @@
 
 use super::*;
 
-/// Give a fresh database the schema one written before context characters
-/// had: the columns and table `drop_pre_context_character_columns` removes,
-/// the `context_characters` table `context-fold-v1` folds away, and the type
-/// columns ([`add_legacy_type_columns`]). Idempotent. Rows in those columns
-/// are written with raw SQL, since no `KernelDb` method writes them.
-#[cfg(test)]
-pub(super) fn into_pre_context_character(db: &KernelDb) {
-    add_legacy_type_columns(db);
-    let c = &db.conn;
-    KernelDb::ensure_legacy_context_characters(c).unwrap();
-    KernelDb::ensure_legacy_cast_tables(c).unwrap();
-    for (table, column, definition) in [
-        ("contexts", "provider", "TEXT"),
-        ("contexts", "model", "TEXT"),
-        ("presets", "cast_id", "BLOB REFERENCES casts(cast_id) ON DELETE SET NULL"),
-        ("presets", "system_prompt", "TEXT"),
-    ].into_iter().chain(super::migrate_senpai::PRE_CONTEXT_CHARACTER_COLUMNS) {
-        if !KernelDb::has_column(c, table, column).unwrap() {
-            c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), []).unwrap();
-        }
-    }
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS llm_defaults (
-            id               INTEGER NOT NULL PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-            default_backend  TEXT    NOT NULL,
-            default_model    TEXT    NOT NULL CHECK (default_model != ''),
-            max_tokens       INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0),
-            temperature      REAL    CHECK (temperature IS NULL OR (temperature >= 0.0 AND temperature <= 2.0)),
-            top_p            REAL    CHECK (top_p IS NULL OR (top_p > 0.0 AND top_p <= 1.0)),
-            effort           TEXT,
-            thinking_budget  INTEGER CHECK (thinking_budget IS NULL OR thinking_budget > 0),
-            thinking_style   TEXT
-        );",
-    ).unwrap();
-}
-
-/// Put a database built through the current API back on the shape before
-/// `context-fold-v1`: the performer, supervisor and persona of each performed
-/// context move into a `context_characters` table, `context_slots` references
-/// it, and `contexts` loses the three columns. A performer-less context loses
-/// its supervisor with them, as it had none then. The next
-/// `apply_additive_migrations` is the fold.
-#[cfg(test)]
-pub(super) fn into_pre_fold(db: &KernelDb) {
-    let c = &db.conn;
-    KernelDb::ensure_legacy_context_characters(c).unwrap();
-    c.execute_batch(
-        "INSERT INTO context_characters (context_id, principal_id, senpai_ctx, persona, created_at)
-             SELECT context_id, performer, senpai_ctx, persona, created_at FROM contexts WHERE performer IS NOT NULL;
-         DROP TRIGGER IF EXISTS contexts_performer_fixed;
-         DROP TRIGGER IF EXISTS contexts_senpai_required;
-         DROP TRIGGER IF EXISTS contexts_placement_fixed;
-         DROP INDEX IF EXISTS idx_contexts_performer;
-         DROP INDEX IF EXISTS idx_contexts_senpai;
-         PRAGMA foreign_keys = OFF;
-         CREATE TABLE context_slots_old (
-             context_id      BLOB    NOT NULL REFERENCES context_characters(context_id),
-             role            TEXT    NOT NULL,
-             backend_id      BLOB    NOT NULL REFERENCES backends(backend_id),
-             model           TEXT    NOT NULL CHECK (model != ''),
-             max_tokens      INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0),
-             context_window  INTEGER CHECK (context_window IS NULL OR context_window > 0),
-             temperature     REAL    CHECK (temperature IS NULL OR (temperature >= 0.0 AND temperature <= 2.0)),
-             top_p           REAL    CHECK (top_p IS NULL OR (top_p > 0.0 AND top_p <= 1.0)),
-             effort          TEXT,
-             thinking_budget INTEGER CHECK (thinking_budget IS NULL OR thinking_budget > 0),
-             thinking_style  TEXT,
-             PRIMARY KEY (context_id, role)
-         );
-         INSERT INTO context_slots_old SELECT context_id, role, backend_id, model, max_tokens, context_window,
-             temperature, top_p, effort, thinking_budget, thinking_style FROM context_slots;
-         DROP TABLE context_slots;
-         ALTER TABLE context_slots_old RENAME TO context_slots;
-         ALTER TABLE contexts DROP COLUMN performer;
-         ALTER TABLE contexts DROP COLUMN senpai_ctx;
-         ALTER TABLE contexts DROP COLUMN persona;
-         PRAGMA foreign_keys = ON;
-         DELETE FROM kernel_migrations WHERE name = 'context-fold-v1';",
-    ).unwrap();
-}
-
-/// Write the stored `characters.root_ctx` of a character.
-#[cfg(test)]
-pub(super) fn set_stored_root_ctx(db: &KernelDb, character: PrincipalId, ctx: ContextId) {
-    db.conn.execute(
-        "UPDATE characters SET root_ctx = ?1 WHERE principal_id = ?2",
-        params![blob_param(ctx.as_bytes()), blob_param(character.as_bytes())],
-    ).unwrap();
-}
-
-/// Write the stored `contexts.played_by` of a context that predates context characters.
-#[cfg(test)]
-pub(super) fn set_stored_played_by(db: &KernelDb, ctx: ContextId, played_by: Option<PrincipalId>) {
-    db.conn.execute(
-        "UPDATE contexts SET played_by = ?1 WHERE context_id = ?2",
-        params![played_by.as_ref().map(|p| p.as_bytes().to_vec()), blob_param(ctx.as_bytes())],
-    ).unwrap();
-}
-
 #[cfg(test)]
 pub(super) fn make_context_row(label: Option<&str>) -> ContextRow {
     ContextRow {
@@ -173,32 +74,6 @@ pub(super) fn insert_test_preset(db: &KernelDb, label: &str) -> PresetId {
     pid
 }
 
-/// Column list shared by every shape `backends` has ever had — legacy
-/// fixtures below insert against this list so the rebuild's `INSERT ...
-/// SELECT` has something to carry across.
-pub(super) const BACKENDS_LEGACY_COLS: &str = "backend_id, name, kind, key_optional, created_at, created_by";
-
-pub(super) fn put_backends_back_on_its_kind_check_shape(conn: &Connection) {
-    conn.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         DROP TABLE backends;
-         CREATE TABLE backends (
-             backend_id BLOB NOT NULL PRIMARY KEY,
-             name TEXT NOT NULL UNIQUE,
-             kind TEXT NOT NULL CHECK (kind IN ('anthropic', 'deepseek', 'openai', 'mock')),
-             base_url TEXT,
-             api_key_env TEXT,
-             api_key_file TEXT,
-             key_optional INTEGER NOT NULL DEFAULT 0,
-             request_timeout_secs INTEGER
-                 CHECK (request_timeout_secs IS NULL OR request_timeout_secs > 0),
-             created_at INTEGER NOT NULL,
-             created_by BLOB NOT NULL
-         );
-         PRAGMA foreign_keys = ON;",
-    ).unwrap();
-}
-
 /// A character sheet plus the three ids a walk test needs.
 pub(super) fn seed_characters(db: &KernelDb, names: &[&str]) -> Vec<PrincipalId> {
     names.iter().map(|name| {
@@ -229,25 +104,6 @@ pub(super) fn supervisor_ctx_row(
     }
     row.performer = holder;
     row
-}
-
-/// Run `context-characters-v1` over the rows a test wrote with the old columns,
-/// then read its `context_characters` rows through the `contexts` columns the
-/// API reads (what `context-fold-v1` copies, without its supervisor assignment
-/// or its drop of the table).
-pub(super) fn run_context_character_migration(db: &KernelDb) -> KernelDbResult<()> {
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::CONTEXT_CHARACTERS_MIGRATION]).unwrap();
-    KernelDb::migrate_context_characters(&db.conn)?;
-    db.conn.execute_batch(
-        "DROP TRIGGER IF EXISTS contexts_performer_fixed;
-         DROP TRIGGER IF EXISTS contexts_senpai_required;
-         UPDATE contexts SET
-             performer  = (SELECT cc.principal_id FROM context_characters cc WHERE cc.context_id = contexts.context_id),
-             senpai_ctx = (SELECT cc.senpai_ctx   FROM context_characters cc WHERE cc.context_id = contexts.context_id),
-             persona    = (SELECT cc.persona      FROM context_characters cc WHERE cc.context_id = contexts.context_id)
-         WHERE context_id IN (SELECT context_id FROM context_characters);",
-    )?;
-    KernelDb::ensure_context_guards(&db.conn)
 }
 
 pub(super) fn turn_start(ctx: ContextId) -> TurnStart {
@@ -318,51 +174,4 @@ pub(super) fn make_attachment(track_id: &str, context_id: ContextId) -> Persiste
         rotate_every_phrases: None,
         ooda_armed: false,
     }
-}
-
-/// Give a database the type columns one written before `type-melt-v1` had:
-/// `contexts.context_type` with its default and `characters.context_type`.
-/// Idempotent. The migration stays recorded, so the columns survive later
-/// migration runs for the tests of the migrations that read them;
-/// [`into_pre_type_melt`] also forgets it. Rows in those columns are written
-/// with raw SQL ([`set_legacy_context_type`], [`set_legacy_character_type`]),
-/// since no `KernelDb` method writes them.
-#[cfg(test)]
-pub(super) fn add_legacy_type_columns(db: &KernelDb) {
-    let c = &db.conn;
-    for (table, definition) in [("contexts", "TEXT NOT NULL DEFAULT 'default'"), ("characters", "TEXT")] {
-        if !KernelDb::has_column(c, table, "context_type").unwrap() {
-            c.execute(&format!("ALTER TABLE {table} ADD COLUMN context_type {definition}"), []).unwrap();
-        }
-    }
-}
-
-/// [`add_legacy_type_columns`], and forget `type-melt-v1`, so the next
-/// `apply_additive_migrations` drops them.
-#[cfg(test)]
-pub(super) fn into_pre_type_melt(db: &KernelDb) {
-    add_legacy_type_columns(db);
-    db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::TYPE_MELT_MIGRATION]).unwrap();
-}
-
-/// Write the stored `contexts.context_type` of a context in a database with
-/// the legacy columns ([`add_legacy_type_columns`]).
-#[cfg(test)]
-pub(super) fn set_legacy_context_type(db: &KernelDb, ctx: ContextId, context_type: &str) {
-    add_legacy_type_columns(db);
-    db.conn.execute(
-        "UPDATE contexts SET context_type = ?1 WHERE context_id = ?2",
-        params![context_type, blob_param(ctx.as_bytes())],
-    ).unwrap();
-}
-
-/// Write the stored `characters.context_type` of a character in a database
-/// with the legacy columns ([`add_legacy_type_columns`]).
-#[cfg(test)]
-pub(super) fn set_legacy_character_type(db: &KernelDb, character: PrincipalId, context_type: Option<&str>) {
-    add_legacy_type_columns(db);
-    db.conn.execute(
-        "UPDATE characters SET context_type = ?1 WHERE principal_id = ?2",
-        params![context_type, blob_param(character.as_bytes())],
-    ).unwrap();
 }

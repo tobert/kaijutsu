@@ -43,7 +43,7 @@ fn a_created_ask_survives_the_connection_that_created_it_being_dropped() {
 
     let request_id = {
         let conn = Connection::open(&db_path).expect("open db");
-        approval_ledger::migrate(&conn).expect("migrate");
+        approval_ledger::create_schema(&conn).expect("create schema");
         let id = approval_ledger::ask::create_ask(&conn, &minimal_ask()).expect("create_ask");
         // `conn` drops here — standing in for the process crashing right
         // after `create_ask` returned, before any prompt was shown. If
@@ -68,7 +68,7 @@ fn a_full_statement_tree_also_survives_the_dropped_connection() {
 
     let (request_id, digest) = {
         let conn = Connection::open(&db_path).expect("open db");
-        approval_ledger::migrate(&conn).expect("migrate");
+        approval_ledger::create_schema(&conn).expect("create schema");
         let mut ask = minimal_ask();
         let digest = "durability-digest".to_string();
         ask.statements = vec![NewPlanStatement {

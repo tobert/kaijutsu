@@ -102,27 +102,6 @@ mod tests {
         assert_eq!(db.context_placement(native).unwrap(), ContextPlacement::Kernel);
     }
 
-    /// A database from before the column gains it on open: its contexts
-    /// read as kernel-placed, and the trigger fixes the placement after.
-    ///
-    /// Falsified by dropping the ALTER or the trigger from the migration path.
-    #[test]
-    fn an_existing_database_gains_the_column_and_the_trigger() {
-        let db = KernelDb::temporary().unwrap();
-        let (old, _) = performed(&db, false);
-        db.conn
-            .execute_batch("DROP TRIGGER contexts_placement_fixed; ALTER TABLE contexts DROP COLUMN placement;")
-            .unwrap();
-        assert!(!KernelDb::has_column(&db.conn, "contexts", "placement").unwrap());
-        KernelDb::apply_additive_migrations(&db.conn).unwrap();
-        assert_eq!(db.context_placement(old).unwrap(), ContextPlacement::Kernel);
-        let error = db
-            .conn
-            .execute("UPDATE contexts SET placement = 'client' WHERE context_id = ?1", params![blob_param(old.as_bytes())])
-            .unwrap_err();
-        assert!(error.to_string().contains("placement is fixed"), "{error}");
-    }
-
     /// Falsified by a CHECK that admits other values, or a reader that maps
     /// them to the kernel placement.
     #[test]

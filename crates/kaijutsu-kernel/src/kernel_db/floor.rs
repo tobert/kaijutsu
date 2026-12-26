@@ -58,6 +58,12 @@ impl KernelDb {
             reasons.join("; ")
         )))
     }
+
+    /// Mark a new database as at the floor.
+    pub(super) fn record_schema_floor(conn: &Connection) -> KernelDbResult<()> {
+        conn.execute("INSERT OR IGNORE INTO kernel_migrations (name) VALUES (?1)", [FLOOR_MARKER])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
