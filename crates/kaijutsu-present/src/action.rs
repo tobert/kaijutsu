@@ -2,10 +2,8 @@
 //!
 //! Input dispatchers map raw input (keys, gamepad, MIDI, touch) to [`Action`];
 //! domain systems handle the action rather than reading raw input.
-//! Enable the `bevy` feature to derive `bevy_reflect::Reflect`.
 
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "bevy", derive(bevy_reflect::Reflect))]
 pub enum Action {
     // Focus management
     CycleFocusForward,
