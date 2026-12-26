@@ -2,13 +2,16 @@
 //! drift, compact forks, rotation and board promotion.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use kaijutsu_types::ContextId;
+use kaijutsu_types::{ContextId, PrincipalId};
 
 use super::KjDispatcher;
 use crate::drift::DEFAULT_DISTILL_INPUT_BYTES;
 use crate::kernel::Kernel;
 use crate::kernel_db::{ContextEnvRow, KernelDb};
+use crate::llm::{Message, OneShotError, Provider};
+use crate::model_resolution::BoundSlot;
 
 const DRIFT_WORD_TARGET_ENV: &str = "KJ_DRIFT_WORD_TARGET";
 const CONTINUATION_WORD_TARGET_ENV: &str = "KJ_CONTINUATION_WORD_TARGET";
@@ -30,14 +33,14 @@ enum DistillationPurpose {
 /// A one-shot call's open `turns` row. Dropped before [`Self::finish`] (the
 /// caller dropped the call, or it panicked), it closes the row as cancelled,
 /// as a cancelled turn's row is closed, so no row stays running.
-pub(super) struct OpenTurnRow {
-    pub(super) db: Arc<parking_lot::Mutex<KernelDb>>,
-    pub(super) turn_id: kaijutsu_types::TurnId,
-    pub(super) open: bool,
+struct OpenTurnRow {
+    db: Arc<parking_lot::Mutex<KernelDb>>,
+    turn_id: kaijutsu_types::TurnId,
+    open: bool,
 }
 
 impl OpenTurnRow {
-    pub(super) fn finish(mut self, stop_reason: &str) -> crate::kernel_db::KernelDbResult<()> {
+    fn finish(mut self, stop_reason: &str) -> crate::kernel_db::KernelDbResult<()> {
         self.open = false;
         self.db.lock().finish_turn(self.turn_id, kaijutsu_types::now_millis() as i64, stop_reason)
     }
@@ -115,6 +118,123 @@ fn parse_positive_context_env(
             context_id.short()
         )
     })
+}
+
+/// One model call made on a context's behalf, outside its turn loop: what is
+/// asked, of whom, and who pays.
+pub(super) struct OneShot<'a> {
+    pub provider: &'a Provider,
+    pub bound: &'a BoundSlot,
+    /// The context and performer whose `turns` row the call is.
+    pub context: ContextId,
+    pub performer: PrincipalId,
+    pub role: &'a str,
+    /// The source the call's spend is recorded under.
+    pub spend: &'static str,
+    /// The noun a record failure names the call by.
+    pub what: &'a str,
+    pub max_tokens: Option<u64>,
+    pub system: &'a str,
+    pub messages: Vec<Message>,
+    /// `None` leaves the call bounded by its caller and the provider.
+    pub timeout: Option<Duration>,
+}
+
+/// Why a one-shot call returned no text.
+#[derive(Debug)]
+pub(super) enum OneShotFailure {
+    /// The turn record could not be written. Before the call, it was not made.
+    Record(String),
+    Call(OneShotError),
+    TimedOut(Duration),
+    /// The reply held no text.
+    Empty,
+}
+
+impl KjDispatcher {
+    /// Make `call` as a turn: the row is opened first, so a call that cannot
+    /// be recorded does not run, and closed with what the provider reported,
+    /// `failed` for a call that returns no text.
+    pub(super) async fn one_shot_turn(&self, call: OneShot<'_>) -> Result<String, OneShotFailure> {
+        let OneShot { provider, bound, context, performer, role, spend, what, max_tokens, system, messages, timeout } = call;
+        let model = bound.slot.model.clone();
+        let db = self.kernel_db().clone();
+        let turn_id = kaijutsu_types::TurnId::new();
+        let row = db
+            .lock()
+            .begin_turn(&crate::TurnStart {
+                turn_id,
+                context_id: context,
+                performer,
+                role: role.to_string(),
+                provider: bound.backend.clone(),
+                model: model.clone(),
+                started_at: kaijutsu_types::now_millis() as i64,
+            })
+            .map(|()| OpenTurnRow { db: db.clone(), turn_id, open: true })
+            .map_err(|e| {
+                OneShotFailure::Record(format!("could not write the {what}'s turn record: {e}. The call was not made."))
+            })?;
+        // The slot's tunables ride on the request; with no effort and no
+        // thinking style, the one-shot turns thinking off.
+        let slot = &bound.slot;
+        let tunables = crate::llm::SlotTunables {
+            hosted: Vec::new(),
+            max_tokens: None,
+            temperature: slot.temperature,
+            top_p: slot.top_p,
+            effort: slot.effort.clone(),
+            thinking_budget: slot.thinking_budget.and_then(|v| u64::try_from(v).ok()),
+            thinking_style: slot.thinking_style.clone(),
+            verbosity: None,
+            reasoning_summary: None, replay_phase: None,
+            decide: None,
+        };
+        let opts = crate::llm::apply_tunables(
+            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
+                .with_system(system)
+                .with_origin(crate::llm::session::Origin::turn(context, turn_id)),
+            &tunables,
+        );
+        let asked = provider.prompt_messages(opts, messages);
+        let reply = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, asked).await {
+                Ok(reply) => reply.map_err(OneShotFailure::Call),
+                Err(_) => Err(OneShotFailure::TimedOut(limit)),
+            },
+            None => asked.await.map_err(OneShotFailure::Call),
+        };
+        let empty = matches!(&reply, Ok(reply) if reply.text.trim().is_empty());
+        // A failed call that reported counts still spent them.
+        let (usage, stop_reason) = match &reply {
+            Ok(reply) if empty => (Some(&reply.usage), "failed"),
+            Ok(reply) => (
+                Some(&reply.usage),
+                crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref()).as_str(),
+            ),
+            Err(OneShotFailure::Call(failed)) => (failed.usage.as_ref(), "failed"),
+            Err(_) => (None, "failed"),
+        };
+        let recorded = usage.map_or(Ok(()), |usage| {
+            crate::runtime::llm_stream::record_turn_spend(
+                &db, Some(turn_id), spend, provider.name(), &model,
+                usage.input_tokens, usage.output_tokens, &usage.extra,
+            )
+            .map(|_| ())
+        });
+        let record = recorded
+            .and(row.finish(stop_reason))
+            .map_err(|e| format!("could not write the {what}'s turn record: {e}"));
+        if let Err(error) = &record {
+            tracing::error!(context = %context, turn = %turn_id, "{error}");
+        }
+        let reply = reply?;
+        record.map_err(OneShotFailure::Record)?;
+        if empty {
+            return Err(OneShotFailure::Empty);
+        }
+        Ok(reply.text)
+    }
 }
 
 impl KjDispatcher {
@@ -387,8 +507,59 @@ impl KjDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kj::test_helpers::{register_context, test_dispatcher};
+    use crate::kj::test_helpers::{register_context, register_context_with_models, test_dispatcher};
+    use crate::llm::MockClient;
     use kaijutsu_types::PrincipalId;
+
+    /// One call on a mock that answers `text`: its result and the turn's end.
+    async fn called(mock: MockClient, timeout: Option<Duration>) -> (Result<String, OneShotFailure>, Option<String>) {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_models(
+            &d, Some("payer"), None, PrincipalId::new(), &[("distill", "mock", "m")],
+        );
+        let (bound, performer) = {
+            let db = d.kernel_db().lock();
+            let bound = match crate::model_resolution::role_slot(&db, ctx, crate::model_resolution::DISTILL).unwrap() {
+                crate::model_resolution::RoleSlot::Slot(bound) => bound,
+                crate::model_resolution::RoleSlot::None(_) => panic!("the slot was just set"),
+            };
+            (bound, db.get_context(ctx).unwrap().unwrap().performer.unwrap())
+        };
+        let provider = Provider::Mock(mock);
+        let reply = d
+            .one_shot_turn(OneShot {
+                provider: &provider,
+                bound: &bound,
+                context: ctx,
+                performer,
+                role: "distill",
+                spend: "distill",
+                what: "test call",
+                max_tokens: Some(64),
+                system: "system",
+                messages: vec![Message::user("ask")],
+                timeout,
+            })
+            .await;
+        let turns = d.kernel_db().lock().list_turns(ctx, 10).unwrap();
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        (reply, turns[0].stop_reason.clone())
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_with_no_text_is_a_failed_turn() {
+        let (reply, stop) = called(MockClient::new("  \n"), None).await;
+        assert!(matches!(reply, Err(OneShotFailure::Empty)), "{reply:?}");
+        assert_eq!(stop.as_deref(), Some("failed"));
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_past_its_timeout_is_a_failed_turn() {
+        let (mock, _hold) = MockClient::new("x").holding_call(0);
+        let (reply, stop) = called(mock, Some(Duration::from_millis(1))).await;
+        assert!(matches!(reply, Err(OneShotFailure::TimedOut(_))), "{reply:?}");
+        assert_eq!(stop.as_deref(), Some("failed"));
+    }
 
     #[tokio::test]
     async fn invalid_distillation_budget_fails_before_provider_selection() {
