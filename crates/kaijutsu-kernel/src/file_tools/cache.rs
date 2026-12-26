@@ -390,12 +390,7 @@ impl FileDocumentCache {
         // real I/O errors (Backend).
         let bytes = match self.vfs.read_all(vfs_path).await {
             Ok(b) => b,
-            Err(crate::vfs::VfsError::NotFound(_)) => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(crate::vfs::VfsError::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::NotFound =>
-            {
+            Err(e) if e.is_not_found() => {
                 return Err(CacheReadError::NotCached);
             }
             Err(e) => {
@@ -519,10 +514,7 @@ impl FileDocumentCache {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(|t| (t, true))
                 .map_err(|_| CacheReadError::NotCached),
-            Err(crate::vfs::VfsError::NotFound(_)) => Err(CacheReadError::NotCached),
-            Err(crate::vfs::VfsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(CacheReadError::NotCached)
-            }
+            Err(e) if e.is_not_found() => Err(CacheReadError::NotCached),
             Err(e) => Err(CacheReadError::Backend(format!("failed to read {path}: {e}"))),
         }
     }
@@ -558,13 +550,7 @@ impl FileDocumentCache {
     /// edits), creating the file's document on first touch. A caller that
     /// only reads uses [`Self::read_text`].
     pub async fn try_read_content(&self, path: &str) -> Result<String, CacheReadError> {
-        let (ctx_id, block_id) = self
-            .try_get_or_load(path)
-            .await
-            .map_err(|e| match e {
-                CacheReadError::NotCached => CacheReadError::NotCached,
-                CacheReadError::Backend(msg) => CacheReadError::Backend(msg),
-            })?;
+        let (ctx_id, block_id) = self.try_get_or_load(path).await?;
 
         self.buffer_text(path, ctx_id, &block_id).map_err(CacheReadError::Backend)
     }
@@ -652,16 +638,10 @@ impl FileDocumentCache {
             }
         }
 
-        // Cache miss: load from VFS (LocalBackend surfaces ENOENT via io::Error).
+        // Cache miss: load from VFS.
         let content = match self.vfs.read_all(vfs_path).await {
             Ok(bytes) => bytes,
-            Err(crate::vfs::VfsError::NotFound(_)) => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(crate::vfs::VfsError::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::NotFound =>
-            {
-                // LocalBackend maps ENOENT through io::Error → VfsError::Io.
+            Err(e) if e.is_not_found() => {
                 return Err(CacheReadError::NotCached);
             }
             Err(e) => {
