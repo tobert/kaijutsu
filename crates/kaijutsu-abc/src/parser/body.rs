@@ -879,11 +879,14 @@ fn try_parse_tuplet_ratio(input: &mut &str, collector: &mut FeedbackCollector) -
 fn parse_tuplet_elements(
     input: &mut &str, collector: &mut FeedbackCollector, (p, q, r): (u8, u8, u8), depth: usize,
 ) -> Tuplet {
-    // Parse r elements. A voice switch can't appear inside a tuplet, so
+    // Parse up to r members: notes, rests, chords and nested tuplets. Marks
+    // between them (decorations, grace notes, chord symbols, barlines) are
+    // kept but not counted. A voice switch can't appear inside a tuplet, so
     // discovered voice defs are routed to a throwaway sink here.
     let mut elements = Vec::new();
     let mut tuplet_voice_defs = Vec::new();
-    for _ in 0..r {
+    let mut members = 0;
+    while members < r {
         // Skip spaces
         skip_spaces(input);
 
@@ -891,7 +894,11 @@ fn parse_tuplet_elements(
             if depth >= DEEPEST_NESTING { break; }
             let Some(inner) = try_parse_nested_tuplet(input, collector, depth + 1) else { break };
             elements.push(Element::Tuplet(inner));
+            members += 1;
         } else if let Some(elem) = try_parse_element(input, collector, &mut tuplet_voice_defs) {
+            if matches!(elem, Element::Note(_) | Element::Chord(_) | Element::Rest(_)) {
+                members += 1;
+            }
             elements.push(elem);
         } else {
             break;
