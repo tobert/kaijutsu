@@ -34,12 +34,24 @@ use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
 use crate::flows::BlockFlow;
 use crate::hyoushigi::schedule_clip_cell;
 
+/// The formats the players decode: WAV and Ogg Vorbis. A cue of another
+/// format is dropped by the player, so the verb refuses it.
+fn players_decode(mime: &str) -> bool {
+    matches!(AudioFormatHint::from_mime(mime), Some(AudioFormatHint::Wav | AudioFormatHint::Ogg))
+}
+
+/// What a play-now or `--track` refusal says about `mime`.
+fn not_played(what: &str, mime: &str) -> String {
+    format!("{what}: no player decodes '{mime}'; use .wav or .ogg (Vorbis)")
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "play",
     about = "Play an audio sample now, or schedule it as a clip on a track with --track",
     long_about = "Bare `kj play <path|--cas>` plays now over every attached client's render \
-                  sink. With `--track <t>`, the audio is stored in CAS and scheduled as a clip \
+                  sink. Players decode .wav and .ogg (Vorbis); a bare `kj play` also takes \
+                  an .abc score by path. With `--track <t>`, the audio is stored in CAS and scheduled as a clip \
                   cell on track `<t>`'s score instead of playing immediately. `--at <tick>` \
                   places it at an absolute tick (default: `playhead + 1`); `--label` names the \
                   clip in the score (defaults to the file stem for `<path>`; required for `--cas`).",
@@ -47,7 +59,7 @@ use crate::hyoushigi::schedule_clip_cell;
     no_binary_name = true
 )]
 pub(crate) struct PlayArgs {
-    /// Host path to the audio or `.abc` file to play (mutually exclusive with `--cas`).
+    /// Host path to a .wav, .ogg or `.abc` file to play (mutually exclusive with `--cas`).
     path: Option<String>,
     /// Play an object already in CAS by its content hash.
     #[arg(long, conflicts_with = "path")]
@@ -109,6 +121,16 @@ impl KjDispatcher {
                         }
                         Err(e) => return KjResult::Err(format!("kj play --cas: {e}")),
                     };
+                    if mime == kaijutsu_audio::ABC_MIME {
+                        return KjResult::Err(
+                            "kj play --cas: players do not fetch a score from the CAS; \
+                             play the .abc file by path, or a .wav or .ogg object"
+                                .to_string(),
+                        );
+                    }
+                    if !players_decode(&mime) {
+                        return KjResult::Err(not_played("kj play --cas", &mime));
+                    }
                     let desc = format!("cas:{hash}");
                     (mime, CuePayload::Cas(hash), desc)
                 }
@@ -121,11 +143,14 @@ impl KjDispatcher {
                     let mime: String = match ext.as_deref() {
                         Some("abc") => "text/vnd.abc".to_string(),
                         _ => match AudioFormatHint::from_path_extension(path) {
-                            Some(f) => f.mime().to_string(),
+                            Some(f) if players_decode(f.mime()) => f.mime().to_string(),
+                            Some(f) => {
+                                return KjResult::Err(not_played(&format!("kj play: {path}"), f.mime()));
+                            }
                             None => {
                                 return KjResult::Err(format!(
                                     "kj play: {path}: unrecognized or missing extension \
-                                     (expected .abc or one of .wav/.flac/.mp3/.ogg/.aac/.m4a)"
+                                     (expected .abc, .wav or .ogg)"
                                 ));
                             }
                         },
@@ -222,6 +247,9 @@ impl KjDispatcher {
                         }
                         Err(e) => return KjResult::Err(format!("kj play --cas: {e}")),
                     };
+                    if !players_decode(&mime) {
+                        return KjResult::Err(not_played("kj play --track --cas", &mime));
+                    }
                     // A hash has no derivable name — --label is REQUIRED here.
                     let label = match parsed.label.as_deref().map(str::trim) {
                         Some(l) if !l.is_empty() => l.to_string(),
@@ -241,11 +269,14 @@ impl KjDispatcher {
                     // accepted: an ABC phrase is a musician's committed notation,
                     // admitted through `kj drive --score-at`, never a placed clip).
                     let mime = match AudioFormatHint::from_path_extension(path) {
-                        Some(f) => f.mime().to_string(),
+                        Some(f) if players_decode(f.mime()) => f.mime().to_string(),
+                        Some(f) => {
+                            return KjResult::Err(not_played(&format!("kj play --track: {path}"), f.mime()));
+                        }
                         None => {
                             return KjResult::Err(format!(
                                 "kj play --track: {path}: unrecognized or missing extension \
-                                 (expected one of .wav/.flac/.mp3/.ogg/.aac/.m4a)"
+                                 (expected .wav or .ogg)"
                             ));
                         }
                     };
@@ -359,6 +390,7 @@ mod tests {
     use crate::flows::BlockFlow;
     use crate::kj::test_helpers::{register_context, test_dispatcher};
     use kaijutsu_audio::CuePayload;
+    use kaijutsu_cas::ContentStore;
     use kaijutsu_types::PrincipalId;
     use std::sync::Arc;
     use std::time::Duration;
@@ -976,5 +1008,44 @@ mod tests {
             msg.contains("--label"),
             "the error points the user at --label: {msg}"
         );
+    }
+
+    /// Players decode WAV and Ogg Vorbis, and fetch no ABC from CAS. A cue
+    /// they would drop is refused here, where the caller learns of it.
+    #[tokio::test]
+    async fn play_refuses_what_no_player_would_play() {
+        let dispatcher = Arc::new(test_dispatcher().await);
+        dispatcher.set_self_arc();
+        let ctx = register_context(&dispatcher, Some("c"), None, PrincipalId::new());
+        let caller = crate::kj::test_helpers::caller_with_context(ctx);
+        let mut sub = dispatcher.kernel().block_flows().subscribe("block.render_cue");
+        arm_track(&dispatcher, "drums");
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let cas = dispatcher.kernel().cas();
+        let mut requests: Vec<Vec<String>> = Vec::new();
+        for name in ["a.flac", "a.mp3", "a.aac", "a.m4a"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"bytes").expect("write");
+            let path = path.to_string_lossy().into_owned();
+            requests.push(vec![path.clone()]);
+            requests.push(vec![path, "--track".into(), "drums".into()]);
+        }
+        let abc = cas.store(b"X:1\nK:C\nCDEF|\n", "text/vnd.abc").expect("store");
+        let mp4 = cas.store(b"an mp4", "audio/mp4").expect("store");
+        let text = cas.store(b"a note", "text/plain").expect("store");
+        for hash in [abc, mp4, text] {
+            requests.push(vec!["--cas".into(), hash.to_string()]);
+            requests.push(vec![
+                "--cas".into(), hash.to_string(),
+                "--track".into(), "drums".into(), "--label".into(), "x".into(),
+            ]);
+        }
+        for argv in &requests {
+            let result = dispatcher.dispatch_play(argv, &caller).await;
+            assert!(!result.is_ok(), "{argv:?} was accepted: {result:?}");
+            assert!(result.message().contains(".wav or .ogg"), "{argv:?}: {}", result.message());
+            assert!(sub.try_recv().is_none(), "{argv:?} published a cue");
+        }
     }
 }
