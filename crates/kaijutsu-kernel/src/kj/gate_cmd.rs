@@ -449,6 +449,11 @@ impl KjDispatcher {
                 })
                 .collect()
         };
+        if cfg.sets_ignored_house_rules_tokens() {
+            guardian_warnings.push(
+                "[guardian] house_rules_tokens no longer does anything: a judge is not shown AGENTS.md".to_string(),
+            );
+        }
         for (section, pname) in cfg.referenced_guardian_profiles() {
             let ppath = kaijutsu_types::paths::config_path(&crate::council::guardian::profile_path(&pname));
             match self.kernel().vfs().read_all(std::path::Path::new(&ppath)).await {
@@ -1129,6 +1134,29 @@ mod tests {
         let clean = d.dispatch(&argv(&["gate", "check"]), &caller).await;
         assert!(clean.is_ok(), "{}", clean.message());
         assert!(!clean.message().contains("profile `custom-missing`"), "{}", clean.message());
+    }
+
+    /// A file that still sets the retired budget loads, and the check says so.
+    #[tokio::test]
+    async fn gate_check_loads_a_file_that_sets_the_retired_house_rules_budget() {
+        let d = test_dispatcher_rc().await;
+        let ann = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("ann"), None, ann);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
+        for value in ["30000", "0"] {
+            d.kernel()
+                .vfs()
+                .write_all(std::path::Path::new(&gate_path), format!("[guardian]\nhouse_rules_tokens = {value}\n").as_bytes())
+                .await
+                .unwrap();
+            let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+            assert!(checked.is_ok(), "{}", checked.message());
+            assert!(checked.message().contains("house_rules_tokens no longer does anything"), "{}", checked.message());
+        }
     }
 
     /// A guardian whose model row cannot be read is reported, not passed over.

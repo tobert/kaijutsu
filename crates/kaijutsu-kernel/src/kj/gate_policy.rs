@@ -427,6 +427,8 @@ pub(crate) struct GateConfig {
     guardian: GuardianConfig,
     /// Optional global default guardian character (`[guardian] character = "<name>"`).
     guardian_character: Option<String>,
+    /// The file sets `[guardian] house_rules_tokens`, which does nothing.
+    ignored_house_rules_tokens: bool,
     judge: Option<JudgePolicy>,
     /// Treat pure fd-dup redirects (`2>&1`, `1>&2`) and output redirects to
     /// literal `/dev/null` as inert for `allow` shape checks. Defaults to `true`.
@@ -446,6 +448,7 @@ impl Default for GateConfig {
             council: None,
             guardian: GuardianConfig::default(),
             guardian_character: None,
+            ignored_house_rules_tokens: false,
             judge: None,
             ignore_inert_redirects: true,
             nobody: Vec::new(),
@@ -529,8 +532,6 @@ pub(crate) struct GuardianConfig {
     pub(crate) deadline_ms: u64,
     pub(crate) max_attempts: u32,
     pub(crate) transcript_tokens: u64,
-    /// Budget for workspace `AGENTS.md` (4 bytes/token). Exceeding it skips judging.
-    pub(crate) house_rules_tokens: u64,
     pub(crate) allow_at: f64,
     pub(crate) vibe: bool,
     /// Optional shared policy profile under `/config/kernel/council/guardians/<name>.md`.
@@ -544,7 +545,6 @@ impl Default for GuardianConfig {
             deadline_ms: 30_000,
             max_attempts: 3,
             transcript_tokens: 8_000,
-            house_rules_tokens: DEFAULT_GUARDIAN_HOUSE_RULES_TOKENS,
             allow_at: 0.9,
             vibe: true,
             profile: None,
@@ -629,9 +629,6 @@ fn default_require_agree() -> bool {
 /// The house-rules context's default budget, in tokens.
 pub(crate) const DEFAULT_HOUSE_RULES_TOKENS: u64 = 2000;
 
-/// The guardian's budget for `AGENTS.md`. It reads the whole file, so the
-/// budget is large; a file past it is a miss, not a cut.
-pub(crate) const DEFAULT_GUARDIAN_HOUSE_RULES_TOKENS: u64 = 30_000;
 
 /// The bumps one submission gets by default before it asks: one bump to
 /// try another way, then the reviewer decides.
@@ -690,7 +687,8 @@ struct GuardianToml {
     deadline_ms: Option<i64>,
     max_attempts: Option<i64>,
     transcript_tokens: Option<i64>,
-    house_rules_tokens: Option<i64>,
+    /// Accepted and ignored, so a file that sets it still loads.
+    house_rules_tokens: Option<serde::de::IgnoredAny>,
     allow_at: Option<f64>,
     vibe: Option<bool>,
 }
@@ -819,6 +817,7 @@ impl GateConfig {
             council: None,
             guardian,
             guardian_character,
+            ignored_house_rules_tokens: raw.guardian.as_ref().is_some_and(|g| g.house_rules_tokens.is_some()),
             judge,
             ignore_inert_redirects: raw.ignore_inert_redirects,
             nobody: Vec::new(),
@@ -920,7 +919,6 @@ impl GateConfig {
                 Some(n) => return Err(GateConfigError::Parse(format!("[guardian] max_attempts: {n} must be in 1..=3"))),
             },
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
-            house_rules_tokens: positive("house_rules_tokens", raw.house_rules_tokens, defaults.house_rules_tokens)?,
             allow_at: match raw.allow_at {
                 None => defaults.allow_at,
                 Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => v,
@@ -1229,6 +1227,10 @@ impl GateConfig {
             }
         }
         enabled.then_some(council)
+    }
+
+    pub(crate) fn sets_ignored_house_rules_tokens(&self) -> bool {
+        self.ignored_house_rules_tokens
     }
 
     /// The `[guardian]` settings (or defaults when the file has none).
@@ -4518,10 +4520,10 @@ enabled = false
     #[test]
     fn the_guardian_section_sets_its_deadline_and_budgets() {
         let cfg = config(
-            "[guardian]\ndeadline_ms = 45000\ntranscript_tokens = 2000\nhouse_rules_tokens = 500\n\n[rc.sol.guardian]\nenabled = true\n",
+            "[guardian]\ndeadline_ms = 45000\ntranscript_tokens = 2000\n\n[rc.sol.guardian]\nenabled = true\n",
         );
         let guardian = cfg.guardian_for(Some(&dir("sol"))).unwrap();
-        assert_eq!((guardian.deadline_ms, guardian.transcript_tokens, guardian.house_rules_tokens), (45_000, 2000, 500));
+        assert_eq!((guardian.deadline_ms, guardian.transcript_tokens), (45_000, 2000));
         assert_eq!(guardian.allow_at, 0.9, "the decisions judge's default threshold");
     }
 
@@ -4551,7 +4553,7 @@ enabled = false
 
     #[test]
     fn guardian_settings_are_checked() {
-        for bad in ["deadline_ms = 0", "transcript_tokens = -1", "house_rules_tokens = 0"] {
+        for bad in ["deadline_ms = 0", "transcript_tokens = -1"] {
             let m = council_err(&format!("[guardian]\n{bad}\n"));
             let key = bad.split(' ').next().unwrap();
             assert!(m.contains(&format!("[guardian] {key}")) && m.contains("greater than 0"), "{m}");

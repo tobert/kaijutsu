@@ -155,7 +155,7 @@ fn stdin_file(command: &PlannedCommand) -> Option<Option<&str>> {
 
 /// The command a wrapper runs, after the wrapper's own words. `Err` when
 /// that command's name expands at run time.
-fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedCommand, String>> {
+pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedCommand, String>> {
     let wrapper = base_name(&command.name);
     if !WRAPPERS.contains(&wrapper) {
         return None;
@@ -461,9 +461,12 @@ pub(crate) fn programs_in(planned: &[PlannedStatement], cwd: &str) -> Vec<Progra
     programs
 }
 
-/// The most program text a decision reads: 16 KiB. A larger file is not
-/// judged.
+/// The most program text a decision reads: 16 KiB. A council does not judge
+/// a larger file; a model judge is shown this much of it.
 pub(crate) const PROGRAM_CAP: usize = 16 * 1024;
+
+/// The largest program file read to be shown in part and pinned whole.
+pub(crate) const PINNED_CAP: usize = 4 * 1024 * 1024;
 
 /// A file the council judged, by the hash of the exact bytes it read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,9 +501,9 @@ pub(crate) fn sha256_of(bytes: &[u8]) -> String {
     format!("sha256:{}", Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// Read `path` whole, refusing more than [`PROGRAM_CAP`] bytes. For a path
+/// Read `path` whole, refusing more than `cap` bytes. For a path
 /// command, skip only a missing file or one that does not start with `#!`.
-async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, shebang: bool) -> Result<Option<Vec<u8>>, String> {
+async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, shebang: bool, cap: usize) -> Result<Option<Vec<u8>>, String> {
     let at = Path::new(path);
     let attr = match vfs.getattr(at).await {
         Ok(attr) => attr,
@@ -516,10 +519,10 @@ async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, sheban
         // Read only the prefix before enforcing the cap. A large binary
         // is not a script, but failure to read its prefix is not evidence.
         let end = if checking_shebang { 2 } else {
-            if attr.size > PROGRAM_CAP as u64 {
-                return Err(format!("{path} is {} bytes, more than the {PROGRAM_CAP}-byte limit a decision reads", attr.size));
+            if attr.size > cap as u64 {
+                return Err(format!("{path} is {} bytes, more than the {cap}-byte limit a decision reads", attr.size));
             }
-            PROGRAM_CAP + 1
+            cap + 1
         };
         let chunk = vfs
             .read(at, bytes.len() as u64, (end - bytes.len()) as u32)
@@ -533,8 +536,8 @@ async fn read_capped<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, path: &str, sheban
             if !bytes.starts_with(b"#!") { return Ok(None); }
             checking_shebang = false;
         }
-        if bytes.len() > PROGRAM_CAP {
-            return Err(format!("{path} is more than the {PROGRAM_CAP}-byte limit a decision reads"));
+        if bytes.len() > cap {
+            return Err(format!("{path} is more than the {cap}-byte limit a decision reads"));
         }
     }
 }
@@ -581,11 +584,12 @@ fn parent_of(path: &str) -> String {
 /// Read each program's text through `vfs`, the view the shell has. A path
 /// command without a `#!` line and a module with no file beside the cwd
 /// are not programs and are dropped. Non-UTF-8 text, a file over
-/// [`PROGRAM_CAP`], and a missing file are reasons, not text.
+/// `cap`, and a missing file are reasons, not text.
 pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
     vfs: &V,
     cwd: &str,
     runs: Vec<ProgramRun>,
+    cap: usize,
 ) -> Vec<ReadProgram> {
     let mut read = Vec::new();
     for run in runs {
@@ -597,7 +601,7 @@ pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
             ProgramSource::Text(text) => (Ok(text.clone()), cwd.to_string(), None, None),
             ProgramSource::Written { path, text } => (Ok(text.clone()), parent_of(path), None, Some(path.clone())),
             ProgramSource::File { path, shebang } => {
-                let bytes = match read_capped(vfs, path, *shebang).await {
+                let bytes = match read_capped(vfs, path, *shebang, cap).await {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => continue,
                     Err(why) => {
@@ -618,7 +622,7 @@ pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
                     }
                 }
                 let Some(path) = found else { continue };
-                match read_capped(vfs, &path, false).await {
+                match read_capped(vfs, &path, false, cap).await {
                     Ok(Some(bytes)) => {
                         let file = JudgedFile { path: path.clone(), sha256: sha256_of(&bytes) };
                         let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"));
@@ -647,7 +651,7 @@ pub(crate) async fn read_programs<V: crate::vfs::VfsOps + ?Sized>(
 /// `Err` names the first file that changed or can no longer be read.
 pub(crate) async fn verify_judged<V: crate::vfs::VfsOps + ?Sized>(vfs: &V, judged: &[JudgedFile]) -> Result<(), String> {
     for file in judged {
-        let bytes = match read_capped(vfs, &file.path, false).await {
+        let bytes = match read_capped(vfs, &file.path, false, PINNED_CAP).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 return Err(format!(
@@ -810,7 +814,7 @@ mod tests {
 
     async fn read(vfs: &crate::vfs::MountTable, command: &str) -> Vec<ReadProgram> {
         let planned = kaish_kernel::plan_program(command).unwrap();
-        read_programs(vfs, "/work", programs_in(&planned, "/work")).await
+        read_programs(vfs, "/work", programs_in(&planned, "/work"), PROGRAM_CAP).await
     }
 
     #[tokio::test]
@@ -893,11 +897,11 @@ mod tests {
         assert!(err.contains("/work/fix.py could not be read:"), "{err}");
         assert!(!err.contains("no longer holds the text"), "{err}");
 
-        // Exceeding the program cap after judgment propagates the size error explicitly.
-        let big = vec![b'#'; PROGRAM_CAP + 1];
+        // Exceeding the read cap after judgment propagates the size error explicitly.
+        let big = vec![b'#'; PINNED_CAP + 1];
         vfs.write_all(Path::new("/work/fix.py"), &big).await.unwrap();
         let err = verify_judged(&vfs, &judged).await.unwrap_err();
-        assert!(err.contains("16384-byte limit"), "{err}");
+        assert!(err.contains("4194304-byte limit"), "{err}");
         assert!(!err.contains("no longer holds the text"), "{err}");
     }
 

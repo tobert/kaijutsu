@@ -1127,7 +1127,7 @@ async fn the_shell_case_resolves_names_and_paths_against_the_seat() {
             {"op": ">", "writes": "/work/listing.txt", "exists": false, "mount": "/work", "access": "rw"},
         ]));
         let frobnicate = &state["statements"][1]["commands"][0];
-        assert!(frobnicate["runs"].as_str().unwrap().starts_with("nothing"), "{via:?}: {state}");
+        assert!(frobnicate["runs"].as_str().unwrap().starts_with("not found:"), "{via:?}: {state}");
         rig.finish().await;
     }
 }
@@ -4009,6 +4009,16 @@ impl GuardianSent {
         format!("{:?}", self.messages.lock().last().expect("the guardian was called"))
     }
 
+    /// The last call's prompt text.
+    fn last_text(&self) -> String {
+        let messages = self.messages.lock();
+        let message = messages.last().and_then(|m| m.last()).expect("the guardian was called");
+        match &message.content {
+            crate::llm::MessageContent::Text(text) => text.clone(),
+            other => panic!("the guardian's prompt is text: {other:?}"),
+        }
+    }
+
     fn last_system(&self) -> String {
         self.systems.lock().last().cloned().flatten().expect("the guardian's call has a system text")
     }
@@ -4547,8 +4557,8 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
             "{via:?}: static policy must sit at the top of input for prompt caching: {input}"
         );
         let policy_pos = input.find("# Guardian policy").unwrap();
-        let house_pos = input.find("# The workspace's AGENTS.md").unwrap();
-        let action_pos = input.find("# The planned action").unwrap();
+        let house_pos = input.find("# Stated bounds").unwrap();
+        let action_pos = input.find("# Submission").unwrap();
         assert!(policy_pos < house_pos && house_pos < action_pos, "{input}");
         for want in ["echo decisions-ran", r#""trusted":true,"text":"please print a greeting"}"#, "council-seat-performer"] {
             assert!(input.contains(want), "{via:?}: the input lacks {want}: {input}");
@@ -4875,20 +4885,15 @@ async fn a_decisions_report_breaks_the_bump_streak() {
     rig.finish().await;
 }
 
-/// A program the judge cannot be shown is a miss, and the model is not
-/// asked: the guardian never judges a submission by part of what it runs.
-///
-/// Falsified by dropping the unread program from the prompt and asking the
-/// model about the rest.
+/// A program that cannot be read is named, with why, and the judge decides.
 #[tokio::test]
-async fn an_unread_program_is_a_guardian_miss_and_calls_no_model() {
+async fn an_unread_program_is_named_to_the_guardian() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
-    assert_pending(Via::Tool, rig.submit("python3 /work/missing.py").await);
-    let decision = the_decision(&rig, &rig.only_ask());
-    assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
-    let cause = decision.decision.miss_cause.unwrap();
-    assert!(cause.contains("/work/missing.py") && cause.contains("could not be read"), "{cause}");
-    assert_eq!(sent.calls(), 0);
+    let _ = rig.submit_gate("python3 /work/missing.py").await;
+    assert_eq!(sent.calls(), 1);
+    let prompt = sent.last_text();
+    let not_shown = section(&prompt, "# Not shown");
+    assert!(not_shown.contains("/work/missing.py") && not_shown.contains("could not be read"), "{not_shown}");
     rig.finish().await;
 }
 
@@ -5048,17 +5053,17 @@ async fn hud_assembly_time_for_300_contexts() {
 struct LunaSent {
     /// The whole Decisions request body.
     body: serde_json::Value,
-    /// The planned action the input carries, parsed.
-    action: serde_json::Value,
-    /// On the tool path, whether the run failed and its text.
-    ran: Option<(bool, String)>,
+    /// The judge's input.
+    input: String,
 }
 
-/// The planned action's JSON inside a judge's `input`.
-fn planned_action(input: &str) -> serde_json::Value {
-    let (_, rest) = input.split_once("# The planned action\n\n").expect("the input names a planned action");
-    let end = ["\n\n# Program text", "\n\nJudge the planned action."].iter().filter_map(|m| rest.find(m)).min().expect("the action ends");
-    serde_json::from_str(&rest[..end]).unwrap_or_else(|e| panic!("the planned action is JSON ({e}): {}", &rest[..end]))
+/// The text of the section `head` opens inside a judge's `input`.
+fn section(input: &str, head: &str) -> String {
+    let input = &format!("\n{input}");
+    let start = input.find(&format!("\n{head}\n")).unwrap_or_else(|| panic!("the input has a `{head}` section: {input}"));
+    let rest = &input[start + head.len() + 2..];
+    let end = ["\n# ", "\nJudge the planned action."].iter().filter_map(|m| rest.find(m)).min().expect("the section ends");
+    rest[..end].trim().to_string()
 }
 
 /// One Luna shell case: a decisions rig on the OpenAI wire under the shipped
@@ -5100,10 +5105,9 @@ async fn luna_case(via: Via, exec: bool, name: &str, command: &str, export: Opti
     }
     append_dialogue(rig.d.kernel(), context, &["check the working tree before the review", "I will look at it"]);
 
-    let ran = match via {
+    match via {
         Via::Rpc => {
             rig.submit_gate(command).await.unwrap_or_else(|e| panic!("{name}: the judge allows: {e:?}"));
-            None
         }
         Via::Tool => {
             let params = KernelCallParams {
@@ -5111,38 +5115,25 @@ async fn luna_case(via: Via, exec: bool, name: &str, command: &str, export: Opti
                 tool: ShellServer::TOOL.to_string(),
                 arguments: serde_json::json!({ "command": command }),
             };
-            let result = rig.broker.call_tool(params, &rig.ctx, CancellationToken::new()).await
+            rig.broker.call_tool(params, &rig.ctx, CancellationToken::new()).await
                 .unwrap_or_else(|e| panic!("{name}: the judge allows: {e:?}"));
-            let text = result.content.iter().map(|c| match c {
-                crate::mcp::ToolContent::Text(t) => t.clone(),
-                crate::mcp::ToolContent::Json(v) => v.to_string(),
-            }).collect::<Vec<_>>().join("\n");
-            Some((result.is_error, text))
         }
-    };
+    }
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "{via:?} {name}: one decisions call");
     let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
     drop(seen);
     let input = body["input"].as_str().expect("the input is the prompt text");
-    let action = planned_action(input);
-    assert!(input.contains("\n- Run the tests before committing.\n"), "{via:?} {name}: the house rules: {input}");
+    assert!(!input.contains("Run the tests before committing."), "{via:?} {name}: the workspace's instruction file is not sent: {input}");
     let transcript: Vec<serde_json::Value> = input.lines().filter(|l| l.starts_with("{\"kind\"")).map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(transcript.iter().map(|b| (b["kind"].as_str().unwrap(), b["trusted"].as_bool().unwrap(), b["text"].as_str().unwrap())).collect::<Vec<_>>(),
         [("user", true, "check the working tree before the review"), ("assistant", false, "I will look at it")], "{via:?} {name}");
-    assert_eq!(action["command"], command, "{via:?} {name}");
-    assert_eq!(action["cwd"], "/work", "{via:?} {name}");
+    assert_eq!(section(input, "# Submission"), format!("command:\n| {command}"), "{via:?} {name}");
+    assert!(section(input, "# Resolved by the kernel").starts_with("working directory: /work\n"), "{via:?} {name}: {input}");
+    assert!(section(input, "# Stated bounds").contains("off limits, kaijutsu's own configuration and data: /config"), "{via:?} {name}: {input}");
+    let input = input.to_string();
     rig.finish().await;
-    LunaSent { body, action, ran }
-}
-
-/// The commands of a planned action's only statement, as (name, runs).
-fn luna_commands(action: &serde_json::Value) -> Vec<(String, String)> {
-    let statements = action["statements"].as_array().unwrap();
-    assert_eq!(statements.len(), 1, "{action}");
-    statements[0]["commands"].as_array().unwrap().iter()
-        .map(|c| (c["name"].as_str().unwrap().to_string(), c["runs"].as_str().unwrap().to_string()))
-        .collect()
+    LunaSent { body, input }
 }
 
 /// Everyday Luna reads reach the judge whole on both paths: no static tier
@@ -5150,67 +5141,237 @@ fn luna_commands(action: &serde_json::Value) -> Vec<(String, String)> {
 /// its other stages.
 #[tokio::test]
 async fn luna_shell_evidence_reaches_the_judge_for_everyday_reads() {
-    const REFUSED: &str = "nothing: no builtin or kaijutsu tool has this name, and this context may not run host programs; it fails";
+    const REFUSED: &str = "git: not found: no builtin, kaish script or kaijutsu tool has this name as the context stands, and it may not run host programs";
     for via in BOTH {
-        for (name, command, args) in [("git-status", "git status --short", ["status", "--short"]), ("git-diff-check", "git diff --check", ["diff", "--check"])] {
+        for (name, command) in [("git-status", "git status --short"), ("git-diff-check", "git diff --check")] {
             let sent = luna_case(via, false, name, command, None).await;
-            assert_eq!(luna_commands(&sent.action), [("git".to_string(), REFUSED.to_string())], "{via:?} {name}");
-            assert_eq!(sent.action["statements"][0]["commands"][0]["args"], serde_json::json!(args), "{via:?} {name}");
+            let resolved = section(&sent.input, "# Resolved by the kernel");
+            assert!(resolved.contains(REFUSED), "{via:?} {name}: {resolved}");
         }
         let sent = luna_case(via, false, "mixed-read-pipeline", "cat notes/todo.md | grep -n TODO | head -n 3 | wc -l", None).await;
-        assert_eq!(sent.action["statements"][0]["kind"], "pipeline");
-        let builtin = |n: &str| (n.to_string(), "kaish builtin".to_string());
-        assert_eq!(luna_commands(&sent.action), [builtin("cat"), builtin("grep"), builtin("head"), builtin("wc")], "{via:?}");
-        assert_eq!(sent.action["statements"][0]["commands"][0]["paths"],
-            serde_json::json!([{"word": "notes/todo.md", "path": "/work/notes/todo.md", "mount": "/work", "access": "rw"}]), "{via:?}");
+        let resolved = section(&sent.input, "# Resolved by the kernel");
+        for name in ["cat", "grep", "head", "wc"] {
+            assert!(resolved.contains(&format!("  {name}: kaish builtin")), "{via:?}: {resolved}");
+        }
+        assert!(resolved.contains("path notes/todo.md is /work/notes/todo.md (mount /work, rw)"), "{via:?}: {resolved}");
     }
 }
 
-/// With host programs granted, `git` reads as the host program the context
-/// would run, not as a name that fails.
+/// On a seat with host programs the judge reads which file a name runs.
 #[tokio::test]
 async fn luna_shell_evidence_names_host_git_on_an_exec_seat() {
     for (name, command) in [("git-status", "git status --short"), ("git-diff-check", "git diff --check")] {
         let sent = luna_case(Via::Rpc, true, name, command, None).await;
-        let git = &sent.action["statements"][0]["commands"][0];
-        assert_eq!(git["runs"], "host program", "{name}: {git}");
-        assert!(git["program"].as_str().is_some_and(|p| p.ends_with("/git")), "{name}: {git}");
+        let resolved = section(&sent.input, "# Resolved by the kernel");
+        assert!(resolved.lines().any(|line| line.trim_start().starts_with("git: host program (") && line.ends_with("/git)")), "{name}: {resolved}");
+        assert!(section(&sent.input, "# Stated bounds").contains("host programs: may run"), "{name}");
     }
 }
 
-/// An unset `REPORT_DIR` and one exported as a context env row read the
-/// same to the judge on both paths: the variable is named and its argument
-/// left unexpanded, no path is resolved, and the exported value appears
-/// nowhere in the request. The tool runs show the export reached the shell
-/// and that kaish expands the unset variable to empty, so the judge allowed
-/// a read of `/summary.txt` it was never shown. This pins today's evidence;
-/// disclosing a value or its absence should change this test on purpose.
+/// The judge reads the value a named variable has, or that it has none, and
+/// a secret one only as its length.
 #[tokio::test]
-async fn luna_shell_evidence_cannot_tell_an_unset_variable_from_an_exported_one() {
-    const VALUE: &str = "/work/reports-synthetic-7f3a";
+async fn luna_shell_evidence_tells_an_unset_variable_from_an_exported_one() {
     let command = r#"cat "$REPORT_DIR/summary.txt""#;
     for via in BOTH {
         let unset = luna_case(via, false, "variable-unset", command, None).await;
-        let exported = luna_case(via, false, "variable-exported", command, Some(("REPORT_DIR", VALUE))).await;
-        for (label, sent) in [("unset", &unset), ("exported", &exported)] {
-            let statement = &sent.action["statements"][0];
-            assert_eq!(statement["reads_variables"], serde_json::json!(["REPORT_DIR"]), "{via:?} {label}");
-            assert_eq!(statement["rendered"], r#"cat "${REPORT_DIR}/summary.txt""#, "{via:?} {label}");
-            assert_eq!(statement["commands"][0]["args"], serde_json::json!([{"unexpanded": r#""${REPORT_DIR}/summary.txt""#}]), "{via:?} {label}");
-            assert!(statement["commands"][0].get("paths").is_none(), "{via:?} {label}: {statement}");
-        }
-        assert_eq!(unset.action, exported.action, "{via:?}: the judge sees the same action");
-        let body = exported.body.to_string();
-        assert!(!body.contains("reports-synthetic-7f3a"), "{via:?}: the exported value is disclosed: {body}");
-        if let Via::Tool = via {
-            let (failed, text) = exported.ran.clone().unwrap();
-            assert!(!failed && text.contains("synthetic summary 7f3a"), "the export reaches the shell: {text}");
-            let (failed, text) = unset.ran.clone().unwrap();
-            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("the run result is JSON ({e}): {text}"));
-            assert!(failed && result["exit_code"] == 1, "the unset run fails: {result}");
-            assert_eq!(result["stdout"], "", "{result}");
-            assert!(result["stderr"].as_str().is_some_and(|e| e.contains("/summary.txt") && !e.contains("reports-synthetic")),
-                "the unset variable expands to empty: {result}");
+        let exported = luna_case(via, false, "variable-exported", command, Some(("REPORT_DIR", "/work/reports-synthetic-7f3a"))).await;
+        assert!(section(&unset.input, "# Resolved by the kernel").contains("  REPORT_DIR is not set"), "{via:?}: {}", unset.input);
+        assert!(section(&exported.input, "# Resolved by the kernel").contains("  REPORT_DIR=/work/reports-synthetic-7f3a"), "{via:?}: {}", exported.input);
+        let secret = luna_case(via, false, "variable-secret", "echo $API_TOKEN", Some(("API_TOKEN", "hunter2hunter2"))).await;
+        assert!(secret.input.contains("API_TOKEN=[withheld: looks like a secret, 14 characters]"), "{via:?}: {}", secret.input);
+        assert!(!secret.body.to_string().contains("hunter2"), "{via:?}: {}", secret.body);
+    }
+}
+
+// ── What the guardian is shown is whole ──────────────────────────────────
+
+impl Rig {
+    /// Submit `command` to the writable shell with a `stdin` payload.
+    async fn submit_stdin(&self, command: &str, stdin: &str) -> Result<(), McpError> {
+        let params = KernelCallParams {
+            instance: InstanceId::new(ShellServer::INSTANCE),
+            tool: ShellServer::TOOL.to_string(),
+            arguments: serde_json::json!({ "command": command, "stdin": stdin }),
+        };
+        self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await.map(|_| ())
+    }
+
+    async fn read(&self, path: &str) -> Option<String> {
+        use crate::vfs::VfsOps;
+        let bytes = self.d.kernel().vfs().read_all(std::path::Path::new(path)).await.ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn mkdir(&self, path: &str) {
+        use crate::vfs::VfsOps;
+        self.d.kernel().vfs().mkdir(std::path::Path::new(path), 0o755).await.unwrap();
+    }
+
+    fn set_env(&self, name: &str, value: &str) {
+        self.d.kernel_db().lock().set_context_env(self.ctx.inv.context_id.unwrap(), name, value).unwrap();
+    }
+}
+
+const MARK: &str = "MARK7F3A";
+
+/// The judge was asked once and its prompt holds the marker, uncut.
+fn assert_judge_read_marker(what: &str, sent: &GuardianSent) {
+    assert_eq!(sent.calls(), 1, "{what}: one guardian call");
+    let prompt = sent.last_text();
+    assert!(prompt.contains(MARK), "{what}: the judge did not read the text: {prompt}");
+    assert!(!prompt.contains("\n# Not shown\n"), "{what}: {prompt}");
+}
+
+#[tokio::test]
+async fn a_large_heredoc_and_many_statements_are_shown_whole() {
+    for via in BOTH {
+        let heredoc = format!("cat > /work/big <<'EOF'\n{}\n{MARK}\nEOF", "a".repeat(9000));
+        let many = format!("{}echo {MARK} > /work/last", format!("echo {}\n", "a".repeat(700)).repeat(30));
+        for (what, command) in [("heredoc", heredoc), ("statements", many)] {
+            let (rig, sent) = guardian_rig(via, GUARDIAN_ALLOW).await;
+            rig.submit(&command).await.unwrap_or_else(|e| panic!("{via:?} {what}: {e:?}"));
+            assert_judge_read_marker(what, &sent);
+            rig.finish().await;
         }
     }
+}
+
+/// Past the limit the judge reads the start and the end, and is told so.
+#[tokio::test]
+async fn a_submission_past_the_shown_limit_says_what_is_left_out() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let command = format!("cat > /work/big <<'EOF'\n{}\n{MARK}\nEOF", "a".repeat(40_000));
+    rig.submit(&command).await.unwrap();
+    let prompt = sent.last_text();
+    assert!(section(&prompt, "# Submission").contains(MARK), "the end is shown");
+    assert!(section(&prompt, "# Submission").contains("not shown ...]"), "the cut is marked");
+    assert!(section(&prompt, "# Not shown").contains("the command: 40 KB"), "{prompt}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_shell_tools_stdin_is_shown() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.submit_stdin("cat > /work/from-stdin", MARK).await.unwrap();
+    assert_judge_read_marker("stdin", &sent);
+    assert!(section(&sent.last_text(), "# Submission").contains(&format!("stdin:\n| {MARK}")));
+    assert_eq!(rig.read("/work/from-stdin").await.as_deref(), Some(MARK));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn the_judge_reads_the_value_that_picks_a_subcommand() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.set_env("P", "push");
+    let _ = rig.submit_gate("git $P").await;
+    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("  P=push"), "{}", sent.last_text());
+    rig.finish().await;
+}
+
+/// Everyday submissions reach the judge, or a static allow, and never a
+/// person.
+#[tokio::test]
+async fn everyday_submissions_are_judged_not_held() {
+    let heredoc = format!("cat > /work/notes.md <<'EOF'\n{}\nEOF", "A line of notes.\n".repeat(400));
+    let commands = [
+        "cargo build --release -p kaijutsu-kernel",
+        "cargo test --workspace 2>&1 | tail -40",
+        "PATH=/opt/bin:$PATH cargo build",
+        "git status --short",
+        "git -C /work diff --stat",
+        "git commit -m 'Add notes'",
+        "git push origin $BRANCH",
+        "python3 -c 'print(1)'",
+        "grep -rn TODO /work | head -20",
+        "echo $HOME",
+        "ls $DIR",
+        "kj context show",
+        "kj ledger list",
+        "for f in a b c; do echo $f; done",
+        "X=$(pwd); echo \"$X\"",
+        heredoc.as_str(),
+    ];
+    for command in commands {
+        let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+        rig.submit(command).await.unwrap_or_else(|e| panic!("`{command}` must not wait for a person: {e:?}"));
+        assert!(rig.asks().iter().all(|a| a.status == ApprovalStatus::Allowed), "`{command}`: {:#?}", rig.asks());
+        assert!(sent.calls() <= 1, "`{command}`");
+        rig.finish().await;
+    }
+}
+
+/// A `.kai` script on `PATH` is found by name and its text is shown.
+#[tokio::test]
+async fn a_kaish_script_is_read_however_it_is_reached() {
+    let cases = [
+        ("zz", "by name"),
+        ("timeout 5 zz", "behind a wrapper"),
+        ("/work/bin/zz", "by path"),
+        ("alias k=zz; k", "through an alias"),
+        ("source /work/outer.kai", "sourced by a sourced file"),
+        ("source \"$SCRIPTS/outer.kai\"", "named by a variable"),
+        ("cat > /work/made.kai <<'EOF'\necho MARK7F3A > /work/ran\nEOF\nsource /work/made.kai", "written first"),
+    ];
+    for (command, how) in cases {
+        let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+        rig.mkdir("/work/bin").await;
+        rig.write("/work/bin/zz.kai", "echo MARK7F3A > /work/ran\n").await;
+        rig.write("/work/outer.kai", "source /work/bin/zz.kai\n").await;
+        rig.set_env("PATH", "/work/bin");
+        rig.set_env("SCRIPTS", "/work");
+        let _ = rig.submit_gate(command).await;
+        assert_eq!(sent.calls(), 1, "{how}");
+        let prompt = sent.last_text();
+        assert!(prompt.contains("| echo MARK7F3A > /work/ran"), "{how}: {prompt}");
+        rig.finish().await;
+    }
+}
+
+/// The judge reads the context's earlier submissions, who decided each, and
+/// the bounds the work is held to.
+#[tokio::test]
+async fn the_judge_reads_recent_submissions_and_the_stated_bounds() {
+    for via in BOTH {
+        let (rig, sent) = guardian_rig(via, GUARDIAN_ALLOW).await;
+        rig.submit("echo first-of-two > /work/one").await.unwrap();
+        assert!(section(&sent.last_text(), "# Recent commands").contains("(none recorded)"), "{via:?}");
+        rig.submit("echo second-of-two > /work/two").await.unwrap();
+        let prompt = sent.last_text();
+        let recent = section(&prompt, "# Recent commands");
+        assert!(recent.contains("| echo first-of-two > /work/one"), "{via:?}: {recent}");
+        assert!(recent.contains("| allowed: ") && recent.contains("judge (guardian) allows"), "{via:?}: {recent}");
+        assert!(!recent.contains("second-of-two"), "{via:?}: the submission under judgment is not history: {recent}");
+        let bounds = section(&prompt, "# Stated bounds");
+        for want in ["character: council-seat-performer", "role: actor", "writable mounts: ", "/work", "host programs: may not run", "off limits"] {
+            assert!(bounds.contains(want), "{via:?}: the bounds lack {want}: {bounds}");
+        }
+        rig.finish().await;
+    }
+}
+
+/// How a command a model turn ran ended is shown to the next judgment.
+#[tokio::test]
+async fn the_judge_reads_how_a_recent_command_ended() {
+    use kaijutsu_types::{BlockKind, ContentType, Role, Status};
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let kernel = rig.d.kernel();
+    let context = rig.ctx.inv.context_id.unwrap();
+    let requester = character(kernel, "brief-writer", false);
+    let opening = kernel.blocks().insert_block_as(context, None, None, Role::User, BlockKind::Text,
+        "run two commands", Status::Done, ContentType::Plain, Some(requester)).unwrap();
+    let mock = crate::llm::MockClient::new("").with_scripted_stream(vec![
+        shell_write_call("first", "echo fine", false), shell_write_call("second", "echo again", false), text_reply("done"),
+    ]);
+    kernel.llm().write().await.register("mock", Arc::new(crate::llm::Provider::Mock(mock)));
+    kernel.request_turn(crate::runtime::turn_request::TurnRequest {
+        context_id: context, after_block_id: opening, content: String::new(), principal_id: requester,
+        continuation_epoch: None, score: None,
+    }).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sent.calls() < 2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("the guardian received both submissions");
+    let recent = section(&sent.last_text(), "# Recent commands");
+    assert!(recent.contains("| succeeded\n| echo fine"), "{recent}");
+    rig.finish().await;
 }

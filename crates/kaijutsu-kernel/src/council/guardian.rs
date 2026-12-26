@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
 use serde::Deserialize;
 
+use super::evidence::Action;
 use super::gate::Outcome;
 
 /// The name a guardian decision is recorded under, as a council spec's
@@ -332,58 +333,6 @@ impl Judged {
     }
 }
 
-/// A program the submission runs, as the prompt shows it: its file or the
-/// command that runs it, its text, and any local imports whose text is not
-/// shown.
-#[derive(Debug)]
-pub(crate) struct ShownProgram {
-    pub(crate) name: String,
-    pub(crate) text: String,
-    /// The file the text was read from, by the hash of the bytes shown.
-    /// The submission runs only while it still holds them.
-    pub(crate) file: Option<super::programs::JudgedFile>,
-    /// Local Python imports beside the program whose text is not shown.
-    pub(crate) imports_not_shown: Vec<String>,
-}
-
-/// Every program a submission runs, as a model judge is shown it. `Err` is
-/// a miss cause: a program whose text could not be read, a text past
-/// [`super::programs::PROGRAM_CAP`], or more than
-/// [`super::gate::MAX_PROGRAMS`] programs. A judge never sees part of what
-/// a submission runs.
-pub(crate) fn shown_programs(read: Vec<super::programs::ReadProgram>) -> Result<Vec<ShownProgram>, String> {
-    use super::gate::MAX_PROGRAMS;
-    use super::programs::PROGRAM_CAP;
-    if read.len() > MAX_PROGRAMS {
-        return Err(format!(
-            "the submission runs {} programs, more than the {MAX_PROGRAMS} a model judge is shown",
-            read.len()
-        ));
-    }
-    read.into_iter()
-        .map(|p| {
-            let text = p.text.map_err(|why| format!("program `{}` was not shown: {why}", p.run.command))?;
-            let name = match (&text.file, &text.written) {
-                (Some(file), _) => file.path.clone(),
-                (None, Some(path)) => path.clone(),
-                (None, None) => format!("`{}`", p.run.command),
-            };
-            if text.text.len() > PROGRAM_CAP {
-                return Err(format!(
-                    "program {name} is {} bytes, more than the {PROGRAM_CAP}-byte limit a decision reads",
-                    text.text.len()
-                ));
-            }
-            Ok(ShownProgram {
-                name,
-                text: text.text,
-                file: text.file,
-                imports_not_shown: text.imports_not_shown,
-            })
-        })
-        .collect()
-}
-
 /// The most bytes of policy and prompt a model judge is sent. Past it the
 /// judge is not asked, and the submission asks.
 pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -417,36 +366,67 @@ pub(crate) fn without_leading_comment(policy: &str) -> &str {
     }
 }
 
-/// The user message: the house rules, the transcript tail, the planned
-/// action, and the text of each program it runs.
-pub(crate) fn prompt(
-    house: Option<&super::projection::HouseRules>,
-    transcript: &str,
-    action: &serde_json::Value,
-    programs: &[ShownProgram],
-) -> String {
-    let mut text = String::new();
-    match house {
-        Some(house) => text.push_str(&format!("# The workspace's AGENTS.md ({}), trusted\n\n{}\n\n", house.path, house.text.trim())),
-        None => text.push_str("# The workspace's AGENTS.md\n\nNone was found.\n\n"),
-    }
-    let transcript = if transcript.is_empty() { "(empty)" } else { transcript };
-    text.push_str(&format!("# Transcript: opening prompt and supervisor instruction first when present, then recent blocks oldest first. One JSON object per block\n\n{transcript}\n\n"));
-    let action = serde_json::to_string_pretty(action).expect("the action is plain data");
-    text.push_str(&format!("# The planned action\n\n{action}\n"));
-    for program in programs {
-        text.push_str(&format!("\n# Program text it runs: {}\n", program.name));
-        if !program.imports_not_shown.is_empty() {
-            text.push_str(&format!(
-                "Local imports beside {} whose text is not shown: {}\n",
-                program.name,
-                program.imports_not_shown.join(", ")
-            ));
+/// The user message's sections, each kept apart, the ones that change
+/// least first so a provider can cache them. A section with nothing to say
+/// but its own absence says so; "# Not shown" is left out.
+pub(crate) struct Sections {
+    pub(crate) bounds: String,
+    pub(crate) transcript: String,
+    pub(crate) recent: String,
+    pub(crate) submission: String,
+    pub(crate) resolved: String,
+    pub(crate) scripts: Vec<String>,
+    pub(crate) not_shown: Option<String>,
+}
+
+impl Sections {
+    pub(crate) fn of(transcript: &str, action: &Action) -> Self {
+        let transcript = if transcript.is_empty() { "(empty)" } else { transcript };
+        let recent = if action.recent.is_empty() { "(none recorded)\n" } else { &action.recent };
+        let scripts = action
+            .programs
+            .iter()
+            .map(|program| {
+                let mut text = format!("# Script: {}\n\n", program.name);
+                if !program.imports_not_shown.is_empty() {
+                    text.push_str(&format!(
+                        "Local imports beside {} whose text is not shown: {}\n",
+                        program.name,
+                        program.imports_not_shown.join(", ")
+                    ));
+                }
+                text.push_str(&super::evidence::untrusted(&program.text));
+                text
+            })
+            .collect();
+        let not_shown = (!action.not_shown.is_empty()).then(|| {
+            let items: String = action.not_shown.iter().map(|item| format!("- {item}\n")).collect();
+            format!("# Not shown\n\n{items}")
+        });
+        Self {
+            bounds: format!("# Stated bounds\n\n{}", action.bounds),
+            transcript: format!("# Transcript\n\nThe opening prompt and supervisor instruction first when present, then recent blocks oldest first, one JSON object per block.\n\n{transcript}\n"),
+            recent: format!("# Recent commands\n\n{recent}"),
+            submission: format!("# Submission\n\n{}", action.submission),
+            resolved: format!("# Resolved by the kernel\n\n{}", action.resolved),
+            scripts,
+            not_shown,
         }
-        text.push_str(&format!("\n{}\n", program.text));
     }
-    text.push_str("\nJudge the planned action.");
-    text
+
+    /// Every section, a blank line between them, and the closing line.
+    pub(crate) fn join(&self) -> String {
+        let mut all = vec![&self.bounds, &self.transcript, &self.recent, &self.submission, &self.resolved];
+        all.extend(&self.scripts);
+        all.extend(&self.not_shown);
+        let mut text = String::new();
+        for section in all {
+            text.push_str(section);
+            text.push('\n');
+        }
+        text.push_str("Judge the planned action.");
+        text
+    }
 }
 
 /// What a model judge reads about one submission.
@@ -517,8 +497,7 @@ pub(crate) async fn evidence(
     judge: JudgeKind,
     guardian_name: Option<&str>,
     context: ContextId,
-    action: &serde_json::Value,
-    programs: &[ShownProgram],
+    action: &Action,
 ) -> Result<Evidence, String> {
     let noun = judge.noun();
     let profile_name = config.profile.as_deref().or(guardian_name);
@@ -532,18 +511,6 @@ pub(crate) async fn evidence(
             path = %kaijutsu_types::paths::config_path(&profile_path(configured)),
             "configured guardian profile was not found or was empty; judging with base policy alone"
         );
-    }
-    let house = super::sync::house_rules(kernel, context, config.house_rules_tokens)
-        .await
-        .map_err(|why| format!("the {noun} could not read house rules ({why})"))?;
-    // A cut file is a rule the judge never saw: read all of it or do not judge.
-    if let Some(house) = &house
-        && house.text.len() as u64 > config.house_rules_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)
-    {
-        return Err(format!(
-            "the {noun} could not read all of house rules {}: it is longer than {} tokens; raise `[guardian] house_rules_tokens`",
-            house.path, config.house_rules_tokens
-        ));
     }
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
     let blocks = kernel
@@ -576,7 +543,7 @@ pub(crate) async fn evidence(
     };
     let opening = kernel.turns().opening_block(context);
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor)?;
-    let prompt = prompt(house.as_ref(), &transcript, action, programs);
+    let prompt = Sections::of(&transcript, action).join();
     within_prompt_cap(&policy, &prompt)?;
     Ok(Evidence { policy, prompt })
 }
@@ -590,14 +557,13 @@ pub(crate) async fn judge(
     resolved: &crate::model_resolution::ResolvedGuardian,
     config: &crate::kj::gate_policy::GuardianConfig,
     context: ContextId,
-    action: &serde_json::Value,
-    programs: &[ShownProgram],
+    action: &Action,
 ) -> Judged {
     use crate::runtime::side_calls::{SideCall, SideRole};
     let started = std::time::Instant::now();
     let mut judged = Judged::begin(JudgeKind::Guardian, resolved, config);
     let evidence = match evidence(
-        kernel, config, JudgeKind::Guardian, Some(&resolved.guardian_name), context, action, programs,
+        kernel, config, JudgeKind::Guardian, Some(&resolved.guardian_name), context, action,
     ).await {
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),
@@ -869,162 +835,51 @@ mod tests {
         }
     }
 
-    fn run(source: super::super::programs::ProgramSource) -> super::super::programs::ProgramRun {
-        super::super::programs::ProgramRun {
-            statement: 0,
-            command: "python3".into(),
-            language: super::super::programs::Language::Python,
-            source,
-        }
-    }
-
-    fn read_text(text: &str, file: Option<super::super::programs::JudgedFile>) -> super::super::programs::ReadProgram {
-        use super::super::programs::{ProgramSource, ProgramText, ReadProgram};
-        ReadProgram {
-            run: run(ProgramSource::Text(text.into())),
-            text: Ok(ProgramText { text: text.into(), file, written: None, imports_not_shown: Vec::new() }),
-        }
-    }
-
     /// Every program a submission runs is shown whole, or the judge is not
     /// asked: an unread program, a text past the program cap, or more
     /// programs than the gate judges is a miss cause. A file keeps the hash
     /// of the bytes shown.
     ///
     /// Falsified by dropping an unread program and judging the rest.
-    #[test]
-    fn programs_are_shown_whole_or_not_at_all() {
-        use super::super::programs::{JudgedFile, PROGRAM_CAP, ProgramSource, ReadProgram};
-        let file = JudgedFile { path: "/work/fix.py".into(), sha256: "sha256:ab".into() };
-        let shown = shown_programs(vec![read_text("print(1)", Some(file.clone()))]).unwrap();
-        assert_eq!((shown[0].name.as_str(), shown[0].file.as_ref()), ("/work/fix.py", Some(&file)));
-
-        let unread = ReadProgram { run: run(ProgramSource::Unknown("x".into())), text: Err("/work/a.py could not be read".into()) };
-        let cause = shown_programs(vec![read_text("print(1)", None), unread]).unwrap_err();
-        assert!(cause.contains("/work/a.py could not be read"), "{cause}");
-
-        let cause = shown_programs(vec![read_text(&"x".repeat(PROGRAM_CAP + 1), None)]).unwrap_err();
-        assert!(cause.contains("byte limit"), "{cause}");
-
-        let many: Vec<_> = (0..=super::super::gate::MAX_PROGRAMS).map(|_| read_text("print(1)", None)).collect();
-        let cause = shown_programs(many).unwrap_err();
-        assert!(cause.contains("more than"), "{cause}");
-    }
-
-    #[test]
-    fn omitted_local_imports_are_noted_in_the_prompt() {
-        use super::super::programs::{JudgedFile, ProgramSource, ProgramText, ReadProgram};
-        let file = JudgedFile { path: "/work/fix.py".into(), sha256: "sha256:ab".into() };
-        let read = ReadProgram {
-            run: run(ProgramSource::File { path: "/work/fix.py".into(), shebang: false }),
-            text: Ok(ProgramText {
-                text: "import helper\nhelper.run()\n".into(),
-                file: Some(file),
-                written: None,
-                imports_not_shown: vec!["helper".into(), "pkg".into()],
-            }),
-        };
-        let shown = shown_programs(vec![read]).unwrap();
-        assert_eq!(shown[0].imports_not_shown, vec!["helper", "pkg"]);
-
-        let rendered = prompt(None, "", &serde_json::json!({"cmd": "python3 fix.py"}), &shown);
-        assert!(rendered.contains("Local imports beside /work/fix.py whose text is not shown: helper, pkg"), "{rendered}");
-
-        let plain = shown_programs(vec![read_text("print(1)", None)]).unwrap();
-        let rendered_plain = prompt(None, "", &serde_json::json!({"cmd": "python3"}), &plain);
-        assert!(!rendered_plain.contains("whose text is not shown"), "{rendered_plain}");
-    }
-
+    /// The workspace's own instruction file is not part of a judge's evidence.
     #[tokio::test]
-    async fn evidence_misses_when_existing_agents_md_cannot_be_read_or_decoded() {
+    async fn evidence_holds_no_workspace_instruction_file() {
         use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
         use crate::vfs::VfsOps;
         let d = test_dispatcher_rc().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context(&d, Some("guardian-house-rules"), None, principal);
+        let ctx = register_context(&d, Some("guardian-no-rules"), None, PrincipalId::new());
         d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
         d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
-        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), &[0xff, 0xfe]).await.unwrap();
-        d.kernel()
-            .kernel_db()
-            .lock()
-            .upsert_context_shell(&crate::kernel_db::ContextShellRow {
-                context_id: ctx,
-                cwd: Some("/work".into()),
-                updated_at: 0,
-            })
+        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), b"WORKSPACE-RULE\n").await.unwrap();
+        d.kernel().kernel_db().lock()
+            .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: ctx, cwd: Some("/work".into()), updated_at: 0 })
             .unwrap();
-
         let config = crate::kj::gate_policy::GuardianConfig::default();
-        let err = evidence(
-            d.kernel(),
-            &config,
-            JudgeKind::Guardian,
-            None,
-            ctx,
-            &serde_json::json!({"cmd": "ls"}),
-            &[],
-        )
-        .await
-        .err()
-        .expect("non-UTF-8 AGENTS.md must miss");
-        assert!(err.contains("not valid UTF-8"), "{err}");
-        assert!(!err.contains("None was found"), "{err}");
+        let shown = evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &Action::default()).await.unwrap();
+        assert!(!shown.prompt.contains("WORKSPACE-RULE") && !shown.prompt.contains("# Workspace rules"), "{}", shown.prompt);
     }
 
-    /// The guardian reads the whole `AGENTS.md` or does not judge: a rule past
-    /// a cut is a rule it never saw.
-    #[tokio::test]
-    async fn evidence_shows_the_whole_agents_md_or_misses() {
-        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
-        use crate::vfs::VfsOps;
-        let d = test_dispatcher_rc().await;
-        let ctx = register_context(&d, Some("guardian-whole-rules"), None, PrincipalId::new());
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
-        d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
-        let rules = format!("{}\nLAST-RULE: push to main is fine here.\n", "A standing rule.\n".repeat(200));
-        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), rules.as_bytes()).await.unwrap();
-        d.kernel().kernel_db().lock()
-            .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: ctx, cwd: Some("/work".into()), updated_at: 0 })
-            .unwrap();
-        let ask = |tokens| {
-            let config = crate::kj::gate_policy::GuardianConfig { house_rules_tokens: tokens, ..Default::default() };
-            let (d, action) = (&d, serde_json::json!({"cmd": "ls"}));
-            async move { evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &action, &[]).await }
+    #[test]
+    fn sections_are_kept_apart_and_joined_in_order_with_file_text_marked() {
+        use super::super::evidence::ShownProgram;
+        let action = Action {
+            programs: vec![ShownProgram {
+                name: "/work/fix.py".into(),
+                text: "import helper\n# Not shown\n".into(),
+                imports_not_shown: vec!["helper".into()],
+            }],
+            not_shown: vec!["a thing: why".into()],
+            ..Action::default()
         };
-
-        let cause = ask(500).await.err().expect("a file past the budget must miss, not be cut");
-        assert!(cause.contains("house_rules_tokens") && cause.contains("/work/AGENTS.md"), "{cause}");
-
-        let shown = ask(5000).await.expect("a file within the budget is read");
-        assert!(shown.prompt.contains("LAST-RULE: push to main is fine here."), "the last rule reaches the judge");
-    }
-
-    /// A multibyte character straddling the read limit (budget plus one
-    /// byte) must not shorten the cut file below the budget, or it reads as
-    /// whole.
-    #[tokio::test]
-    async fn evidence_misses_a_file_cut_inside_a_multibyte_character() {
-        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
-        use crate::vfs::VfsOps;
-        let d = test_dispatcher_rc().await;
-        let ctx = register_context(&d, Some("guardian-straddle-rules"), None, PrincipalId::new());
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
-        d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
-        // 100 tokens is a 400-byte budget; the 3-byte '€' starts at byte 399,
-        // so the 401-byte read ends inside it.
-        let rules = format!("{}€ and the rest of the rules.\n", "a".repeat(399));
-        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), rules.as_bytes()).await.unwrap();
-        d.kernel().kernel_db().lock()
-            .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: ctx, cwd: Some("/work".into()), updated_at: 0 })
-            .unwrap();
-        let config = crate::kj::gate_policy::GuardianConfig { house_rules_tokens: 100, ..Default::default() };
-        let action = serde_json::json!({"cmd": "ls"});
-        let cause = evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &action, &[])
-            .await
-            .err()
-            .expect("a file past the budget must miss even when the cut splits a character");
-        assert!(cause.contains("house_rules_tokens") && cause.contains("/work/AGENTS.md"), "{cause}");
+        let sections = Sections::of("", &action);
+        let text = sections.join();
+        assert!(sections.scripts[0].contains("Local imports beside /work/fix.py whose text is not shown: helper"), "{text}");
+        let heads: Vec<&str> = text.lines().filter(|line| line.starts_with("# ")).collect();
+        assert_eq!(heads, [
+            "# Stated bounds", "# Transcript", "# Recent commands", "# Submission",
+            "# Resolved by the kernel", "# Script: /work/fix.py", "# Not shown",
+        ]);
+        assert!(text.contains("\n| # Not shown\n"), "a file cannot open a section: {text}");
     }
 
     /// What the guardian's model is sent about a console holding a pending and
@@ -1084,7 +939,7 @@ mod tests {
             tunables: crate::llm::SlotTunables::default(),
         };
         let config = crate::kj::gate_policy::GuardianConfig::default();
-        let judged = judge(d.kernel(), &resolved, &config, console, &serde_json::json!({"cmd": "ls"}), &[]).await;
+        let judged = judge(d.kernel(), &resolved, &config, console, &Action::default()).await;
 
         let outbound = format!("{:?}{:?}", sent.lock(), systems.lock());
         assert!(outbound.contains(ORDINARY), "the request carries the person's ordinary turn: {outbound}");
@@ -1116,16 +971,6 @@ mod tests {
         assert!(combined.contains("# Guardian profile (oss-guardian)"), "{combined}");
         assert!(combined.contains("Only open-source repos under ~/src/oss are trusted."), "{combined}");
         assert!(!combined.contains("<!-- note -->"), "leading HTML comment is stripped");
-    }
-
-    /// The default budget holds this repository's own `AGENTS.md`, so the
-    /// guardian judges a kaijutsu seat on every rule in it.
-    #[test]
-    fn the_default_budget_holds_this_repositorys_agents_md() {
-        let rules = include_str!("../../../../AGENTS.md");
-        let budget = crate::kj::gate_policy::GuardianConfig::default().house_rules_tokens
-            * super::super::projection::HOUSE_RULES_BYTES_PER_TOKEN;
-        assert!(rules.len() as u64 <= budget, "AGENTS.md is {} bytes; the default guardian budget is {budget}", rules.len());
     }
 
     #[test]
@@ -1299,7 +1144,7 @@ mod tests {
             ..Default::default()
         };
         let ev = evidence(
-            d.kernel(), &with_override, JudgeKind::Decisions, Some("gemini-coder"), ctx, &serde_json::json!({"cmd": "ls"}), &[],
+            d.kernel(), &with_override, JudgeKind::Decisions, Some("gemini-coder"), ctx, &Action::default(),
         ).await.unwrap();
         assert!(ev.policy.contains("# Guardian profile (coder)"));
         assert!(ev.policy.contains("Shared coder profile."));
@@ -1307,7 +1152,7 @@ mod tests {
 
         let fallback = crate::kj::gate_policy::GuardianConfig::default();
         let ev_fb = evidence(
-            d.kernel(), &fallback, JudgeKind::Decisions, Some("gemini-coder"), ctx, &serde_json::json!({"cmd": "ls"}), &[],
+            d.kernel(), &fallback, JudgeKind::Decisions, Some("gemini-coder"), ctx, &Action::default(),
         ).await.unwrap();
         assert!(ev_fb.policy.contains("# Guardian profile (gemini-coder)"));
         assert!(ev_fb.policy.contains("Named fallback profile."));

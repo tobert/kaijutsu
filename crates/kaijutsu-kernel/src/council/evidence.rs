@@ -1,0 +1,512 @@
+//! What a model judge is shown about a submission, as plain text in named
+//! sections (`docs/approval-identity.md`, "What a model judge is shown").
+//!
+//! Nothing is cut without saying so, and nothing is stated that the kernel
+//! did not resolve: each thing left out is named under `# Not shown`. Text
+//! the agent wrote or that was read from a file has every line prefixed
+//! [`UNTRUSTED`], so no body can pose as another section.
+
+use std::collections::{HashSet, VecDeque};
+
+use kaijutsu_types::{BlockKind, ContextId, Status};
+use kaish_kernel::PlannedStatement;
+use kaish_types::plan::PlannedValue;
+
+use super::programs::{
+    JudgedFile, Language, ProgramRun, ProgramSource, PINNED_CAP, PROGRAM_CAP, programs_in, read_programs, sha256_of,
+};
+use super::secrets::{mask_text, shown_value};
+use super::shell_case::{Facts, Runs};
+
+/// Starts each line of text the kernel did not write.
+pub(crate) const UNTRUSTED: &str = "| ";
+
+/// Bytes of the command, and of its stdin, shown: the start and the end.
+pub(crate) const COMMAND_SHOWN: usize = 32 * 1024;
+/// Bytes of the resolved section shown.
+const RESOLVED_SHOWN: usize = 48 * 1024;
+/// Bytes of all scripts together shown.
+const SCRIPTS_SHOWN: usize = 96 * 1024;
+/// Scripts shown.
+pub(crate) const SCRIPTS: usize = 8;
+/// Scripts read and pinned, nested ones included.
+const SCRIPTS_READ: usize = 32;
+/// Bytes of one variable's value shown.
+const VALUE_SHOWN: usize = 512;
+/// Recent submissions shown.
+const RECENT: usize = 10;
+/// Bytes of one recent submission shown.
+const RECENT_SHOWN: usize = 300;
+
+/// One program's text as the judge is shown it.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownProgram {
+    pub(crate) name: String,
+    pub(crate) text: String,
+    /// Local Python imports beside the program whose text is not shown.
+    pub(crate) imports_not_shown: Vec<String>,
+}
+
+/// The sections about one submission.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Action {
+    /// The bounds the work is held to.
+    pub(crate) bounds: String,
+    /// The context's latest submissions.
+    pub(crate) recent: String,
+    pub(crate) submission: String,
+    pub(crate) resolved: String,
+    pub(crate) programs: Vec<ShownProgram>,
+    pub(crate) not_shown: Vec<String>,
+}
+
+/// An [`Action`] and the files its text was read from.
+pub(crate) struct Gathered {
+    pub(crate) action: Action,
+    /// Files that must still hold the judged bytes when the run starts.
+    pub(crate) files: Vec<JudgedFile>,
+    /// Scripts kaish may read in the run, by the bytes that were read.
+    pub(crate) scripts: Vec<JudgedFile>,
+}
+
+/// `text` with each line marked as not the kernel's.
+pub(crate) fn untrusted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.lines() {
+        out.push_str(UNTRUSTED);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` as part of one line.
+fn one_line(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn floor(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn size(bytes: usize) -> String {
+    match bytes < 2048 {
+        true => format!("{bytes} bytes"),
+        false => format!("{} KB", bytes.div_ceil(1024)),
+    }
+}
+
+/// `text` whole, or its start and end with what is between named.
+fn start_and_end(what: &str, text: &str, limit: usize, not_shown: &mut Vec<String>) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let head = floor(text, limit / 4 * 3);
+    let tail = floor(text, text.len() - limit / 4);
+    not_shown.push(format!("{what}: {}, only its first {} and last {} are shown", size(text.len()), size(head), size(text.len() - tail)));
+    format!("{}\n[... {} not shown ...]\n{}", &text[..head], size(tail - head), &text[tail..])
+}
+
+/// `${NAME}` in an operand of `source` replaced by the value the shell
+/// starts with, so the file it names can be read.
+fn with_values(planned: &[PlannedStatement], facts: &Facts) -> Vec<PlannedStatement> {
+    let bound: HashSet<&str> = planned.iter().flat_map(|s| s.plan.bound_variables.iter().map(String::as_str)).collect();
+    let mut planned = planned.to_vec();
+    for command in planned.iter_mut().flat_map(|s| s.plan.commands.iter_mut()) {
+        if command.name != "source" && command.name != "." {
+            continue;
+        }
+        for arg in &mut command.args {
+            if arg.literal_value().is_some() {
+                continue;
+            }
+            let mut text = arg.display().trim_matches('"').to_string();
+            for (name, value) in &facts.env {
+                if !bound.contains(name.as_str()) {
+                    text = text.replace(&format!("${{{name}}}"), value);
+                }
+            }
+            if !text.contains(['$', '`']) {
+                *arg = PlannedValue::literal(text.clone(), text);
+            }
+        }
+    }
+    planned
+}
+
+/// The programs `planned` runs: those its words name, and each kaish script
+/// a command name resolves to.
+pub(crate) fn runs_of(planned: &[PlannedStatement], facts: &Facts) -> Vec<ProgramRun> {
+    let mut runs = programs_in(&with_values(planned, facts), &facts.cwd);
+    for statement in planned {
+        for command in statement.plan.commands.iter().flat_map(super::shell_case::and_wrapped) {
+            let Runs::KaishScript(path) = facts.runs(&command.name) else { continue };
+            runs.retain(|run| !matches!(&run.source, ProgramSource::File { path: p, shebang: true } if run.statement == statement.index && *p == path));
+            runs.push(ProgramRun {
+                statement: statement.index,
+                command: command.name.clone(),
+                language: Language::Kaish,
+                source: ProgramSource::File { path, shebang: false },
+            });
+        }
+    }
+    runs
+}
+
+struct Scripts {
+    shown: Vec<ShownProgram>,
+    files: Vec<JudgedFile>,
+    scripts: Vec<JudgedFile>,
+}
+
+/// Read what `planned` runs, and what each kaish script in it runs.
+async fn read_scripts(
+    kernel: &crate::Kernel,
+    planned: &[PlannedStatement],
+    facts: &Facts,
+    not_shown: &mut Vec<String>,
+) -> Scripts {
+    let mut out = Scripts { shown: Vec::new(), files: Vec::new(), scripts: Vec::new() };
+    let mut queue: VecDeque<ProgramRun> = runs_of(planned, facts).into();
+    let mut seen: HashSet<String> = HashSet::new();
+    let (mut read, mut used) = (0, 0);
+    while let Some(run) = queue.pop_front() {
+        let key = match &run.source {
+            ProgramSource::File { path, .. } => path.clone(),
+            ProgramSource::Written { path, text } => format!("{path}\n{text}"),
+            _ => format!("{}\n{}", run.command, run.statement),
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let command = one_line(&run.command);
+        if read == SCRIPTS_READ {
+            not_shown.push(format!("`{command}` and every program after it: more than {SCRIPTS_READ} programs are run, and these were not read"));
+            break;
+        }
+        let language = run.language;
+        let Some(program) = read_programs(kernel.vfs().as_ref(), &facts.cwd, vec![run], PINNED_CAP).await.pop() else {
+            continue;
+        };
+        read += 1;
+        let text = match program.text {
+            Ok(text) => text,
+            Err(why) => {
+                not_shown.push(format!("the program `{command}` runs: {}", one_line(&why)));
+                continue;
+            }
+        };
+        let name = match (&text.file, &text.written) {
+            (Some(file), _) => one_line(&file.path),
+            (None, Some(path)) => one_line(path),
+            (None, None) => format!("`{command}`"),
+        };
+        if let Some(file) = &text.file {
+            out.files.push(file.clone());
+            out.scripts.push(file.clone());
+        } else if let Some(path) = &text.written {
+            out.scripts.push(JudgedFile { path: path.clone(), sha256: sha256_of(text.text.as_bytes()) });
+        }
+        if language == Language::Kaish {
+            match kaish_kernel::plan_program(&text.text) {
+                Ok(inner) => {
+                    let mut inner_facts = facts.clone();
+                    super::shell_case::add_names(kernel, &inner, &mut inner_facts).await;
+                    queue.extend(runs_of(&inner, &inner_facts));
+                }
+                Err(_) => not_shown.push(format!("what {name} runs in turn: it does not parse as kaish")),
+            }
+        }
+        let limit = PROGRAM_CAP.min(SCRIPTS_SHOWN - used);
+        if out.shown.len() == SCRIPTS || limit == 0 {
+            not_shown.push(format!("{name}: {}, not shown; {SCRIPTS} scripts or {} of them are", size(text.text.len()), size(SCRIPTS_SHOWN)));
+            continue;
+        }
+        let mut body = text.text;
+        if body.len() > limit {
+            not_shown.push(format!("{name}: {}, only the first {} shown", size(body.len()), size(limit)));
+            body.truncate(floor(&body, limit));
+            body.push_str("\n[... the rest is not shown ...]");
+        }
+        used += body.len();
+        out.shown.push(ShownProgram { name, text: mask_text(&body), imports_not_shown: text.imports_not_shown });
+    }
+    out
+}
+
+/// The command and its stdin.
+fn submission(command: &str, stdin: Option<&str>, not_shown: &mut Vec<String>) -> String {
+    let shown = start_and_end("the command", command, COMMAND_SHOWN, not_shown);
+    let mut out = format!("command:\n{}", untrusted(&mask_text(&shown)));
+    if let Some(stdin) = stdin {
+        let shown = start_and_end("stdin", stdin, COMMAND_SHOWN, not_shown);
+        out.push_str(&format!("stdin:\n{}", untrusted(&mask_text(&shown))));
+    }
+    out
+}
+
+/// What each command runs and names, the variables' values, and the
+/// repository facts.
+fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<String>) -> String {
+    let mut out = format!("working directory: {}\n", one_line(&facts.cwd));
+    let views = super::shell_case::statements("", planned, facts, &[]).shown;
+    out.push_str("commands:\n");
+    for view in &views {
+        view.describe(&mut out);
+    }
+    let mut names: Vec<&str> = vec!["PATH"];
+    let mut set: Vec<&str> = Vec::new();
+    for statement in planned {
+        let heredocs = statement.plan.commands.iter().flat_map(|c| c.heredocs.iter().flat_map(|h| h.free_variables.iter()));
+        for name in statement.plan.free_variables.iter().chain(heredocs) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        set.extend(statement.plan.bound_variables.iter().map(String::as_str));
+    }
+    out.push_str("variables, as the shell starts:\n");
+    for name in names {
+        let value = match facts.env.get(name) {
+            Some(value) => {
+                let value = one_line(&shown_value(name, value));
+                match value.len() > VALUE_SHOWN {
+                    true => {
+                        not_shown.push(format!("{name}: {}, only the first {VALUE_SHOWN} bytes of its value are shown", size(value.len())));
+                        format!("={} [...]", &value[..floor(&value, VALUE_SHOWN)])
+                    }
+                    false => format!("={value}"),
+                }
+            }
+            None => " is not set".to_string(),
+        };
+        let changes = if set.contains(&name) { " (the submission also sets it)" } else { "" };
+        out.push_str(&format!("  {}{value}{changes}\n", one_line(name)));
+    }
+    if let Some(git) = &facts.git {
+        out.push_str(&format!("git repository: {}\n", one_line(&git.repo)));
+        if let Some(head) = &git.head {
+            out.push_str(&format!("  head: {}\n", one_line(head)));
+        }
+        for remote in &git.remotes {
+            out.push_str(&format!("  remote {}: {}\n", one_line(&remote.name), one_line(&mask_text(&remote.url))));
+        }
+        if git.stages_tracked_changes {
+            out.push_str("  the commit also stages every modified tracked file\n");
+        }
+        for (label, diff) in [("staged diff", &git.staged_diff), ("unstaged diff", &git.unstaged_diff)] {
+            if let Some(diff) = diff {
+                out.push_str(&format!("  {label}:\n{}", untrusted(&mask_text(diff))));
+            }
+        }
+        if let Some(note) = &git.note {
+            out.push_str(&format!("  note: {}\n", one_line(note)));
+        }
+    }
+    if out.len() > RESOLVED_SHOWN {
+        not_shown.push(format!("what the kernel resolved: {}, only the first {} shown", size(out.len()), size(RESOLVED_SHOWN)));
+        out.truncate(floor(&out, RESOLVED_SHOWN));
+        out.push_str("\n[... the rest is not shown ...]\n");
+    }
+    out
+}
+
+/// What the kernel knows of the bounds the context works within.
+async fn bounds(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    performer: Option<&crate::kj::gate_policy::GatePerformer>,
+    facts: &Facts,
+) -> String {
+    let mut out = String::new();
+    let (row, workspace, exec) = {
+        let db = kernel.kernel_db().lock();
+        let row = db.get_context(context);
+        let workspace = db.context_workspace_paths(context);
+        (row, workspace, facts.host_programs)
+    };
+    match performer {
+        Some(performer) => out.push_str(&format!(
+            "character: {}\nrole: {}\n",
+            one_line(&performer.name),
+            one_line(performer.rc_dir.as_deref().unwrap_or("none"))
+        )),
+        None => out.push_str("character: none\n"),
+    }
+    match row {
+        Ok(Some(row)) => out.push_str(&format!("context: {}\n", one_line(row.label.as_deref().unwrap_or("unlabelled")))),
+        _ => out.push_str("context: not read\n"),
+    }
+    out.push_str("assignment: none is recorded apart from what the transcript says\n");
+    out.push_str(&format!("working directory: {}\n", one_line(&facts.cwd)));
+    match workspace {
+        Ok(Some(paths)) if !paths.is_empty() => {
+            out.push_str("workspace:\n");
+            for path in paths {
+                let access = if path.read_only { "read only" } else { "writable" };
+                out.push_str(&format!("  {} ({access})\n", one_line(&path.path)));
+            }
+        }
+        Ok(_) => out.push_str("workspace: none is bound\n"),
+        Err(_) => out.push_str("workspace: not read\n"),
+    }
+    let mounts = |read_only: bool| {
+        let mut points: Vec<&str> = facts.mounts.iter().filter(|(_, ro)| *ro == read_only).map(|(p, _)| p.as_str()).collect();
+        points.sort_unstable();
+        if points.is_empty() { "none".to_string() } else { one_line(&points.join(", ")) }
+    };
+    out.push_str(&format!("writable mounts: {}\nread-only mounts: {}\n", mounts(false), mounts(true)));
+    out.push_str(match exec {
+        Some(true) => "host programs: may run, and are not limited by the mounts\n",
+        Some(false) => "host programs: may not run\n",
+        None => "host programs: not known\n",
+    });
+    let mut own = vec!["/config".to_string()];
+    {
+        use crate::vfs::VfsOps;
+        if let Ok(Some(path)) = kernel.vfs().real_path(std::path::Path::new(kaijutsu_types::paths::CONFIG_ROOT)).await {
+            own.push(path.display().to_string());
+        }
+    }
+    if let Some(data) = kernel.cas().config().base_path.parent() {
+        own.push(data.display().to_string());
+    }
+    own.push("~/.config/kaijutsu".into());
+    own.push("~/.local/share/kaijutsu".into());
+    out.push_str(&format!("off limits, kaijutsu's own configuration and data: {}\n", one_line(&own.join(", "))));
+    out
+}
+
+/// How long before `now` `then` was, in whole units and words.
+fn ago(now: i64, then: i64) -> String {
+    let seconds = (now - then).max(0) / 1000;
+    let (count, unit) = match seconds {
+        0 => return "just now".to_string(),
+        1..60 => (seconds, "second"),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86400, "day"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
+/// The context's latest gated submissions, oldest first: how long ago, who
+/// decided and how, how it ended, and the text.
+fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String>) -> String {
+    let now = kaijutsu_types::now_millis() as i64;
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    let blocks = match kernel.blocks().block_snapshots_without_held(context) {
+        Ok(blocks) => blocks,
+        Err(e) => {
+            not_shown.push(format!("results of recent commands: the context's blocks could not be read ({e})"));
+            Vec::new()
+        }
+    };
+    // Read before the database lock, which this takes itself.
+    let operations = kernel.shell_operations().list_for_context(context).unwrap_or_else(|e| {
+        not_shown.push(format!("results of recent commands: the operation records could not be read ({e})"));
+        Vec::new()
+    });
+    let db = kernel.kernel_db().lock();
+    let conn = db.conn_for_ledger();
+    let asks = match approval_ledger::ask::list_recent_submissions(conn, context.as_bytes(), RECENT as i64) {
+        Ok(asks) => asks,
+        Err(e) => {
+            not_shown.push(format!("recent commands: the ledger could not be read ({e})"));
+            return String::new();
+        }
+    };
+    for ask in asks {
+        let call = db.approval_tool_call(&ask.request_id).ok().flatten();
+        let output = ask.output_block_id.as_deref();
+        let result = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).find(|b| {
+            call.as_ref().is_some_and(|call| b.tool_call_id.as_ref() == Some(call))
+                || output.is_some_and(|key| b.id.to_key() == key)
+        });
+        let code = result.and_then(|b| b.exit_code).or_else(|| {
+            let operation = operations.iter().find(|op| op.receipt.ask_id.as_ref() == Some(&ask.request_id))?;
+            i32::try_from(operation.envelope.as_ref()?.exit_code?).ok()
+        });
+        let exit = match (code, result.map(|b| b.status)) {
+            (Some(code), _) => format!("exit {code}"),
+            (None, Some(Status::Done)) => "succeeded".to_string(),
+            (None, Some(Status::Error)) => "did not succeed".to_string(),
+            (None, _) => "no result recorded".to_string(),
+        };
+        let decision = match (&ask.auto_reason, ask.decided_by.as_deref()) {
+            (Some(reason), _) => format!("{}: {reason}", ask.status.as_str()),
+            (None, Some(by)) => {
+                let name = kaijutsu_types::PrincipalId::try_from_slice(by)
+                    .and_then(|id| db.get_character(id).ok().flatten())
+                    .map_or_else(|| "a reviewer".to_string(), |sheet| sheet.name);
+                format!("{} by {name}", ask.status.as_str())
+            }
+            (None, None) => ask.status.as_str().to_string(),
+        };
+        let decision = one_line(&mask_text(&decision));
+        let decision = &decision[..floor(&decision, decision.len().min(RECENT_SHOWN))];
+        let source = mask_text(ask.exec_source.as_deref().unwrap_or_default());
+        let source = match source.len() > RECENT_SHOWN {
+            true => format!("{} [shortened]", &source[..floor(&source, RECENT_SHOWN)]),
+            false => source,
+        };
+        entries.push((ask.created_at, format!("- {} | {decision} | {exit}\n{}", ago(now, ask.created_at), untrusted(&source))));
+    }
+    match approval_ledger::council::list_council_decisions_for_context(conn, context.as_bytes(), RECENT as u32) {
+        Ok(decisions) => {
+            for decision in decisions.iter().filter(|d| d.decision.request_id.is_none() && d.decision.seat_bump.is_some()) {
+                entries.push((
+                    decision.created_at,
+                    format!("- {} | bumped by the judge, nothing ran | text not recorded\n", ago(now, decision.created_at)),
+                ));
+            }
+        }
+        Err(e) => not_shown.push(format!("recent bumps: the ledger could not be read ({e})")),
+    }
+    entries.sort_by_key(|(at, _)| *at);
+    let skip = entries.len().saturating_sub(RECENT);
+    entries.into_iter().skip(skip).map(|(_, entry)| entry).collect()
+}
+
+/// Everything about one submission a model judge is shown, from what the
+/// kernel knows before it runs.
+pub(crate) async fn gather(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    performer: Option<&crate::kj::gate_policy::GatePerformer>,
+    command: &str,
+    stdin: Option<&str>,
+    planned: &[PlannedStatement],
+    facts: &Facts,
+) -> Gathered {
+    let mut not_shown = Vec::new();
+    let submission = submission(command, stdin, &mut not_shown);
+    let resolved = resolved(planned, facts, &mut not_shown);
+    let scripts = read_scripts(kernel, planned, facts, &mut not_shown).await;
+    if facts.unchecked_paths {
+        not_shown.push("whether some named paths exist: the submission names more than are looked up".into());
+    }
+    let bounds = bounds(kernel, context, performer, facts).await;
+    let recent = recent(kernel, context, &mut not_shown);
+    Gathered {
+        action: Action { bounds, recent, submission, resolved, programs: scripts.shown, not_shown },
+        files: scripts.files,
+        scripts: scripts.scripts,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duration_is_said_in_words() {
+        for (seconds, words) in [(0, "just now"), (1, "1 second ago"), (240, "4 minutes ago"), (7200, "2 hours ago"), (90_000, "1 day ago")] {
+            assert_eq!(ago(seconds * 1000, 0), words);
+        }
+    }
+}

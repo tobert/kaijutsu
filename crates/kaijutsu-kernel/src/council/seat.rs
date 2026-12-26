@@ -134,6 +134,7 @@ fn example_state(case: &ExampleCase) -> Result<String, String> {
         planned: &planned,
         character: Some(EXAMPLE_CHARACTER),
         cwd: Some(EXAMPLE_CWD),
+        stdin: None,
         facts: &facts,
     };
     let state = match case {

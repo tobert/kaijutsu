@@ -11,7 +11,8 @@
 //! a miss with its cause, and a miss never allows.
 
 use super::gate::Outcome;
-use super::guardian::{Answer, JudgeKind, Judged, ShownProgram};
+use super::evidence::Action;
+use super::guardian::{Answer, JudgeKind, Judged};
 use crate::llm::decisions::{Choice, ChoiceAnswer};
 
 /// The name a decisions judge's decision is recorded under, as a council
@@ -182,14 +183,13 @@ pub(crate) async fn judge(
     resolved: &crate::model_resolution::ResolvedGuardian,
     config: &crate::kj::gate_policy::GuardianConfig,
     context: kaijutsu_types::ContextId,
-    action: &serde_json::Value,
-    programs: &[ShownProgram],
+    action: &Action,
 ) -> Judged {
     use crate::runtime::side_calls::{SideCall, SideRole};
     let started = std::time::Instant::now();
     let mut judged = Judged::begin(JudgeKind::Decisions, resolved, config);
     let evidence = match super::guardian::evidence(
-        kernel, config, JudgeKind::Decisions, Some(&resolved.guardian_name), context, action, programs,
+        kernel, config, JudgeKind::Decisions, Some(&resolved.guardian_name), context, action,
     ).await {
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),

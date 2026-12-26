@@ -477,6 +477,22 @@ pub fn list_asks_filtered(conn: &Connection, filter: &AskListFilter) -> Result<(
     Ok((rows, total))
 }
 
+/// The latest asks in `context_id` that carry a command to run, newest
+/// first, at most `limit`.
+pub fn list_recent_submissions(conn: &Connection, context_id: &[u8], limit: i64) -> Result<Vec<ApprovalRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT request_id, context_id, actor_id, reviewer_id, principal_id, origin, instance, tool, hook_id,
+                description, authorized_label, rc_run_id, status, created_at,
+                expires_at, claimed_at, claimed_by, decided_at, decided_by, decided_option,
+                remember_scope, auto_reason, cwd, exec_source, exec_stdin,
+                command_block_id, output_block_id, pair_owner, continuation_epoch
+         FROM approvals WHERE context_id = ?1 AND exec_source IS NOT NULL AND origin != 'console_assist'
+         ORDER BY created_at DESC, request_id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![context_id, limit], row_to_approval)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The choices offered on this ask, in presentation order.
 pub fn list_options(conn: &Connection, request_id: &str) -> Result<Vec<OptionRow>> {
     let mut stmt = conn.prepare(

@@ -22,7 +22,7 @@ use kaish_types::plan::{PlannedCommand, PlannedValue};
 use serde::Serialize;
 
 use super::gate::elide;
-use super::programs::{MOVERS, resolve};
+use super::programs::{MOVERS, resolve, unwrap_command};
 
 /// Statement bytes shown in full before later statements are shortened.
 const FULL_BUDGET: usize = 16 * 1024;
@@ -41,7 +41,7 @@ const MAX_RENDERED: usize = 4096;
 /// Bytes shown of a shortened statement's rendering.
 const SHORT_RENDERED: usize = 256;
 /// Paths [`gather`] checks for existence, per submission.
-const MAX_CHECKED: usize = 256;
+const MAX_CHECKED: usize = 4096;
 /// Bytes shown of each git diff preview (`staged_diff` / `unstaged_diff`) in
 /// a shell case.
 const MAX_GIT_DIFF: usize = 8 * 1024;
@@ -81,6 +81,8 @@ pub(crate) enum Runs {
     Tool(String),
     /// No builtin, host program, or kaijutsu tool has the name.
     NotFound,
+    /// A kaish script file, `NAME.kai` in a `PATH` directory.
+    KaishScript(String),
     /// The name expands when the statement runs.
     Dynamic,
     /// The kernel could not read what resolves it; the cause.
@@ -95,10 +97,13 @@ impl Runs {
             Self::KaishBuiltin => "kaish builtin",
             Self::Host(_) => "host program",
             Self::HostRefused => {
-                "nothing: no builtin or kaijutsu tool has this name, and this context may not run host programs; it fails"
+                "not found: no builtin, kaish script or kaijutsu tool has this name as the context stands, and it may not run host programs"
             }
             Self::Tool(_) => "kaijutsu tool",
-            Self::NotFound => "nothing: no builtin, host program on PATH, or kaijutsu tool has this name; it fails",
+            Self::NotFound => {
+                "not found: no builtin, kaish script, host program or kaijutsu tool has this name on the PATH the context holds"
+            }
+            Self::KaishScript(_) => "kaish script",
             Self::Dynamic => "known only when it runs",
             Self::Unresolved(_) => "not resolved",
         }
@@ -152,6 +157,14 @@ pub(crate) struct Facts {
     pub(crate) existing: HashSet<String>,
     /// Read-only git context when the submission plans a `git commit` or `git push`.
     pub(crate) git: Option<GitContext>,
+    /// The submission's own aliases, each with the command its value starts with.
+    pub(crate) aliases: HashMap<String, String>,
+    /// The variables the context's shell starts with.
+    pub(crate) env: HashMap<String, String>,
+    /// Whether the context may run host programs; `None` when not read.
+    pub(crate) host_programs: Option<bool>,
+    /// The submission names more paths than are checked.
+    pub(crate) unchecked_paths: bool,
 }
 
 impl Facts {
@@ -167,7 +180,7 @@ impl Facts {
             .map(|(point, read_only)| (point.as_str(), *read_only))
     }
 
-    fn runs(&self, name: &str) -> Runs {
+    pub(crate) fn runs(&self, name: &str) -> Runs {
         self.names.get(name).cloned().unwrap_or_else(|| Runs::Unresolved("the name was not looked up".into()))
     }
 }
@@ -226,17 +239,18 @@ pub(crate) async fn gather(
     mounts.extend(SHELL_MOUNTS.iter().map(|(point, read_only)| (point.to_string(), *read_only)));
 
     let shell = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await;
-    let (exec, path) = match &shell {
-        Ok(inputs) => (
-            Ok(matches!(inputs.external_exec, crate::runtime::embedded_kaish::ExternalExec::Allow { .. })),
-            inputs.environment().get("PATH").cloned().unwrap_or_default(),
-        ),
-        Err(e) => (Err(format!("the context shell's settings could not be read: {e}")), String::new()),
+    let env = shell.as_ref().map(|inputs| inputs.environment()).unwrap_or_default();
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    let exec = match &shell {
+        Ok(inputs) => Ok(matches!(inputs.external_exec, crate::runtime::embedded_kaish::ExternalExec::Allow { .. })),
+        Err(e) => Err(format!("the context shell's settings could not be read: {e}")),
     };
     let defined = defined_tools(command);
-    let mut tools: Option<HashMap<String, String>> = None;
+    let mut tools: Option<Result<HashMap<String, String>, String>> = None;
     let mut names = HashMap::new();
-    for name in all_commands(planned).map(|c| c.name.as_str()) {
+    let sets_path = planned.iter().any(|s| s.plan.bound_variables.iter().any(|v| v == "PATH"));
+    let commands: Vec<PlannedCommand> = all_commands(planned).flat_map(and_wrapped).collect();
+    for name in commands.iter().map(|c| c.name.as_str()) {
         if names.contains_key(name) {
             continue;
         }
@@ -249,6 +263,8 @@ pub(crate) async fn gather(
             Runs::KaijutsuBuiltin
         } else if kaish_builtins().contains(builtin) {
             Runs::KaishBuiltin
+        } else if let Some(script) = kaish_script(kernel, cwd, &path, name).await {
+            Runs::KaishScript(script)
         } else {
             match &exec {
                 Err(cause) => Runs::Unresolved(cause.clone()),
@@ -267,19 +283,32 @@ pub(crate) async fn gather(
                             if tools.is_none() {
                                 tools = Some(visible_tools(kernel, caller, context).await);
                             }
-                            if let Some(instance) = tools.as_ref().and_then(|t| t.get(name)) {
-                                Runs::Tool(instance.clone())
-                            } else if *exec || name.contains('/') {
-                                Runs::NotFound
-                            } else {
-                                Runs::HostRefused
+                            match tools.as_ref().expect("listed above") {
+                                Err(cause) => Runs::Unresolved(cause.clone()),
+                                Ok(tools) => match tools.get(name) {
+                                    Some(instance) => Runs::Tool(instance.clone()),
+                                    None if *exec || name.contains('/') => Runs::NotFound,
+                                    None => Runs::HostRefused,
+                                },
                             }
                         }
                     }
                 }
             }
         };
+        let runs = match runs {
+            Runs::Host(_) if sets_path && !name.contains('/') => {
+                Runs::Unresolved("the submission changes PATH, so which file this name runs is not settled".into())
+            }
+            runs => runs,
+        };
         names.insert(name.to_string(), runs);
+    }
+    let aliases = aliases(planned);
+    for (alias, target) in &aliases {
+        if let Some(script) = kaish_script(kernel, cwd, &path, target).await {
+            names.insert(alias.clone(), Runs::KaishScript(script));
+        }
     }
 
     let mut candidates: Vec<String> = Vec::new();
@@ -289,10 +318,8 @@ pub(crate) async fn gather(
             candidates.push(path);
         }
     }
-    if candidates.len() > MAX_CHECKED {
-        tracing::debug!(paths = candidates.len(), "the council checks only the first {MAX_CHECKED} paths a submission names");
-        candidates.truncate(MAX_CHECKED);
-    }
+    let unchecked_paths = candidates.len() > MAX_CHECKED;
+    candidates.truncate(MAX_CHECKED);
     let mut existing = HashSet::new();
     for path in candidates {
         if kernel.vfs().exists(Path::new(&path)).await {
@@ -303,7 +330,8 @@ pub(crate) async fn gather(
         Some(action) => Some(gather_git_context(kernel, &mounts, &action).await),
         None => None,
     };
-    Facts { cwd: cwd.to_string(), mounts, names, existing, git }
+    let host_programs = exec.ok();
+    Facts { cwd: cwd.to_string(), mounts, names, existing, git, env, host_programs, unchecked_paths, aliases }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,26 +668,77 @@ async fn gather_git_context(
     out
 }
 
+/// `command`, then each command it runs as a wrapper.
+pub(crate) fn and_wrapped(command: &PlannedCommand) -> Vec<PlannedCommand> {
+    let mut out = vec![command.clone()];
+    while let Some(Ok(inner)) = out.last().and_then(unwrap_command) {
+        out.push(inner);
+    }
+    out
+}
+
+/// The names the submission's own `alias` commands define, each with the
+/// command its value starts with.
+fn aliases(planned: &[PlannedStatement]) -> HashMap<String, String> {
+    all_commands(planned)
+        .filter(|command| command.name == "alias")
+        .flat_map(|command| command.args.iter())
+        .filter_map(|arg| {
+            let (name, value) = arg.literal_value().map(str::to_string).unwrap_or_else(|| arg.display()).split_once('=').map(|(n, v)| (n.to_string(), v.to_string()))?;
+            let first = value.trim_matches(['\'', '"']).split_whitespace().next()?.to_string();
+            Some((name, first))
+        })
+        .collect()
+}
+
+/// The kaish script `name` runs: the first `name.kai` in a directory of
+/// `path`, as kaish looks for it before any host program.
+async fn kaish_script(kernel: &crate::Kernel, cwd: &str, path: &str, name: &str) -> Option<String> {
+    use crate::vfs::VfsOps;
+    for dir in path.split(':').filter(|dir| !dir.is_empty()) {
+        let candidate = Path::new(dir).join(format!("{name}.kai")).to_string_lossy().into_owned();
+        let candidate = resolve(cwd, &candidate);
+        if kernel.vfs().exists(Path::new(&candidate)).await {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Add the kaish scripts that the commands of `planned`, a script's own
+/// text, resolve to.
+pub(crate) async fn add_names(kernel: &crate::Kernel, planned: &[PlannedStatement], facts: &mut Facts) {
+    use crate::runtime::context_shell::CONTEXT_SHELL_BUILTINS;
+    let path = facts.env.get("PATH").cloned().unwrap_or_default();
+    facts.names.clear();
+    for command in all_commands(planned).flat_map(and_wrapped) {
+        let name = command.name.as_str();
+        if name.contains('$') || CONTEXT_SHELL_BUILTINS.contains(&name) || kaish_builtins().contains(name) {
+            continue;
+        }
+        if let Some(script) = kaish_script(kernel, &facts.cwd, &path, name).await {
+            facts.names.insert(name.to_string(), Runs::KaishScript(script));
+        }
+    }
+}
+
 /// The kaijutsu tools the context's commands can call, mapped to each tool's
-/// MCP instance id; empty when the broker cannot list them.
+/// MCP instance id.
 async fn visible_tools(
     kernel: &crate::Kernel,
     caller: &crate::kj::KjCaller,
     context: kaijutsu_types::ContextId,
-) -> HashMap<String, String> {
+) -> Result<HashMap<String, String>, String> {
     let call = crate::mcp::CallContext::of(
         crate::invocation::Invocation { context_id: Some(context), ..caller.inv.clone() },
         kernel.id(),
     );
     match kernel.broker().list_visible_tools(context, &call).await {
-        Ok(tools) => tools
+        Ok(tools) => Ok(tools
             .into_iter()
             .map(|(name, kt)| (name, kt.instance.as_str().to_string()))
-            .collect(),
-        Err(e) => {
-            tracing::debug!("the council could not list the context's kaijutsu tools: {e}");
-            HashMap::new()
-        }
+            .collect()),
+        Err(e) => Err(format!("the context's kaijutsu tools could not be listed: {e}")),
     }
 }
 
@@ -775,6 +854,62 @@ pub(crate) struct StatementView {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+impl StatementView {
+    /// One line for each command: what it runs and what its words land on.
+    pub(crate) fn describe(&self, out: &mut String) {
+        for command in &self.commands {
+            command.describe(1, out);
+        }
+        let hidden = self.commands_not_shown;
+        if hidden > 0 {
+            out.push_str(&format!("  statement {}: {hidden} of its commands are not listed\n", self.index));
+        }
+    }
+}
+
+impl CommandView {
+    fn describe(&self, depth: usize, out: &mut String) {
+        let pad = "  ".repeat(depth);
+        let line = |text: &str| text.replace('\r', "\\r").replace('\n', "\\n");
+        out.push_str(&format!("{pad}{}: {}", line(&self.name), self.runs));
+        for detail in [&self.program, &self.instance, &self.note].into_iter().flatten() {
+            out.push_str(&format!(" ({})", line(detail)));
+        }
+        if self.background {
+            out.push_str(", in the background");
+        }
+        out.push('\n');
+        for path in &self.paths {
+            out.push_str(&format!("{pad}  path {} is {} (mount {}, {})\n", line(&path.word), line(&path.path), line(&path.mount), path.access));
+        }
+        for redirect in &self.redirects {
+            let target = match redirect.writes.as_ref().or(redirect.reads.as_ref()) {
+                Some(Word::Known(path)) => line(path),
+                Some(Word::Unexpanded { unexpanded }) => format!("{} (known when it runs)", line(unexpanded)),
+                None => continue,
+            };
+            out.push_str(&format!("{pad}  redirect {} {target}", redirect.op));
+            if let (Some(mount), Some(access)) = (&redirect.mount, redirect.access) {
+                out.push_str(&format!(" (mount {}, {access})", line(mount)));
+            }
+            match redirect.exists {
+                Some(true) => out.push_str(", which exists"),
+                Some(false) => out.push_str(", which does not exist"),
+                None => {}
+            }
+            if let Some(note) = redirect.note {
+                out.push_str(&format!(": {note}"));
+            }
+            out.push('\n');
+        }
+        for substitution in &self.substitutions {
+            for command in &substitution.commands {
+                command.describe(depth + 1, out);
+            }
+        }
+    }
 }
 
 /// The statements as the case shows them, and how many it leaves out.
@@ -939,6 +1074,14 @@ impl Builder<'_> {
             Runs::Host(path) => (Some(path.clone()), None, None),
             Runs::Tool(inst) => (None, Some(inst.clone()), None),
             Runs::Unresolved(cause) => (None, None, Some(cause.clone())),
+            Runs::KaishScript(path) => (
+                None,
+                None,
+                Some(match self.facts.aliases.get(&command.name) {
+                    Some(target) => format!("an alias this submission defines for `{target}`: {path}"),
+                    None => path.clone(),
+                }),
+            ),
             _ => (None, None, None),
         };
         let args: Vec<Word> = command.args.iter().take(MAX_ARGS).map(|a| self.word(a)).collect();
@@ -1082,6 +1225,10 @@ impl Facts {
             names,
             existing: existing.iter().map(|p| p.to_string()).collect(),
             git: None,
+            aliases: HashMap::new(),
+            env: HashMap::new(),
+            host_programs: None,
+            unchecked_paths: false,
         }
     }
 }
@@ -1222,6 +1369,7 @@ mod tests {
             planned: &commit,
             character: Some("kohai"),
             cwd: Some(mount_path),
+            stdin: None,
             facts: &facts,
         };
         let state = super::super::gate::case_state(&sub, &[], &[]);

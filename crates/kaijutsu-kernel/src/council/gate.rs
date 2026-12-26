@@ -98,6 +98,8 @@ pub(crate) struct Submission<'a> {
     /// The name of the seat's performer, when it has one.
     pub(crate) character: Option<&'a str>,
     pub(crate) cwd: Option<&'a str>,
+    /// Text the shell tool feeds the command on standard input.
+    pub(crate) stdin: Option<&'a str>,
     /// What the kernel resolved about the plan before it runs.
     pub(crate) facts: &'a super::shell_case::Facts,
 }
@@ -111,6 +113,8 @@ struct CaseState<'a> {
     statements: Vec<super::shell_case::StatementView>,
     #[serde(skip_serializing_if = "is_zero")]
     statements_not_shown: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mount_access: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -215,6 +219,7 @@ pub(crate) fn case_state(submission: &Submission<'_>, judged: &[&str], programs:
         cwd: &submission.facts.cwd,
         statements: statements.shown,
         statements_not_shown: statements.not_shown,
+        stdin: submission.stdin.map(|text| super::shell_case::clip(text, MAX_COMMAND)),
         mount_access: statements.names_a_mount.then_some(if statements.has_host_or_dynamic {
             super::shell_case::MOUNT_ACCESS
         } else {
@@ -2253,6 +2258,7 @@ async fn consult_model_judge(
     caller: &KjCaller,
     context_id: ContextId,
     command: &str,
+    stdin: Option<&str>,
     planned: &[kaish_kernel::PlannedStatement],
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
     cwd: Option<&str>,
@@ -2262,26 +2268,16 @@ async fn consult_model_judge(
 ) -> JudgeVerdict {
     let resolve_cwd = cwd.map(str::to_owned).unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
     let facts = super::shell_case::gather(kernel, caller, context_id, command, planned, &resolve_cwd).await;
-    let submission = Submission { command, planned, character: performer.map(|p| p.name.as_str()), cwd, facts: &facts };
-    let runs = super::programs::programs_in(planned, &resolve_cwd);
-    let read = super::programs::read_programs(kernel.vfs().as_ref(), &resolve_cwd, runs).await;
-    let state = case_state(&submission, &[], &[]);
-    let case = CaseInput { state, text: command.to_string() };
-    let programs = match super::guardian::shown_programs(read) {
-        Ok(programs) => programs,
-        Err(cause) => {
-            let judged = super::guardian::Judged::begin(kind, resolved, guardian).missed(Instant::now(), cause);
-            return model_judge_verdict(caller, case, judged, policy, Vec::new());
-        }
-    };
-    let pinned: Vec<super::programs::JudgedFile> = programs.iter().filter_map(|p| p.file.clone()).collect();
-    let state = &case.state;
+    let submission = Submission { command, planned, character: performer.map(|p| p.name.as_str()), cwd, stdin, facts: &facts };
+    let case = CaseInput { state: case_state(&submission, &[], &[]), text: command.to_string() };
+    let gathered = super::evidence::gather(kernel, context_id, performer, command, stdin, planned, &facts).await;
+    let pinned = gathered.files;
     let judged = match kind {
         super::guardian::JudgeKind::Guardian => {
-            super::guardian::judge(kernel, resolved, guardian, context_id, state, &programs).await
+            super::guardian::judge(kernel, resolved, guardian, context_id, &gathered.action).await
         }
         super::guardian::JudgeKind::Decisions => {
-            super::decisions_judge::judge(kernel, resolved, guardian, context_id, state, &programs).await
+            super::decisions_judge::judge(kernel, resolved, guardian, context_id, &gathered.action).await
         }
     };
     tracing::info!(
@@ -2341,7 +2337,7 @@ pub(crate) async fn consult(
             // Boxed so the model judge's state does not grow every gate
             // caller's future.
             let verdict = Box::pin(consult_model_judge(
-                kernel, kind, caller, context_id, command, &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &resolved,
+                kernel, kind, caller, context_id, command, spec.exec_stdin.as_deref(), &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &resolved,
             ))
             .await;
             return Ok(Some(verdict));
@@ -2389,10 +2385,11 @@ pub(crate) async fn consult(
         planned: &spec.planned,
         character: performer.as_ref().map(|p| p.name.as_str()),
         cwd: cwd.as_deref(),
+        stdin: spec.exec_stdin.as_deref(),
         facts: &facts,
     };
-    let runs = super::programs::programs_in(&spec.planned, &resolve_cwd);
-    let read = super::programs::read_programs(kernel.vfs().as_ref(), &resolve_cwd, runs).await;
+    let runs = super::evidence::runs_of(&spec.planned, &facts);
+    let read = super::programs::read_programs(kernel.vfs().as_ref(), &resolve_cwd, runs, super::programs::PROGRAM_CAP).await;
     let program_spec = council.specs.iter().find(|s| s.case == CouncilCase::Program);
     // The text of each program that gets its own decision, which the shell
     // decision then does not judge again.
@@ -2833,6 +2830,7 @@ mod tests {
             planned: &planned,
             character: Some("coder"),
             cwd: Some("/src"),
+            stdin: None,
             facts: &facts,
         }, &[], &[]);
         let req = decision_request(&p, &council(0.98, -0.05, true), state);
@@ -2872,6 +2870,7 @@ mod tests {
             planned: &planned,
             character: Some("coder"),
             cwd: Some("/home/u/src/proj"),
+            stdin: None,
             facts: &facts,
         }, &[], &[]);
         serde_json::to_value(&state).unwrap()
@@ -2916,6 +2915,7 @@ mod tests {
             planned: &planned,
             character: Some("coder"),
             cwd: Some("/home/u/src/proj"),
+            stdin: None,
             facts: &facts,
         }, &[], &[]);
         assert_eq!(dynamic["mount_access"], super::super::shell_case::MOUNT_ACCESS);
@@ -2994,7 +2994,7 @@ mod tests {
         let command = format!("python3 <<'PY'\n{program}PY");
         let planned = kaish_kernel::plan_program(&command).unwrap();
         let facts = super::super::shell_case::Facts::offline("/w", &[("/", true)], &[("python3", "/usr/bin/python3")], &[], &planned);
-        let submission = Submission { command: &command, planned: &planned, character: None, cwd: None, facts: &facts };
+        let submission = Submission { command: &command, planned: &planned, character: None, cwd: None, stdin: None, facts: &facts };
         let state = serde_json::to_value(case_state(&submission, &[program], &[])).unwrap();
         assert_eq!(state["statements"][0]["commands"][0]["heredocs"], serde_json::json!([
             {"delimiter": "PY", "expands": false, "body": JUDGED_SEPARATELY},
